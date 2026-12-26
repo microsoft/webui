@@ -749,7 +749,7 @@ The server handles two request types for each route:
 ### JSON Partial (client navigation)
 
 Return the partial response produced by your host binding. It includes the
-state, templates, styles, and route information the router needs; do not build
+state, styles, and route information the router needs; do not build
 that response by hand.
 
 **Request headers the router sends:**
@@ -757,7 +757,7 @@ that response by hand.
 | Header | Value | Purpose |
 |--------|-------|---------|
 | `Accept` | `application/json` (default) or `application/x-ndjson, application/json` (with `ndjson()`) | Requests a partial-navigation response instead of HTML |
-| `X-WebUI-Inventory` | Opaque client token | Forward unchanged to `renderPartial()` so the server skips resending style metadata the client already has |
+| `X-WebUI-Style-Inventory` | Opaque client token | Forward unchanged to `renderPartial()` so the server skips resending styles the client already has |
 
 <webui-blockquote appearance="warning" title="Avoid the application/x-ndjson compression trap" icon="⚠️">
 
@@ -872,7 +872,7 @@ app.get('/users/:id', (req, res) => {
   const contentType = partialContentType(req.headers.accept);
 
   if (contentType) {
-    const inv = req.get('X-WebUI-Inventory') ?? '';
+    const inv = req.get('X-WebUI-Style-Inventory') ?? '';
     const partialJson = protocol.renderPartial(
       state,
       'index.html',
@@ -880,10 +880,10 @@ app.get('/users/:id', (req, res) => {
       inv,
     );
     // Single-record buffered partials return application/json when accepted,
-    // and vary on X-WebUI-Inventory (or disable caching) so clients with
-    // different template inventories never share a cached partial.
+    // and vary on X-WebUI-Style-Inventory (or disable caching) so clients with
+    // different loaded styles never share a cached partial.
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+    res.setHeader('Vary', 'Accept, X-WebUI-Style-Inventory');
     res.type(contentType).send(partialJson);
   } else {
     const html = protocol.render(state, {
@@ -891,7 +891,7 @@ app.get('/users/:id', (req, res) => {
       requestPath: req.path,
     });
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+    res.setHeader('Vary', 'Accept, X-WebUI-Style-Inventory');
     res.type('html').send(html);
   }
 });

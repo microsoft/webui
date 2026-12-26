@@ -34,7 +34,7 @@ app.MapGet("/users/{id}", (HttpContext ctx, string id) =>
     if (ctx.Request.Headers.Accept.Contains("application/json"))
     {
         // Client-side navigation — return JSON partial (no assembly required)
-        var inventoryHex = ctx.Request.Headers["X-WebUI-Inventory"].FirstOrDefault() ?? "";
+        var inventoryHex = ctx.Request.Headers["X-WebUI-Style-Inventory"].FirstOrDefault() ?? "";
         var json = protocol.RenderPartial(stateJson, "index.html", ctx.Request.Path, inventoryHex);
         return Results.Content(json, "application/json");
     }

@@ -124,42 +124,11 @@ impl WebUIHandler {
             }
         }
 
-        let mut template_payloads = context.plugin.as_ref().and_then(|plugin| {
+        let template_payloads = context.plugin.as_ref().and_then(|plugin| {
             plugin.collect_template_payloads_slice(context.protocol, &new_template_tags)
         });
         {
-            let component_index = context.component_index;
             let progress = &mut *streaming_state(context)?.progress;
-            let known_inv = &progress.client_inventory_bits;
-            if !known_inv.is_empty() {
-                if let Some(ref mut list) = template_payloads {
-                    list.retain(|payload| {
-                        component_index
-                            .get(payload.tag_name)
-                            .is_none_or(|&idx| !crate::route_handler::has_component(known_inv, idx))
-                    });
-                }
-                if first_checkpoint {
-                    let known_clone = known_inv.clone();
-                    crate::route_handler::merge_inventory_bytes(
-                        &mut progress.inventory,
-                        &known_clone,
-                    );
-                    crate::route_handler::merge_inventory_bytes(
-                        &mut progress.inventory_delta,
-                        &known_clone,
-                    );
-                    let byte_count = progress
-                        .inventory_delta
-                        .iter()
-                        .rposition(|byte| *byte != 0)
-                        .map_or(0, |index| index + 1);
-                    crate::route_handler::encode_inventory_into(
-                        &progress.inventory_delta[..byte_count],
-                        &mut progress.inventory_hex,
-                    );
-                }
-            }
             if first_checkpoint && !progress.client_style_inventory_bits.is_empty() {
                 for (i, &b) in progress.client_style_inventory_bits.iter().enumerate() {
                     if let Some(slot) = progress.style_resource_inventory.get_mut(i) {

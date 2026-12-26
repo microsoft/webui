@@ -141,7 +141,7 @@ abstract interface class WebUIRenderer implements Finalizable {
   });
 
   /// Renders UTF-8 JSON partial route navigation diffs excluding client
-  /// [inventoryHex] (hex bitset from `X-WebUI-Inventory`).
+  /// [inventoryHex] (opaque token from `X-WebUI-Style-Inventory`).
   Uint8List renderPartialBytes(
     RenderState state, {
     String entryId = 'index.html',

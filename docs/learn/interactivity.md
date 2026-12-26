@@ -1141,19 +1141,17 @@ fixed number of watch rebuilds is not a safe cleanup boundary. Unchanged inputs
 keep their modification times. A successful watch build atomically replaces `--metafile`; a
 failed build preserves the previous valid graph and generated files.
 
-Load the asset before creating or revealing the component:
+Load the component module before creating or revealing the component:
 
 ```typescript
 import { WebUIElement, observable } from '@microsoft/webui-framework';
-import {
-  defineComponentAsset,
-  preloadComponentAssetStyles,
-} from '@microsoft/webui-framework/component-asset-runtime.js';
 
-const loadSettings = () => {
-  preloadComponentAssetStyles('settings-dialog');
-  return import('../../.webui/settings-dialog.webui.js')
-    .then(module => defineComponentAsset(module.default));
+const loadSettings = async () => {
+  const [client] = await Promise.all([
+    import('../../.webui/aot/components/settings-dialog.client.mjs'),
+    import('../settings-dialog/settings-dialog.js'),
+  ]);
+  client.register();
 };
 
 export class AppShell extends WebUIElement {
@@ -1161,19 +1159,19 @@ export class AppShell extends WebUIElement {
   panelSlot!: HTMLDivElement;
 
   preloadSettings(): void {
-    void loadSettings().then(asset => asset.preload()).catch(() => {});
+    void loadSettings().catch(() => {});
   }
 
   async openSettings(): Promise<void> {
     try {
-      const [asset, state] = await Promise.all([
+      const [, state] = await Promise.all([
         loadSettings(),
         fetch('/settings-dialog-data.json').then(response => {
           if (!response.ok) throw new Error(`Settings data: HTTP ${response.status}`);
           return response.json();
         }),
       ]);
-      const dialog = await asset.create();
+      const dialog = document.createElement('settings-dialog');
       (dialog as HTMLElement & { setState(value: unknown): void }).setState(state);
       this.panelSlot.replaceChildren(dialog);
       this.loadError = '';

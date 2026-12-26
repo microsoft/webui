@@ -802,22 +802,7 @@ impl StaticTemplateCache {
         let cached = self.0.get_or_init(|| {
             let mut entries = Vec::with_capacity(components.len());
             for comp in components {
-                if !comp.full_template_json.is_empty() {
-                    let parsed: Value =
-                        serde_json::from_str(comp.full_template_json).map_err(|error| {
-                            format!(
-                                "failed to parse template metadata for {}: {error}",
-                                comp.name
-                            )
-                        })?;
-                    let serialized = serde_json::to_string(&parsed).map_err(|error| {
-                        format!(
-                            "failed to serialize template metadata for {}: {error}",
-                            comp.name
-                        )
-                    })?;
-                    entries.push(serialized.into_boxed_str());
-                } else if !comp.legacy_template.is_empty() {
+                if comp.full_template_json.is_empty() && !comp.legacy_template.is_empty() {
                     let serialized =
                         serde_json::to_string(comp.legacy_template).map_err(|error| {
                             format!(
@@ -1252,10 +1237,13 @@ pub fn render_static_partial(
         build_partial_component_styles_json(meta, &needed, &client_style_inv)?;
 
     needed.sort_unstable_by_key(|(_, c)| c.name);
-    let cached_templates = if needed.is_empty() {
-        &[][..]
-    } else {
+    let has_legacy = needed
+        .iter()
+        .any(|(_, c)| c.full_template_json.is_empty() && !c.legacy_template.is_empty());
+    let cached_templates = if has_legacy {
         template_cache.get_or_init(meta.components)?
+    } else {
+        &[][..]
     };
     let mut out = String::with_capacity(1024);
     let mut sink = super::StringSink(&mut out);
@@ -1356,7 +1344,7 @@ fn emit_partial_fields_sorted_order(
     emit_partial_raw_field(sink, first, "componentStyles", f.component_styles_json)?;
     emit_partial_str_field(sink, scratch, first, "path", f.request_path)?;
     emit_partial_static_hosts_field(sink, scratch, first, f.needed)?;
-    if !f.build_id.is_empty() {
+    if !f.build_id.is_empty() || !f.style_inv_hex.is_empty() {
         emit_partial_str_field(sink, scratch, first, "styleInventory", f.style_inv_hex)?;
     }
     emit_partial_legacy_templates_field(sink, scratch, first, f.needed, f.cached_templates)
@@ -1370,6 +1358,8 @@ fn emit_partial_fields_insertion_order(
 ) -> Result<()> {
     if !f.build_id.is_empty() {
         emit_partial_str_field(sink, scratch, first, "buildId", f.build_id)?;
+    }
+    if !f.build_id.is_empty() || !f.style_inv_hex.is_empty() {
         emit_partial_str_field(sink, scratch, first, "styleInventory", f.style_inv_hex)?;
     }
     emit_partial_raw_field(sink, first, "componentStyles", f.component_styles_json)?;
@@ -1391,7 +1381,7 @@ fn emit_partial_static_hosts_field(
 ) -> Result<()> {
     if !needed
         .iter()
-        .any(|(_, c)| c.ssr_template_json.contains(r#""th":1"#))
+        .any(|(_, c)| c.full_template_json.contains(r#""th":1"#))
     {
         return Ok(());
     }
@@ -1402,7 +1392,7 @@ fn emit_partial_static_hosts_field(
     sink.write("\"staticHosts\":[")?;
     let mut first_tag = true;
     for &(_, comp) in needed {
-        if !comp.ssr_template_json.contains(r#""th":1"#) {
+        if !comp.full_template_json.contains(r#""th":1"#) {
             continue;
         }
         if !first_tag {
@@ -1421,10 +1411,7 @@ fn emit_partial_legacy_templates_field(
     needed: &[(usize, &'static StaticComponentMeta)],
     cached_templates: &[Box<str>],
 ) -> Result<()> {
-    let has_legacy = needed
-        .iter()
-        .any(|(_, c)| c.ssr_template_json.is_empty() && !c.legacy_template.is_empty());
-    if !has_legacy {
+    if cached_templates.is_empty() {
         return Ok(());
     }
     emit_partial_templates_field(sink, scratch, first, needed, cached_templates)
@@ -1717,9 +1704,7 @@ fn build_partial_component_styles_json(
                 };
                 if !already_seen {
                     resource_indices.push(res_idx);
-                    if !meta.build_id.is_empty() {
-                        set_component(&mut style_inv_bits, res.style_bit);
-                    }
+                    set_component(&mut style_inv_bits, res.style_bit);
                 }
             }
             ordered.push(res.name);

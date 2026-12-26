@@ -274,7 +274,7 @@ impl<'a> ServeRequest<'a> {
     /// Create a server request from the complete per-render configuration.
     ///
     /// Set `accept_json` when the request accepts a partial-navigation response.
-    /// `inventory_hex` is the client's `X-WebUI-Inventory` value, or an empty
+    /// `inventory_hex` is the client's `X-WebUI-Style-Inventory` value, or an empty
     /// string when the header is absent.
     #[must_use]
     #[inline]

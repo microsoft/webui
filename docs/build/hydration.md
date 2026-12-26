@@ -650,12 +650,11 @@ were not part of the initial render. Conditions arrive as data, not scripts
 to execute. Rebuild the protocol, lazy packs, and generated component assets
 with the matching compiler when upgrading the framework and delivery packages.
 
-**This policy is not an HTML sanitizer.** Treat compiled template resources and
-component asset modules as executable application code. Serve them from trusted
+**This policy is not an HTML sanitizer.** Treat compiled client template modules
+and component asset modules as executable application code. Serve them from trusted
 endpoints and never populate them from user HTML or request state.
-`registerTemplateData` is a trusted compiler-output
-registration API, and registered HTML must remain immutable. Keep untrusted data
-in normal escaped bindings.
+Compiler-generated client modules register trusted, immutable HTML templates.
+Keep untrusted data in normal escaped bindings.
 
 Raw triple-brace state HTML is **not** promoted through the compiler policy.
 Client raw-HTML updates with strings remain blocked under enforcement; a rejected

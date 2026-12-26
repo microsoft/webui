@@ -895,12 +895,12 @@ app.get('/items/:id', (req, res) => {
   const contentType = partialContentType(req.headers.accept);
 
   if (contentType) {
-    const inv = req.get('X-WebUI-Inventory') ?? '';
+    const inv = req.get('X-WebUI-Style-Inventory') ?? '';
     const partial = protocol.renderPartial(state, 'index.html', req.path, inv);
-    // Partials depend on X-WebUI-Inventory (omitting already-loaded templates),
-    // so prevent shared/browser caching or vary on both Accept and X-WebUI-Inventory.
+    // Partials depend on X-WebUI-Style-Inventory (omitting already-loaded styles),
+    // so prevent shared/browser caching or vary on both Accept and X-WebUI-Style-Inventory.
     res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+    res.setHeader('Vary', 'Accept, X-WebUI-Style-Inventory');
     res.type(contentType).send(partial);
     return;
   }
@@ -910,7 +910,7 @@ app.get('/items/:id', (req, res) => {
     requestPath: req.path,
   });
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+  res.setHeader('Vary', 'Accept, X-WebUI-Style-Inventory');
   res.type('html').send(html);
 });
 ```
@@ -923,12 +923,12 @@ const contentType = partialContentType(req.headers.accept, { streaming: true });
 if (contentType === 'application/x-ndjson') {
   res.setHeader('Content-Type', contentType);
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+  res.setHeader('Vary', 'Accept, X-WebUI-Style-Inventory');
   // Write metadata line, flush, then write deferred { states: [...] } line(s).
 } else if (contentType === 'application/json') {
   // Client accepted application/json (default jsonTransport or higher q-weight).
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Vary', 'Accept, X-WebUI-Inventory');
+  res.setHeader('Vary', 'Accept, X-WebUI-Style-Inventory');
   res.type(contentType).send(protocol.renderPartial(state, 'index.html', req.path, inv));
 }
 ```

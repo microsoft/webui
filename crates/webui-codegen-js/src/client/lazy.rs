@@ -181,6 +181,7 @@ pub(crate) fn emit_lazy_files(
     meta_js.push_str("export const lazyMeta={\n");
 
     let region_decl = emit_lazy_region_declaration(ctx.runtime_spec);
+    let mut entry_meta_records: Vec<(&str, String, Vec<String>)> = Vec::new();
 
     for (&region_id, &frag) in &ordered {
         let meta = parse_meta::parse_component_meta(region_id, &frag.template_json)?;
@@ -324,14 +325,18 @@ pub(crate) fn emit_lazy_files(
             push_js_string(&mut loader_js, region_id);
             let _ = writeln!(loader_js, ":()=>import(\"./lazy/{slug}.client.mjs\"),");
             let hrefs = collect_region_link_hrefs(region_id, &comp_deps, ctx);
-            emit_lazy_meta_entry(
-                &mut meta_js,
-                region_id,
-                owner_tag,
-                trigger_map.get(region_id),
-                &hrefs,
-            );
+            entry_meta_records.push((region_id, owner_tag.to_owned(), hrefs));
         }
+    }
+
+    for (region_id, owner_tag, hrefs) in &entry_meta_records {
+        emit_lazy_meta_entry(
+            &mut meta_js,
+            region_id,
+            owner_tag,
+            trigger_map.get(*region_id),
+            hrefs,
+        );
     }
 
     meta_js.push_str("};\n");

@@ -26,6 +26,7 @@ export interface LazyAotEngine {
   readonly d: () => boolean;
   readonly r: (styles: ComponentStyles) => void;
   readonly j: (host: AotHost) => void;
+  readonly u: (anchor: Comment, rk: boolean, dk: string | undefined, fl: boolean | undefined) => void;
   readonly c: (anchor: Comment, clearSsr?: boolean) => void;
   readonly h: (
     host: AotHost,
@@ -34,7 +35,6 @@ export interface LazyAotEngine {
     anchor: Comment,
     endMarker: Comment | null,
     id: string,
-    scope: AotScope | undefined,
     mount: (block: AotBlockSpec, end: Comment | null, rk: boolean, cas: number, dk: string | undefined, fl: boolean | undefined) => void,
   ) => void;
   readonly t: (
@@ -43,7 +43,6 @@ export interface LazyAotEngine {
     idx: number,
     anchor: Comment,
     id: string,
-    scope: AotScope | undefined,
     rk: boolean,
     cas: number,
     dk: string | undefined,

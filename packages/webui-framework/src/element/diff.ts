@@ -536,7 +536,7 @@ export function _hc(
         const resolved = lazyAotEngine?.g(spec);
         if (!resolved) {
           lazyAotEngine?.h(
-            host, owner, idx, anchor, endMarker, spec, scope,
+            host, owner, idx, anchor, endMarker, spec,
             (b, e, rk, cas, dk, fl) => mountLazyBranch(host, owner, idx, anchor, scope, b, e, rk, cas, dk, fl),
           );
           return;
@@ -593,7 +593,7 @@ function runCondStep(
       && typeof spec === 'string'
     ) {
       if (lazyAotEngine?.t(
-        host, owner, idx, anchor, spec, owner.s, requireKnown, cascade, descendKey, full,
+        host, owner, idx, anchor, spec, requireKnown, cascade, descendKey, full,
         (b, e, rk, cas, dk, fl) => mountLazyBranch(host, owner, idx, anchor, owner.s, b, e, rk, cas, dk, fl),
       )) return;
       const resolved = lazyAotEngine?.g(spec);
@@ -712,6 +712,7 @@ function runViewPatch(
 export function _dc(host: AotHost, owner: AotView, idx: number, k: string, rk: boolean, fl?: boolean): void {
   const slot = owner.cd[idx];
   if (slot && (slot as AotView).up) runViewPatch(host, slot as AotView, (slot as AotView).s, k, rk, fl);
+  else if (slot) lazyAotEngine?.u(slot as Comment, rk, k, fl);
 }
 
 export function _dr(host: AotHost, owner: AotView, idx: number, k: string, rk: boolean, fl?: boolean): void {

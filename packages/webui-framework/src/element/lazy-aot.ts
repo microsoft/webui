@@ -44,43 +44,50 @@ const TRIGGER_INTENT = 1;
 const TRIGGER_IDLE = 2;
 const TRIGGER_EAGER = 3;
 
-const blocks = new Map<string, AotBlockSpec>();
-const loaders = new Map<string, () => Promise<{ register(): void }>>();
-const metas = new Map<string, AotLazyRegionMeta>();
-const scripts = new Map<string, readonly (() => Promise<unknown>)[]>();
-const scriptRuns = new Map<string, Promise<void>>();
-const pendingMap = new Map<string, Promise<AotBlockSpec | undefined>>();
-const terminalErrors = new Map<string, LazyErrorRecord>();
-const regionUrls = new Map<string, string>();
-const retryCount = new Map<string, number>();
-const priorities = new Map<string, LazyPriority>();
-const deferredStyles = new Map<string, ComponentStyles[]>();
-let activeId: string | undefined;
+interface RegionRec {
+  b?: AotBlockSpec;
+  l?: () => Promise<{ register(): void }>;
+  m?: AotLazyRegionMeta;
+  s?: readonly (() => Promise<unknown>)[];
+  sr?: Promise<void>;
+  p?: Promise<AotBlockSpec | undefined>;
+  e?: LazyErrorRecord;
+  u?: string;
+  r: number;
+  pr?: LazyPriority;
+  d?: ComponentStyles[];
+  a?: boolean;
+}
+
+const regions = new Map<string, RegionRec>();
+function reg(id: string): RegionRec {
+  let r = regions.get(id);
+  if (!r) regions.set(id, r = { r: 0 });
+  return r;
+}
+
+let activeRec: RegionRec | undefined;
 let deferLinks = false;
 
 function recordDeferred(styles: ComponentStyles): void {
-  if (!activeId || !deferLinks) return;
-  let list = deferredStyles.get(activeId);
-  if (!list) deferredStyles.set(activeId, list = []);
-  list.push(styles);
+  if (!activeRec || !deferLinks) return;
+  (activeRec.d ??= []).push(styles);
 }
 
-function flushDeferred(id: string): void {
-  const list = deferredStyles.get(id);
+function flushDeferred(rec: RegionRec): void {
+  const list = rec.d;
   if (!list || !lazyStylesSink) return;
-  deferredStyles.delete(id);
+  rec.d = undefined;
   for (let i = 0; i < list.length; i++) lazyStylesSink(list[i], false);
 }
 
 const intentByOwner = new Map<string, Set<string>>();
-const armed = new Set<string>();
 const watchedHosts = new WeakSet<Element>();
 let docIntent = false;
 let installed = false;
 
 function registerBox(box: AotHtmlBox): void {
-  if (!Object.isFrozen(box)) Object.freeze(box);
-  registerTrustedTemplateBlock(box as unknown as TemplateBlockMeta);
+  registerTrustedTemplateBlock(Object.freeze(box) as unknown as TemplateBlockMeta);
 }
 
 interface PendingLazySlot {
@@ -135,17 +142,6 @@ function joinHydratedLazyMount(host: AotHost): void {
   }
 }
 
-function clearSsrRange(start: Comment, end: Comment | null): void {
-  const parent = start.parentNode;
-  if (!parent) return;
-  for (let cur: Node | null = start.nextSibling; cur && cur !== end; ) {
-    const next = cur.nextSibling;
-    parent.removeChild(cur);
-    cur = next;
-  }
-  if (end?.parentNode === parent) parent.removeChild(end);
-}
-
 function cancelLazySlot(anchor: Comment, clearSsr = false): void {
   const pending = lazySlots?.get(anchor);
   if (!pending) return;
@@ -158,7 +154,8 @@ function cancelLazySlot(anchor: Comment, clearSsr = false): void {
     pending.task = undefined;
   }
   if (clearSsr && pending.end) {
-    clearSsrRange(anchor, pending.end);
+    while (anchor.nextSibling && anchor.nextSibling !== pending.end) anchor.nextSibling.remove();
+    pending.end.remove();
     pending.end = null;
   }
   if (pending.transient !== false) lazySlots!.delete(anchor);
@@ -183,9 +180,7 @@ function reportLazyError(host: AotHost, state: PendingLazySlot, raw: unknown, ta
   }));
   if (allowed && !state.reported) {
     state.reported = true;
-    const report = (globalThis as { reportError?: (e: unknown) => void }).reportError;
-    if (typeof report === 'function') report(rec.error);
-    else console.error(rec.error);
+    (globalThis.reportError ?? console.error)(rec.error);
   }
   if (task) finishRenderTask(task, { value: rec.error });
 }
@@ -204,10 +199,14 @@ function runLazyActivation(
   queueRenderTask(task);
   if (state.end) (hydratingTasks ??= new Map()).set(task, { host, start: anchor, end: state.end });
 
-  const abortIfStale = (): boolean => {
-    if (state.gen === gen && state.want && owner.cd[idx] === anchor && anchor.parentNode) return false;
+  const clearTask = (): void => {
     hydratingTasks?.delete(task);
     if (state.task === task) state.task = undefined;
+  };
+
+  const abortIfStale = (): boolean => {
+    if (state.gen === gen && state.want && owner.cd[idx] === anchor && anchor.parentNode) return false;
+    clearTask();
     cancelRenderTask(task);
     return true;
   };
@@ -231,19 +230,19 @@ function runLazyActivation(
       mount(block, state.end, state.rk, state.cas, state.dk, state.fl);
       if (block.lz) armBlockLazyTriggers(host, block.lz);
     } catch (err) {
-      if (state.task === task) state.task = undefined;
+      clearTask();
       finishRenderTask(task, { value: err });
       throw err;
     } finally {
       leaveRenderTask(prev);
     }
-    if (state.task === task) state.task = undefined;
+    clearTask();
     finishRenderTask(task);
   };
 
   loadLazyBlock(state.id, 'high').then((block) => {
     if (abortIfStale()) return;
-    if (!block) return failAct(new Error(`Lazy region "${state.id}" failed to register`));
+    if (!block) return failAct(new Error(`Missing lazy region: ${state.id}`));
     const styleReady = componentStyleRuntime?.lz?.(state.id, styleTargetFor(host), host);
     if (styleReady && typeof (styleReady as PromiseLike<unknown>).then === 'function') {
       (styleReady as Promise<void>).then(() => commit(block), failAct);
@@ -253,6 +252,17 @@ function runLazyActivation(
   }, failAct);
 }
 
+function mkSlot(
+  id: string,
+  end: Comment | null,
+  rk: boolean,
+  cas: number,
+  dk: string | undefined,
+  fl: boolean | undefined,
+): PendingLazySlot {
+  return { id, want: true, loading: true, end, rk, cas, dk, fl, gen: 0 };
+}
+
 function hydrateLazySlotEntry(
   host: AotHost,
   owner: AotView,
@@ -260,16 +270,24 @@ function hydrateLazySlotEntry(
   anchor: Comment,
   endMarker: Comment | null,
   id: string,
-  _scope: AotScope | undefined,
   mount: LazyMountCb,
 ): void {
-  const state: PendingLazySlot = {
-    id, want: true, loading: true, end: endMarker,
-    rk: false, cas: 0, dk: void 0, fl: void 0, gen: 0,
-  };
+  const state = mkSlot(id, endMarker, false, 0, void 0, void 0);
   (lazySlots ??= new WeakMap()).set(anchor, state);
   owner.cd[idx] = anchor;
   runLazyActivation(host, owner, idx, anchor, state, mount);
+}
+
+function noteDirty(state: PendingLazySlot, rk: boolean, cas: number, dk: string | undefined, fl: boolean | undefined): void {
+  state.rk ||= rk;
+  state.fl ||= fl;
+  if (cas || (dk !== undefined && state.dk !== undefined && state.dk !== dk)) state.cas = 1;
+  else if (dk !== undefined) state.dk = dk;
+}
+
+function dirtyLazySlot(anchor: Comment, rk: boolean, dk: string | undefined, fl: boolean | undefined): void {
+  const state = lazySlots?.get(anchor);
+  if (state) noteDirty(state, rk, 0, dk, fl);
 }
 
 function toggleLazySlotEntry(
@@ -278,7 +296,6 @@ function toggleLazySlotEntry(
   idx: number,
   anchor: Comment,
   id: string,
-  _scope: AotScope | undefined,
   rk: boolean,
   cas: number,
   dk: string | undefined,
@@ -286,27 +303,27 @@ function toggleLazySlotEntry(
   mount: LazyMountCb,
 ): boolean {
   let state = lazySlots?.get(anchor);
+  const rec = regions.get(id);
   if (state?.failed) {
     if (state.transient === false && !state.want) {
       state.want = true;
-      const terminal = terminalErrors.get(id);
-      if (terminal) {
+      if (rec?.e) {
         const task: RenderTask = { element: host };
         queueRenderTask(task);
-        queueMicrotask(() => finishRenderTask(task, { value: terminal.error }));
+        queueMicrotask(() => finishRenderTask(task, { value: rec.e!.error }));
       }
     }
     return true;
   }
-  const resolved = blocks.get(id);
+  const resolved = rec?.b;
   if (!resolved || componentStyleRuntime?.lz) {
     if (state) {
-      state.want = true; state.rk = rk;
-      state.cas ||= cas; state.dk = dk; state.fl ||= fl;
+      state.want = true;
+      noteDirty(state, rk, cas, dk, fl);
       if (state.loading) return true;
       state.loading = true;
     } else {
-      state = { id, want: true, loading: true, end: null, rk, cas, dk, fl, gen: 0 };
+      state = mkSlot(id, null, rk, cas, dk, fl);
       (lazySlots ??= new WeakMap()).set(anchor, state);
     }
     runLazyActivation(host, owner, idx, anchor, state, mount);
@@ -314,7 +331,8 @@ function toggleLazySlotEntry(
   }
   if (state) {
     lazySlots!.delete(anchor);
-    mount(resolved, state.end, rk, state.cas || cas, dk, state.fl || fl);
+    noteDirty(state, rk, cas, dk, fl);
+    mount(resolved, state.end, state.rk, state.cas, state.dk, state.fl);
     if (resolved.lz) armBlockLazyTriggers(host, resolved.lz);
     return true;
   }
@@ -332,6 +350,7 @@ function ensureLazyEngine(): void {
     d: () => deferLinks,
     r: recordDeferred,
     j: joinHydratedLazyMount,
+    u: dirtyLazySlot,
     c: cancelLazySlot,
     h: hydrateLazySlotEntry,
     t: toggleLazySlotEntry,
@@ -348,12 +367,13 @@ export function _rlz(
   ensureLazyEngine();
   registerBox(block.h);
   if (boxes) for (let i = 0; i < boxes.length; i++) registerBox(boxes[i]);
+  const r = reg(id);
   if (componentStyles && lazyStylesSink) {
-    const low = deferLinks || priorities.get(id) === 'low';
+    const low = deferLinks || r.pr === 'low';
     if (low) recordDeferred(componentStyles);
     lazyStylesSink(componentStyles, low);
   }
-  blocks.set(id, block);
+  r.b = block;
 }
 
 /** Register bundler-splittable dynamic `import()` loaders and optional trigger/style metadata for `<if lazy>` regions. */
@@ -363,8 +383,8 @@ export function _rll(
 ): void {
   ensureLazyEngine();
   requestLazyComponentStyles();
-  for (const id of Object.keys(map)) loaders.set(id, map[id]);
-  if (meta) for (const id of Object.keys(meta)) metas.set(id, meta[id]);
+  for (const id in map) reg(id).l = map[id];
+  if (meta) for (const id in meta) reg(id).m = meta[id];
 }
 
 /** Register per-region deferred script loaders executed in parallel on activation (or after `load` on low-priority prefetch). */
@@ -372,12 +392,12 @@ export function _rls(
   map: Readonly<Record<string, readonly (() => Promise<unknown>)[]>>,
 ): void {
   ensureLazyEngine();
-  for (const id of Object.keys(map)) scripts.set(id, map[id]);
+  for (const id in map) reg(id).s = map[id];
 }
 
 /** Synchronously look up an already-registered `<if lazy>` block descriptor. */
 export function _glz(id: string): AotBlockSpec | undefined {
-  return blocks.get(id);
+  return regions.get(id)?.b;
 }
 
 function afterLoad(cb: () => void): void {
@@ -385,26 +405,26 @@ function afterLoad(cb: () => void): void {
   else window.addEventListener('load', () => cb(), { once: true });
 }
 
-function preloadStylesFor(id: string, priority: LazyPriority): void {
-  const hrefs = metas.get(id)?.s;
+function preloadStylesFor(r: RegionRec, priority: LazyPriority): void {
+  const hrefs = r.m?.s;
   if (!hrefs?.length || typeof window > 'u') return;
   const run = (): void => { window.__webuiPreloadStyles?.(hrefs, priority); };
-  if (priority === 'low' && typeof document < 'u' && document.readyState !== 'complete') afterLoad(run);
+  if (priority === 'low') afterLoad(run);
   else run();
 }
 
-function runRegionScripts(id: string, priority: LazyPriority): Promise<void> {
-  const existing = scriptRuns.get(id);
-  if (existing) return existing;
-  const list = scripts.get(id);
+function runRegionScripts(r: RegionRec, priority: LazyPriority): Promise<void> {
+  if (r.sr) return r.sr;
+  const list = r.s;
   if (!list?.length) return Promise.resolve();
   const start = (): Promise<void> => {
+    if (r.sr) return r.sr;
     const run = Promise.all(list.map((fn) => fn())).then(() => undefined);
-    scriptRuns.set(id, run);
-    run.catch(() => { if (scriptRuns.get(id) === run) scriptRuns.delete(id); });
+    r.sr = run;
+    run.catch(() => { if (r.sr === run) r.sr = undefined; });
     return run;
   };
-  if (priority === 'low' && typeof document < 'u' && document.readyState !== 'complete') {
+  if (priority === 'low') {
     afterLoad(() => { void start().catch(() => {}); });
     return Promise.resolve();
   }
@@ -412,12 +432,18 @@ function runRegionScripts(id: string, priority: LazyPriority): Promise<void> {
 }
 
 function stripRetry(url: string): string {
-  const q = url.indexOf('?webui-retry=');
-  return q >= 0 ? url.slice(0, q) : url;
+  const i = url.indexOf('webui-retry=');
+  return i > 0 ? url.slice(0, i - 1) : url;
 }
 
-function classifyFailure(id: string, error: unknown, beforeCount: number): LazyErrorRecord {
-  let url = regionUrls.get(id);
+function resEntries(): Array<PerformanceResourceTiming & { responseStatus?: number }> {
+  return typeof performance < 'u' && performance.getEntriesByType
+    ? (performance.getEntriesByType('resource') as Array<PerformanceResourceTiming & { responseStatus?: number }>)
+    : [];
+}
+
+function classifyFailure(r: RegionRec, error: unknown, beforeCount: number): LazyErrorRecord {
+  let url = r.u;
   if (!url) {
     const msg = error instanceof Error ? error.message : String(error);
     let sidx = msg.indexOf('http://');
@@ -432,150 +458,139 @@ function classifyFailure(id: string, error: unknown, beforeCount: number): LazyE
     }
   }
   let status = 0;
-  if (typeof performance < 'u' && performance.getEntriesByType) {
-    const entries = performance.getEntriesByType('resource') as Array<PerformanceResourceTiming & { responseStatus?: number }>;
-    for (let i = entries.length - 1; i >= beforeCount; i--) {
-      const entry = entries[i];
-      if (entry.initiatorType === 'script' || entry.name.includes('.client')) {
-        if (!url) url = stripRetry(entry.name);
-        if (typeof entry.responseStatus === 'number' && entry.responseStatus >= 400) {
-          url = stripRetry(entry.name);
-          status = entry.responseStatus;
-          break;
-        }
+  const entries = resEntries();
+  for (let i = entries.length - 1; i >= beforeCount; i--) {
+    const entry = entries[i];
+    if (entry.initiatorType === 'script' || entry.name.includes('.client')) {
+      const clean = stripRetry(entry.name);
+      if (!url) url = clean;
+      if (typeof entry.responseStatus === 'number' && entry.responseStatus >= 400) {
+        url = clean;
+        status = entry.responseStatus;
+        break;
       }
     }
   }
-  if (url) regionUrls.set(id, url);
+  if (url) r.u = url;
   return { error, transient: !(error instanceof SyntaxError || status === 404 || status === 410), url };
 }
 
-function promoteHigh(id: string): void {
-  priorities.set(id, 'high');
-  flushDeferred(id);
-  preloadStylesFor(id, 'high');
+function promoteHigh(r: RegionRec): void {
+  r.pr = 'high';
+  flushDeferred(r);
+  preloadStylesFor(r, 'high');
 }
 
 function loadLazyBlock(
   id: string,
   priority: LazyPriority = 'high',
 ): Promise<AotBlockSpec | undefined> {
+  const r = regions.get(id);
+  if (!r) return Promise.resolve(undefined);
   const high = priority === 'high';
-  const ready = blocks.get(id);
-  if (ready) {
-    if (!high) return Promise.resolve(ready);
-    promoteHigh(id);
-    return runRegionScripts(id, 'high').then(() => ready);
+  if (r.b) {
+    if (!high) return Promise.resolve(r.b);
+    promoteHigh(r);
+    return runRegionScripts(r, 'high').then(() => r.b);
   }
-  const terminal = terminalErrors.get(id);
-  if (terminal) return Promise.reject(terminal);
+  if (r.e) return Promise.reject(r.e);
 
-  if (high) promoteHigh(id);
-  else if (!priorities.has(id)) {
-    priorities.set(id, 'low');
-    preloadStylesFor(id, 'low');
+  if (high) promoteHigh(r);
+  else if (!r.pr) {
+    r.pr = 'low';
+    preloadStylesFor(r, 'low');
   }
 
-  const inflight = pendingMap.get(id);
-  if (inflight) {
-    return high ? Promise.all([inflight, runRegionScripts(id, 'high')]).then(([b]) => b) : inflight;
+  if (r.p) {
+    return high ? Promise.all([r.p, runRegionScripts(r, 'high')]).then(([b]) => b) : r.p;
   }
 
-  const loader = loaders.get(id);
-  if (!loader) return Promise.resolve(undefined);
+  if (!r.l) return Promise.resolve(undefined);
+  const loader = r.l;
 
-  const beforeCount = typeof performance < 'u' && performance.getEntriesByType
-    ? performance.getEntriesByType('resource').length
-    : 0;
-  const scriptWork = runRegionScripts(id, priority);
-  const attempt = retryCount.get(id) ?? 0;
-  const retryUrl = attempt > 0 ? regionUrls.get(id) : undefined;
+  const beforeCount = resEntries().length;
+  const scriptWork = runRegionScripts(r, priority);
+  const attempt = r.r;
+  const retryUrl = attempt > 0 ? r.u : undefined;
 
   const pending = Promise.resolve()
     .then(() => (retryUrl
-      ? (import(/* @vite-ignore */ `${retryUrl}?webui-retry=${attempt}`) as Promise<{ register(): void }>)
+      ? (import(/* @vite-ignore */ `${retryUrl}${retryUrl.includes('?') ? '&' : '?'}webui-retry=${attempt}`) as Promise<{ register(): void }>)
       : loader()))
     .then((mod) => {
-      const prevId = activeId;
+      const prevRec = activeRec;
       const prevDefer = deferLinks;
-      activeId = id;
-      deferLinks = priorities.get(id) === 'low';
-      try { mod?.register(); } finally { activeId = prevId; deferLinks = prevDefer; }
-      const isHigh = priorities.get(id) === 'high';
-      if (isHigh) flushDeferred(id);
-      const block = blocks.get(id);
-      return isHigh ? scriptWork.then(() => block) : block;
+      activeRec = r;
+      deferLinks = r.pr === 'low';
+      try { mod?.register(); } finally { activeRec = prevRec; deferLinks = prevDefer; }
+      const isHigh = r.pr === 'high';
+      if (isHigh) flushDeferred(r);
+      return isHigh ? scriptWork.then(() => r.b) : r.b;
     })
     .catch((err) => {
-      const rec = classifyFailure(id, err, beforeCount);
-      if (!rec.transient) terminalErrors.set(id, rec);
-      else retryCount.set(id, attempt + 1);
+      const rec = classifyFailure(r, err, beforeCount);
+      if (!rec.transient) r.e = rec;
+      else r.r = attempt + 1;
       throw rec;
     })
-    .finally(() => { pendingMap.delete(id); });
+    .finally(() => { r.p = undefined; });
 
-  pendingMap.set(id, pending);
+  r.p = pending;
   return pending;
 }
 
 function prefetchRegion(id: string): void {
-  if (blocks.has(id) || pendingMap.has(id) || terminalErrors.has(id) || !loaders.has(id)) return;
+  const r = regions.get(id);
+  if (!r || r.b || r.p || r.e || !r.l) return;
   void loadLazyBlock(id, 'low').catch(() => {});
 }
 
 function prefetchRegions(ownerTag: string, path?: string): void {
-  for (const [id, meta] of metas) {
-    if (meta.o === ownerTag && (path === undefined || meta.p?.includes(path))) prefetchRegion(id);
+  for (const [id, r] of regions) {
+    if (r.m?.o === ownerTag && (path === undefined || r.m.p?.includes(path))) prefetchRegion(id);
   }
 }
 
 function onIntentEvent(ev: Event): void {
   if (!intentByOwner.size) return;
   const path = ev.composedPath?.();
-  if (path?.length) {
-    for (let i = 0; i < path.length; i++) {
-      const node = path[i];
-      if (node instanceof Element) {
-        const set = intentByOwner.get(node.localName);
-        if (set) for (const id of set) prefetchRegion(id);
-      }
-    }
-    return;
-  }
-  for (let cur: Node | null = ev.target instanceof Node ? ev.target : null; cur; ) {
-    if (cur.nodeType === 1) {
-      const set = intentByOwner.get((cur as Element).localName);
+  if (!path) return;
+  for (let i = 0; i < path.length; i++) {
+    const node = path[i];
+    if (node instanceof Element) {
+      const set = intentByOwner.get(node.localName);
       if (set) for (const id of set) prefetchRegion(id);
     }
-    cur = cur.parentNode ?? (cur.nodeType === 11 ? (cur as ShadowRoot).host ?? null : null);
   }
 }
 
 const INTENT_OPTS: AddEventListenerOptions = { capture: true, passive: true };
 
+function listenIntent(target: EventTarget, types: readonly string[]): void {
+  for (let i = 0; i < types.length; i++) target.addEventListener(types[i], onIntentEvent, INTENT_OPTS);
+}
+
 function ensureDocIntentListeners(): void {
   if (docIntent || typeof document > 'u') return;
   docIntent = true;
-  for (const t of ['pointerover', 'focusin', 'touchstart', 'pointerdown']) {
-    document.addEventListener(t, onIntentEvent, INTENT_OPTS);
-  }
+  listenIntent(document, ['pointerover', 'focusin', 'touchstart', 'pointerdown']);
 }
 
 function watchLazyHost(host: Element): void {
-  if (!loaders.size || watchedHosts.has(host) || !host.shadowRoot) return;
+  if (!regions.size || watchedHosts.has(host) || !host.shadowRoot) return;
   watchedHosts.add(host);
-  host.shadowRoot.addEventListener('pointerover', onIntentEvent, INTENT_OPTS);
-  host.shadowRoot.addEventListener('focusin', onIntentEvent, INTENT_OPTS);
+  listenIntent(host.shadowRoot, ['pointerover', 'focusin']);
 }
 
 function armBlockLazyTriggers(host: Element, regionIds?: readonly string[]): void {
   if (!regionIds?.length) return;
   for (let i = 0; i < regionIds.length; i++) {
     const id = regionIds[i];
-    if (armed.has(id) || blocks.has(id)) continue;
-    const meta = metas.get(id);
-    if (!meta) continue;
-    armed.add(id);
+    const r = regions.get(id);
+    if (!r || r.a || r.b || !r.m) continue;
+    r.a = true;
+    const meta = r.m;
+    const run = (): void => prefetchRegion(id);
     if (meta.t === TRIGGER_INTENT) {
       let set = intentByOwner.get(meta.o);
       if (!set) intentByOwner.set(meta.o, set = new Set());
@@ -584,18 +599,18 @@ function armBlockLazyTriggers(host: Element, regionIds?: readonly string[]): voi
       let active: Element | null = typeof document < 'u' ? document.activeElement : null;
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
       if (active && (active === host || host.contains(active) || host.shadowRoot?.contains(active))) {
-        afterLoad(() => prefetchRegion(id));
+        afterLoad(run);
       }
     } else if (meta.t === TRIGGER_IDLE) {
       if (!(typeof navigator < 'u' && (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData)) {
         afterLoad(() => {
           const ric = (globalThis as { requestIdleCallback?: (cb: () => void) => unknown }).requestIdleCallback;
-          if (ric) ric(() => prefetchRegion(id));
-          else setTimeout(() => prefetchRegion(id), 0);
+          if (ric) ric(run);
+          else setTimeout(run, 0);
         });
       }
     } else if (meta.t === TRIGGER_EAGER) {
-      setTimeout(() => prefetchRegion(id), 0);
+      setTimeout(run, 0);
     }
   }
 }

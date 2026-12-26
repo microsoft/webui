@@ -202,7 +202,7 @@ for (const terminal of ['eof', 'abort', 'error'] as const) {
           }
         }
         const accept = headers.get('accept') ?? '';
-        requests.push({ path, accept, inventory: headers.get('x-webui-inventory') ?? '' });
+        requests.push({ path, accept, inventory: headers.get('x-webui-style-inventory') ?? '' });
         const streamingItem = path === '/items/1' && accept.includes('application/x-ndjson');
         const upstreamHeaders = new Headers(headers);
         if (streamingItem) upstreamHeaders.set('accept', 'application/json');

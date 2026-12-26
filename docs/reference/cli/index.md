@@ -641,32 +641,27 @@ Configure content hashing and long-lived JavaScript caching in the application
 bundler. Link-mode CSS
 continues to use `--asset-file-name-template`.
 
-Load an asset before creating the component:
+Load the component module before creating the component:
 
 ```typescript
-import {
-  defineComponentAsset,
-  preloadComponentAssetStyles,
-} from '@microsoft/webui-framework/component-asset-runtime.js';
-
-const loadMailThread = () => {
-  preloadComponentAssetStyles('mail-thread');
-  return import('../.webui/mail-thread.webui.js')
-    .then(module => defineComponentAsset(module.default));
+const loadMailThread = async () => {
+  const [client] = await Promise.all([
+    import('../.webui/aot/components/mail-thread.client.mjs'),
+    import('./mail-thread/mail-thread.js'),
+  ]);
+  client.register();
 };
 
-void loadMailThread().then(asset => asset.preload()).catch(() => {});
-panelSlot.replaceChildren(await (await loadMailThread()).create());
+void loadMailThread().catch(() => {});
+await loadMailThread();
+panelSlot.replaceChildren(document.createElement('mail-thread'));
 ```
 
 Keep the lazy component tag out of SSR-reachable templates unless it should be
 eligible for initial SSR. Use a mount element or another non-HTML trigger, then
-create the custom element with the generated root's `create()`. The application must
+create the custom element after registering the generated module. The application must
 load its normal entry bundle before component assets because entry-reachable
-dependencies are external prerequisites. For Shadow builds, the compiler
-records final Link stylesheet hrefs in the protocol so
-`preloadComponentAssetStyles(root)` can start CSS without exposing
-content-hashed stylesheet names. Light builds emit those hrefs as document
+dependencies are external prerequisites. Light builds emit document
 stylesheets with the entry because their CSS is globally scoped.
 
 **Comment handling:**
