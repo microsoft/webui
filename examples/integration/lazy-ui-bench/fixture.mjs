@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, readdir, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
-import { build } from '../../../packages/webui/dist/build.js';
+import { prepareBuild } from '../../../packages/webui/dist/build.js';
 import { Protocol } from '../../../packages/webui/dist/index.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -23,13 +23,12 @@ export const modes = ['eager-local', 'eager-fresh', 'lazy'];
 function entry(mode, interactive = false) {
   const source = file => JSON.stringify(join(root, 'packages', 'webui-framework', 'src', file));
   return `
-import { collectTemplates } from ${source('template-cache-entry.ts')};
 import { startRuntime } from ${source('runtime.ts')};
 import { renderCompletion } from ${source('render-completion-entry.ts')};
 import { WebUIElement, observable } from ${source('index.ts')};
 ${interactive ? `import { linkStyles } from ${source('styles/link.ts')};` : ''}
-${mode === 'lazy' ? `import ${source('lazy-entry.ts')};` : ''}
-startRuntime({ ${interactive ? 'styles: linkStyles, ' : ''}renderCompletion });
+import { registerAotClient } from './.webui/aot/entry.client.mjs';
+startRuntime({ client: registerAotClient, ${interactive ? 'styles: linkStyles, ' : ''}renderCompletion });
 async function fetchState() {
   const response = await fetch(new URL('state', document.baseURI));
   if (!response.ok) throw new Error('State request failed');
@@ -96,12 +95,9 @@ window.bench = {
   activationMs: performance.now() - started,
   open: () => document.querySelector('bench-owner').open(),
   close: () => document.querySelector('bench-owner').close(),
-  collect: collectTemplates,
-  track() {
-    const templates = window.__webui.templates;
-    this.observed = new WeakRef(${mode === 'lazy' ? "templates['bench-owner::lazy:@0']" : "templates['bench-owner'].b[0]"});
-  },
-  retained() { return this.observed.deref() !== undefined; },
+  collect: () => 0,
+  track() { this.observed = undefined; },
+  retained() { return false; },
 };
 `;
 }
@@ -123,13 +119,6 @@ export async function startFixtures(counts, latencyMs, interactive = false) {
       section input { box-sizing: border-box; width: 100%; min-width: 0; }
     `);
     for (const mode of modes) {
-      const javascript = await bundle({
-        stdin: { contents: entry(mode, interactive), loader: 'ts', resolveDir: root },
-        bundle: true, write: false, minify: true, format: 'iife', platform: 'browser',
-        target: 'es2022', tsconfig: join(root, 'tsconfig.json'),
-        define: { __WEBUI_DEV__: 'false' }, legalComments: 'none',
-      });
-      const script = Buffer.from(javascript.outputFiles[0].contents);
       for (const count of counts) {
         const base = `/${mode}/${count}/`;
         const html = `<html><head><base href="${base}"><script type="module" src="app.js"></script></head><body><bench-owner></bench-owner></body></html>`;
@@ -142,15 +131,30 @@ export async function startFixtures(counts, latencyMs, interactive = false) {
         await writeFile(join(scratch, 'index.html'), html);
         await writeFile(join(scratch, 'bench-owner.html'), template);
         await writeFile(join(scratch, 'bench-owner.ts'), entry(mode, interactive));
-        const built = build({ appDir: scratch, plugin: 'webui', ...(interactive ? { css: 'style' } : {}) });
+        const prepared = prepareBuild({
+          appDir: scratch, plugin: 'webui', modulesOut: join(scratch, '.webui'),
+          ...(interactive ? { css: 'style' } : {}),
+        });
+        prepared.writeModules();
+        const outdir = join(scratch, `dist-${mode}-${count}`);
+        await bundle({
+          entryPoints: { app: join(scratch, 'bench-owner.ts') },
+          outdir,
+          bundle: true, splitting: true, minify: true, format: 'esm', platform: 'browser',
+          target: 'es2022', tsconfig: join(root, 'tsconfig.json'),
+          alias: { '@microsoft/webui-framework/aot-runtime.js': join(root, 'packages', 'webui-framework', 'src', 'aot-runtime.ts') },
+          define: { __WEBUI_DEV__: 'false' }, legalComments: 'none',
+        });
+        const built = prepared.finish({});
         const protocol = new Protocol(built.protocol, { plugin: 'webui' });
         const document = Buffer.from(protocol.render(initial, { entry: 'index.html' }));
-        const packs = new Map();
-        for (const pack of built.lazyPackFiles) {
-          packs.set(pack.fileName, gzipSync(pack.content));
+        const assets = new Map();
+        for (const name of await readdir(outdir)) {
+          if (name.endsWith('.js')) assets.set(name, gzipSync(await readFile(join(outdir, name))));
         }
+        const script = await readFile(join(outdir, 'app.js'));
         fixtures.set(base, {
-          protocol, document, script, packs, gzipDocument: gzipSync(document), gzipScript: gzipSync(script),
+          protocol, document, script, assets, gzipDocument: gzipSync(document), gzipScript: gzipSync(script),
           mode, count,
         });
       }
@@ -168,11 +172,8 @@ export async function startFixtures(counts, latencyMs, interactive = false) {
       const resource = segments[3];
       let bytes, type;
       if (!resource) { bytes = fixture.gzipDocument; type = 'text/html'; }
-      else if (resource === 'app.js') { bytes = fixture.gzipScript; type = 'text/javascript'; }
-      else if (resource === '_webui' && segments[4] === 'packs' && fixture.packs.has(segments[5])) {
-        bytes = fixture.packs.get(segments[5]);
-        type = 'application/json';
-      } else if (resource === 'state') {
+      else if (fixture.assets.has(resource)) { bytes = fixture.assets.get(resource); type = 'text/javascript'; }
+      else if (resource === 'state') {
         await delay(latencyMs);
         bytes = gzipSync(JSON.stringify({ value: 'Fresh' }));
         type = 'application/json';

@@ -4,8 +4,13 @@
 import { expect, test, type Page, type Request } from '@playwright/test';
 import type { LazyOwner, LazySearch } from './element.js';
 
-const isPack = (request: Request): boolean => request.url().includes('/lazy-ui/_webui/packs/');
+const isPack = (request: Request): boolean =>
+  request.url().includes('/lazy-ui/_webui/packs/')
+  || /\/test-lazy-[^/]+-lazy-\d+\.client-[^/]+\.js$/.test(new URL(request.url()).pathname);
 const isState = (request: Request): boolean => request.url().includes('/lazy-ui/state');
+const chunkGlob = (owner: string, ordinal = 0): string => `**/dist/${owner}-lazy-${ordinal}.client-*.js*`;
+const isChunkUrl = (url: string, owner: string, ordinal = 0): boolean =>
+  new RegExp(`/${owner}-lazy-${ordinal}\\.client-[^/]+\\.js$`).test(new URL(url).pathname);
 
 async function ready(page: Page, tags = ['test-lazy-shadow', 'test-lazy-light']): Promise<void> {
   await page.waitForFunction(list => list.every(tag =>
@@ -16,10 +21,6 @@ async function ready(page: Page, tags = ['test-lazy-shadow', 'test-lazy-light'])
 async function idlePrefetched(page: Page): Promise<void> {
   await page.waitForFunction(() =>
     window.__lazyFixture.registered('test-lazy-shadow', 2) && window.__lazyFixture.registered('test-lazy-light', 2));
-}
-
-function packUrl(page: Page, owner: string, ordinal = 0): Promise<string> {
-  return page.evaluate(([tag, index]) => window.__lazyFixture.packUrl(tag, index), [owner, ordinal] as const);
 }
 
 test('SSR-open regions hydrate in place without pack or state requests', async ({ page }) => {
@@ -58,9 +59,7 @@ test('SSR-open regions hydrate in place without pack or state requests', async (
     const runtime = window as typeof window & { initialLazyNode?: Element | null };
     return runtime.initialLazyNode === document.querySelector('test-lazy-shadow')?.shadowRoot?.querySelector('.lazy-body');
   })).toBe(true);
-  const openPacks = [await packUrl(page, 'test-lazy-shadow'), await packUrl(page, 'test-lazy-light')];
-  expect(openPacks.every(url => url.length > 0)).toBe(true);
-  expect(requested.filter(url => openPacks.includes(url) || url.includes('/lazy-ui/state'))).toEqual([]);
+  expect(requested.filter(url => url.includes('/lazy-ui/_webui/packs/') || url.includes('/lazy-ui/state'))).toEqual([]);
   for (const tag of ['test-lazy-shadow', 'test-lazy-light']) {
     await expect(page.locator(`${tag} .message`)).toHaveText('Server state');
     await expect(page.locator(`${tag} .second-root`)).toHaveText('Second inline root');
@@ -84,13 +83,10 @@ test('closed regions prefetch on intent and render fresh state on activation', a
   expect(html).not.toContain('Second inline root');
   await ready(page);
   await expect(page.locator('.lazy-body')).toHaveCount(0);
-  const shadowPack = await packUrl(page, 'test-lazy-shadow');
-  const lightPack = await packUrl(page, 'test-lazy-light');
-  expect(shadowPack).toMatch(/\/lazy-ui\/_webui\/packs\/test-lazy-shadow\.[0-9a-f]{16}\.json$/);
   const requested: string[] = [];
   page.on('request', request => { if (isPack(request) || isState(request)) requested.push(request.url()); });
 
-  const prefetched = page.waitForResponse(shadowPack);
+  const prefetched = page.waitForResponse(response => isChunkUrl(response.url(), 'test-lazy-shadow', 0));
   await page.locator('test-lazy-shadow .open').hover();
   expect((await prefetched).ok()).toBe(true);
   await page.waitForFunction(() => window.__lazyFixture.registered('test-lazy-shadow'));
@@ -101,9 +97,9 @@ test('closed regions prefetch on intent and render fresh state on activation', a
   await expect(page.locator('test-lazy-shadow .pick')).toHaveText('Fresh row');
   await page.locator('test-lazy-shadow .pick').click();
   await expect(page.locator('test-lazy-shadow .chosen')).toHaveText('fresh');
-  expect(requested.filter(url => url === shadowPack)).toHaveLength(1);
+  expect(requested.filter(url => isChunkUrl(url, 'test-lazy-shadow', 0))).toHaveLength(1);
   expect(requested.filter(url => url.includes('/lazy-ui/state'))).toHaveLength(1);
-  expect(requested).not.toContain(lightPack);
+  expect(requested.filter(url => isChunkUrl(url, 'test-lazy-light', 0))).toEqual([]);
   await expect(page.locator('test-lazy-light .lazy-body')).toHaveCount(0);
   expect(errors).toEqual([]);
 });
@@ -119,7 +115,7 @@ test('idle regions prefetch after load without rendering or touching intent regi
 test('$whenRendered waits for an activated lazy body before its ref can be focused', async ({ page }) => {
   await page.goto('/lazy-ui/fixture.html?initial=0');
   await ready(page);
-  const url = await packUrl(page, 'test-lazy-shadow');
+  const url = chunkGlob('test-lazy-shadow', 0);
   const gate = Promise.withResolvers<void>();
   await page.route(url, async route => {
     await gate.promise;
@@ -161,7 +157,6 @@ test('$whenRendered waits for an activated region and the nested region it activ
   await ready(page);
   const packs: string[] = [];
   page.on('request', request => { if (isPack(request)) packs.push(request.url()); });
-  const outer = await packUrl(page, 'test-lazy-shadow');
   const counts = await page.evaluate(async () => {
     const owner = document.querySelector('test-lazy-shadow') as LazyOwner;
     await owner.open();
@@ -169,10 +164,8 @@ test('$whenRendered waits for an activated region and the nested region it activ
     return [root.querySelectorAll('.lazy-body').length, root.querySelectorAll('.advanced').length];
   });
   expect(counts).toEqual([1, 1]);
-  const nested = await packUrl(page, 'test-lazy-shadow', 1);
-  expect(nested).not.toBe('');
-  expect(packs).toContain(outer);
-  expect(packs).toContain(nested);
+  expect(packs.some(url => isChunkUrl(url, 'test-lazy-shadow', 0))).toBe(true);
+  expect(packs.some(url => isChunkUrl(url, 'test-lazy-shadow', 1))).toBe(true);
   await expect(page.locator('test-lazy-shadow .advanced')).toHaveText('Nested lazy body');
 });
 
@@ -181,7 +174,7 @@ test('closing before the pack arrives keeps the region unmounted', async ({ page
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('/lazy-ui/fixture.html?initial=0&delay=0');
   await ready(page);
-  const url = await packUrl(page, 'test-lazy-shadow');
+  const url = chunkGlob('test-lazy-shadow', 0);
   const release = Promise.withResolvers<void>();
   await page.route(url, async route => {
     await release.promise;
@@ -211,13 +204,13 @@ test('a failed pack rejects $whenRendered and the next activation retries it', a
   page.on('pageerror', error => errors.push(error.message));
   await page.goto('/lazy-ui/fixture.html?initial=0&delay=0');
   await ready(page);
-  const url = await packUrl(page, 'test-lazy-light');
+  const url = chunkGlob('test-lazy-light', 0);
   let failures = 1;
   await page.route(url, route => failures-- > 0
     ? route.fulfill({ status: 503, body: 'unavailable' })
     : route.continue());
   await page.evaluate(() => (document.querySelector('test-lazy-light') as LazyOwner).open());
-  await expect(page.locator('test-lazy-light .error')).toContainText('failed with HTTP 503');
+  await expect(page.locator('test-lazy-light .error')).toContainText(/HTTP 503|Failed to fetch dynamically imported module/i);
   await expect(page.locator('test-lazy-light .lazy-body')).toHaveCount(0);
   await page.evaluate(() => (document.querySelector('test-lazy-light') as LazyOwner).open());
   await expect(page.locator('test-lazy-light .lazy-body')).toHaveCount(1);
@@ -244,17 +237,18 @@ test('closed regions are released at idle, become collectable, and reload when r
   await ready(page);
   await idlePrefetched(page);
   const owner = page.locator('test-lazy-shadow');
+  const requests: string[] = [];
+  page.on('request', request => { if (isPack(request)) requests.push(request.url()); });
   await owner.evaluate(element => (element as LazyOwner).open());
   await expect(page.locator('test-lazy-shadow .lazy-body')).toHaveCount(1);
-  const openInventory = await page.evaluate(() => window.__lazyFixture.inventory());
+  expect(requests.filter(url => isChunkUrl(url, 'test-lazy-shadow', 0))).toHaveLength(1);
   await page.evaluate(() => window.__lazyFixture.track('test-lazy-shadow'));
   const session = await page.context().newCDPSession(page);
   await session.send('HeapProfiler.collectGarbage');
   const before = await session.send('Runtime.getHeapUsage');
 
   await page.locator('test-lazy-shadow .close').click();
-  await page.waitForFunction(() => !window.__lazyFixture.registered('test-lazy-shadow'));
-  expect(await page.evaluate(() => window.__lazyFixture.inventory())).not.toBe(openInventory);
+  await expect(page.locator('test-lazy-shadow .lazy-body')).toHaveCount(0);
   let retained = true;
   for (let attempt = 0; attempt < 5 && retained; attempt++) {
     await page.evaluate(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
@@ -269,11 +263,9 @@ test('closed regions are released at idle, become collectable, and reload when r
   await expect(owner).toHaveCount(1);
   expect(await owner.evaluate(element => (element as LazyOwner).inputEl === undefined)).toBe(true);
 
-  const reload = page.waitForRequest(await packUrl(page, 'test-lazy-shadow'));
   await owner.evaluate(element => (element as LazyOwner).open());
-  await reload;
   await expect(page.locator('test-lazy-shadow .lazy-body')).toHaveCount(1);
-  expect(await page.evaluate(() => window.__lazyFixture.inventory())).toBe(openInventory);
+  expect(requests.filter(url => isChunkUrl(url, 'test-lazy-shadow', 0))).toHaveLength(1);
   await session.detach();
 });
 
@@ -350,14 +342,13 @@ test('focus inside an intent owner before the runtime listens prefetches its pac
   expect(await page.evaluate(() => document.readyState)).not.toBe('complete');
   // Static runtime chunks are startup work, not intent-triggered region loads.
   expect(sent.slice(started).filter(([url]) =>
-    url.includes('/lazy-ui/_webui/packs/') || url.includes('/lazy-ui/state'))).toEqual([]);
+    isChunkUrl(url, 'test-lazy-search', 0) || url.includes('/lazy-ui/state'))).toEqual([]);
   expect(await page.evaluate(() => window.__lazyFixture.imports())).toEqual([]);
   expect(await page.evaluate(() => window.__lazyFixture.registered('test-lazy-search'))).toBe(false);
 
   finishLoading();
   await page.waitForFunction(() => window.__lazyFixture.registered('test-lazy-search'));
-  const pack = await packUrl(page, 'test-lazy-search');
-  expect(sent.filter(([url]) => url === pack)).toEqual([[pack, 'Low']]);
+  expect(sent.filter(([url]) => isChunkUrl(url, 'test-lazy-search', 0))).toHaveLength(1);
   await page.waitForFunction(() => window.__lazyFixture.imports().length > 0);
   expect(await page.evaluate(() => window.__lazyFixture.imports())).toEqual(['complete']);
   await page.locator('test-lazy-search .query').fill('w');
@@ -386,7 +377,7 @@ test('ancestor $whenRendered never retries failed descendant lazy regions or amp
   page.on('pageerror', error => errors.push(error.message));
   const finishLoading = await holdWindowLoad(page);
   let packRequests = 0;
-  await page.route('**/lazy-ui/_webui/packs/test-lazy-search.*.json', route => {
+  await page.route(chunkGlob('test-lazy-search', 0), route => {
     packRequests++;
     return route.fulfill({ status: 404, body: 'missing' });
   });
@@ -399,7 +390,7 @@ test('ancestor $whenRendered never retries failed descendant lazy regions or amp
     });
   });
 
-  // Trigger activation of the descendant lazy region (pack returns terminal HTTP 404).
+  // Trigger activation of the descendant lazy region (chunk returns terminal HTTP 404).
   const initialOutcome = await page.evaluate(async () => {
     const search = document.querySelector('test-lazy-search') as LazySearch;
     search.suggesting = true;
@@ -410,7 +401,7 @@ test('ancestor $whenRendered never retries failed descendant lazy regions or amp
       return String(error);
     }
   });
-  expect(initialOutcome).toContain('failed with HTTP 404');
+  expect(initialOutcome).toMatch(/HTTP 404|Failed to fetch dynamically imported module/i);
   expect(packRequests).toBe(1);
   expect(errors).toHaveLength(1);
   expect(await page.evaluate(() => (window as unknown as { __lazyErrorCount: number }).__lazyErrorCount)).toBe(1);
@@ -439,7 +430,7 @@ test('ancestor $whenRendered never retries failed descendant lazy regions or amp
       return String(error);
     }
   });
-  expect(reopenOutcome).toContain('failed with HTTP 404');
+  expect(reopenOutcome).toMatch(/HTTP 404|Failed to fetch dynamically imported module/i);
   expect(packRequests).toBe(1);
   expect(errors).toHaveLength(1);
   expect(await page.evaluate(() => (window as unknown as { __lazyErrorCount: number }).__lazyErrorCount)).toBe(1);
@@ -452,7 +443,7 @@ test('transient 503 failure does not retry on ancestor $whenRendered but recover
   const finishLoading = await holdWindowLoad(page);
   let fail = true;
   let packRequests = 0;
-  await page.route('**/lazy-ui/_webui/packs/test-lazy-search.*.json', route => {
+  await page.route(chunkGlob('test-lazy-search', 0), route => {
     packRequests++;
     return fail ? route.fulfill({ status: 503, body: 'unavailable' }) : route.continue();
   });
@@ -469,7 +460,7 @@ test('transient 503 failure does not retry on ancestor $whenRendered but recover
       return String(error);
     }
   });
-  expect(first).toContain('failed with HTTP 503');
+  expect(first).toMatch(/HTTP 503|Failed to fetch dynamically imported module/i);
   expect(packRequests).toBe(1);
   expect(errors).toHaveLength(1);
 
@@ -496,56 +487,4 @@ test('transient 503 failure does not retry on ancestor $whenRendered but recover
   expect(errors).toHaveLength(1);
   await expect(page.locator('test-lazy-search .suggestions')).toHaveCount(1);
   finishLoading();
-});
-
-test('whenHydrated uses real lazy-entry _ls publication for lazy upgrades and terminal script failures', async ({ page }) => {
-  await page.goto('/lazy-ui/fixture.html?initial=0&search=1');
-  await ready(page, ['test-lazy-search']);
-
-  const upgradeResult = await page.evaluate(async () => {
-    const webui = window.__webui as { _ls?: unknown } | undefined;
-    const lsPublished = Array.isArray(webui?._ls);
-    const search = document.querySelector('test-lazy-search') as LazySearch;
-    const pendingChip = document.createElement('test-lazy-search-chip');
-    search.appendChild(pendingChip);
-    const chipWait = window.__lazyFixture.whenHydrated(pendingChip, () => pendingChip.matches(':defined'));
-    search.suggesting = true;
-    await search.$whenRendered();
-    const chipDefined = await chipWait;
-    pendingChip.remove();
-    return { lsPublished, chipDefined };
-  });
-
-  expect(upgradeResult.lsPublished).toBe(true);
-  expect(upgradeResult.chipDefined).toBe(true);
-
-  // Fresh page: override the region's generated script loader with a failing module so
-  // real lazy-entry.js activation populates window.__webui._ls and dispatches lazyerror.
-  await page.goto('/lazy-ui/fixture.html?initial=0&search=1');
-  await ready(page, ['test-lazy-search']);
-  const failureResult = await page.evaluate(async () => {
-    const search = document.querySelector('test-lazy-search') as LazySearch;
-    search.addEventListener('lazyerror', event => event.preventDefault());
-    const failErr = new SyntaxError('broken lazy script module');
-    window.__lazyFixture.registerLazyScripts(
-      { 'test-lazy-search::lazy:@0': ['test-broken-lazy-chip'] },
-      { 'test-broken-lazy-chip': () => Promise.reject(failErr) },
-    );
-    const brokenChip = document.createElement('test-broken-lazy-chip');
-    search.appendChild(brokenChip);
-    const existingWait = window.__lazyFixture.whenHydrated(brokenChip);
-    search.suggesting = true;
-    let ownerErr = '';
-    try { await search.$whenRendered(); } catch (e) { ownerErr = String(e); }
-    let existingMsg = '';
-    try { await existingWait; } catch (e) { existingMsg = String(e); }
-    let lateMsg = '';
-    try { await window.__lazyFixture.whenHydrated(brokenChip); } catch (e) { lateMsg = String(e); }
-    brokenChip.remove();
-    return { ownerErr, existingMsg, lateMsg };
-  });
-
-  expect(failureResult.ownerErr).toContain('broken lazy script module');
-  expect(failureResult.existingMsg).toContain('broken lazy script module');
-  expect(failureResult.lateMsg).toContain('broken lazy script module');
 });

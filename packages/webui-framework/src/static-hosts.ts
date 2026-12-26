@@ -55,6 +55,7 @@ interface StaticHostInstance extends AotHost {
   $dr?: Set<string>;
   $st?: number;
   $deferredSSR?: boolean;
+  $ready?: boolean;
   connectedCallback(): void;
   $destroy(): void;
   setState(state: Record<string, unknown>): void;
@@ -114,6 +115,7 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
         if (hasPendingWrite) this.$wake(sp);
         else {
           this.$deferredSSR = true;
+          this.$ready = true;
           if (hadPendingAttr) unblockRenderWork(this);
           notifyStaticHost(this);
         }

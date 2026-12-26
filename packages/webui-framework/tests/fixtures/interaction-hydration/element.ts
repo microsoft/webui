@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { aotRegistry } from '@microsoft/webui-framework/aot-runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import {
@@ -38,6 +39,8 @@ declare global {
 
 window.interactionFixture = state;
 window.releaseInteractionHydration = releaseHydration;
+(window as unknown as { __interactionPolicy?: () => number | undefined }).__interactionPolicy = () =>
+  aotRegistry.get('test-interaction')?.wp;
 
 document.addEventListener('click', (event) => {
   const target = event.composedPath()[0];

@@ -58,10 +58,55 @@ function entrySource(mode: LazyBenchMode): string {
   const optionalImport = mode === 'eager'
     ? ''
     : "import './lazy-hydration-entry.js';\n";
+  const wp = mode === 'eager' ? 0 : mode === 'lazy-hydrate' ? 1 : 2;
   return `
 ${optionalImport}import { startRuntime } from './runtime.js';
 import { WebUIElement } from './index.js';
-startRuntime();
+import { _el, _ft, _hs, _pt, _r, _reg, _s, _vw } from './aot-runtime.js';
+
+const _hTodo = { h: '<article><input type="checkbox"><span></span><small></small><strong></strong><time></time><button type="button">Toggle</button><button type="button">Delete</button></article>' };
+function _pTodo(h, v, s, k, rk) {
+  if (k === void 0) {
+    _pTodo(h, v, s, 'title', rk);
+    _pTodo(h, v, s, 'description', rk);
+    _pTodo(h, v, s, 'priority', rk);
+    _pTodo(h, v, s, 'due', rk);
+    return;
+  }
+  switch (k) {
+    case 'title': if (!rk || _hs(h, s, 'title')) _pt(v.t[0], _s(h.$ts ? _r(h, 'title') : h.title)); break;
+    case 'description': if (!rk || _hs(h, s, 'description')) _pt(v.t[1], _s(h.$ts ? _r(h, 'description') : h.description)); break;
+    case 'priority': if (!rk || _hs(h, s, 'priority')) _pt(v.t[2], _s(h.$ts ? _r(h, 'priority') : h.priority)); break;
+    case 'due': if (!rk || _hs(h, s, 'due')) _pt(v.t[3], _s(h.$ts ? _r(h, 'due') : h.due)); break;
+  }
+}
+const _todoSpec = {
+  r: {
+    h: _hTodo,
+    m: 0,
+    y(h, rt, s) {
+      const v = _vw(rt, s, void 0, 4, 0, 0, _pTodo);
+      const art = rt.firstElementChild;
+      const children = art ? art.children : [];
+      if (children[1]) v.t[0] = _ft(children[1]);
+      if (children[2]) v.t[1] = _ft(children[2]);
+      if (children[3]) v.t[2] = _ft(children[3]);
+      if (children[4]) v.t[3] = _ft(children[4]);
+      if (children[5]) _el(h, v, children[5], 'click', 'toggle', 0, s);
+      if (children[6]) _el(h, v, children[6], 'click', 'remove', 0, s);
+      return v;
+    },
+    p: _pTodo,
+  },
+  tr: ['title', 'description', 'priority', 'due'],
+  dk: ['title', 'description', 'priority', 'due'],
+  ${wp ? `wp: ${wp},` : ''}
+  bs: [_hTodo],
+};
+function registerAotClient() {
+  _reg({ '${TODO_TAG}': _todoSpec });
+}
+startRuntime({ client: registerAotClient });
 
 function noteHydration(el, started) {
   const win = window;

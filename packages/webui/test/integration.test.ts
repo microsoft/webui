@@ -85,7 +85,10 @@ test('retained public build bundles generated imports once and finishes the same
       class AppShell extends WebUIElement { @observable open = false; }
       AppShell.define('app-shell');
     `);
-    writeFileSync(join(directory, 'main.ts'), "import './.webui/lazy.webui.js'; import './app-shell.ts';");
+    writeFileSync(
+      join(directory, 'main.ts'),
+      "import { registerAotClient } from './.webui/aot/entry.client.mjs'; import './app-shell.ts'; registerAotClient();",
+    );
     const options = { appDir: directory, plugin: 'webui', modulesOut: join(directory, '.webui') };
     const prepared = prepareBuild(options);
     const generated = prepared.lazyScriptsModule;
@@ -164,15 +167,14 @@ test('generated lazy installer emits only selected behavior in deferred chunks t
     writeFileSync(join(directory, 'lazy-card.html'), '<p>Lazy</p>');
     writeFileSync(join(directory, 'lazy-card.ts'), 'globalThis.defaultLazyModule = true;');
     writeFileSync(join(directory, 'unrelated-card.ts'), 'globalThis.unrelatedModule = true;');
-    const generated = build({ appDir: directory, plugin: 'webui', modulesOut: directory }).lazyScriptsModule;
-    assert.ok(generated);
-    assert.doesNotMatch(generated.content, /lazy-regions\.webui/);
-    assert.equal('dependencies' in generated, false);
-    writeFileSync(join(directory, generated.fileName), generated.content);
-    const modulePath = JSON.stringify(join(directory, generated.fileName));
+    const prepared = prepareBuild({ appDir: directory, plugin: 'webui', modulesOut: directory });
+    assert.ok(prepared.jsClientFiles);
+    assert.ok(prepared.jsClientFiles['aot/lazy.client.mjs']);
+    prepared.writeModules();
+    const entryPath = JSON.stringify(join(directory, prepared.jsClientEntry!));
     const output = await bundle({
       stdin: {
-        contents: `import ${modulePath};`,
+        contents: `import { registerAotClient } from ${entryPath}; registerAotClient();`,
         // Resolve the installed public framework entry, with no source aliases.
         resolveDir: resolve(process.cwd(), '..', 'webui-delivery'),
       },
@@ -181,17 +183,18 @@ test('generated lazy installer emits only selected behavior in deferred chunks t
       metafile: true, minify: true, platform: 'browser',
       define: { __WEBUI_DEV__: 'false' },
     });
+    prepared.finish();
     const inputs = Object.values(output.metafile!.outputs).flatMap(file =>
       Object.entries(file.inputs).filter(([, contribution]) => contribution.bytesInOutput > 0)
         .map(([path]) => path.replaceAll('\\', '/')));
-    assert.equal(inputs.some(path => path.endsWith('/lazy-card.ts')), true);
+    assert.equal(inputs.some(path => path.endsWith('/aot/components/lazy-card.client.mjs')), true);
     assert.equal(inputs.some(path => path.endsWith('/unrelated-card.ts')), false);
-    assert.equal(inputs.some(path => path.endsWith('/lazy-entry.js')), true);
+    assert.equal(inputs.some(path => path.includes('/webui-framework/dist/')), true);
     assert.equal(inputs.some(path => path.includes('/webui-delivery/dist/')), false);
     const entry = Object.values(output.metafile!.outputs).find(file => file.entryPoint === '<stdin>');
     assert.ok(entry);
     assert.ok(entry.imports.some(edge => edge.kind === 'dynamic-import'));
-    assert.equal(Object.keys(entry.inputs).some(path => path.endsWith('/lazy-card.ts')), false,
+    assert.equal(Object.keys(entry.inputs).some(path => path.endsWith('/aot/components/lazy-card.client.mjs')), false,
       'registration must not evaluate deferred component behavior');
   } finally {
     rmSync(directory, { recursive: true, force: true });

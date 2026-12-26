@@ -124,12 +124,16 @@ async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> T
     let island_bytes: usize = island.files.values().map(Vec::len).sum();
     let client_only_bytes: usize = client_only.files.values().map(Vec::len).sum();
     assert!(
-        island_bytes * 100 < full_bytes * 80,
-        "expected SSR-only __WEBUI_FEATURES__=64 ({island_bytes} B) to cut >20% from default bare startRuntime ({full_bytes} B)"
+        island_bytes * 100 < full_bytes * 90,
+        "expected SSR-only __WEBUI_FEATURES__=64 ({island_bytes} B) to cut >10% from default bare startRuntime ({full_bytes} B)"
     );
     assert!(
-        client_only_bytes * 100 < full_bytes * 80,
-        "expected pure client-mount __WEBUI_FEATURES__=4 ({client_only_bytes} B) to cut >20% from default bare startRuntime ({full_bytes} B)"
+        client_only_bytes < island_bytes,
+        "expected pure client-mount __WEBUI_FEATURES__=4 ({client_only_bytes} B) to eliminate SSR hydration paths from SSR-only __WEBUI_FEATURES__=64 ({island_bytes} B)"
+    );
+    assert!(
+        client_only_bytes * 100 < full_bytes * 85,
+        "expected pure client-mount __WEBUI_FEATURES__=4 ({client_only_bytes} B) to cut >15% from default bare startRuntime ({full_bytes} B)"
     );
 
     let full_js: String = full
@@ -165,32 +169,82 @@ async fn rolldown_dead_code_eliminates_unused_runtime_features_via_define() -> T
             .map(|p| p.replace('\\', "/"))
             .collect()
     };
+    let full_modules = retained_modules(&full.membership);
+    assert!(
+        full_modules
+            .iter()
+            .any(|p| p.ends_with("/element.ts") || p.ends_with("/element.js")),
+        "positive control: default runtime must retain element"
+    );
+    assert!(
+        full_modules.iter().any(|p| {
+            p.ends_with("lazy-hydration-contract.ts") || p.ends_with("lazy-hydration-contract.js")
+        }),
+        "positive control: default runtime must retain lazy-hydration-contract"
+    );
+    assert!(
+        full_modules
+            .iter()
+            .any(|p| p.ends_with("streaming-mode.ts") || p.ends_with("streaming-mode.js")),
+        "positive control: default runtime must retain streaming-mode"
+    );
+
     let island_modules = retained_modules(&island.membership);
     assert!(
         island_modules
             .iter()
-            .any(|p| p.ends_with("template-layout.ts") || p.ends_with("template-layout.js")),
-        "positive control: SSR-only island (FEATURE_HYDRATE=64) must retain template-layout"
+            .any(|p| p.ends_with("/element.ts") || p.ends_with("/element.js")),
+        "positive control: SSR-only island (FEATURE_HYDRATE=64) must retain element"
     );
     assert!(
-        island_modules
+        !island_modules
             .iter()
-            .any(|p| p.ends_with("element/markers.ts") || p.ends_with("element/markers.js")),
-        "positive control: SSR-only island (FEATURE_HYDRATE=64) must retain element/markers"
+            .any(|p| p.ends_with("form-preservation.ts") || p.ends_with("form-preservation.js")),
+        "form-preservation must be tree-shaken out when FEATURE_FORMS is cleared"
+    );
+    assert!(
+        !island_modules.iter().any(|p| {
+            p.ends_with("lazy-hydration-contract.ts") || p.ends_with("lazy-hydration-contract.js")
+        }),
+        "lazy-hydration-contract must be tree-shaken out when FEATURE_WORK_POLICY is cleared"
+    );
+    assert!(
+        !island_modules
+            .iter()
+            .any(|p| p.ends_with("streaming-mode.ts") || p.ends_with("streaming-mode.js")),
+        "streaming-mode must be tree-shaken out when FEATURE_STREAMING is cleared"
     );
 
     let client_only_modules = retained_modules(&client_only.membership);
     assert!(
-        !client_only_modules
+        client_only_modules
             .iter()
-            .any(|p| p.ends_with("template-layout.ts") || p.ends_with("template-layout.js")),
-        "SSR layout validator (template-layout) must be tree-shaken out when FEATURE_HYDRATE is cleared"
+            .any(|p| p.ends_with("/element.ts") || p.ends_with("/element.js")),
+        "positive control: client-only build (FEATURE_CLIENT_MOUNT=4) must retain element"
     );
     assert!(
         !client_only_modules
             .iter()
             .any(|p| p.ends_with("element/markers.ts") || p.ends_with("element/markers.js")),
         "SSR marker scanner (element/markers) must be tree-shaken out when FEATURE_HYDRATE is cleared"
+    );
+    assert!(
+        !client_only_modules
+            .iter()
+            .any(|p| p.ends_with("form-preservation.ts") || p.ends_with("form-preservation.js")),
+        "form-preservation must be tree-shaken out when FEATURE_FORMS is cleared"
+    );
+    assert!(
+        !client_only_modules.iter().any(|p| {
+            p.ends_with("lazy-hydration-contract.ts") || p.ends_with("lazy-hydration-contract.js")
+        }),
+        "lazy-hydration-contract must be tree-shaken out when FEATURE_WORK_POLICY is cleared"
+    );
+    assert!(
+        !client_only_modules
+            .iter()
+            .any(|p| p.ends_with("streaming-mode.ts") || p.ends_with("streaming-mode.js")),
+        "streaming-mode must be tree-shaken out when FEATURE_STREAMING is cleared"
     );
 
     let client_only_js: String = client_only

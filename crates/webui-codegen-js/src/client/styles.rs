@@ -15,6 +15,7 @@ pub(crate) struct StyleUnitInfo {
     pub(crate) id: String,
     pub(crate) file_stem: String,
     pub(crate) js_literal: String,
+    pub(crate) link_href: Option<String>,
 }
 
 pub(crate) struct ComponentStylePlan {
@@ -84,8 +85,57 @@ pub(crate) fn append_component_styles_export(
     out.push_str("]}};\n");
 }
 
-/// Build per-resource style modules and per-component closure plans so each
-/// component module imports ONLY the CSS resources in its own style closure.
+fn collect_closure_units(
+    protocol: &WebUIProtocol,
+    owner: &str,
+    chunk_index: &std::collections::HashMap<&str, u32>,
+    units: &mut BTreeMap<String, StyleUnitInfo>,
+    used_stems: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let Some(closure) = protocol.style_closures.get(owner) else {
+        return ids;
+    };
+    let unit_count = WebUIProtocol::style_closure_unit_count(closure);
+    ids.reserve(unit_count);
+    for position in 0..unit_count {
+        let Some(unit) = protocol.style_closure_unit(closure, chunk_index, position) else {
+            continue;
+        };
+        if ids.iter().any(|existing| existing == unit.name) {
+            continue;
+        }
+        if !units.contains_key(unit.name) {
+            let members = unit.chunk.and_then(|idx| protocol.style_chunk_members(idx));
+            if let Some(entry) = unit
+                .resource
+                .and_then(|res| format_style_resource(unit.name, unit.strategy, res, members))
+            {
+                let base = graph::sanitize_file_stem(unit.name, "style");
+                let file_stem = graph::unique_slug(&base, used_stems);
+                let link_href = (unit.strategy == CssStrategy::Link)
+                    .then(|| unit.resource.unwrap_or_default().to_owned())
+                    .filter(|h| !h.is_empty());
+                units.insert(
+                    unit.name.to_owned(),
+                    StyleUnitInfo {
+                        id: unit.name.to_owned(),
+                        file_stem,
+                        js_literal: entry,
+                        link_href,
+                    },
+                );
+            }
+        }
+        if units.contains_key(unit.name) {
+            ids.push(unit.name.to_owned());
+        }
+    }
+    ids
+}
+
+/// Build per-resource style modules and per-component/lazy-region closure plans so
+/// each module imports ONLY the CSS resources in its own style closure.
 pub(crate) fn build_split_style_plans(
     protocol: &WebUIProtocol,
     emitted_components: &BTreeMap<&str, &ComponentData>,
@@ -99,51 +149,26 @@ pub(crate) fn build_split_style_plans(
     let mut plans: BTreeMap<String, ComponentStylePlan> = BTreeMap::new();
 
     for (&owner, &comp) in emitted_components {
-        let mut ids: Vec<String> = Vec::new();
-        if let Some(closure) = protocol.style_closures.get(owner) {
-            let unit_count = WebUIProtocol::style_closure_unit_count(closure);
-            ids.reserve(unit_count);
-            for position in 0..unit_count {
-                let Some(unit) = protocol.style_closure_unit(closure, &chunk_index, position)
-                else {
-                    continue;
-                };
-                if ids.iter().any(|existing| existing == unit.name) {
-                    continue;
-                }
-                if !units.contains_key(unit.name) {
-                    let members = unit.chunk.and_then(|idx| protocol.style_chunk_members(idx));
-                    if let Some(entry) = unit.resource.and_then(|res| {
-                        format_style_resource(unit.name, unit.strategy, res, members)
-                    }) {
-                        let base = graph::sanitize_file_stem(unit.name, "style");
-                        let file_stem = graph::unique_slug(&base, &mut used_stems);
-                        units.insert(
-                            unit.name.to_owned(),
-                            StyleUnitInfo {
-                                id: unit.name.to_owned(),
-                                file_stem,
-                                js_literal: entry,
-                            },
-                        );
-                    }
-                }
-                if units.contains_key(unit.name) {
-                    ids.push(unit.name.to_owned());
-                }
-            }
-        } else if !chunk_index.contains_key(owner) {
+        let mut ids =
+            collect_closure_units(protocol, owner, &chunk_index, &mut units, &mut used_stems);
+        if ids.is_empty()
+            && !protocol.style_closures.contains_key(owner)
+            && !chunk_index.contains_key(owner)
+        {
             if let (Some(resource), strategy) = protocol.component_data_style_resource(comp) {
                 if !units.contains_key(owner) {
                     if let Some(entry) = format_style_resource(owner, strategy, resource, None) {
                         let base = graph::sanitize_file_stem(owner, "style");
                         let file_stem = graph::unique_slug(&base, &mut used_stems);
+                        let link_href = (strategy == CssStrategy::Link && !resource.is_empty())
+                            .then(|| resource.to_owned());
                         units.insert(
                             owner.to_owned(),
                             StyleUnitInfo {
                                 id: owner.to_owned(),
                                 file_stem,
                                 js_literal: entry,
+                                link_href,
                             },
                         );
                     }
@@ -155,6 +180,30 @@ pub(crate) fn build_split_style_plans(
         }
         if !ids.is_empty() {
             plans.insert(owner.to_owned(), ComponentStylePlan { unit_ids: ids });
+        }
+    }
+
+    // Also plan CSS closures for lazy `<if>` client fragments (critical for inlined
+    // Light CSS and exclusive lazy Link/Style closures).
+    let mut fragment_ids: Vec<&str> = protocol
+        .client_fragments
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fragment_ids.sort_unstable();
+    for region_id in fragment_ids {
+        if plans.contains_key(region_id) {
+            continue;
+        }
+        let ids = collect_closure_units(
+            protocol,
+            region_id,
+            &chunk_index,
+            &mut units,
+            &mut used_stems,
+        );
+        if !ids.is_empty() {
+            plans.insert(region_id.to_owned(), ComponentStylePlan { unit_ids: ids });
         }
     }
 

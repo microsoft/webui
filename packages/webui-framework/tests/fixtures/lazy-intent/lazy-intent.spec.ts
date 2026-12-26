@@ -10,18 +10,18 @@ interface Recorder {
   overs(): Promise<string>;
 }
 
-/** Record pack fetches as the runtime starts them, and what the document hears. */
+/** Record lazy chunk requests as the runtime starts them, and what the document hears. */
 async function record(page: Page): Promise<Recorder> {
+  const packs: string[] = [];
+  page.on('request', request => {
+    const url = request.url();
+    if (/\/test-intent-[^/]+-lazy-\d+\.client-[^/]+\.js$/.test(new URL(url).pathname)) {
+      packs.push(url);
+    }
+  });
   await page.addInitScript(() => {
-    const packs: string[] = [];
     const overs: string[] = [];
-    Object.defineProperty(window, '__intentProbe', { value: { packs, overs } });
-    const fetch = window.fetch;
-    window.fetch = (input, init) => {
-      const url = String(input instanceof Request ? input.url : input);
-      if (url.includes('/lazy-intent/_webui/packs/')) packs.push(url);
-      return fetch(input, init);
-    };
+    Object.defineProperty(window, '__intentProbe', { value: { overs } });
     document.addEventListener('pointerover', event => {
       overs.push(event.composedPath()
         .filter((node): node is Element => node instanceof Element)
@@ -29,10 +29,10 @@ async function record(page: Page): Promise<Recorder> {
         .join('>'));
     }, { capture: true });
   });
-  const probe = (): Promise<{ packs: string[]; overs: string[] }> =>
-    page.evaluate(() => Reflect.get(window, '__intentProbe') as { packs: string[]; overs: string[] });
+  const probe = (): Promise<{ overs: string[] }> =>
+    page.evaluate(() => Reflect.get(window, '__intentProbe') as { overs: string[] });
   return {
-    packs: async () => (await probe()).packs,
+    packs: async () => [...packs],
     overs: async () => (await probe()).overs.join('\n'),
   };
 }
@@ -101,7 +101,7 @@ test('a region that a block reveals after its owner mounted prefetches when the 
   await expect.poll(probe.overs).toContain('button.tile>test-intent-app');
   expect(await probe.packs()).toEqual([]);
   await page.mouse.move(...later);
-  await expect.poll(probe.packs).toEqual([expect.stringContaining('/test-intent-later.')]);
+  await expect.poll(probe.packs).toEqual([expect.stringContaining('/test-intent-later-lazy-')]);
   expect(await probe.overs(), 'the document never hears the move').not.toContain('test-intent-later');
   await expect(page.locator('test-intent-later .panel')).toHaveCount(0);
   expect(errors).toEqual([]);

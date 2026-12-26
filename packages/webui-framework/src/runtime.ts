@@ -3,6 +3,7 @@
 
 export {
   getSSRState,
+  releaseSSRBootstrapState,
   retainSSRState,
   startRuntime,
   type ClientRegistrar,

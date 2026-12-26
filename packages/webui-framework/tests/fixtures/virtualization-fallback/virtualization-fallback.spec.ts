@@ -69,7 +69,7 @@ test('omitting virtual/fixed.js strips virtual spacers, adopts offset windows, r
   expect(state.trows[0]).toBe('Tail 0');
   expect(state.trows[15]).toBe('Tail 15');
   expect(state.trows[54]).toBe('Tail 54');
-  expect(warnings.some(w => w.includes('@microsoft/webui-framework/virtual/fixed.js'))).toBe(true);
+  expect(warnings.some(w => w.includes('@microsoft/webui-framework/virtual.js'))).toBe(true);
 });
 
 test('omitting virtual/fixed.js strips inert SSR spacers immediately even when collection state is deferred', async ({ page }) => {

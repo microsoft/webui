@@ -2,7 +2,8 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { WebUIElement, getTemplate, observable } from '@microsoft/webui-framework';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
+import { aotRegistry } from '@microsoft/webui-framework/aot-runtime.js';
 import { cloneTemplateContent } from '../../../src/template-content.js';
 
 startRuntime();
@@ -35,14 +36,14 @@ class TestOwnerLight extends TestOwnerElement {}
 TestOwnerLight.define('test-owner-light');
 
 window.inspectTemplateCloneDocuments = () => {
-  const probeMeta = getTemplate('test-owner-shadow');
-  if (!probeMeta) throw new Error('owner-document fixture template is unavailable');
-  const local = cloneTemplateContent(probeMeta, document);
+  const probeSpec = aotRegistry.get('test-owner-shadow');
+  if (!probeSpec) throw new Error('owner-document fixture template is unavailable');
+  const local = cloneTemplateContent(probeSpec.r.h, document);
   const iframe = document.createElement('iframe');
   document.body.appendChild(iframe);
   const target = iframe.contentDocument;
   if (!target) throw new Error('fixture iframe has no document');
-  const foreign = cloneTemplateContent(probeMeta, target);
+  const foreign = cloneTemplateContent(probeSpec.r.h, target);
   const result = {
     localFragment: local.ownerDocument === document,
     localChildren: Array.from(local.childNodes).every(

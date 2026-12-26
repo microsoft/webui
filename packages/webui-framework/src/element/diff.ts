@@ -12,18 +12,13 @@
 
 import { MARKER_COND_START, type SSRRepeatRange } from './markers.js';
 import { pathString } from './path.js';
+import { renderWork } from '../render-completion-contract.js';
+import { lazyAotEngine } from './lazy-contract.js';
 import {
-  finishRenderWork,
-  queueRenderWork,
-  renderWork,
-  UPDATE_WORK,
-} from '../render-completion-contract.js';
-import {
-  _glz,
   _mv,
+  _U,
   EMPTY,
   hydrateFallbackAnchor,
-  loadAotLazyBlock,
   removeNodes,
   setDeferStaleHook,
   setHydrateViewHook,
@@ -39,6 +34,7 @@ import type {
   AotLeafRepeat,
   AotLeafRow,
   AotLeafSpec,
+  AotPatchFn,
   AotRepeat,
   AotRootBlockSpec,
   AotScope,
@@ -51,6 +47,8 @@ declare const __WEBUI_FEATURES__: number | undefined;
 declare const __WEBUI_DEV__: boolean;
 
 const EMPTY_ITEMS: readonly unknown[] = [];
+let warnedMissingVirtual = false;
+const noopPatch: AotPatchFn = () => {};
 
 // ── Node-Range & Disposal Utilities ─────────────────────────────────
 
@@ -343,12 +341,8 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       } else if (
         (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128))
         && slot
-        && lazySlots?.has(slot as Comment)
       ) {
-        const pending = lazySlots.get(slot as Comment)!;
-        pending.want = false;
-        lazySlots.delete(slot as Comment);
-        if (remove === true && pending.end) clearSsrRange(slot as Comment, pending.end);
+        lazyAotEngine?.c(slot as Comment, remove === true);
       }
     }
     view.s = view.p = view.rw = view.an = undefined;
@@ -479,69 +473,38 @@ export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): 
   }
 }
 
-interface PendingLazySlot {
-  id: string;
-  want: boolean;
-  loading: boolean;
-  end: Comment | null;
-  requireKnown: boolean;
-  cascade: number;
-  descendKey: string | undefined;
-  full: boolean | undefined;
-}
-
-let lazySlots: WeakMap<Comment, PendingLazySlot> | undefined;
-
-function clearSsrRange(start: Comment, end: Comment | null): void {
-  const parent = start.parentNode;
-  if (!parent) return;
-  let cur: Node | null = start.nextSibling;
-  while (cur && cur !== end) {
-    const next = cur.nextSibling;
-    parent.removeChild(cur);
-    cur = next;
-  }
-  if (end && end.parentNode === parent) parent.removeChild(end);
-}
-
-function hydrateLazySlot(
+function mountLazyBranch(
   host: AotHost,
   owner: AotView,
   idx: number,
   anchor: Comment,
-  state: PendingLazySlot,
-  block: AotBlockSpec,
   scope: AotScope | undefined,
+  block: AotBlockSpec,
+  end: Comment | null,
+  rk: boolean,
+  cas: number,
+  dk: string | undefined,
+  fl: boolean | undefined,
 ): void {
-  if (!state.want || owner.cd[idx] !== anchor || !anchor.parentNode) return;
-  lazySlots?.delete(anchor);
-  const end = state.end;
+  if (owner.cd[idx] !== anchor || !anchor.parentNode) return;
   const parent = anchor.parentNode as ParentNode & Node;
   if (end && anchor.nextSibling !== end) {
     const child = block.y(host, parent, scope, anchor, end);
     child.p = owner;
     end.remove();
-    if (child.n.length) {
-      swapOwnedRange(owner, anchor, child.n);
-      anchor.remove();
-    } else {
-      child.an = anchor;
-    }
+    if (child.n.length) { swapOwnedRange(owner, anchor, child.n); anchor.remove(); }
+    else child.an = anchor;
     owner.cd[idx] = child;
-    if (state.cascade) runViewPatch(host, child, child.s, void 0, state.requireKnown, true);
-    else if (state.descendKey !== void 0) runViewPatch(host, child, child.s, state.descendKey, state.requireKnown, state.full);
+    if (cas) runViewPatch(host, child, child.s, void 0, rk, true);
+    else if (dk !== void 0) runViewPatch(host, child, child.s, dk, rk, fl);
     return;
   }
   if (end && end.parentNode) end.remove();
   const child = block.m(host, scope, owner, parent);
   owner.cd[idx] = child;
   insertViewBefore(host, anchor.nextSibling, parent, child);
-  if (child.n.length > 0) {
-    swapOwnedRange(owner, anchor, child.n);
-    anchor.remove();
-  } else {
-    child.an = anchor;
-  }
+  if (child.n.length > 0) { swapOwnedRange(owner, anchor, child.n); anchor.remove(); }
+  else child.an = anchor;
 }
 
 export function _hc(
@@ -570,35 +533,12 @@ export function _hc(
         (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128))
         && typeof spec === 'string'
       ) {
-        const resolved = _glz(spec);
+        const resolved = lazyAotEngine?.g(spec);
         if (!resolved) {
-          // SSR rendered a `<if lazy>` branch as truthy before its chunk loaded:
-          // preserve the SSR DOM range intact and hydrate as soon as the split module resolves.
-          const state: PendingLazySlot = {
-            id: spec,
-            want: true,
-            loading: true,
-            end: endMarker,
-            requireKnown: false,
-            cascade: 0,
-            descendKey: void 0,
-            full: void 0,
-          };
-          (lazySlots ??= new WeakMap()).set(anchor, state);
-          owner.cd[idx] = anchor;
-          const tracked = queueRenderWork(host, UPDATE_WORK);
-          loadAotLazyBlock(spec)
-            .then((block) => {
-              state.loading = false;
-              if (block) hydrateLazySlot(host, owner, idx, anchor, state, block, scope);
-            })
-            .catch((err) => {
-              state.loading = false;
-              renderWork?.x(host, err);
-            })
-            .finally(() => {
-              if (tracked) finishRenderWork(host, UPDATE_WORK);
-            });
+          lazyAotEngine?.h(
+            host, owner, idx, anchor, endMarker, spec, scope,
+            (b, e, rk, cas, dk, fl) => mountLazyBranch(host, owner, idx, anchor, scope, b, e, rk, cas, dk, fl),
+          );
           return;
         }
         spec = resolved;
@@ -652,55 +592,12 @@ function runCondStep(
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128))
       && typeof spec === 'string'
     ) {
-      const resolved = _glz(spec);
-      if (!resolved) {
-        let state = lazySlots?.get(anchor);
-        if (state) {
-          state.want = true;
-          state.requireKnown = requireKnown;
-          state.cascade = state.cascade || cascade;
-          state.descendKey = descendKey;
-          state.full = state.full || full;
-          if (state.loading) return;
-          state.loading = true;
-        } else {
-          state = {
-            id: spec,
-            want: true,
-            loading: true,
-            end: null,
-            requireKnown,
-            cascade,
-            descendKey,
-            full,
-          };
-          (lazySlots ??= new WeakMap()).set(anchor, state);
-        }
-        const tracked = queueRenderWork(host, UPDATE_WORK);
-        loadAotLazyBlock(spec)
-          .then((block) => {
-            state!.loading = false;
-            if (block) hydrateLazySlot(host, owner, idx, anchor, state!, block, owner.s);
-          })
-          .catch((err) => {
-            state!.loading = false;
-            renderWork?.x(host, err);
-          })
-          .finally(() => {
-            if (tracked) finishRenderWork(host, UPDATE_WORK);
-          });
-        return;
-      }
-      const pending = lazySlots?.get(anchor);
-      if (pending) {
-        pending.want = true;
-        pending.requireKnown = requireKnown;
-        pending.cascade = pending.cascade || cascade;
-        pending.descendKey = descendKey;
-        pending.full = pending.full || full;
-        hydrateLazySlot(host, owner, idx, anchor, pending, resolved, owner.s);
-        return;
-      }
+      if (lazyAotEngine?.t(
+        host, owner, idx, anchor, spec, owner.s, requireKnown, cascade, descendKey, full,
+        (b, e, rk, cas, dk, fl) => mountLazyBranch(host, owner, idx, anchor, owner.s, b, e, rk, cas, dk, fl),
+      )) return;
+      const resolved = lazyAotEngine?.g(spec);
+      if (!resolved) return;
       spec = resolved;
     }
     if (typeof spec === 'string') return;
@@ -712,6 +609,9 @@ function runCondStep(
       anchor.remove();
     } else {
       child.an = anchor;
+    }
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) && spec.lz) {
+      lazyAotEngine?.a(host, spec.lz);
     }
   } else if (active) {
     const first = active.n[0];
@@ -725,15 +625,7 @@ function runCondStep(
     owner.cd[idx] = anchor;
   } else if (slot) {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
-      const pending = lazySlots?.get(slot as Comment);
-      if (pending) {
-        pending.want = false;
-        if (pending.end) {
-          clearSsrRange(slot as Comment, pending.end);
-          pending.end = null;
-        }
-        lazySlots!.delete(slot as Comment);
-      }
+      lazyAotEngine?.c(slot as Comment, true);
     }
     if (
       (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64))
@@ -861,7 +753,8 @@ function collectKeys(
   oldKeys: readonly AotKey[],
   nextKeys: AotKey[],
   map: Map<AotKey, number>,
-  rows?: readonly AotLeafRow[],
+  rows?: readonly (AotLeafRow | AotView)[],
+  isLeaf?: boolean,
 ): 0 | 1 | 2 {
   const oldLen = oldKeys.length;
   const newLen = items.length;
@@ -871,7 +764,11 @@ function collectKeys(
   let newEnd = newLen;
   let readAny = false;
   if (canReuse) {
-    while (oldEnd > 0 && newEnd > 0 && Object.is(rows[oldEnd - 1].v, items[newEnd - 1])) {
+    while (
+      oldEnd > 0
+      && newEnd > 0
+      && Object.is(isLeaf ? (rows[oldEnd - 1] as AotLeafRow).v : (rows[oldEnd - 1] as AotView).s?.v, items[newEnd - 1])
+    ) {
       nextKeys[--newEnd] = oldKeys[--oldEnd];
     }
   }
@@ -880,7 +777,11 @@ function collectKeys(
   try {
     for (let i = 0; i < newEnd; i++) {
       let k: unknown;
-      if (canReuse && i < oldEnd && Object.is(rows[i].v, items[i])) {
+      if (
+        canReuse
+        && i < oldEnd
+        && Object.is(isLeaf ? (rows[i] as AotLeafRow).v : (rows[i] as AotView).s?.v, items[i])
+      ) {
         k = oldKeys[i];
       } else {
         readAny = true;
@@ -946,10 +847,59 @@ function hydrateRepeatCommon(
   stale: Node[],
 ): void {
   if (rep.vp && aotVirtualEngine?.hydrate(host, rep, marker, items, hasCol, stale)) return;
-  rep.y = hasCol;
-  const endMarker = marker?.end ?? null;
-  if (endMarker) stale.push(endMarker);
+  let endMarker: Node | null = marker?.end ?? null;
   const itemMarkers = marker?.items ?? EMPTY;
+  if (rep.vp) {
+    if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && !warnedMissingVirtual) {
+      warnedMissingVirtual = true;
+      console.warn(
+        `[WebUI] <${host.localName}> uses virtualized <for>, but ` +
+        "'@microsoft/webui-framework/virtual.js' was not imported before startRuntime(). " +
+        'Falling back to ordinary repeat rendering.',
+      );
+    }
+    const anchor = rep.a;
+    if (endMarker) stale.push(endMarker);
+    if (anchor && endMarker && anchor.nextSibling?.nodeType === 1) {
+      const direct = !hasCol && itemMarkers[0]?.parentNode === parent;
+      const stop = direct ? itemMarkers[0] : endMarker;
+      const nodes: Node[] = [];
+      for (let cur: Node | null = anchor.nextSibling; cur && cur !== stop; cur = cur.nextSibling) {
+        nodes.push(cur);
+      }
+      if (direct) {
+        const bot = endMarker.previousSibling;
+        if (bot) { stale.push(bot); endMarker = bot; }
+        for (let i = 0; i < nodes.length; i++) stale.push(nodes[i]);
+      } else if (hasCol) {
+        for (let i = 0; i < nodes.length; i++) stale.push(nodes[i]);
+        rep.y = true;
+        afterHydrateRoot(() => { syncRepeatCore(host, rep, items, true); });
+        return;
+      } else {
+        const staleRows = nodes.splice(1, Math.max(0, nodes.length - 2));
+        for (let i = 0; i < nodes.length; i++) stale.push(nodes[i]);
+        rep.y = false;
+        if (staleRows.length) {
+          if (rep.f === 0) {
+            for (let i = 0; i < staleRows.length; i++) {
+              if (staleRows[i].nodeType === 1) {
+                rep.rs.push({ n: staleRows[i] as Element, v: _U });
+                if (rep.k) rep.ks.push(Symbol() as unknown as AotKey);
+              }
+            }
+          } else {
+            rep.rs.push({ p: rep.o, c: parent, n: staleRows, t: EMPTY, cd: EMPTY, rp: EMPTY, up: noopPatch });
+            if (rep.k) rep.ks.push(Symbol() as unknown as AotKey);
+          }
+        }
+        return;
+      }
+    }
+  } else if (endMarker) {
+    stale.push(endMarker);
+  }
+  rep.y = hasCol;
   const count = itemMarkers.length;
   if (!count) return;
 
@@ -1107,7 +1057,8 @@ export function rebindEntry(rep: AotRepeat, entry: AotLeafRow | AotView, item: u
 export function flushGeneralEntry(host: AotHost, rep: AotGeneralRepeat, view: AotView): void {
   const s = view.s, mode = s ? s.u : 2;
   if (!mode) return;
-  runViewPatch(host, view, s, mode < 2 ? rep.iv : void 0, !!rep.r, mode === 2, true);
+  const rk = !!rep.r || !!(host as unknown as { $gu?: boolean }).$gu;
+  runViewPatch(host, view, s, mode < 2 ? rep.iv : void 0, rk, mode === 2, true);
 }
 
 function insertRange(
@@ -1376,7 +1327,15 @@ function syncRepeatCore(host: AotHost, rep: AotRepeat, resolved: unknown, full?:
   const keyFn = rep.k;
   if (rep.f === 0 && !full && keyFn && syncLeafFastKeyed(rep, items, container, keyFn)) return;
   const order = keyFn && items.length
-    ? collectKeys(items, keyFn, rep.ks, rep.nk, rep.mp!, rep.f === 0 ? rep.rs : undefined)
+    ? collectKeys(
+      items,
+      keyFn,
+      rep.ks,
+      rep.nk,
+      rep.mp!,
+      rep.f === 0 || rep.b.fs === 3 ? rep.rs : undefined,
+      rep.f === 0,
+    )
     : 0;
   if (order === 2 && rep.ks.length === rep.rs.length) return reconcileByKey(host, rep, items, container, full);
   if (keyFn && !order) {

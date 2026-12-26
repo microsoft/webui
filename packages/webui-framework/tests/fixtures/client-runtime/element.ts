@@ -4,52 +4,62 @@
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+import { _clf, _cn, _ft, _hs, _pt, _reg, _rs, _s, _ssi, _vw } from '@microsoft/webui-framework/aot-runtime.js';
+import type { AotComponentSpec, AotHost, AotScope, AotView } from '@microsoft/webui-framework/aot-runtime.js';
 import { registerComponentStyles } from '../../../src/element/style-catalog.js';
-import type { TemplateInstance } from '../../../src/element/types.js';
-import { TEMPLATE_META_VERSION, type TemplateBlockMeta } from '../../../src/template-types.js';
-import {
-  WebUIElement,
-  attr,
-  observable,
-  registerTemplateData,
-  type TemplateMeta,
-} from '@microsoft/webui-framework';
+import { WebUIElement, attr, observable } from '@microsoft/webui-framework';
 
 startRuntime({ styles: inlineStyles, renderCompletion });
 
-const templates: Record<string, TemplateMeta> = {
-  'test-runtime-life': {
-    v: TEMPLATE_META_VERSION,
-    h: '<span></span>',
-    l: [3, 1],
-    tx: [
-      [[1, 0], [0]],
-    ],
-    dp: { label: [0] },
-    p: ['label'],
-    tr: ['label'],
-    ta: ['label'],
-    th: 1,
-  },
-  'test-runtime-effects': {
-    v: TEMPLATE_META_VERSION,
-    h: '<span></span>',
-    l: [3, 1],
-    th: 1,
-  },
-  'test-runtime-throw': {
-    v: TEMPLATE_META_VERSION,
-    h: '<span></span>',
-    l: [3, 1],
-    th: 1,
-  },
-  'test-runtime-immediate': {
-    v: TEMPLATE_META_VERSION,
-    h: '<span></span>',
-    l: [3, 1],
-  },
-  'test-runtime-static-shadow': { v: TEMPLATE_META_VERSION, h: '<span>Ready</span>', l: [3, 1], sd: 1 },
-  'test-runtime-custom-finalizer': { v: TEMPLATE_META_VERSION, h: '<span>Ready</span>', l: [3, 1], sd: 1 },
+const noopPatch = (): void => {};
+
+function makeSpanSpec(html: string, options: { th?: 1; sd?: 1; label?: boolean } = {}): AotComponentSpec {
+  const box = { h: html };
+  const layout = [3, 1];
+  const patch = options.label
+    ? (h: AotHost, v: AotView, s: AotScope | undefined, k: string | undefined, rk: boolean): void => {
+        if (k === void 0 || k === 'label') {
+          if (!rk || _hs(h, s, 'label')) _pt(v.t[0] as Text, _s(_rs(h, s, 'label')));
+        }
+      }
+    : noopPatch;
+  return {
+    r: {
+      h: box,
+      m(h: AotHost, s: AotScope | undefined, pr: AotView | undefined, ct: (ParentNode & Node) | null) {
+        const frag = _clf(box, h.ownerDocument, ct, 1);
+        const view = _vw(frag, s, pr, options.label ? 1 : 0, 0, 0, patch);
+        if (options.label) {
+          const span = frag.firstElementChild;
+          if (span) span.insertBefore(view.t[0] = h.ownerDocument.createTextNode(''), span.firstChild);
+        }
+        view.n = _cn(frag);
+        patch(h, view, s, void 0, false);
+        return view;
+      },
+      y(h: AotHost, rt: Node, s: AotScope | undefined) {
+        const view = _vw(rt as ParentNode & Node, s, void 0, options.label ? 1 : 0, 0, 0, patch);
+        if (options.label) {
+          const si = _ssi(layout, rt, 1, rt.firstChild, null);
+          if (si.e[1]) view.t[0] = _ft(si.e[1]);
+        }
+        return view;
+      },
+      p: patch,
+    },
+    ...(options.sd ? { sd: 1 as const } : {}),
+    ...(options.th ? { th: 1 as const } : {}),
+    ...(options.label ? { tr: ['label'], ta: ['label'], dk: ['label'] } : {}),
+  };
+}
+
+const templates: Record<string, AotComponentSpec> = {
+  'test-runtime-life': makeSpanSpec('<span></span>', { th: 1, label: true }),
+  'test-runtime-effects': makeSpanSpec('<span></span>', { th: 1 }),
+  'test-runtime-throw': makeSpanSpec('<span></span>', { th: 1 }),
+  'test-runtime-immediate': makeSpanSpec('<span></span>'),
+  'test-runtime-static-shadow': makeSpanSpec('<span>Ready</span>', { sd: 1 }),
+  'test-runtime-custom-finalizer': makeSpanSpec('<span>Ready</span>', { sd: 1 }),
 };
 
 export class TestRuntimeLife extends WebUIElement {
@@ -136,18 +146,13 @@ export class TestRuntimeStaticShadow extends WebUIElement {
 }
 
 class TestRuntimeCustomFinalizer extends WebUIElement {
-  protected override $finalize(
-    instance: TemplateInstance,
-    meta: TemplateBlockMeta,
-    elements: readonly (Node | undefined)[],
-  ): void {
-    super.$finalize(instance, meta, elements);
-    (elements[1] as Element).setAttribute('data-finalized', '');
+  protected override hydratedCallback(): void {
+    this.shadowRoot!.querySelector('span')!.setAttribute('data-finalized', '');
   }
 }
 
 function registerTemplates(): void {
-  registerTemplateData(templates);
+  _reg(templates);
 }
 
 const streaming = !!document.querySelector('meta[name="webui-streaming"][content="1"]');

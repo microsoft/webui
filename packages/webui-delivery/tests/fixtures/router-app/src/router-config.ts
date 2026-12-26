@@ -2,8 +2,10 @@
 // Licensed under the MIT license.
 
 import type { RouterConfig } from '@microsoft/webui-delivery/router.js';
+import { loadRouteAotClient } from '../.webui/aot/routes.client.mjs';
 
 export const routerConfig: RouterConfig = {
+  aotRoutes: loadRouteAotClient,
   loaders: {
     'page-alpha': () => Promise.resolve(),
     'page-beta': () => Promise.resolve(),

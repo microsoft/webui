@@ -18,13 +18,12 @@ const fixturesRoot = resolve(packageRoot, 'tests', 'fixtures');
  */
 const ALLOWED_PRIVATE_IMPORTS: Readonly<Record<string, readonly string[]>> = {
   'bench/element.ts': ['render-scheduler.js'],
-  'binding-index/element.ts': ['element/types.js', 'template-types.js'],
   'client-runtime/client-runtime.spec.ts': ['render-scheduler.js'],
-  'client-runtime/element.ts': ['element/style-catalog.js', 'element/types.js', 'template-types.js'],
+  'client-runtime/element.ts': ['element/style-catalog.js'],
   'component-link-sharing/element.ts': ['element/styles.js'],
   'lazy-hydration/element.ts': ['lazy-hydration-contract.js', 'lifecycle.js', 'streaming-mode.js'],
   'lazy-hydration/lazy-hydration.spec.ts': ['render-scheduler.js'],
-  'memory-leak/element.ts': ['render-scheduler.js', 'template-registry.js'],
+  'memory-leak/element.ts': ['render-scheduler.js'],
   'render-completion/element.ts': ['streaming-mode.js'],
   'streaming-bootstrap/streaming-bootstrap.spec.ts': ['streaming-protocol.js'],
   'stylesheet-preload/element.ts': ['element/link-styles.js'],

@@ -24,6 +24,8 @@ export interface AotVirtualEngine {
   dispose(host: AotHost, rep: AotRepeat, remove: boolean | 2): void;
   scrollToIndex(host: AotHost, index: number, options?: VirtualScrollToOptions): Promise<boolean>;
   scrollToKey(host: AotHost, key: string | number, options?: VirtualScrollToOptions): Promise<boolean>;
+  onConnect?(host: AotHost): void;
+  onDisconnect?(host: AotHost): void;
 }
 
 export let aotVirtualEngine: AotVirtualEngine | undefined;

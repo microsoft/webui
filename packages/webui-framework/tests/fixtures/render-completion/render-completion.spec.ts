@@ -1783,10 +1783,10 @@ test('re-entrant $flush() in @attr attributeChangedCallback does not swallow nes
         }
       }
       // Share test-completion-child's compiled template under the subclass tag.
-      const templates = (window as unknown as { __webui?: { templates?: Record<string, unknown> } }).__webui?.templates;
-      if (templates?.['test-completion-child']) {
-        templates['test-reentrant-attr-child'] = templates['test-completion-child'];
-      }
+      (window as unknown as { __cloneAotSpec?: (from: string, to: string) => void }).__cloneAotSpec?.(
+        'test-completion-child',
+        'test-reentrant-attr-child',
+      );
       customElements.define('test-reentrant-attr-child', ReentrantAttrChild);
     }
 

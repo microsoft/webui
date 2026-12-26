@@ -112,6 +112,8 @@ pub(crate) struct CondMeta {
     pub(crate) cond: PlannedCond,
     pub(crate) target: BlockRef,
     pub(crate) slot: TemplateSlot,
+    /// Lazy trigger kind (`1` = intent, `2` = idle, `3` = eager, `4` = demand/default).
+    pub(crate) trigger: u8,
 }
 
 /// Compiled virtualized `<for>` plan metadata (`vp[i]`).
@@ -1033,10 +1035,16 @@ fn parse_conds(
             )));
         }
         let target = parse_block_ref(&tuple[1], is_lazy_fragment, "c.blockIndex")?;
+        let trigger = tuple
+            .get(3)
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(4);
         out.push(CondMeta {
             cond: parse_condition(&tuple[0], "c.cond")?,
             target,
             slot: parse_slot(&tuple[2], "c.slot")?,
+            trigger,
         });
     }
     Ok(out)

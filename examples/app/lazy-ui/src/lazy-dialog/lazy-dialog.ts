@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 import { attr, observable, WebUIElement } from '@microsoft/webui-framework';
+import { loadLazyAotRegion } from '../../.webui/aot/lazy.client.mjs';
 import { fetchState } from '../state-api.js';
 
 export interface ViewPreferences {
@@ -25,7 +26,19 @@ export class LazyDialog extends WebUIElement {
   private generation = 0;
 
   override hydratedCallback(): void {
-    if (this.settingsReady) this.dialog.showModal();
+    if (this.settingsReady) {
+      void this.loadPreview();
+      this.dialog.showModal();
+    }
+  }
+
+  prefetch(): void {
+    void loadLazyAotRegion('lazy-dialog::lazy:@0').catch(() => undefined);
+    void this.loadPreview().catch(() => undefined);
+  }
+
+  private loadPreview(): Promise<unknown> {
+    return import('../layout-preview/layout-preview.js');
   }
 
   override disconnectedCallback(): void {
@@ -59,7 +72,10 @@ export class LazyDialog extends WebUIElement {
     this.settingsLoading = true;
     this.settingsError = '';
     try {
-      const state = await fetchState('settings', this.slowData, request.signal);
+      const [state] = await Promise.all([
+        fetchState('settings', this.slowData, request.signal),
+        this.loadPreview(),
+      ]);
       if (generation !== this.generation || request.signal.aborted) return;
       this.setState(state);
       this.densityDraft = this.compactMode ? 'compact' : 'comfortable';

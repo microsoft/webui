@@ -28,6 +28,12 @@ import { runWebUIClientBuild } from "../../build-client.mjs";
 import { fileURLToPath } from "node:url";
 
 await runWebUIClientBuild({
+  prepare: {
+    plugin: "webui",
+    css: "style",
+    theme: "@microsoft/webui-examples-theme",
+    minify: true,
+  },
   // Object form so the island lands at `dist/weather-panel.js` rather than
   // inheriting its `src/weather-panel/` directory.
   entries: {

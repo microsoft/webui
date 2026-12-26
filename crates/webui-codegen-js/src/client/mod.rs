@@ -143,13 +143,14 @@ pub fn emit_client(
     styles::emit_shared_and_style_files(protocol, &style_units, &mut files);
     let known_set: BTreeSet<&str> = components.keys().copied().collect();
     let module_graph = graph::plan_client_module_graph(protocol, entry_name, &known_set)?;
-    let lazy_out = lazy::emit_lazy_files(
-        protocol,
-        &known_set,
-        &component_stems,
+    let lazy_ctx = lazy::LazyEmitCtx {
+        known_components: &known_set,
+        component_stems: &component_stems,
+        style_units: &style_units,
+        comp_style_plans: &comp_style_plans,
         runtime_spec,
-        &mut files,
-    )?;
+    };
+    let lazy_out = lazy::emit_lazy_files(protocol, &lazy_ctx, &mut files)?;
     let has_lazy = lazy_out.entry.is_some();
 
     let comp_ctx = ComponentEmitCtx {

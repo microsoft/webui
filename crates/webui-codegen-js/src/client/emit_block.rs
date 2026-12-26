@@ -567,6 +567,24 @@ fn emit_general_block_with_suffix(
     if block.skip_mode == 3 {
         out.push_str(",fs:3");
     }
+    let mut lazy_ids: Vec<&str> = Vec::new();
+    for c in &block.conds {
+        if let BlockRef::External(id) = &c.target {
+            if !ctx.external_blocks.contains_key(id) && !lazy_ids.contains(&id.as_str()) {
+                lazy_ids.push(id.as_str());
+            }
+        }
+    }
+    if !lazy_ids.is_empty() {
+        out.push_str(",lz:[");
+        for (i, id) in lazy_ids.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(out, id);
+        }
+        out.push(']');
+    }
     out.push_str("};\n");
     Ok(())
 }
@@ -1899,6 +1917,16 @@ fn emit_component_descriptor(
     if let Some(wp) = meta.work_policy {
         let _ = write!(out, ",wp:{wp}");
     }
+    let has_lazy_cond = std::iter::once(&meta.root)
+        .chain(meta.blocks.iter())
+        .any(|b| {
+            b.conds.iter().any(|c| {
+                matches!(&c.target, BlockRef::External(id) if !ctx.external_blocks.contains_key(id))
+            })
+        });
+    if has_lazy_cond {
+        out.push_str(",lo:1");
+    }
     if !meta.root.deps.is_empty() {
         out.push_str(",dk:[");
         for (i, k) in meta.root.deps.keys().enumerate() {
@@ -1908,6 +1936,23 @@ fn emit_component_descriptor(
             push_js_string(out, k);
         }
         out.push(']');
+        let mut group_by_slots = HashMap::new();
+        let mut groups: Vec<usize> = Vec::with_capacity(meta.root.deps.len());
+        for slots in meta.root.deps.values() {
+            let next_id = group_by_slots.len();
+            let gid = *group_by_slots.entry(slots.as_slice()).or_insert(next_id);
+            groups.push(gid);
+        }
+        if group_by_slots.len() < groups.len() {
+            out.push_str(",dg:[");
+            for (i, gid) in groups.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{gid}");
+            }
+            out.push(']');
+        }
     }
 
     // List all static HTML boxes owned by this component so `registerAotTemplates`

@@ -17,10 +17,13 @@ test('manual and routed E2E application sources type-check without generated laz
   const canonical = (path: string): string =>
     process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
   // Warm worktree output must not make this fresh-checkout regression pass.
-  const generated = canonical(resolve(root, 'tests/fixtures/dist/lazy-pages/generated'));
+  const generatedDirs = [
+    canonical(resolve(root, 'tests/fixtures/dist/lazy-pages/generated')),
+    canonical(resolve(root, 'tests/fixtures/dist/_aot')),
+  ];
   const isGenerated = (path: string): boolean => {
     const absolute = canonical(path);
-    return absolute === generated || absolute.startsWith(generated + sep);
+    return generatedDirs.some(dir => absolute === dir || absolute.startsWith(dir + sep));
   };
   const api = new API({
     cwd: root,

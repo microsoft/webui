@@ -85,6 +85,20 @@ export interface AotBlockSpec {
   readonly e?: 1;
   /** Compiler-verified `Object.is` row identity-skip flag (`3`). */
   readonly fs?: 3;
+  /** Direct `<if lazy>` region IDs owned by this block (for trigger arming). */
+  readonly lz?: readonly string[];
+}
+
+/** Compiler-emitted metadata for one `<if lazy>` region. */
+export interface AotLazyRegionMeta {
+  /** Trigger kind: `1` = intent, `2` = idle, `3` = eager, `4` = demand. */
+  readonly t: number;
+  /** Owning component tag name. */
+  readonly o: string;
+  /** Condition root path names (`$prefetch(path)`). */
+  readonly p?: readonly string[];
+  /** Exclusive Link stylesheet hrefs to preload in parallel with the chunk. */
+  readonly s?: readonly string[];
 }
 
 /** Root section descriptor (`m` may be `0` when the compiler elided an SSR-only root). */
@@ -204,8 +218,13 @@ export interface AotComponentSpec {
   readonly nb?: 1;
   readonly hl?: 1;
   readonly se?: 1;
+  /** Compiler-owned hydration/render work policy (`1`..`4`). */
   readonly wp?: 1 | 2 | 3 | 4;
+  /** Present (`1`) when any block owns a `<if lazy>` conditional (mixed-CSS shadow domOnly). */
+  readonly lo?: 1;
   readonly dk?: readonly string[];
+  /** Optional parallel slot-equivalence group IDs for `dk` (emitted only when two roots share identical slots). */
+  readonly dg?: readonly number[];
   /** Static HTML boxes owned by this component, frozen and registered at `registerAotTemplates` time. */
   readonly bs?: readonly AotHtmlBox[];
 }

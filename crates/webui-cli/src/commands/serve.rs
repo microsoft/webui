@@ -760,11 +760,25 @@ fn build_and_render(
         &[]
     };
     if let Some(output_dir) = &config.modules_out {
+        let client_out = config
+            .publishes_lazy_scripts
+            .then_some(build_result.js_client_output.as_ref())
+            .flatten();
         component_asset_output::publish_with(
             output_dir,
             &build_result.component_asset_files,
             lazy_scripts,
-            write_metafile,
+            || {
+                if let Some(client_out) = client_out {
+                    webui::write_js_client_files(output_dir, client_out).with_context(|| {
+                        format!(
+                            "Failed to write split AOT client modules to {}",
+                            output_dir.display()
+                        )
+                    })?;
+                }
+                write_metafile()
+            },
         )?;
     } else {
         write_metafile()?;
@@ -4124,6 +4138,7 @@ mod tests {
             .contains("import '@microsoft/webui-framework/lazy.js';"));
         let declared = fs::metadata(&declaration_path).unwrap().modified().unwrap();
         assert!(!generated.join("lazy-regions.webui.js").exists());
+        assert!(generated.join("aot/entry.client.mjs").is_file());
         build_and_render(&config, None).unwrap();
         assert_eq!(
             fs::metadata(&module_path).unwrap().modified().unwrap(),
@@ -4156,6 +4171,7 @@ mod tests {
         assert!(result.has_lazy_scripts);
         assert!(!owned.path().join(webui::LAZY_SCRIPTS_MODULE).exists());
         assert!(!owned.path().join(webui::LAZY_SCRIPTS_DECLARATION).exists());
+        assert!(!owned.path().join("aot/entry.client.mjs").exists());
     }
 
     #[test]

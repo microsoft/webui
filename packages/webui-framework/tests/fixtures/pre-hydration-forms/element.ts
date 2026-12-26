@@ -2,7 +2,11 @@
 // Licensed under the MIT license.
 
 import { observable, WebUIElement } from '@microsoft/webui-framework';
+import { aotRegistry } from '@microsoft/webui-framework/aot-runtime.js';
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+
+(window as unknown as { __aotFc?: (tag: string) => number | undefined }).__aotFc = (tag: string) =>
+  aotRegistry.get(tag)?.fc ? 1 : undefined;
 import '@microsoft/webui-framework/lazy-hydration.js';
 import { installInteractionHydration } from '@microsoft/webui-framework/interaction-hydration.js';
 

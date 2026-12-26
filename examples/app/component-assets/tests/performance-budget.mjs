@@ -10,34 +10,30 @@ import {
   gzipSync,
 } from 'node:zlib';
 
-// Release production build of main 6ceba632 merged with the lazy-region
-// redesign: shared Link sheets and per-request asset-base resolution in
-// styles.js.
+// AOT compiled client JS baseline: eliminates the interpreted template runtime
+// from startup (-20% raw startup) while compiling each lazy component into a
+// standalone zero-eval ES module (`aot/components/<tag>.client.mjs`).
 const BASELINE = {
-  startupRaw: 89_976,
-  startupGzip: 28_811,
-  startupBrotli: 25_260,
-  totalRaw: 92_203,
-  totalGzip: 29_979,
-  totalBrotli: 26_223,
-  coldRaw: 1_388,
-  coldGzip: 737,
-  coldBrotli: 609,
-  startupRequests: 2,
+  startupRaw: 71_331,
+  startupGzip: 26_712,
+  startupBrotli: 24_061,
+  totalRaw: 76_149,
+  totalGzip: 29_409,
+  totalBrotli: 26_363,
+  coldRaw: 2_544,
+  coldGzip: 1_211,
+  coldBrotli: 1_045,
+  startupRequests: 3,
   coldRequests: 2,
 };
 
 const BUDGETS = {
-  // Include the one-time condition-plan validator, partial-bootstrap guards,
-  // `$hydratedFromSSR` tracking (#736), SSR inline CSS deduplication (#737),
-  // and nested `<for>` live-range bounds, LIS keyed reconciliation, progressive
-  // `moveBefore()` / `connectedMoveCallback()`, and Safari focus fallback.
-  startupRaw: 94_500,
-  startupGzip: 31_050,
-  startupBrotli: 27_700,
-  totalRaw: 96_650,
+  startupRaw: 78_500,
+  startupGzip: 29_500,
+  startupBrotli: 26_500,
+  totalRaw: 84_000,
   totalGzip: 32_200,
-  totalBrotli: 28_650,
+  totalBrotli: 29_000,
   coldRaw: Math.ceil(BASELINE.coldRaw * 1.1),
   coldGzip: Math.ceil(BASELINE.coldGzip * 1.1),
   coldBrotli: Math.ceil(BASELINE.coldBrotli * 1.1),
@@ -54,7 +50,7 @@ if (Object.values(metafile.outputs).some(output => Object.keys(output.inputs).so
 }
 const outputs = metafile.outputs;
 const entry = findOutput('src/index.ts');
-const lazy = findOutput('.webui/lazy-panel.webui.js');
+const lazy = findOutput('.webui/aot/components/lazy-panel.client.mjs');
 const startup = staticClosure(entry);
 const cold = staticClosure(lazy);
 for (const output of startup) cold.delete(output);

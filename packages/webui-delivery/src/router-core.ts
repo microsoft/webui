@@ -336,7 +336,10 @@ export class WebUIRouter {
           hasCache: (p) => cache.has(p) || this.preparedPreload?.has(p) === true,
           storeCache: (p, d, pre, streaming) =>
             cache.store(p, d, pre, streaming),
-          fetchPartial: (p, s, spec, onResp, onMeta) => this.fetchPartial(p, s, spec, onResp, onMeta),
+          fetchPartial: (p, s, spec, onResp, onMeta) => {
+            if (this.config.aotRoutes) void this.config.aotRoutes(p).catch(() => {});
+            return this.fetchPartial(p, s, spec, onResp, onMeta);
+          },
       }));
     }
 
@@ -469,12 +472,14 @@ export class WebUIRouter {
     const runtime = window.__webui as RouterRuntimeGlobal | undefined;
     const registry = runtime?.templates;
     if (registry) {
-      for (const template of Object.values(registry)) {
-        if (template && typeof template === 'object') {
-          throw new Error(
-            '[Router] Template collection requires an ownership-aware cache adapter. ' +
-            "Import your renderer's template-cache entry before component definitions.",
-          );
+      if (!this.config.aotRoutes) {
+        for (const template of Object.values(registry)) {
+          if (template && typeof template === 'object') {
+            throw new Error(
+              '[Router] Template collection requires an ownership-aware cache adapter. ' +
+              "Import your renderer's template-cache entry before component definitions.",
+            );
+          }
         }
       }
       for (const tag of Object.keys(registry)) {

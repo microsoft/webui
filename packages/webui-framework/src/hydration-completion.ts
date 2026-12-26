@@ -534,6 +534,7 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
     },
     base[6],
     work => (work ? wrapRenderObserver(work) : idleWork),
+    base[8],
   ];
 }
 

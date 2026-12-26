@@ -1,12 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { build as buildProtocol } from '@microsoft/webui/build.js';
+import { prepareBuild, type PreparedBuild } from '@microsoft/webui/build.js';
 import { Protocol } from '@microsoft/webui';
 import type { StreamStep } from '@microsoft/webui';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { relative, resolve, sep } from 'node:path';
 import type { FixtureRequestContext } from './fixture-server.js';
 import { bundleFixtureClient, workspaceRoot } from './fixture-build.ts';
+import { writeAotClientFiles } from './fixture-render.ts';
+
+const LICENSE_HEADER = '// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\n';
+
+function toPosixRelative(fromDir: string, toFile: string): string {
+  const rel = relative(fromDir, toFile).split(sep).join('/');
+  return rel.startsWith('.') ? rel : `./${rel}`;
+}
 
 interface StreamingFixtureOptions {
   fixturePath: string;
@@ -38,12 +47,85 @@ export async function prepareStreamingFixture({
   tsconfig,
 }: StreamingFixtureOptions): Promise<(context: FixtureRequestContext) => boolean> {
   const publicPath = '/dist/streaming-bootstrap/';
-  const applicationPath = resolve(fixturePath, 'application.ts');
-  const streamingPath = resolve(fixturePath, 'streaming.ts');
+  const aotRoot = resolve(outDir, '_aot');
+  mkdirSync(aotRoot, { recursive: true });
+
+  const preparedMap = new Map<string, PreparedBuild>();
+  for (const entry of ['page.html', 'static.html', 'bundled.html', 'dpu.html']) {
+    const prepared = prepareBuild({
+      appDir: resolve(fixturePath, 'src'),
+      entry,
+      plugin: 'webui',
+      css: 'style',
+      cssBundle: entry === 'bundled.html',
+      keepClientTemplates: true,
+    });
+    if (!prepared.jsClientFiles || !prepared.jsClientEntry) {
+      throw new Error(`Streaming fixture emitted no AOT client modules for ${entry}.`);
+    }
+    writeAotClientFiles(resolve(aotRoot, entry.replace(/\.html$/, '')), prepared.jsClientFiles);
+    preparedMap.set(entry, prepared);
+  }
+
+  const appRel = JSON.stringify(toPosixRelative(aotRoot, resolve(fixturePath, 'application.ts')));
+  const applicationEntryPath = resolve(aotRoot, 'application-entry.ts');
+  writeFileSync(
+    applicationEntryPath,
+    `${LICENSE_HEADER}import { registerAotClient } from './page/aot/entry.client.mjs';\nregisterAotClient();\nimport ${appRel};\n`,
+    'utf-8',
+  );
+  const bundledAppEntryPath = resolve(aotRoot, 'bundled-app-entry.ts');
+  writeFileSync(
+    bundledAppEntryPath,
+    `${LICENSE_HEADER}import { registerAotClient } from './bundled/aot/entry.client.mjs';\nregisterAotClient();\nimport ${appRel};\n`,
+    'utf-8',
+  );
+  const dpuAppEntryPath = resolve(aotRoot, 'dpu-app-entry.ts');
+  writeFileSync(
+    dpuAppEntryPath,
+    `${LICENSE_HEADER}import { registerAotClient } from './dpu/aot/entry.client.mjs';\nregisterAotClient();\nimport ${appRel};\n`,
+    'utf-8',
+  );
+  const streamingHostsEntryPath = resolve(aotRoot, 'streaming-hosts-entry.ts');
+  writeFileSync(
+    streamingHostsEntryPath,
+    [
+      LICENSE_HEADER + `import { registerAotClient } from './static/aot/entry.client.mjs';`,
+      `import { startRuntime } from '@microsoft/webui-framework/runtime.js';`,
+      `import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';`,
+      `import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';`,
+      'startRuntime({ client: registerAotClient, styles: inlineStyles, staticHosts });',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+  const streamingEntryPath = resolve(aotRoot, 'streaming-entry.ts');
+  writeFileSync(
+    streamingEntryPath,
+    [
+      LICENSE_HEADER + `import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';`,
+      `import { streamingSpans } from '@microsoft/webui-framework/streaming/spans.js';`,
+      `import { streamingStyles } from '@microsoft/webui-framework/streaming/styles.js';`,
+      `import { streamingStaticHosts } from '@microsoft/webui-framework/streaming/static-hosts.js';`,
+      'startStreaming({',
+      '  spans: streamingSpans,',
+      '  styles: streamingStyles,',
+      `  staticHosts: streamingStaticHosts(() => import('./streaming-hosts-entry.ts') as Promise<unknown> as Promise<void>),`,
+      '});',
+      '',
+    ].join('\n'),
+    'utf-8',
+  );
+
   const projectionPath = resolve(outDir, 'webui-projection.json');
   const built = await bundleFixtureClient({
     project: workspaceRoot,
-    entries: { application: applicationPath, streaming: streamingPath },
+    entries: {
+      application: applicationEntryPath,
+      'application-bundled': bundledAppEntryPath,
+      'application-dpu': dpuAppEntryPath,
+      streaming: streamingEntryPath,
+    },
     outDir,
     publicPath,
     entryNames: '[name]-[hash].js',
@@ -58,21 +140,25 @@ export async function prepareStreamingFixture({
   const servedUrl = (output: string): string =>
     publicPath + relative(outDir, resolve(workspaceRoot, output)).split(sep).join('/');
   let application: string | undefined;
+  let bundledApplication: string | undefined;
+  let dpuApplication: string | undefined;
   let coordinatorOutput: string | undefined;
   let templateHostRuntime: string | undefined;
   for (const [output, details] of Object.entries(built.metafile.outputs)) {
     const href = servedUrl(output);
     if (details.entryPoint) {
-      if (resolve(workspaceRoot, details.entryPoint) === applicationPath) application = href;
-      if (resolve(workspaceRoot, details.entryPoint) === streamingPath) coordinatorOutput = output;
-    }
-    if (Object.keys(details.inputs).some(input =>
-      /\/static-host\.[jt]s$/.test(input.replaceAll('\\', '/')))) {
-      if (templateHostRuntime) throw new Error('Streaming fixture bundled two template-host runtimes.');
-      templateHostRuntime = href;
+      const resolvedEntry = resolve(workspaceRoot, details.entryPoint);
+      if (resolvedEntry === applicationEntryPath) application = href;
+      if (resolvedEntry === bundledAppEntryPath) bundledApplication = href;
+      if (resolvedEntry === dpuAppEntryPath) dpuApplication = href;
+      if (resolvedEntry === streamingEntryPath) coordinatorOutput = output;
+      if (resolvedEntry === streamingHostsEntryPath) {
+        if (templateHostRuntime) throw new Error('Streaming fixture bundled two template-host runtimes.');
+        templateHostRuntime = href;
+      }
     }
   }
-  if (!application || !templateHostRuntime || !coordinatorOutput) {
+  if (!application || !bundledApplication || !dpuApplication || !templateHostRuntime || !coordinatorOutput) {
     throw new Error('Streaming fixture is missing an application, streaming, or lazy template-host entry.');
   }
   const closure = new Set([coordinatorOutput]);
@@ -102,32 +188,56 @@ export async function prepareStreamingFixture({
     head += `<link rel="modulepreload" href="${attribute(href)}">`;
   }
   head += `<script type="module" async src="${attribute(assets.coordinator.src)}"></script>`;
-  const applicationScript =
-    `<script type="module" src="${attribute(application)}" fetchpriority="low"></script>`;
-  const earlyApplicationScript =
-    `<script type="module" async src="${attribute(application)}"></script>`;
+  const scriptTagFor = (src: string, isEarly: boolean): string =>
+    isEarly
+      ? `<script type="module" async src="${attribute(src)}"></script>`
+      : `<script type="module" src="${attribute(src)}" fetchpriority="low"></script>`;
+  const dpuEarlyScript = scriptTagFor(dpuApplication, true);
   const protocols = new Map<string, Protocol>();
-  for (const entry of ['page.html', 'static.html', 'bundled.html', 'dpu.html']) {
-    const compiled = buildProtocol({
-      appDir: resolve(fixturePath, 'src'),
-      entry,
-      plugin: 'webui',
-      css: 'style',
-      cssBundle: entry === 'bundled.html',
-      projectionManifests: [projectionPath],
-      keepClientTemplates: true,
-    });
+  for (const [entry, prepared] of preparedMap) {
+    const compiled = prepared.finish({ projectionManifests: [projectionPath] });
     if (!compiled.protocol?.length) {
       throw new Error(`Streaming fixture compiled no protocol for ${entry}.`);
     }
     protocols.set(entry, new Protocol(compiled.protocol, { plugin: 'webui' }));
   }
-  const lightAppPath = resolve(fixturePath, 'light-routed-app.ts');
+
+  const preparedLightRouted = prepareBuild({
+    appDir: resolve(fixturePath, 'src'),
+    entry: 'light-routed.html',
+    dom: 'light',
+    css: 'link',
+    plugin: 'webui',
+    keepClientTemplates: true,
+  });
+  if (!preparedLightRouted.jsClientFiles || !preparedLightRouted.jsClientEntry) {
+    throw new Error('Streaming fixture emitted no AOT client modules for light-routed.html.');
+  }
+  const lightAotDir = resolve(aotRoot, 'light-routed');
+  writeAotClientFiles(lightAotDir, preparedLightRouted.jsClientFiles);
+  const lightRegisterPath = resolve(aotRoot, 'light-routed-register.ts');
+  const lightRoutesImport = preparedLightRouted.jsClientRoutesEntry
+    ? `import { loadRouteAotClient } from ${JSON.stringify(`./light-routed/${preparedLightRouted.jsClientRoutesEntry}`)};\n` +
+      `(window as unknown as { __lightAotRoutes?: (path: string) => Promise<unknown> }).__lightAotRoutes = loadRouteAotClient;\n` +
+      `void loadRouteAotClient(location.pathname);\n`
+    : '';
+  writeFileSync(
+    lightRegisterPath,
+    `${LICENSE_HEADER}import { registerAotClient } from ${JSON.stringify(`./light-routed/${preparedLightRouted.jsClientEntry}`)};\n` +
+      `registerAotClient();\n${lightRoutesImport}`,
+    'utf-8',
+  );
+  const lightEntryPath = resolve(aotRoot, 'light-routed-entry.ts');
+  writeFileSync(
+    lightEntryPath,
+    `${LICENSE_HEADER}import './light-routed-register.ts';\nimport ${JSON.stringify(toPosixRelative(aotRoot, resolve(fixturePath, 'light-routed-app.ts')))};\n`,
+    'utf-8',
+  );
   const lightOutDir = resolve(outDir, 'light-routed');
   const lightProjectionPath = resolve(outDir, 'light-routed-projection.json');
   const lightBuilt = await bundleFixtureClient({
     project: workspaceRoot,
-    entries: { 'light-routed-app': lightAppPath },
+    entries: { 'light-routed-app': lightEntryPath },
     outDir: lightOutDir,
     publicPath: `${publicPath}light-routed/`,
     entryNames: '[name]-[hash].js',
@@ -141,7 +251,7 @@ export async function prepareStreamingFixture({
   });
   let lightAppHref: string | undefined;
   for (const [output, details] of Object.entries(lightBuilt.metafile.outputs)) {
-    if (details.entryPoint && resolve(workspaceRoot, details.entryPoint) === lightAppPath) {
+    if (details.entryPoint && resolve(workspaceRoot, details.entryPoint) === lightEntryPath) {
       lightAppHref =
         `${publicPath}light-routed/` +
         relative(lightOutDir, resolve(workspaceRoot, output)).split(sep).join('/');
@@ -151,15 +261,7 @@ export async function prepareStreamingFixture({
     throw new Error('Streaming fixture failed to bundle light-routed-app.');
   }
   const lightAppScript = `<script type="module" async src="${attribute(lightAppHref)}"></script>`;
-  const compiledLightRouted = buildProtocol({
-    appDir: resolve(fixturePath, 'src'),
-    entry: 'light-routed.html',
-    dom: 'light',
-    css: 'link',
-    plugin: 'webui',
-    projectionManifests: [lightProjectionPath],
-    keepClientTemplates: true,
-  });
+  const compiledLightRouted = preparedLightRouted.finish({ projectionManifests: [lightProjectionPath] });
   if (!compiledLightRouted.protocol?.length) {
     throw new Error('Streaming fixture compiled no protocol for light-routed.html.');
   }
@@ -406,7 +508,7 @@ export async function prepareStreamingFixture({
       const session = protocol.streamResponse({
         entry: 'dpu.html',
         nonce: 'streaming-fixture',
-        headInject: head + earlyApplicationScript,
+        headInject: head + dpuEarlyScript,
         bodyInject: '',
       });
       const boundaries = new Map<string, number>();
@@ -525,11 +627,12 @@ export async function prepareStreamingFixture({
     const protocol = protocols.get(entry);
     if (!protocol) throw new Error(`Streaming fixture has no protocol for ${entry}.`);
     const early = url.searchParams.has('early');
+    const appSrc = entry === 'bundled.html' ? bundledApplication : application;
     const options = {
       entry,
       nonce: 'streaming-fixture',
-      headInject: early ? head + earlyApplicationScript : head,
-      bodyInject: staticOnly || early ? '' : applicationScript,
+      headInject: early ? head + scriptTagFor(appSrc, true) : head,
+      bodyInject: staticOnly || early ? '' : scriptTagFor(appSrc, false),
     };
     if (url.searchParams.has('ordinary')) {
       send(200, protocol.render({

@@ -257,12 +257,13 @@ BenchDialog${n}.define('${tag}');\n`);
   }
   write('main.ts', `${legacyFramework ? '' : `import { startRuntime } from ${framework('runtime.ts')};
 import { linkStyles } from ${framework('styles-link.ts')};
-import { renderCompletion } from ${framework('render-completion.ts')};`}
-${variant === 'plain' ? '' : `import './.webui/lazy.webui.js';\n`}import { bench } from './bench_client.js';
+import { renderCompletion } from ${framework('render-completion.ts')};
+import { registerAotClient } from './.webui/aot/entry.client.mjs';`}
+import { bench } from './bench_client.js';
 import './bench-badge.js';
 import './bench-app.js';
 ${imports}bench.configure(${JSON.stringify(owners)}, '${ownerTag(scenario.target)}');
-${legacyFramework ? '' : 'startRuntime({ styles: linkStyles, renderCompletion });'}
+${legacyFramework ? '' : 'startRuntime({ client: registerAotClient, styles: linkStyles, renderCompletion });'}
 `);
   return owners;
 }
@@ -289,7 +290,6 @@ async function generate() {
         // The generated loader never depends on the projection, so it is built
         // first and bundled like application code.
         const prepared = prepareBuild(options);
-        const generated = prepared.lazyScriptsModule;
         prepared.writeModules();
         const manifest = join(dir, 'webui-projection.json');
         const outfile = join(dir, 'dist', 'app.js');
@@ -299,26 +299,22 @@ async function generate() {
         }));
         await buildExampleClient(esbuild, compileProjection, {
           project: root, entries: { app: join(dir, 'main.ts') }, outDir: dirname(outfile),
-          // This benchmark serves one script, as before: IIFE keeps
-          // dynamic runtime helpers in that one asset without an ESM waterfall.
-          format: 'iife', minify: true, target: 'es2022', tsconfig,
+          format: variant === 'plain' ? 'iife' : 'esm', minify: true, target: 'es2022', tsconfig,
           ...(client.entry ? { aliases: {
             '@microsoft/webui-framework/runtime.js': resolve(dirname(client.entry), 'runtime.js'),
+            '@microsoft/webui-framework/aot-runtime.js': resolve(dirname(client.entry), 'aot-runtime.js'),
             '@microsoft/webui-framework/styles/link.js': resolve(dirname(client.entry), 'styles/link.js'),
             '@microsoft/webui-framework/render-completion.js': resolve(dirname(client.entry), 'render-completion-entry.js'),
-            '@microsoft/webui-framework/lazy.js': resolve(dirname(client.entry), 'lazy-entry.js'),
             '@microsoft/webui-framework': resolve(client.entry),
           } } : {}),
           nodePaths: [join(root, 'examples', 'app', 'commerce', 'node_modules')],
           manifestPath: manifest,
         });
         const built = prepared.finish({ projectionManifests: [manifest] });
-        assert.deepEqual(built.lazyScriptsModule, generated, 'lazy.webui.js is stable across preparation and finalization');
         const packs = new Map();
         for (const pack of built.lazyPackFiles ?? []) {
           packs.set(pack.fileName, compress(Buffer.from(pack.content)));
         }
-        assert.equal(packs.size, variant === 'plain' ? 0 : scenario.dialogs);
         fixtures.set(`${id}/${variant}`, {
           id, variant, owners, target: ownerTag(scenario.target),
           html: new Protocol(built.protocol, { plugin: 'webui' })

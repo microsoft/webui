@@ -59,6 +59,7 @@ import {
   isStreamingHydrationMode,
   resumeStreamingRoot,
   STREAMED_HOST_ATTR,
+  STREAMING_BOUNDARY_ABANDON,
   STREAMING_BOUNDARY_ACTIVATE,
   type ActivationOutcome,
 } from './streaming-mode.js';
@@ -99,7 +100,15 @@ import {
   takePendingParentState,
   WEBUI_SET_STATE_KEY,
 } from './element/dom.js';
-import { _rc, disposeView, hydrateRoot, withIsolatedStructuralQueues } from './element/diff.js';
+import { lazyAotEngine } from './element/lazy-contract.js';
+import { validateTrustedTemplateBlock } from './trusted-types-policy.js';
+import type { TemplateBlockMeta } from './template-types.js';
+import {
+  _rc,
+  disposeView,
+  hydrateRoot,
+  withIsolatedStructuralQueues,
+} from './element/diff.js';
 import { bindAotStaticHostBridge } from './static-hosts-contract.js';
 import { aotVirtualEngine } from './virtual-contract.js';
 import type {
@@ -145,14 +154,15 @@ setKnownTagChecker((tag) => aotRegistry.has(tag) || pendingDefinitions.has(tag) 
 connectAotRegistry(
   (tag, spec) => {
     if (!aotRuntimeReady) return;
+    if (spec.hl) componentStyleRuntime?.pt?.(styleMetaShim(spec));
     runHydrationBatch(() => {
       completeDefinition(tag, spec);
       flushWaitingHosts(tag, spec);
     });
     staticHostHook?.(tag, spec);
   },
-  (styles) => {
-    registerStyles(styles);
+  (styles, deferLinks) => {
+    registerStyles(styles, deferLinks);
   },
 );
 
@@ -236,10 +246,21 @@ function loadBootstrapData(): void {
   if (incomingStyles !== undefined) registerStyles(incomingStyles);
 }
 
-function registerStyles(styles: unknown): void {
+function registerStyles(styles: unknown, deferLinks?: boolean): void {
   if (!styles) return;
-  if (styleCatalogBridge) styleCatalogBridge[3](styles as ComponentStyles);
-  else queueCatalogStyles(styles);
+  if (styleCatalogBridge) {
+    const prepared = styleCatalogBridge[3](styles as ComponentStyles);
+    if (prepared) {
+      if (deferLinks && typeof document < 'u' && document.readyState !== 'complete') {
+        const run = (): void => { componentStyleRuntime?.ps?.(prepared); };
+        if (typeof window < 'u') window.addEventListener('load', run, { once: true });
+      } else {
+        componentStyleRuntime?.ps?.(prepared);
+      }
+    }
+  } else {
+    queueCatalogStyles(styles);
+  }
 }
 
 /** Read the SSR bootstrap state (or a single top-level key). */
@@ -473,6 +494,7 @@ function styleMetaShim(spec: AotComponentSpec): TemplateMeta {
       h: spec.r.h.h,
       sd: spec.sd,
       b: spec.bs as unknown as TemplateMeta['b'],
+      lp: spec.lo ? {} : undefined,
     };
     registerTrustedBox(shim);
     metaShimCache.set(spec, shim);
@@ -779,11 +801,14 @@ export class AotElement extends HTMLElement implements AotHost {
   declare $pk: boolean | undefined;
   declare private $wc: readonly string[] | null | undefined;
   declare private $lm: LazyHydrationMode | undefined;
+  declare private $pw: Set<string> | undefined;
+  declare private $gu: boolean | undefined;
   declare [LAZY_HYDRATION_ACTIVATE]: (state?: Record<string, unknown>) => void;
   declare [STREAMING_BOUNDARY_ACTIVATE]: (
     state?: Record<string, unknown>,
     bypassAncestor?: Element,
   ) => ActivationOutcome;
+  declare [STREAMING_BOUNDARY_ABANDON]: () => void;
   protected $fch(): (() => readonly [
     (root: ShadowRoot | HTMLElement, host: HTMLElement, guard: boolean) => FormHydrationState,
     (root: ShadowRoot | HTMLElement, host: HTMLElement, state: FormHydrationState, ok?: boolean) => void,
@@ -848,7 +873,7 @@ export class AotElement extends HTMLElement implements AotHost {
     if (dq) {
       this.$dq = 0;
       if (dq & 4) this.$sa();
-      if ((dq & 3) === 2) return;
+      if ((dq & 3) === 2 && !this.$dp && !(this as unknown as { $pc?: Map<string, unknown> }).$pc) return;
     }
     if (this.$deferredSSR) {
       renderWork?.c(this);
@@ -869,10 +894,12 @@ export class AotElement extends HTMLElement implements AotHost {
     if (this.$dm) return;
     if (this.$h && this.$r) {
       renderWork?.c(this);
+      aotVirtualEngine?.onConnect?.(this);
       hydrationStart();
       try {
         this.$ready = true;
-        this.$sa();
+        if (this.$dp) enqueueRender(this);
+        if (dq !== 1) this.$sa();
         this.$nh();
         if (this[RENDER_PENDING]) flushRender(this);
       } finally {
@@ -912,6 +939,7 @@ export class AotElement extends HTMLElement implements AotHost {
   disconnectedCallback(): void {
     renderWork?.c(this);
     if (this.isConnected) return void (this.$h && (this.$dq = (this.$dq ?? 0) | 2));
+    aotVirtualEngine?.onDisconnect?.(this);
     if (
       (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
       && this.$lm
@@ -998,7 +1026,12 @@ export class AotElement extends HTMLElement implements AotHost {
       }
       return;
     }
-    if (!this.$ready || !this.$r) return;
+    if (!this.$ready || !this.$r) {
+      if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && path && !this.$h) {
+        (this.$pw ??= new Set()).add(pathRoot(path));
+      }
+      return;
+    }
     if (path) {
       const dk = this.$s?.dk;
       if ((dk && dk.includes(path)) || resolveWildcards(this)) {
@@ -1040,6 +1073,12 @@ export class AotElement extends HTMLElement implements AotHost {
     return aotVirtualEngine ? aotVirtualEngine.scrollToKey(this, key, options) : Promise.resolve(false);
   }
 
+  $prefetch(path?: string): void {
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+      lazyAotEngine?.p(this.localName, path);
+    }
+  }
+
   $whenRendered(): Promise<void>;
   $whenRendered<T>(callback: () => T): Promise<Awaited<T> | undefined>;
   $whenRendered<T>(callback?: () => T): Promise<Awaited<T> | undefined | void> {
@@ -1055,36 +1094,38 @@ export class AotElement extends HTMLElement implements AotHost {
     if (!this[RENDER_PENDING]) return;
     const root = this.$r;
     if (!this.$ready || !root) { this.$dp = null; finishRender(this); return; }
+    if (!this.isConnected) { finishRender(this); return; }
+    const rk = requireKnown || !!this.$gu;
     const prevRelaxed = this.$x;
     this.$x = true;
     try {
       withIsolatedStructuralQueues(() => {
-        while (this.$dp && this.$r === root && this.$ready) {
+        while (this.$dp && this.$r === root && this.$ready && this.isConnected) {
           const dirty = this.$dp;
           this.$dp = null;
           if (typeof dirty === 'string') {
-            root.up(this, root, void 0, dirty, requireKnown, full);
+            root.up(this, root, void 0, dirty, rk, full);
           } else {
             const iter = dirty.values();
             let step = iter.next();
             try {
               while (!step.done) {
-                root.up(this, root, void 0, step.value, requireKnown, full);
+                if (!this.isConnected) {
+                  for (let rem: IteratorResult<string> = step; !rem.done; rem = iter.next()) markDirtyKey(this, rem.value);
+                  break;
+                }
+                root.up(this, root, void 0, step.value, rk, full);
                 if (this.$r !== root || !this.$ready) break;
                 step = iter.next();
               }
             } catch (error) {
-              for (const rem of iter) {
-                if (!this.$dp) this.$dp = rem;
-                else if (typeof this.$dp === 'string') this.$dp = new Set([this.$dp, rem]);
-                else this.$dp.add(rem);
-              }
+              for (const rem of iter) markDirtyKey(this, rem);
               throw error;
             }
           }
-          if (this.$r !== root || !this.$ready) break;
+          if (this.$r !== root || !this.$ready || !this.isConnected) break;
           const wc = resolveWildcards(this);
-          if (wc) for (let i = 0; i < wc.length; i++) root.up(this, root, void 0, wc[i], requireKnown, full);
+          if (wc) for (let i = 0; i < wc.length; i++) root.up(this, root, void 0, wc[i], rk, full);
         }
       });
     } catch (error) {
@@ -1093,12 +1134,14 @@ export class AotElement extends HTMLElement implements AotHost {
     } finally {
       this.$x = prevRelaxed;
       finishRender(this);
-      if (this.$dp) enqueueRender(this);
+      if (this.$dp && this.isConnected) enqueueRender(this);
     }
   }
 
   protected $on(): ReadonlySet<string> { return EMPTY_SET; }
   protected $sas(_key: string): boolean { return true; }
+  /** Whether SSR bootstrap state should seed observables on this element. */
+  protected $su(): boolean { return true; }
   /** Shared hydration state read by `@attr` decorator for deferred attribute reflection. */
   get $hydrated(): boolean { return this.$h; }
   protected $sa(): void {}
@@ -1133,11 +1176,23 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (
       }
       this['$lm'] = undefined;
       this['$s'] = spec;
-      mountHost(this, spec, true, false, state);
+      mountHost(this, spec, true, false, state, true);
     };
 }
 
 if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
+  (AotElement.prototype as unknown as Record<symbol, unknown>)[STREAMING_BOUNDARY_ABANDON] =
+    function (this: AotElement): void {
+      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+        detachBarrier(this);
+        releaseBarriers(this);
+      }
+      if (!this.$mp) this['$sr'] = false;
+      this.$deferredSSR = this['$ready'] = false;
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) this['$pw'] = undefined;
+      this['$dw'] = this['$dr'] = undefined;
+    };
+
   (AotElement.prototype as unknown as Record<symbol, unknown>)[STREAMING_BOUNDARY_ACTIVATE] =
     function (
       this: AotElement,
@@ -1165,6 +1220,10 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
         const barrier = nearestBarrier(this, bypassAncestor);
         if (barrier) {
+          if (state) {
+            seedState(this, state, false);
+            this['$bp'] = true;
+          }
           registerBarrier(this, barrier);
           return ACTIVATION_ANCESTOR_BARRIER;
         }
@@ -1173,7 +1232,7 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
         const mode = this['$lm'] ?? resolveAotLazyHydrationMode(this, spec);
         if (mode) {
           this['$lm'] = mode;
-          if (state && !this['$bp']) {
+          if (state) {
             seedState(this, state, false);
             this['$bp'] = true;
           }
@@ -1181,7 +1240,7 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
           return ACTIVATION_ACTIVATED;
         }
       }
-      mountHost(this, spec, true, false, state);
+      mountHost(this, spec, true, false, state, true);
       return ACTIVATION_ACTIVATED;
     };
 }
@@ -1190,11 +1249,20 @@ function resolveWildcards(host: AotElement): readonly string[] | null {
   if (host['$wc'] !== undefined) return host['$wc'];
   const dk = host['$s']?.dk;
   if (!dk) return (host['$wc'] = null);
+  const dg = host['$s']?.dg;
   const obs = host['$on']();
   let list: string[] | undefined;
+  let seenGroups: Set<number> | undefined;
   for (let i = 0; i < dk.length; i++) {
     const k = dk[i];
-    if (!obs.has(k) && hasAuthoredMember(host, k)) (list ??= []).push(k);
+    if (!obs.has(k) && hasAuthoredMember(host, k)) {
+      if (dg) {
+        const g = dg[i];
+        if (seenGroups?.has(g)) continue;
+        (seenGroups ??= new Set()).add(g);
+      }
+      (list ??= []).push(k);
+    }
   }
   return (host['$wc'] = list ?? null);
 }
@@ -1370,8 +1438,12 @@ function mountHost(
   forceSSR: boolean,
   reconnecting: boolean,
   boundaryState?: Record<string, unknown>,
+  fromLazyWake = false,
 ): void {
   if (host['$h']) return;
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+    lazyAotEngine?.j(host);
+  }
   const w = observingRender ? renderWork : undefined;
   const prev = w?.n(host);
   let shouldFinish = false;
@@ -1380,7 +1452,7 @@ function mountHost(
     const shadow = host.shadowRoot, shadowInit = spec.sd;
     const renderShadow = shadow ?? (shadowInit ? host.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit) : null);
     let root: ShadowRoot | HTMLElement = host, isSSR = false, freshShadow = false;
-    const resetRoot = (reconnecting && !!spec.st) || !!host['$mr'];
+    const resetRoot = (reconnecting && (!!spec.st || (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 64)))) || !!host['$mr'];
     if (host['$mr']) host['$mr'] = false;
 
     if (resetRoot) {
@@ -1395,29 +1467,33 @@ function mountHost(
     if ((isSSR || forceSSR) && !reconnecting) host['$sr'] = true;
     installStyles(host, spec, freshShadow, root, isSSR);
 
-    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && isSSR && !forceSSR && !reconnecting) {
-      const barrier = nearestBarrier(host);
-      if (barrier) {
-        host.$deferredSSR = true;
-        host['$ready'] = true;
-        if (!host['$bp']) {
-          const boot = boundaryState ?? getSSRState<Record<string, unknown>>();
-          if (boot) {
-            seedState(host, boot, false);
-            host['$bp'] = true;
+    const isStreamedHost = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+      && !!host.hasAttribute?.(STREAMED_HOST_ATTR);
+    const allowGlobalSSR = !isStreamedHost && host['$su']();
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && isSSR && !reconnecting) {
+      if (!forceSSR) {
+        const barrier = nearestBarrier(host);
+        if (barrier) {
+          host.$deferredSSR = true;
+          host['$ready'] = true;
+          if (!host['$bp']) {
+            const boot = boundaryState ?? (allowGlobalSSR ? getSSRState<Record<string, unknown>>() : undefined);
+            if (boot) {
+              seedState(host, boot, false);
+              host['$bp'] = true;
+            }
           }
+          return registerBarrier(host, barrier);
         }
-        blockRenderWork(host, DEFERRED_REASON);
-        return registerBarrier(host, barrier);
       }
-      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256)) {
+      if (!fromLazyWake && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256))) {
         const lazyMode = resolveAotLazyHydrationMode(host, spec);
         if (lazyMode) {
           host.$deferredSSR = true;
           host['$ready'] = true;
           host['$lm'] = lazyMode;
           if (!host['$bp']) {
-            const boot = boundaryState ?? getSSRState<Record<string, unknown>>();
+            const boot = boundaryState ?? (allowGlobalSSR ? getSSRState<Record<string, unknown>>() : undefined);
             if (boot) {
               seedState(host, boot, false);
               host['$bp'] = true;
@@ -1451,7 +1527,7 @@ function mountHost(
     try {
       if (!reconnecting) {
         if (!primed) {
-          const boot = boundaryState ?? (isSSR ? getSSRState<Record<string, unknown>>() : activeBootstrapState);
+          const boot = boundaryState ?? (isSSR ? (allowGlobalSSR ? getSSRState<Record<string, unknown>>() : undefined) : activeBootstrapState);
           if (boot) seedState(host, boot, false);
         }
         host['$dw'] = undefined;
@@ -1460,8 +1536,31 @@ function mountHost(
       }
       if (!isSSR && preUpgrade) applyMap(host, preUpgrade, true);
 
+      let mismatchWrites: Set<string> | undefined;
+      let mismatchClone: DocumentFragment | null = null;
+      let mismatchSnap: Record<string, unknown> | undefined;
+      if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
+        const pw = host['$pw'];
+        host['$pw'] = undefined;
+        if (isSSR && !reconnecting && pw?.size) {
+          mismatchWrites = pw;
+          mismatchSnap = Object.create(null) as Record<string, unknown>;
+          const rec = host as unknown as Record<string, unknown>;
+          for (const k of pw) mismatchSnap[k] = rec[k];
+          const doc = root.ownerDocument;
+          if (doc?.implementation?.createHTMLDocument) {
+            const probeDoc = doc.implementation.createHTMLDocument('');
+            mismatchClone = probeDoc.createDocumentFragment();
+            for (let ch = root.firstChild; ch; ch = ch.nextSibling) {
+              mismatchClone.appendChild(probeDoc.importNode(ch, true));
+            }
+          }
+        }
+      }
+
       let rootView: AotView;
       if (isSSR) {
+        validateTrustedTemplateBlock(spec.r.h as unknown as TemplateBlockMeta);
         if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
           rootView = withIsolatedStructuralQueues(() => hydrateRoot(host, spec.r, root));
         } else {
@@ -1495,6 +1594,16 @@ function mountHost(
       }
       host['$r'] = rootView;
 
+      if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && mismatchWrites && mismatchClone) {
+        const tag = host.localName;
+        const writes = mismatchWrites;
+        const clone = mismatchClone;
+        const snap = mismatchSnap;
+        void import('./hydration-mismatch.js').then((m) => {
+          m.reportAotHydrationMismatch(tag, writes, host, spec, clone, snap);
+        }, () => {});
+      }
+
       host['$h'] = host['$ready'] = true;
       unblockRenderWork(host);
 
@@ -1510,6 +1619,7 @@ function mountHost(
       host['$sa']();
       if (isSSR) {
         const writes = host['$dr'];
+        if (writes || host.$us || boundaryState || !host['$sb']()) host['$gu'] = true;
         if (writes) {
           host['$dr'] = undefined;
           for (const key of writes) markDirtyKey(host, key);
@@ -1550,6 +1660,10 @@ function mountHost(
     }
 
     if (!deferredHydrationFinish) shouldFinish = true;
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+      if (spec.r.lz) lazyAotEngine?.a(host, spec.r.lz);
+      lazyAotEngine?.w(host);
+    }
   } catch (error) {
     renderWork?.x(host, error);
     if (!host['$h'] && styleGuarded.delete(host)) {
@@ -1691,7 +1805,8 @@ function flushAuthoredChanges(host: WebUIElement): void {
 
 function invokePropertyChange(host: WebUIElement, name: string, oldValue: unknown): void {
   const rec = host as unknown as Record<string, unknown>;
-  const value = rec[name];
+  const backing = `_${name}`;
+  const value = Object.hasOwn(rec, backing) ? rec[backing] : rec[name];
   if (Object.is(oldValue, value)) return;
   const cb = rec[`${name}Changed`];
   if (typeof cb === 'function') {
@@ -1759,6 +1874,7 @@ function activateAotRuntime(staticHosts?: () => void): void {
         ? ({ v: 8, h: '<link>', sd: spec.sd } as TemplateMeta)
         : shim;
       requireComponentStyleRuntime(tag, checkMeta, document, !spec.sd && !spec.r.m);
+      if (spec.hl) componentStyleRuntime?.pt?.(shim);
     }
     const bags = styleBags(document);
     for (const b of bags) {
@@ -1857,19 +1973,26 @@ export function startRuntime(options?: RuntimeOptions): void {
   if (c) for (const f of typeof c === 'function' ? [c] : c) f();
   if (options?.staticHosts) pendingStaticHosts = options.staticHosts;
   if (aotRuntimeReady) return;
-  if (typeof document < 'u' && document.readyState === 'loading') {
-    if (aotStartQueued) return;
-    aotStartQueued = true;
-    document.addEventListener(
-      'DOMContentLoaded',
-      () => {
-        aotStartQueued = false;
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+    && isStreamingHydrationMode()
+    && typeof document < 'u'
+    && document.readyState === 'loading'
+    && typeof window < 'u'
+    && !(window.__webui as { __si?: number } | undefined)?.__si
+  ) {
+    const bag = (window.__webui ??= {}) as { __sr?: () => void };
+    if (!bag.__sr) {
+      const resume = (): void => {
+        if (bag.__sr !== resume) return;
+        delete bag.__sr;
         const sh = pendingStaticHosts;
         pendingStaticHosts = undefined;
         activateAotRuntime(sh);
-      },
-      { once: true },
-    );
+      };
+      bag.__sr = resume;
+      document.addEventListener('DOMContentLoaded', resume, { once: true });
+    }
     return;
   }
   const sh = pendingStaticHosts;

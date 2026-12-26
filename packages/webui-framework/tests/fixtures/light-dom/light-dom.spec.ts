@@ -26,11 +26,9 @@ test('SSR-hydrated noscript keeps exact post-noscript bindings without hydration
   const child = page.locator('#light-root > .child-boundary > test-light-child').first();
   await expect(child).toHaveJSProperty('$ready', true);
 
-  const compiledHtml = await page.evaluate(() => {
-    const webui = Reflect.get(window, '__webui') as
-      | { templates?: Record<string, { h?: string }> }
-      | undefined;
-    return webui?.templates?.['test-light-child']?.h ?? '';
+  const compiledHtml = await child.evaluate((el) => {
+    const host = el as unknown as { $s?: { r?: { h?: { h?: string } } } };
+    return host.$s?.r?.h?.h ?? '';
   });
   expect(compiledHtml).toContain('<noscript data-fallback="density"></noscript>');
   expect(compiledHtml).not.toContain('docked');

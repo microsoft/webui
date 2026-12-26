@@ -131,10 +131,8 @@ test('foreign integration points retain HTML and MathML children through nested 
 test('SVG noscript retains descendants, refs, events, and bindings while foreignObject noscript stays stripped', async ({ page }) => {
   await openFixture(page);
   const compiledHtml = await page.evaluate(() => {
-    const webui = Reflect.get(window, '__webui') as
-      | { templates?: Record<string, { h?: string }> }
-      | undefined;
-    return webui?.templates?.['test-foreign-content']?.h ?? '';
+    const host = document.querySelector('#html-encoding') as { $s?: { r?: { h?: { h?: string } } } } | null;
+    return host?.$s?.r?.h?.h ?? '';
   });
   expect(compiledHtml).toContain('<noscript class="svg-noscript">');
   expect(compiledHtml).toContain('<g class="svg-noscript-group">');
@@ -198,25 +196,17 @@ test('named repeat with noscript and entity-encoded annotation-xml preserve per-
   await openFixture(page);
 
   const metaSummary = await page.evaluate(() => {
-    const webui = Reflect.get(window, '__webui') as
-      | {
-        templates?: Record<string, {
-          h?: string;
-          p?: (string | string[])[];
-          r?: [string | number, string, number, ...unknown[]][];
-          b?: { h?: string }[];
-        }>;
-      }
-      | undefined;
-    const tpl = webui?.templates?.['test-foreign-content'];
-    const pathOf = (ref: string | number) => (typeof ref === 'number' ? tpl?.p?.[ref] : ref);
-    const linkBlocks = (tpl?.r ?? []).filter(entry => pathOf(entry[0]) === 'links').map(entry => entry[2]);
-    const noscriptBlocks = (tpl?.r ?? [])
-      .filter(entry => pathOf(entry[0]) === 'noscriptItems')
-      .map(entry => entry[2]);
+    const host = document.querySelector('#html-encoding') as {
+      $s?: { r?: { h?: { h?: string } } };
+      $r?: { rp?: Array<{ col: string | string[]; b: unknown }> };
+    } | null;
+    const html = host?.$s?.r?.h?.h ?? '';
+    const repeats = host?.$r?.rp ?? [];
+    const linkBlocks = repeats.filter(entry => entry.col === 'links').map(entry => entry.b);
+    const noscriptBlocks = repeats.filter(entry => entry.col === 'noscriptItems').map(entry => entry.b);
     return {
-      hasEncodedDead: tpl?.h?.includes('encoded-dead') ?? true,
-      hasEncodedPlaceholder: tpl?.h?.includes('<noscript data-encoded-annotation-noscript></noscript>') ?? false,
+      hasEncodedDead: html.includes('encoded-dead'),
+      hasEncodedPlaceholder: html.includes('<noscript data-encoded-annotation-noscript></noscript>'),
       sharedLinkSameBlock: linkBlocks.length === 2 && linkBlocks[0] === linkBlocks[1],
       sharedNoscriptDistinctBlocks: noscriptBlocks.length === 2 && noscriptBlocks[0] !== noscriptBlocks[1],
     };

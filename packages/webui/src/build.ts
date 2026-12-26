@@ -327,7 +327,7 @@ export interface ClientCapabilityInput {
   sources?: string | Iterable<string>;
   checkRuntime?: boolean;
   /**
-   * Verify that `FEATURE_HYDRATE` (`template-layout.js`) was retained when the
+   * Verify that `FEATURE_HYDRATE` (`element/markers.js`) was retained when the
    * protocol's `runtimeFeatures` includes `RUNTIME_FEATURE_HYDRATE`
    * (default: `true` when `checkRuntime` is enabled). Pass `false` when
    * intentionally opting out via `createRuntimeDefines(built, { hydrate: false })`.
@@ -587,15 +587,16 @@ function isFrameworkModulePath(path: string): boolean {
 }
 
 interface ScannedCapabilities {
-  hasAotRuntime: boolean;
   hasLinkStyles: boolean;
   hasLightLinkStyles: boolean;
   hasInlineStyles: boolean;
   hasModuleStyles: boolean;
   hasStaticHosts: boolean;
-  hasAotStaticHosts: boolean;
-  hasTemplateElement: boolean;
-  hasTemplateLayout: boolean;
+  hasElement: boolean;
+  hasMarkers: boolean;
+  hasAotRuntime: boolean;
+  hasZeroByteMarkers: boolean;
+  hasMetafileOutputs: boolean;
   hasStreamingRuntime: boolean;
   hasStreamingSpans: boolean;
   hasStreamingStyles: boolean;
@@ -605,14 +606,6 @@ interface ScannedCapabilities {
 function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void {
   const text = raw.includes("\\") ? raw.replaceAll("\\", "/") : raw;
   if (!isFrameworkModulePath(text)) return;
-  if (
-    hasMarker(text, "aot.") ||
-    hasMarker(text, "aot/index.") ||
-    hasMarker(text, "aot/element.") ||
-    hasMarker(text, "aot/runtime.")
-  ) {
-    flags.hasAotRuntime = true;
-  }
   if (
     hasMarker(text, "styles/link.") ||
     hasMarker(text, "element/link-only-styles.") ||
@@ -638,19 +631,17 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
   ) {
     flags.hasModuleStyles = true;
   }
-  if (hasMarker(text, "aot/static-hosts.")) {
-    flags.hasAotStaticHosts = true;
-  } else if (
-    hasMarker(text, "static-hosts.", "streaming/") ||
-    hasMarker(text, "static-host.")
-  ) {
+  if (hasMarker(text, "static-hosts.", "streaming/")) {
     flags.hasStaticHosts = true;
   }
-  if (hasMarker(text, "template-element.")) {
-    flags.hasTemplateElement = true;
+  if (hasMarker(text, "element.")) {
+    flags.hasElement = true;
   }
-  if (hasMarker(text, "template-layout.")) {
-    flags.hasTemplateLayout = true;
+  if (hasMarker(text, "element/markers.")) {
+    flags.hasMarkers = true;
+  }
+  if (hasMarker(text, "aot-runtime.")) {
+    flags.hasAotRuntime = true;
   }
   if (
     hasMarker(text, "streaming-runtime.") ||
@@ -694,9 +685,6 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/module.`)) {
     flags.hasModuleStyles = true;
   }
-  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
-    flags.hasStaticHosts = true;
-  }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {
     flags.hasStreamingRuntime = true;
   }
@@ -713,15 +701,16 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
 
 function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabilities {
   const flags: ScannedCapabilities = {
-    hasAotRuntime: false,
     hasLinkStyles: false,
     hasLightLinkStyles: false,
     hasInlineStyles: false,
     hasModuleStyles: false,
     hasStaticHosts: false,
-    hasAotStaticHosts: false,
-    hasTemplateElement: false,
-    hasTemplateLayout: false,
+    hasElement: false,
+    hasMarkers: false,
+    hasAotRuntime: false,
+    hasZeroByteMarkers: false,
+    hasMetafileOutputs: false,
     hasStreamingRuntime: false,
     hasStreamingSpans: false,
     hasStreamingStyles: false,
@@ -736,6 +725,7 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
     const outputs = input.metafile.outputs ? Object.values(input.metafile.outputs) : [];
     const outputInputs = outputs.filter((output) => output?.inputs);
     if (outputInputs.length > 0) {
+      flags.hasMetafileOutputs = true;
       for (const output of outputInputs) {
         for (const [key, contribution] of Object.entries(output.inputs!)) {
           if (
@@ -744,6 +734,10 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
             "bytesInOutput" in contribution &&
             (contribution as { bytesInOutput?: unknown }).bytesInOutput === 0
           ) {
+            const text = key.includes("\\") ? key.replaceAll("\\", "/") : key;
+            if (isFrameworkModulePath(text) && hasMarker(text, "element/markers.")) {
+              flags.hasZeroByteMarkers = true;
+            }
             continue;
           }
           scanCapabilityModulePath(key, flags);
@@ -829,27 +823,14 @@ export function verifyRuntimeCapabilities(
       }
     }
 
-    const hasMatchingStaticHosts = flags.hasAotRuntime
-      ? flags.hasAotStaticHosts
-      : flags.hasStaticHosts;
-    if (required.staticHosts && !hasMatchingStaticHosts) {
-      missing.push(
-        flags.hasAotRuntime
-          ? {
-              capability: "staticHosts",
-              importName: "staticHosts",
-              importSpecifier: "@microsoft/webui-framework/aot.js",
-              message:
-                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts }).",
-            }
-          : {
-              capability: "staticHosts",
-              importName: "staticHosts",
-              importSpecifier: "@microsoft/webui-framework/static-hosts.js",
-              message:
-                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
-            },
-      );
+    if (required.staticHosts && !flags.hasStaticHosts) {
+      missing.push({
+        capability: "staticHosts",
+        importName: "staticHosts",
+        importSpecifier: "@microsoft/webui-framework/static-hosts.js",
+        message:
+          "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
+      });
     }
 
     const checkHydrate = input.checkHydrate ?? true;
@@ -861,8 +842,9 @@ export function verifyRuntimeCapabilities(
       checkHydrate &&
       runtimeFeatures !== undefined &&
       (runtimeFeatures & RUNTIME_FEATURE_HYDRATE) !== 0 &&
-      flags.hasTemplateElement &&
-      !flags.hasTemplateLayout
+      flags.hasElement &&
+      !flags.hasMarkers &&
+      (!flags.hasMetafileOutputs || flags.hasZeroByteMarkers || flags.hasAotRuntime)
     ) {
       missing.push({
         capability: "hydrate",

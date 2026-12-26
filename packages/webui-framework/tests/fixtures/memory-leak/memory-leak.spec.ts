@@ -205,7 +205,7 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
     const opened = await page.evaluate(() => window.__leakHarness.openSingleLazyAndTrack());
     expect(opened.registered).toBe(true);
     expect(opened.inputWired).toBe(true);
-    expect(opened.tracked).toBe(3);
+    expect(opened.tracked).toBe(2);
 
     const closed = await page.evaluate(() => window.__leakHarness.closeSingleLazy());
     expect(closed.inputCleared).toBe(true);
@@ -228,7 +228,7 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
     // Bulk unmount 250 active lazy hosts simultaneously.
     const bulk = await page.evaluate(() => window.__leakHarness.runBulkLazyUnmountScenario(250));
     expect(bulk.mounted).toBe(250);
-    expect(bulk.tracked).toBe(1_001);
+    expect(bulk.tracked).toBe(1_000);
 
     await page.waitForFunction(() => !window.__leakHarness.isLazyRegistered());
 

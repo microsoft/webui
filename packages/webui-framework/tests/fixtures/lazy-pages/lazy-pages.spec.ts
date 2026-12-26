@@ -132,13 +132,14 @@ async function setup(page: Page): Promise<{ graph: Graph; requests: string[] }> 
   for (const tag of ['help-panel', 'shared-panel', 'nested-panel', 'sibling-panel', 'idle-panel', 'unrelated-panel']) {
     expect(requests).not.toContain(behavior(graph, tag));
   }
-  expect(requests.filter(path => path.includes('/_webui/packs/'))).toEqual([]);
+  const lazyPaths = new Set(graph.packs.map(entry => entry.path));
+  expect(requests.filter(path => path.includes('/_webui/packs/') || lazyPaths.has(path))).toEqual([]);
   await page.locator('pages-shell .first').click();
   await expect(page.locator('preview-page .preview')).toBeVisible();
   expect(requests).toContain(behavior(graph, 'preview-page'));
   expect(requests).not.toContain(behavior(graph, 'help-panel'));
   expect(requests).not.toContain(behavior(graph, 'unrelated-page'));
-  expect(requests.filter(path => path.includes('/_webui/packs/'))).toEqual([]);
+  expect(requests.filter(path => path.includes('/_webui/packs/') || lazyPaths.has(path))).toEqual([]);
   return { graph, requests };
 }
 
@@ -193,7 +194,8 @@ test('manual page switch: selective idle and path prefetch do not mount or fetch
   const warmed = page.waitForRequest(`**${idle}`);
   await page.evaluate(() => (window as unknown as { runIdle(): void }).runIdle());
   await warmed;
-  await page.waitForFunction(() => !!window.__webui?.templates?.['preview-page::lazy:@3']);
+  await page.waitForFunction(() =>
+    (window as unknown as { __lazyLoaded(id: string): boolean }).__lazyLoaded('preview-page::lazy:@3'));
   await expect(page.locator('idle-panel')).toHaveCount(0);
   expect(requests).not.toContain(pack(graph, 'preview-page', 0));
   expect(requests).not.toContain(pack(graph, 'preview-page', 1));
@@ -201,7 +203,8 @@ test('manual page switch: selective idle and path prefetch do not mount or fetch
   const comparison = page.waitForRequest(`**${pack(graph, 'preview-page', 4)}`);
   await page.locator('preview-page .prefetch').click();
   await Promise.all([preview, comparison]);
-  await page.waitForFunction(() => !!window.__webui?.templates?.['preview-page::lazy:@0']);
+  await page.waitForFunction(() =>
+    (window as unknown as { __lazyLoaded(id: string): boolean }).__lazyLoaded('preview-page::lazy:@0'));
   await expect(page.locator('help-panel, nested-panel, sibling-panel')).toHaveCount(0);
   expect(requests).not.toContain(behavior(graph, 'nested-panel'));
   expect(requests).toContain(behavior(graph, 'sibling-panel'));
@@ -281,7 +284,7 @@ test('closing and reopening a failed in-flight region reports only its current a
       return { errors: state.errors, failure };
     });
     expect(result.errors).toBe(1);
-    expect(result.failure).toContain('HTTP 503');
+    expect(result.failure).toMatch(/HTTP 503|Failed to fetch dynamically imported module/i);
     await expect(page.locator('help-panel')).toHaveCount(0);
   } finally {
     gate.resolve();
@@ -356,7 +359,7 @@ test('ancestor completion does not retry a failed lazy region, while explicit co
   const { graph } = await setup(page);
   const preview = pack(graph, 'preview-page', 0);
   let attempts = 0;
-  await page.route(`**${preview}`, route => ++attempts === 1
+  await page.route(`**${preview}*`, route => ++attempts === 1
     ? route.fulfill({ status: 503, body: 'unavailable' })
     : route.continue());
   const result = await page.evaluate(async () => {
@@ -366,7 +369,7 @@ test('ancestor completion does not retry a failed lazy region, while explicit co
     owner.help = 'hello';
     let failed = false;
     try { await parent.$whenRendered(); } catch (error) {
-      failed = error instanceof Error && error.message.includes('HTTP 503');
+      failed = error instanceof Error && /HTTP 503|Failed to fetch dynamically imported module/i.test(error.message);
     }
     await parent.$whenRendered();
     const mountedAfterObserve = !!owner.previewNode;
@@ -437,7 +440,8 @@ test('real router: SSR chain, partial navigation and hover stay isolated across 
   for (const tag of ['help-panel', 'shared-panel', 'nested-panel', 'sibling-panel', 'idle-panel', 'unrelated-panel']) {
     expect(requests).not.toContain(behavior(graph, tag));
   }
-  expect(requests.filter(path => path.includes('/_webui/packs/'))).toEqual([]);
+  const lazyPaths = new Set(graph.packs.map(entry => entry.path));
+  expect(requests.filter(path => path.includes('/_webui/packs/') || lazyPaths.has(path))).toEqual([]);
   await page.locator('body').evaluate(body => { body.dataset.document = 'original'; });
 
   const first = await navigate(page, '/lazy-routes/preview');
@@ -449,7 +453,7 @@ test('real router: SSR chain, partial navigation and hover stay isolated across 
   await expect(page.locator('preview-page .preview')).toBeVisible();
   expect(requests).toContain(behavior(graph, 'preview-page'));
   expect(requests).not.toContain(behavior(graph, 'unrelated-page'));
-  expect(requests.filter(path => path.includes('/_webui/packs/'))).toEqual([]);
+  expect(requests.filter(path => path.includes('/_webui/packs/') || lazyPaths.has(path))).toEqual([]);
 
   const previewPack = pack(graph, 'preview-page', 0);
   const held = Promise.withResolvers<void>();
@@ -557,7 +561,8 @@ test('real router: direct SSR preview resolves its page loader without fetching 
   expect(requests).toContain(behavior(graph, 'preview-page'));
   expect(requests).not.toContain(behavior(graph, 'help-panel'));
   expect(requests).not.toContain(behavior(graph, 'unrelated-page'));
-  expect(requests.filter(path => path.includes('/_webui/packs/'))).toEqual([]);
+  const lazyPaths = new Set(graph.packs.map(entry => entry.path));
+  expect(requests.filter(path => path.includes('/_webui/packs/') || lazyPaths.has(path))).toEqual([]);
   await page.locator('preview-page .preview').hover();
   await expect(page.locator('help-panel p')).toHaveText('Page-owned value');
   expect(errors).toEqual([]);

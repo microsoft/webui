@@ -74,7 +74,7 @@ export async function runWebUIBuild({
   for (let i = 0; i < result.cssFiles.length; i += 2) {
     writeFileSync(path.join(outDir, result.cssFiles[i]), result.cssFiles[i + 1]);
   }
-  for (const pack of result.lazyPackFiles) {
+  for (const pack of result.lazyPackFiles ?? []) {
     const file = path.join(outDir, pack.path);
     mkdirSync(path.dirname(file), { recursive: true });
     if (!existsSync(file) || readFileSync(file, "utf8") !== pack.content) {
@@ -90,14 +90,41 @@ export async function runWebUIBuild({
   return { result, client };
 }
 
+function defaultPrepareOptions() {
+  const pkgPath = path.resolve("package.json");
+  const pkg = existsSync(pkgPath) ? JSON.parse(readFileSync(pkgPath, "utf8")) : {};
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  const theme = deps["@microsoft/webui-examples-theme"]
+    ? "@microsoft/webui-examples-theme"
+    : undefined;
+  return {
+    appDir: "src",
+    modulesOut: ".webui",
+    plugin: "webui",
+    minify: true,
+    ...(theme ? { theme } : {}),
+  };
+}
+
 export async function runWebUIClientBuild(options = {}) {
-  const { esbuild, compileProjection, createRuntimeDefines } = await loadBuildTools();
+  const { esbuild, compileProjection, createRuntimeDefines, prepareBuild } = await loadBuildTools();
   const watch = process.argv.includes("--watch");
-  const { runtimeFeatures, defines, ...rest } = options;
+  const { runtimeFeatures, defines, prepare, ...rest } = options;
   const development = rest.development ?? watch;
-  const mergedDefines = runtimeFeatures !== undefined
-    ? { ...createRuntimeDefines(runtimeFeatures, { development }), ...defines }
-    : defines;
+  let prepared;
+  if (prepare) {
+    prepared = prepareBuild({
+      ...defaultPrepareOptions(),
+      ...(typeof prepare === "object" ? prepare : {}),
+    });
+    prepared.writeModules();
+  }
+  const baseDefines = runtimeFeatures !== undefined
+    ? createRuntimeDefines(runtimeFeatures, { development })
+    : prepared
+      ? createRuntimeDefines(prepared, { development })
+      : undefined;
+  const mergedDefines = baseDefines ? { ...baseDefines, ...defines } : defines;
   return buildExampleClient(esbuild, compileProjection, {
     project: workspaceRoot,
     entries: { index: path.resolve("src/index.ts") },
@@ -113,5 +140,5 @@ if (
   invokedPath &&
   import.meta.url === pathToFileURL(path.resolve(invokedPath)).href
 ) {
-  await runWebUIClientBuild();
+  await runWebUIClientBuild({ prepare: existsSync(path.resolve("src/index.html")) });
 }

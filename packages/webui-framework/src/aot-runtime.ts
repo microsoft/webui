@@ -17,7 +17,6 @@ export {
   _fc,
   _fh,
   _ft,
-  _glz,
   _hs,
   _la,
   _lb,
@@ -29,8 +28,6 @@ export {
   _pt,
   _r,
   _raw,
-  _rll,
-  _rlz,
   _rm,
   _rs,
   _s,
@@ -46,6 +43,7 @@ export {
   _vw,
   _wl,
 } from './element/dom.js';
+export { _glz, _rll, _rls, _rlz } from './element/lazy-aot.js';
 export {
   _cond,
   _dc,
@@ -60,10 +58,11 @@ export {
   _rg,
   _rn,
 } from './element/diff.js';
-export { registerAotTemplates as _reg } from './element/dom.js';
+export { aotRegistry, registerAotTemplates as _reg } from './element/dom.js';
 export type {
   AotBlockSpec,
   AotComponentSpec,
+  AotGeneralRepeat,
   AotHost,
   AotHtmlBox,
   AotLeafRow,

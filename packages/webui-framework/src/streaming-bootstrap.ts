@@ -81,6 +81,8 @@ export function applyBoundaryBootstrap(
   }
 
   const runtime = window.__webui ??= {};
+  const tpl = (bootstrap as { templates?: Record<string, { th?: unknown }> }).templates;
+  if (tpl) for (const k in tpl) if (tpl[k]?.th) (runtime.templates ??= {})[k] = tpl[k] as never;
   for (const key of Object.keys(bootstrap)) {
     if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
     const val = (bootstrap as Record<string, unknown>)[key];

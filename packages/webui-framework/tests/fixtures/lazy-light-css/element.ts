@@ -4,14 +4,13 @@
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
-import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+import { _glz } from '@microsoft/webui-framework/aot-runtime.js';
 import { observable, WebUIElement } from '@microsoft/webui-framework';
 
-registerGeneratedLazyScripts({
-  'test-css-owner::lazy:@0': [],
-  'test-css-owner::lazy:@1': [],
-}, {});
-startRuntime({ styles: inlineStyles, staticHosts });
+startRuntime({ styles: inlineStyles, staticHosts, renderCompletion });
+(window as unknown as { __lazyLoaded(id: string): boolean }).__lazyLoaded =
+  id => _glz(id) !== undefined;
 
 export class CssOwner extends WebUIElement {
   @observable open = false;

@@ -41,14 +41,13 @@ test.describe('shadowroot-options: SSR and client parity', () => {
     });
 
     const meta = await page.evaluate(() => {
-      const templates = (window as unknown as {
-        __webui?: { templates?: Record<string, { sd?: 1 | ShadowRootInit }> };
-      }).__webui?.templates;
+      const sdOf = (tag: string) =>
+        (document.querySelector(tag) as { $s?: { sd?: 1 | ShadowRootInit } } | null)?.$s?.sd;
       return {
-        delegates: templates?.['test-delegates-field']?.sd,
-        reftarget: templates?.['test-reftarget-field']?.sd,
-        clonable: templates?.['test-clonable-serializable']?.sd,
-        plain: templates?.['test-plain-shadow']?.sd,
+        delegates: sdOf('test-delegates-field'),
+        reftarget: sdOf('test-reftarget-field'),
+        clonable: sdOf('test-clonable-serializable'),
+        plain: sdOf('test-plain-shadow'),
       };
     });
 

@@ -58,7 +58,6 @@ export const LEVEL2_WIRE_AND_INTERNAL_SPECS: readonly string[] = [
   'streaming-bootstrap/streaming-dpu.spec.ts',
   'streaming-bootstrap/streaming-light-routed-dpu.spec.ts',
   'stylesheet-preload/stylesheet-preload.spec.ts',
-  'template-cache/template-cache.spec.ts',
   'template-owner-document/template-owner-document.spec.ts',
   'trusted-types/trusted-types.spec.ts',
   'virtualization-fallback/virtualization-fallback.spec.ts',

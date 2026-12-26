@@ -20,14 +20,60 @@ test.beforeAll(async () => {
         import { startRuntime } from '@microsoft/webui-framework/runtime.js';
         import { ${fn} } from '${spec}';
         import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
-        import { registerTemplateData } from '@microsoft/webui-framework/templates.js';
+        import { _clf, _cn, _reg, _vw } from '@microsoft/webui-framework/aot-runtime.js';
         import { WebUIRouter, routeBoundaries, routePreload, navigationCache } from '@microsoft/webui-delivery/router.js';
+        const noop = () => {};
+        const makeStatic = (html, sd) => {
+          const box = { h: html };
+          return {
+            r: {
+              h: box,
+              m(h, s, pr, ct) {
+                const frag = _clf(box, h.ownerDocument, ct, 1);
+                const view = _vw(frag, s, pr, 0, 0, 0, noop);
+                view.n = _cn(frag);
+                return view;
+              },
+              y(_h, rt) { return _vw(rt, void 0, void 0, 0, 0, 0, noop); },
+              p: noop,
+            },
+            th: 1,
+            ...(sd ? { sd: 1 } : {}),
+          };
+        };
+        const aotPages = {
+          'page-a': makeStatic('<span class="probe">Page</span>'),
+          'page-b': makeStatic('<span class="probe">Page</span>'),
+          'page-c': makeStatic('<span class="probe">Page</span>'),
+          'page-broken': makeStatic('<span class="probe">Page</span>'),
+          'page-slow': makeStatic('<span class="probe">Page</span>'),
+          'light-layout': makeStatic('<webui-route path="b" component="page-b"></webui-route>'),
+          'shadow-pending': makeStatic('', 1),
+          'light-error': makeStatic(''),
+        };
+        _reg({ 'page-a': aotPages['page-a'] });
         startRuntime({ styles: ${fn}, staticHosts });
         const router = new WebUIRouter();
-        router.start({ cache: navigationCache({ staleTime: 60000 }), preload: routePreload(), boundaries: routeBoundaries });
+        router.start({
+          cache: navigationCache({ staleTime: 60000 }),
+          preload: routePreload(),
+          boundaries: routeBoundaries,
+          aotRoutes: async (path) => {
+            const name = path.slice(3);
+            const tag = 'page-' + name;
+            const batch = {};
+            if (aotPages[tag]) batch[tag] = aotPages[tag];
+            if (name === 'b') {
+              batch['light-layout'] = aotPages['light-layout'];
+              batch['shadow-pending'] = aotPages['shadow-pending'];
+              batch['light-error'] = aotPages['light-error'];
+            }
+            _reg(batch);
+          },
+        });
         window.router = router;
         window.registerPanel = () => {
-          registerTemplateData({'late-panel': { v: 8, h: '<i class="probe">Panel</i>', th: 1 }}, {
+          _reg({ 'late-panel': makeStatic('<i class="probe">Panel</i>') }, {
             version: 1, strategy: 'link', closures: { 'late-panel': ['shell', 'panel'] },
             resources: { panel: { kind: 'link', href: '/r/panel.css' } },
           });

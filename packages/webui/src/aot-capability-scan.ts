@@ -2,17 +2,17 @@
 // Licensed under the MIT license.
 
 /**
- * Zero-regex deterministic JS/TS source scanner for AOT capability verification.
+ * Zero-regex deterministic JS/TS source scanner for `staticHosts` capability verification.
  *
- * Distinguishes real runtime value imports of `@microsoft/webui-framework/aot.js`
- * (and `staticHosts` named/namespace usage) from comments, strings,
- * nested template literals, regex literals after statement blocks, and erased
- * TypeScript `import type` / `type` / `interface` / `typeof` constructs.
+ * Distinguishes real runtime value imports of `staticHosts` from
+ * `@microsoft/webui-framework/static-hosts.js` (named or namespace usage) from
+ * comments, strings, nested template literals, regex literals after statement
+ * blocks, and erased TypeScript `import type` / `type` / `interface` / `typeof`
+ * constructs.
  */
 
 export interface AotCapabilityFlags {
-  hasAotRuntime: boolean;
-  hasAotStaticHosts: boolean;
+  hasStaticHosts: boolean;
 }
 
 const FRAMEWORK_SPECIFIER_PREFIX = "@microsoft/webui-framework/";
@@ -339,8 +339,8 @@ function hasNamespaceAccessTok(tokens: readonly JsTok[], ns: string, member: str
 }
 
 export function scanAotSourceImports(raw: string, flags: AotCapabilityFlags): void {
-  const aotPrefix = `${FRAMEWORK_SPECIFIER_PREFIX}aot.`;
-  if (!raw.includes(aotPrefix)) return;
+  const staticHostsPrefix = `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`;
+  if (!raw.includes(staticHostsPrefix)) return;
   const tokens = tokenizeJs(raw);
   const n = tokens.length;
   for (let i = 0; i < n; i++) {
@@ -353,7 +353,6 @@ export function scanAotSourceImports(raw: string, flags: AotCapabilityFlags): vo
       continue;
     }
     if (tokens[p].kind === "str") {
-      if (tokens[p].value.startsWith(aotPrefix)) flags.hasAotRuntime = true;
       i = p;
       continue;
     }
@@ -389,9 +388,8 @@ export function scanAotSourceImports(raw: string, flags: AotCapabilityFlags): vo
     if (fromIdx === -1) continue;
     const spec = tokens[fromIdx + 1].value;
     i = fromIdx + 1;
-    if (!spec.startsWith(aotPrefix)) continue;
+    if (!spec.startsWith(staticHostsPrefix)) continue;
 
-    let hasValueBinding = false;
     let j = clauseStart;
     while (j < fromIdx) {
       const t = tokens[j];
@@ -412,9 +410,8 @@ export function scanAotSourceImports(raw: string, flags: AotCapabilityFlags): vo
             while (j < fromIdx && !(tokens[j].kind === "punct" && (tokens[j].value === "," || tokens[j].value === "}"))) j++;
             continue;
           }
-          if (tokens[j].kind === "id") {
-            hasValueBinding = true;
-            if (tokens[j].value === "staticHosts") flags.hasAotStaticHosts = true;
+          if (tokens[j].kind === "id" && tokens[j].value === "staticHosts") {
+            flags.hasStaticHosts = true;
           }
           while (j < fromIdx && !(tokens[j].kind === "punct" && (tokens[j].value === "," || tokens[j].value === "}"))) j++;
         }
@@ -429,16 +426,13 @@ export function scanAotSourceImports(raw: string, flags: AotCapabilityFlags): vo
         tokens[j + 1].value === "as" &&
         tokens[j + 2].kind === "id"
       ) {
-        hasValueBinding = true;
         if (hasNamespaceAccessTok(tokens, tokens[j + 2].value, "staticHosts")) {
-          flags.hasAotStaticHosts = true;
+          flags.hasStaticHosts = true;
         }
         j += 3;
         continue;
       }
-      if (t.kind === "id") hasValueBinding = true;
       j++;
     }
-    if (hasValueBinding) flags.hasAotRuntime = true;
   }
 }

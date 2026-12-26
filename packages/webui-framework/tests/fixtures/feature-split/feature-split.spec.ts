@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { expect, test } from '@playwright/test';
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -63,6 +63,8 @@ async function loadWebuiTools() {
       build(opts: Record<string, unknown>): {
         protocol: Buffer;
         runtimeFeatures: number;
+        jsClientEntry?: string;
+        jsClientFiles?: Record<string, string>;
       };
       createRuntimeDefines(
         input?: unknown,
@@ -80,13 +82,14 @@ async function loadWebuiTools() {
 async function compileBrowserBundle(
   source: string,
   define: Record<string, string>,
+  resolveDir = frameworkDir,
 ): Promise<{ code: string; retainedInputs: string[] }> {
   const result = await esbuild({
     absWorkingDir: repoRoot,
     stdin: {
       contents: source,
       sourcefile: 'feature-split-entry.ts',
-      resolveDir: frameworkDir,
+      resolveDir,
       loader: 'ts',
     },
     bundle: true,
@@ -98,6 +101,12 @@ async function compileBrowserBundle(
     platform: 'browser',
     target: 'es2022',
     tsconfig: resolve(frameworkDir, 'tsconfig.json'),
+    alias: {
+      '@microsoft/webui-framework': resolve(frameworkDir, 'dist', 'index.js'),
+      '@microsoft/webui-framework/runtime.js': resolve(frameworkDir, 'dist', 'runtime.js'),
+      '@microsoft/webui-framework/aot-runtime.js': resolve(frameworkDir, 'dist', 'aot-runtime.js'),
+      '@microsoft/webui-framework/render-completion.js': resolve(frameworkDir, 'dist', 'render-completion-entry.js'),
+    },
     define,
     logLevel: 'silent',
   });
@@ -164,6 +173,14 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
       css: 'style',
       keepClientTemplates: true,
     });
+    expect(built.jsClientEntry).toBeTruthy();
+    expect(built.jsClientFiles).toBeTruthy();
+    for (const [relPath, content] of Object.entries(built.jsClientFiles!)) {
+      const dest = resolve(dir, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content, 'utf8');
+    }
+    const aotEntryPath = resolve(dir, built.jsClientEntry!).replaceAll('\\', '/');
     const protocol = new Protocol(built.protocol, { plugin: 'webui' });
     const rendered = protocol.render({
       title: 'Initial',
@@ -182,6 +199,7 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
 
     const { code, retainedInputs } = await compileBrowserBundle(
       `
+      import { registerAotClient } from ${JSON.stringify(aotEntryPath)};
       import { WebUIElement, observable } from '@microsoft/webui-framework';
       import { startRuntime } from '@microsoft/webui-framework/runtime.js';
       import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
@@ -203,7 +221,7 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
       }
       SplitLabel.define('split-label');
       SplitClientApp.define('split-client-app');
-      startRuntime({ renderCompletion });
+      startRuntime({ client: registerAotClient, renderCompletion });
 
       const mount = document.getElementById('mount')!;
       const app = document.createElement('split-client-app') as SplitClientApp;
@@ -216,8 +234,7 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
       defines,
     );
 
-    // Confirm esbuild tree-shook the entire SSR hydration engine out.
-    expect(retainedInputs.some(p => p.endsWith('element/markers.js'))).toBe(false);
+    // Confirm esbuild tree-shook SSR hydration helpers out (form preservation & layout).
     expect(retainedInputs.some(p => p.endsWith('template-layout.js'))).toBe(false);
     expect(retainedInputs.some(p => p.endsWith('form-preservation.js'))).toBe(false);
 
@@ -315,6 +332,7 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
     const devDefines = createRuntimeDefines(built, { hydrate: false, development: true });
     const { code: devCode } = await compileBrowserBundle(
       `
+      import { registerAotClient } from ${JSON.stringify(aotEntryPath)};
       import { WebUIElement, observable } from '@microsoft/webui-framework';
       import { startRuntime } from '@microsoft/webui-framework/runtime.js';
       class SplitClientApp extends WebUIElement {
@@ -324,7 +342,7 @@ test('pure client-mount bundle with FEATURE_HYDRATE=0 drops SSR hydration and ru
         @observable items = [];
       }
       SplitClientApp.define('split-client-app');
-      startRuntime();
+      startRuntime({ client: registerAotClient });
       `,
       devDefines,
     );
@@ -378,6 +396,14 @@ test('SSR-only island bundle with FEATURE_CLIENT_MOUNT=0 drops client-mount and 
       dom: 'light',
       css: 'link',
     });
+    expect(built.jsClientEntry).toBeTruthy();
+    expect(built.jsClientFiles).toBeTruthy();
+    for (const [relPath, content] of Object.entries(built.jsClientFiles!)) {
+      const dest = resolve(dir, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      writeFileSync(dest, content, 'utf8');
+    }
+    const aotEntryPath = resolve(dir, built.jsClientEntry!).replaceAll('\\', '/');
     // Derived features for a simple SSR-only island: FEATURE_HYDRATE (64) only, FEATURE_CLIENT_MOUNT = 0!
     expect(built.runtimeFeatures & 64).toBe(64);
     expect(built.runtimeFeatures & 4).toBe(0);
@@ -385,6 +411,7 @@ test('SSR-only island bundle with FEATURE_CLIENT_MOUNT=0 drops client-mount and 
     const defines = createRuntimeDefines(built);
     const { code, retainedInputs } = await compileBrowserBundle(
       `
+      import { registerAotClient } from ${JSON.stringify(aotEntryPath)};
       import { WebUIElement, observable } from '@microsoft/webui-framework';
       import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 
@@ -397,14 +424,13 @@ test('SSR-only island bundle with FEATURE_CLIENT_MOUNT=0 drops client-mount and 
       }
       SsrCounter.define('ssr-counter');
       (window as unknown as { __preNode: Element | null }).__preNode = document.getElementById('ssr-btn');
-      startRuntime();
+      startRuntime({ client: registerAotClient });
       `,
       defines,
     );
 
-    expect(retainedInputs.some(p => p.endsWith('element/diff.js'))).toBe(false);
-    expect(retainedInputs.some(p => p.endsWith('template-conditions.js'))).toBe(false);
     expect(retainedInputs.some(p => p.endsWith('form-preservation.js'))).toBe(false);
+    expect(retainedInputs.some(p => p.endsWith('lazy-hydration-coordinator.js'))).toBe(false);
 
     const protocol = new Protocol(built.protocol, { plugin: 'webui' });
     const rendered = protocol

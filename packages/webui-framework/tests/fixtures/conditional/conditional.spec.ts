@@ -187,15 +187,15 @@ test.describe('conditional fixture', () => {
       await Promise.resolve();
 
       const fifth = root.querySelectorAll('.snapshot-item')[4];
-      const rootInstance = host.$root as { nodes: Node[] };
-      rootInstance.nodes = Array.from(root.childNodes);
+      const rootInstance = host.$r as { n: Node[] };
+      rootInstance.n = Array.from(root.childNodes);
       host.snapshotOpen = false;
       await Promise.resolve();
 
       return {
         rendered: root.querySelectorAll('.snapshot-item').length,
         connected: fifth?.isConnected ?? true,
-        retained: rootInstance.nodes.includes(fifth),
+        retained: rootInstance.n.includes(fifth),
       };
     });
 

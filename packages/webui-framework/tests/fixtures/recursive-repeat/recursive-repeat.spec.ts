@@ -22,10 +22,17 @@ test('hydrates a cyclic block table without duplicating recursive DOM', async ({
   ]);
   await expect(page.locator('test-recursive-tree .outer')).toHaveText('Component scope');
   const blocks = await page.evaluate(() => {
-    const meta = (window as any).__webui.templates['test-recursive-tree'];
-    return { count: meta.b.length, root: meta.r[0][2], recursive: meta.b[1].r[0][2] };
+    const host = document.querySelector('test-recursive-tree') as {
+      $r?: { rp?: Array<{ b: unknown; rs?: Array<{ cd?: Array<{ rp?: Array<{ b: unknown }> }> }> }> };
+    } | null;
+    const rootRep = host?.$r?.rp?.[0];
+    const nestedRep = rootRep?.rs?.[0]?.cd?.[0]?.rp?.[0];
+    return {
+      hasRootBlock: rootRep?.b !== undefined,
+      selfReferential: rootRep?.b !== undefined && rootRep.b === nestedRep?.b,
+    };
   });
-  expect(blocks).toEqual({ count: 2, root: 0, recursive: 0 });
+  expect(blocks).toEqual({ hasRootBlock: true, selfReferential: true });
 });
 
 test('renders finite recursive trees before browser JavaScript runs', async ({ browser, baseURL }) => {

@@ -918,7 +918,7 @@ test.describe('css link fixture', () => {
     await expect.poll(async () => page.evaluate(() => {
       const child = document.querySelector('#reconnected-link-child') as
         | (HTMLElement & {
-          $root?: { nodes: Node[] };
+          $r?: { n: Node[] };
           hydratedCount?: number;
         })
         | null;
@@ -928,7 +928,7 @@ test.describe('css link fixture', () => {
         hydratedCount: child?.hydratedCount ?? 0,
         style: child?.getAttribute('style') ?? null,
         text: label?.textContent ?? null,
-        tracked: !!label && child?.$root?.nodes.includes(label),
+        tracked: !!label && child?.$r?.n.includes(label),
       };
     })).toEqual({
       content: 1,
@@ -1000,7 +1000,7 @@ test.describe('css link fixture', () => {
     const cleared = await page.evaluate(async () => {
       const child = document.querySelector('#deferred-link-repeat') as HTMLElement & {
         items: Array<{ id: string; label: string }>;
-        $root?: { nodes: Node[] };
+        $r?: { n: Node[] };
       };
       const rowsBefore = Array.from(child.shadowRoot!.querySelectorAll('.repeat-item'));
       const footer = child.shadowRoot!.querySelector('.repeat-footer');
@@ -1009,8 +1009,8 @@ test.describe('css link fixture', () => {
       return {
         rendered: child.shadowRoot!.querySelectorAll('.repeat-item').length,
         anyConnected: rowsBefore.some(el => el.isConnected),
-        anyRetained: rowsBefore.some(el => child.$root?.nodes.includes(el)),
-        footerTracked: !!footer && !!child.$root?.nodes.includes(footer),
+        anyRetained: rowsBefore.some(el => child.$r?.n.includes(el)),
+        footerTracked: !!footer && !!child.$r?.n.includes(footer),
       };
     });
 

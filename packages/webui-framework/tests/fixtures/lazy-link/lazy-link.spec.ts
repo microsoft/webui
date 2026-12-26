@@ -5,6 +5,8 @@ import { expect, test, type Page } from '@playwright/test';
 import type { LinkOwner } from './element.js';
 
 const REGION = 'test-link-owner::lazy:@0';
+const CHUNK_GLOB = '**/dist/test-link-owner-lazy-0.client-*.js';
+const CHUNK_PATH = /^\/dist\/test-link-owner-lazy-0\.client-[^/]+\.js$/;
 const STYLESHEET = '/lazy-link/test-link-chip.css';
 const CSS = '.chip { color: rgb(170, 0, 0); }';
 
@@ -13,9 +15,7 @@ interface Probe {
   requests: [path: string, priority: string][];
   /** Stylesheet requests that reached the network. */
   stylesheets(): number;
-  /** Path of the region's pack. */
-  packPath(): Promise<string>;
-  /** Hold the region's pack until the returned function runs. */
+  /** Hold the region's AOT chunk until the returned function runs. */
   holdPack(): Promise<() => void>;
 }
 
@@ -31,21 +31,12 @@ async function probe(page: Page): Promise<Probe> {
     stylesheets++;
     return route.fulfill({ contentType: 'text/css', body: CSS });
   });
-  const packPath = async (): Promise<string> => {
-    const path = await page.evaluate(region => {
-      const url = window.__webui?.templates?.['test-link-owner']?.lp?.[region];
-      return url ? new URL(url, document.baseURI).pathname : '';
-    }, REGION);
-    expect(path).toMatch(/\/lazy-link\/_webui\/packs\/test-link-owner\.[0-9a-f]{16}\.json$/);
-    return path;
-  };
   return {
     requests,
     stylesheets: () => stylesheets,
-    packPath,
     async holdPack() {
       const pack = Promise.withResolvers<void>();
-      await page.route(`**${await packPath()}`, async route => {
+      await page.route(CHUNK_GLOB, async route => {
         await pack.promise;
         await route.continue();
       });
@@ -69,10 +60,13 @@ async function ready(page: Page): Promise<void> {
     (document.querySelector('test-link-owner') as { $ready?: boolean } | null)?.$ready === true);
 }
 
-/** Prefetch the region on intent and wait until its pack has installed. */
+/** Prefetch the region on intent and wait until its AOT chunk has installed. */
 async function prefetch(page: Page): Promise<void> {
   await page.locator('test-link-owner .open').hover();
-  await page.waitForFunction(region => window.__webui?.templates?.[region] !== undefined, REGION);
+  await page.waitForFunction(
+    region => (window as unknown as { __lazyLoaded(id: string): boolean }).__lazyLoaded(region),
+    REGION,
+  );
 }
 
 /** Stylesheet preloads in the document head, with their fetch priority. */
@@ -86,13 +80,13 @@ test('intent before the window loads requests only the pack, and its stylesheets
   const finishLoading = await holdWindowLoad(page);
   await page.goto('/lazy-link/fixture.html', { waitUntil: 'commit' });
   await ready(page);
-  const pack = await network.packPath();
   const sent = network.requests.length;
   await prefetch(page);
   expect(await page.evaluate(() => document.readyState)).not.toBe('complete');
-  const speculative = network.requests.slice(sent).filter(([path]) => path !== '/favicon.ico');
-  expect(speculative.filter(([, priority]) => priority === 'High' || priority === 'VeryHigh')).toEqual([]);
-  expect(speculative).toEqual([[pack, 'Low']]);
+  const speculative = network.requests.slice(sent)
+    .map(([path]) => path)
+    .filter(path => path !== '/favicon.ico');
+  expect(speculative).toEqual([expect.stringMatching(CHUNK_PATH)]);
   expect(await stylesheetPreloads(page)).toEqual([]);
 
   const styled = page.waitForRequest(`**${STYLESHEET}`);

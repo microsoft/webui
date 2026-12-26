@@ -3,12 +3,12 @@
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { registerAotClient } from '../.webui/aot/entry.client.mjs';
 /**
- * Todo-webui entry point — bootstraps WebUI Framework hydration.
+ * Todo-webui entry point — bootstraps WebUI Framework AOT hydration.
  *
- * The server pre-renders HTML with hydration markers via `webui build --plugin=webui`.
- * Compiled templates are registered automatically by `<script>` blocks emitted
- * by the handler — no WTemplateElement needed.
+ * The server pre-renders HTML with hydration markers via `webui build --plugin=webui`,
+ * and `registerAotClient` registers the compiled AOT client template modules.
  *
  * This script registers custom elements so they upgrade and hydrate.
  * The framework fires `webui:hydration-complete` on `window` once all
@@ -35,7 +35,7 @@ function logHydrationTiming(): void {
 import './todo-app/todo-app.js';
 import './todo-item/todo-item.js';
 
-startRuntime({ styles: linkStyles });
+startRuntime({ client: registerAotClient, styles: linkStyles });
 
 // Fallback: if hydration already completed before the listener, log now
 if (performance.getEntriesByName('webui:hydrate:total', 'measure').length > 0) {

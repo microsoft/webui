@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use webui_protocol::{ClientFragmentData, WebUIProtocol};
 
 use crate::client::expr::RuntimeImports;
+use crate::client::styles::{append_component_styles_export, ComponentStylePlan, StyleUnitInfo};
 use crate::client::{emit_block, graph, parse_meta, JsClientFile};
 use crate::js_str::push_js_string;
 use crate::CodegenError;
@@ -16,16 +17,118 @@ use crate::CodegenError;
 /// Relative path of the emitted `<if lazy>` dynamic loader index (when lazy regions exist).
 pub const AOT_LAZY_MODULE_PATH: &str = "aot/lazy.client.mjs";
 
+pub(crate) struct LazyEmitCtx<'a> {
+    pub(crate) known_components: &'a BTreeSet<&'a str>,
+    pub(crate) component_stems: &'a HashMap<&'a str, String>,
+    pub(crate) style_units: &'a BTreeMap<String, StyleUnitInfo>,
+    pub(crate) comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
+    pub(crate) runtime_spec: &'a str,
+}
+
 pub(crate) struct LazyEmitOutput {
     pub(crate) entry: Option<String>,
     pub(crate) owner_exported_blocks: HashMap<String, BTreeSet<usize>>,
 }
 
+struct LazyTriggerInfo {
+    trigger: u8,
+    paths: Vec<String>,
+}
+
+fn collect_cond_triggers(
+    meta: &parse_meta::ComponentMeta,
+    out: &mut HashMap<String, LazyTriggerInfo>,
+) {
+    for block in std::iter::once(&meta.root).chain(meta.blocks.iter()) {
+        for c in &block.conds {
+            let parse_meta::BlockRef::External(id) = &c.target else {
+                continue;
+            };
+            let mut roots: Vec<String> = Vec::new();
+            for &pi in &c.cond.paths {
+                if let Some(ps) = meta.paths.get(pi) {
+                    if let Some(&root) = ps.segments().first() {
+                        if !root.is_empty() && !roots.iter().any(|r| r == root) {
+                            roots.push(root.to_owned());
+                        }
+                    }
+                }
+            }
+            out.entry(id.clone()).or_insert(LazyTriggerInfo {
+                trigger: c.trigger,
+                paths: roots,
+            });
+        }
+    }
+}
+
+fn collect_region_link_hrefs(
+    region_id: &str,
+    comp_deps: &BTreeSet<String>,
+    ctx: &LazyEmitCtx<'_>,
+) -> Vec<String> {
+    let mut hrefs: Vec<String> = Vec::new();
+    let mut visit = |owner: &str| {
+        if let Some(plan) = ctx.comp_style_plans.get(owner) {
+            for uid in &plan.unit_ids {
+                if let Some(href) = ctx
+                    .style_units
+                    .get(uid)
+                    .and_then(|u| u.link_href.as_deref())
+                {
+                    if !hrefs.iter().any(|h| h == href) {
+                        hrefs.push(href.to_owned());
+                    }
+                }
+            }
+        }
+    };
+    visit(region_id);
+    for dep in comp_deps {
+        visit(dep);
+    }
+    hrefs
+}
+
+fn emit_lazy_meta_entry(
+    out: &mut String,
+    region_id: &str,
+    owner_tag: &str,
+    info: Option<&LazyTriggerInfo>,
+    hrefs: &[String],
+) {
+    let trigger = info.map_or(4, |t| t.trigger);
+    let paths = info.map_or(&[][..], |t| t.paths.as_slice());
+    out.push_str("  ");
+    push_js_string(out, region_id);
+    let _ = write!(out, ":{{t:{trigger},o:");
+    push_js_string(out, owner_tag);
+    if !paths.is_empty() {
+        out.push_str(",p:[");
+        for (i, p) in paths.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(out, p);
+        }
+        out.push(']');
+    }
+    if !hrefs.is_empty() {
+        out.push_str(",s:[");
+        for (i, h) in hrefs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(out, h);
+        }
+        out.push(']');
+    }
+    out.push_str("},\n");
+}
+
 pub(crate) fn emit_lazy_files(
     protocol: &WebUIProtocol,
-    known_components: &BTreeSet<&str>,
-    component_stems: &HashMap<&str, String>,
-    runtime_spec: &str,
+    ctx: &LazyEmitCtx<'_>,
     files: &mut Vec<JsClientFile>,
 ) -> Result<LazyEmitOutput, CodegenError> {
     let mut owner_exported_blocks: HashMap<String, BTreeSet<usize>> = HashMap::new();
@@ -49,6 +152,15 @@ pub(crate) fn emit_lazy_files(
         });
     }
 
+    let mut trigger_map: HashMap<String, LazyTriggerInfo> = HashMap::new();
+    for (tag, comp) in &protocol.components {
+        if !comp.template_json.is_empty() {
+            if let Ok(meta) = parse_meta::parse_component_meta(tag, &comp.template_json) {
+                collect_cond_triggers(&meta, &mut trigger_map);
+            }
+        }
+    }
+
     let mut used_slugs: HashSet<String> = HashSet::with_capacity(ordered.len());
     let mut slug_by_id: HashMap<&str, String> = HashMap::with_capacity(ordered.len());
     for &region_id in ordered.keys() {
@@ -62,18 +174,22 @@ pub(crate) fn emit_lazy_files(
     loader_js
         .push_str("// Bundler-splittable dynamic import() loaders for <if lazy> AOT regions.\n\n");
     loader_js.push_str("import {_rll} from ");
-    push_js_string(&mut loader_js, runtime_spec);
+    push_js_string(&mut loader_js, ctx.runtime_spec);
     loader_js.push_str(";\n\nexport const lazyLoaders={\n");
 
-    let region_decl = emit_lazy_region_declaration(runtime_spec);
+    let mut meta_js = String::with_capacity(128 + ordered.len() * 96);
+    meta_js.push_str("export const lazyMeta={\n");
+
+    let region_decl = emit_lazy_region_declaration(ctx.runtime_spec);
 
     for (&region_id, &frag) in &ordered {
         let meta = parse_meta::parse_component_meta(region_id, &frag.template_json)?;
+        collect_cond_triggers(&meta, &mut trigger_map);
         let (owner_refs, eager_ext_ids) = collect_fragment_block_refs(&meta, &ordered);
         let owner_tag = meta.owner.as_deref().unwrap_or(frag.owner.as_str());
         let needs_owner_blocks = !owner_refs.is_empty();
         if needs_owner_blocks {
-            if !known_components.contains(owner_tag) {
+            if !ctx.known_components.contains(owner_tag) {
                 return Err(CodegenError::InvalidProtocol(format!(
                     "lazy fragment <{region_id}> references owner block(s) on unknown component <{owner_tag}>"
                 )));
@@ -95,12 +211,10 @@ pub(crate) fn emit_lazy_files(
         let mut body = String::with_capacity(1024);
         emit_block::emit_lazy_fragment(&mut body, &meta, &external_blocks, &mut imports)?;
 
-        // Collect all components and shared external lazy blocks reachable inside
-        // this lazy region so loading the lazy chunk registers everything it needs.
         let mut comp_deps: BTreeSet<String> = BTreeSet::new();
         let mut lazy_deps: BTreeSet<&str> = BTreeSet::new();
         for dep in &frag.dependencies {
-            if known_components.contains(dep.as_str()) {
+            if ctx.known_components.contains(dep.as_str()) {
                 comp_deps.insert(dep.clone());
             } else if dep != region_id
                 && slug_by_id.contains_key(dep.as_str())
@@ -114,19 +228,34 @@ pub(crate) fn emit_lazy_files(
             seeds.push(d.as_str());
         }
         let mut closure: BTreeSet<String> = BTreeSet::new();
-        graph::collect_component_closure(protocol, &seeds, known_components, &mut closure);
+        graph::collect_component_closure(protocol, &seeds, ctx.known_components, &mut closure);
         comp_deps.extend(closure);
 
+        let style_plan = ctx.comp_style_plans.get(region_id);
+
         let mut mod_js = String::with_capacity(
-            body.len() + 256 + (comp_deps.len() + lazy_deps.len() + eager_ext_ids.len()) * 64,
+            body.len() + 384 + (comp_deps.len() + lazy_deps.len() + eager_ext_ids.len()) * 64,
         );
         mod_js.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n");
         mod_js.push_str(
             "// Zero-eval, strict CSP & Trusted Types compliant lazy <if> ES module.\n\n",
         );
-        imports.emit_import(&mut mod_js, runtime_spec);
+        imports.emit_import(&mut mod_js, ctx.runtime_spec);
+        if let Some(plan) = style_plan {
+            mod_js.push_str("import {cssStrategy} from \"../_shared.client.mjs\";\n");
+            for (si, uid) in plan.unit_ids.iter().enumerate() {
+                if let Some(unit) = ctx.style_units.get(uid) {
+                    let _ = writeln!(
+                        mod_js,
+                        "import {{id as _si{si},resource as _sr{si}}} from \"../styles/{}.client.mjs\";",
+                        unit.file_stem
+                    );
+                }
+            }
+        }
         if needs_owner_blocks {
-            let owner_stem = component_stems
+            let owner_stem = ctx
+                .component_stems
                 .get(owner_tag)
                 .map_or(owner_tag, String::as_str);
             let _ = writeln!(
@@ -135,7 +264,8 @@ pub(crate) fn emit_lazy_files(
             );
         }
         for (di, tag) in comp_deps.iter().enumerate() {
-            let stem = component_stems
+            let stem = ctx
+                .component_stems
                 .get(tag.as_str())
                 .map_or(tag.as_str(), String::as_str);
             let _ = writeln!(
@@ -160,7 +290,8 @@ pub(crate) fn emit_lazy_files(
             }
         }
         mod_js.push_str(&body);
-        mod_js.push_str("\nexport const regionId=");
+        append_component_styles_export(&mut mod_js, region_id, style_plan);
+        mod_js.push_str("export const regionId=");
         push_js_string(&mut mod_js, region_id);
         mod_js.push_str(";\nexport const block=_b0_r;\nlet _done;\nexport function register(){if(_done)return;_done=1;");
         for di in 0..comp_deps.len() {
@@ -172,7 +303,11 @@ pub(crate) fn emit_lazy_files(
         for li in 0..lazy_deps.len() {
             let _ = write!(mod_js, "_l{li}();");
         }
-        mod_js.push_str("_rlz(regionId,_b0_r,_lbs);}\n");
+        if style_plan.is_some() {
+            mod_js.push_str("_rlz(regionId,_b0_r,_lbs,componentStyles);}\n");
+        } else {
+            mod_js.push_str("_rlz(regionId,_b0_r,_lbs);}\n");
+        }
 
         let slug = &slug_by_id[region_id];
         files.push(JsClientFile {
@@ -188,11 +323,22 @@ pub(crate) fn emit_lazy_files(
             loader_js.push_str("  ");
             push_js_string(&mut loader_js, region_id);
             let _ = writeln!(loader_js, ":()=>import(\"./lazy/{slug}.client.mjs\"),");
+            let hrefs = collect_region_link_hrefs(region_id, &comp_deps, ctx);
+            emit_lazy_meta_entry(
+                &mut meta_js,
+                region_id,
+                owner_tag,
+                trigger_map.get(region_id),
+                &hrefs,
+            );
         }
     }
 
+    meta_js.push_str("};\n");
+    loader_js.push_str("};\n");
+    loader_js.push_str(&meta_js);
     loader_js.push_str(
-        "};\nlet _wired;\nexport function registerAotLazyLoaders(){if(_wired)return;_wired=1;_rll(lazyLoaders);}\nexport async function loadLazyAotRegion(id){if(!Object.hasOwn(lazyLoaders,id))return false;const m=await lazyLoaders[id]();m.register();return true;}\n",
+        "let _wired;\nexport function registerAotLazyLoaders(){if(_wired)return;_wired=1;_rll(lazyLoaders,lazyMeta);}\nexport async function loadLazyAotRegion(id){if(!Object.hasOwn(lazyLoaders,id))return false;const m=await lazyLoaders[id]();m.register();return true;}\n",
     );
     files.push(JsClientFile {
         path: AOT_LAZY_MODULE_PATH.to_owned(),
@@ -200,7 +346,7 @@ pub(crate) fn emit_lazy_files(
     });
     files.push(JsClientFile {
         path: "aot/lazy.client.d.mts".to_owned(),
-        content: emit_lazy_index_declaration(runtime_spec),
+        content: emit_lazy_index_declaration(ctx.runtime_spec),
     });
 
     Ok(LazyEmitOutput {

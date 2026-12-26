@@ -14,7 +14,19 @@ export const workspaceRoot = realpathSync(fileURLToPath(new URL('../../../', imp
 
 /** Build browser fixtures with application-owned esbuild and pass its proof to WebUI. */
 export function bundleFixtureClient(options: ExampleClientOptions): Promise<ExampleClientBuild> {
-  return buildExampleClient(esbuild, compileProjection, options);
+  const defaultAliases: Record<string, string> = {};
+  if (options.tsconfig && /webui-framework[/\\]tsconfig\.test\.json$/.test(options.tsconfig)) {
+    defaultAliases['@microsoft/webui-framework/aot-runtime.js'] = resolve(
+      workspaceRoot, 'packages/webui-framework/src/aot-runtime.ts',
+    );
+    defaultAliases['@microsoft/webui-framework/virtual.js'] = resolve(
+      workspaceRoot, 'packages/webui-framework/src/virtual.ts',
+    );
+  }
+  const aliases = Object.keys(defaultAliases).length > 0
+    ? { ...defaultAliases, ...options.aliases }
+    : options.aliases;
+  return buildExampleClient(esbuild, compileProjection, aliases ? { ...options, aliases } : options);
 }
 
 export interface FixtureBuildOptions {
@@ -24,6 +36,10 @@ export interface FixtureBuildOptions {
   tsconfig: string;
   emptyMessage?: string;
   extraBuilds?: ExampleClientOptions[];
+  /** Pre-generated AOT wrapper entries overriding/augmenting discovered entries. */
+  preparedEntries?: Record<string, string>;
+  /** Whether to remove outDir before bundling (default: true). */
+  cleanOutDir?: boolean;
 }
 
 export function collectFixtureEntryPoints(
@@ -43,18 +59,25 @@ export async function buildFixtureEntries({
   tsconfig,
   emptyMessage,
   extraBuilds = [],
+  preparedEntries = {},
+  cleanOutDir = true,
 }: FixtureBuildOptions): Promise<string> {
   const entryPoints = collectFixtureEntryPoints(fixturesRoot, entryFileName);
-  if (entryPoints.length === 0) {
+  const entries: Record<string, string> = {
+    ...Object.fromEntries(entryPoints.map(entry => [
+      relative(fixturesRoot, entry).slice(0, -extname(entry).length).split(sep).join('/'),
+      entry,
+    ])),
+    ...preparedEntries,
+  };
+  if (Object.keys(entries).length === 0) {
     throw new Error(emptyMessage ?? `No fixture entry points found in ${fixturesRoot}`);
   }
 
-  rmSync(outDir, { recursive: true, force: true });
+  if (cleanOutDir) {
+    rmSync(outDir, { recursive: true, force: true });
+  }
 
-  const entries = Object.fromEntries(entryPoints.map(entry => [
-    relative(fixturesRoot, entry).slice(0, -extname(entry).length).split(sep).join('/'),
-    entry,
-  ]));
   const built = await bundleFixtureClient({
     project: workspaceRoot,
     entries,

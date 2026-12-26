@@ -4,6 +4,8 @@
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { registerAotClient } from '../.webui/aot/entry.client.mjs';
+import { loadRouteAotClient } from '../.webui/aot/routes.client.mjs';
 import { ErrorDisplay } from './error-display/error-display';
 import { LoadingSkeleton } from './loading-skeleton/loading-skeleton';
 import { PageAlpha } from './page-alpha/page-alpha';
@@ -19,7 +21,8 @@ import { PageSlow } from './page-slow/page-slow';
 import { RouteDashboard } from './route-dashboard/route-dashboard';
 import { RouteShell } from './route-shell/route-shell';
 
-startRuntime({ styles: linkStyles, staticHosts });
+startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts });
+void loadRouteAotClient(location.pathname);
 
 RouteShell.define('route-shell');
 PageAlpha.define('page-alpha');

@@ -243,8 +243,8 @@ test("verifyRuntimeCapabilities / assertClientCapabilities fail loudly when FEAT
       "dist/index.js": {
         inputs: {
           "packages/webui-framework/dist/runtime.js": { bytesInOutput: 500 },
-          "packages/webui-framework/dist/template-element.js": { bytesInOutput: 12000 },
-          "packages/webui-framework/dist/template-layout.js": { bytesInOutput: 0 },
+          "packages/webui-framework/dist/element.js": { bytesInOutput: 12000 },
+          "packages/webui-framework/dist/element/markers.js": { bytesInOutput: 0 },
         },
       },
     },
@@ -269,14 +269,14 @@ test("verifyRuntimeCapabilities / assertClientCapabilities fail loudly when FEAT
     assertClientCapabilities(ssrTarget, { metafile: strippedMeta, checkHydrate: false }),
   );
 
-  // When template-layout.js is retained, verification succeeds.
+  // When element/markers.js is retained, verification succeeds.
   const validMeta = {
     outputs: {
       "dist/index.js": {
         inputs: {
           "packages/webui-framework/dist/runtime.js": { bytesInOutput: 500 },
-          "packages/webui-framework/dist/template-element.js": { bytesInOutput: 12000 },
-          "packages/webui-framework/dist/template-layout.js": { bytesInOutput: 368 },
+          "packages/webui-framework/dist/element.js": { bytesInOutput: 12000 },
+          "packages/webui-framework/dist/element/markers.js": { bytesInOutput: 368 },
         },
       },
     },

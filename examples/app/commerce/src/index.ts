@@ -4,6 +4,8 @@
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { registerAotClient } from '../.webui/aot/entry.client.mjs';
+import { loadRouteAotClient } from '../.webui/aot/routes.client.mjs';
 /**
  * WebUI Store — WebUI Framework hydration + client-side routing.
  *
@@ -27,7 +29,7 @@ import '#organisms/mp-category-nav/mp-category-nav.js';
 import '#organisms/mp-filter-list/mp-filter-list.js';
 import '#organisms/mp-product-card/mp-product-card.js';
 
-startRuntime({ styles: linkStyles, staticHosts });
+startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts });
 
 // Listen for the framework's global hydration-complete event.
 // NOTE: ES module imports are hoisted, so hydration may complete before
@@ -41,6 +43,7 @@ function onHydrationComplete(): void {
   // Start client-side router after hydration. Scriptless routes use document
   // navigation; the product page keeps its authored interactive class.
   router.start({
+    aotRoutes: loadRouteAotClient,
     transport: ndjson(),
     boundaries: routeBoundaries,
     transitions: viewTransitions,

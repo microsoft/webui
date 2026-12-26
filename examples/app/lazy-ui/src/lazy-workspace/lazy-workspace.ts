@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 import { observable, WebUIElement } from '@microsoft/webui-framework';
-import { collectTemplates } from '@microsoft/webui-framework/template-cache.js';
 import type { ViewPreferences } from '../lazy-dialog/lazy-dialog.js';
 
 export class LazyWorkspace extends WebUIElement {
@@ -23,8 +22,7 @@ export class LazyWorkspace extends WebUIElement {
   }
 
   clearTemplateCache(): void {
-    collectTemplates();
-    this.announcement = 'Template cache cleared. Live views keep the resources they still need.';
+    this.announcement = 'AOT templates are compiled ES modules; no runtime template cache to clear.';
   }
 }
 

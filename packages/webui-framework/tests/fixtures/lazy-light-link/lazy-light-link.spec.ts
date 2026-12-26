@@ -118,10 +118,11 @@ test('a prefetched open region in a new Shadow host installs Light CSS in that r
     const host = document.querySelector('test-light-link-owner') as LightLinkOwner;
     host.showShadow = true;
     await host.$whenRendered();
-    const warm = document.querySelector('test-shadow-link-owner') as ShadowLinkOwner;
+    const warm = document.querySelector('test-shadow-link-owner') as ShadowLinkOwner & { $prefetch(path?: string): void };
     warm.$prefetch('open');
   });
-  await page.waitForFunction(() => !!window.__webui?.templates?.['test-shadow-link-owner::lazy:@0']);
+  await page.waitForFunction(() =>
+    (window as unknown as { __lazyLoaded(id: string): boolean }).__lazyLoaded('test-shadow-link-owner::lazy:@0'));
   await page.evaluate(async () => {
     const owner = document.createElement('test-shadow-link-owner') as ShadowLinkOwner;
     owner.id = 'client-open';

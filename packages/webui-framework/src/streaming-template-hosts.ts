@@ -9,15 +9,12 @@ let generation = 0;
 let installed = false;
 let pending: Promise<void> | undefined;
 
-function needsAotStaticHost(tag: string): boolean {
+function needsAotStaticHost(tag: string, map?: Record<string, { th?: unknown }>): boolean {
+  if (typeof window < 'u' && window.__webui?.templateHostExclusions?.has(tag)) return false;
   const spec = aotRegistry.get(tag);
-  return !!spec?.th && !(typeof window < 'u' && window.__webui?.templateHostExclusions?.has(tag));
+  return spec ? !!spec.th : !!(map?.[tag]?.th ?? (typeof window < 'u' && window.__webui?.templates?.[tag]?.th));
 }
 
-/**
- * Opt-in installer for on-demand dormant custom-element host loading during
- * streaming hydration.
- */
 export function streamingStaticHosts(
   loadHostRuntime: () => Promise<void> | void,
 ): () => void {
@@ -25,12 +22,24 @@ export function streamingStaticHosts(
     const load = (): Promise<void> | undefined => {
       if (installed) return;
       const current = generation;
-      return (pending ??= Promise.resolve().then(loadHostRuntime).then(() => {
+      return (pending ??= Promise.resolve().then(loadHostRuntime).then(
+        () => new Promise<void>(r => setTimeout(r, 0)),
+      ).then(() => {
         if (current !== generation) fail('abandoned');
         installed = true;
         pending = undefined;
       }));
     };
+    const onReg = (ev: Event): void => {
+      const d = (ev as CustomEvent<{ templates?: Record<string, { th?: unknown }>; waitUntil?: (p: PromiseLike<unknown>) => void }>).detail;
+      for (const k in d?.templates) if (needsAotStaticHost(k, d.templates) && !customElements.get(k)) {
+        const w = load();
+        if (w) d.waitUntil?.(w);
+        return;
+      }
+    };
+    const evName = 'webui:templates-registered';
+    globalThis.addEventListener?.(evName, onReg);
     streamingHooks.h = [
       (tag, onFailure) => {
         if (!needsAotStaticHost(tag)) return false;
@@ -40,7 +49,10 @@ export function streamingStaticHosts(
       (reset?: boolean) => {
         generation++;
         pending = undefined;
-        if (reset) installed = false;
+        if (reset) {
+          installed = false;
+          globalThis.removeEventListener?.(evName, onReg);
+        }
       },
     ];
   };
