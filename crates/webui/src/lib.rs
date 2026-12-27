@@ -4326,9 +4326,10 @@ mod tests {
             !shell_json.contains(r#""ds":1"#),
             "shell-host must not emit wildcard ds:1: {shell_json}"
         );
-        assert!(
-            shell_json.contains(r#""lp":"#),
-            "rewriting ds must preserve lazy pack metadata: {shell_json}"
+        assert_eq!(
+            shell_json.matches(r#""lp":"#).count(),
+            1,
+            "rewriting ds and re-emitting lazy packs must keep exactly one lp entry: {shell_json}"
         );
         assert!(
             !built.protocol.components["empty-scripted"]
