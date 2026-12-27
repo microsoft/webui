@@ -3096,6 +3096,7 @@ function patchAttrAt(
       : host.$resolveValue(paths![operand as PathRef], scope, 1);
   if (kind === ATTR_KIND_COMPLEX) return writeComplexProperty(el, name, value, !skipReplay);
   if (kind >= ATTR_KIND_PROP_STRING) {
+    if (name === 'value' && el.localName === 'input' && (el as HTMLInputElement).type === 'file') return;
     const next = isCond ? value : String(value ?? '');
     const target = el as unknown as Record<string, unknown>;
     if (target[name] !== next && !(

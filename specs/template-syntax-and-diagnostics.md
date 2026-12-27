@@ -14,7 +14,7 @@ produces compatible artifacts and actionable errors.
 | Dynamic attribute | `attr="{{path}}"` / `attr="pre {{path}} post"` | Whole-value bindings omit the attribute when missing or `null`; empty string `""`, `0`, and `false` remain emitted. Mixed attributes retain static text. Whole-value `value` attrs encode `\r` as `&#13;`. |
 | Boolean attribute | `?disabled="cond"` | Evaluates a compiled `ConditionExpr`; emits a valueless HTML attribute when true and omits when false. |
 | Complex component prop | `:prop="{{path}}"` | Forwards structured state values (objects/arrays/primitives) to child component scope without HTML serialization; unresolved forwarded props shadow outer state as absent rather than `""`. |
-| Native live property | `:value="{{path}}"` / `:checked="cond"` / `:selected="cond"` / `:indeterminate="cond"` | On supported native form controls (`<input>` with omitted or statically known non-file `type`, `<textarea>`, `<select>`, `<option>`), writes the live DOM property in the browser and emits the HTML default during SSR (leading LF + escaped content inside empty `<textarea :value>`). |
+| Native live property | `:value="{{path}}"` / `:checked="cond"` / `:selected="cond"` / `:indeterminate="cond"` | On supported native form controls (`<input>` with omitted, non-file, or dynamic `type` — rejecting static `type="file"` at build time and guarding `el.type !== 'file'` at runtime — plus `<textarea>`, `<select>`, `<option>`), writes the live DOM property in the browser and emits the HTML default during SSR (leading LF + escaped content inside empty `<textarea :value>`). |
 | Event binding | `@click="{handler(arg)}"`, `.capture`, `.passive` | Compiled into grouped `[name, bindings, flags?]` tuples (`1` = capture, `2` = passive, `3` = both). Root-level host events on `<template shadowrootmode="open" @event>` or unwrapped Light `<template @event>` emit into `re`. |
 | Ref binding | `w-ref="{name}"` | Stripped from SSR HTML and compiled `h`; delivered exclusively in `TemplateMeta.rf` as `[name, elementIndex]`. Unbraced `w-ref="name"` is rejected with `invalid-w-ref`. |
 | Conditional | `<if condition="expr" [lazy[="intent\|idle\|eager\|demand"]]>...</if>` | Compile-time directive; not emitted as a browser element. Lazy bodies compile into `client_fragments` and content-addressed packs. |
@@ -63,7 +63,7 @@ produces compatible artifacts and actionable errors.
      caller `class`/`style`/attribute/`@event`/`w-ref`/`key` passthrough while
      emitting zero standalone `TemplateMeta`.
 
-## Stable diagnostic code inventory (95 codes)
+## Stable diagnostic code inventory (97 codes)
 
 Build-time authoring errors return `ParserError::Template(Box<Diagnostic>)`
 (and non-fatal warnings such as `unthemed-token` emit `Diagnostic::warning`)
@@ -80,9 +80,10 @@ actionable `help:`, and one of these stable machine-readable codes (defined in
   `invalid-virtual-sparse`, `invalid-virtual-grid`, `invalid-virtual-overscan`,
   `invalid-virtual-nesting`, `invalid-virtual-host-container`,
   `invalid-virtual-sticky`.
-- **Conditionals & lazy (6):** `missing-if-condition`, `invalid-if-condition`,
+- **Conditionals, expressions & lazy (8):** `missing-if-condition`, `invalid-if-condition`,
   `invalid-if-attribute`, `invalid-lazy-attribute`, `unsupported-lazy-plugin`,
-  `unsupported-condition-operators`.
+  `unsupported-condition-operators`, `invalid-binding-expression`,
+  `invalid-boolean-condition`.
 - **Components, events, refs & native properties (14):** `unknown-component`,
   `invalid-event-handler`, `scriptless-event-handler`, `invalid-event-modifier`,
   `invalid-w-ref`, `invalid-root-template-attribute`,

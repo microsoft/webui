@@ -651,6 +651,63 @@ pub(crate) fn is_valid_dotted_member_path(path: &str) -> bool {
     parts.all(|part| is_valid_js_identifier(part) || is_ascii_digits(part))
 }
 
+fn is_valid_binding_ident(segment: &str) -> bool {
+    if segment.is_ascii() {
+        return is_valid_js_identifier(segment);
+    }
+    let mut chars = segment.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Returns `true` when `path` is a valid WebUI dotted state binding path
+/// (identifier root followed by `.`-separated identifier or index segments).
+#[inline]
+pub(crate) fn is_valid_binding_path(path: &str) -> bool {
+    let mut parts = path.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !is_valid_binding_ident(first) {
+        return false;
+    }
+    parts.all(|part| is_valid_binding_ident(part) || is_ascii_digits(part))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn binding_expression_help(expr: &str) -> &'static str {
+    if expr.bytes().any(|b| {
+        matches!(
+            b,
+            b'?' | b':'
+                | b'='
+                | b'!'
+                | b'&'
+                | b'|'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'/'
+                | b'<'
+                | b'>'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+        )
+    }) {
+        "expressions like `==`, `? :`, arithmetic, or calls are not supported in `{{...}}` text/attribute bindings; compute the value in state, or use `<if>` / `?attr=\"{{cond}}\"`"
+    } else {
+        "use a dotted state path such as `{{name}}` or `{{user.name}}`"
+    }
+}
+
 pub(crate) fn is_valid_repeat_key_subpath(path: &str) -> bool {
     !path.is_empty()
         && path
@@ -4890,7 +4947,7 @@ impl HtmlParser {
                                 fragments.len(),
                             );
                         }
-                        self.process_text(&remaining[..text_end], fragments)?;
+                        self.process_text(source, index, &remaining[..text_end], fragments)?;
                         index += text_end;
                     }
                 }
@@ -6665,7 +6722,13 @@ impl HtmlParser {
         Ok(analysis)
     }
 
-    fn process_text(&mut self, content: &str, fragments: &mut Vec<WebUIFragment>) -> Result<()> {
+    fn process_text(
+        &mut self,
+        source: &str,
+        text_offset: usize,
+        content: &str,
+        fragments: &mut Vec<WebUIFragment>,
+    ) -> Result<()> {
         if !self.should_emit_text_content(content) {
             return Ok(());
         }
@@ -6677,6 +6740,11 @@ impl HtmlParser {
                 // not inter-element formatting. Client text parts retain it too.
                 self.add_raw_fragment(&raw.value);
             } else if let Some(Fragment::Signal(signal)) = fragment.fragment.as_ref() {
+                if !is_valid_binding_path(&signal.value) {
+                    return Err(self
+                        .invalid_text_binding_error(source, (text_offset, content), signal)
+                        .into());
+                }
                 if signal.raw && is_html_text_only_scope(self.boundary_parent_scope) {
                     self.add_fragment(
                         WebUIFragment::raw_text_signal(signal.value.as_str(), true),
@@ -6779,6 +6847,28 @@ impl HtmlParser {
         None
     }
 
+    /// Check if an attribute value is an empty handlebars expression (e.g., `{{}}`).
+    fn is_empty_handlebars(value: &str) -> bool {
+        let trimmed = value.trim();
+        trimmed
+            .strip_prefix("{{")
+            .and_then(|s| s.strip_suffix("}}"))
+            .is_some_and(|inner| !trimmed.starts_with("{{{") && inner.trim().is_empty())
+    }
+
+    #[inline]
+    fn validate_attr_binding_path(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        path: &str,
+    ) -> Result<()> {
+        if is_valid_binding_path(path) {
+            return Ok(());
+        }
+        Err(self.invalid_attr_binding_error(element, attr, path).into())
+    }
+
     /// Check if an attribute value contains any handlebars expressions.
     fn contains_handlebars(value: &str) -> bool {
         value.contains("{{")
@@ -6830,32 +6920,18 @@ impl HtmlParser {
             }
 
             if let Some(bool_name) = attr_name.strip_prefix('?') {
-                if is_component {
-                    if let Some(condition) = self.parse_boolean_condition(attr_value) {
-                        self.check_condition_operators(
-                            &condition,
-                            element,
-                            attr.raw,
-                            element.start + attr.raw_range.start,
-                        );
-                        let frag = Self::maybe_mark_attr_start(
-                            WebUIFragment::attribute_boolean(bool_name, condition),
-                            &mut first_dynamic_emitted,
-                        );
-                        self.add_fragment(frag, fragments);
-                        result.binding_count += 1;
-                    }
-                } else if let Some(condition) = self.parse_boolean_condition(attr_value) {
+                if let Some(condition) = self.parse_boolean_condition(element, &attr)? {
                     self.check_condition_operators(
                         &condition,
                         element,
                         attr.raw,
                         element.start + attr.raw_range.start,
                     );
-                    self.add_fragment(
-                        WebUIFragment::attribute_boolean(bool_name, condition),
-                        fragments,
-                    );
+                    let mut frag = WebUIFragment::attribute_boolean(bool_name, condition);
+                    if is_component {
+                        frag = Self::maybe_mark_attr_start(frag, &mut first_dynamic_emitted);
+                    }
+                    self.add_fragment(frag, fragments);
                     result.binding_count += 1;
                 }
             } else if let Some(prop_name) = attr_name.strip_prefix(':') {
@@ -6874,6 +6950,7 @@ impl HtmlParser {
                 }
                 if let Some(val) = attr_value {
                     if let Some(signal_name) = Self::extract_single_handlebars(val) {
+                        self.validate_attr_binding_path(element, &attr, signal_name)?;
                         if is_component {
                             let frag = Self::maybe_mark_attr_start(
                                 WebUIFragment::attribute_complex(attr_name, signal_name),
@@ -6887,6 +6964,7 @@ impl HtmlParser {
             } else if is_component && Self::is_skipped_attribute(attr_name) {
                 if let Some(val) = attr_value {
                     if let Some(signal_name) = Self::extract_single_handlebars(val) {
+                        self.validate_attr_binding_path(element, &attr, signal_name)?;
                         let frag = WebUIFragment {
                             fragment: Some(web_ui_fragment::Fragment::Attribute(
                                 WebUIFragmentAttribute {
@@ -6901,7 +6979,7 @@ impl HtmlParser {
                         result.binding_count += 1;
                     } else if Self::contains_handlebars(val) {
                         let template_id = self.next_fragment_id("attr");
-                        let parsed = self.parse_attribute_template(val)?;
+                        let parsed = self.parse_attribute_template(element, &attr, val)?;
                         self.fragment_records.insert(
                             template_id.clone(),
                             FragmentList {
@@ -6943,6 +7021,7 @@ impl HtmlParser {
                 if Self::contains_handlebars(val) {
                     if is_component {
                         if let Some(signal_name) = Self::extract_single_handlebars(val) {
+                            self.validate_attr_binding_path(element, &attr, signal_name)?;
                             let frag = Self::maybe_mark_attr_start(
                                 WebUIFragment::attribute(attr_name, signal_name),
                                 &mut first_dynamic_emitted,
@@ -6951,7 +7030,7 @@ impl HtmlParser {
                             result.binding_count += 1;
                         } else {
                             let template_id = self.next_fragment_id("attr");
-                            let parsed = self.parse_attribute_template(val)?;
+                            let parsed = self.parse_attribute_template(element, &attr, val)?;
                             self.fragment_records.insert(
                                 template_id.clone(),
                                 FragmentList {
@@ -6967,7 +7046,7 @@ impl HtmlParser {
                             result.binding_count += 1;
                         }
                     } else {
-                        self.process_dynamic_attribute(attr_name, val, fragments)?;
+                        self.process_dynamic_attribute(element, &attr, val, fragments)?;
                         result.binding_count += 1;
                     }
                 } else if is_component {
@@ -7038,6 +7117,7 @@ impl HtmlParser {
             );
             Some(cond)
         } else {
+            self.validate_attr_binding_path(element, attr, expr_str)?;
             None
         };
         match spec.ssr {
@@ -7078,7 +7158,7 @@ impl HtmlParser {
                 continue;
             };
             if Self::contains_handlebars(value) {
-                return Err(self.dynamic_input_value_error(element, attr).into());
+                continue;
             }
             if html_escape::decode_html_entities(value)
                 .trim()
@@ -7195,25 +7275,6 @@ impl HtmlParser {
 
     #[cold]
     #[inline(never)]
-    fn dynamic_input_value_error(
-        &self,
-        element: &Element<'_>,
-        attr: &html::Attr<'_>,
-    ) -> Diagnostic {
-        self.authoring_error(
-            codes::UNSUPPORTED_NATIVE_PROPERTY,
-            ":value requires a statically known non-file input type",
-        )
-        .at_offset(element.source(), attr.raw_range.start)
-        .element(element.name())
-        .snippet(attr.raw)
-        .help(
-            "use a static non-file type with :value; render separate inputs in <if> branches when switching between file and non-file controls",
-        )
-    }
-
-    #[cold]
-    #[inline(never)]
     fn invalid_native_property_condition_error(
         &self,
         element: &Element<'_>,
@@ -7308,18 +7369,95 @@ impl HtmlParser {
         .help("write <textarea :value=\"{{expr}}\"></textarea> so SSR can emit its initial text content")
     }
 
-    fn parse_attribute_template(&mut self, value: &str) -> Result<Vec<WebUIFragment>> {
+    fn parse_attribute_template(
+        &mut self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        value: &str,
+    ) -> Result<Vec<WebUIFragment>> {
         let mut fragments = self.handlebars_parser.parse(value)?;
         for fragment in &mut fragments {
-            if let Some(web_ui_fragment::Fragment::Raw(raw)) = &mut fragment.fragment {
-                if let std::borrow::Cow::Owned(decoded) =
-                    html_escape::decode_html_entities(&raw.value)
-                {
-                    raw.value = decoded;
+            match &mut fragment.fragment {
+                Some(web_ui_fragment::Fragment::Raw(raw)) => {
+                    if let std::borrow::Cow::Owned(decoded) =
+                        html_escape::decode_html_entities(&raw.value)
+                    {
+                        raw.value = decoded;
+                    }
                 }
+                Some(web_ui_fragment::Fragment::Signal(sig)) => {
+                    self.validate_attr_binding_path(element, attr, &sig.value)?;
+                }
+                _ => {}
             }
         }
         Ok(fragments)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_text_binding_error(
+        &self,
+        source: &str,
+        (text_offset, content): (usize, &str),
+        signal: &webui_protocol::WebUIFragmentSignal,
+    ) -> Diagnostic {
+        let expr = signal.value.as_str();
+        let snippet = if signal.raw {
+            format!("{{{{{{{expr}}}}}}}")
+        } else {
+            format!("{{{{{expr}}}}}")
+        };
+        let offset = content
+            .find(&snippet)
+            .or_else(|| content.find(expr))
+            .map_or(text_offset, |rel| text_offset + rel);
+        self.authoring_error(
+            codes::INVALID_BINDING_EXPRESSION,
+            "invalid binding expression",
+        )
+        .at_offset(source, offset)
+        .snippet(snippet)
+        .help(binding_expression_help(expr))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_attr_binding_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        expr: &str,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::INVALID_BINDING_EXPRESSION,
+            format!("invalid binding expression in `{}` attribute", attr.name),
+        )
+        .at_offset(element.source(), element.start + attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(binding_expression_help(expr))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn invalid_boolean_condition_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+        reason: &str,
+    ) -> Diagnostic {
+        let bool_name = attr.name.strip_prefix('?').unwrap_or(attr.name);
+        self.authoring_error(
+            codes::INVALID_BOOLEAN_CONDITION,
+            format!("invalid condition expression in `{}` attribute", attr.name),
+        )
+        .at_offset(element.source(), element.start + attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(format!(
+            "{reason}; use a valid WebUI condition like ?{bool_name}=\"{{{{isActive}}}}\" or ?{bool_name}=\"{{{{status == 'ready'}}}}\""
+        ))
     }
 
     /// Set `attr_start = true` on the first non-skipped attribute fragment for
@@ -7469,37 +7607,52 @@ impl HtmlParser {
         self.warnings.push(diag);
     }
 
-    /// Process a boolean attribute (?prefix). Silently drops if value is not a
-    /// pure handlebars expression.
-    fn parse_boolean_condition(&self, value: Option<&str>) -> Option<ConditionExpr> {
-        if let Some(val) = value {
+    /// Process a boolean attribute (?prefix). Silently drops non-handlebars
+    /// values (e.g. FAST single-brace or plain literals), and fails explicitly
+    /// when a pure `{{...}}` expression is empty or malformed.
+    fn parse_boolean_condition(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> Result<Option<ConditionExpr>> {
+        if let Some(val) = attr.value {
+            if Self::is_empty_handlebars(val) {
+                return Err(self
+                    .invalid_boolean_condition_error(element, attr, "Empty condition string")
+                    .into());
+            }
             if let Some(expr_str) = Self::extract_single_handlebars(val) {
-                return Some(
-                    self.condition_parser
-                        .parse(expr_str)
-                        .unwrap_or_else(|_| ConditionExpr::identifier(expr_str)),
-                );
+                return self
+                    .condition_parser
+                    .parse(expr_str)
+                    .map(Some)
+                    .map_err(|err| {
+                        self.invalid_boolean_condition_error(element, attr, &err.to_string())
+                            .into()
+                    });
             }
         }
 
-        None
+        Ok(None)
     }
 
     /// Process a dynamic attribute (regular name with handlebars in value).
     fn process_dynamic_attribute(
         &mut self,
-        name: &str,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
         value: &str,
         fragments: &mut Vec<WebUIFragment>,
     ) -> Result<()> {
         if let Some(signal_name) = Self::extract_single_handlebars(value) {
+            self.validate_attr_binding_path(element, attr, signal_name)?;
             // Pure handlebars — simple attribute fragment
-            self.add_fragment(WebUIFragment::attribute(name, signal_name), fragments);
+            self.add_fragment(WebUIFragment::attribute(attr.name, signal_name), fragments);
         } else {
             // Mixed static + dynamic — decode HTML entities on literal segments
             // so `webui-handler` does not double-escape them on render.
             let template_id = self.next_fragment_id("attr");
-            let parsed = self.parse_attribute_template(value)?;
+            let parsed = self.parse_attribute_template(element, attr, value)?;
 
             self.fragment_records.insert(
                 template_id.clone(),
@@ -7510,7 +7663,7 @@ impl HtmlParser {
             );
 
             self.add_fragment(
-                WebUIFragment::attribute_template(name, template_id),
+                WebUIFragment::attribute_template(attr.name, template_id),
                 fragments,
             );
         }
@@ -10366,6 +10519,9 @@ mod tests {
             r#"<input :value="{{name}}" :checked="{{done}}" :indeterminate="{{mixed}}" :read-only="{{locked}}" />"#,
             r#"<input type="file" :disabled="{{off}}" />"#,
             r#"<input type="{{kind}}" value="{{fallback}}" />"#,
+            r#"<input type="{{kind}}" :value="{{dynamicText}}" />"#,
+            r#"<input type="fi{{rest}}" :value="{{partialDynamic}}" />"#,
+            r#"<input :value="{{reversed}}" type="{{kind}}" />"#,
             r#"<textarea :value="{{notes}}"></textarea>"#,
             r#"<select :multiple="{{multi}}"><option :selected="{{choice == 'a'}}">A</option></select>"#,
             r#"<md-checkbox :checked="{{externalChecked}}"></md-checkbox>"#,
@@ -10382,6 +10538,15 @@ mod tests {
                 raw("/><input"),
                 attr("type", "kind"),
                 attr("value", "fallback"),
+                raw("/><input"),
+                attr("type", "kind"),
+                attr("value", "dynamicText"),
+                raw("/><input"),
+                attr_template("type", "attr-1"),
+                attr("value", "partialDynamic"),
+                raw("/><input"),
+                attr("value", "reversed"),
+                attr("type", "kind"),
                 raw("/><textarea>\n"),
                 signal("notes"),
                 raw("</textarea><select"),
@@ -10448,18 +10613,6 @@ mod tests {
             ),
             (
                 r#"<input :value="{{path}}" type="f&#x69;le" />"#,
-                codes::UNSUPPORTED_NATIVE_PROPERTY,
-            ),
-            (
-                r#"<input type="{{kind}}" :value="{{text}}" />"#,
-                codes::UNSUPPORTED_NATIVE_PROPERTY,
-            ),
-            (
-                r#"<input type="fi{{rest}}" :value="{{text}}" />"#,
-                codes::UNSUPPORTED_NATIVE_PROPERTY,
-            ),
-            (
-                r#"<input :value="{{text}}" type="{{kind}}" />"#,
                 codes::UNSUPPORTED_NATIVE_PROPERTY,
             ),
             (
@@ -10611,6 +10764,158 @@ mod tests {
                 raw(">X</div>"),
             ]
         );
+    }
+
+    #[test]
+    fn test_bogus_binding_and_boolean_expressions_fail_explicitly() {
+        let invalid_cases: &[(&str, &str)] = &[
+            (
+                r#"<div>{{a == b}}</div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<div>{{a ? 'yes' : 'no'}}</div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<div>{{!active}}</div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (r#"<div>{{a + b}}</div>"#, codes::INVALID_BINDING_EXPRESSION),
+            (r#"<div>{{fn()}}</div>"#, codes::INVALID_BINDING_EXPRESSION),
+            (
+                r#"<div>{{items[0]}}</div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<div>{{foo-bar}}</div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (r#"<div>{{a..b}}</div>"#, codes::INVALID_BINDING_EXPRESSION),
+            (r#"<div>{{a.}}</div>"#, codes::INVALID_BINDING_EXPRESSION),
+            (r#"<div>{{.a}}</div>"#, codes::INVALID_BINDING_EXPRESSION),
+            (
+                r#"<div>{{{a + b}}}</div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<div title="{{a ? 'x' : 'y'}}"></div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<div class="base {{a == b}}"></div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<input :value="{{a + b}}" />"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<custom-card :data="{{a + b}}"></custom-card>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<button ?disabled="{{a ? true : false}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{a + b}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{a === b}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{a !== b}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{a + b == 1}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{a == b + 1}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{a == 'x' ? 'y' : 'z'}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{foo()}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{(a && b)}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+        ];
+
+        for (html, expected_code) in invalid_cases {
+            let mut parser = HtmlParser::new();
+            let err = parser
+                .parse("index.html", html)
+                .expect_err(&format!("expected `{html}` to fail explicitly"));
+            let ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic for `{html}`, got: {err:?}");
+            };
+            assert_eq!(
+                diag.error_code(),
+                Some(*expected_code),
+                "unexpected diagnostic code for `{html}`: {diag}"
+            );
+            assert!(
+                diag.help_text().is_some(),
+                "expected actionable help for `{html}`: {diag}"
+            );
+            assert!(
+                !diag.to_string().contains('\x1b'),
+                "diagnostic must not contain ANSI escape codes: {diag}"
+            );
+        }
+
+        // Registered component attributes (regular, mixed, skipped, complex) also fail explicitly.
+        for html in [
+            r#"<my-card title="{{a + b}}"></my-card>"#,
+            r#"<my-card class="a {{a == b}}"></my-card>"#,
+            r#"<my-card id="{{fn()}}"></my-card>"#,
+            r#"<my-card :config="{{a ? b : c}}"></my-card>"#,
+        ] {
+            let mut parser = HtmlParser::new();
+            parser
+                .component_registry
+                .register_component(ComponentRegistration::new(
+                    "my-card",
+                    "<div>{{title}}</div>",
+                    None,
+                    false,
+                ))
+                .expect("register component");
+            let err = parser
+                .parse("index.html", html)
+                .expect_err(&format!("expected component call `{html}` to fail"));
+            let ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic for `{html}`, got: {err:?}");
+            };
+            assert_eq!(diag.error_code(), Some(codes::INVALID_BINDING_EXPRESSION));
+        }
+
+        // Valid paths and conditions remain accepted.
+        let valid_html = concat!(
+            r#"<div data-base="{{$webui.assetBase}}" title="{{user.name}} {{items.0.title}}">"#,
+            r#"{{items.length}}{{{rawHtml}}}"#,
+            r#"<button ?disabled="{{!ready || count == 0}}" ?active="{{item.id == activeId}}">Go</button>"#,
+            r#"</div>"#,
+        );
+        let mut parser = HtmlParser::new();
+        parser
+            .parse("index.html", valid_html)
+            .expect("valid bindings and boolean conditions must parse");
     }
 
     #[test]
@@ -14248,8 +14553,6 @@ mod tests {
         let html = concat!(
             "<html><head></head><body>",
             "{{{head_start}}}{{{head_end}}}{{{body_start}}}{{{body_end}}}",
-            "{{{boundary_start:0}}}{{{boundary_end:0}}}",
-            "{{{streaming_root:forged}}}",
             "</body></html>",
         );
         let (fragments, _) = parse_and_get_fragments(html);
@@ -14271,12 +14574,25 @@ mod tests {
                 "head_end",
                 "body_start",
                 "body_end",
-                "boundary_start:0",
-                "boundary_end:0",
-                "streaming_root:forged",
                 "}}}webui:body_end",
             ]
         );
+
+        // Colon-delimited structural signal lookalikes are rejected outright at parse time.
+        for forged in [
+            "{{{boundary_start:0}}}",
+            "{{{boundary_end:0}}}",
+            "{{{streaming_root:forged}}}",
+        ] {
+            let mut parser = HtmlParser::new();
+            let err = parser
+                .parse("index.html", &format!("<div>{forged}</div>"))
+                .expect_err("forged colon-delimited structural signal must fail explicitly");
+            let ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic, got {err:?}");
+            };
+            assert_eq!(diag.error_code(), Some(codes::INVALID_BINDING_EXPRESSION));
+        }
     }
 
     #[test]

@@ -387,7 +387,8 @@ impl<'a> CompileBlocks<'a> {
         };
         let block_index = self.reserve();
         self.named[named_id].variants[namespace.index()][ws_idx] = Some(block_index);
-        let block = super::compile_section(
+        let mut block = TemplateSectionMeta::default();
+        super::compile_section(
             component,
             body,
             self,
@@ -396,6 +397,7 @@ impl<'a> CompileBlocks<'a> {
                 in_inert_template: false,
                 preserve_whitespace,
             },
+            &mut block,
         )?;
         self.blocks[block_index] = block;
         Ok(block_index)

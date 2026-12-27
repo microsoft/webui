@@ -63,28 +63,9 @@ impl ConditionParser {
         )))
     }
 
-    /// Check if a string is a valid identifier.
+    /// Check if a string is a valid identifier or dotted state path.
     fn is_valid_identifier(&self, input: &str) -> bool {
-        if input.is_empty() {
-            return false;
-        }
-
-        // First character must be a letter or underscore
-        let first_char = match input.chars().next() {
-            Some(c) => c,
-            // This shouldn't happen since we check isEmpty above
-            None => return false,
-        };
-
-        if !first_char.is_alphabetic() && first_char != '_' {
-            return false;
-        }
-
-        // Rest can be alphanumeric, underscore, or dot (for dot notation).
-        input
-            .chars()
-            .skip(1)
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        crate::is_valid_binding_path(input)
     }
 
     /// Parse a negation expression (starting with !).
@@ -125,13 +106,19 @@ impl ConditionParser {
                 let right = input[pos + op_str.len()..].trim();
 
                 // Check that both sides are valid
-                if left.is_empty() || right.is_empty() {
+                if !self.is_valid_identifier(left) || right.is_empty() {
                     continue;
                 }
 
                 match PredicateOperand::classify(right) {
                     PredicateOperand::Invalid => continue,
                     PredicateOperand::Float(value) if !value.is_finite() => continue,
+                    PredicateOperand::Path(path) if !self.is_valid_identifier(path) => continue,
+                    PredicateOperand::String(inner)
+                        if has_unescaped_quote(inner, right.as_bytes()[0]) =>
+                    {
+                        continue;
+                    }
                     _ => {}
                 }
 
@@ -196,6 +183,22 @@ impl ConditionParser {
 
         None
     }
+}
+
+fn has_unescaped_quote(inner: &str, quote: u8) -> bool {
+    let mut escaped = false;
+    for byte in inner.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if byte == b'\\' {
+            escaped = true;
+        } else if byte == quote {
+            return true;
+        }
+    }
+    false
 }
 
 /// Find the byte offset and byte length of the first standalone logical operator outside quotes.
@@ -360,15 +363,30 @@ mod tests {
     fn test_invalid_expressions() {
         let parser = ConditionParser::new();
 
-        // Empty input
-        assert!(parser.parse("").is_err());
-
-        // Invalid operators
-        assert!(parser.parse("age << 18").is_err());
-
-        // Incomplete expressions
-        assert!(parser.parse("age >").is_err());
-        assert!(parser.parse("&& isAdmin").is_err());
+        for invalid in [
+            "",
+            "age << 18",
+            "age >",
+            "&& isAdmin",
+            "a === b",
+            "a !== b",
+            "a + b == 1",
+            "a == b + 1",
+            "a == 'x' ? 'y' : 'z'",
+            "a ? true : false",
+            "foo() == 1",
+            "a == foo()",
+            "items[0]",
+            "a..b",
+            "a.",
+            ".a",
+            "foo-bar",
+        ] {
+            assert!(
+                parser.parse(invalid).is_err(),
+                "expected condition `{invalid}` to be rejected"
+            );
+        }
     }
 
     #[test]
