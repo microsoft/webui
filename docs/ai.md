@@ -1528,8 +1528,15 @@ ordinary UI or removing a child owned by a parent template.
 Prefer the template-driven `<if lazy>` form, which needs no DOM insertion at all:
 
 ```typescript
-await this.$prefetch('showSettings');
-this.showSettings = true;
+// Optional speculative warming on hover/focus (unawaited; waits until window load):
+onSettingsIntent(): void {
+  void this.$prefetch('showSettings');
+}
+
+// Opening sets state directly and loads at high priority without waiting for load:
+openSettings(): void {
+  this.showSettings = true;
+}
 ```
 
 ```html

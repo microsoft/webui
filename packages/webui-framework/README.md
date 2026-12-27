@@ -142,8 +142,10 @@ pending batched updates and affected descendants. See
 for existing applications.
 
 For `<if lazy>` regions, `aot/entry.client.mjs` automatically registers lazy
-region loaders and scripts before `startRuntime()`. Use `await this.$prefetch(path?)`
-to warm a region before activation. See [Lazy UI](https://microsoft.github.io/webui/learn/lazy).
+region loaders and scripts before `startRuntime()`. Setting the condition state
+loads the region at high priority immediately; use `void this.$prefetch(path?)`
+on hover or focus for optional speculative warming after `window` `load`. See
+[Lazy UI](https://microsoft.github.io/webui/learn/lazy).
 
 For high-frequency token or log streaming, import `createStreamText()` from
 `@microsoft/webui-framework/stream-text.js` (0 B when unused) to coalesce

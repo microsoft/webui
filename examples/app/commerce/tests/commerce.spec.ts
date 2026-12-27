@@ -27,6 +27,12 @@ test.beforeEach(async ({ page }) => {
   );
 });
 
+async function waitForHydration(page: Page): Promise<void> {
+  await page.waitForFunction(
+    () => performance.getEntriesByName('webui:hydrate:total', 'measure').length > 0,
+  );
+}
+
 async function expectSoftNavigation(
   page: Page,
   action: () => Promise<unknown>,
@@ -428,6 +434,7 @@ test.describe('search', () => {
 
   test('search from product page navigates to results', async ({ page }) => {
     await page.goto('/product/acme-geometric-circles-t-shirt');
+    await waitForHydration(page);
     await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
     const searchInput = page.locator('mp-search-bar input[name="q"]').first();
     await searchInput.fill('hoodie');
@@ -447,6 +454,7 @@ test.describe('search', () => {
 test.describe('product navigation', () => {
   test('navigate between products via related', async ({ page }) => {
     await page.goto('/product/acme-geometric-circles-t-shirt');
+    await waitForHydration(page);
     await expect(page.getByRole('heading', { name: 'Acme Circles T-Shirt', level: 1 })).toBeVisible();
 
     // Click a related product
@@ -464,6 +472,7 @@ test.describe('variant selector SSR hydration', () => {
   test('clicking variant updates active state after page refresh', async ({ page }) => {
     // SSR load — variant selector is hydrated from server-rendered HTML
     await page.goto('/product/acme-geometric-circles-t-shirt');
+    await waitForHydration(page);
     await expect(page.getByRole('button', { name: 'Black' })).toBeVisible();
 
     // Click "Blue" — should get active attribute
@@ -476,6 +485,7 @@ test.describe('variant selector SSR hydration', () => {
 
   test('clicking size variant updates active state after page refresh', async ({ page }) => {
     await page.goto('/product/acme-t-shirt');
+    await waitForHydration(page);
     await expect(page.getByRole('button', { name: 'M', exact: true })).toBeVisible();
 
     await page.getByRole('button', { name: 'M', exact: true }).click();
@@ -491,6 +501,7 @@ test.describe('cart item deduplication', () => {
   test('SSR-hydrated cart does not duplicate for-loop items', async ({ page }) => {
     // Step 1: add an item to cart (sets the cart cookie)
     await page.goto('/product/acme-geometric-circles-t-shirt');
+    await waitForHydration(page);
     await page.getByRole('button', { name: 'Add To Cart' }).click();
     const cartPanel = page.locator('mp-cart-panel');
     await expect(cartPanel.getByText('My Cart')).toBeVisible();
@@ -498,6 +509,7 @@ test.describe('cart item deduplication', () => {
 
     // Step 2: reload the page — server now renders cart items in SSR HTML
     await page.reload();
+    await waitForHydration(page);
     await expect(page.getByRole('heading', { name: 'Acme Circles T-Shirt', level: 1 })).toBeVisible();
 
     // Step 3: open the cart and verify no duplicates after hydration
