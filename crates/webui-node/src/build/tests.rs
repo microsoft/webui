@@ -826,3 +826,93 @@ fn build_and_standalone_emit_js_client_match_and_validate_plugin(
     assert!(build(bad_opts).is_err());
     Ok(())
 }
+
+#[test]
+fn build_and_prepare_build_support_css_order_layer_lowering_tiers_and_manifest(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::TempDir::new()?;
+    std::fs::write(
+        dir.path().join("index.html"),
+        "<app-shell></app-shell><route path=\"/\" component=\"home-view\"></route>",
+    )?;
+    std::fs::write(dir.path().join("app-shell.html"), "<ui-btn></ui-btn>")?;
+    std::fs::write(dir.path().join("app-shell.css"), ".btn { color: black; }")?;
+    std::fs::write(
+        dir.path().join("ui-btn.html"),
+        "<button class=\"btn\">ok</button>",
+    )?;
+    std::fs::write(
+        dir.path().join("ui-btn.css"),
+        "@layer atoms { .btn.primary { color: blue; } .btn { color: gray; } }",
+    )?;
+    std::fs::write(
+        dir.path().join("home-view.html"),
+        "<ui-btn></ui-btn><home-panel></home-panel>",
+    )?;
+    std::fs::write(
+        dir.path().join("home-view.css"),
+        ".home { display: block; }",
+    )?;
+    std::fs::write(dir.path().join("home-panel.html"), "<section></section>")?;
+    std::fs::write(
+        dir.path().join("home-panel.css"),
+        ".panel { padding: 8px; }",
+    )?;
+
+    let mut opts = projection_build_options(dir.path());
+    opts.dom = Some("light".to_string());
+    opts.css = Some("link".to_string());
+    opts.css_file_name_template = Some("[name].[hash].webui.[ext]".to_string());
+    opts.css_order = Some("post-order".to_string());
+    opts.lower_cascade_layers = Some(vec!["atoms".to_string()]);
+    opts.css_bundle = Some(Either::B(JsCssBundleOptions {
+        tiers: Some(vec![
+            JsCssBundleTier {
+                name: "shell".to_string(),
+                roots: Some(vec!["index.html".to_string()]),
+                ..Default::default()
+            },
+            JsCssBundleTier {
+                name: "home".to_string(),
+                roots: Some(vec!["home-view".to_string()]),
+                ..Default::default()
+            },
+        ]),
+        prune_standalone: Some(true),
+    }));
+
+    let mut prepared = prepare_build(opts)?;
+    let pre_manifest = prepared.css_manifest()?;
+    assert!(pre_manifest.chunks.contains_key("_tier-shell"));
+    assert!(pre_manifest.chunks.contains_key("_tier-home"));
+
+    let built = prepared.finish(JsFinishBuildOptions::default())?;
+    let shell_chunk = &built.css_manifest.chunks["_tier-shell"];
+    assert_eq!(shell_chunk.tier.as_deref(), Some("shell"));
+    assert_eq!(shell_chunk.members, ["ui-btn", "app-shell"]);
+
+    let home_chunk = &built.css_manifest.chunks["_tier-home"];
+    assert_eq!(home_chunk.tier.as_deref(), Some("home"));
+    assert_eq!(home_chunk.members, ["home-panel", "home-view"]);
+
+    // Verify emitted CSS files contain only the two tier chunks (standalone pruned)
+    // and zero `@layer` rules remain.
+    let emitted_names: Vec<&str> = built
+        .css_files
+        .chunks_exact(2)
+        .map(|pair| pair[0].as_str())
+        .collect();
+    assert_eq!(emitted_names.len(), 2, "{emitted_names:?}");
+    for pair in built.css_files.chunks_exact(2) {
+        assert!(!pair[1].contains("@layer"), "{}", pair[1]);
+    }
+    assert_eq!(
+        built.css_manifest.logical_to_hashed["ui-btn"],
+        shell_chunk.href
+    );
+    assert_eq!(
+        built.css_manifest.route_closures["home-view"],
+        vec![shell_chunk.href.clone(), home_chunk.href.clone()]
+    );
+    Ok(())
+}

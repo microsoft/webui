@@ -72,6 +72,7 @@ pub use webui_protocol::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 extern crate self as webui;
 
 // Re-export core types from downstream crates
+pub use style_bundle::{CssBundleTier, CssManifest, CssManifestChunk};
 pub use webui_codegen_js::{
     emit as emit_js_ssr, emit_client as emit_js_client,
     emit_client_from_protobuf as emit_js_client_from_protobuf,
@@ -110,13 +111,17 @@ pub use webui_parser::ParserError;
 pub use webui_parser::ParserOptions;
 pub use webui_parser::Plugin;
 pub use webui_parser::DEFAULT_CSS_FILE_NAME_TEMPLATE;
-pub use webui_parser::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};
+pub use webui_parser::{
+    compute_specificity, lower_cascade_layers, lower_cascade_layers_detailed, minify_css,
+    minify_css_into, CommentRetention, CssMinifyOptions, LayerLowerError, LayerLowerOptions,
+    LoweredCss, SelectorSpecificity,
+};
 pub use webui_parser::{
     AssetFileNameTemplate, AssetFileNameTemplateError, DEFAULT_ASSET_FILE_NAME_TEMPLATE,
 };
 pub use webui_parser::{CssFallbackChain, CssTokenAnalysis};
 pub use webui_parser::{Diagnostic, Severity};
-pub use webui_protocol::WebUIProtocol;
+pub use webui_protocol::{StyleClosureOrder, WebUIProtocol};
 pub use webui_tokens::{load_token_file, resolve_theme_path, TokenFile};
 
 use std::collections::{BTreeMap, HashSet};
@@ -327,6 +332,31 @@ pub struct BuildOptions {
     /// the page. Stylesheets reached from more than one CSS tree are split into
     /// their own chunk so they are downloaded and cached once.
     pub css_bundle: bool,
+    /// Declarative named CSS bundle tiers evaluated in declaration order.
+    ///
+    /// Setting a non-empty tier list enables CSS bundling automatically.
+    pub css_bundle_tiers: Vec<CssBundleTier>,
+    /// Prune standalone per-component Link CSS files that are completely
+    /// absorbed into bundled chunks (default: `true`).
+    ///
+    /// Set to `false` to retain standalone fallback files alongside bundled
+    /// chunks. Files referenced by [`BuildOptions::component_asset_roots`] are
+    /// always retained.
+    pub prune_standalone_css: bool,
+    /// Cascade order used when constructing Light-DOM style closures.
+    ///
+    /// Defaults to [`StyleClosureOrder::PreOrder`]. Set to
+    /// [`StyleClosureOrder::PostOrder`] to emit shared leaves/primitives before
+    /// enclosing components so higher-level components naturally override them
+    /// in Light DOM without relying on `@layer`.
+    pub css_order: StyleClosureOrder,
+    /// Opt-in build-time CSS `@layer` lowering order (lowest to highest
+    /// priority).
+    ///
+    /// When non-empty, `@layer` statements and blocks are validated against
+    /// this order, sorted by `(layer_rank, specificity, source_order)`, and
+    /// lowered via `:where(...)` so zero `@layer` blocks ship to the browser.
+    pub lower_cascade_layers: Vec<String>,
     /// Framework plugin to load.
     pub plugin: Option<Plugin>,
     /// Additional component sources (npm packages or local paths).
@@ -414,6 +444,15 @@ pub struct BuildOptions {
     pub keep_client_templates: bool,
 }
 
+impl BuildOptions {
+    /// Whether CSS bundling is enabled via [`Self::css_bundle`] or declarative
+    /// [`Self::css_bundle_tiers`].
+    #[must_use]
+    pub fn is_css_bundle_enabled(&self) -> bool {
+        self.css_bundle || !self.css_bundle_tiers.is_empty()
+    }
+}
+
 impl Default for BuildOptions {
     fn default() -> Self {
         Self {
@@ -422,6 +461,10 @@ impl Default for BuildOptions {
             css: CssStrategy::Link,
             dom: DomStrategy::Shadow,
             css_bundle: false,
+            css_bundle_tiers: Vec::new(),
+            prune_standalone_css: true,
+            css_order: StyleClosureOrder::PreOrder,
+            lower_cascade_layers: Vec::new(),
             plugin: None,
             components: Vec::new(),
             component_asset_roots: Vec::new(),
@@ -465,6 +508,9 @@ pub struct BuildResult {
     pub protocol_bytes: Vec<u8>,
     /// Component CSS files: `(filename, content)` — only components referenced in the protocol.
     pub css_files: Vec<(String, String)>,
+    /// Structured manifest mapping logical CSS resources, bundled chunks, and
+    /// per-root closures to their emitted content-hashed filenames.
+    pub css_manifest: CssManifest,
     /// Static component asset files: `(filename, ESM module content)`.
     ///
     /// Populated when [`BuildOptions::component_asset_roots`] is non-empty.
@@ -657,6 +703,7 @@ pub(crate) struct PreparedComponentSource {
 struct RawBuildOutput {
     protocol: WebUIProtocol,
     css_files: Vec<(String, String)>,
+    css_manifest: CssManifest,
     component_asset_files: Vec<ComponentAssetFile>,
     /// Component asset half of the metafile, when requested and assets exist.
     asset_metafile: Option<component_assets::AssetGraphMetafile>,
@@ -834,7 +881,7 @@ fn build_protocol_inner_with_sources(
                 .to_string(),
         ));
     }
-    if options.css_bundle && options.css == CssStrategy::Module {
+    if options.is_css_bundle_enabled() && options.css == CssStrategy::Module {
         return Err(css_bundle_module_error());
     }
     let parser_options = ParserOptions::try_new(
@@ -1172,16 +1219,40 @@ fn build_protocol_inner_with_sources(
 
     // Process component CSS in a single pass: retain compiled Style/Module CSS,
     // set Link-strategy css_href, and collect external CSS files.
+    let bundle_enabled = options.is_css_bundle_enabled();
+    let minify_opts = css_minify_options_for(options);
     let mut css_files: Vec<(String, String)> = Vec::new();
     let mut emitted_names: HashSet<String> = HashSet::new();
     let mut bundle_inputs: Vec<(String, String)> = Vec::new();
-    for (tag, css, override_strategy) in css_snapshot {
+    let mut layered_components: HashSet<String> = HashSet::new();
+    for (tag, raw_css, override_strategy) in css_snapshot {
         if !protocol.fragments.contains_key(&tag) && !inlined_style_tags.contains(&tag) {
             continue;
         }
-        if options.css_bundle {
-            bundle_inputs.push((tag.clone(), css.clone()));
+        if bundle_enabled {
+            bundle_inputs.push((tag.clone(), raw_css.clone()));
         }
+        let css = if options.lower_cascade_layers.is_empty() {
+            raw_css
+        } else {
+            let lowered = lower_cascade_layers_detailed(
+                &raw_css,
+                &LayerLowerOptions {
+                    layers: &options.lower_cascade_layers,
+                },
+            )
+            .map_err(|err| layer_lower_component_error(&tag, &err))?;
+            if lowered.had_layered_rules {
+                layered_components.insert(tag.clone());
+            }
+            match lowered.css {
+                std::borrow::Cow::Borrowed(_) => raw_css,
+                std::borrow::Cow::Owned(rewritten) => match minify_opts {
+                    Some(opts) => minify_css(&rewritten, opts),
+                    None => rewritten,
+                },
+            }
+        };
         let effective = override_strategy.unwrap_or(options.css);
         let override_i32 =
             (effective != options.css).then(|| to_proto_css_strategy(effective) as i32);
@@ -1211,25 +1282,34 @@ fn build_protocol_inner_with_sources(
 
     // CSS order is load-bearing, so compute this independently from the sorted
     // component-asset reachability sets.
-    protocol.populate_style_closures_with_inlined(&[options.entry.as_str()], &inlined_style_deps);
+    protocol.populate_style_closures_with_inlined_and_order(
+        &[options.entry.as_str()],
+        &inlined_style_deps,
+        options.css_order,
+    );
 
-    if options.css_bundle {
+    let mut chunk_tiers = std::collections::HashMap::new();
+    if bundle_enabled {
         // Chunks are planned from the closures above, so this has to run after
         // them and after per-component resources exist to plan over.
         let by_tag = bundle_inputs
             .iter()
             .map(|(tag, css)| (tag.as_str(), css.as_str()))
             .collect();
-        let chunk_files = style_bundle::bundle_style_chunks(
+        let bundle_cfg = style_bundle::BundleStyleConfig {
+            entry: options.entry.as_str(),
+            tiers: &options.css_bundle_tiers,
+            lower_cascade_layers: &options.lower_cascade_layers,
+            minify_options: minify_opts,
+        };
+        let bundle_output = style_bundle::bundle_style_chunks(
             &mut protocol,
-            options.entry.as_str(),
             &by_tag,
             &css_link_options,
+            &bundle_cfg,
         )?;
-        // Keep component files as compatibility and independently-loaded
-        // component fallbacks. Current handlers render chunk links, so these
-        // files add no requests to the normal bundled path.
-        for (filename, css) in chunk_files {
+        chunk_tiers = bundle_output.chunk_tiers;
+        for (filename, css) in bundle_output.files {
             if emitted_names.insert(filename.clone()) {
                 css_files.push((filename, css));
                 continue;
@@ -1245,6 +1325,12 @@ fn build_protocol_inner_with_sources(
                 )));
             }
         }
+    } else if !layered_components.is_empty() {
+        style_bundle::validate_lowered_layer_scope(
+            &protocol,
+            options.entry.as_str(),
+            &layered_components,
+        )?;
     }
 
     // Store compiled client templates in the protocol so any host server can
@@ -1327,6 +1413,15 @@ fn build_protocol_inner_with_sources(
         capabilities::derive_required_capabilities(&protocol, options.keep_client_templates);
 
     component_asset_graph.retain_entry_protocol(&mut protocol)?;
+    if bundle_enabled && options.prune_standalone_css {
+        style_bundle::prune_superseded_standalone_css(
+            &protocol,
+            &mut css_files,
+            &component_asset_graph.referenced_style_hrefs,
+        );
+    }
+    let css_manifest =
+        style_bundle::build_css_manifest(&protocol, &options.entry, &css_files, &chunk_tiers);
     let fragment_count = protocol
         .fragments
         .values()
@@ -1338,6 +1433,7 @@ fn build_protocol_inner_with_sources(
     Ok(RawBuildOutput {
         protocol,
         css_files,
+        css_manifest,
         component_asset_files,
         asset_metafile,
         component_scripts,
@@ -1464,6 +1560,25 @@ fn from_discovery_css_strategy(strategy: webui_discovery::CssStrategy) -> CssStr
         webui_discovery::CssStrategy::Style => CssStrategy::Style,
         webui_discovery::CssStrategy::Module => CssStrategy::Module,
     }
+}
+
+fn css_minify_options_for(options: &BuildOptions) -> Option<CssMinifyOptions> {
+    if !options.minify {
+        return None;
+    }
+    Some(CssMinifyOptions {
+        preserve_legal_comments: options.legal_comments == LegalComments::Inline,
+        allow_line_comments: true,
+        ..CssMinifyOptions::default()
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn layer_lower_component_error(tag: &str, err: &LayerLowerError) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "Failed to lower CSS @layer in component <{tag}>: {err}"
+    ))
 }
 
 #[cold]
@@ -4727,35 +4842,57 @@ mod tests {
     }
 
     #[test]
-    fn bundling_link_emits_chunks_and_component_fallback_files() {
+    fn bundling_link_prunes_superseded_standalone_files_by_default_and_allows_opt_out() {
         let app = bundling_app();
         let mut options = light_options(app.path());
         options.css_bundle = true;
-        let result = build(options).unwrap();
+        let pruned = build(options).unwrap();
 
-        let names: Vec<&str> = result
+        let pruned_names: Vec<&str> = pruned
             .css_files
             .iter()
             .map(|(name, _)| name.as_str())
             .collect();
-        for (tag, component) in &result.protocol.components {
-            if component.css_href.is_empty() {
-                continue;
-            }
-            assert!(
-                names.contains(&component.css_href.as_str()),
-                "`{tag}` needs its independently loaded fallback file: {names:?}"
-            );
-        }
-        for chunk in &result.protocol.style_chunks {
+        for chunk in &pruned.protocol.style_chunks {
             assert!(!chunk.css_href.is_empty(), "Link chunks need an href");
             assert!(
-                names.contains(&chunk.css_href.as_str()),
-                "every rendered chunk needs an emitted file: {names:?}"
+                pruned_names.contains(&chunk.css_href.as_str()),
+                "every rendered chunk needs an emitted file: {pruned_names:?}"
             );
             assert!(
                 chunk.css.is_empty(),
                 "Link chunks ship their CSS as a file, not inline"
+            );
+        }
+        // `a-card` and `b-card` are absorbed into `_chunk-a-card-2`, so their
+        // dead standalone files are pruned by default.
+        assert!(
+            !pruned_names.contains(&"a-card.css") && !pruned_names.contains(&"b-card.css"),
+            "superseded standalone files must be pruned by default: {pruned_names:?}"
+        );
+        // Single-member chunks (`shared-card`, `shadow-card`) remain emitted.
+        assert!(
+            pruned_names.contains(&"shared-card.css") && pruned_names.contains(&"shadow-card.css"),
+            "single-member chunks must stay emitted: {pruned_names:?}"
+        );
+
+        // Opting out retains standalone fallback files alongside chunks.
+        let mut keep_options = light_options(app.path());
+        keep_options.css_bundle = true;
+        keep_options.prune_standalone_css = false;
+        let kept = build(keep_options).unwrap();
+        let kept_names: Vec<&str> = kept
+            .css_files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        for (tag, component) in &kept.protocol.components {
+            if component.css_href.is_empty() {
+                continue;
+            }
+            assert!(
+                kept_names.contains(&component.css_href.as_str()),
+                "`{tag}` fallback file should be retained when prune_standalone_css=false: {kept_names:?}"
             );
         }
     }
@@ -4807,6 +4944,445 @@ mod tests {
                 .contains(&format!("{escaped_base}{}", chunk.css_href))),
             "a bundled chunk link must be rendered with the base: {}",
             writer.buf
+        );
+    }
+
+    #[test]
+    fn post_order_css_order_emits_atoms_before_enclosing_components_in_ssr() {
+        let app = create_app_dir(&[
+            ("index.html", "<page-shell></page-shell>"),
+            ("page-shell.html", "<action-card></action-card>"),
+            ("page-shell.css", ".btn { color: black; }"),
+            ("action-card.html", "<ui-button></ui-button>"),
+            ("action-card.css", ".btn { color: navy; }"),
+            ("ui-button.html", "<button class=\"btn\">ok</button>"),
+            ("ui-button.css", ".btn { color: gray; }"),
+        ]);
+
+        let mut options = light_options(app.path());
+        options.css = CssStrategy::Link;
+        options.css_order = StyleClosureOrder::PostOrder;
+        let result = build(options).unwrap();
+
+        assert_eq!(
+            result.protocol.style_closure("index.html").unwrap(),
+            ["ui-button", "action-card", "page-shell"]
+        );
+        let html = render_html(&result.protocol, "/");
+        let resources = emitted_resources(&html);
+        assert_eq!(resources, ["ui-button", "action-card", "page-shell"]);
+    }
+
+    #[test]
+    fn lower_cascade_layers_removes_at_layer_in_standalone_and_bundled_builds() {
+        let app = create_app_dir(&[
+            ("index.html", "<ui-button></ui-button><feature-card></feature-card>"),
+            ("ui-button.html", "<button class=\"btn\">ok</button>"),
+            (
+                "ui-button.css",
+                "@layer reset, atoms; @layer atoms { .btn.primary { color: blue; } .btn { color: gray; } } @layer reset { * { box-sizing: border-box; } }",
+            ),
+            ("feature-card.html", "<div class=\"btn\">card</div>"),
+            ("feature-card.css", ".btn { color: green; }"),
+        ]);
+
+        for (bundle_enabled, minify) in [(false, false), (true, false), (true, true)] {
+            let mut options = light_options(app.path());
+            options.css = CssStrategy::Link;
+            options.css_bundle = bundle_enabled;
+            options.minify = minify;
+            options.lower_cascade_layers = vec!["reset".to_string(), "atoms".to_string()];
+            let result = build(options).unwrap();
+
+            assert!(!result.css_files.is_empty());
+            for (name, css) in &result.css_files {
+                assert!(
+                    !css.contains("@layer"),
+                    "emitted `{name}` must not contain @layer: {css}"
+                );
+            }
+            let combined: String = result
+                .css_files
+                .iter()
+                .map(|(_, css)| css.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let reset_pos = combined.find(":where(*)").unwrap();
+            let btn_pos = combined.find(":where(.btn)").unwrap();
+            let primary_pos = combined.find(":where(.btn.primary)").unwrap();
+            assert!(reset_pos < btn_pos && btn_pos < primary_pos, "{combined}");
+            assert!(
+                combined.contains(".btn{") || combined.contains(".btn {"),
+                "{combined}"
+            );
+        }
+    }
+
+    #[test]
+    fn lower_cascade_layers_rejects_cross_file_layers_in_same_tree_and_allows_isolated_shadow() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<atom-a></atom-a><atom-b></atom-b><shadow-box></shadow-box>",
+            ),
+            ("atom-a.html", "<button class=\"btn primary\">a</button>"),
+            (
+                "atom-a.css",
+                "@layer atoms { .btn.primary { color: blue; } }",
+            ),
+            ("atom-b.html", "<span class=\"btn\">b</span>"),
+            (
+                "atom-b.css",
+                "@layer reset { * { color: black; } } @layer atoms { .btn { color: gray; } }",
+            ),
+            (
+                "shadow-box.html",
+                "<template shadowrootmode=\"open\"><slot></slot></template>",
+            ),
+            (
+                "shadow-box.css",
+                "@layer atoms { :host(.dark) { display: block; } } :host { display: flex; }",
+            ),
+        ]);
+
+        let mut unbundled = light_options(app.path());
+        unbundled.css = CssStrategy::Link;
+        unbundled.lower_cascade_layers = vec!["reset".to_string(), "atoms".to_string()];
+        let err = build(unbundled).expect_err("unbundled cross-file @layer must fail");
+        assert!(
+            err.to_string().contains("atom-a") && err.to_string().contains("atom-b"),
+            "{err}"
+        );
+
+        let mut bundled = light_options(app.path());
+        bundled.css = CssStrategy::Link;
+        bundled.css_bundle = true;
+        bundled.lower_cascade_layers = vec!["reset".to_string(), "atoms".to_string()];
+        let result = build(bundled).expect("single Document chunk + isolated ShadowRoot must pass");
+        let shadow_css = result
+            .css_files
+            .iter()
+            .find(|(name, _)| name == "shadow-box.css")
+            .map(|(_, css)| css.as_str())
+            .expect("shadow-box.css");
+        assert!(
+            shadow_css.contains(":host(:where(.dark))")
+                && shadow_css.contains(":host { display: flex; }"),
+            "{shadow_css}"
+        );
+    }
+
+    #[test]
+    fn lower_cascade_layers_rejects_empty_entry_route_navigation_inversion() {
+        // Entry has no styled components; `/a` loads only unlayered styles and
+        // `/b` introduces lowered `@layer` rules. Client navigation `/a` -> `/b`
+        // would append `/b`'s `:where(...)` sheet after `/a`'s unlayered sheet.
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/a" component="route-a"></route>"#,
+                    r#"<route path="/b" component="route-b"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            ("route-a.html", "<div>a</div>"),
+            ("route-a.css", "* { box-sizing: border-box; }"),
+            ("route-b.html", "<div>b</div>"),
+            (
+                "route-b.css",
+                "@layer reset { * { box-sizing: content-box; } }",
+            ),
+        ]);
+
+        let mut opts = light_options(app.path());
+        opts.css = CssStrategy::Link;
+        opts.lower_cascade_layers = vec!["reset".to_string()];
+        let err =
+            build(opts).expect_err("empty entry with unlayered /a and layered /b must fail build");
+        assert!(
+            err.to_string().contains("route-a") && err.to_string().contains("route-b"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn lower_cascade_layers_rejects_nested_light_route_through_shadow_outlet_child() {
+        // Entry has unlayered `entry-bar`. An unstyled Light layout route
+        // renders `<outlet>` inside an unstyled Shadow child, and the nested
+        // Light route has lowered `@layer` rules. Because SSR
+        // `emit_active_route_styles` emits the nested Light route into Document
+        // `<head>` after `entry-bar`, the build must reject this setup.
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    "<entry-bar></entry-bar>",
+                    r#"<route path="/app" component="light-layout">"#,
+                    r#"<route path="/child" component="nested-page"></route>"#,
+                    r#"</route>"#,
+                    "</body></html>",
+                ),
+            ),
+            ("entry-bar.html", "<header>bar</header>"),
+            ("entry-bar.css", "* { box-sizing: border-box; }"),
+            ("light-layout.html", "<shadow-frame></shadow-frame>"),
+            (
+                "shadow-frame.html",
+                "<template shadowrootmode=\"open\"><outlet></outlet></template>",
+            ),
+            ("nested-page.html", "<section>child</section>"),
+            (
+                "nested-page.css",
+                "@layer reset { * { box-sizing: content-box; } }",
+            ),
+        ]);
+
+        let mut opts = light_options(app.path());
+        opts.css = CssStrategy::Link;
+        opts.lower_cascade_layers = vec!["reset".to_string()];
+        let err = build(opts).expect_err(
+            "nested Light route emitting into Document head after unlayered entry must fail",
+        );
+        assert!(
+            err.to_string().contains("Document Light-DOM CSS tree")
+                && err.to_string().contains("nested-page")
+                && err.to_string().contains("entry-bar"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn lower_cascade_layers_rejects_layered_lazy_in_route_boundary_content_inside_shadow() {
+        // Shadow component has unlayered owner CSS `[shadow-host]` and a
+        // `<route>` whose `<boundary>` content (`route.content_fragment_id`)
+        // contains `<if lazy>` with lowered `@layer` rules. That lazy body
+        // installs into `ShadowRoot <shadow-host>` after `shadow-host`, so
+        // the build must reject it.
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><shadow-host></shadow-host></body></html>",
+            ),
+            (
+                "shadow-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<route path="/" component="route-body">"#,
+                    r#"<boundary name="route-slot"><if condition="open" lazy><lazy-layered></lazy-layered></if></boundary>"#,
+                    r#"</route>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            ("shadow-host.css", "* { box-sizing: border-box; }"),
+            ("route-body.html", "<div>body</div>"),
+            ("lazy-layered.html", "<span>lazy</span>"),
+            (
+                "lazy-layered.css",
+                "@layer reset { * { box-sizing: content-box; } }",
+            ),
+        ]);
+
+        let mut opts = light_options(app.path());
+        opts.plugin = Some(Plugin::WebUI);
+        opts.css = CssStrategy::Link;
+        opts.lower_cascade_layers = vec!["reset".to_string()];
+        let err = build(opts).expect_err(
+            "layered <if lazy> in route <boundary> content inside unlayered ShadowRoot must fail",
+        );
+        assert!(
+            err.to_string().contains("ShadowRoot <shadow-host>")
+                && err.to_string().contains("lazy-layered")
+                && err.to_string().contains("shadow-host"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn declarative_tiers_prune_standalone_emit_manifest_and_dedup_partial_inventory() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    "<app-header></app-header>",
+                    r#"<route path="/" component="home-page"></route>"#,
+                    r#"<route path="/settings" component="settings-page"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            (
+                "app-header.html",
+                "<ui-button></ui-button><ui-icon></ui-icon>",
+            ),
+            ("app-header.css", ".header{display:flex}"),
+            ("ui-button.html", "<button>b</button>"),
+            ("ui-button.css", ".btn{padding:4px}"),
+            ("ui-icon.html", "<i></i>"),
+            ("ui-icon.css", ".icon{width:16px}"),
+            (
+                "home-page.html",
+                "<ui-button></ui-button><home-list></home-list><home-card></home-card>",
+            ),
+            ("home-page.css", ".home{display:grid}"),
+            ("home-list.html", "<ul></ul>"),
+            ("home-list.css", ".list{margin:0}"),
+            ("home-card.html", "<ui-icon></ui-icon><div>card</div>"),
+            ("home-card.css", ".card{border:1px solid #ccc}"),
+            (
+                "settings-page.html",
+                "<ui-button></ui-button><settings-form></settings-form>",
+            ),
+            ("settings-page.css", ".settings{padding:8px}"),
+            ("settings-form.html", "<form></form>"),
+            ("settings-form.css", ".form{gap:8px}"),
+        ]);
+
+        let mut options = light_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        options.css = CssStrategy::Link;
+        options.css_order = StyleClosureOrder::PostOrder;
+        options.css_file_name_template = "[name].[hash].webui.[ext]".to_string();
+        options.css_bundle_tiers = vec![
+            CssBundleTier {
+                name: "shell".to_string(),
+                roots: vec!["index.html".to_string()],
+                ..Default::default()
+            },
+            CssBundleTier {
+                name: "home-frame0".to_string(),
+                roots: vec!["home-page".to_string()],
+                ..Default::default()
+            },
+        ];
+
+        let prepared = prepare_build(options).unwrap();
+        let pre_manifest = prepared.css_manifest().clone();
+        let result = prepared.finish(Vec::new()).unwrap();
+        assert_eq!(result.css_manifest, pre_manifest);
+
+        let emitted: HashSet<&str> = result
+            .css_files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+
+        // Superseded standalone files absorbed into `_tier-shell` and `_tier-home-frame0` are pruned.
+        for absorbed in [
+            "ui-button.",
+            "ui-icon.",
+            "app-header.",
+            "home-list.",
+            "home-card.",
+            "home-page.",
+        ] {
+            assert!(
+                !emitted.iter().any(|name| name.starts_with(absorbed)),
+                "absorbed standalone `{absorbed}*` should be pruned: {emitted:?}"
+            );
+        }
+
+        // Manifest records both tiers with content-hashed filenames present in `css_files`.
+        let shell_chunk = &result.css_manifest.chunks["_tier-shell"];
+        assert_eq!(shell_chunk.tier.as_deref(), Some("shell"));
+        assert_eq!(shell_chunk.members, ["ui-button", "ui-icon", "app-header"]);
+        assert!(emitted.contains(shell_chunk.href.as_str()));
+
+        let home_chunk = &result.css_manifest.chunks["_tier-home-frame0"];
+        assert_eq!(home_chunk.tier.as_deref(), Some("home-frame0"));
+        assert_eq!(home_chunk.members, ["home-list", "home-card", "home-page"]);
+        assert!(emitted.contains(home_chunk.href.as_str()));
+
+        // Absorbed component tags resolve to their covering tier's hashed asset.
+        assert_eq!(
+            result.css_manifest.logical_to_hashed["ui-button"],
+            shell_chunk.href
+        );
+        assert_eq!(
+            result.css_manifest.logical_to_hashed["home-card"],
+            home_chunk.href
+        );
+
+        // Route closures map each root to its exact emitted hashed CSS links.
+        assert_eq!(
+            result.css_manifest.route_closures["index.html"],
+            vec![shell_chunk.href.clone()]
+        );
+        assert_eq!(
+            result.css_manifest.route_closures["home-page"],
+            vec![shell_chunk.href.clone(), home_chunk.href.clone()]
+        );
+
+        // Cold Frame-0 SSR emits exactly 2 stylesheet links: shell + home-frame0.
+        let html = render_html(&result.protocol, "/");
+        let links = linked_stylesheets(&html);
+        assert_eq!(
+            links,
+            vec![shell_chunk.href.as_str(), home_chunk.href.as_str()]
+        );
+
+        // Cold partial navigation emits `styleInventory` and a compact 2-tier
+        // `preload_link_header` (not 6 standalone component stylesheets).
+        let runtime_protocol = Protocol::from_protobuf(&result.protocol_bytes).unwrap();
+        let cold_nav = runtime_protocol
+            .prepare_partial(serde_json::json!({}), "index.html", "/", "")
+            .unwrap();
+        let cold_json = serde_json::to_value(&cold_nav).unwrap();
+        let style_inv = cold_json["styleInventory"].as_str().unwrap_or("");
+        assert!(
+            !style_inv.is_empty(),
+            "cold partial should carry styleInventory"
+        );
+        let cold_preload = cold_nav.preload_link_header(Some("/static/")).unwrap();
+        assert!(
+            cold_preload.contains(&format!(
+                "</static/{}>; rel=preload; as=style",
+                shell_chunk.href
+            )),
+            "preload header should include shell tier: {cold_preload}"
+        );
+        assert!(
+            cold_preload.contains(&format!(
+                "</static/{}>; rel=preload; as=style",
+                home_chunk.href
+            )),
+            "preload header should include home tier: {cold_preload}"
+        );
+        assert_eq!(
+            cold_preload.matches("rel=preload; as=style").count(),
+            2,
+            "cold partial preload header should list only the 2 tier chunks: {cold_preload}"
+        );
+
+        // Rendering `/settings` with the client's `styleInventory` already
+        // covering `_tier-shell` suppresses `_tier-shell` from `#webui-data`
+        // `componentStyles.resources`.
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut writer = StringWriter { buf: String::new() };
+        let build_qualified = format!("{}:{style_inv}", result.protocol.build_id);
+        let render_opts =
+            RenderOptions::new("index.html", "/settings").with_style_inventory(&build_qualified);
+        handler
+            .render(
+                &runtime_protocol,
+                &serde_json::json!({}),
+                &render_opts,
+                &mut writer,
+            )
+            .unwrap();
+        let marker = r#"<script type="application/json" id="webui-data">"#;
+        let start = writer.buf.find(marker).unwrap() + marker.len();
+        let end = writer.buf[start..].find("</script>").unwrap();
+        let bootstrap: serde_json::Value =
+            serde_json::from_str(&writer.buf[start..start + end]).unwrap();
+        let delta_resources = bootstrap["componentStyles"]["resources"]
+            .as_object()
+            .unwrap();
+        assert!(
+            !delta_resources.contains_key("_tier-shell"),
+            "already-loaded shell tier must be deduplicated by styleInventory: {delta_resources:?}"
         );
     }
 
