@@ -643,26 +643,34 @@ require-trusted-types-for 'script'; trusted-types webui
 ```
 
 To use a host-allowlisted policy name or a pre-created policy object instead of the
-default `webui` name, call `setTrustedTypesPolicy()` before `startRuntime()` (exported
-from `@microsoft/webui-framework`, `@microsoft/webui-framework/runtime.js`, and
-`@microsoft/webui-framework/aot.js`):
+default `webui` name, pass `trustedTypes: trustedTypesPolicy(...)` to
+`startRuntime()` or `startStreaming()` (exported from `@microsoft/webui-framework`,
+`@microsoft/webui-framework/runtime.js`, `@microsoft/webui-framework/aot.js`, and
+`@microsoft/webui-framework/streaming-runtime.js`):
 
 ```ts
-import { setTrustedTypesPolicy } from '@microsoft/webui-framework';
+import { startRuntime, trustedTypesPolicy } from '@microsoft/webui-framework/runtime.js';
 
 // Custom allowlisted policy name (created lazily and cached per window/name)
-setTrustedTypesPolicy('app-trusted-types');
+startRuntime({
+  trustedTypes: trustedTypesPolicy('app-trusted-types'),
+});
 
 // Or inject a pre-created policy object ({ createHTML, createScript? })
-setTrustedTypesPolicy(hostPolicy);
+startRuntime({
+  trustedTypes: trustedTypesPolicy(hostPolicy),
+});
 
 // Restore the default 'webui' policy (reuses any previously created 'webui' policy)
-setTrustedTypesPolicy(undefined);
+startRuntime({
+  trustedTypes: trustedTypesPolicy(undefined),
+});
 ```
 
-When a pre-created policy object is supplied, WebUI still validates immutable
-compiler-template registration and `script.type === 'importmap'` before invoking
-`createHTML()` or `createScript()`.
+Omitting `trustedTypes` keeps `trustedTypesPolicy` completely tree-shaken out of
+default bundles (zero extra bytes). When a pre-created policy object is supplied,
+WebUI still validates immutable compiler-template registration and
+`script.type === 'importmap'` before invoking `createHTML()` or `createScript()`.
 
 These directives supplement, not replace, your nonce-based `script-src` and
 `style-src` policy. Pass the fresh response nonce to WebUI's renderer. Dynamic
@@ -674,7 +682,7 @@ Nonces and Trusted Types solve different problems. WebUI does not create a
 `default` policy or require `'unsafe-eval'`.
 
 If CSP restricts policy names, it must allow `webui` (or the policy name passed to
-`setTrustedTypesPolicy()`), even when sink enforcement is not enabled. Let WebUI
+`trustedTypesPolicy()`), even when sink enforcement is not enabled. Let WebUI
 create its named policy (or pass a pre-created policy object) and share one framework
 module across bundles to avoid duplicate-policy rejection. Policy creation errors are
 reported, not bypassed with strings. Browsers without Trusted Types keep normal rendering.

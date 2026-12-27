@@ -9,8 +9,9 @@ import {
   setImportMapContent,
   setImportMapJson,
   setTemplateContent,
-  setTrustedTypesPolicy,
+  trustedTypesPolicy,
 } from './trusted-types-policy.js';
+import { startRuntime } from './runtime.js';
 import { cloneTemplateContent, createTemplateContainer, getTemplateFragment } from './template-content.js';
 import { getTemplateSSRLayout } from './template-layout.js';
 import type { TemplateBlockMeta } from './template-types.js';
@@ -349,7 +350,7 @@ test('template HTML and CSS import maps retain the string path without browser s
   assert.equal(f.creations, 0);
 });
 
-test('setTrustedTypesPolicy supports custom policy names and restores default webui policy', () => {
+test('trustedTypesPolicy installer supports custom policy names, validates eagerly, and restores default webui policy', () => {
   const created: string[] = [];
   let rules: Rules | undefined;
   const parsed: Trusted[] = [];
@@ -377,7 +378,9 @@ test('setTrustedTypesPolicy supports custom policy names and restores default we
   });
 
   try {
-    setTrustedTypesPolicy('host-custom-policy');
+    // Creating an installer does not mutate active policy until invoked.
+    const installCustom = trustedTypesPolicy('host-custom-policy');
+    installCustom();
     const meta = { h: '<p>Custom policy</p>' };
     registerTrustedTemplateBlock(meta);
     setTemplateContent(document.createElement('template'), meta);
@@ -386,7 +389,7 @@ test('setTrustedTypesPolicy supports custom policy names and restores default we
     assert.equal(parsed[0].value, '<p>Custom policy</p>');
     assert.throws(() => rules!.createHTML('<img>', {}), /Only the compiled-template runtime/);
 
-    setTrustedTypesPolicy('denied-policy');
+    trustedTypesPolicy('denied-policy')();
     assert.throws(
       () => setTemplateContent(document.createElement('template'), meta),
       /Allow "denied-policy" in CSP/,
@@ -403,19 +406,20 @@ test('setTrustedTypesPolicy supports custom policy names and restores default we
       delete (globalThis as { __WEBUI_DEV__?: boolean }).__WEBUI_DEV__;
     }
 
-    assert.throws(() => setTrustedTypesPolicy(''), /non-empty name/);
-    assert.throws(() => setTrustedTypesPolicy({} as unknown as { createHTML: (s: string) => unknown }), /createHTML/);
+    // Invalid inputs throw eagerly when creating the installer.
+    assert.throws(() => trustedTypesPolicy(''), /non-empty name/);
+    assert.throws(() => trustedTypesPolicy({} as unknown as { createHTML: (s: string) => unknown }), /createHTML/);
 
     // Resetting to undefined restores default 'webui' policy creation.
-    setTrustedTypesPolicy(undefined);
+    trustedTypesPolicy(undefined)();
     setTemplateContent(document.createElement('template'), meta);
     assert.equal(created.at(-1), 'webui');
   } finally {
-    setTrustedTypesPolicy(undefined);
+    trustedTypesPolicy(undefined)();
   }
 });
 
-test('setTrustedTypesPolicy reuses cached named policies on the same window without duplicate createPolicy calls', () => {
+test('trustedTypesPolicy reuses cached named policies on the same window without duplicate createPolicy calls', () => {
   const created = new Set<string>();
   const creationOrder: string[] = [];
   const parsed: Trusted[] = [];
@@ -453,31 +457,32 @@ test('setTrustedTypesPolicy reuses cached named policies on the same window with
     assert.deepEqual(creationOrder, ['webui']);
 
     // 2. Switching to a custom policy name creates it once.
-    setTrustedTypesPolicy('custom-strict');
+    const customStrict = trustedTypesPolicy('custom-strict');
+    customStrict();
     setTemplateContent(document.createElement('template'), meta);
     assert.deepEqual(creationOrder, ['webui', 'custom-strict']);
 
     // 3. Switching to a pre-created host policy and back to default reuses cached 'webui'.
     let hostHits = 0;
-    setTrustedTypesPolicy({ createHTML: (s: string) => { hostHits++; return new Trusted(s, 'html'); } });
+    trustedTypesPolicy({ createHTML: (s: string) => { hostHits++; return new Trusted(s, 'html'); } })();
     setTemplateContent(document.createElement('template'), meta);
     assert.equal(hostHits, 1);
 
-    setTrustedTypesPolicy(undefined);
+    trustedTypesPolicy(undefined)();
     setTemplateContent(document.createElement('template'), meta);
     assert.deepEqual(creationOrder, ['webui', 'custom-strict']);
 
     // 4. Switching back to 'custom-strict' reuses its cached policy without calling createPolicy again.
-    setTrustedTypesPolicy('custom-strict');
+    customStrict();
     setTemplateContent(document.createElement('template'), meta);
     assert.deepEqual(creationOrder, ['webui', 'custom-strict']);
     assert.equal(parsed.length, 5);
   } finally {
-    setTrustedTypesPolicy(undefined);
+    trustedTypesPolicy(undefined)();
   }
 });
 
-test('setTrustedTypesPolicy supports a pre-created host policy object without leaking internal tokens', () => {
+test('trustedTypesPolicy supports a pre-created host policy object without leaking internal tokens', () => {
   const f = fixture();
   const htmlCalls: unknown[][] = [];
   const scriptCalls: unknown[][] = [];
@@ -493,7 +498,7 @@ test('setTrustedTypesPolicy supports a pre-created host policy object without le
   };
 
   try {
-    setTrustedTypesPolicy(hostPolicy);
+    trustedTypesPolicy(hostPolicy)();
     const meta = { h: '<div>Injected</div>' };
     registerTrustedTemplateBlock(meta);
     setTemplateContent(document.createElement('template'), meta);
@@ -514,14 +519,53 @@ test('setTrustedTypesPolicy supports a pre-created host policy object without le
     assert.deepEqual(scriptCalls, [['{"imports":{"x":"data:text/css,a{}"}}']]);
 
     // A host policy without createScript fails explicitly on importmap sinks.
-    setTrustedTypesPolicy({ createHTML: (s: string) => new Trusted(s, 'html') });
+    trustedTypesPolicy({ createHTML: (s: string) => new Trusted(s, 'html') })();
     assert.throws(
       () => setImportMapJson(script, '{"imports":{"y":"data:text/css,b{}"}}', window),
       /must implement createScript/,
     );
   } finally {
-    setTrustedTypesPolicy(undefined);
+    trustedTypesPolicy(undefined)();
   }
+});
+
+test('startRuntime and startStreaming invoke options.trustedTypes before startup', async () => {
+  const calls: string[] = [];
+  const win = Object.assign(new EventTarget(), { __webui: {} });
+  const doc = {
+    readyState: 'complete',
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+  };
+  Object.defineProperty(globalThis, 'window', { value: win, configurable: true });
+  Object.defineProperty(globalThis, 'document', { value: doc, configurable: true });
+  if (typeof (globalThis as { HTMLElement?: unknown }).HTMLElement === 'undefined') {
+    (globalThis as { HTMLElement?: unknown }).HTMLElement = class {};
+  }
+  if (typeof (globalThis as { customElements?: unknown }).customElements === 'undefined') {
+    const defined = new Map<string, unknown>();
+    (globalThis as { customElements?: unknown }).customElements = {
+      get: (name: string) => defined.get(name),
+      define: (name: string, ctor: unknown) => { defined.set(name, ctor); },
+    };
+  }
+  const { startStreaming } = await import('./streaming-runtime.js');
+
+  startRuntime({
+    trustedTypes: () => { calls.push('runtime-tt'); },
+    styles: () => { calls.push('runtime-styles'); },
+  });
+  assert.deepEqual(calls, ['runtime-tt', 'runtime-styles']);
+
+  calls.length = 0;
+  startStreaming({
+    trustedTypes: () => { calls.push('streaming-tt'); },
+    spans: () => { calls.push('streaming-spans'); },
+  });
+  assert.deepEqual(calls, ['streaming-tt', 'streaming-spans']);
 });
 
 test('resolveCspNonce checks window.__webui.nonce first and falls back to meta[name="webui-nonce"]', () => {

@@ -1635,6 +1635,8 @@ export interface RuntimeOptions {
   staticHosts?: () => void;
   /** `$whenRendered()` render-completion observer (`renderCompletion`). */
   renderCompletion?: () => void;
+  /** Custom Trusted Types policy installer (`trustedTypesPolicy('name' | hostPolicy)`). */
+  trustedTypes?: () => void;
 }
 
 /**
@@ -1750,6 +1752,7 @@ function activateAotRuntime(staticHosts?: () => void): void {
 }
 
 export function startRuntime(options?: RuntimeOptions): void {
+  options?.trustedTypes?.();
   const s = options?.styles;
   if (s) for (const f of typeof s === 'function' ? [s] : s) f();
   options?.renderCompletion?.();

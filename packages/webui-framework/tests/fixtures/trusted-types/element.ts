@@ -1,12 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { WebUIElement, observable, setTrustedTypesPolicy } from '@microsoft/webui-framework';
+import { startRuntime, trustedTypesPolicy, type TrustedTypesInstaller } from '@microsoft/webui-framework/runtime.js';
+import { WebUIElement, observable } from '@microsoft/webui-framework';
 
 const mode = new URLSearchParams(location.search).get('ttPolicy');
+let trustedTypes: TrustedTypesInstaller | undefined;
 if (mode === 'custom-host') {
-  setTrustedTypesPolicy('custom-host');
+  trustedTypes = trustedTypesPolicy('custom-host');
 } else if (mode === 'precreated') {
   const tt = (window as Window & {
     trustedTypes?: {
@@ -17,14 +18,14 @@ if (mode === 'custom-host') {
     };
   }).trustedTypes;
   if (tt) {
-    setTrustedTypesPolicy(tt.createPolicy('precreated-host', {
+    trustedTypes = trustedTypesPolicy(tt.createPolicy('precreated-host', {
       createHTML: input => input,
       createScript: input => input,
     }));
   }
 }
 
-startRuntime();
+startRuntime({ trustedTypes });
 
 export class TestTrustedTypes extends WebUIElement {
   @observable rawHtml!: string;

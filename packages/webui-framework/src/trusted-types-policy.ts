@@ -27,7 +27,7 @@ interface BrowserWindow extends Window {
 }
 
 /**
- * Host-supplied Trusted Types policy accepted by {@link setTrustedTypesPolicy}.
+ * Host-supplied Trusted Types policy accepted by {@link trustedTypesPolicy}.
  *
  * WebUI still enforces immutable compiler-template registration and
  * `script.type === 'importmap'` validation before invoking the policy.
@@ -170,7 +170,14 @@ function preserveDefaultCache(): void {
 }
 
 /**
- * Configure the Trusted Types policy name or inject a pre-created policy object.
+ * Composable Trusted Types installer accepted by `startRuntime({ trustedTypes })`
+ * and `startStreaming({ trustedTypes })`.
+ */
+export type TrustedTypesInstaller = () => void;
+
+/**
+ * Create a composable Trusted Types policy installer for `startRuntime({ trustedTypes })`
+ * or `startStreaming({ trustedTypes })`.
  *
  * Pass a non-empty policy name string to have WebUI lazily call
  * `trustedTypes.createPolicy(name, ...)` (cached per window and policy name),
@@ -178,28 +185,31 @@ function preserveDefaultCache(): void {
  * for CSS Module import maps), or `undefined` to restore the default `'webui'`
  * policy behavior.
  */
-export function setTrustedTypesPolicy(
+export function trustedTypesPolicy(
   policyOrName: string | WebUITrustedTypesPolicy | undefined,
-): void {
-  preserveDefaultCache();
+): TrustedTypesInstaller {
   if (policyOrName === undefined || policyOrName === 'webui') {
-    documentPolicies = policyCaches?.get('webui');
-    return;
+    return () => {
+      preserveDefaultCache();
+      documentPolicies = policyCaches?.get('webui');
+    };
   }
   if (typeof policyOrName === 'string' && policyOrName) {
     const name = policyOrName;
-    let cache = policyCaches?.get(name);
-    if (!cache) (policyCaches ??= new Map()).set(name, cache = new WeakMap());
-    const namedCache = cache;
-    documentPolicies = {
-      get(view) {
-        let policy = namedCache.get(view);
-        if (!policy) namedCache.set(view, policy = createNamedPolicy(view as BrowserWindow, name));
-        return policy;
-      },
-      set() {},
+    return () => {
+      preserveDefaultCache();
+      let cache = policyCaches?.get(name);
+      if (!cache) (policyCaches ??= new Map()).set(name, cache = new WeakMap());
+      const namedCache = cache;
+      documentPolicies = {
+        get(view) {
+          let policy = namedCache.get(view);
+          if (!policy) namedCache.set(view, policy = createNamedPolicy(view as BrowserWindow, name));
+          return policy;
+        },
+        set() {},
+      };
     };
-    return;
   }
   if (typeof policyOrName === 'object' && policyOrName !== null && typeof policyOrName.createHTML === 'function') {
     const hostPolicy = policyOrName;
@@ -217,8 +227,10 @@ export function setTrustedTypesPolicy(
         return hostPolicy.createScript(input) as TrustedValue;
       },
     };
-    documentPolicies = { get: () => wrapped, set() {} };
-    return;
+    return () => {
+      preserveDefaultCache();
+      documentPolicies = { get: () => wrapped, set() {} };
+    };
   }
   throw new TypeError(
     typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__

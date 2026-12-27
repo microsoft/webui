@@ -31,6 +31,7 @@ export type { TemplateMeta } from './template-types.js';
 export { hydrationStart, hydrationEnd } from './lifecycle.js';
 export {
   resolveCspNonce,
-  setTrustedTypesPolicy,
+  trustedTypesPolicy,
+  type TrustedTypesInstaller,
   type WebUITrustedTypesPolicy,
 } from './trusted-types-policy.js';
