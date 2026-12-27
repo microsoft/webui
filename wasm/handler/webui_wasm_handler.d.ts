@@ -16,10 +16,6 @@ export class Protocol {
      */
     render(state_json: string, options?: object | null): string;
     /**
-     * Return component template payloads for requested component tags.
-     */
-    renderComponentTemplates(component_tags: any, inventory_hex: string): string;
-    /**
      * Produce a complete partial-navigation response.
      */
     renderPartial(state_json: string, entry_id: string, request_path: string, inventory_hex: string): string;
@@ -106,7 +102,6 @@ export interface InitOutput {
     readonly __wbg_streamingsession_free: (a: number, b: number) => void;
     readonly protocol_new: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly protocol_render: (a: number, b: number, c: number, d: number, e: number) => void;
-    readonly protocol_renderComponentTemplates: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly protocol_renderPartial: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
     readonly protocol_renderStream: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
     readonly protocol_streamResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;

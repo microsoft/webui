@@ -7,7 +7,6 @@ export const buildApp: (a: number, b: number, c: number, d: number, e: number) =
 export const build_protocol: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
 export const protocol_new: (a: number, b: number, c: number, d: number, e: number) => void;
 export const protocol_render: (a: number, b: number, c: number, d: number, e: number) => void;
-export const protocol_renderComponentTemplates: (a: number, b: number, c: number, d: number, e: number) => void;
 export const protocol_renderPartial: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => void;
 export const protocol_renderStream: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
 export const protocol_streamResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
