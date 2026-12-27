@@ -411,6 +411,13 @@ fn positive_px(value: f64) -> f64 {
     }
 }
 
+#[inline]
+fn resolved_ssr_window_rows(config: &VirtualRepeatConfig) -> Option<usize> {
+    config
+        .ssr_window_rows
+        .map(|rows| usize::try_from(rows).unwrap_or(usize::MAX))
+}
+
 /// Compute the bounded SSR window for resident 1D, sparse 1D, or 2D uniform grid modes.
 pub(crate) fn compute_virtual_window(
     config: &VirtualRepeatConfig,
@@ -437,7 +444,10 @@ pub(crate) fn compute_virtual_window(
         let total = sparse_count.unwrap_or(items_len);
         let global_start = sparse_start.unwrap_or(0).min(total);
         let remaining = total.saturating_sub(global_start);
-        let count = items_len.min(remaining);
+        let mut count = items_len.min(remaining);
+        if let Some(cap) = resolved_ssr_window_rows(config) {
+            count = count.min(cap);
+        }
         let top_px = (global_start as f64) * row_size;
         let bottom_px = (total.saturating_sub(global_start + count) as f64) * row_size;
         return ComputedVirtualWindow {
@@ -453,8 +463,9 @@ pub(crate) fn compute_virtual_window(
         };
     }
 
+    let window_cap = resolved_ssr_window_rows(config).unwrap_or(DEFAULT_SSR_WINDOW_ROWS);
     let total = items_len;
-    let count = total.min(DEFAULT_SSR_WINDOW_ROWS);
+    let count = total.min(window_cap);
     let global_start = if anchor == VirtualAnchor::End {
         total.saturating_sub(count)
     } else {
@@ -518,12 +529,13 @@ fn compute_grid_window(
     let col_end = col_start + col_count;
     let row_start = global_start / total_cols;
     let slice_end = global_start.saturating_add(available);
-    let row_end = if available == 0 {
+    let max_grid_rows = resolved_ssr_window_rows(config).unwrap_or(DEFAULT_SSR_GRID_ROWS);
+    let row_end = if available == 0 || max_grid_rows == 0 {
         row_start
     } else {
         slice_end
             .div_ceil(total_cols)
-            .min(row_start.saturating_add(DEFAULT_SSR_GRID_ROWS))
+            .min(row_start.saturating_add(max_grid_rows))
             .min(total_rows)
     };
     let mut rendered_cells = 0usize;
@@ -666,7 +678,11 @@ impl WebUIHandler {
                 .insert(item_name.to_string(), ScopeEntry::Present(Value::Null));
         }
 
-        let sticky_result = if vcfg.count_path.is_empty() && !is_grid && window.global_start > 0 {
+        let sticky_result = if vcfg.count_path.is_empty()
+            && !is_grid
+            && window.global_start > 0
+            && window.count > 0
+        {
             self.find_preceding_sticky_index(
                 StickySearchSpec {
                     item_name,
@@ -877,11 +893,7 @@ impl WebUIHandler {
         let col_end = col_start + col_count;
         let row_start = window.global_start / total_cols;
         let slice_end = window.global_start.saturating_add(window.available);
-        let total_rows = window.total.div_ceil(total_cols);
-        let row_end = slice_end
-            .div_ceil(total_cols)
-            .min(row_start.saturating_add(DEFAULT_SSR_GRID_ROWS))
-            .min(total_rows);
+        let row_end = row_start.saturating_add(window.rendered_rows);
         let mut emitted = 0usize;
 
         for row_idx in row_start..row_end {
@@ -1956,6 +1968,257 @@ mod tests {
         assert!(
             !wrapped_html.contains("<wrapped-list data-wv-list>"),
             "route host must not receive data-wv-list when virtual <for> is wrapped: {wrapped_html}"
+        );
+    }
+
+    #[test]
+    fn ssr_window_rows_caps_resident_1d_and_folds_remainder_into_bottom_px() {
+        let make_proto = |ssr_window_rows: Option<u32>| {
+            let vcfg = VirtualRepeatConfig {
+                mode: VirtualMode::Fixed as i32,
+                row_size: 44.0,
+                anchor: VirtualAnchor::Start as i32,
+                container_kind: VirtualContainerKind::VirtualContainerBlock as i32,
+                ssr_window_rows,
+                ..Default::default()
+            };
+            make_entry_with_for(
+                "<div class=\"list\">",
+                "</div>",
+                WebUIFragment::for_loop_with_virtual("item", "items", "for-0", Some(vcfg)),
+                vec![
+                    WebUIFragment::raw("<div class=\"row\">"),
+                    WebUIFragment::signal("item.label", false),
+                    WebUIFragment::raw("</div>"),
+                ],
+            )
+        };
+
+        let items: Vec<Value> = (0..500)
+            .map(|i| serde_json::json!({ "id": i, "label": format!("Item {i}") }))
+            .collect();
+        let state = serde_json::json!({ "items": items });
+        let opts = RenderOptions::new("index.html", "/");
+
+        let default_html = render_html(&make_proto(None), &state, &opts);
+        let capped_html = render_html(&make_proto(Some(16)), &state, &opts);
+        let zero_html = render_html(&make_proto(Some(0)), &state, &opts);
+
+        assert_eq!(default_html.matches("class=\"row\"").count(), 40);
+        assert_eq!(capped_html.matches("class=\"row\"").count(), 16);
+        assert_eq!(zero_html.matches("class=\"row\"").count(), 0);
+        assert!(
+            capped_html.len() < default_html.len(),
+            "capped SSR HTML must be smaller than default 40-row SSR"
+        );
+
+        // 16 rendered rows + 484 trailing rows * 44px = 21296px bottom spacer (total = 22000px).
+        assert!(
+            capped_html.contains("block-size:21296px"),
+            "capped bottom spacer must preserve full 22000px scroll extent: {capped_html}"
+        );
+        assert!(
+            capped_html
+                .contains(r#""start":0,"count":16,"total":500,"topPx":0.0,"bottomPx":21296.0"#),
+            "capped VirtualSeedV1 mismatch: {capped_html}"
+        );
+        assert!(capped_html.contains("Item 15"));
+        assert!(!capped_html.contains("Item 16</div>"));
+
+        // 0 rendered rows -> full 500 * 44px = 22000px folded into bottom spacer, spacers + seed kept intact.
+        assert!(zero_html.contains("data-wv-spacer=\"start\""));
+        assert!(zero_html.contains("data-wv-spacer=\"end\""));
+        assert!(zero_html.contains("data-wv-seed=\"0\""));
+        assert!(
+            zero_html.contains("block-size:22000px"),
+            "zero-row SSR must preserve full 22000px scroll extent: {zero_html}"
+        );
+        assert!(
+            zero_html.contains(r#""start":0,"count":0,"total":500,"topPx":0.0,"bottomPx":22000.0"#),
+            "zero-row VirtualSeedV1 mismatch: {zero_html}"
+        );
+
+        // Cap larger than collection length renders all items with 0 bottomPx.
+        let small_state = serde_json::json!({
+            "items": (0..12).map(|i| serde_json::json!({ "id": i, "label": format!("Small {i}") })).collect::<Vec<_>>()
+        });
+        let small_html = render_html(&make_proto(Some(100)), &small_state, &opts);
+        assert_eq!(small_html.matches("class=\"row\"").count(), 12);
+        assert!(
+            small_html.contains(r#""start":0,"count":12,"total":12,"topPx":0.0,"bottomPx":0.0"#),
+            "small list VirtualSeedV1 mismatch: {small_html}"
+        );
+    }
+
+    #[test]
+    fn ssr_window_rows_caps_end_anchored_sparse_and_2d_grid_with_exact_scroll_extent() {
+        // 1. End-anchored resident list with sticky headers: Some(10) renders tail 10 + sticky;
+        //    Some(0) renders 0 rows and 0 sticky headers with full topPx = 100 * 50 = 5000px.
+        let make_end_proto = |ssr_window_rows: Option<u32>| {
+            let vcfg = VirtualRepeatConfig {
+                mode: VirtualMode::Fixed as i32,
+                row_size: 50.0,
+                anchor: VirtualAnchor::End as i32,
+                container_kind: VirtualContainerKind::VirtualContainerBlock as i32,
+                sticky_condition: Some(ConditionExpr::identifier("item.isHeader")),
+                ssr_window_rows,
+                ..Default::default()
+            };
+            make_entry_with_for(
+                "<div class=\"chat\">",
+                "</div>",
+                WebUIFragment::for_loop_with_virtual("item", "items", "for-0", Some(vcfg)),
+                vec![
+                    WebUIFragment::raw("<div class=\"msg\">"),
+                    WebUIFragment::signal("item.label", false),
+                    WebUIFragment::raw("</div>"),
+                ],
+            )
+        };
+        let end_items: Vec<Value> = (0..100)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i,
+                    "isHeader": i % 25 == 0,
+                    "label": format!("Msg {i}")
+                })
+            })
+            .collect();
+        let end_state = serde_json::json!({ "items": end_items });
+        let opts = RenderOptions::new("index.html", "/");
+
+        let end_capped = render_html(&make_end_proto(Some(10)), &end_state, &opts);
+        // 10 window rows + 1 preceding sticky header (index 75) = 11 .msg nodes.
+        assert_eq!(end_capped.matches("class=\"msg\"").count(), 11);
+        assert!(end_capped.contains("<!--wvs--><div class=\"msg\">Msg 75</div><!--/wvs-->"));
+        assert!(
+            end_capped.contains(
+                r#""start":90,"count":10,"total":100,"topPx":4500.0,"bottomPx":0.0,"stickyIndex":75"#
+            ),
+            "end-anchored capped seed mismatch: {end_capped}"
+        );
+
+        let end_zero = render_html(&make_end_proto(Some(0)), &end_state, &opts);
+        assert_eq!(end_zero.matches("class=\"msg\"").count(), 0);
+        assert!(!end_zero.contains("<!--wvs-->"));
+        assert!(end_zero.contains("block-size:5000px"));
+        assert!(
+            end_zero.contains(r#""start":100,"count":0,"total":100,"topPx":5000.0,"bottomPx":0.0"#),
+            "end-anchored zero seed mismatch: {end_zero}"
+        );
+
+        // 2. Sparse 1D mode with explicit cap shrinks emitted rows and folds excess into bottomPx.
+        let sparse_cfg = VirtualRepeatConfig {
+            mode: VirtualMode::Fixed as i32,
+            row_size: 30.0,
+            anchor: VirtualAnchor::Start as i32,
+            container_kind: VirtualContainerKind::VirtualContainerBlock as i32,
+            count_path: "totalRows".to_string(),
+            start_path: "windowStart".to_string(),
+            ssr_window_rows: Some(8),
+            ..Default::default()
+        };
+        let sparse_proto = make_entry_with_for(
+            "<div class=\"sparse\">",
+            "</div>",
+            WebUIFragment::for_loop_with_virtual("row", "rows", "for-0", Some(sparse_cfg)),
+            vec![
+                WebUIFragment::raw("<div class=\"srow\">"),
+                WebUIFragment::signal("row.id", false),
+                WebUIFragment::raw("</div>"),
+            ],
+        );
+        let sparse_rows: Vec<Value> = (100..150).map(|i| serde_json::json!({ "id": i })).collect();
+        let sparse_html = render_html(
+            &sparse_proto,
+            &serde_json::json!({ "totalRows": 1000, "windowStart": 100, "rows": sparse_rows }),
+            &opts,
+        );
+        assert_eq!(sparse_html.matches("class=\"srow\"").count(), 8);
+        // topPx = 100 * 30 = 3000; bottomPx = (1000 - 108) * 30 = 26760.
+        assert!(
+            sparse_html.contains(
+                r#""start":100,"count":8,"total":1000,"topPx":3000.0,"bottomPx":26760.0"#
+            ),
+            "sparse capped seed mismatch: {sparse_html}"
+        );
+
+        // 3. 2D uniform grid (both ARIA and flat) respects ssr_window_rows as row-track cap.
+        for is_aria in [true, false] {
+            let make_grid = |cap: u32| {
+                let grid_cfg = VirtualRepeatConfig {
+                    mode: VirtualMode::Grid as i32,
+                    row_size: 50.0,
+                    column_size: 80.0,
+                    columns_literal: 10,
+                    container_kind: VirtualContainerKind::VirtualContainerGrid2d as i32,
+                    is_aria_grid: is_aria,
+                    ssr_window_rows: Some(cap),
+                    ..Default::default()
+                };
+                make_entry_with_for(
+                    "<div class=\"grid\" data-wv-list>",
+                    "</div>",
+                    WebUIFragment::for_loop_with_virtual("cell", "cells", "for-0", Some(grid_cfg)),
+                    vec![
+                        WebUIFragment::raw("<div class=\"gcell\">"),
+                        WebUIFragment::signal("cell.id", false),
+                        WebUIFragment::raw("</div>"),
+                    ],
+                )
+            };
+            let cells: Vec<Value> = (0..200).map(|i| serde_json::json!({ "id": i })).collect();
+            let grid_state = serde_json::json!({ "cells": cells });
+
+            let grid3 = render_html(&make_grid(3), &grid_state, &opts);
+            // 3 rows * 10 cols = 30 cells; 17 remaining rows * 50px = 850px bottom spacer.
+            assert_eq!(grid3.matches("class=\"gcell\"").count(), 30);
+            assert!(
+                grid3.contains(r#""start":0,"count":30,"total":200,"topPx":0.0,"bottomPx":850.0"#),
+                "grid cap=3 seed mismatch (is_aria={is_aria}): {grid3}"
+            );
+            assert!(grid3.contains("block-size:850px"));
+
+            let grid0 = render_html(&make_grid(0), &grid_state, &opts);
+            // 0 rows -> 0 cells; 20 total rows * 50px = 1000px bottom spacer.
+            assert_eq!(grid0.matches("class=\"gcell\"").count(), 0);
+            assert!(
+                grid0.contains(r#""start":0,"count":0,"total":200,"topPx":0.0,"bottomPx":1000.0"#),
+                "grid cap=0 seed mismatch (is_aria={is_aria}): {grid0}"
+            );
+            assert!(grid0.contains("block-size:1000px"));
+        }
+
+        // 4. Non-pixel CSS length units (`rem`) preserve exact unit spacer height when capped.
+        let rem_cfg = VirtualRepeatConfig {
+            mode: VirtualMode::Fixed as i32,
+            row_size: 2.5,
+            row_unit: "rem".to_string(),
+            container_kind: VirtualContainerKind::VirtualContainerBlock as i32,
+            ssr_window_rows: Some(10),
+            ..Default::default()
+        };
+        let rem_proto = make_entry_with_for(
+            "<div class=\"rem\">",
+            "</div>",
+            WebUIFragment::for_loop_with_virtual("item", "items", "for-0", Some(rem_cfg)),
+            vec![
+                WebUIFragment::raw("<div class=\"rrow\">"),
+                WebUIFragment::signal("item.id", false),
+                WebUIFragment::raw("</div>"),
+            ],
+        );
+        let rem_items: Vec<Value> = (0..50).map(|i| serde_json::json!({ "id": i })).collect();
+        let rem_html = render_html(
+            &rem_proto,
+            &serde_json::json!({ "items": rem_items }),
+            &opts,
+        );
+        assert_eq!(rem_html.matches("class=\"rrow\"").count(), 10);
+        // 40 remaining rows * 2.5rem = 100rem.
+        assert!(
+            rem_html.contains("block-size:100rem"),
+            "capped rem spacer mismatch: {rem_html}"
         );
     }
 }

@@ -1,9 +1,9 @@
-.vp, .pure-vp, .rem-vp, .aria-nested-vp, .aria-root-vp {
+.vp, .pure-vp, .rem-vp, .aria-nested-vp, .aria-root-vp, .capped-vp, .zero-ssr-vp {
   height: 240px;
   overflow-y: auto;
   border: 1px solid #ccc;
 }
-.an-row, .ar-row {
+.an-row, .ar-row, .capped-row, .zero-ssr-row {
   height: 32px;
   box-sizing: border-box;
 }

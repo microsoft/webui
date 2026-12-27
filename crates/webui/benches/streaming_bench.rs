@@ -43,7 +43,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use webui::streaming::StreamingWriter;
+use webui::streaming::{ChunkPool, StreamingWriter};
 use webui::{build, BuildOptions, CssStrategy, Protocol, ResponseWriter, WebUIHandler};
 use webui_handler::RenderOptions;
 
@@ -406,5 +406,47 @@ fn bench_ttfb(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_writers, bench_ttfb);
+fn bench_chunk_pool(c: &mut Criterion) {
+    let mut group = c.benchmark_group("chunk_pool");
+    group.measurement_time(Duration::from_secs(5));
+    group.sample_size(SAMPLE_SIZE);
+
+    let normal_chunk = "x".repeat(StreamingWriter::CHUNK_TARGET);
+    let oversized_chunk = "y".repeat(334 * 1024);
+
+    // Steady-state common 4 KiB chunks: must stay zero-alloc recycled with zero regression.
+    group.bench_function("steady_4k_chunks_x8", |b| {
+        let pool = Arc::new(ChunkPool::new(64, StreamingWriter::CHUNK_TARGET + 1024));
+        b.iter(|| {
+            let (tx, rx) = mpsc::channel::<Bytes>(16);
+            let mut w = StreamingWriter::new_pooled(tx, Arc::clone(&pool));
+            for _ in 0..8 {
+                w.write(black_box(&normal_chunk)).unwrap();
+            }
+            w.end().unwrap();
+            drop(w);
+            black_box(drain_total(rx));
+        });
+    });
+
+    // Mixed workload: occasional 334 KiB transient chunk followed by 8 normal 4 KiB chunks.
+    group.bench_function("mixed_oversized_then_4k_chunks", |b| {
+        let pool = Arc::new(ChunkPool::new(64, StreamingWriter::CHUNK_TARGET + 1024));
+        b.iter(|| {
+            let (tx, rx) = mpsc::channel::<Bytes>(16);
+            let mut w = StreamingWriter::new_pooled(tx, Arc::clone(&pool));
+            w.write(black_box(&oversized_chunk)).unwrap();
+            for _ in 0..8 {
+                w.write(black_box(&normal_chunk)).unwrap();
+            }
+            w.end().unwrap();
+            drop(w);
+            black_box(drain_total(rx));
+        });
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_writers, bench_ttfb, bench_chunk_pool);
 criterion_main!(benches);

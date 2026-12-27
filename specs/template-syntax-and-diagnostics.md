@@ -63,7 +63,7 @@ produces compatible artifacts and actionable errors.
      caller `class`/`style`/attribute/`@event`/`w-ref`/`key` passthrough while
      emitting zero standalone `TemplateMeta`.
 
-## Stable diagnostic code inventory (97 codes)
+## Stable diagnostic code inventory (98 codes)
 
 Build-time authoring errors return `ParserError::Template(Box<Diagnostic>)`
 (and non-fatal warnings such as `unthemed-token` emit `Diagnostic::warning`)
@@ -71,15 +71,15 @@ with a plain color-free message, `--> owner:line:column` span, source snippet,
 actionable `help:`, and one of these stable machine-readable codes (defined in
 `crates/webui-parser/src/diagnostic.rs`):
 
-- **Loops & virtualization (21):** `missing-for-each`, `invalid-for-each`,
+- **Loops & virtualization (22):** `missing-for-each`, `invalid-for-each`,
   `invalid-for-identifier`, `invalid-for-key`, `invalid-for-id`,
   `duplicate-for-id`, `unknown-for-id`, `incompatible-for-item`,
   `conflicting-virtual-sizing`, `missing-virtual-sizing`,
   `unknown-virtual-attribute`, `invalid-virtual-size`, `missing-virtual-key`,
   `invalid-virtual-scroll-root`, `invalid-virtual-anchor`,
   `invalid-virtual-sparse`, `invalid-virtual-grid`, `invalid-virtual-overscan`,
-  `invalid-virtual-nesting`, `invalid-virtual-host-container`,
-  `invalid-virtual-sticky`.
+  `invalid-virtual-ssr-count`, `invalid-virtual-nesting`,
+  `invalid-virtual-host-container`, `invalid-virtual-sticky`.
 - **Conditionals, expressions & lazy (8):** `missing-if-condition`, `invalid-if-condition`,
   `invalid-if-attribute`, `invalid-lazy-attribute`, `unsupported-lazy-plugin`,
   `unsupported-condition-operators`, `invalid-binding-expression`,

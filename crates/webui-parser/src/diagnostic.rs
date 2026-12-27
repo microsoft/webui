@@ -97,6 +97,8 @@ pub mod codes {
     pub const INVALID_VIRTUAL_GRID: &str = "invalid-virtual-grid";
     /// `virtual-overscan` is not an integer in `0..=64`.
     pub const INVALID_VIRTUAL_OVERSCAN: &str = "invalid-virtual-overscan";
+    /// `virtual-ssr-count` is not an integer in `0..=1000`.
+    pub const INVALID_VIRTUAL_SSR_COUNT: &str = "invalid-virtual-ssr-count";
     /// A virtualized `<for>` is nested inside another `<for>`, recursive, or contains a `<boundary>`.
     pub const INVALID_VIRTUAL_NESTING: &str = "invalid-virtual-nesting";
     /// A virtualized `<for>` sits inside a container that cannot hold host-valid inert spacers.

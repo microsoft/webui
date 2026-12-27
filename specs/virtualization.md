@@ -125,6 +125,7 @@ parent:
 | `virtual-column-size="<length>"` | `<for>` | Optional (enables 2D grid) | Fixed column pitch as a positive CSS length (`px`, `rem`, `em`, `vw`, etc.); selects `virtual/grid.js` at compile time. Requires `virtual-row-size` and `virtual-columns`. |
 | `virtual-columns="{{colCount}}"` | `<for>` | Required with `virtual-column-size` | Dynamic or static column count per row for a row-major 2D uniform grid. |
 | `virtual-overscan="<n>"` | `<for>` | Optional (default: velocity-aware) | Explicit non-negative integer row overscan override (`0..=64`). Rarely needed. |
+| `virtual-ssr-count="<n>"` | `<for>` | Optional (default: `40` for resident 1D, full slice for sparse 1D, `12` row tracks for 2D grids) | Explicit server-only SSR row cap (`0..=1000`). Unrendered rows fold cleanly into spacer height (`bottomPx`, or `topPx` when `virtual-anchor="end"`). Use `0` to emit only inert spacers during SSR. Zero client runtime bytes. |
 | `virtual-sticky` | Direct-child heading row inside resident 1D `<for>` | Optional | Keeps the active preceding section heading pinned via native CSS `position: sticky` in exact logical DOM order (no cloned overlay). Resident mode only (rejected in sparse mode, `table-body`, and 2D grids). |
 | `$scrollToKey(key, opts?)` / `$scrollToIndex(index, opts?)` | `TemplateElement` method (added by `virtual/fixed.js`) | Imperative helper | Scrolls to, materializes, and optionally focuses a logical item for source-backed Find, deep links, jump-to-unread, and keyboard jumps. |
 
@@ -374,6 +375,7 @@ at build time with source-located diagnostics and actionable `help:` lines
 | `invalid-virtual-sparse` | Partial or malformed sparse configuration: `virtual-start` or `@virtual-range` without `virtual-count`; `virtual-count` without both `virtual-start` and `@virtual-range`; non-path binding in `virtual-count` or `virtual-start`; or `@virtual-range` in a scriptless component without a sibling `.ts`/`.js`. |
 | `invalid-virtual-grid` | `virtual-column-size` without `virtual-columns` (or vice versa), `virtual-column-size` combined with `virtual-estimate-size`, or `virtual-columns` is not a positive integer literal or state path. |
 | `invalid-virtual-overscan` | `virtual-overscan` is not an integer in `0..=64`. |
+| `invalid-virtual-ssr-count` | `virtual-ssr-count` is not a non-negative integer in `0..=1000` (rejects negative, signed, fractional, empty, dynamic `{{...}}`, or out-of-bounds values). |
 | `invalid-virtual-nesting` | Virtualized `<for>` nested inside another `<for>`, combined with recursive `<for id="...">`, containing a `<boundary>`, rendering multiple sibling root elements, or using sibling top-level `<if>` branches whose pairwise mutual exclusivity cannot be proved at build time. |
 | `invalid-virtual-host-container` | Parent container cannot hold host-valid inert spacers (`<select>`, `<optgroup>`, `<colgroup>`, `<svg>`, `<math>`), or `<tbody>` mixes non-`<tr>` siblings / lacks statically determinable column count for spacer `colspan`. |
 | `invalid-virtual-sticky` | `virtual-sticky` used outside a resident (non-sparse) 1D `block`/`list` virtualized `<for>`, on a non-direct-child element inside the repeat body, or combined with sparse mode (`virtual-count`/`virtual-start`/`@virtual-range`), `table-body`, or 2D grid. |
@@ -973,16 +975,16 @@ During SSR, `webui-handler` evaluates `WebUIFragmentFor` with its
 `VirtualRepeatConfig` without running JavaScript:
 
 1. **Initial window selection:**
-   - **Resident mode:** `total = collection.len()`.
-     - `virtual-anchor="start"`: `ssrStart = 0`, `K_ssr = min(total, ssrWindowRows)` (default `ssrWindowRows = 40`, configurable via render options).
-     - `virtual-anchor="end"`: `K_ssr = min(total, ssrWindowRows)`, `ssrStart = total - K_ssr`.
+   - **Resident mode:** `total = collection.len()`, `ssrWindowRows` defaults to `40` (or the explicit `virtual-ssr-count="<n>"` in `0..=1000`).
+     - `virtual-anchor="start"`: `ssrStart = 0`, `K_ssr = min(total, ssrWindowRows)`. Unrendered trailing rows fold into `bottomPx = (total - K_ssr) * rowSize`.
+     - `virtual-anchor="end"`: `K_ssr = min(total, ssrWindowRows)`, `ssrStart = total - K_ssr`. Unrendered leading rows fold into `topPx = ssrStart * rowSize` (and when `K_ssr == 0`, no sticky heading is emitted).
    - **Sparse mode (`virtual-count` + `virtual-start`):**
      `total = resolve(countPath)`, `ssrStart = clamp(resolve(startPath), 0, total)`,
-     `K_ssr = min(collection.len(), total - ssrStart)`. The handler renders the
-     exact slice the host supplied.
+     `K_ssr = min(collection.len(), total - ssrStart)` (further capped to `virtual-ssr-count` when authored). The handler renders the
+     bounded slice and folds unrendered trailing rows into `bottomPx`.
    - **2D Grid mode:** Computes `totalCols = resolve(colsPath)` and renders the
      initial bounded `[rowStart, rowStart + K_rows) × [colStart, colStart + K_cols)`
-     cell window.
+     cell window (`K_rows` defaults to `12` or `virtual-ssr-count` when authored).
 2. **HTML emission (preserving `buildSSRIndex` lockstep):**
    - Emits `<!--wr-->`, the host-valid opening inert spacer (`data-wv-spacer="start"`),
      optional preceding `virtual-sticky` heading (resident mode when
