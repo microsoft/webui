@@ -4,7 +4,8 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use serde_json::json;
 use std::hint::black_box;
 use webui_state::{
-    find_state_by_dotted_path, find_value_by_dotted_path, JsonTapeBuf, OwnedJsonTape, WebUIState,
+    find_state_by_dotted_path, find_value_by_dotted_path, JsonTapeBuf, OwnedJsonTape,
+    PatchedStateObject, StateObject, StateSource, WebUIState,
 };
 
 fn state_path_depth_bench(c: &mut Criterion) {
@@ -325,6 +326,159 @@ fn state_source_comparison_bench(c: &mut Criterion) {
     group.finish();
 }
 
+fn build_keyed_json_map(prefix: &str, count: usize, start: usize) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(count);
+    for i in start..start + count {
+        map.insert(format!("{prefix}_{i:04}"), json!(i));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn patched_state_object_bench(c: &mut Criterion) {
+    let mut group = c.benchmark_group("patched_state_object");
+
+    // Small/typical override-only (10 base keys, 2 overridden keys) on Json and Tape.
+    let small_base_val = build_keyed_json_map("k", 10, 0);
+    let small_patch_override_val = build_keyed_json_map("k", 2, 0);
+    let small_base_tape =
+        OwnedJsonTape::parse_str(&serde_json::to_string(&small_base_val).expect("serialize"))
+            .expect("tape");
+    let small_patch_override_tape = OwnedJsonTape::parse_str(
+        &serde_json::to_string(&small_patch_override_val).expect("serialize"),
+    )
+    .expect("tape");
+
+    group.bench_function("small_override_only/json", |b| {
+        let base_obj = small_base_val.as_state_ref().as_object().expect("base obj");
+        let patch_obj = small_patch_override_val
+            .as_state_ref()
+            .as_object()
+            .expect("patch obj");
+        b.iter(|| {
+            let patched = PatchedStateObject::new(black_box(base_obj), black_box(patch_obj));
+            black_box(patched.state_len());
+        });
+    });
+
+    group.bench_function("small_override_only/tape", |b| {
+        let base_t = small_base_tape.as_tape();
+        let patch_t = small_patch_override_tape.as_tape();
+        let base_obj = base_t.root().as_object().expect("base obj");
+        let patch_obj = patch_t.root().as_object().expect("patch obj");
+        b.iter(|| {
+            let patched = PatchedStateObject::new(black_box(base_obj), black_box(patch_obj));
+            black_box(patched.state_len());
+        });
+    });
+
+    // Small/typical mixed (10 base keys, 2 override + 2 extra keys) on Json and Tape.
+    let small_patch_mixed_val = json!({"k_0000": 99, "k_0001": 100, "extra_a": 1, "extra_z": 2});
+    let small_patch_mixed_tape = OwnedJsonTape::parse_str(
+        &serde_json::to_string(&small_patch_mixed_val).expect("serialize"),
+    )
+    .expect("tape");
+
+    group.bench_function("small_mixed_new_and_iter/json", |b| {
+        let base_obj = small_base_val.as_state_ref().as_object().expect("base obj");
+        let patch_obj = small_patch_mixed_val
+            .as_state_ref()
+            .as_object()
+            .expect("patch obj");
+        b.iter(|| {
+            let patched = PatchedStateObject::new(black_box(base_obj), black_box(patch_obj));
+            let mut count = 0usize;
+            patched.state_for_each_entry(&mut |k, v| {
+                count += k.len() + usize::from(v.is_truthy());
+            });
+            black_box(count);
+        });
+    });
+
+    group.bench_function("small_mixed_new_and_iter/tape", |b| {
+        let base_t = small_base_tape.as_tape();
+        let patch_t = small_patch_mixed_tape.as_tape();
+        let base_obj = base_t.root().as_object().expect("base obj");
+        let patch_obj = patch_t.root().as_object().expect("patch obj");
+        b.iter(|| {
+            let patched = PatchedStateObject::new(black_box(base_obj), black_box(patch_obj));
+            let mut count = 0usize;
+            patched.state_for_each_entry_with_raw(&mut |k, raw, _| {
+                count += k.len() + raw.map_or(0, str::len);
+            });
+            black_box(count);
+        });
+    });
+
+    // Large objects (base = 500 keys, patch = 100 override + 100 new keys) — exposes O(N^2) vs O(N).
+    for &n in &[100usize, 500] {
+        let base_val = build_keyed_json_map("key", n, 0);
+        let mut patch_map = serde_json::Map::with_capacity(n / 2);
+        for i in 0..(n / 4) {
+            patch_map.insert(format!("key_{i:04}"), json!(i + 10_000));
+        }
+        for i in 0..(n / 4) {
+            patch_map.insert(format!("added_{i:04}"), json!(i));
+        }
+        let patch_val = serde_json::Value::Object(patch_map);
+        let base_tape =
+            OwnedJsonTape::parse_str(&serde_json::to_string(&base_val).expect("serialize"))
+                .expect("tape");
+        let patch_tape =
+            OwnedJsonTape::parse_str(&serde_json::to_string(&patch_val).expect("serialize"))
+                .expect("tape");
+
+        group.bench_with_input(BenchmarkId::new("new_only/json", n), &n, |b, _| {
+            let base_obj = base_val.as_state_ref().as_object().expect("base obj");
+            let patch_obj = patch_val.as_state_ref().as_object().expect("patch obj");
+            b.iter(|| {
+                let patched = PatchedStateObject::new(black_box(base_obj), black_box(patch_obj));
+                black_box(patched.state_len());
+            });
+        });
+
+        group.bench_with_input(BenchmarkId::new("new_and_iter/json", n), &n, |b, _| {
+            let base_obj = base_val.as_state_ref().as_object().expect("base obj");
+            let patch_obj = patch_val.as_state_ref().as_object().expect("patch obj");
+            b.iter(|| {
+                let patched = PatchedStateObject::new(black_box(base_obj), black_box(patch_obj));
+                let mut count = 0usize;
+                patched.state_for_each_entry(&mut |k, v| {
+                    count += k.len() + usize::from(v.is_truthy());
+                });
+                black_box(count);
+            });
+        });
+
+        group.bench_with_input(BenchmarkId::new("new_only/tape", n), &n, |b, _| {
+            let base_t = base_tape.as_tape();
+            let patch_t = patch_tape.as_tape();
+            let base_obj = base_t.root().as_object().expect("base obj");
+            let patch_obj = patch_t.root().as_object().expect("patch obj");
+            b.iter(|| {
+                let patched = PatchedStateObject::new(black_box(base_obj), black_box(patch_obj));
+                black_box(patched.state_len());
+            });
+        });
+
+        group.bench_with_input(BenchmarkId::new("new_and_iter_raw/tape", n), &n, |b, _| {
+            let base_t = base_tape.as_tape();
+            let patch_t = patch_tape.as_tape();
+            let base_obj = base_t.root().as_object().expect("base obj");
+            let patch_obj = patch_t.root().as_object().expect("patch obj");
+            b.iter(|| {
+                let patched = PatchedStateObject::new(black_box(base_obj), black_box(patch_obj));
+                let mut count = 0usize;
+                patched.state_for_each_entry_with_raw(&mut |k, raw, _| {
+                    count += k.len() + raw.map_or(0, str::len);
+                });
+                black_box(count);
+            });
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     state_path_depth_bench,
@@ -333,6 +487,7 @@ criterion_group!(
     state_missing_paths_bench,
     state_large_object_bench,
     state_loop_simulation_bench,
-    state_source_comparison_bench
+    state_source_comparison_bench,
+    patched_state_object_bench
 );
 criterion_main!(benches);
