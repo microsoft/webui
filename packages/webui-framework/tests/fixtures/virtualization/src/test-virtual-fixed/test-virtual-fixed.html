@@ -28,3 +28,13 @@
     <li key="{{item.id}}" class="ar-row" data-idx="{{item.idx}}" aria-setsize="999"><span aria-posinset="77">{{item.label}}</span></li>
   </for>
 </ul>
+<div class="capped-vp">
+  <for each="item in pureItems" virtual-row-size="32" virtual-ssr-count="12">
+    <div key="{{item.id}}" class="capped-row" data-idx="{{item.idx}}">{{item.label}}</div>
+  </for>
+</div>
+<div class="zero-ssr-vp">
+  <for each="item in pureItems" virtual-row-size="32" virtual-ssr-count="0">
+    <div key="{{item.id}}" class="zero-ssr-row" data-idx="{{item.idx}}">{{item.label}}</div>
+  </for>
+</div>
