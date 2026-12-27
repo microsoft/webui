@@ -59,16 +59,27 @@ Light-DOM `<link>` stylesheets never trigger runtime cascade-layer invalidations
 1. Validates `@layer` statements and named/nested blocks against the declared
    layer order; strips `@layer` order statements.
 2. Sorts layered style rules by `(layer_rank, selector_specificity, source_order)`
-   (splitting comma-separated selector lists when needed) and wraps each layered
-   selector in `:where(...)`, preserving pseudo-elements (`::before`, `:after`,
-   …) and Shadow `:host` / `:host-context` selectors outside `:where(...)`.
+   (splitting comma-separated selector lists when needed) and lowers each
+   layered selector to its target's minimum specificity floor: `:where(...)`
+   (`(0,0,0)`) for ordinary elements, `:host(:where(...))` /
+   `:host-context(:where(...))` (`(0,1,0)`) for pure Shadow host rules, and
+   `[:where(prefix)]::slotted(:where(...))` (`(0,0,1)`) for slotted elements,
+   while keeping trailing pseudo-elements outside `:where(...)`.
 3. Emits unlayered rules intact after all lowered layers and coalesces adjacent
    identical conditional wrappers (`@media`, `@supports`, `@container`, …).
-4. Fails explicitly (`LayerLowerError`) on constructs that cannot be lowered
+4. Enforces single-stylesheet layer scope per CSS tree: within the Document
+   Light-DOM tree and within each isolated ShadowRoot, lowered `@layer` rules
+   may occupy at most one emitted stylesheet installed first in that tree; if
+   layered rules span multiple emitted stylesheets or follow an unlayered
+   stylesheet, the build fails explicitly so cross-file link order can never
+   invert layer or specificity precedence.
+5. Fails explicitly (`LayerLowerError`) on constructs that cannot be lowered
    without altering CSS Cascade Level 5 semantics: `!important` inside a lowered
    layer, `revert-layer`, anonymous `@layer { ... }`, `@import ... layer(...)`,
    undeclared or conflicting layer declarations, nested style rules inside a
-   lowered layer, and unbalanced braces.
+   lowered layer, selectors whose residual specificity cannot be reduced to
+   their target floor (such as `:host .title`, `:host:hover`, or pseudo-classes
+   after pseudo-elements), and unbalanced braces.
 
 ## CSS delivery strategies & per-component overrides
 

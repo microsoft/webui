@@ -112,8 +112,9 @@ pub use webui_parser::ParserOptions;
 pub use webui_parser::Plugin;
 pub use webui_parser::DEFAULT_CSS_FILE_NAME_TEMPLATE;
 pub use webui_parser::{
-    compute_specificity, lower_cascade_layers, minify_css, minify_css_into, CommentRetention,
-    CssMinifyOptions, LayerLowerError, LayerLowerOptions, SelectorSpecificity,
+    compute_specificity, lower_cascade_layers, lower_cascade_layers_detailed, minify_css,
+    minify_css_into, CommentRetention, CssMinifyOptions, LayerLowerError, LayerLowerOptions,
+    LoweredCss, SelectorSpecificity,
 };
 pub use webui_parser::{
     AssetFileNameTemplate, AssetFileNameTemplateError, DEFAULT_ASSET_FILE_NAME_TEMPLATE,
@@ -1223,6 +1224,7 @@ fn build_protocol_inner_with_sources(
     let mut css_files: Vec<(String, String)> = Vec::new();
     let mut emitted_names: HashSet<String> = HashSet::new();
     let mut bundle_inputs: Vec<(String, String)> = Vec::new();
+    let mut layered_components: HashSet<String> = HashSet::new();
     for (tag, raw_css, override_strategy) in css_snapshot {
         if !protocol.fragments.contains_key(&tag) && !inlined_style_tags.contains(&tag) {
             continue;
@@ -1233,14 +1235,17 @@ fn build_protocol_inner_with_sources(
         let css = if options.lower_cascade_layers.is_empty() {
             raw_css
         } else {
-            let lowered = lower_cascade_layers(
+            let lowered = lower_cascade_layers_detailed(
                 &raw_css,
                 &LayerLowerOptions {
                     layers: &options.lower_cascade_layers,
                 },
             )
             .map_err(|err| layer_lower_component_error(&tag, &err))?;
-            match lowered {
+            if lowered.had_layered_rules {
+                layered_components.insert(tag.clone());
+            }
+            match lowered.css {
                 std::borrow::Cow::Borrowed(_) => raw_css,
                 std::borrow::Cow::Owned(rewritten) => match minify_opts {
                     Some(opts) => minify_css(&rewritten, opts),
@@ -1320,6 +1325,12 @@ fn build_protocol_inner_with_sources(
                 )));
             }
         }
+    } else if !layered_components.is_empty() {
+        style_bundle::validate_lowered_layer_scope(
+            &protocol,
+            options.entry.as_str(),
+            &layered_components,
+        )?;
     }
 
     // Store compiled client templates in the protocol so any host server can
@@ -4861,6 +4872,60 @@ mod tests {
                 "{combined}"
             );
         }
+    }
+
+    #[test]
+    fn lower_cascade_layers_rejects_cross_file_layers_in_same_tree_and_allows_isolated_shadow() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<atom-a></atom-a><atom-b></atom-b><shadow-box></shadow-box>",
+            ),
+            ("atom-a.html", "<button class=\"btn primary\">a</button>"),
+            (
+                "atom-a.css",
+                "@layer atoms { .btn.primary { color: blue; } }",
+            ),
+            ("atom-b.html", "<span class=\"btn\">b</span>"),
+            (
+                "atom-b.css",
+                "@layer reset { * { color: black; } } @layer atoms { .btn { color: gray; } }",
+            ),
+            (
+                "shadow-box.html",
+                "<template shadowrootmode=\"open\"><slot></slot></template>",
+            ),
+            (
+                "shadow-box.css",
+                "@layer atoms { :host(.dark) { display: block; } } :host { display: flex; }",
+            ),
+        ]);
+
+        let mut unbundled = light_options(app.path());
+        unbundled.css = CssStrategy::Link;
+        unbundled.lower_cascade_layers = vec!["reset".to_string(), "atoms".to_string()];
+        let err = build(unbundled).expect_err("unbundled cross-file @layer must fail");
+        assert!(
+            err.to_string().contains("atom-a") && err.to_string().contains("atom-b"),
+            "{err}"
+        );
+
+        let mut bundled = light_options(app.path());
+        bundled.css = CssStrategy::Link;
+        bundled.css_bundle = true;
+        bundled.lower_cascade_layers = vec!["reset".to_string(), "atoms".to_string()];
+        let result = build(bundled).expect("single Document chunk + isolated ShadowRoot must pass");
+        let shadow_css = result
+            .css_files
+            .iter()
+            .find(|(name, _)| name == "shadow-box.css")
+            .map(|(_, css)| css.as_str())
+            .expect("shadow-box.css");
+        assert!(
+            shadow_css.contains(":host(:where(.dark))")
+                && shadow_css.contains(":host { display: flex; }"),
+            "{shadow_css}"
+        );
     }
 
     #[test]

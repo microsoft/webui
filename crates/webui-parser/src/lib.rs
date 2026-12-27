@@ -46,8 +46,9 @@ pub use error::{ParserError, Result};
 pub use handlebars_parser::HandlebarsParser;
 pub use virtual_repeat::VIRTUAL_BASE_CSS;
 pub use webui_css::{
-    compute_specificity, lower_cascade_layers, minify_css, minify_css_into, CommentRetention,
-    CssMinifyOptions, LayerLowerError, LayerLowerOptions, SelectorSpecificity,
+    compute_specificity, lower_cascade_layers, lower_cascade_layers_detailed, minify_css,
+    minify_css_into, CommentRetention, CssMinifyOptions, LayerLowerError, LayerLowerOptions,
+    LoweredCss, SelectorSpecificity,
 };
 pub use webui_tokens::CssFallbackChain;
 

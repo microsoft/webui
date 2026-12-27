@@ -46,7 +46,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use webui_parser::{
-    lower_cascade_layers, minify_css, CssLinkOptions, CssMinifyOptions, LayerLowerOptions,
+    lower_cascade_layers_detailed, minify_css, CssLinkOptions, CssMinifyOptions, LayerLowerOptions,
 };
 use webui_protocol::{web_ui_fragment, CssStrategy, StyleChunk, WebUIProtocol};
 
@@ -166,6 +166,7 @@ pub(crate) fn bundle_style_chunks(
     let mut files = Vec::new();
     let mut chunks = Vec::with_capacity(plan.chunks.len());
     let mut chunk_tiers = HashMap::new();
+    let mut layered_chunks = HashSet::new();
     for chunk in &plan.chunks {
         let mut css = concatenate(&chunk.component_tags, css_by_tag)?;
         let name = chunk
@@ -173,14 +174,17 @@ pub(crate) fn bundle_style_chunks(
             .clone()
             .unwrap_or_else(|| chunk_name(&chunk.component_tags));
         if !config.lower_cascade_layers.is_empty() {
-            let lowered = lower_cascade_layers(
+            let lowered = lower_cascade_layers_detailed(
                 &css,
                 &LayerLowerOptions {
                     layers: config.lower_cascade_layers,
                 },
             )
             .map_err(|err| layer_lower_chunk_error(&name, &err))?;
-            if let std::borrow::Cow::Owned(rewritten) = lowered {
+            if lowered.had_layered_rules {
+                layered_chunks.insert(name.clone());
+            }
+            if let std::borrow::Cow::Owned(rewritten) = lowered.css {
                 css = match config.minify_options {
                     Some(opts) => minify_css(&rewritten, opts),
                     None => rewritten,
@@ -217,7 +221,136 @@ pub(crate) fn bundle_style_chunks(
         }
     }
     protocol.style_chunks = chunks;
+    if !layered_chunks.is_empty() {
+        validate_lowered_layer_scope(protocol, config.entry, &layered_chunks)?;
+    }
     Ok(StyleBundleOutput { files, chunk_tiers })
+}
+
+/// Verify that lowered `@layer` rules within each CSS tree (the Document
+/// Light-DOM tree and each isolated ShadowRoot) live in at most one emitted
+/// stylesheet installed first in that tree.
+///
+/// Lowered layered selectors all share the `:where(...)` specificity floor, so
+/// layer rank and intra-layer specificity are encoded by emission order within
+/// a stylesheet. Splitting layered rules across multiple stylesheets in the
+/// same CSS tree — or loading an unlayered stylesheet ahead of a lowered-layer
+/// stylesheet — would let later-linked files override higher layers or
+/// higher-specificity rules.
+pub(crate) fn validate_lowered_layer_scope(
+    protocol: &WebUIProtocol,
+    entry: &str,
+    layered_resources: &HashSet<String>,
+) -> Result<(), WebUIError> {
+    if layered_resources.is_empty() {
+        return Ok(());
+    }
+    let chunk_index = protocol.style_chunk_index();
+    let roots = collect_roots(protocol, entry);
+
+    let mut doc_layered: Vec<&str> = Vec::new();
+    let mut doc_roots: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut entry_units: Option<Vec<&str>> = None;
+
+    for root in roots {
+        let units = resolved_closure_unit_names(protocol, root, &chunk_index);
+        let is_shadow_tree = root != entry && protocol.component_uses_shadow_dom(root);
+        if is_shadow_tree {
+            let mut shadow_layered: Vec<&str> = units
+                .iter()
+                .copied()
+                .filter(|name| layered_resources.contains(*name))
+                .collect();
+            shadow_layered.sort_unstable();
+            shadow_layered.dedup();
+            if shadow_layered.len() > 1 {
+                return Err(cross_stylesheet_layers_error(
+                    &format!("ShadowRoot <{root}>"),
+                    &shadow_layered,
+                ));
+            }
+            if let Some(&layered) = shadow_layered.first() {
+                if let Some(&first) = units.first() {
+                    if first != layered {
+                        return Err(non_first_layered_stylesheet_error(
+                            &format!("ShadowRoot <{root}>"),
+                            layered,
+                            first,
+                        ));
+                    }
+                }
+            }
+            continue;
+        }
+
+        for &unit in &units {
+            if layered_resources.contains(unit) {
+                doc_layered.push(unit);
+            }
+        }
+        if root == entry {
+            entry_units = Some(units.clone());
+        }
+        doc_roots.push((root, units));
+    }
+
+    doc_layered.sort_unstable();
+    doc_layered.dedup();
+    if doc_layered.len() > 1 {
+        return Err(cross_stylesheet_layers_error(
+            "Document Light-DOM CSS tree",
+            &doc_layered,
+        ));
+    }
+    if let Some(&layered) = doc_layered.first() {
+        if let Some(entry_list) = entry_units.as_deref() {
+            if let Some(&first) = entry_list.first() {
+                if first != layered {
+                    return Err(non_first_layered_stylesheet_error(
+                        "Document Light-DOM CSS tree",
+                        layered,
+                        first,
+                    ));
+                }
+            }
+        }
+        for (root, units) in &doc_roots {
+            if units.contains(&layered) {
+                if let Some(&first) = units.first() {
+                    if first != layered {
+                        return Err(non_first_layered_stylesheet_error(
+                            &format!("Light-DOM closure `{root}`"),
+                            layered,
+                            first,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolved_closure_unit_names<'a>(
+    protocol: &'a WebUIProtocol,
+    root: &str,
+    chunk_index: &HashMap<&str, u32>,
+) -> Vec<&'a str> {
+    let Some(closure) = protocol.style_closures.get(root) else {
+        return Vec::new();
+    };
+    let unit_count = WebUIProtocol::style_closure_unit_count(closure);
+    let mut names = Vec::with_capacity(unit_count);
+    let mut seen = HashSet::with_capacity(unit_count);
+    for position in 0..unit_count {
+        let Some(unit) = protocol.style_closure_unit(closure, chunk_index, position) else {
+            continue;
+        };
+        if seen.insert(unit.name) {
+            names.push(unit.name);
+        }
+    }
+    names
 }
 
 /// Remove standalone per-component Link CSS files that are completely absorbed
@@ -1098,6 +1231,23 @@ fn layer_lower_chunk_error(chunk: &str, err: &webui_parser::LayerLowerError) -> 
     ))
 }
 
+#[cold]
+#[inline(never)]
+fn cross_stylesheet_layers_error(tree: &str, stylesheets: &[&str]) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "Cannot lower CSS @layer across multiple emitted stylesheets in {tree} ({}): lowered `:where(...)` rules encode layer rank by order within one stylesheet. Bundle all layered components for this tree into a single first-loaded `cssBundle` tier/chunk, or disable `lowerCascadeLayers`.",
+        stylesheets.join(", ")
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn non_first_layered_stylesheet_error(tree: &str, layered: &str, first: &str) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "Cannot lower CSS @layer in stylesheet '{layered}' within {tree} because unlayered stylesheet '{first}' loads before it: lowered `:where(...)` rules must load before unlayered rules. Place layered components in the first-loaded `cssBundle` tier/chunk (or use `cssOrder: \"post-order\"`), or disable `lowerCascadeLayers`."
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1696,5 +1846,92 @@ mod tests {
         let btn_pos = css.find(":where(.btn){").unwrap();
         let primary_pos = css.find(":where(.btn.primary)").unwrap();
         assert!(reset_pos < btn_pos && btn_pos < primary_pos, "{css}");
+    }
+
+    #[test]
+    fn rejects_lowered_layers_spanning_multiple_chunks_in_same_document_tree() {
+        let mut protocol = protocol_with(
+            &[
+                ("index.html", &["atom-a"]),
+                ("home-page", &["atom-a", "atom-b"]),
+            ],
+            CssStrategy::Link,
+        );
+        protocol.components.get_mut("atom-a").unwrap().css =
+            "@layer atoms { .btn.primary { color: blue; } }".to_string();
+        protocol.components.get_mut("atom-b").unwrap().css =
+            "@layer reset { * { color: black; } }".to_string();
+        let css = HashMap::from([
+            ("atom-a", "@layer atoms { .btn.primary { color: blue; } }"),
+            ("atom-b", "@layer reset { * { color: black; } }"),
+        ]);
+        let layers = vec!["reset".to_string(), "atoms".to_string()];
+        let tiers = vec![
+            CssBundleTier {
+                name: "shell".to_string(),
+                roots: vec!["index.html".to_string()],
+                ..Default::default()
+            },
+            CssBundleTier {
+                name: "home".to_string(),
+                roots: vec!["home-page".to_string()],
+                ..Default::default()
+            },
+        ];
+        let cfg = BundleStyleConfig {
+            entry: "index.html",
+            tiers: &tiers,
+            lower_cascade_layers: &layers,
+            minify_options: None,
+        };
+        let err = bundle_style_chunks(&mut protocol, &css, &CssLinkOptions::default(), &cfg)
+            .expect_err("lowered @layer across two chunks in one document must fail");
+        assert!(
+            err.to_string().contains("_tier-shell") && err.to_string().contains("_tier-home"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_lowered_layer_chunk_loaded_after_unlayered_entry_chunk() {
+        let mut protocol = protocol_with(
+            &[
+                ("index.html", &["shell-bar"]),
+                ("home-page", &["shell-bar", "layered-atom"]),
+            ],
+            CssStrategy::Link,
+        );
+        protocol.components.get_mut("shell-bar").unwrap().css = "* { margin: 0; }".to_string();
+        protocol.components.get_mut("layered-atom").unwrap().css =
+            "@layer reset { * { margin: 8px; } }".to_string();
+        let css = HashMap::from([
+            ("shell-bar", "* { margin: 0; }"),
+            ("layered-atom", "@layer reset { * { margin: 8px; } }"),
+        ]);
+        let layers = vec!["reset".to_string()];
+        let tiers = vec![
+            CssBundleTier {
+                name: "shell".to_string(),
+                roots: vec!["index.html".to_string()],
+                ..Default::default()
+            },
+            CssBundleTier {
+                name: "home".to_string(),
+                roots: vec!["home-page".to_string()],
+                ..Default::default()
+            },
+        ];
+        let cfg = BundleStyleConfig {
+            entry: "index.html",
+            tiers: &tiers,
+            lower_cascade_layers: &layers,
+            minify_options: None,
+        };
+        let err = bundle_style_chunks(&mut protocol, &css, &CssLinkOptions::default(), &cfg)
+            .expect_err("lowered layer chunk after unlayered entry chunk must fail");
+        assert!(
+            err.to_string().contains("_tier-home") && err.to_string().contains("_tier-shell"),
+            "{err}"
+        );
     }
 }

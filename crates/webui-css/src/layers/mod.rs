@@ -87,6 +87,16 @@ pub enum LayerLowerError {
         /// The enclosing selector text.
         selector: String,
     },
+    /// A selector inside a lowered `@layer` retains residual specificity that
+    /// could beat higher-layer or unlayered rules (for example `:host .title`,
+    /// `:host:hover`, `:host(.a):host(.b)`, or a pseudo-class after a
+    /// pseudo-element).
+    UnsupportedSelectorInLayer {
+        /// The layer containing the unsupported selector.
+        layer: String,
+        /// The offending selector text.
+        selector: String,
+    },
 }
 
 impl fmt::Display for LayerLowerError {
@@ -123,8 +133,24 @@ impl fmt::Display for LayerLowerError {
                 f,
                 "cannot lower nested rule inside `@layer {layer}` selector `{selector}`: flatten nested rules inside lowered layers"
             ),
+            Self::UnsupportedSelectorInLayer { layer, selector } => write!(
+                f,
+                "cannot lower selector `{selector}` inside `@layer {layer}` without preserving residual specificity that can beat higher-layer or unlayered rules"
+            ),
         }
     }
+}
+
+/// Result of [`lower_cascade_layers_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredCss<'a> {
+    /// Lowered stylesheet text (borrowed unchanged on the zero-allocation fast
+    /// path).
+    pub css: Cow<'a, str>,
+    /// Whether the stylesheet contained at least one rule lowered out of a
+    /// `@layer { ... }` block (as opposed to only `@layer a, b;` statements or
+    /// unlayered rules).
+    pub had_layered_rules: bool,
 }
 
 impl std::error::Error for LayerLowerError {}
@@ -158,8 +184,25 @@ pub fn lower_cascade_layers<'a>(
     source: &'a str,
     options: &LayerLowerOptions<'_>,
 ) -> Result<Cow<'a, str>, LayerLowerError> {
+    lower_cascade_layers_detailed(source, options).map(|result| result.css)
+}
+
+/// Lower declared `@layer` statements and blocks in `source` and report whether
+/// any layered rules were emitted.
+///
+/// # Errors
+///
+/// Returns [`LayerLowerError`] when `source` contains an unsupported or
+/// contradictory `@layer` construct.
+pub fn lower_cascade_layers_detailed<'a>(
+    source: &'a str,
+    options: &LayerLowerOptions<'_>,
+) -> Result<LoweredCss<'a>, LayerLowerError> {
     if options.layers.is_empty() || !needs_layer_pass(source) {
-        return Ok(Cow::Borrowed(source));
+        return Ok(LoweredCss {
+            css: Cow::Borrowed(source),
+            had_layered_rules: false,
+        });
     }
 
     let layer_ranks: HashMap<&str, usize> = options
@@ -171,7 +214,11 @@ pub fn lower_cascade_layers<'a>(
 
     let mut state = LowerState::new(source, &layer_ranks);
     state.walk()?;
-    Ok(Cow::Owned(state.emit()))
+    let had_layered_rules = state.had_layered_rules;
+    Ok(LoweredCss {
+        css: Cow::Owned(state.emit()),
+        had_layered_rules,
+    })
 }
 
 struct LowerState<'a, 'r> {
@@ -183,6 +230,7 @@ struct LowerState<'a, 'r> {
     leading_at_stmts: Vec<&'a str>,
     entries: Vec<LoweredEntry<'a>>,
     next_order: usize,
+    had_layered_rules: bool,
 }
 
 impl<'a, 'r> LowerState<'a, 'r> {
@@ -196,6 +244,7 @@ impl<'a, 'r> LowerState<'a, 'r> {
             leading_at_stmts: Vec::new(),
             entries: Vec::new(),
             next_order: 0,
+            had_layered_rules: false,
         }
     }
 
@@ -349,6 +398,9 @@ impl<'a, 'r> LowerState<'a, 'r> {
             return Err(LayerLowerError::RevertLayerKeyword);
         }
         let rank = self.current_layer_rank();
+        if rank.is_some() {
+            self.had_layered_rules = true;
+        }
         self.push_entry(rank, SelectorSpecificity::default(), Cow::Borrowed(raw));
         Ok(end)
     }
@@ -451,9 +503,10 @@ impl<'a, 'r> LowerState<'a, 'r> {
         let selectors = split_selector_list(selector_raw);
         for sel in selectors {
             let spec = compute_specificity(sel);
-            let mut lowered = String::with_capacity(sel.len() + 8 + block_text.len());
-            wrap_selector_in_where(sel, &mut lowered);
+            let mut lowered = String::with_capacity(sel.len() + 16 + block_text.len());
+            wrap_selector_in_where(sel, &layer_name, &mut lowered)?;
             lowered.push_str(block_text);
+            self.had_layered_rules = true;
             self.push_entry(Some(rank), spec, Cow::Owned(lowered));
         }
         Ok(block_end)

@@ -104,13 +104,110 @@ fn keeps_pseudo_elements_and_host_outside_where_and_avoids_double_wrapping() {
     );
     assert!(out.contains("::selection{ background: yellow; }"), "{out}");
     assert!(
-        out.contains(":host(.dark){ display: block; }") && !out.contains(":where(:host"),
+        out.contains(":host(:where(.dark)){ display: block; }") && !out.contains(":where(:host"),
         "{out}"
     );
     assert!(
         out.contains(":where(.already){ color: inherit; }") && !out.contains(":where(:where("),
         "{out}"
     );
+}
+
+#[test]
+fn shadow_host_and_slotted_rules_preserve_unlayered_and_layer_precedence() {
+    let host_css = r#"
+@layer base { :host(.a.b) { display: inline; } }
+@layer atoms { :host(.dark) { display: block; } :host-context(.theme.dark) { color: white; } }
+:host { display: flex; }
+"#;
+    let host_out = lower(host_css, &["base", "atoms"]).unwrap();
+    let base_pos = host_out
+        .find(":host(:where(.a.b)){ display: inline; }")
+        .unwrap();
+    let atoms_pos = host_out
+        .find(":host(:where(.dark)){ display: block; }")
+        .unwrap();
+    let ctx_pos = host_out
+        .find(":host-context(:where(.theme.dark)){ color: white; }")
+        .unwrap();
+    let unlayered_pos = host_out.find(":host { display: flex; }").unwrap();
+    assert!(
+        base_pos < atoms_pos && atoms_pos < ctx_pos && ctx_pos < unlayered_pos,
+        "{host_out}"
+    );
+    // All lowered host selectors share the (0, 1, 0) floor so unlayered `:host` wins.
+    assert_eq!(
+        compute_specificity(":host(:where(.a.b))"),
+        SelectorSpecificity {
+            ids: 0,
+            classes: 1,
+            types: 0
+        }
+    );
+    assert_eq!(
+        compute_specificity(":host(:where(.dark))"),
+        SelectorSpecificity {
+            ids: 0,
+            classes: 1,
+            types: 0
+        }
+    );
+    assert_eq!(
+        compute_specificity(":host-context(:where(.theme.dark))"),
+        SelectorSpecificity {
+            ids: 0,
+            classes: 1,
+            types: 0
+        }
+    );
+
+    let slotted_css = r#"
+@layer base { ::slotted(.heavy.item) { color: red; } }
+@layer atoms { slot.main::slotted(.x) { color: green; } ::slotted(span) { color: yellow; } }
+::slotted(*) { color: blue; }
+"#;
+    let slotted_out = lower(slotted_css, &["base", "atoms"]).unwrap();
+    let base_slot = slotted_out
+        .find("::slotted(:where(.heavy.item)){ color: red; }")
+        .unwrap();
+    // Within `atoms`, `::slotted(span)` (0,0,2) sorts before `slot.main::slotted(.x)` (0,2,2).
+    let span_slot = slotted_out
+        .find("::slotted(:where(span)){ color: yellow; }")
+        .unwrap();
+    let main_slot = slotted_out
+        .find(":where(slot.main)::slotted(:where(.x)){ color: green; }")
+        .unwrap();
+    let unlayered_slot = slotted_out.find("::slotted(*) { color: blue; }").unwrap();
+    assert!(
+        base_slot < span_slot && span_slot < main_slot && main_slot < unlayered_slot,
+        "{slotted_out}"
+    );
+    assert_eq!(
+        compute_specificity(":where(slot.main)::slotted(:where(.x))"),
+        SelectorSpecificity {
+            ids: 0,
+            classes: 0,
+            types: 1
+        }
+    );
+
+    // Selectors whose residual specificity cannot be reduced to the safe floor must fail explicitly.
+    for bad in [
+        "@layer atoms { :host .title { color: red; } }",
+        "@layer atoms { :host > span { color: red; } }",
+        "@layer atoms { :host:hover { color: red; } }",
+        "@layer atoms { :host(.a):host(.b) { color: red; } }",
+        "@layer atoms { ::slotted(.x):hover { color: red; } }",
+        "@layer atoms { .btn::part(label):hover { color: red; } }",
+    ] {
+        assert!(
+            matches!(
+                lower(bad, &["atoms"]),
+                Err(LayerLowerError::UnsupportedSelectorInLayer { .. })
+            ),
+            "expected UnsupportedSelectorInLayer for `{bad}`"
+        );
+    }
 }
 
 #[test]

@@ -18,7 +18,7 @@ mod minify;
 pub mod scan;
 
 pub use layers::{
-    compute_specificity, lower_cascade_layers, LayerLowerError, LayerLowerOptions,
-    SelectorSpecificity,
+    compute_specificity, lower_cascade_layers, lower_cascade_layers_detailed, LayerLowerError,
+    LayerLowerOptions, LoweredCss, SelectorSpecificity,
 };
 pub use minify::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};

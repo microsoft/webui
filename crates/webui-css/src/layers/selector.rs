@@ -310,14 +310,52 @@ fn extract_nth_of_selector(arg: &str) -> Option<&str> {
     None
 }
 
-/// Wrap a single complex selector in `:where(...)` while preserving any
-/// trailing pseudo-element outside `:where(...)` (per CSS Selectors Level 4,
-/// pseudo-elements are invalid inside `:where()`).
-pub(super) fn wrap_selector_in_where(selector: &str, out: &mut String) {
+/// Wrap a single complex selector in `:where(...)` so its specificity is
+/// lowered to the minimum floor for its target kind (`(0,0,0)` for ordinary
+/// elements, `(0,1,0)` for Shadow `:host` / `:host-context`, `(0,0,1)` for
+/// `::slotted` and pseudo-elements).
+///
+/// Fails with [`super::LayerLowerError::UnsupportedSelectorInLayer`] whenever
+/// CSS syntax prevents reducing the selector's specificity to that safe floor
+/// (for example `:host .title`, `:host:hover`, `:host(.a):host(.b)`, or a
+/// pseudo-class following a pseudo-element such as `.btn::part(label):hover`).
+pub(super) fn wrap_selector_in_where(
+    selector: &str,
+    layer: &str,
+    out: &mut String,
+) -> Result<(), super::LayerLowerError> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
-        return;
+        return Ok(());
     }
+    let start_len = out.len();
+
+    if contains_any_host_pseudo(trimmed) {
+        lower_host_selector(trimmed, layer, out)?;
+        let lowered = &out[start_len..];
+        let spec = compute_specificity(lowered);
+        if spec.ids != 0 || spec.classes != 1 {
+            out.truncate(start_len);
+            return Err(unsupported_selector(layer, trimmed));
+        }
+        return Ok(());
+    }
+
+    if let Some(slotted_pos) = find_top_level_slotted(trimmed) {
+        lower_slotted_selector(trimmed, slotted_pos, layer, out)?;
+        let lowered = &out[start_len..];
+        let spec = compute_specificity(lowered);
+        if spec.ids != 0 || spec.classes != 0 {
+            out.truncate(start_len);
+            return Err(unsupported_selector(layer, trimmed));
+        }
+        return Ok(());
+    }
+
+    if contains_any_slotted_pseudo(trimmed) {
+        return Err(unsupported_selector(layer, trimmed));
+    }
+
     let pseudo_pos = find_top_level_pseudo_element(trimmed);
     let (prefix, has_descendant_space, suffix) = match pseudo_pos {
         Some(pos) => {
@@ -331,28 +369,30 @@ pub(super) fn wrap_selector_in_where(selector: &str, out: &mut String) {
         None => (trimmed, false, ""),
     };
 
-    if prefix.is_empty() || contains_top_level_host_pseudo(prefix) {
-        // Pure pseudo-element selectors (`::selection`, `::backdrop`) and
-        // Shadow-DOM `:host` / `:host-context` selectors cannot be placed
-        // inside `:where(...)` per CSS Selectors / Scoping specs.
-        out.push_str(trimmed);
+    wrap_prefix_in_where(prefix, has_descendant_space, suffix, out);
+
+    let lowered = &out[start_len..];
+    let spec = compute_specificity(lowered);
+    if spec.ids != 0 || spec.classes != 0 {
+        out.truncate(start_len);
+        return Err(unsupported_selector(layer, trimmed));
+    }
+    Ok(())
+}
+
+fn wrap_prefix_in_where(prefix: &str, has_descendant_space: bool, suffix: &str, out: &mut String) {
+    if prefix.is_empty() {
+        out.push_str(suffix);
         return;
     }
     if prefix
         .as_bytes()
         .last()
         .is_some_and(|b| matches!(b, b'>' | b'+' | b'~'))
+        || has_descendant_space
     {
-        // Trailing combinator before a pseudo-element (`a > ::before`):
-        // preserve combinator semantics via explicit universal target.
-        out.push_str(":where(");
-        out.push_str(prefix);
-        out.push_str(" *)");
-        out.push_str(suffix);
-        return;
-    }
-    if has_descendant_space {
-        // `div ::before` means `div *::before`, NOT `div::before`.
+        // Preserve combinator semantics before a pseudo-element
+        // (`div ::before` -> `:where(div *)::before`, `a > ::after` -> `:where(a > *)::after`).
         out.push_str(":where(");
         out.push_str(prefix);
         out.push_str(" *)");
@@ -369,6 +409,265 @@ pub(super) fn wrap_selector_in_where(selector: &str, out: &mut String) {
     out.push_str(prefix);
     out.push(')');
     out.push_str(suffix);
+}
+
+fn lower_host_selector(
+    selector: &str,
+    layer: &str,
+    out: &mut String,
+) -> Result<(), super::LayerLowerError> {
+    let bytes = selector.as_bytes();
+    if bytes.first() != Some(&b':') {
+        return Err(unsupported_selector(layer, selector));
+    }
+    let Some(pseudo) = pseudo_name(selector, 0) else {
+        return Err(unsupported_selector(layer, selector));
+    };
+    let raw_name = &selector[pseudo.name.clone()];
+    let is_host = !pseudo.is_element && css_identifier_eq(raw_name, "host");
+    let is_host_context = !pseudo.is_element && css_identifier_eq(raw_name, "host-context");
+    if !is_host && !is_host_context {
+        return Err(unsupported_selector(layer, selector));
+    }
+
+    let mut after = pseudo.name.end;
+    if bytes.get(after) == Some(&b'(') {
+        let end = skip_parens(selector, after);
+        if end <= after + 1 || bytes.get(end - 1) != Some(&b')') {
+            return Err(unsupported_selector(layer, selector));
+        }
+        let arg = selector[after + 1..end - 1].trim();
+        if arg.is_empty()
+            || contains_any_host_pseudo(arg)
+            || contains_any_slotted_pseudo(arg)
+            || find_top_level_pseudo_element(arg).is_some()
+        {
+            return Err(unsupported_selector(layer, selector));
+        }
+        out.push(':');
+        out.push_str(raw_name);
+        out.push('(');
+        if arg == "*" || is_already_single_where(arg) {
+            out.push_str(arg);
+        } else {
+            out.push_str(":where(");
+            out.push_str(arg);
+            out.push(')');
+        }
+        out.push(')');
+        after = end;
+    } else if is_host_context {
+        return Err(unsupported_selector(layer, selector));
+    } else {
+        out.push(':');
+        out.push_str(raw_name);
+    }
+
+    let rest = &selector[after..];
+    if rest.is_empty() {
+        return Ok(());
+    }
+    // Only an immediately attached pseudo-element tail (e.g. `:host(.dark)::before`)
+    // preserves the host target without descending into the shadow tree.
+    if !is_pure_pseudo_element_tail(rest) {
+        return Err(unsupported_selector(layer, selector));
+    }
+    out.push_str(rest);
+    Ok(())
+}
+
+fn lower_slotted_selector(
+    selector: &str,
+    slotted_pos: usize,
+    layer: &str,
+    out: &mut String,
+) -> Result<(), super::LayerLowerError> {
+    let bytes = selector.as_bytes();
+    let raw_prefix = &selector[..slotted_pos];
+    let has_space = raw_prefix
+        .as_bytes()
+        .last()
+        .is_some_and(u8::is_ascii_whitespace);
+    let prefix = raw_prefix.trim_end();
+    if !prefix.is_empty() && find_top_level_pseudo_element(prefix).is_some() {
+        return Err(unsupported_selector(layer, selector));
+    }
+
+    let Some(pseudo) = pseudo_name(selector, slotted_pos) else {
+        return Err(unsupported_selector(layer, selector));
+    };
+    let paren_start = pseudo.name.end;
+    if bytes.get(paren_start) != Some(&b'(') {
+        return Err(unsupported_selector(layer, selector));
+    }
+    let paren_end = skip_parens(selector, paren_start);
+    if paren_end <= paren_start + 1 || bytes.get(paren_end - 1) != Some(&b')') {
+        return Err(unsupported_selector(layer, selector));
+    }
+    let arg = selector[paren_start + 1..paren_end - 1].trim();
+    if arg.is_empty()
+        || contains_any_host_pseudo(arg)
+        || contains_any_slotted_pseudo(arg)
+        || find_top_level_pseudo_element(arg).is_some()
+    {
+        return Err(unsupported_selector(layer, selector));
+    }
+    let tail = &selector[paren_end..];
+    if !tail.is_empty() && !is_pure_pseudo_element_tail(tail) {
+        return Err(unsupported_selector(layer, selector));
+    }
+
+    if !prefix.is_empty() {
+        wrap_prefix_in_where(prefix, has_space, "", out);
+    }
+    out.push_str("::");
+    out.push_str(&selector[pseudo.name]);
+    out.push('(');
+    if arg == "*" || is_already_single_where(arg) {
+        out.push_str(arg);
+    } else {
+        out.push_str(":where(");
+        out.push_str(arg);
+        out.push(')');
+    }
+    out.push(')');
+    out.push_str(tail);
+    Ok(())
+}
+
+fn is_pure_pseudo_element_tail(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    if bytes.first() != Some(&b':')
+        || contains_any_host_pseudo(tail)
+        || contains_any_slotted_pseudo(tail)
+    {
+        return false;
+    }
+    let Some(pseudo) = pseudo_name(tail, 0) else {
+        return false;
+    };
+    let raw = &tail[pseudo.name.clone()];
+    let has_paren = bytes.get(pseudo.name.end) == Some(&b'(');
+    if !(pseudo.is_element || (!has_paren && is_legacy_pseudo_element_name(raw))) {
+        return false;
+    }
+    let end = if has_paren {
+        skip_parens(tail, pseudo.name.end)
+    } else {
+        pseudo.name.end
+    };
+    end == bytes.len()
+}
+
+fn find_top_level_slotted(selector: &str) -> Option<usize> {
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = quoted_end(selector, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment_end(selector, i),
+            b'\\' => i = css_escape_end(bytes, i, bytes.len()),
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            b':' if paren_depth == 0 && bracket_depth == 0 => {
+                if let Some(pseudo) = pseudo_name(selector, i) {
+                    if pseudo.is_element
+                        && css_identifier_eq(&selector[pseudo.name.clone()], "slotted")
+                        && bytes.get(pseudo.name.end) == Some(&b'(')
+                    {
+                        return Some(i);
+                    }
+                    i = pseudo.name.end;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i = next_char_boundary(selector, i),
+        }
+    }
+    None
+}
+
+fn contains_any_host_pseudo(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = quoted_end(selector, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment_end(selector, i),
+            b'\\' => i = css_escape_end(bytes, i, bytes.len()),
+            b'[' => i = skip_bracketed(selector, i),
+            b':' => {
+                if let Some(pseudo) = pseudo_name(selector, i) {
+                    let raw = &selector[pseudo.name.clone()];
+                    if !pseudo.is_element
+                        && (css_identifier_eq(raw, "host")
+                            || css_identifier_eq(raw, "host-context"))
+                    {
+                        return true;
+                    }
+                    i = pseudo.name.end;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i = next_char_boundary(selector, i),
+        }
+    }
+    false
+}
+
+fn contains_any_slotted_pseudo(selector: &str) -> bool {
+    let bytes = selector.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = quoted_end(selector, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment_end(selector, i),
+            b'\\' => i = css_escape_end(bytes, i, bytes.len()),
+            b'[' => i = skip_bracketed(selector, i),
+            b':' => {
+                if let Some(pseudo) = pseudo_name(selector, i) {
+                    if pseudo.is_element
+                        && css_identifier_eq(&selector[pseudo.name.clone()], "slotted")
+                    {
+                        return true;
+                    }
+                    i = pseudo.name.end;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i = next_char_boundary(selector, i),
+        }
+    }
+    false
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_selector(layer: &str, selector: &str) -> super::LayerLowerError {
+    super::LayerLowerError::UnsupportedSelectorInLayer {
+        layer: layer.to_string(),
+        selector: selector.to_string(),
+    }
 }
 
 fn find_top_level_pseudo_element(selector: &str) -> Option<usize> {
@@ -414,53 +713,6 @@ fn find_top_level_pseudo_element(selector: &str) -> Option<usize> {
         }
     }
     None
-}
-
-fn contains_top_level_host_pseudo(selector: &str) -> bool {
-    let bytes = selector.as_bytes();
-    let mut i = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' | b'\'' => i = quoted_end(selector, i),
-            b'/' if bytes.get(i + 1) == Some(&b'*') => i = block_comment_end(selector, i),
-            b'\\' => i = css_escape_end(bytes, i, bytes.len()),
-            b'(' => {
-                paren_depth += 1;
-                i += 1;
-            }
-            b')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-            }
-            b'[' => {
-                bracket_depth += 1;
-                i += 1;
-            }
-            b']' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                i += 1;
-            }
-            b':' if paren_depth == 0 && bracket_depth == 0 => {
-                if let Some(pseudo) = pseudo_name(selector, i) {
-                    let raw = &selector[pseudo.name.clone()];
-                    if !pseudo.is_element
-                        && (css_identifier_eq(raw, "host")
-                            || css_identifier_eq(raw, "host-context"))
-                    {
-                        return true;
-                    }
-                    i = pseudo.name.end;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i = next_char_boundary(selector, i),
-        }
-    }
-    false
 }
 
 fn is_already_single_where(selector: &str) -> bool {
