@@ -1998,7 +1998,7 @@ mod tests {
             .map(|i| serde_json::json!({ "id": i, "label": format!("Item {i}") }))
             .collect();
         let state = serde_json::json!({ "items": items });
-        let opts = RenderOptions::new("index.html", "/").with_nonce("n-ssr");
+        let opts = RenderOptions::new("index.html", "/");
 
         let default_html = render_html(&make_proto(None), &state, &opts);
         let capped_html = render_html(&make_proto(Some(16)), &state, &opts);
