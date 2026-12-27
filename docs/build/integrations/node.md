@@ -1122,7 +1122,7 @@ Import this type from `@microsoft/webui/build.js`.
 | `dom` | `"shadow" \| "light"` | `"shadow"` | Fallback for unwrapped components; Light builds retain authored Shadow islands |
 | `cssBundle` | `boolean \| CssBundleOptions` | `false` | Merge component stylesheets into shared chunks, or configure declarative `{ tiers, pruneStandalone }`. Superseded standalone Link CSS files are pruned by default (`pruneStandalone: true`). Composes with `css`; rejected with `css: "module"` |
 | `cssOrder` | `"pre-order" \| "post-order"` | `"pre-order"` | Light-DOM style closure cascade order (`"post-order"` emits shared leaves/primitives before enclosing components) |
-| `lowerCascadeLayers` | `string[]` | `[]` | Opt-in build-time CSS `@layer` lowering order (lowest to highest priority). Sorts layered rules by layer and specificity and lowers selectors via `:where(...)` so zero `@layer` blocks ship to the browser |
+| `lowerCascadeLayers` | `string[]` | `[]` | Opt-in build-time CSS `@layer` lowering order (lowest to highest priority). Sorts layered rules by layer and specificity and lowers selectors via `:where(...)` so zero `@layer` blocks ship to the browser. See constraints below |
 | `plugin` | `string` | - | Parser plugin name (see [Plugins](/reference/plugins/) for the available identifiers) |
 | `components` | `string[]` | - | External component sources |
 | `componentAssetRoots` | `string[]` | - | Root component tags emitted as static `.webui.js` ESM assets |
@@ -1144,6 +1144,20 @@ Unwrapped components default to generated open Shadow roots. Set `dom: "light"`
 to make them global Light DOM; authored sole open Shadow roots remain Shadow.
 Light CSS uses ordinary selectors, and `:host`, `:host-context`, and
 `::slotted` fail with `unsupported-light-css`.
+
+When `lowerCascadeLayers` is non-empty, builds fail explicitly instead of
+silently altering CSS Cascade Level 5 precedence when:
+
+- Lowered `@layer` rules span more than one emitted stylesheet in the same CSS
+  tree (the Document Light-DOM tree or an isolated `ShadowRoot`), or can load
+  after an unlayered stylesheet during SSR, client route navigation, or lazy
+  activation (in practice, bundle all layered components for a tree into one
+  first-loaded `cssBundle` tier or chunk).
+- A layered selector retains residual specificity that cannot be reduced to its
+  target floor (for example `:host .title`, `:host:hover`, or `::part(x):hover`).
+- A lowered layer contains `!important`, `revert-layer`, nested style rules, an
+  anonymous `@layer { ... }`, `@import ... layer(...)`, or an undeclared or
+  conflicting `@layer` declaration.
 
 ```js
 import { build } from '@microsoft/webui/build.js';

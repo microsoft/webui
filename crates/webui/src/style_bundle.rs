@@ -229,14 +229,15 @@ pub(crate) fn bundle_style_chunks(
 
 /// Verify that lowered `@layer` rules within each CSS tree (the Document
 /// Light-DOM tree and each isolated ShadowRoot) live in at most one emitted
-/// stylesheet installed first in that tree.
+/// stylesheet that is guaranteed to install first in that tree across initial
+/// SSR, client route navigation, and lazy-region activation.
 ///
 /// Lowered layered selectors all share the `:where(...)` specificity floor, so
 /// layer rank and intra-layer specificity are encoded by emission order within
 /// a stylesheet. Splitting layered rules across multiple stylesheets in the
-/// same CSS tree — or loading an unlayered stylesheet ahead of a lowered-layer
-/// stylesheet — would let later-linked files override higher layers or
-/// higher-specificity rules.
+/// same CSS tree — or allowing an unlayered stylesheet to load ahead of a
+/// lowered-layer stylesheet on any navigation or lazy activation path — would
+/// let later-installed rules invert layer or specificity precedence.
 pub(crate) fn validate_lowered_layer_scope(
     protocol: &WebUIProtocol,
     entry: &str,
@@ -247,88 +248,265 @@ pub(crate) fn validate_lowered_layer_scope(
     }
     let chunk_index = protocol.style_chunk_index();
     let roots = collect_roots(protocol, entry);
+    let trees = collect_css_tree_closures(protocol, entry, &roots);
 
-    let mut doc_layered: Vec<&str> = Vec::new();
-    let mut doc_roots: Vec<(&str, Vec<&str>)> = Vec::new();
-    let mut entry_units: Option<Vec<&str>> = None;
+    for (tree_owner, closures) in trees {
+        let tree_label = if tree_owner == entry {
+            "Document Light-DOM CSS tree".to_string()
+        } else {
+            format!("ShadowRoot <{tree_owner}>")
+        };
+        validate_single_tree_layered_scope(
+            protocol,
+            &chunk_index,
+            layered_resources,
+            (tree_owner, &tree_label),
+            &closures,
+        )?;
+    }
+    Ok(())
+}
 
-    for root in roots {
-        let units = resolved_closure_unit_names(protocol, root, &chunk_index);
-        let is_shadow_tree = root != entry && protocol.component_uses_shadow_dom(root);
-        if is_shadow_tree {
-            let mut shadow_layered: Vec<&str> = units
-                .iter()
-                .copied()
-                .filter(|name| layered_resources.contains(*name))
-                .collect();
-            shadow_layered.sort_unstable();
-            shadow_layered.dedup();
-            if shadow_layered.len() > 1 {
-                return Err(cross_stylesheet_layers_error(
-                    &format!("ShadowRoot <{root}>"),
-                    &shadow_layered,
-                ));
-            }
-            if let Some(&layered) = shadow_layered.first() {
-                if let Some(&first) = units.first() {
-                    if first != layered {
-                        return Err(non_first_layered_stylesheet_error(
-                            &format!("ShadowRoot <{root}>"),
-                            layered,
-                            first,
-                        ));
-                    }
-                }
-            }
-            continue;
-        }
-
+fn validate_single_tree_layered_scope(
+    protocol: &WebUIProtocol,
+    chunk_index: &HashMap<&str, u32>,
+    layered_resources: &HashSet<String>,
+    tree: (&str, &str),
+    closures: &[&str],
+) -> Result<(), WebUIError> {
+    let (tree_owner, tree_label) = tree;
+    let mut closure_units: Vec<(&str, Vec<&str>)> = Vec::with_capacity(closures.len());
+    let mut tree_layered: Vec<&str> = Vec::new();
+    for &root in closures {
+        let units = resolved_closure_unit_names(protocol, root, chunk_index);
         for &unit in &units {
             if layered_resources.contains(unit) {
-                doc_layered.push(unit);
+                tree_layered.push(unit);
             }
         }
-        if root == entry {
-            entry_units = Some(units.clone());
-        }
-        doc_roots.push((root, units));
+        closure_units.push((root, units));
     }
+    tree_layered.sort_unstable();
+    tree_layered.dedup();
+    if tree_layered.is_empty() {
+        return Ok(());
+    }
+    if tree_layered.len() > 1 {
+        return Err(cross_stylesheet_layers_error(tree_label, &tree_layered));
+    }
+    let layered = tree_layered[0];
 
-    doc_layered.sort_unstable();
-    doc_layered.dedup();
-    if doc_layered.len() > 1 {
-        return Err(cross_stylesheet_layers_error(
-            "Document Light-DOM CSS tree",
-            &doc_layered,
-        ));
-    }
-    if let Some(&layered) = doc_layered.first() {
-        if let Some(entry_list) = entry_units.as_deref() {
-            if let Some(&first) = entry_list.first() {
-                if first != layered {
-                    return Err(non_first_layered_stylesheet_error(
-                        "Document Light-DOM CSS tree",
-                        layered,
-                        first,
-                    ));
-                }
-            }
+    let root_installs_layered_first = closure_units
+        .iter()
+        .find(|(root_name, _)| *root_name == tree_owner)
+        .is_some_and(|(_, units)| units.first() == Some(&layered));
+
+    for (root_name, units) in &closure_units {
+        let Some(&first) = units.first() else {
+            continue;
+        };
+        if first == layered {
+            continue;
         }
-        for (root, units) in &doc_roots {
-            if units.contains(&layered) {
-                if let Some(&first) = units.first() {
-                    if first != layered {
-                        return Err(non_first_layered_stylesheet_error(
-                            &format!("Light-DOM closure `{root}`"),
-                            layered,
-                            first,
-                        ));
-                    }
-                }
-            }
+        // The tree owner itself must never install an unlayered sheet ahead of
+        // `layered`. When the tree owner installs `layered` first, descendant
+        // route/lazy closures run after `layered` is already mounted unless
+        // they themselves list an unlayered sheet before `layered`. When the
+        // tree owner is empty, every non-empty closure in the tree must start
+        // with `layered` so client navigation (A -> B) cannot append `layered`
+        // after an unlayered sheet.
+        if *root_name == tree_owner || !root_installs_layered_first || units.contains(&layered) {
+            return Err(non_first_layered_stylesheet_error(
+                &format!("{tree_label} (closure `{root_name}`)"),
+                layered,
+                first,
+            ));
         }
     }
     Ok(())
+}
+
+struct TreeWalkState<'a> {
+    trees: BTreeMap<&'a str, Vec<&'a str>>,
+    assigned: HashSet<&'a str>,
+    work: Vec<(&'a str, &'a str)>,
+}
+
+/// Partition every CSS closure root into its containing CSS tree owner
+/// (`entry` for the Document tree, or a Shadow component tag for its isolated
+/// `ShadowRoot`), preserving the tree owner itself as the first entry.
+fn collect_css_tree_closures<'a>(
+    protocol: &'a WebUIProtocol,
+    entry: &'a str,
+    roots: &[&'a str],
+) -> BTreeMap<&'a str, Vec<&'a str>> {
+    let mut owners: Vec<&'a str> = Vec::new();
+    if protocol.style_closures.contains_key(entry) {
+        owners.push(entry);
+    }
+    for &root in roots {
+        if root != entry && protocol.component_uses_shadow_dom(root) {
+            owners.push(root);
+        }
+    }
+
+    let mut state = TreeWalkState {
+        trees: BTreeMap::new(),
+        assigned: owners.iter().copied().collect(),
+        work: Vec::new(),
+    };
+    for &owner in &owners {
+        state.trees.entry(owner).or_default().push(owner);
+    }
+
+    for &owner in &owners {
+        collect_tree_descendant_closures(protocol, owner, &mut state);
+    }
+
+    // Any closure root not reachable from `entry` or a Shadow component
+    // defaults to the Document tree so no root is ever skipped.
+    let fallback_tree = state.trees.entry(entry).or_default();
+    for &root in roots {
+        if !state.assigned.contains(root) {
+            fallback_tree.push(root);
+        }
+    }
+
+    for (owner, closures) in &mut state.trees {
+        closures.sort_unstable();
+        closures.dedup();
+        if let Some(pos) = closures.iter().position(|root| root == owner) {
+            closures[..=pos].rotate_right(1);
+        }
+    }
+    state.trees
+}
+
+fn collect_tree_descendant_closures<'a>(
+    protocol: &'a WebUIProtocol,
+    owner: &'a str,
+    state: &mut TreeWalkState<'a>,
+) {
+    state.work.clear();
+    state.work.push((owner, owner));
+    let mut visited: HashSet<(&'a str, &'a str)> = HashSet::new();
+
+    while let Some((tree, frag_id)) = state.work.pop() {
+        if !visited.insert((tree, frag_id)) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(frag_id) else {
+            continue;
+        };
+        for fragment in &list.fragments {
+            match fragment.fragment.as_ref() {
+                Some(web_ui_fragment::Fragment::Component(comp)) => {
+                    let tag = comp.fragment_id.as_str();
+                    if !protocol.component_uses_shadow_dom(tag) {
+                        state.work.push((tree, tag));
+                    }
+                }
+                Some(web_ui_fragment::Fragment::ForLoop(for_loop)) => {
+                    state.work.push((tree, for_loop.fragment_id.as_str()));
+                }
+                Some(web_ui_fragment::Fragment::IfCond(if_cond)) => {
+                    let body = if_cond.fragment_id.as_str();
+                    if if_cond.lazy && protocol.style_closures.contains_key(body) {
+                        state.trees.entry(tree).or_default().push(body);
+                        state.assigned.insert(body);
+                    }
+                    state.work.push((tree, body));
+                }
+                Some(web_ui_fragment::Fragment::Attribute(attr)) if !attr.template.is_empty() => {
+                    state.work.push((tree, attr.template.as_str()));
+                }
+                Some(web_ui_fragment::Fragment::Route(route)) => {
+                    enqueue_route_tree_closures(protocol, tree, route, state);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn enqueue_route_tree_closures<'a>(
+    protocol: &'a WebUIProtocol,
+    initial_tree: &'a str,
+    root_route: &'a webui_protocol::WebUIFragmentRoute,
+    state: &mut TreeWalkState<'a>,
+) {
+    let mut routes = vec![(initial_tree, root_route)];
+    while let Some((tree, route)) = routes.pop() {
+        for candidate in [
+            route.fragment_id.as_str(),
+            route.pending_component.as_str(),
+            route.error_component.as_str(),
+        ] {
+            if candidate.is_empty()
+                || !protocol.style_closures.contains_key(candidate)
+                || protocol.component_uses_shadow_dom(candidate)
+            {
+                continue;
+            }
+            state.trees.entry(tree).or_default().push(candidate);
+            state.assigned.insert(candidate);
+            state.work.push((tree, candidate));
+        }
+        if !route.children.is_empty() {
+            let child_tree = if route.fragment_id.is_empty() {
+                tree
+            } else {
+                find_outlet_tree(protocol, route.fragment_id.as_str(), tree)
+            };
+            for child in &route.children {
+                routes.push((child_tree, child));
+            }
+        }
+    }
+}
+
+fn find_outlet_tree<'a>(
+    protocol: &'a WebUIProtocol,
+    fragment_id: &'a str,
+    enclosing_tree: &'a str,
+) -> &'a str {
+    let start_tree = if protocol.component_uses_shadow_dom(fragment_id) {
+        fragment_id
+    } else {
+        enclosing_tree
+    };
+    let mut work = vec![(start_tree, fragment_id)];
+    let mut visited = HashSet::new();
+    while let Some((tree, id)) = work.pop() {
+        if !visited.insert((tree, id)) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(id) else {
+            continue;
+        };
+        for fragment in &list.fragments {
+            match fragment.fragment.as_ref() {
+                Some(web_ui_fragment::Fragment::Outlet(_)) => return tree,
+                Some(web_ui_fragment::Fragment::Component(comp)) => {
+                    let tag = comp.fragment_id.as_str();
+                    let next_tree = if protocol.component_uses_shadow_dom(tag) {
+                        tag
+                    } else {
+                        tree
+                    };
+                    work.push((next_tree, tag));
+                }
+                Some(web_ui_fragment::Fragment::ForLoop(for_loop)) => {
+                    work.push((tree, for_loop.fragment_id.as_str()));
+                }
+                Some(web_ui_fragment::Fragment::IfCond(if_cond)) => {
+                    work.push((tree, if_cond.fragment_id.as_str()));
+                }
+                _ => {}
+            }
+        }
+    }
+    start_tree
 }
 
 fn resolved_closure_unit_names<'a>(
@@ -1933,5 +2111,110 @@ mod tests {
             err.to_string().contains("_tier-home") && err.to_string().contains("_tier-shell"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn rejects_empty_entry_with_unlayered_route_and_layered_route() {
+        // Trigger: empty entry, Route A has only unlayered `[route-a-card]`,
+        // Route B has layered `[layered-atom]`. Client navigation A -> B would
+        // append `layered-atom` after `route-a-card`, inverting precedence.
+        let mut protocol = protocol_with(
+            &[
+                ("index.html", &[]),
+                ("route-a", &["route-a-card"]),
+                ("route-b", &["layered-atom"]),
+            ],
+            CssStrategy::Link,
+        );
+        protocol.components.get_mut("route-a-card").unwrap().css =
+            "* { box-sizing: border-box; }".to_string();
+        protocol.components.get_mut("layered-atom").unwrap().css =
+            "@layer reset { * { box-sizing: content-box; } }".to_string();
+
+        let layered = HashSet::from(["layered-atom".to_string()]);
+        let err = validate_lowered_layer_scope(&protocol, "index.html", &layered)
+            .expect_err("empty entry + unlayered route A + layered route B must fail");
+        assert!(
+            err.to_string().contains("route-a") && err.to_string().contains("layered-atom"),
+            "{err}"
+        );
+
+        // When every non-empty route starts with the layered unit, navigation
+        // in either direction (A -> B or B -> A) keeps `layered-atom` first.
+        protocol
+            .style_closures
+            .get_mut("route-a")
+            .unwrap()
+            .component_tags = vec!["layered-atom".to_string(), "route-a-card".to_string()];
+        validate_lowered_layer_scope(&protocol, "index.html", &layered)
+            .expect("empty entry passes when every non-empty route starts with layered unit");
+    }
+
+    #[test]
+    fn maps_lazy_roots_inside_shadow_dom_to_their_shadow_tree() {
+        let mut protocol = WebUIProtocol::new(HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![
+                        WebUIFragment::component("doc-shell"),
+                        WebUIFragment::component("shadow-host"),
+                    ],
+                    contains_boundary: false,
+                },
+            ),
+            ("doc-shell".to_string(), FragmentList::default()),
+            (
+                "shadow-host".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::lazy_if(
+                        webui_protocol::ConditionExpr::identifier("open"),
+                        "shadow-host::lazy:@0",
+                    )],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "shadow-host::lazy:@0".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::component("shadow-lazy-body")],
+                    contains_boundary: false,
+                },
+            ),
+            ("shadow-lazy-body".to_string(), FragmentList::default()),
+        ]));
+        protocol.set_css_strategy(CssStrategy::Link);
+        for (tag, is_shadow) in [
+            ("doc-shell", false),
+            ("shadow-host", true),
+            ("shadow-lazy-body", false),
+        ] {
+            protocol.components.insert(
+                tag.to_string(),
+                ComponentData {
+                    uses_shadow_dom: is_shadow,
+                    css_href: format!("{tag}.css"),
+                    ..Default::default()
+                },
+            );
+        }
+        protocol.populate_style_closures(&["index.html"]);
+
+        // Case 1: `shadow-host` is unlayered, its lazy child is layered ->
+        // must fail inside `ShadowRoot <shadow-host>`, not Document.
+        let lazy_layered = HashSet::from(["shadow-lazy-body".to_string()]);
+        let err = validate_lowered_layer_scope(&protocol, "index.html", &lazy_layered)
+            .expect_err("layered lazy child inside unlayered ShadowRoot must fail");
+        assert!(
+            err.to_string().contains("ShadowRoot <shadow-host>")
+                && err.to_string().contains("shadow-lazy-body"),
+            "{err}"
+        );
+
+        // Case 2: `shadow-host` is layered, its lazy child is unlayered, and
+        // `index.html` has unlayered `doc-shell` -> valid (isolated trees).
+        let host_layered = HashSet::from(["shadow-host".to_string()]);
+        validate_lowered_layer_scope(&protocol, "index.html", &host_layered)
+            .expect("layered ShadowRoot with unlayered lazy child and unlayered Document is valid");
     }
 }

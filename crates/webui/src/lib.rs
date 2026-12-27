@@ -4929,6 +4929,41 @@ mod tests {
     }
 
     #[test]
+    fn lower_cascade_layers_rejects_empty_entry_route_navigation_inversion() {
+        // Entry has no styled components; `/a` loads only unlayered styles and
+        // `/b` introduces lowered `@layer` rules. Client navigation `/a` -> `/b`
+        // would append `/b`'s `:where(...)` sheet after `/a`'s unlayered sheet.
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    r#"<route path="/a" component="route-a"></route>"#,
+                    r#"<route path="/b" component="route-b"></route>"#,
+                    "</body></html>",
+                ),
+            ),
+            ("route-a.html", "<div>a</div>"),
+            ("route-a.css", "* { box-sizing: border-box; }"),
+            ("route-b.html", "<div>b</div>"),
+            (
+                "route-b.css",
+                "@layer reset { * { box-sizing: content-box; } }",
+            ),
+        ]);
+
+        let mut opts = light_options(app.path());
+        opts.css = CssStrategy::Link;
+        opts.lower_cascade_layers = vec!["reset".to_string()];
+        let err =
+            build(opts).expect_err("empty entry with unlayered /a and layered /b must fail build");
+        assert!(
+            err.to_string().contains("route-a") && err.to_string().contains("route-b"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn declarative_tiers_prune_standalone_emit_manifest_and_dedup_partial_inventory() {
         let app = create_app_dir(&[
             (

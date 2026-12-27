@@ -68,11 +68,13 @@ Light-DOM `<link>` stylesheets never trigger runtime cascade-layer invalidations
 3. Emits unlayered rules intact after all lowered layers and coalesces adjacent
    identical conditional wrappers (`@media`, `@supports`, `@container`, …).
 4. Enforces single-stylesheet layer scope per CSS tree: within the Document
-   Light-DOM tree and within each isolated ShadowRoot, lowered `@layer` rules
-   may occupy at most one emitted stylesheet installed first in that tree; if
-   layered rules span multiple emitted stylesheets or follow an unlayered
-   stylesheet, the build fails explicitly so cross-file link order can never
-   invert layer or specificity precedence.
+   Light-DOM tree and within each isolated ShadowRoot (including route and
+   `<if lazy>` closures mapped to their containing tree), lowered `@layer`
+   rules may occupy at most one emitted stylesheet guaranteed to install first
+   across initial SSR, client route navigation, and lazy activation; if layered
+   rules span multiple emitted stylesheets or can load after an unlayered
+   stylesheet, the build fails explicitly so cross-file installation order can
+   never invert layer or specificity precedence.
 5. Fails explicitly (`LayerLowerError`) on constructs that cannot be lowered
    without altering CSS Cascade Level 5 semantics: `!important` inside a lowered
    layer, `revert-layer`, anonymous `@layer { ... }`, `@import ... layer(...)`,
