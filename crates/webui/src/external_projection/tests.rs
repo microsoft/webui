@@ -307,7 +307,7 @@ fn rejects_redirected_symlink_paths() -> Result<(), Box<dyn std::error::Error>> 
     let (temp, mut base) = fixture()?;
     let outside = tempfile::tempdir()?;
     let link_dir = temp.path().join("linked");
-    if symlink_dir(outside.path(), &link_dir).is_err() {
+    if link_dir_or_junction(outside.path(), &link_dir).is_err() {
         return Ok(());
     }
     base["manifestPath"] = json!("linked/proof.json");
@@ -315,13 +315,420 @@ fn rejects_redirected_symlink_paths() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
-fn symlink_dir(target: &Path, link: &Path) -> std::io::Result<()> {
+#[test]
+fn accepts_symlinked_node_modules_root_and_pnpm_virtual_store(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = tempfile::tempdir()?;
+    let project = workspace.path().join("worktree");
+    let shared_nm = workspace.path().join("shared").join("node_modules");
+    fs::create_dir_all(project.join("dist"))?;
+    fs::create_dir_all(shared_nm.join("plain-pkg"))?;
+    fs::create_dir_all(shared_nm.join(".pnpm/@acme+card@1.0.0/node_modules/@acme/card/dist"))?;
+    fs::create_dir_all(shared_nm.join("@acme"))?;
+
+    let plain_src = "export const version = 1;";
+    let card_src = "import { WebUIElement, observable } from '@microsoft/webui-framework';
+export class Card extends WebUIElement { @observable title = ''; }
+Card.define('acme-card');";
+    let entry_src = "import 'plain-pkg'; import '@acme/card';";
+
+    fs::write(shared_nm.join("plain-pkg/index.js"), plain_src)?;
+    fs::write(
+        shared_nm.join(".pnpm/@acme+card@1.0.0/node_modules/@acme/card/dist/card.js"),
+        card_src,
+    )?;
+    fs::write(project.join("entry.ts"), entry_src)?;
+    fs::write(project.join("dist/index.js"), BUNDLE_SOURCE)?;
+
+    link_dir_or_junction(&shared_nm, &project.join("node_modules"))?;
+    link_dir_or_junction(
+        &shared_nm.join(".pnpm/@acme+card@1.0.0/node_modules/@acme/card"),
+        &shared_nm.join("@acme/card"),
+    )?;
+
+    let input = json!({
+        "schema": "webui.projection-input/v1",
+        "project": project,
+        "manifestPath": "dist/proof.json",
+        "adapter": { "name": "fixture", "bundler": "fixture@1.0.0" },
+        "entries": ["entry.ts"],
+        "modules": [
+            {
+                "id": "entry.ts",
+                "hash": sha256_bytes(entry_src.as_bytes()),
+                "imports": [
+                    { "specifier": "plain-pkg", "resolved": "node_modules/plain-pkg/index.js" },
+                    { "specifier": "@acme/card", "resolved": "node_modules/@acme/card/dist/card.js" }
+                ]
+            },
+            {
+                "id": "node_modules/plain-pkg/index.js",
+                "hash": sha256_bytes(plain_src.as_bytes()),
+                "packageName": "plain-pkg"
+            },
+            {
+                "id": "node_modules/@acme/card/dist/card.js",
+                "hash": sha256_bytes(card_src.as_bytes()),
+                "packageName": "@acme/card",
+                "imports": [{
+                    "specifier": FRAMEWORK,
+                    "external": true,
+                    "packageName": FRAMEWORK
+                }]
+            }
+        ],
+        "outputs": [{
+            "path": "dist/index.js",
+            "hash": sha256_bytes(BUNDLE_SOURCE.as_bytes()),
+            "modules": [
+                "entry.ts",
+                "node_modules/plain-pkg/index.js",
+                "node_modules/@acme/card/dist/card.js"
+            ]
+        }]
+    });
+
+    let proof = compile_projection(&input.to_string())?;
+    let surface = proof
+        .manifest
+        .components
+        .get("acme-card")
+        .ok_or("expected acme-card component from symlinked node_modules")?;
+    assert_eq!(surface.module, "node_modules/@acme/card/dist/card.js");
+    assert_eq!(surface.hydration_keys, ["title"]);
+
+    // Round-trip the produced manifest through the build consumer (inline + disk + revalidation).
+    let manifest_json = serde_json::to_string(&proof.manifest)?;
+    let inline_loaded =
+        crate::projection::load_and_merge_preloaded(&[crate::ProjectionManifestSource::Inline {
+            manifest_path: proof.manifest_path.clone(),
+            json: manifest_json.clone(),
+        }])?
+        .ok_or("expected inline loaded projection")?;
+    inline_loaded.revalidate_artifacts()?;
+    assert!(inline_loaded.snapshot.components.contains_key("acme-card"));
+
+    fs::write(&proof.manifest_path, &manifest_json)?;
+    let disk_loaded =
+        crate::projection::load_and_merge_preloaded(&[crate::ProjectionManifestSource::Path(
+            proof.manifest_path.clone(),
+        )])?
+        .ok_or("expected disk loaded projection")?;
+    disk_loaded.revalidate_artifacts()?;
+    assert_eq!(
+        disk_loaded.snapshot.components["acme-card"].hydration_keys,
+        ["title"]
+    );
+    fs::remove_file(&proof.manifest_path)?;
+
+    // Consumer must still reject symlinked node_modules outputs escaping the project root.
+    fs::write(shared_nm.join("out.js"), BUNDLE_SOURCE)?;
+    let mut bad_output_manifest = proof.manifest.clone();
+    bad_output_manifest.outputs.insert(
+        "node_modules/out.js".into(),
+        sha256_bytes(BUNDLE_SOURCE.as_bytes()),
+    );
+    bad_output_manifest.build_id = bad_output_manifest.compute_build_id();
+    let bad_output_err =
+        crate::projection::load_and_merge_preloaded(&[crate::ProjectionManifestSource::Inline {
+            manifest_path: proof.manifest_path.clone(),
+            json: serde_json::to_string(&bad_output_manifest)?,
+        }])
+        .expect_err("consumer must reject out-of-project symlinked node_modules output");
+    assert!(
+        bad_output_err.to_string().contains("PROJ-S003"),
+        "expected PROJ-S003, got {bad_output_err}"
+    );
+
+    // Producer must also reject symlinked outputs and manifests.
+    let mut symlinked_output = input.clone();
+    symlinked_output["outputs"][0]["path"] = json!("node_modules/out.js");
+    assert_err_code(&symlinked_output, "PROJ-E001");
+
+    let mut symlinked_manifest = input;
+    symlinked_manifest["manifestPath"] = json!("node_modules/proof.json");
+    assert_err_code(&symlinked_manifest, "PROJ-E001");
+    Ok(())
+}
+
+#[test]
+fn accepts_workspace_and_ancestor_node_modules_package_symlinks(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let monorepo = tempfile::tempdir()?;
+    let root = monorepo.path();
+    let app = root.join("apps/web");
+    let local_pkg = app.join("packages/shared-ui");
+    let ancestor_pkg = root.join("node_modules/.pnpm/dep@1.0.0/node_modules/dep");
+    fs::create_dir_all(app.join("dist"))?;
+    fs::create_dir_all(app.join("node_modules/@acme"))?;
+    fs::create_dir_all(&local_pkg)?;
+    fs::create_dir_all(&ancestor_pkg)?;
+
+    let local_src = "import { WebUIElement, observable } from '@microsoft/webui-framework';
+export class Badge extends WebUIElement { @observable label = ''; }
+Badge.define('acme-badge');";
+    let dep_src = "export const helper = () => 42;";
+    let entry_src = "import '@acme/shared-ui'; import 'dep';";
+
+    fs::write(local_pkg.join("index.js"), local_src)?;
+    fs::write(ancestor_pkg.join("index.js"), dep_src)?;
+    fs::write(app.join("entry.ts"), entry_src)?;
+    fs::write(app.join("dist/index.js"), BUNDLE_SOURCE)?;
+
+    let nested_pkg_dir = app.join("packages/sub-app/node_modules");
+    fs::create_dir_all(&nested_pkg_dir)?;
+    let nested_target = app.join("packages/nested-lib");
+    fs::create_dir_all(&nested_target)?;
+    let nested_src = "export const nested = true;";
+    fs::write(nested_target.join("index.js"), nested_src)?;
+
+    link_dir_or_junction(&local_pkg, &app.join("node_modules/@acme/shared-ui"))?;
+    link_dir_or_junction(&ancestor_pkg, &app.join("node_modules/dep"))?;
+    link_dir_or_junction(&nested_target, &nested_pkg_dir.join("nested-lib"))?;
+
+    let input = json!({
+        "schema": "webui.projection-input/v1",
+        "project": app,
+        "manifestPath": "dist/proof.json",
+        "adapter": { "name": "fixture", "bundler": "fixture@1.0.0" },
+        "entries": ["entry.ts"],
+        "modules": [
+            {
+                "id": "entry.ts",
+                "hash": sha256_bytes(entry_src.as_bytes()),
+                "imports": [
+                    { "specifier": "@acme/shared-ui", "resolved": "node_modules/@acme/shared-ui/index.js" },
+                    { "specifier": "dep", "resolved": "node_modules/dep/index.js" },
+                    { "specifier": "nested-lib", "resolved": "packages/sub-app/node_modules/nested-lib/index.js" }
+                ]
+            },
+            {
+                "id": "node_modules/@acme/shared-ui/index.js",
+                "hash": sha256_bytes(local_src.as_bytes()),
+                "packageName": "@acme/shared-ui",
+                "imports": [{
+                    "specifier": FRAMEWORK,
+                    "external": true,
+                    "packageName": FRAMEWORK
+                }]
+            },
+            {
+                "id": "node_modules/dep/index.js",
+                "hash": sha256_bytes(dep_src.as_bytes()),
+                "packageName": "dep"
+            },
+            {
+                "id": "packages/sub-app/node_modules/nested-lib/index.js",
+                "hash": sha256_bytes(nested_src.as_bytes()),
+                "packageName": "nested-lib"
+            }
+        ],
+        "outputs": [{
+            "path": "dist/index.js",
+            "hash": sha256_bytes(BUNDLE_SOURCE.as_bytes()),
+            "modules": [
+                "entry.ts",
+                "node_modules/@acme/shared-ui/index.js",
+                "node_modules/dep/index.js",
+                "packages/sub-app/node_modules/nested-lib/index.js"
+            ]
+        }]
+    });
+
+    let proof = compile_projection(&input.to_string())?;
+    assert!(proof.manifest.components.contains_key("acme-badge"));
+
+    // Round-trip workspace + ancestor + nested node_modules symlinks through the build consumer.
+    let manifest_json = serde_json::to_string(&proof.manifest)?;
+    fs::write(&proof.manifest_path, &manifest_json)?;
+    let loaded =
+        crate::projection::load_and_merge_preloaded(&[crate::ProjectionManifestSource::Path(
+            proof.manifest_path.clone(),
+        )])?
+        .ok_or("expected loaded projection")?;
+    loaded.revalidate_artifacts()?;
+    assert!(loaded.snapshot.components.contains_key("acme-badge"));
+    fs::remove_file(&proof.manifest_path)?;
+
+    // Aliasing the same canonical file via both its real path and workspace symlink must fail.
+    let mut aliased = input;
+    aliased["modules"]
+        .as_array_mut()
+        .ok_or("modules array")?
+        .push(json!({
+            "id": "packages/shared-ui/index.js",
+            "hash": sha256_bytes(local_src.as_bytes()),
+            "imports": [{
+                "specifier": FRAMEWORK,
+                "external": true,
+                "packageName": FRAMEWORK
+            }]
+        }));
+    assert_err_code(&aliased, "PROJ-E001");
+    Ok(())
+}
+
+#[test]
+fn rejects_adversarial_symlink_escapes_around_node_modules(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (temp, base) = fixture()?;
+    let project = temp.path();
+    let outside = tempfile::tempdir()?;
+    let secret = "export const secret = true;";
+    fs::write(outside.path().join("secret.js"), secret)?;
+    fs::create_dir_all(outside.path().join("node_modules/pkg"))?;
+    fs::write(outside.path().join("node_modules/pkg/index.js"), secret)?;
+
+    fs::create_dir_all(project.join("node_modules"))?;
+    link_dir_or_junction(outside.path(), &project.join("node_modules/escape-pkg"))?;
+    link_dir_or_junction(outside.path(), &project.join("linked"))?;
+    link_dir_or_junction(project, &project.join("node_modules/self-loop"))?;
+
+    // 1. Package symlink inside node_modules pointing outside workspace/node_modules boundary.
+    let mut outside_pkg = base.clone();
+    outside_pkg["modules"] = json!([
+        base["modules"][0].clone(),
+        {
+            "id": "node_modules/escape-pkg/secret.js",
+            "hash": sha256_bytes(secret.as_bytes())
+        }
+    ]);
+    assert_err_code(&outside_pkg, "PROJ-E001");
+
+    // 2. Non-node_modules symlink pointing outside project.
+    let mut non_nm_link = base.clone();
+    non_nm_link["modules"] = json!([
+        base["modules"][0].clone(),
+        {
+            "id": "linked/secret.js",
+            "hash": sha256_bytes(secret.as_bytes())
+        }
+    ]);
+    assert_err_code(&non_nm_link, "PROJ-E001");
+
+    // 3. Symlink BEFORE a nested `node_modules` directory.
+    let mut pre_nm_link = base.clone();
+    pre_nm_link["modules"] = json!([
+        base["modules"][0].clone(),
+        {
+            "id": "linked/node_modules/pkg/index.js",
+            "hash": sha256_bytes(secret.as_bytes())
+        }
+    ]);
+    assert_err_code(&pre_nm_link, "PROJ-E001");
+
+    // 4. Degenerate self-loop symlink `node_modules/self-loop -> project`.
+    let mut self_loop = base.clone();
+    self_loop["modules"] = json!([
+        {
+            "id": "node_modules/self-loop/counter.ts",
+            "hash": sha256_bytes(COUNTER_SOURCE.as_bytes()),
+            "imports": [{
+                "specifier": FRAMEWORK,
+                "external": true,
+                "packageName": FRAMEWORK
+            }]
+        }
+    ]);
+    self_loop["entries"] = json!(["node_modules/self-loop/counter.ts"]);
+    self_loop["outputs"][0]["modules"] = json!(["node_modules/self-loop/counter.ts"]);
+    assert_err_code(&self_loop, "PROJ-E001");
+
+    // 5. Explicit `..` traversal under `node_modules/`.
+    let mut traversal = base.clone();
+    traversal["modules"] = json!([
+        base["modules"][0].clone(),
+        {
+            "id": "node_modules/../counter.ts",
+            "hash": sha256_bytes(COUNTER_SOURCE.as_bytes())
+        }
+    ]);
+    assert_err_code(&traversal, "PROJ-E001");
+
+    // 6. File-level symlink escape inside a valid pnpm package directory.
+    let pnpm_pkg = project.join("node_modules/.pnpm/good@1.0.0/node_modules/good");
+    fs::create_dir_all(&pnpm_pkg)?;
+    link_dir_or_junction(&pnpm_pkg, &project.join("node_modules/good"))?;
+    link_dir_or_junction(outside.path(), &pnpm_pkg.join("sub"))?;
+    let mut inner_escape = base.clone();
+    inner_escape["modules"] = json!([
+        inner_escape["modules"][0].clone(),
+        {
+            "id": "node_modules/good/sub/secret.js",
+            "hash": sha256_bytes(secret.as_bytes())
+        }
+    ]);
+    assert_err_code(&inner_escape, "PROJ-E001");
+
+    // 7. Consumer rejects escaped node_modules package targets with PROJ-S003.
+    let valid_proof = compile_projection(&base.to_string())?;
+    for escaped_key in [
+        "node_modules/escape-pkg/secret.js",
+        "node_modules/good/sub/secret.js",
+        "linked/secret.js",
+    ] {
+        let mut tampered = valid_proof.manifest.clone();
+        tampered
+            .inputs
+            .insert(escaped_key.into(), sha256_bytes(secret.as_bytes()));
+        tampered.build_id = tampered.compute_build_id();
+        let err = crate::projection::load_and_merge_preloaded(&[
+            crate::ProjectionManifestSource::Inline {
+                manifest_path: valid_proof.manifest_path.clone(),
+                json: serde_json::to_string(&tampered)?,
+            },
+        ])
+        .expect_err("consumer must reject escaped symlink target");
+        assert!(
+            err.to_string().contains("PROJ-S003"),
+            "expected PROJ-S003 for {escaped_key:?}, got {err}"
+        );
+    }
+
+    // 8. Root node_modules symlink pointing to an ancestor of project must be rejected.
+    let ancestor_ws = tempfile::tempdir()?;
+    let nested_project = ancestor_ws.path().join("app");
+    fs::create_dir_all(nested_project.join("dist"))?;
+    fs::write(ancestor_ws.path().join("outside.js"), secret)?;
+    fs::write(nested_project.join("counter.ts"), COUNTER_SOURCE)?;
+    fs::write(nested_project.join("dist/index.js"), BUNDLE_SOURCE)?;
+    link_dir_or_junction(ancestor_ws.path(), &nested_project.join("node_modules"))?;
+    let mut ancestor_nm = base;
+    ancestor_nm["project"] = json!(nested_project);
+    ancestor_nm["modules"] = json!([
+        ancestor_nm["modules"][0].clone(),
+        {
+            "id": "node_modules/outside.js",
+            "hash": sha256_bytes(secret.as_bytes())
+        }
+    ]);
+    assert_err_code(&ancestor_nm, "PROJ-E001");
+    Ok(())
+}
+
+fn link_dir_or_junction(target: &Path, link: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, link)
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_dir(target, link)
+        if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+            return Ok(());
+        }
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()?
+            .status;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "could not create symlink or junction",
+            ))
+        }
     }
 }

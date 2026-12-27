@@ -4,6 +4,7 @@
 //! Build-time consumption of bundler-neutral state projection manifests.
 
 use crate::error::WebUIError;
+use crate::external_projection::NodeModulesBoundary;
 use crate::ProjectionManifestSource;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -82,11 +83,15 @@ struct PhysicalArtifactCheck {
 }
 
 impl PhysicalArtifactCheck {
-    fn verify(&self) -> Result<PathBuf, WebUIError> {
+    fn verify_with(&self, boundary: &mut NodeModulesBoundary<'_>) -> Result<PathBuf, WebUIError> {
         let joined = self.root.join(path_from_manifest_key(&self.key));
         let canonical = std::fs::canonicalize(&joined)
             .map_err(|_| missing_artifact(&self.manifest_path, self.kind, &self.key))?;
-        if !canonical.starts_with(&*self.root) {
+        let in_boundary = canonical.starts_with(&*self.root)
+            || (matches!(self.kind, ArtifactKind::Input)
+                && canonical.is_file()
+                && boundary.is_valid_node_modules_symlink(&canonical, &self.key));
+        if !in_boundary {
             return Err(path_error(&self.manifest_path, &self.key));
         }
         let actual_hash = hash_file(&canonical)
@@ -126,8 +131,13 @@ impl PreloadedProjection {
     }
 
     pub(crate) fn revalidate_artifacts(&self) -> Result<(), WebUIError> {
+        let mut boundary: Option<NodeModulesBoundary<'_>> = None;
         for check in &self.physical_checks {
-            let canonical = check.verify()?;
+            let active = match &mut boundary {
+                Some(existing) if existing.project() == &*check.root => existing,
+                slot => slot.insert(NodeModulesBoundary::new(&check.root)),
+            };
+            let canonical = check.verify_with(active)?;
             if canonical != check.expected_canonical {
                 return Err(invalid_field(
                     &check.manifest_path,
@@ -464,6 +474,7 @@ fn validate_files(
     let mut identities = BTreeMap::new();
     let mut physical_paths = BTreeMap::new();
     let mut physical_checks = Vec::new();
+    let mut boundary = NodeModulesBoundary::new(root);
 
     for (key, expected_hash) in declared {
         if projection_manifest::is_virtual_key(&key) {
@@ -499,7 +510,7 @@ fn validate_files(
             expected_canonical: PathBuf::new(),
             kind,
         };
-        let canonical = check.verify()?;
+        let canonical = check.verify_with(&mut boundary)?;
         check.expected_canonical = canonical.clone();
 
         physical_paths.insert(key.clone(), canonical.clone());

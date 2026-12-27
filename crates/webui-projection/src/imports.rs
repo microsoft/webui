@@ -94,7 +94,7 @@ impl StaticImportScanner {
     /// Extract literal custom-element tag names registered via `Class.define('tag')`
     /// or `customElements.define('tag', Class)` anywhere in `source`.
     ///
-    /// Uses an O(N) substring pre-filter (`"define"`) before parsing on the
+    /// Uses an O(N) whole-word pre-filter (`"define"`) before parsing on the
     /// reused arena allocator and scanning the flat Oxc node table iteratively
     /// so registrations inside functions, IIFEs, `try`/`catch`, loops, or
     /// conditionals are all observed.
@@ -105,7 +105,7 @@ impl StaticImportScanner {
     /// can fail closed.
     #[must_use]
     pub fn scan_defined_tags(&mut self, path: &Path, source: &str, out: &mut Vec<String>) -> bool {
-        let has_define_word = source.contains("define");
+        let has_define_word = contains_define_word(source);
         if !has_define_word && !source.contains("customElements") {
             return true;
         }
@@ -146,7 +146,7 @@ impl StaticImportScanner {
         source: &str,
         tags_out: &mut Vec<String>,
     ) -> Option<Vec<String>> {
-        let has_define_word = source.contains("define");
+        let has_define_word = contains_define_word(source);
         let has_custom_elements = source.contains("customElements");
         let has_import = source.contains("import");
         let has_export = source.contains("export");
@@ -320,6 +320,49 @@ fn static_string_expr<'a>(expr: &'a Expression<'a>) -> Option<&'a str> {
     }
 }
 
+fn is_js_ident_boundary_before(source: &str, start: usize) -> bool {
+    let Some(prev_idx) = start.checked_sub(1) else {
+        return true;
+    };
+    let byte = source.as_bytes()[prev_idx];
+    if byte.is_ascii() {
+        !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$')
+    } else {
+        source[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+    }
+}
+
+fn is_js_ident_boundary_after(source: &str, end: usize) -> bool {
+    let Some(&byte) = source.as_bytes().get(end) else {
+        return true;
+    };
+    if byte.is_ascii() {
+        !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$')
+    } else {
+        source[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+    }
+}
+
+fn contains_define_word(source: &str) -> bool {
+    const NEEDLE: &str = "define";
+    let mut offset = 0;
+    while let Some(rel) = source[offset..].find(NEEDLE) {
+        let start = offset + rel;
+        let end = start + NEEDLE.len();
+        if is_js_ident_boundary_before(source, start) && is_js_ident_boundary_after(source, end) {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
 fn is_custom_elements_receiver(expr: &Expression<'_>) -> bool {
     match expr {
         Expression::Identifier(id) => id.name == "customElements",
@@ -334,7 +377,17 @@ fn is_possible_class_receiver(expr: &Expression<'_>) -> bool {
         Expression::StaticMemberExpression(member) => member.property.name.as_str(),
         _ => return false,
     };
-    name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+    let bytes = name.as_bytes();
+    if !bytes.first().is_some_and(u8::is_ascii_uppercase) {
+        return false;
+    }
+    // Ignore constant lookup-table dispatch patterns such as
+    // `ACTION_HANDLERS[key](arg)` or `HANDLERS[key](arg)`.
+    let is_all_caps_constant = bytes.len() > 1
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_');
+    !is_all_caps_constant
 }
 
 fn extract_define_call_tag(
@@ -681,5 +734,116 @@ void cjs; void mod; void load;
                 &mut fail_tags,
             )
             .is_none());
+    }
+
+    #[test]
+    fn requires_whole_word_define_and_ignores_all_caps_lookup_tables() {
+        // Non-whole-word occurrences must not match `contains_define_word`.
+        for non_word in [
+            "const x = undefined;",
+            "function redefine(x) { return x; }",
+            "const predefine = 1;",
+            "const my_define = () => {};",
+            "const $define = () => {};",
+            "const defined = true;",
+            "Object.defineProperty(obj, 'a', { value: 1 });",
+            "const define2 = 0;",
+            "const édefine = 1;",
+            "const defineé = 1;",
+        ] {
+            assert!(
+                !contains_define_word(non_word),
+                "unexpected whole-word match for {non_word:?}"
+            );
+        }
+
+        // Whole-word occurrences (including after non-word substrings and non-ASCII punctuation) must match.
+        for whole_word in [
+            "define",
+            "Card.define('app-card')",
+            "Card['define']('app-card')",
+            "const m = \"define\";",
+            "const m = `define`;",
+            "const x = undefined; const m = 'define';",
+            "// «define»",
+        ] {
+            assert!(
+                contains_define_word(whole_word),
+                "expected whole-word match for {whole_word:?}"
+            );
+        }
+
+        let mut scanner = StaticImportScanner::new();
+
+        // Suffix/substring `define` identifiers must not trigger fail-closed on dynamic calls.
+        let non_define_source = r#"
+import './helper.js';
+function redefine(key, val) {
+  if (val === undefined) return Widget[key](val);
+  return Object.defineProperty({}, key, { value: my_define(val) });
+}
+"#;
+        let mut tags = Vec::new();
+        assert!(scanner.scan_defined_tags(Path::new("redefine.ts"), non_define_source, &mut tags));
+        assert!(tags.is_empty());
+        let edges = scanner
+            .scan_ownership(Path::new("redefine.ts"), non_define_source, &mut tags)
+            .expect("substring define identifiers should not fail closed");
+        assert_eq!(edges, ["./helper.js"]);
+        assert!(tags.is_empty());
+
+        // Constant lookup-table dispatches must not fail closed even when whole-word `define` is present.
+        let lookup_source = r#"
+import './card-base.js';
+Card.define('app-card');
+const ACTION_HANDLERS = { open: (id) => id };
+const HANDLERS = { close: (id) => id };
+const SORT_FN_2 = { asc: (a, b) => a - b };
+const ns = { ACTION_HANDLERS };
+ACTION_HANDLERS[kind](payload);
+HANDLERS[kind](payload);
+SORT_FN_2[order](left, right);
+ns.ACTION_HANDLERS[kind](payload);
+"#;
+        let mut lookup_tags = Vec::new();
+        assert!(scanner.scan_defined_tags(Path::new("lookup.ts"), lookup_source, &mut lookup_tags));
+        assert_eq!(lookup_tags, ["app-card"]);
+
+        let mut own_tags = Vec::new();
+        let own_edges = scanner
+            .scan_ownership(Path::new("lookup.ts"), lookup_source, &mut own_tags)
+            .expect("ALL_CAPS lookup-table calls should not fail closed");
+        assert_eq!(own_edges, ["./card-base.js"]);
+        assert_eq!(own_tags, ["app-card"]);
+
+        // Static or literal-computed `.define(...)` on an ALL_CAPS receiver is still detected.
+        let mut literal_tags = Vec::new();
+        assert!(scanner.scan_defined_tags(
+            Path::new("literal-caps.ts"),
+            "ACTION_HANDLERS.define('caps-static'); ACTION_HANDLERS['define']('caps-computed');",
+            &mut literal_tags,
+        ));
+        assert_eq!(literal_tags, ["caps-static", "caps-computed"]);
+
+        // Genuine PascalCase and single-letter minified class receivers still fail closed
+        // when whole-word `define` is present (even after an earlier `undefined`).
+        for dynamic_case in [
+            "const x = undefined; const m = 'define'; SharedLeaf[m]('shared-leaf');",
+            "const m = 'define'; ns.SharedLeaf[m]('shared-leaf');",
+            "const m = 'define'; A[m]('minified-leaf');",
+            "const m = 'define'; window.customElements[m]('dyn-el', Cls);",
+        ] {
+            let mut fail = Vec::new();
+            assert!(
+                !scanner.scan_defined_tags(Path::new("fail.ts"), dynamic_case, &mut fail),
+                "expected fail-closed for {dynamic_case:?}"
+            );
+            assert!(
+                scanner
+                    .scan_ownership(Path::new("fail.ts"), dynamic_case, &mut fail)
+                    .is_none(),
+                "expected scan_ownership None for {dynamic_case:?}"
+            );
+        }
     }
 }

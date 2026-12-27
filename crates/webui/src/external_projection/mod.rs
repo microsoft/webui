@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 use webui_projection::{Import, Module, ModuleGraph, ScriptSyntax};
@@ -230,6 +230,7 @@ fn capture_graph(
         }
     }
     let mut hashes = BTreeMap::new();
+    let mut resolver = PhysicalModuleResolver::new(project);
     let mut remaining = GRAPH_LIMIT;
     for module in modules {
         let id = module.id.as_str();
@@ -258,7 +259,7 @@ fn capture_graph(
             let expected = module
                 .hash
                 .ok_or_else(|| invalid(format!("missing module hash for {id:?}")))?;
-            let path = physical(project, id)?;
+            let path = resolver.resolve(id)?;
             let limit = MODULE_LIMIT.min(remaining);
             let bytes = resources::read_bounded(&path, limit)?;
             remaining = charge(bytes.len(), remaining)?;
@@ -343,7 +344,7 @@ fn capture_outputs(
                 )));
             }
         }
-        let path = physical(project, key)?;
+        let path = physical_output(project, key)?;
         let actual =
             crate::projection::hash_file(&path).map_err(|source| Error::Read { path, source })?;
         verify_hash(
@@ -358,16 +359,238 @@ fn capture_outputs(
     Ok(CapturedOutputs { membership, hashes })
 }
 
-fn physical(project: &Path, key: &str) -> Result<PathBuf, Error> {
+pub(crate) struct NodeModulesBoundary<'a> {
+    project: &'a Path,
+    root_node_modules: Option<Option<PathBuf>>,
+    ancestor_node_modules: Option<Vec<PathBuf>>,
+}
+
+impl<'a> NodeModulesBoundary<'a> {
+    pub(crate) fn new(project: &'a Path) -> Self {
+        Self {
+            project,
+            root_node_modules: None,
+            ancestor_node_modules: None,
+        }
+    }
+
+    pub(crate) fn project(&self) -> &Path {
+        self.project
+    }
+
+    pub(crate) fn is_valid_node_modules_symlink(&mut self, path: &Path, key: &str) -> bool {
+        if let Some(rest) = key.strip_prefix("node_modules/") {
+            if self.matches_root_node_modules(path, rest) {
+                return true;
+            }
+        }
+        if let Some((parent_prefix, rest)) = key.rsplit_once("/node_modules/") {
+            if self.matches_nested_node_modules(path, parent_prefix, rest) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn matches_root_node_modules(&mut self, path: &Path, rest: &str) -> bool {
+        let Some(canonical_nm) = self.root_node_modules() else {
+            return false;
+        };
+        if matches_relative(path, canonical_nm, rest) {
+            return true;
+        }
+        let canonical_nm = canonical_nm.to_path_buf();
+        let nm_dir = self.project.join("node_modules");
+        self.matches_package_symlink(path, &nm_dir, &canonical_nm, rest)
+    }
+
+    fn matches_nested_node_modules(
+        &mut self,
+        path: &Path,
+        parent_prefix: &str,
+        rest: &str,
+    ) -> bool {
+        let Ok(canonical_parent) = std::fs::canonicalize(self.project.join(parent_prefix)) else {
+            return false;
+        };
+        // Require the directory before `node_modules` to stay canonical inside
+        // `project` so symlinks outside `node_modules` cannot escape.
+        if !matches_relative(&canonical_parent, self.project, parent_prefix) {
+            return false;
+        }
+        let nm_dir = canonical_parent.join("node_modules");
+        let Ok(canonical_nm) = std::fs::canonicalize(&nm_dir) else {
+            return false;
+        };
+        if !canonical_nm.is_dir() || self.project.starts_with(&canonical_nm) {
+            return false;
+        }
+        if matches_relative(path, &canonical_nm, rest) {
+            return true;
+        }
+        self.matches_package_symlink(path, &nm_dir, &canonical_nm, rest)
+    }
+
+    fn matches_package_symlink(
+        &mut self,
+        path: &Path,
+        nm_dir: &Path,
+        canonical_nm: &Path,
+        rest: &str,
+    ) -> bool {
+        let Some((pkg_prefix, subpath)) = split_package_key(rest) else {
+            return false;
+        };
+        let Ok(canonical_pkg) = std::fs::canonicalize(nm_dir.join(pkg_prefix)) else {
+            return false;
+        };
+        if !canonical_pkg.is_dir()
+            || self.project.starts_with(&canonical_pkg)
+            || !matches_relative(path, &canonical_pkg, subpath)
+        {
+            return false;
+        }
+        self.is_allowed_package_target(&canonical_pkg, canonical_nm)
+    }
+
+    fn is_allowed_package_target(&mut self, canonical_pkg: &Path, canonical_nm: &Path) -> bool {
+        if is_strict_descendant(canonical_pkg, canonical_nm)
+            || is_strict_descendant(canonical_pkg, self.project)
+        {
+            return true;
+        }
+        if self
+            .root_node_modules()
+            .is_some_and(|root_nm| is_strict_descendant(canonical_pkg, root_nm))
+        {
+            return true;
+        }
+        self.ancestor_node_modules()
+            .iter()
+            .any(|anc_nm| is_strict_descendant(canonical_pkg, anc_nm))
+    }
+
+    fn root_node_modules(&mut self) -> Option<&Path> {
+        let project = self.project;
+        self.root_node_modules
+            .get_or_insert_with(|| {
+                let canonical = std::fs::canonicalize(project.join("node_modules")).ok()?;
+                (canonical.is_dir() && !project.starts_with(&canonical)).then_some(canonical)
+            })
+            .as_deref()
+    }
+
+    fn ancestor_node_modules(&mut self) -> &[PathBuf] {
+        let project = self.project;
+        self.ancestor_node_modules.get_or_insert_with(|| {
+            let mut dirs = Vec::new();
+            for ancestor in project.ancestors().skip(1) {
+                let candidate = ancestor.join("node_modules");
+                if let Ok(canonical) = std::fs::canonicalize(&candidate) {
+                    if canonical.is_dir() && !project.starts_with(&canonical) {
+                        dirs.push(canonical);
+                    }
+                }
+            }
+            dirs
+        })
+    }
+}
+
+struct PhysicalModuleResolver<'a> {
+    boundary: NodeModulesBoundary<'a>,
+    seen_canonical: HashSet<PathBuf>,
+}
+
+impl<'a> PhysicalModuleResolver<'a> {
+    fn new(project: &'a Path) -> Self {
+        Self {
+            boundary: NodeModulesBoundary::new(project),
+            seen_canonical: HashSet::new(),
+        }
+    }
+
+    fn resolve(&mut self, key: &str) -> Result<PathBuf, Error> {
+        validate_key(key)?;
+        let project = self.boundary.project();
+        let path = canonicalize(&project.join(key))?;
+        if !path.is_file() {
+            return Err(non_canonical_artifact(key));
+        }
+        let valid = matches_relative(&path, project, key)
+            || self.boundary.is_valid_node_modules_symlink(&path, key);
+        if !valid {
+            return Err(non_canonical_artifact(key));
+        }
+        if !self.seen_canonical.insert(path.clone()) {
+            return Err(invalid(format!(
+                "multiple module keys resolve to the same canonical file for {key:?}"
+            )));
+        }
+        Ok(path)
+    }
+}
+
+fn physical_output(project: &Path, key: &str) -> Result<PathBuf, Error> {
     validate_key(key)?;
     let path = canonicalize(&project.join(key))?;
-    let canonical_key = path.strip_prefix(project).ok().and_then(Path::to_str);
-    if !canonical_key.is_some_and(|path| path.replace('\\', "/") == key) || !path.is_file() {
-        return Err(invalid(format!(
-            "artifact {key:?} is not a canonical project-relative regular file"
-        )));
+    if !path.is_file() || !matches_relative(&path, project, key) {
+        return Err(non_canonical_artifact(key));
     }
     Ok(path)
+}
+
+fn matches_relative(path: &Path, base: &Path, expected_key: &str) -> bool {
+    let Ok(relative) = path.strip_prefix(base) else {
+        return false;
+    };
+    let mut expected = expected_key.split('/');
+    for component in relative.components() {
+        let Component::Normal(segment) = component else {
+            return false;
+        };
+        if expected.next().is_none_or(|part| segment != part) {
+            return false;
+        }
+    }
+    expected.next().is_none()
+}
+
+fn is_strict_descendant(path: &Path, base: &Path) -> bool {
+    path != base && path.starts_with(base)
+}
+
+fn split_package_key(rest: &str) -> Option<(&str, &str)> {
+    if rest.starts_with('@') {
+        let scope_end = rest.find('/')?;
+        if scope_end <= 1 {
+            return None;
+        }
+        let after_scope = &rest[scope_end + 1..];
+        let pkg_end = after_scope.find('/')?;
+        let pkg_name = &after_scope[..pkg_end];
+        let subpath = &after_scope[pkg_end + 1..];
+        if pkg_name.is_empty() || pkg_name.starts_with('.') || subpath.is_empty() {
+            return None;
+        }
+        Some((&rest[..scope_end + 1 + pkg_end], subpath))
+    } else {
+        let pkg_end = rest.find('/')?;
+        let pkg_name = &rest[..pkg_end];
+        let subpath = &rest[pkg_end + 1..];
+        if pkg_name.is_empty() || pkg_name.starts_with('.') || subpath.is_empty() {
+            return None;
+        }
+        Some((pkg_name, subpath))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn non_canonical_artifact(key: &str) -> Error {
+    invalid(format!(
+        "artifact {key:?} is not a canonical project-relative regular file"
+    ))
 }
 
 fn canonicalize(path: &Path) -> Result<PathBuf, Error> {
