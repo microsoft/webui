@@ -155,7 +155,8 @@ function awaitClosureLinks(
   target: StyleTarget,
   state: TargetStyleState,
   catalog: DocumentCatalog,
-  inserted?: readonly HTMLLinkElement[],
+  inserted: readonly HTMLLinkElement[] | undefined,
+  lazy?: boolean,
   markers: Map<string, Element> | undefined = directResourceMarkers(target, state, catalog),
 ): Promise<void> | undefined {
   let waits: Promise<unknown>[] | undefined;
@@ -163,8 +164,9 @@ function awaitClosureLinks(
     const link = (markers?.get(id) ?? state.dl?.byId.get(id)) as HTMLLinkElement | undefined;
     if (!link?.rel || link.disabled || link.sheet) continue;
     let p = styleWaits.get(link);
-    if (!p && (!inserted || inserted.includes(link))) {
-      styleWaits.set(link, p = new Promise<void>((resolve, reject) => {
+    const own = !!inserted?.includes(link);
+    if (!p && (own || lazy)) {
+      p = new Promise<void>((resolve, reject) => {
         const settled: EventListener = event => {
           listenLink(link, settled, true);
           styleWaits.delete(link);
@@ -174,7 +176,8 @@ function awaitClosureLinks(
             ? '[WebUI] Stylesheet failed to load: ' : '') + link.href));
         };
         listenLink(link, settled);
-      }));
+      });
+      if (own) styleWaits.set(link, p);
     }
     if (p) (waits ??= []).push(p);
   }
@@ -427,11 +430,11 @@ function installStyles(
       }
       complete();
     };
-    const p = awaitClosureLinks(closure, target, state, catalog)?.then(done) ?? (done(), undefined);
+    const p = awaitClosureLinks(closure, target, state, catalog, linkElements, true)?.then(done) ?? (done(), undefined);
     return ready ? Promise.all([ready, p]).then(() => markClosureComplete(state, rootId)) : p;
   }
   const pending = !isShadow && host && onStyleGuard && (cMask & 1)
-    ? awaitClosureLinks(closure, target, state, catalog, linkElements ?? [], markers)
+    ? awaitClosureLinks(closure, target, state, catalog, linkElements, false, markers)
     : undefined;
   if (pending) {
     if (!styleWaits.has(host!)) onStyleGuard!(host!, 0);

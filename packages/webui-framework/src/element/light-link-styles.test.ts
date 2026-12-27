@@ -8,6 +8,7 @@ import {
   preloadLightLinkStyles,
 } from './light-link-styles.js';
 import {
+  installLazyComponentStyles,
   installMountedComponentStyles,
   registerComponentStyles,
 } from './styles.js';
@@ -393,6 +394,74 @@ describe('Light-DOM link STYLE_WORK guard and CSP nonce', () => {
           [],
           'pre-existing SSR link with sheet === null must not register an unresolvable STYLE_WORK wait',
         );
+      });
+    } finally {
+      componentStyleRuntime?.og?.(undefined);
+    }
+  });
+
+  test('ordinary Light-DOM mount does not join a lazy waiter created for a pre-failed SSR link, but joins lazy client-inserted links', async () => {
+    const { doc, head, view } = createLightDoc();
+    const ssrLink = new MockLink();
+    ssrLink.rel = 'stylesheet';
+    ssrLink.href = '/assets/shared-ssr-404.css';
+    ssrLink.setAttribute('data-webui-resource', 'shared-ssr');
+    ssrLink.setAttribute('data-webui-strategy', 'link');
+    ssrLink.sheet = null;
+    head.appendChild(ssrLink);
+
+    registerComponentStyles({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'shared-ssr': { kind: 'link', href: '/assets/shared-ssr-404.css' },
+        'shared-client': { kind: 'link', href: '/assets/shared-client.css' },
+      },
+      closures: {
+        'lazy-ssr': ['shared-ssr'],
+        'ordinary-ssr': ['shared-ssr'],
+        'lazy-client': ['shared-client'],
+        'ordinary-client': ['shared-client'],
+      },
+    }, doc);
+
+    const events: Array<{ host: HTMLElement; state: number; error?: Error }> = [];
+    componentStyleRuntime?.og?.((host, state, error) => { events.push({ host, state, error }); });
+    try {
+      await withDocument(doc, view, async () => {
+        // 1. Lazy region activates first on a pre-failed SSR link; ordinary mount must NOT inherit its pending wait.
+        const lazySsrHost = { localName: 'lazy-ssr' } as HTMLElement;
+        const lazySsrWait = installLazyComponentStyles('lazy-ssr', doc, lazySsrHost);
+        assert.ok(lazySsrWait instanceof Promise, 'lazy region awaits the unsettled SSR link');
+
+        const ordinarySsrHost = { localName: 'ordinary-ssr' } as HTMLElement;
+        installMountedComponentStyles('ordinary-ssr', doc, ordinarySsrHost, 0);
+        assert.deepEqual(
+          [...events],
+          [],
+          'ordinary mount must not join a lazy waiter created for a pre-existing SSR link',
+        );
+
+        // 2. Lazy region inserts a brand-new client link; concurrent ordinary mount DOES join its shared waiter.
+        const lazyClientHost = { localName: 'lazy-client' } as HTMLElement;
+        const lazyClientWait = installLazyComponentStyles('lazy-client', doc, lazyClientHost);
+        assert.ok(lazyClientWait instanceof Promise);
+        const insertedLink = head.children[1];
+        assert.ok(insertedLink);
+
+        const ordinaryClientHost = { localName: 'ordinary-client' } as HTMLElement;
+        installMountedComponentStyles('ordinary-client', doc, ordinaryClientHost, 0);
+        assert.equal(events.length, 1);
+        assert.equal(events[0].host, ordinaryClientHost);
+        assert.equal(events[0].state, 0);
+
+        insertedLink.fire('load');
+        await lazyClientWait;
+        await flushMicrotasks();
+        assert.equal(events.length, 2);
+        assert.equal(events[1].host, ordinaryClientHost);
+        assert.equal(events[1].state, 2);
+        assert.equal(events[1].error, undefined);
       });
     } finally {
       componentStyleRuntime?.og?.(undefined);

@@ -157,7 +157,7 @@ function createNamedPolicy(view: BrowserWindow, name: string): BrowserPolicy {
     throw new Error(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? `[WebUI] Could not create Trusted Types policy "${name}". Allow "${name}" in CSP and share one framework module.`
-        : '[WebUI] Policy "webui" CSP/module error.',
+        : `[WebUI] Policy "${name}" CSP/module error.`,
       { cause },
     );
   }

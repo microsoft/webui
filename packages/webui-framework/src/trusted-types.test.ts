@@ -392,6 +392,17 @@ test('setTrustedTypesPolicy supports custom policy names and restores default we
       /Allow "denied-policy" in CSP/,
     );
 
+    // Production builds (__WEBUI_DEV__ === false) also report the configured policy name, not "webui".
+    (globalThis as { __WEBUI_DEV__?: boolean }).__WEBUI_DEV__ = false;
+    try {
+      assert.throws(
+        () => setTemplateContent(document.createElement('template'), meta),
+        /Policy "denied-policy" CSP\/module error/,
+      );
+    } finally {
+      delete (globalThis as { __WEBUI_DEV__?: boolean }).__WEBUI_DEV__;
+    }
+
     assert.throws(() => setTrustedTypesPolicy(''), /non-empty name/);
     assert.throws(() => setTrustedTypesPolicy({} as unknown as { createHTML: (s: string) => unknown }), /createHTML/);
 
