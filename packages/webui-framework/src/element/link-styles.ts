@@ -246,9 +246,9 @@ export function preloadComponentAssetStyles(
     const preload: SpeculativeStylesheetPreload = {
       c: false,
       l: link,
+      t: performanceNow(),
       r: awaitPreloadLink(link, r => (r ? { href, r } : undefined)),
       s: false,
-      t: performanceNow(),
     };
     // Registered first, so every awaiting caller observes the settled state.
     void preload.r.then(failure => {
