@@ -5,14 +5,8 @@ import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
 import { moduleStyles } from '@microsoft/webui-framework/styles/module.js';
-import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
 import { WebUIElement, observable } from '@microsoft/webui-framework';
 
-registerGeneratedLazyScripts({
-  'mix-controller::lazy:@0': [],
-  'mix-shadow-host::lazy:@0': [],
-  'mix-shadow-host::lazy:@1': [],
-}, {});
 startRuntime({ styles: [linkStyles, inlineStyles, moduleStyles] });
 
 export class MixController extends WebUIElement {

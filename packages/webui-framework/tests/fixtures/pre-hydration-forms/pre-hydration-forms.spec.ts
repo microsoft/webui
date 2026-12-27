@@ -12,11 +12,11 @@ test.describe('build-time flagged pre-hydration form preservation', () => {
     await expect(page.locator('test-static-card')).toHaveJSProperty('$ready', true);
 
     const flags = await page.evaluate(() => {
-      const templates = window.__webui?.templates;
+      const getFc = (window as unknown as { __aotFc?: (tag: string) => number | undefined }).__aotFc;
       return {
-        staticCard: templates?.['test-static-card']?.fc,
-        interactionForm: templates?.['test-interaction-form']?.fc,
-        lazyForm: templates?.['test-lazy-form']?.fc,
+        staticCard: getFc?.('test-static-card'),
+        interactionForm: getFc?.('test-interaction-form'),
+        lazyForm: getFc?.('test-lazy-form'),
       };
     });
     expect(flags).toEqual({

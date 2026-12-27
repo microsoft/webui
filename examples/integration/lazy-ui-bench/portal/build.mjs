@@ -128,7 +128,7 @@ export async function buildFixture({ key, scratch, root, prepareBuild, Protocol,
   };
   const prepared = prepareBuild({ ...options, metafile: true });
   const first = {
-    lazyScriptsModule: prepared.lazyScriptsModule,
+    jsClientEntry: prepared.jsClientEntry,
     componentAssetFiles: prepared.componentAssetFiles,
     lazyPackFiles: prepared.lazyPackFiles,
   };
@@ -150,13 +150,11 @@ export async function buildFixture({ key, scratch, root, prepareBuild, Protocol,
     entryNames: '[name].js', chunkNames: 'chunk-[hash].js', manifestPath: manifest,
   });
   const built = prepared.finish({ projectionManifests: [manifest] });
-  if (variant === 'lazy') {
-    assert.deepEqual(built.lazyScriptsModule, first.lazyScriptsModule, `${key}: lazy.webui.js is stable across preparation and finalization`);
-  }
+  assert.equal(first.jsClientEntry, 'aot/entry.client.mjs', `${key}: AOT entry module emitted`);
   if (variant === 'assets') {
     assert.deepEqual(built.componentAssetFiles, first.componentAssetFiles, `${key}: component assets are stable across preparation and finalization`);
   }
-  assert.equal(built.lazyPackFiles.length, variant === 'lazy' ? Object.keys(UIS).length : 0, `${key}: pack count`);
+  assert.equal((built.lazyPackFiles ?? []).length, variant === 'lazy' ? Object.keys(UIS).length : 0, `${key}: pack count`);
 
   const files = new Map();
   const outputs = result.metafile.outputs;

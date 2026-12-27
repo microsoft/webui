@@ -14,6 +14,7 @@
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -22,8 +23,15 @@ import {
   watch,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
-import { build } from '@microsoft/webui/build.js';
+import { dirname, relative, resolve, sep } from 'node:path';
+import {
+  build,
+  prepareBuild,
+  type BuildOptions,
+  type BuildResult,
+  type PreparedBuild,
+  type RequiredStyleCapability,
+} from '@microsoft/webui/build.js';
 import { Protocol } from '@microsoft/webui';
 
 export interface RenderedFixture {
@@ -59,13 +67,111 @@ export interface FixtureConfigOverrides {
   keepClientTemplates?: boolean;
 }
 
-/** Build and render a single fixture from its src/ directory. */
-function renderOne(
+export interface PreparedFixture {
+  readonly name: string;
+  readonly fixturePath: string;
+  readonly state: string;
+  readonly renderEntry: string;
+  readonly scriptPath: string;
+  readonly retainProtocol: boolean;
+  readonly prepared: PreparedBuild;
+  readonly authoredSource: AuthoredSourceMirror | null;
+}
+
+export interface PrepareFixturesOptions {
+  fixturesRoot: string;
+  outDir: string;
+  variants?: Readonly<Record<string, Readonly<Record<string, FixtureConfigOverrides>>>>;
+}
+
+export interface PreparedFixturesResult {
+  readonly fixtures: Map<string, PreparedFixture>;
+  readonly variants: Map<string, Map<string, PreparedFixture>>;
+  readonly entries: Record<string, string>;
+  cleanup(): void;
+}
+
+export interface FinishFixturesOptions {
+  projectionManifest?: string;
+  writeFiles?: boolean;
+}
+
+export interface FinishedFixturesResult {
+  readonly fixtures: Map<string, RenderedFixture>;
+  readonly variants: Map<string, Map<string, RenderedFixture>>;
+}
+
+const LICENSE_HEADER = '// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\n';
+
+const STYLE_INSTALLER_BY_CAP: Record<RequiredStyleCapability, readonly [name: string, specifier: string]> = {
+  'light-link': ['lightLinkStyles', '@microsoft/webui-framework/styles/light-link.js'],
+  link: ['linkStyles', '@microsoft/webui-framework/styles/link.js'],
+  style: ['inlineStyles', '@microsoft/webui-framework/styles/style.js'],
+  module: ['moduleStyles', '@microsoft/webui-framework/styles/module.js'],
+};
+
+/** Write emitted split AOT client files into `targetDir`. */
+export function writeAotClientFiles(targetDir: string, files: Readonly<Record<string, string>>): void {
+  for (const [relPath, content] of Object.entries(files)) {
+    const dest = resolve(targetDir, relPath);
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, content, 'utf-8');
+  }
+}
+
+function toPosixRelative(fromDir: string, toFile: string): string {
+  const rel = relative(fromDir, toFile).split(sep).join('/');
+  return rel.startsWith('.') ? rel : `./${rel}`;
+}
+
+function buildStaticHostWrapper(
+  stagingDir: string,
+  jsClientEntry: string,
+  prepared: PreparedBuild,
+): string {
+  const caps = prepared.requiredCapabilities();
+  const strategies = caps.styleStrategies?.length
+    ? caps.styleStrategies
+    : caps.styles
+      ? [caps.styles]
+      : [];
+  const styleImports: string[] = [];
+  const styleNames: string[] = [];
+  for (const strategy of strategies) {
+    const info = STYLE_INSTALLER_BY_CAP[strategy];
+    if (!info || styleNames.includes(info[0])) continue;
+    styleImports.push(`import { ${info[0]} } from '${info[1]}';`);
+    styleNames.push(info[0]);
+  }
+  const stylesOpt = styleNames.length === 0
+    ? ''
+    : styleNames.length === 1
+      ? `, styles: ${styleNames[0]}`
+      : `, styles: [${styleNames.join(', ')}]`;
+  const entrySpecifier = toPosixRelative(stagingDir, resolve(stagingDir, jsClientEntry));
+  return [
+    LICENSE_HEADER + `import { registerAotClient } from ${JSON.stringify(entrySpecifier)};`,
+    `import { startRuntime } from '@microsoft/webui-framework/runtime.js';`,
+    `import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';`,
+    ...styleImports,
+    '',
+    `startRuntime({ client: registerAotClient, staticHosts${stylesOpt} });`,
+    '',
+  ].join('\n');
+}
+
+function createFixtureBuildOptions(
   fixturePath: string,
-  name: string,
-  projectionManifest?: string,
   overrides?: FixtureConfigOverrides,
-): RenderedFixture | null {
+): {
+  state: string;
+  fixtureConfig: Record<string, unknown>;
+  hasAuthoredEntry: boolean;
+  authoredEntryPath: string;
+  authoredSource: AuthoredSourceMirror | null;
+  buildOptions: BuildOptions;
+  renderEntry: string;
+} | null {
   const srcDir = resolve(fixturePath, 'src');
   if (!existsSync(resolve(srcDir, 'index.html'))) {
     return null;
@@ -93,7 +199,7 @@ function renderOne(
   const authoredSource = hasAuthoredEntry
     ? createAuthoredSourceMirror(srcDir, authoredTags, authoredEntrySource)
     : null;
-  const buildOptions: Parameters<typeof build>[0] = hasAuthoredEntry
+  const buildOptions: BuildOptions = hasAuthoredEntry
     ? { appDir: authoredSource?.fixturePath ?? fixturePath, entry: 'src/index.html', plugin: 'webui' }
     : { appDir: srcDir, plugin: 'webui' };
   if (fixtureConfig.css === 'link' || fixtureConfig.css === 'style' || fixtureConfig.css === 'module') {
@@ -112,51 +218,44 @@ function renderOne(
     // on static SSR components; preserve their client HTML unless explicitly disabled.
     buildOptions.keepClientTemplates = true;
   }
-  if (projectionManifest) {
-    buildOptions.projectionManifests = [projectionManifest];
-  }
+  const renderEntry = hasAuthoredEntry ? 'src/index.html' : 'index.html';
+  return {
+    state,
+    fixtureConfig,
+    hasAuthoredEntry,
+    authoredEntryPath,
+    authoredSource,
+    buildOptions,
+    renderEntry,
+  };
+}
 
-  const result = (() => {
-    try {
-      return build(buildOptions);
-    } finally {
-      if (authoredSource) {
-        rmSync(authoredSource.rootPath, { recursive: true, force: true });
-      }
-    }
-  })();
-
+function finalizeRenderedFixture(
+  name: string,
+  result: BuildResult,
+  state: string,
+  renderEntry: string,
+  scriptPath: string,
+  retainProtocol: boolean,
+): RenderedFixture {
   if (!result.protocol || result.protocol.length === 0) {
     throw new Error(
-      `[fixture-render] build() returned empty protocol for fixture "${name}". ` +
-      `Check ${srcDir}/index.html for syntax errors.`,
+      `[fixture-render] build() returned empty protocol for fixture "${name}".`,
     );
   }
 
-  const renderEntry = hasAuthoredEntry ? 'src/index.html' : 'index.html';
   const protocol = new Protocol(result.protocol, { plugin: 'webui' });
-  let html = protocol.render(state, { entry: renderEntry }).toString('utf8');
-  let rerender: ((state: string) => string) | undefined;
-
-  {
-    const scriptPath = hasAuthoredEntry
-      ? `/dist/${name}/element.js`
-      : '/dist/static-host.js';
-    // Authored fixtures use native split ES modules, matching application timing.
-    // The standalone scriptless template host remains a classic IIFE.
-    const scriptType = hasAuthoredEntry ? ' type="module"' : '';
-    const scriptTag = `<script${scriptType} src="${scriptPath}"></script>`;
-    const inject = (source: string): string => {
-      const bodyEnd = source.lastIndexOf('</body>');
-      return bodyEnd === -1
-        ? source + scriptTag
-        : source.slice(0, bodyEnd) + scriptTag + source.slice(bodyEnd);
-    };
-    html = inject(html);
-    if (fixtureConfig.retainProtocol === true) {
-      rerender = state => inject(protocol.render(state, { entry: renderEntry }).toString('utf8'));
-    }
-  }
+  const scriptTag = `<script type="module" src="${scriptPath}"></script>`;
+  const inject = (source: string): string => {
+    const bodyEnd = source.lastIndexOf('</body>');
+    return bodyEnd === -1
+      ? source + scriptTag
+      : source.slice(0, bodyEnd) + scriptTag + source.slice(bodyEnd);
+  };
+  const html = inject(protocol.render(state, { entry: renderEntry }).toString('utf8'));
+  const rerender = retainProtocol
+    ? (nextState: string): string => inject(protocol.render(nextState, { entry: renderEntry }).toString('utf8'))
+    : undefined;
 
   let packs: Map<string, string> | undefined;
   for (const pack of result.lazyPackFiles) {
@@ -174,6 +273,234 @@ function renderOne(
   if (packs) rendered.packs = packs;
   if (styles) rendered.styles = styles;
   return rendered;
+}
+
+function prepareOne(
+  fixturePath: string,
+  name: string,
+  stagingKey: string,
+  entryNameBase: string,
+  outDir: string,
+  overrides?: FixtureConfigOverrides,
+): { prepared: PreparedFixture; entryKey: string; entryFile: string } | null {
+  const setup = createFixtureBuildOptions(fixturePath, overrides);
+  if (!setup) return null;
+
+  let prepared: PreparedBuild;
+  try {
+    prepared = prepareBuild(setup.buildOptions);
+  } catch (error) {
+    if (setup.authoredSource) {
+      rmSync(setup.authoredSource.rootPath, { recursive: true, force: true });
+    }
+    throw error;
+  }
+
+  if (!prepared.jsClientFiles || !prepared.jsClientEntry) {
+    if (setup.authoredSource) {
+      rmSync(setup.authoredSource.rootPath, { recursive: true, force: true });
+    }
+    throw new Error(`[fixture-render] prepareBuild() emitted no AOT client modules for fixture "${name}".`);
+  }
+
+  const stagingDir = resolve(outDir, '_aot', stagingKey);
+  mkdirSync(stagingDir, { recursive: true });
+  writeAotClientFiles(stagingDir, prepared.jsClientFiles);
+
+  let entryKey: string;
+  let entryFile: string;
+  if (setup.hasAuthoredEntry) {
+    const aotEntrySpec = toPosixRelative(stagingDir, resolve(stagingDir, prepared.jsClientEntry));
+    const registerFile = resolve(stagingDir, 'register.ts');
+    writeFileSync(
+      registerFile,
+      `${LICENSE_HEADER}import { registerAotClient } from ${JSON.stringify(aotEntrySpec)};\nregisterAotClient();\n`,
+      'utf-8',
+    );
+    entryFile = resolve(stagingDir, 'entry.ts');
+    const elementSpec = toPosixRelative(stagingDir, setup.authoredEntryPath);
+    writeFileSync(
+      entryFile,
+      `${LICENSE_HEADER}import './register.ts';\nimport ${JSON.stringify(elementSpec)};\n`,
+      'utf-8',
+    );
+    entryKey = `${entryNameBase}/element`;
+  } else {
+    entryFile = resolve(stagingDir, 'static-host.ts');
+    writeFileSync(
+      entryFile,
+      buildStaticHostWrapper(stagingDir, prepared.jsClientEntry, prepared),
+      'utf-8',
+    );
+    entryKey = `${entryNameBase}/static-host`;
+  }
+
+  return {
+    prepared: {
+      name,
+      fixturePath,
+      state: setup.state,
+      renderEntry: setup.renderEntry,
+      scriptPath: `/dist/${entryKey}.js`,
+      retainProtocol: setup.fixtureConfig.retainProtocol === true,
+      prepared,
+      authoredSource: setup.authoredSource,
+    },
+    entryKey,
+    entryFile,
+  };
+}
+
+/**
+ * Phase 1 of the AOT fixture pipeline: prepare every `src/` fixture (and any
+ * configured variants), write its split `aot/*.client.mjs` modules under
+ * `<outDir>/_aot/<fixture>/`, and emit thin wrapper entries ready for esbuild.
+ */
+export function prepareFixtures({
+  fixturesRoot,
+  outDir,
+  variants = {},
+}: PrepareFixturesOptions): PreparedFixturesResult {
+  const fixtures = new Map<string, PreparedFixture>();
+  const variantMap = new Map<string, Map<string, PreparedFixture>>();
+  const entries: Record<string, string> = {};
+  const mirrors: AuthoredSourceMirror[] = [];
+
+  const cleanup = (): void => {
+    for (const mirror of mirrors.splice(0)) {
+      rmSync(mirror.rootPath, { recursive: true, force: true });
+    }
+  };
+
+  try {
+    const dirs = readdirSync(fixturesRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && e.name !== 'dist');
+
+    for (const dir of dirs) {
+      const fixturePath = resolve(fixturesRoot, dir.name);
+      const item = prepareOne(fixturePath, dir.name, dir.name, dir.name, outDir);
+      if (!item) continue;
+      if (item.prepared.authoredSource) mirrors.push(item.prepared.authoredSource);
+      fixtures.set(dir.name, item.prepared);
+      entries[item.entryKey] = item.entryFile;
+
+      const fixtureVariants = variants[dir.name];
+      if (fixtureVariants) {
+        const renderedVariants = new Map<string, PreparedFixture>();
+        for (const [variantKey, overrides] of Object.entries(fixtureVariants)) {
+          const variantItem = prepareOne(
+            fixturePath,
+            dir.name,
+            `${dir.name}--${variantKey}`,
+            `${dir.name}/${variantKey}`,
+            outDir,
+            overrides,
+          );
+          if (!variantItem) continue;
+          if (variantItem.prepared.authoredSource) mirrors.push(variantItem.prepared.authoredSource);
+          renderedVariants.set(variantKey, variantItem.prepared);
+          entries[variantItem.entryKey] = variantItem.entryFile;
+        }
+        variantMap.set(dir.name, renderedVariants);
+      }
+    }
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+
+  return { fixtures, variants: variantMap, entries, cleanup };
+}
+
+/**
+ * Phase 2 of the AOT fixture pipeline: finish every prepared protocol with the
+ * bundler's exact projection manifest and render its SSR HTML.
+ */
+export function finishFixtures(
+  prepared: PreparedFixturesResult,
+  { projectionManifest, writeFiles = false }: FinishFixturesOptions = {},
+): FinishedFixturesResult {
+  const fixtures = new Map<string, RenderedFixture>();
+  const variants = new Map<string, Map<string, RenderedFixture>>();
+  const finishOptions = projectionManifest ? { projectionManifests: [projectionManifest] } : undefined;
+
+  try {
+    for (const [name, item] of prepared.fixtures) {
+      const result = item.prepared.finish(finishOptions);
+      const rendered = finalizeRenderedFixture(
+        item.name,
+        result,
+        item.state,
+        item.renderEntry,
+        item.scriptPath,
+        item.retainProtocol,
+      );
+      fixtures.set(name, rendered);
+      if (writeFiles) {
+        writeFileSync(resolve(item.fixturePath, 'fixture.html'), rendered.html, 'utf-8');
+      }
+    }
+
+    for (const [name, variantItems] of prepared.variants) {
+      const renderedVariants = new Map<string, RenderedFixture>();
+      for (const [variantKey, item] of variantItems) {
+        const result = item.prepared.finish(finishOptions);
+        renderedVariants.set(
+          variantKey,
+          finalizeRenderedFixture(
+            item.name,
+            result,
+            item.state,
+            item.renderEntry,
+            item.scriptPath,
+            item.retainProtocol,
+          ),
+        );
+      }
+      variants.set(name, renderedVariants);
+    }
+  } finally {
+    prepared.cleanup();
+  }
+
+  return { fixtures, variants };
+}
+
+/** Build and render a single fixture from its src/ directory. */
+function renderOne(
+  fixturePath: string,
+  name: string,
+  projectionManifest?: string,
+  overrides?: FixtureConfigOverrides,
+): RenderedFixture | null {
+  const setup = createFixtureBuildOptions(fixturePath, overrides);
+  if (!setup) return null;
+  if (projectionManifest) {
+    setup.buildOptions.projectionManifests = [projectionManifest];
+  }
+
+  const result = (() => {
+    try {
+      return build(setup.buildOptions);
+    } finally {
+      if (setup.authoredSource) {
+        rmSync(setup.authoredSource.rootPath, { recursive: true, force: true });
+      }
+    }
+  })();
+
+  const scriptPath = setup.hasAuthoredEntry
+    ? `/dist/${name}/element.js`
+    : `/dist/${name}/static-host.js`;
+
+  return finalizeRenderedFixture(
+    name,
+    result,
+    setup.state,
+    setup.renderEntry,
+    scriptPath,
+    setup.fixtureConfig.retainProtocol === true,
+  );
 }
 
 interface AuthoredSourceMirror {

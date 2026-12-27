@@ -17,16 +17,13 @@ pub mod webui;
 use crate::{ResponseWriter, Result};
 use webui_protocol::WebUIProtocol;
 
-/// Split WebUI component template payload used by SSR bootstrap emission.
+/// Split WebUI component bootstrap payload used by SSR `#webui-data` emission.
 pub struct WebUiTemplatePayload<'a> {
     /// Component custom-element tag name.
     pub tag_name: &'a str,
-    /// JSON-safe template metadata object.
-    pub template_json: &'a str,
-    /// True when the compiler proved this component is SSR-only and its root
-    /// `h` HTML string may be elided from initial `#webui-data` and streaming
-    /// checkpoints.
-    pub elide_root_html: bool,
+    /// True when this component is a scriptless static template host (`"th":1`)
+    /// that must be advertised in `#webui-data.staticHosts`.
+    pub is_template_host: bool,
 }
 
 /// Context passed to plugin-specific SSR bootstrap extension hooks.

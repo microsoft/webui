@@ -8,46 +8,22 @@
   "sideEffects": [
     "./tests/**",
     "./benchmarks/**",
-    "./dist/lazy-entry.js",
-    "./dist/template-cache-entry.js",
     "./dist/streaming-coordinator.js",
     "./dist/streaming-deferred.js",
     "./dist/lazy-hydration-entry.js",
-    "./src/lazy-entry.ts",
-    "./src/template-cache-entry.ts",
+    "./dist/virtual.js",
     "./src/streaming-coordinator.ts",
     "./src/streaming-deferred.ts",
     "./src/lazy-hydration-entry.ts",
-    "./dist/virtual/fixed.js",
-    "./dist/virtual/measured.js",
-    "./dist/virtual/grid.js",
-    "./dist/virtual/rail.js",
-    "./dist/aot/virtual.js",
-    "./src/virtual/fixed.ts",
-    "./src/virtual/measured.ts",
-    "./src/virtual/grid.ts",
-    "./src/virtual/rail.ts",
-    "./src/aot/virtual.ts"
+    "./src/virtual.ts"
   ],
-  "description": "WebUI Framework Next — lightweight Web Component runtime with SSR hydration and compiled-template path mapping.",
+  "description": "WebUI Framework Next \u2014 lightweight Web Component runtime with SSR hydration and compiled-template path mapping.",
   "license": "MIT",
   "exports": {
-    "./lazy.js": {
+    ".": {
       "import": {
-        "types": "./dist/lazy-entry.d.ts",
-        "default": "./dist/lazy-entry.js"
-      }
-    },
-    "./lazy-prefetch.js": {
-      "import": {
-        "types": "./dist/lazy-prefetch-entry.d.ts",
-        "default": "./dist/lazy-prefetch-entry.js"
-      }
-    },
-    "./template-cache.js": {
-      "import": {
-        "types": "./dist/template-cache-entry.d.ts",
-        "default": "./dist/template-cache-entry.js"
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
       }
     },
     "./runtime.js": {
@@ -56,28 +32,10 @@
         "default": "./dist/runtime.js"
       }
     },
-    "./aot.js": {
-      "import": {
-        "types": "./dist/aot/index.d.ts",
-        "default": "./dist/aot/index.js"
-      }
-    },
     "./aot-runtime.js": {
       "import": {
-        "types": "./dist/aot/runtime.d.ts",
-        "default": "./dist/aot/runtime.js"
-      }
-    },
-    "./aot-form.js": {
-      "import": {
-        "types": "./dist/aot/form.d.ts",
-        "default": "./dist/aot/form.js"
-      }
-    },
-    "./aot-virtual.js": {
-      "import": {
-        "types": "./dist/aot/virtual.d.ts",
-        "default": "./dist/aot/virtual.js"
+        "types": "./dist/aot-runtime.d.ts",
+        "default": "./dist/aot-runtime.js"
       }
     },
     "./static-hosts.js": {
@@ -96,12 +54,6 @@
       "import": {
         "types": "./dist/hydration-completion.d.ts",
         "default": "./dist/hydration-completion.js"
-      }
-    },
-    "./templates.js": {
-      "import": {
-        "types": "./dist/templates-entry.d.ts",
-        "default": "./dist/templates-entry.js"
       }
     },
     "./features.js": {
@@ -132,24 +84,6 @@
       "import": {
         "types": "./dist/styles/module.d.ts",
         "default": "./dist/styles/module.js"
-      }
-    },
-    ".": {
-      "import": {
-        "types": "./dist/index.d.ts",
-        "default": "./dist/index.js"
-      }
-    },
-    "./component-asset.js": {
-      "import": {
-        "types": "./dist/component-asset.d.ts",
-        "default": "./dist/component-asset.js"
-      }
-    },
-    "./component-asset-runtime.js": {
-      "import": {
-        "types": "./dist/component-asset-runtime.d.ts",
-        "default": "./dist/component-asset-runtime.js"
       }
     },
     "./streaming-runtime.js": {
@@ -200,28 +134,10 @@
         "default": "./dist/island-delegation.js"
       }
     },
-    "./virtual/fixed.js": {
+    "./virtual.js": {
       "import": {
-        "types": "./dist/virtual/fixed.d.ts",
-        "default": "./dist/virtual/fixed.js"
-      }
-    },
-    "./virtual/measured.js": {
-      "import": {
-        "types": "./dist/virtual/measured.d.ts",
-        "default": "./dist/virtual/measured.js"
-      }
-    },
-    "./virtual/grid.js": {
-      "import": {
-        "types": "./dist/virtual/grid.d.ts",
-        "default": "./dist/virtual/grid.js"
-      }
-    },
-    "./virtual/rail.js": {
-      "import": {
-        "types": "./dist/virtual/rail.d.ts",
-        "default": "./dist/virtual/rail.js"
+        "types": "./dist/virtual.d.ts",
+        "default": "./dist/virtual.js"
       }
     },
     "./form.js": {
@@ -246,7 +162,6 @@
     "prepack": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc --incremental false",
     "typecheck": "tsc --noEmit",
     "typecheck:e2e": "tsc -p tsconfig.test.json --noEmit",
-    "bench:conditions": "node benchmarks/conditions.mjs",
     "bench:dom-ops": "node benchmarks/dom-ops/cli.mjs",
     "bench:dom-ops:fast": "node benchmarks/dom-ops/cli.mjs --fast --no-write",
     "bench:dom-ops:quick": "node benchmarks/dom-ops/cli.mjs --quick",

@@ -24,22 +24,6 @@ export interface RenderOptions {
   styleInventory?: string;
 }
 
-/** Immutable ES module registering a protocol's non-lazy component templates. */
-export interface SharedTemplatesModule {
-  /** Content-addressed file name (e.g. `"templates.8f3a91c204b7e6d1.js"`). */
-  fileName: string;
-  /** ES module source text calling `registerTemplateData(...)`. */
-  content: string;
-  /** Protocol `buildId` bound to `inventory`. */
-  buildId: string;
-  /** Canonical hex bitset of component templates registered by this module. */
-  inventory: string;
-  /** Ready-to-store `"<buildId>:<inventory>"` token accepted by `RenderOptions.inventory`. */
-  cookieValue: string;
-  /** Sorted component tag names included in this module. */
-  components: string[];
-}
-
 /** Options fixed for the lifetime of a loaded protocol. */
 export interface ProtocolOptions {
   /** Handler plugin name. */
@@ -115,32 +99,16 @@ export interface StreamOptions {
   styleInventory?: string;
 }
 
-/** Response from `renderComponentTemplates()` for on-demand component loading. */
-export interface ComponentTemplatesResponse {
-  buildId?: string;
-  styleInventory?: string;
-  /** Versioned component style definitions and ordered closures. */
-  componentStyles: ComponentStyles;
-  /** JSON-safe component template metadata keyed by tag name. */
-  templates: Record<string, unknown>;
-  /** JavaScript condition closure arrays keyed by tag name. */
-  /** Updated hex bitmask of loaded component templates. */
-  inventory: string;
-}
-
 /** Complete JSON partial response from the server for client-side navigation. */
 export interface PartialResponse {
   buildId?: string;
   styleInventory?: string;
   /** Application state for the matched route. */
   state: Record<string, unknown>;
-  /** JSON-safe component template metadata keyed by tag name. */
-  templates: Record<string, unknown>;
-  /** JavaScript condition closure arrays keyed by tag name. */
+  /** Scriptless `th: 1` static host component tags present in the matched route. */
+  staticHosts?: string[];
   /** Versioned component style definitions and ordered closures. */
   componentStyles: ComponentStyles;
-  /** Updated hex bitmask of loaded component templates. */
-  inventory: string;
   /** The request path. */
   path: string;
   /** Matched route chain — one entry per nesting level. */
@@ -232,8 +200,6 @@ interface NativeProtocol {
     requestPath: string,
     inventoryHex: string,
   ): string;
-  renderComponentTemplates(componentTags: string[], inventoryHex: string): string;
-  renderSharedTemplatesModule(entryId?: string): SharedTemplatesModule;
   tokens(): string[];
 }
 
@@ -477,22 +443,6 @@ export class Protocol {
       requestPath,
       inventoryHex,
     );
-  }
-
-  /** Render component templates and styles for on-demand loading. */
-  renderComponentTemplates(
-    componentTags: string[],
-    inventoryHex: string,
-  ): string {
-    return this.#native.renderComponentTemplates(componentTags, inventoryHex);
-  }
-
-  /**
-   * Render an immutable ES module registering all non-lazy component templates
-   * reachable from `entryId` and its routes.
-   */
-  renderSharedTemplatesModule(entryId?: string): SharedTemplatesModule {
-    return this.#native.renderSharedTemplatesModule(entryId);
   }
 
   /** Return CSS token names in build order. */

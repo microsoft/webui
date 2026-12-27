@@ -8,15 +8,23 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::client::parse_meta::{AttrPart, EventArg, PathSpec, PlanAtom, PlannedCond};
-use crate::js_str::{push_js_string, push_prop_access};
+use crate::js_str::{push_js_string, push_opt_prop_access, push_prop_access};
 use crate::CodegenError;
+
+/// Mutable codegen flags tracking hoisted locals (`_a`, `_sv`) inside one emitted function.
+#[derive(Default)]
+pub(crate) struct ExprFlags {
+    pub(crate) uses_tmp: bool,
+    pub(crate) allow_sv: bool,
+    pub(crate) uses_sv: bool,
+}
 
 /// Shared emission context passed to expression/condition codegen helpers.
 pub(crate) struct ExprCtx<'a> {
     pub(crate) paths: &'a [PathSpec],
     pub(crate) scope: &'a ScopeCtx,
     pub(crate) imports: &'a mut RuntimeImports,
-    pub(crate) uses_tmp: &'a mut bool,
+    pub(crate) flags: &'a mut ExprFlags,
 }
 
 /// Tracks which runtime helpers are imported from `@microsoft/webui-framework/aot-runtime.js`.
@@ -110,31 +118,48 @@ pub(crate) enum ScopeLookup {
     Dynamic,
 }
 
-/// Emit a monomorphic host-root read: `(h.$ts ? _r(h, "key") : h.key)`.
+/// Emit a compact host-root read: `_r(h,"key")`.
 pub(crate) fn emit_host_root(out: &mut String, root: &str, imports: &mut RuntimeImports) {
     imports.need("_r");
-    out.push_str("(h.$ts?_r(h,");
+    out.push_str("_r(h,");
     push_js_string(out, root);
-    out.push_str("):");
-    push_prop_access(out, "h", root);
     out.push(')');
 }
 
 /// Emit a monomorphic JS expression evaluating `path` in `scope`.
-/// Sets `*uses_tmp = true` if the emitted expression assigns to local `_a`.
+/// Updates `flags` when the emitted expression uses hoisted locals (`_a`, `_sv`).
 pub(crate) fn emit_path_expr(
     out: &mut String,
     path: &PathSpec,
     scope: &ScopeCtx,
     imports: &mut RuntimeImports,
-    uses_tmp: &mut bool,
+    flags: &mut ExprFlags,
 ) {
     let segs = path.segments();
     let root = segs.first().copied().unwrap_or("");
     let rest = if segs.len() > 1 { &segs[1..] } else { &[] };
 
+    let lookup = scope.has_scope_var(root);
+
+    // Hoisted `<for>` own-frame object guard (`_sv`): emit `_sv?.prop` (11 B) instead of
+    // repeating `(s.v!=null&&typeof s.v==="object"?s.v.prop:void 0)` (58 B).
+    if lookup == ScopeLookup::OwnFrame && flags.allow_sv && !rest.is_empty() && rest[0] != "length"
+    {
+        flags.uses_sv = true;
+        if rest.len() == 1 {
+            push_opt_prop_access(out, "_sv", rest[0]);
+            return;
+        }
+        flags.uses_tmp = true;
+        out.push_str("((_a=");
+        push_opt_prop_access(out, "_sv", rest[0]);
+        out.push(')');
+        emit_path_tail(out, &rest[1..], imports);
+        return;
+    }
+
     let mut base = String::new();
-    let simple_base = match scope.has_scope_var(root) {
+    let simple_base = match lookup {
         ScopeLookup::DirectItem => {
             base.push('v');
             true
@@ -182,10 +207,14 @@ pub(crate) fn emit_path_expr(
     }
 
     // General unrolled monomorphic chain using function-local `_a`.
-    *uses_tmp = true;
+    flags.uses_tmp = true;
     out.push_str("((_a=");
     out.push_str(&base);
     out.push(')');
+    emit_path_tail(out, rest, imports);
+}
+
+fn emit_path_tail(out: &mut String, rest: &[&str], imports: &mut RuntimeImports) {
     let last_idx = rest.len() - 1;
     for (idx, &seg) in rest.iter().enumerate() {
         if idx < last_idx {
@@ -224,7 +253,7 @@ pub(crate) fn emit_parts_expr(
                 })?;
                 ec.imports.need("_s");
                 out.push_str("_s(");
-                emit_path_expr(out, path, ec.scope, ec.imports, ec.uses_tmp);
+                emit_path_expr(out, path, ec.scope, ec.imports, ec.flags);
                 out.push(')');
             }
         }
@@ -244,7 +273,7 @@ pub(crate) fn emit_parts_expr(
                 })?;
                 ec.imports.need("_s");
                 out.push_str("_s(");
-                emit_path_expr(out, path, ec.scope, ec.imports, ec.uses_tmp);
+                emit_path_expr(out, path, ec.scope, ec.imports, ec.flags);
                 out.push(')');
             }
         }
@@ -276,7 +305,7 @@ pub(crate) fn emit_condition_expr(
             out.push('!');
         }
         out.push_str("_t(");
-        emit_path_expr(out, path, ec.scope, ec.imports, ec.uses_tmp);
+        emit_path_expr(out, path, ec.scope, ec.imports, ec.flags);
         out.push(')');
         return Ok(());
     }
@@ -396,7 +425,7 @@ fn emit_single_test(
     if cmp == 0 {
         ec.imports.need("_t");
         out.push_str("_t(");
-        emit_path_expr(out, left_path, ec.scope, ec.imports, ec.uses_tmp);
+        emit_path_expr(out, left_path, ec.scope, ec.imports, ec.flags);
         out.push(')');
         return Ok(());
     }
@@ -412,7 +441,7 @@ fn emit_single_test(
     };
 
     out.push('(');
-    emit_path_expr(out, left_path, ec.scope, ec.imports, ec.uses_tmp);
+    emit_path_expr(out, left_path, ec.scope, ec.imports, ec.flags);
     out.push_str(op_str);
     if (op & 8) != 0 {
         let right_slot = usize::try_from(atom_as_i64(&plan[offset + 2])?).map_err(|_| {
@@ -422,7 +451,7 @@ fn emit_single_test(
             CodegenError::InvalidProtocol("condition right path ref out of bounds".to_owned())
         })?;
         let right_path = resolve_path(ec.paths, right_ref)?;
-        emit_path_expr(out, right_path, ec.scope, ec.imports, ec.uses_tmp);
+        emit_path_expr(out, right_path, ec.scope, ec.imports, ec.flags);
     } else {
         emit_plan_literal(out, &plan[offset + 2]);
     }
@@ -458,26 +487,37 @@ fn resolve_path(paths: &[PathSpec], idx: usize) -> Result<&PathSpec, CodegenErro
         .ok_or_else(|| CodegenError::InvalidProtocol(format!("path index {idx} out of bounds")))
 }
 
-/// Emit a runtime `hasStateRoot` guard expression for a list of path refs when `rk` is true.
-pub(crate) fn emit_paths_known_guard(
+/// Emit a runtime `hasStateRoot` guard expression for `path_refs` when `rk` is true,
+/// omitting any `PathSpec::Single(k)` already guaranteed by an enclosing hoisted guard.
+/// Returns `true` if a guard condition was written to `out`.
+pub(crate) fn emit_paths_known_guard_skip(
     out: &mut String,
     path_refs: &[usize],
     paths: &[PathSpec],
     imports: &mut RuntimeImports,
-) -> Result<(), CodegenError> {
+    skip_single_root: Option<&str>,
+) -> Result<bool, CodegenError> {
     if path_refs.is_empty() {
-        out.push_str("true");
-        return Ok(());
+        return Ok(false);
     }
-    imports.need("_hs");
-    out.push_str("!rk||");
     let mut seen: BTreeSet<usize> = BTreeSet::new();
     let mut unique: Vec<usize> = Vec::with_capacity(path_refs.len());
     for &idx in path_refs {
+        let path = resolve_path(paths, idx)?;
+        if let (Some(skip), PathSpec::Single(s)) = (skip_single_root, path) {
+            if s == skip {
+                continue;
+            }
+        }
         if seen.insert(idx) {
             unique.push(idx);
         }
     }
+    if unique.is_empty() {
+        return Ok(false);
+    }
+    imports.need("_hs");
+    out.push_str("!rk||");
     if unique.len() > 1 {
         out.push('(');
     }
@@ -493,14 +533,26 @@ pub(crate) fn emit_paths_known_guard(
     if unique.len() > 1 {
         out.push(')');
     }
-    Ok(())
+    Ok(true)
 }
 
-/// Emit a `PathSpec` literal (`"foo"` or `["a","b"]`).
+/// Emit a compact `PathSpec` literal: dot-joined string `"a.b"` when segments contain no `.`
+/// (zero per-call JS Array allocation), falling back to `["a.x","b"]` otherwise.
 pub(crate) fn emit_path_spec_literal(out: &mut String, path: &PathSpec) {
     match path {
         PathSpec::Single(s) => push_js_string(out, s),
         PathSpec::Multi(segs) => {
+            if !segs.is_empty() && segs.iter().all(|s| !s.is_empty() && !s.contains('.')) {
+                let mut joined = String::with_capacity(segs.iter().map(|s| s.len() + 1).sum());
+                for (i, seg) in segs.iter().enumerate() {
+                    if i > 0 {
+                        joined.push('.');
+                    }
+                    joined.push_str(seg);
+                }
+                push_js_string(out, &joined);
+                return;
+            }
             out.push('[');
             for (i, seg) in segs.iter().enumerate() {
                 if i > 0 {
@@ -520,7 +572,7 @@ pub(crate) fn emit_event_arg_expr(
     arg: &EventArg,
     scope: &ScopeCtx,
     imports: &mut RuntimeImports,
-    uses_tmp: &mut bool,
+    flags: &mut ExprFlags,
 ) {
     match arg {
         EventArg::Event => out.push_str("ev"),
@@ -536,7 +588,7 @@ pub(crate) fn emit_event_arg_expr(
             } else {
                 PathSpec::Single(raw.clone())
             };
-            emit_path_expr(out, &spec, scope, imports, uses_tmp);
+            emit_path_expr(out, &spec, scope, imports, flags);
         }
     }
 }

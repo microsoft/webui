@@ -12,6 +12,7 @@
 
 import { resolveAsset } from '../asset-base.js';
 import type { ComponentStyles } from './style-catalog.js';
+import { aotRegistry } from './dom.js';
 import {
   awaitPreloadLink,
   collectRootLinkHrefs,
@@ -96,5 +97,6 @@ export function installLightLinkStylesRuntime(): void {
     window.__webuiPrepareResources ??= prepareLightLinkRoots;
     window.__webuiPreloadStyles ??= preloadLightLinkStyles;
     window.__webuiDocumentLinks = documentLinks;
+    (window as { __webuiHasShadow?: (tag: string) => boolean }).__webuiHasShadow ??= (tag: string) => Boolean(aotRegistry.get(tag)?.sd);
   }
 }

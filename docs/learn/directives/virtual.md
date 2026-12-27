@@ -12,33 +12,25 @@ browser keeps only the visible viewport window mounted in the DOM.
 Virtualization is **strictly opt-in**. Pages that do not import a virtual
 subpath ship no virtualization code.
 
-## Setup: opt-in subpath imports
+## Setup: opt-in entrypoint import
 
-Import only the subpath(s) your application uses **once before
-`startRuntime()`**:
+Import `@microsoft/webui-framework/virtual.js` **once before `startRuntime()`**
+to enable fixed 1D lists, variable-height measured 1D lists, uniform 2D grids,
+and extreme scroll-rail extents:
 
 ```ts
-// Fixed-height 1D lists:
-import '@microsoft/webui-framework/virtual/fixed.js';
-
-// Variable-height measured 1D lists (also installs fixed.js):
-import '@microsoft/webui-framework/virtual/measured.js';
-
-// Uniform 2D grids (also installs fixed.js):
-import '@microsoft/webui-framework/virtual/grid.js';
-
-// Datasets whose total scroll extent can exceed safe native scroll limits:
-import '@microsoft/webui-framework/virtual/rail.js';
-
+import '@microsoft/webui-framework/virtual.js';
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-startRuntime();
+import { registerAotClient } from './aot/entry.client.mjs';
+
+startRuntime({ client: registerAotClient });
 ```
 
-If a template uses `<for virtual-*>` without importing its virtual subpath,
-development builds log a warning naming the missing import, inert SSR spacer
-elements are stripped cleanly during hydration (including when state is
-deferred), and the list falls back safely to ordinary repeat rendering without
-crashing.
+If a template uses `<for virtual-*>` without importing
+`@microsoft/webui-framework/virtual.js`, development builds log a warning
+naming the missing import, inert SSR spacer elements are stripped cleanly
+during hydration (including when state is deferred), and the list falls back
+safely to ordinary repeat rendering without crashing.
 
 ## Custom-element row lifecycle
 
@@ -60,7 +52,7 @@ instances (`connectedCallback`) when scrolled back in:
 | --- | --- |
 | Short lists | Plain `<for>` — preserves native `Ctrl+F`, printing, and full text selection with no extra JavaScript. |
 | Medium static or document lists | Plain `<for>` with CSS `content-visibility: auto; contain-intrinsic-block-size: auto <height>` (and `hidden="until-found"` for collapsed sections). Use `contain-intrinsic-block-size` so inline width does not collapse in flex/grid layouts. |
-| Large lists, heavy component rows, live chat/log feeds, or dense 2D grids | `<for virtual-*>` with `key="{{item.id}}"` and the matching `@microsoft/webui-framework/virtual/*` import. (Virtualized rows intentionally omit `content-visibility: auto` so overscan stays pre-painted, `ResizeObserver` measures accurately, and focus rings/popovers/tables are never clipped.) |
+| Large lists, heavy component rows, live chat/log feeds, or dense 2D grids | `<for virtual-*>` with `key="{{item.id}}"` and `@microsoft/webui-framework/virtual.js`. (Virtualized rows intentionally omit `content-visibility: auto` so overscan stays pre-painted, `ResizeObserver` measures accurately, and focus rings/popovers/tables are never clipped.) |
 
 ## Authoring attributes
 
@@ -68,19 +60,19 @@ Every virtualized `<for>` requires one sizing attribute (`virtual-row-size` for
 fixed heights, or `virtual-estimate-size` for **variable row heights**) and a
 compiler-only `key` attribute on `<for>` or on its row root element (not both). Sizing attributes accept
 bare pixel numbers (`"44"`) or CSS length units (`px`, `rem`, `em`, `lh`, `vh`,
-`vw`, `pt`, etc. — e.g. `"2.75rem"` or `"3em"`). Non-pixel units emit native CSS
+`vw`, `pt`, etc. - e.g. `"2.75rem"` or `"3em"`). Non-pixel units emit native CSS
 units in SSR spacers and resolve live on the client via an inert `ResizeObserver`
 probe with zero per-scroll style readbacks.
 
 | Attribute | Purpose |
 | --- | --- |
 | `virtual-row-size="<length>"` | Fixed row height (e.g. `"44"`, `"44px"`, `"2.75rem"`, `"3em"`). Mutually exclusive with `virtual-estimate-size`. |
-| `virtual-estimate-size="<length>"` | **Variable row heights:** initial height estimate (e.g. `"148"`, `"9rem"`) measured automatically via a single Document-shared `ResizeObserver` and Fenwick prefix tree (import `@microsoft/webui-framework/virtual/measured.js`). Mutually exclusive with `virtual-row-size`. |
+| `virtual-estimate-size="<length>"` | **Variable row heights:** initial height estimate (e.g. `"148"`, `"9rem"`) measured automatically via a single Document-shared `ResizeObserver` and Fenwick prefix tree. Mutually exclusive with `virtual-row-size`. |
 | `key="{{item.id}}"` | Required on `<for>` or on its row root element (not both) to keep identity, focus, IME, and popovers attached to items. |
 | `virtual-scroll-root="#id" \| "window"` | Optional. Defaults to the immediate parent of `<for>`. Use `#id` for an ancestor scroll container in the same template (such as a wrapper around `<table><tbody>` or a shared header+list pane) or `"window"` for full-page scrolling. |
 | `virtual-anchor="start" \| "end"` | Optional. Defaults to `"start"`. Use `"end"` for chat transcripts and live log feeds that follow the bottom, detach on upward scroll, reattach at the bottom, and keep reading position stable when older items prepend. |
 | `virtual-count="{{total}}"` + `virtual-start="{{offset}}"` + `@virtual-range="{onRange(e)}"` | Optional sparse / server-windowed mode for very large datasets where the page keeps only a bounded slice in memory. State and fetching remain application-owned. |
-| `virtual-column-size="<length>"` + `virtual-columns="{{cols}}"` | Optional uniform 2D grid mode (requires `virtual-row-size`; accepts `px`, `rem`, `em`, `vw`, etc.; import `virtual/grid.js`). |
+| `virtual-column-size="<length>"` + `virtual-columns="{{cols}}"` | Optional uniform 2D grid mode (requires `virtual-row-size`; accepts `px`, `rem`, `em`, `vw`, etc.). |
 | `virtual-overscan="<n>"` | Optional explicit integer row overscan override (`0..64`). Omit to use the velocity-aware default. |
 | `virtual-ssr-count="<n>"` | Optional server-only integer cap (`0..1000`) on SSR-rendered rows (default: `40` for resident 1D lists, full supplied slice for sparse 1D lists, `12` row tracks for 2D grids). Unrendered rows fold into spacer height so Frame-0 scroll extent stays exact. Set `"0"` to emit only spacers during SSR. |
 | `virtual-sticky` | Optional on a direct-child heading inside a conditional `<if>` branch of a resident (non-sparse) 1D block or list `<for>` to pin the active section heading with native CSS `position: sticky`. Rejected at build time when combined with sparse mode (`virtual-count`), `<tbody>`, or 2D grids because off-slice preceding headings are not resident in memory. |

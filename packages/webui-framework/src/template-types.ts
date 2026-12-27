@@ -344,3 +344,45 @@ export interface TemplateMeta extends TemplateBlockMeta {
    */
   wp?: 1 | 2 | 3 | 4;
 }
+
+declare global {
+  interface WebUIRuntimeGlobal {
+    /**
+     * Base URL or path, ending in `/`, of compiler-emitted assets when they are
+     * not served relative to the document. It may be relative to the document.
+     */
+    assetBase?: string;
+    buildId?: string;
+    /** Hex bitset of component style resources this document holds. */
+    styleInventory?: string;
+    inventoryEpoch?: number;
+    /** CSP nonce for scripts and styles the runtime inserts. */
+    nonce?: string;
+    state?: Record<string, unknown>;
+    /** Scriptless `th: 1` static host component tags present on this document. */
+    staticHosts?: string[];
+    componentAssetStyles?: Record<string, readonly string[]>;
+    templateHostExclusions?: Set<string>;
+    componentStyles?: import('./element/style-catalog.js').ComponentStyles;
+    [key: string]: unknown;
+  }
+
+  interface Window {
+    /** Consolidated SSR metadata loaded from `#webui-data` or partial responses. */
+    __webui?: WebUIRuntimeGlobal;
+    __webuiDocumentLinks?: typeof import('./element/styles.js').documentLinks;
+    __webuiCaptureStyles?: (nodes: ArrayLike<Node>) => void;
+    __webuiRegisterComponentStyles?: (
+      value: unknown,
+      resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
+    ) => Promise<void> | undefined;
+    __webuiPrepareResources?: (
+      ids: readonly string[],
+      priority?: RequestPriority,
+    ) => Promise<void> | undefined;
+    __webuiPreloadStyles?: (
+      hrefs: readonly string[],
+      priority?: RequestPriority,
+    ) => Promise<void> | undefined;
+  }
+}

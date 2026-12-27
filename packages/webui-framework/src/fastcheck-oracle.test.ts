@@ -4,9 +4,9 @@
 import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import fc from 'fast-check';
-import type { AotComponentSpec, AotHost, AotView } from './aot/types.js';
-import { createRepeatKeyState, dotWalk, syncRepeat } from './element/diff.js';
-import type { RepeatBinding, RepeatHost, ScopeFrame, TemplateInstance } from './element/types.js';
+import type { AotComponentSpec, AotHost, AotLeafRow, AotLeafSpec, AotView } from './element/aot-types.js';
+import { _forF, _rf } from './element/diff.js';
+import { dotWalk } from './element/path.js';
 import {
   enqueueRender,
   finishRender,
@@ -60,7 +60,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
     );
   });
 
-  test('keyed syncRepeat preserves exact order, surviving identity, and zero leaked instances across random mutations', () => {
+  test('keyed AOT _forF preserves exact order, surviving identity, and zero leaked rows across random mutations', () => {
     type Op =
       | { kind: 'insert'; idx: number; item: KeyedItem }
       | { kind: 'delete'; idx: number }
@@ -86,37 +86,76 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
     );
 
     fc.assert(
-      fc.property(fc.boolean(), fc.array(arbOp, { minLength: 1, maxLength: 40 }), (useFs3, ops) => {
-        const rowMeta = useFs3 ? { h: '', fs: 3 as const, dp: { item: [0] } } : { h: '' };
-        // Minimal in-memory DOM container to verify exact node sequence & zero leaks.
+      fc.property(fc.array(arbOp, { minLength: 1, maxLength: 40 }), (ops) => {
         interface FakeNode {
+          nodeType: number;
           parentNode: FakeContainer | null;
           nextSibling: FakeNode | null;
           id: number;
-          owner?: TemplateInstance;
+          row?: AotLeafRow;
         }
         interface FakeContainer {
+          nodeType: number;
           children: FakeNode[];
+          firstChild: FakeNode | null;
+          lastChild: FakeNode | null;
+          textContent: string;
           insertBefore(node: FakeNode, ref: FakeNode | null): FakeNode;
+          appendChild(node: FakeNode): FakeNode;
           removeChild(node: FakeNode): FakeNode;
         }
 
         const relink = (c: FakeContainer): void => {
+          c.firstChild = c.children[0] ?? null;
+          c.lastChild = c.children[c.children.length - 1] ?? null;
           for (let i = 0; i < c.children.length; i++) {
             c.children[i].parentNode = c;
             c.children[i].nextSibling = c.children[i + 1] ?? null;
           }
         };
-        const container: FakeContainer = {
+        const container: FakeContainer & { ownerDocument: unknown } = {
+          nodeType: 1,
+          ownerDocument: {
+            createDocumentFragment: () => ({
+              nodeType: 11,
+              children: [] as FakeNode[],
+              firstChild: null as FakeNode | null,
+              lastChild: null as FakeNode | null,
+              appendChild(n: FakeNode) {
+                this.children.push(n);
+                this.firstChild = this.children[0] ?? null;
+                this.lastChild = this.children[this.children.length - 1] ?? null;
+                return n;
+              },
+            }),
+          },
           children: [],
+          firstChild: null,
+          lastChild: null,
+          get textContent() { return ''; },
+          set textContent(v: string) {
+            if (v === '') {
+              for (const ch of this.children) { ch.parentNode = null; ch.nextSibling = null; }
+              this.children.length = 0;
+              relink(this);
+            }
+          },
           insertBefore(node: FakeNode, ref: FakeNode | null): FakeNode {
-            const existing = this.children.indexOf(node);
-            if (existing >= 0) this.children.splice(existing, 1);
-            const target = ref ? this.children.indexOf(ref) : -1;
-            if (target >= 0) this.children.splice(target, 0, node);
-            else this.children.push(node);
+            const toInsert = node.nodeType === 11
+              ? (node as unknown as { children: FakeNode[] }).children.splice(0)
+              : [node];
+            for (const item of toInsert) {
+              const existing = this.children.indexOf(item);
+              if (existing >= 0) this.children.splice(existing, 1);
+              const target = ref ? this.children.indexOf(ref) : -1;
+              if (target >= 0) this.children.splice(target, 0, item);
+              else this.children.push(item);
+            }
             relink(this);
             return node;
+          },
+          appendChild(node: FakeNode): FakeNode {
+            return this.insertBefore(node, null);
           },
           removeChild(node: FakeNode): FakeNode {
             const idx = this.children.indexOf(node);
@@ -129,75 +168,58 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
         };
 
         let nextNodeId = 1;
-        const anchor: FakeNode = { parentNode: container, nextSibling: null, id: 0 };
+        const anchor: FakeNode = { nodeType: 8, parentNode: container, nextSibling: null, id: 0 };
         container.children.push(anchor);
         relink(container);
 
         let items: KeyedItem[] = [];
-        const liveInstances = new Set<TemplateInstance>();
-
-        const host: RepeatHost = {
-          $resolveValue: () => items,
-          $hasStateRoot: () => true,
-          $createBlockInstance: (_blockIndex: number, scope?: ScopeFrame) => {
-            const node: FakeNode = { parentNode: null, nextSibling: null, id: nextNodeId++ };
-            const inst: TemplateInstance = {
-              meta: rowMeta,
-              container: container as unknown as ParentNode & Node,
-              nodes: [node as unknown as Node],
-              targets: [],
-              conds: [],
-              repeats: [],
-              scope,
-            };
-            node.owner = inst;
-            liveInstances.add(inst);
-            return inst;
+        const leafSpec: AotLeafSpec = {
+          m(item: unknown) {
+            const node: FakeNode = { nodeType: 1, parentNode: null, nextSibling: null, id: nextNodeId++ };
+            const row: AotLeafRow = { n: node as unknown as Element, v: item };
+            node.row = row;
+            return row;
           },
-          $updateInstance: () => {},
-          $removeInstance: (inst: TemplateInstance) => {
-            liveInstances.delete(inst);
-            for (const n of inst.nodes) {
-              container.removeChild(n as unknown as FakeNode);
-            }
+          p(row: AotLeafRow, item: unknown) {
+            row.v = item;
           },
-          $changeStructure: () => {},
-          $insertInstanceBefore: (ref: Node | null, _parent: ParentNode & Node, inst: TemplateInstance) => {
-            for (const n of inst.nodes) {
-              container.insertBefore(n as unknown as FakeNode, ref as unknown as FakeNode | null);
-            }
+          y() { return null; },
+        };
+        const host = {
+          ownerDocument: {
+            createDocumentFragment: () => ({
+              nodeType: 11,
+              children: [] as FakeNode[],
+              firstChild: null as FakeNode | null,
+              lastChild: null as FakeNode | null,
+              appendChild(n: FakeNode) {
+                this.children.push(n);
+                this.firstChild = this.children[0] ?? null;
+                this.lastChild = this.children[this.children.length - 1] ?? null;
+                return n;
+              },
+            }),
           },
-        };
-
-        const rootInstance: TemplateInstance = {
-          meta: { h: '' },
-          container: container as unknown as ParentNode & Node,
-          nodes: [],
-          targets: [],
-          conds: [],
-          repeats: [],
-        };
-
-        const keyState = createRepeatKeyState('id');
-        keyState.warned = true; // Duplicate-key fallback is intentionally exercised by arbitrary inputs.
-        const repeat: RepeatBinding = {
-          collection: 'items',
-          itemVar: 'item',
-          blockIndex: 0,
-          container: container as unknown as ParentNode & Node,
-          start: anchor as unknown as Comment,
-          owner: rootInstance,
-          instances: [],
-          keyState,
-        };
+          $k: () => true,
+          $i: () => false,
+          $a: () => false,
+          $b: (fn: () => void) => fn(),
+        } as unknown as AotHost;
+        const rep = _rf(
+          leafSpec,
+          (item: unknown) => (item as KeyedItem).id,
+          container as unknown as ParentNode & Node,
+          anchor as unknown as Comment,
+          'items',
+          undefined,
+        );
 
         for (const op of ops) {
-          // Track unique-key identity map before mutation to verify surviving unique rows keep identity.
           const prevUniqueKeys = new Set(items.map(i => i.id)).size === items.length;
-          const prevByKey = new Map<string, TemplateInstance>();
+          const prevByKey = new Map<string, AotLeafRow>();
           if (prevUniqueKeys) {
             for (let i = 0; i < items.length; i++) {
-              prevByKey.set(items[i].id, repeat.instances[i]);
+              prevByKey.set(items[i].id, rep.rs[i]);
             }
           }
 
@@ -244,29 +266,23 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
               break;
           }
 
-          syncRepeat(host, repeat, undefined);
+          _forF(host, rep, items, false);
 
-          // 1. Exact count and zero leaked instances.
-          assert.equal(repeat.instances.length, items.length);
-          assert.equal(liveInstances.size, items.length);
+          assert.equal(rep.rs.length, items.length);
           assert.equal(container.children.length, items.length + 1);
           assert.equal(container.children[0], anchor);
 
-          // 2. Exact DOM child order matches `items` and `repeat.instances`.
           for (let i = 0; i < items.length; i++) {
-            const inst = repeat.instances[i];
-            assert.equal(inst.scope?.value, items[i]);
-            assert.equal(container.children[i + 1].owner, inst);
+            assert.equal(rep.rs[i].v, items[i]);
+            assert.equal(container.children[i + 1].row, rep.rs[i]);
           }
 
-          // 3. When both previous and next collections have unique keys, every surviving key
-          //    must retain its exact TemplateInstance identity (`===`).
           const nextUniqueKeys = new Set(items.map(i => i.id)).size === items.length;
           if (prevUniqueKeys && nextUniqueKeys) {
             for (let i = 0; i < items.length; i++) {
               const prev = prevByKey.get(items[i].id);
               if (prev) {
-                assert.equal(repeat.instances[i], prev, `surviving key ${items[i].id} lost identity`);
+                assert.equal(rep.rs[i], prev, `surviving key ${items[i].id} lost identity`);
               }
             }
           }
@@ -364,8 +380,8 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
         define(tag: string, ctor: CustomElementConstructor) { defined.set(tag, ctor); },
       };
 
-      const { AotElement, registerAotTemplates, startRuntime } = await import('./aot/element.js');
-      const { _pt, _vw } = await import('./aot/dom.js');
+      const { AotElement, registerAotTemplates, startRuntime } = await import('./element.js');
+      const { _pt, _vw } = await import('./element/dom.js');
 
       const patch = (host: AotHost, view: AotView): void => {
         const val = host.$ts && Object.hasOwn(host.$ts, 'label') ? host.$ts.label : '';

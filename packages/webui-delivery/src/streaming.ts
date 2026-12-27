@@ -32,7 +32,7 @@ export interface StreamingContext {
   readonly injectedCss: Set<string>;
   setDeferredReader(reader: Promise<void> | null): void;
   setDeferredGeneration(gen: number): void;
-  updateInventory(inv: string, styleInventory?: string): void;
+  updateInventory(styleInventory: string): void;
   settleCacheStream(requestPath: string, data: StreamingPartialResponse, completed: boolean, accounted?: boolean): void;
   /** Reaccount retained state as each deferred record arrives, without delaying rendering. */
   refreshCacheStream?(
@@ -69,7 +69,7 @@ export async function readStreamingPartial(
     }
 
     const ready = registerTemplatesAndStyles(
-      data, context.nonce, (inventory, styles) => context.updateInventory(inventory, styles),
+      data, context.nonce, styles => context.updateInventory(styles),
     );
     injectCssLinks(data, context.injectedCss);
     context.onMetadata?.(data);

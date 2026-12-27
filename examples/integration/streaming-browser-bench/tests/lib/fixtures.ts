@@ -149,8 +149,47 @@ window.__defineBenchIsland = function defineBenchIsland() {
 };
 `;
 
+const ISLAND_AOT_CLIENT = `
+import { _ft, _hs, _pt, _r, _reg, _s, _vw } from './aot-runtime.js';
+
+const _hIsland = { h: '<span></span><em></em>' };
+function _pIsland(h, v, s, k, rk) {
+  if (k === void 0) {
+    _pIsland(h, v, s, 'label', rk);
+    _pIsland(h, v, s, 'note', rk);
+    return;
+  }
+  if (k === 'label' && (!rk || _hs(h, s, 'label'))) {
+    _pt(v.t[0], _s(h.$ts ? _r(h, 'label') : h.label));
+  } else if (k === 'note' && (!rk || _hs(h, s, 'note'))) {
+    _pt(v.t[1], _s(h.$ts ? _r(h, 'note') : h.note));
+  }
+}
+const _islandSpec = {
+  r: {
+    h: _hIsland,
+    m: 0,
+    y(h, rt, s) {
+      const v = _vw(rt, s, void 0, 2, 0, 0, _pIsland);
+      const e1 = rt.firstElementChild;
+      const e2 = e1 ? e1.nextElementSibling : null;
+      if (e1) v.t[0] = _ft(e1);
+      if (e2) v.t[1] = _ft(e2);
+      return v;
+    },
+    p: _pIsland,
+  },
+  tr: ['label', 'note'],
+  dk: ['label', 'note'],
+  bs: [_hIsland],
+};
+function registerAotClient() {
+  _reg({ 'bench-island': _islandSpec });
+}
+`;
+
 const ORDINARY_ENTRY =
-  `import { startRuntime } from './runtime.js';\nimport { WebUIElement } from './index.js';\nstartRuntime();\n${ISLAND_DEFINITION}`;
+  `import { startRuntime } from './runtime.js';\nimport { WebUIElement } from './index.js';\n${ISLAND_AOT_CLIENT}\nstartRuntime({ client: registerAotClient });\n${ISLAND_DEFINITION}`;
 
 const STREAMING_ENTRY =
   `import { startStreaming } from './streaming-runtime.js';\nimport { streamingSpans } from './streaming-spans.js';\nimport { streamingStyles } from './streaming-styles-entry.js';\nimport { streamingStaticHosts } from './streaming-template-hosts.js';\nstartStreaming({ spans: streamingSpans, styles: streamingStyles, staticHosts: streamingStaticHosts(() => import('./static-hosts.js').then((m) => m.staticHosts())) });\n${ORDINARY_ENTRY}`;

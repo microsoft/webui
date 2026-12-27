@@ -23,8 +23,6 @@ pub struct ComponentData {
     /// for components without CSS.
     /// Ordered style closures decide which Document or ShadowRoot owns the link.
     pub css_href: String,
-    /// WebUI plugin component metadata, including condition plans, as JSON.
-    pub template_json: String,
     /// Exact @observable + @attr property keys when hydration_mode is KEYS.
     /// Existing SSR host attributes take precedence; bootstrap state fills
     /// attribute-backed properties that were not materialized on the host.
@@ -64,6 +62,12 @@ pub struct ComponentData {
     /// Absent when the component inherits WebUIProtocol.css_strategy.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub css_strategy: Option<i32>,
+    /// True when this component is a scriptless static template host (`"th":1`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_template_host: bool,
+    /// True when this component was compiled by the WebUI plugin.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub has_client_template: bool,
 }
 /// A graph over one lexical value at a time. Scope edges keep that value;
 /// repeat edges descend to collection items. Only scope edges can be gated.
@@ -460,7 +464,6 @@ pub struct WebUiFragmentIf {
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct ClientFragmentData {
     pub owner: String,
-    pub template_json: String,
     /// Ordinary template resources required by this section; nested lazy edges
     /// are separate roots and are not implicit preload dependencies.
     pub dependencies: Vec<String>,
@@ -973,7 +976,6 @@ impl WireMessage for ComponentData {
         crate::wire::encode_string(1, &self.template, buf);
         crate::wire::encode_string(2, &self.css, buf);
         crate::wire::encode_string(3, &self.css_href, buf);
-        crate::wire::encode_string(4, &self.template_json, buf);
         crate::wire::encode_string_repeated(6, &self.hydration_keys, buf);
         crate::wire::encode_string_repeated(7, &self.navigation_keys, buf);
         crate::wire::encode_i32(8, self.hydration_mode, buf);
@@ -983,12 +985,13 @@ impl WireMessage for ComponentData {
         crate::wire::encode_bool(12, self.ssr_only_html, buf);
         crate::wire::encode_bool(13, self.inert_ssr_only, buf);
         crate::wire::encode_i32_opt(14, self.css_strategy, buf);
+        crate::wire::encode_bool(15, self.is_template_host, buf);
+        crate::wire::encode_bool(16, self.has_client_template, buf);
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.template = crate::wire::read_string(wire_type, input)?; Ok(()) }
         2 => { self.css = crate::wire::read_string(wire_type, input)?; Ok(()) }
         3 => { self.css_href = crate::wire::read_string(wire_type, input)?; Ok(()) }
-        4 => { self.template_json = crate::wire::read_string(wire_type, input)?; Ok(()) }
         6 => { self.hydration_keys.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
         7 => { self.navigation_keys.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
         8 => { self.hydration_mode = crate::wire::read_i32(wire_type, input)?; Ok(()) }
@@ -998,6 +1001,8 @@ impl WireMessage for ComponentData {
         12 => { self.ssr_only_html = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         13 => { self.inert_ssr_only = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         14 => { self.css_strategy = Some(crate::wire::read_i32(wire_type, input)?); Ok(()) }
+        15 => { self.is_template_host = crate::wire::read_bool(wire_type, input)?; Ok(()) }
+        16 => { self.has_client_template = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
@@ -1373,7 +1378,6 @@ impl ClientFragmentData {
 impl WireMessage for ClientFragmentData {
     fn encode_wire(&self, buf: &mut Vec<u8>) {
         crate::wire::encode_string(1, &self.owner, buf);
-        crate::wire::encode_string(3, &self.template_json, buf);
         crate::wire::encode_string_repeated(5, &self.dependencies, buf);
         crate::wire::encode_string_repeated(6, &self.state_keys, buf);
         crate::wire::encode_i32_opt(7, self.state_mode, buf);
@@ -1381,7 +1385,6 @@ impl WireMessage for ClientFragmentData {
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.owner = crate::wire::read_string(wire_type, input)?; Ok(()) }
-        3 => { self.template_json = crate::wire::read_string(wire_type, input)?; Ok(()) }
         5 => { self.dependencies.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
         6 => { self.state_keys.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
         7 => { self.state_mode = Some(crate::wire::read_i32(wire_type, input)?); Ok(()) }

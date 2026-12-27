@@ -13,5 +13,6 @@ import './src/test-light-about/test-light-about.js';
 startRuntime({ styles: lightLinkStyles });
 
 const router = new WebUIRouter();
-router.start({ transport: ndjson() });
+const aotRoutes = (window as unknown as { __lightAotRoutes?: (path: string) => Promise<unknown> }).__lightAotRoutes;
+router.start({ transport: ndjson(), aotRoutes });
 Object.assign(window, { __lightRouter: router });

@@ -18,86 +18,30 @@ pub use external_projection::compile_projection;
 pub use prepared_build::{prepare_build, JsFinishBuildOptions, JsPreparedBuild};
 pub use types::{
     JsBuildOptions, JsBuildResult, JsBuildStats, JsChunkGroup, JsChunkGroupComponent,
-    JsClientOptions, JsClientOutput, JsCssBundleOptions, JsCssBundleTier, JsCssManifest,
-    JsCssManifestChunk, JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile,
-    JsProjectionManifest, JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
+    JsCssBundleOptions, JsCssBundleTier, JsCssManifest, JsCssManifestChunk, JsGeneratedDeclaration,
+    JsGeneratedModule, JsLazyPackFile, JsProjectionManifest, JsRequiredCapabilities, JsSsrOptions,
+    JsSsrOutput,
 };
 
 pub(super) struct JsEmitConfig {
     pub(super) emit_ssr: bool,
-    pub(super) emit_client: bool,
-    pub(super) client_runtime_specifier: Option<String>,
 }
 
 /// Build a WebUI application from an app directory.
 ///
-/// Returns the compiled protocol bytes, CSS files, and build statistics.
+/// Returns the compiled protocol bytes, CSS files, split AOT client ES modules
+/// (when `plugin: "webui"`), and build statistics.
 #[napi]
 pub fn build(options: JsBuildOptions) -> napi::Result<JsBuildResult> {
     let emit_cfg = JsEmitConfig {
         emit_ssr: options.emit_js_ssr.unwrap_or(false),
-        emit_client: options.emit_js_client.unwrap_or(false),
-        client_runtime_specifier: options.js_client_runtime_specifier.clone(),
     };
     let opts = build_options(options)?;
-    if emit_cfg.emit_client {
-        resolve_build_js_client_plugin(opts.plugin)?;
-        if !opts.component_asset_roots.is_empty() {
-            return Err(NapiError::from_reason(
-                "Build error: emitJsClient cannot be combined with componentAssetRoots because emitted component assets use interpreted metadata. Omit emitJsClient when emitting component assets.",
-            ));
-        }
-    }
     let entry = opts.entry.clone();
     let plugin = opts.plugin;
     let result = webui::build(opts)
         .map_err(|e| NapiError::from_reason(format!("Build error: {}", e.chain_message())))?;
     js_build_result(result, &emit_cfg, &entry, plugin)
-}
-
-/// Compile serialized `protocol.bin` bytes into a split AOT JavaScript ESM
-/// client module graph (`aot/entry.client.mjs`, `aot/components/*.client.mjs`,
-/// `aot/styles/*.client.mjs`, and optional `aot/routes/*.client.mjs`).
-#[napi]
-pub fn emit_js_client(
-    protocol: Buffer,
-    options: Option<JsClientOptions>,
-) -> napi::Result<JsClientOutput> {
-    let entry = options
-        .as_ref()
-        .and_then(|o| o.entry.clone())
-        .unwrap_or_else(|| webui::DEFAULT_CLIENT_ENTRY.to_string());
-    let runtime_specifier = options
-        .and_then(|o| o.runtime_specifier)
-        .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
-    let client_opts = webui::JsClientOptions {
-        entry,
-        runtime_specifier,
-    };
-    let output = webui::emit_js_client_from_protobuf(&protocol, &client_opts)
-        .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
-    let files: Vec<String> = output
-        .files
-        .into_iter()
-        .flat_map(|f| [f.path, f.content])
-        .collect();
-    Ok(JsClientOutput {
-        entry: output.entry,
-        routes_entry: output.routes_entry,
-        files,
-    })
-}
-
-pub(super) fn resolve_build_js_client_plugin(plugin: Option<webui::Plugin>) -> napi::Result<()> {
-    match plugin {
-        Some(webui::Plugin::WebUI) => Ok(()),
-        Some(other) => Err(NapiError::from_reason(format!(
-            "Build error: emitJsClient requires plugin: \"webui\", not plugin: \"{other}\"."
-        ))),
-        None => Err(NapiError::from_reason(
-            "Build error: emitJsClient requires plugin: \"webui\".",
-        )),
-    }
 }
 
 /// Compile serialized `protocol.bin` bytes into a self-contained AOT JavaScript
@@ -236,6 +180,7 @@ fn build_options(options: JsBuildOptions) -> napi::Result<webui::BuildOptions> {
         theme,
         projection_manifests,
         keep_client_templates: options.keep_client_templates.unwrap_or(false),
+        js_client_runtime_specifier: options.js_client_runtime_specifier,
     };
 
     Ok(build_options)
@@ -285,32 +230,17 @@ pub(super) fn js_build_result(
         (None, None)
     };
 
-    let (js_client_entry, js_client_routes_entry, js_client_files) = if emit_cfg.emit_client {
-        resolve_build_js_client_plugin(plugin)?;
-        if !result.component_asset_files.is_empty() {
-            return Err(NapiError::from_reason(
-                "Build error: emitJsClient cannot be combined with componentAssetRoots because emitted component assets use interpreted metadata. Omit emitJsClient when emitting component assets.",
-            ));
-        }
-        let runtime_specifier = emit_cfg
-            .client_runtime_specifier
-            .clone()
-            .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
-        let client_opts = webui::JsClientOptions {
-            entry: default_entry.to_string(),
-            runtime_specifier,
+    let (js_client_entry, js_client_routes_entry, js_client_files) =
+        if let Some(output) = result.js_client_output {
+            let files: Vec<String> = output
+                .files
+                .into_iter()
+                .flat_map(|f| [f.path, f.content])
+                .collect();
+            (Some(output.entry), output.routes_entry, Some(files))
+        } else {
+            (None, None, None)
         };
-        let output = webui::emit_js_client(&result.protocol, &client_opts)
-            .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
-        let files: Vec<String> = output
-            .files
-            .into_iter()
-            .flat_map(|f| [f.path, f.content])
-            .collect();
-        (Some(output.entry), output.routes_entry, Some(files))
-    } else {
-        (None, None, None)
-    };
 
     // Flatten css_files into alternating [filename, content, ...] for JS interop
     let css_files: Vec<String> = result

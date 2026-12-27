@@ -4,16 +4,19 @@
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
-import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
+import * as aotRuntime from '@microsoft/webui-framework/aot-runtime.js';
 import { observable, WebUIElement } from '@microsoft/webui-framework';
 
-// Stands in for the generated `lazy.webui.js`. The region's script is a chunk
-// the server sends on its own, so a test can hold it like a slow bundler chunk.
-registerGeneratedLazyScripts({
-  'test-link-owner::lazy:@0': ['test-link-script'],
-}, {
-  'test-link-script': () => import(new URL('chip.js', document.baseURI).href),
+// Register the region's deferred script chunk so tests can hold it independently
+// and verify speculative deferral vs parallel activation with stylesheets.
+(aotRuntime as {
+  _rls?: (scripts: Readonly<Record<string, readonly (() => Promise<unknown>)[]>>) => void;
+})._rls?.({
+  'test-link-owner::lazy:@0': [() => import(new URL('chip.js', document.baseURI).href)],
 });
+
+(window as unknown as { __lazyLoaded(id: string): boolean }).__lazyLoaded =
+  id => aotRuntime._glz(id) !== undefined;
 
 startRuntime({ styles: linkStyles, staticHosts });
 

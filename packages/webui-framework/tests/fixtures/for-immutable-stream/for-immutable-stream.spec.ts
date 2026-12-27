@@ -27,12 +27,32 @@ test.describe('for Object.is row skipping, direct key, DocumentFragment batching
       win.__cardSetCounts = {};
       const flushedIds: string[] = [];
       const hostAny = host as unknown as {
-        $updateInstance(inst: { scope?: { value?: { id?: string } } }, rk?: boolean, root?: string): void;
+        $r: {
+          rp: Array<{
+            rs: Array<{ up: (...args: unknown[]) => void }>;
+            b: {
+              m: (...args: unknown[]) => { up: (...args: unknown[]) => void };
+              p: (h: unknown, v: unknown, s: { v?: { id?: string } } | undefined, dr: unknown, rk: unknown, full?: unknown) => void;
+            };
+          }>;
+        };
       };
-      const origUpdate = hostAny.$updateInstance.bind(host);
-      hostAny.$updateInstance = (inst, rk, root) => {
-        if (inst.scope?.value?.id) flushedIds.push(inst.scope.value.id);
-        origUpdate(inst, rk, root);
+      const turnRep = hostAny.$r.rp[0];
+      const turnSpec = turnRep.b;
+      const origPatch = turnSpec.p;
+      const wrappedPatch = (h: unknown, v: unknown, s: { v?: { id?: string } } | undefined, dr: unknown, rk: unknown, full?: unknown) => {
+        if (s?.v?.id) flushedIds.push(s.v.id);
+        origPatch(h, v, s, dr, rk, full);
+      };
+      turnSpec.p = wrappedPatch;
+      for (const row of turnRep.rs) row.up = wrappedPatch as (...args: unknown[]) => void;
+      const origMount = turnSpec.m;
+      turnSpec.m = (...args: unknown[]) => {
+        const s = args[1] as { v?: { id?: string } } | undefined;
+        if (s?.v?.id) flushedIds.push(s.v.id);
+        const view = origMount(...args);
+        view.up = wrappedPatch as (...args: unknown[]) => void;
+        return view;
       };
 
       // Append a new plain non-frozen turn while reusing existing non-frozen turn objects.

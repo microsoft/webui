@@ -151,9 +151,10 @@ fn span_completion_reuses_the_exact_prior_full_state() {
         "the span completion must carry a backward reference: {html}"
     );
     assert!(
-        html.contains(r#""inventory":"06","stateRef":0"#),
+        html.contains(r#""closures":{"shell-card":[],"tail-box":[]}"#),
         "boundary-free descendants after the checkpoint must stay in the span capture: {html}"
     );
+    assert!(!html.contains(r#""inventory""#), "{html}");
 }
 
 #[test]
@@ -643,9 +644,12 @@ fn nested_repeats_and_components_inside_a_boundary_keep_loop_locals_and_capture(
     assert!(html.contains("<span>r1:b</span>"), "{html}");
     assert!(html.contains("<span>r2:c</span>"), "{html}");
     assert_eq!(html.matches("<span>").count(), 3);
-    // The repeated component is captured by the enclosing checkpoint, so its
-    // inventory bit rides that record.
-    assert!(html.contains(r#""inventory":"01""#), "{html}");
+    // The repeated component is captured by the enclosing checkpoint's closure metadata.
+    assert!(
+        html.contains(r#""closures":{"cell-box":[],"index.html":[]}"#),
+        "{html}"
+    );
+    assert!(!html.contains(r#""inventory""#), "{html}");
     assert!(session.advance().unwrap().done);
 }
 
@@ -2713,7 +2717,8 @@ fn streaming_boundary_and_span_with_narrow_event_reads_dedup_shared_state() {
             artifact.tag_name,
             ComponentData {
                 uses_shadow_dom: artifact.uses_shadow_dom,
-                template_json: artifact.template_json,
+                is_template_host: artifact.template_json.contains(r#""th":1"#),
+                has_client_template: !artifact.template_json.is_empty(),
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys,
                 ..Default::default()
@@ -3526,7 +3531,7 @@ fn prepare_partial_preserves_outlet_base_for_active_lazy_region_under_absolute_r
         protocol.components.insert(
             tag.to_string(),
             ComponentData {
-                template_json: format!(r#"{{"h":"<{tag}></{tag}>","v":8}}"#),
+                has_client_template: true,
                 hydration_mode: if keys.is_empty() {
                     StateProjectionMode::None as i32
                 } else {

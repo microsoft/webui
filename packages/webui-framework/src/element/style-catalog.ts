@@ -206,6 +206,16 @@ export function requireComponentStyles(value: unknown): ComponentStyles {
     ?? failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'componentStyles is required.' : undefined);
 }
 
+/** Whether `outer` (including any bundled `members`) covers every ID in `inner`. */
+function isClosureCoveredBy(
+  catalog: DocumentCatalog,
+  outer: readonly string[],
+  inner: readonly string[],
+  extra?: Record<string, ComponentStyleResource>,
+): boolean {
+  return inner.every(t => outer.includes(t) || outer.some(id => (catalog.resources.get(id) ?? extra?.[id])?.members?.includes(t)));
+}
+
 /** Check a prepared payload for conflicts without publishing any definitions. */
 export function validateComponentStylesRegistration(
   styles: ComponentStyles | undefined,
@@ -226,7 +236,13 @@ export function validateComponentStylesRegistration(
   }
   for (const id in styles.closures) {
     const current = catalog.closures.get(id);
-    if (current && !sameComponentStyleClosure(current, styles.closures[id])) {
+    const next = styles.closures[id];
+    if (
+      current
+      && !sameComponentStyleClosure(current, next)
+      && !isClosureCoveredBy(catalog, current, next, styles.resources)
+      && !isClosureCoveredBy(catalog, next, current, styles.resources)
+    ) {
       failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Conflicting component style closure "${id}".` : undefined);
     }
   }
@@ -259,7 +275,10 @@ export function registerPreparedComponentStyles(
     }
   }
   for (const id in styles.closures) {
-    if (!catalog.closures.has(id)) catalog.closures.set(id, styles.closures[id]);
+    const current = catalog.closures.get(id), next = styles.closures[id];
+    if (!current || (!sameComponentStyleClosure(current, next) && !isClosureCoveredBy(catalog, current, next))) {
+      catalog.closures.set(id, next);
+    }
   }
 }
 

@@ -15,9 +15,7 @@ export interface PartialResponse extends TemplateResourceResponse {
   state?: Record<string, unknown>;
   /** Versioned component stylesheet definitions and ordered closures. */
   componentStyles: ComponentStyles;
-  /** JSON-safe template metadata keyed by component tag. */
-  templates: Record<string, unknown>;
-  /** JavaScript condition closure arrays keyed by component tag. */
+  /** Matched request path. */
   path: string;
   chain?: RouteChainEntry[];
   /** CSS stylesheet URLs to inject into `<head>` for this route's components. */
@@ -64,7 +62,7 @@ export interface RouteChainEntry {
 /** A single entry in the navigation cache. */
 export interface CacheEntry {
   /** The full partial response data. */
-  data: PartialResponse & { inventory?: string };
+  data: PartialResponse;
   /** Cache tags associated with this entry (from server response). */
   tags: string[];
   /** Timestamp when this entry was stored. */
@@ -113,7 +111,7 @@ export class NavigationCache {
   }
 
   /** Look up a cache entry. Returns null if missing, stale, or incomplete. */
-  lookup(requestPath: string): (PartialResponse & { inventory?: string }) | null {
+  lookup(requestPath: string): PartialResponse | null {
     const entry = this.cache.get(requestPath);
     if (!entry || !entry.complete) return null;
 
@@ -135,7 +133,7 @@ export class NavigationCache {
   /** Store a partial response in the cache with its tags. */
   store(
     requestPath: string,
-    data: PartialResponse & { inventory?: string },
+    data: PartialResponse,
     preload?: boolean,
     streaming?: boolean,
   ): void {

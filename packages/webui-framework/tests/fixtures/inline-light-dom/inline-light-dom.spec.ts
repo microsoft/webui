@@ -17,15 +17,13 @@ test.describe('compile-time inlined scriptless Light DOM leaves', () => {
     await expect(host).toHaveJSProperty('$ready', true);
 
     const registration = await page.evaluate(() => {
-      const webui = Reflect.get(window, '__webui') as
-        | { templates?: Record<string, unknown> }
-        | undefined;
+      const host = document.querySelector('#host') as { $s?: unknown } | null;
       return {
         hostDefined: customElements.get('inline-light-host') !== undefined,
         checkDefined: customElements.get('inline-leaf-check') !== undefined,
         badgeDefined: customElements.get('inline-leaf-badge') !== undefined,
         linkDefined: customElements.get('inline-leaf-link') !== undefined,
-        templateKeys: Object.keys(webui?.templates ?? {}).sort(),
+        hasHostSpec: host?.$s !== undefined,
       };
     });
 
@@ -34,7 +32,7 @@ test.describe('compile-time inlined scriptless Light DOM leaves', () => {
       checkDefined: false,
       badgeDefined: false,
       linkDefined: false,
-      templateKeys: ['inline-light-host'],
+      hasHostSpec: true,
     });
 
     // Outer leaf tags and their CSS stylesheets are preserved.

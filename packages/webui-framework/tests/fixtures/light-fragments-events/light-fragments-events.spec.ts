@@ -43,16 +43,16 @@ test.describe('Light DOM w-inline fragments, slots, and host-root event delegati
     const listenerCount = await page.locator('#list-host').evaluate(async el => {
       const host = el as HTMLElement & {
         items: Array<{ id: string; label: string }>;
-        $root: { listeners?: unknown | unknown[]; repeats: Array<{ instances: Array<{ listeners?: unknown }> }> };
+        $r: { ls?: unknown | unknown[]; rp: Array<{ rs: Array<{ ls?: unknown }> }> };
         $whenRendered(): Promise<void>;
       };
       host.items = Array.from({ length: 200 }, (_, i) => ({ id: `row-${i}`, label: `Item ${i}` }));
       await host.$whenRendered();
-      const rootListeners = Array.isArray(host.$root.listeners)
-        ? host.$root.listeners.length
-        : (host.$root.listeners ? 1 : 0);
-      const perRowListeners = host.$root.repeats[0].instances.reduce(
-        (acc, inst) => acc + (inst.listeners ? 1 : 0),
+      const rootListeners = Array.isArray(host.$r.ls)
+        ? host.$r.ls.length
+        : (host.$r.ls ? 1 : 0);
+      const perRowListeners = host.$r.rp[0].rs.reduce(
+        (acc, inst) => acc + (inst.ls ? 1 : 0),
         0,
       );
       return { rootListeners, perRowListeners };

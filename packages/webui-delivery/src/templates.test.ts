@@ -15,26 +15,16 @@ import {
 } from './streaming.js';
 import { ndjson } from './ndjson.js';
 import {
-  fetchComponentTemplates,
   injectCssLinks,
   registerTemplatesAndStyles,
   waitForTemplateReadiness,
 } from './templates.js';
 import { navigationCache, type PartialResponse } from './cache.js';
 
-test('delivery publishes condition plans unmodified and does not insert a script', t => {
+test('delivery publishes staticHosts without inserting a script', t => {
   t.mock.method(document.head, 'appendChild', () => assert.fail('Unexpected script insertion'));
-  const tag = 'plan-fixture';
-  const template = { v: 8, h: '', c: [[[[0], ['ready']], 0, [0, 0]]] };
-  const original = window.__webuiPrepareTemplates;
-  let received: unknown;
-  window.__webuiPrepareTemplates = templates => { received = templates[tag]; };
-  try {
-    registerTemplatesAndStyles({ templates: { [tag]: template } }, 'document-nonce', () => {});
-    assert.equal(received, template);
-  } finally {
-    window.__webuiPrepareTemplates = original;
-  }
+  registerTemplatesAndStyles({ staticHosts: ['plan-fixture'] }, 'document-nonce', () => {});
+  assert.deepEqual(window.__webui?.staticHosts, ['plan-fixture']);
 });
 
 test('injected stylesheet links resolve against the runtime asset base', t => {
@@ -93,21 +83,8 @@ test('resource-only styles use the response metadata base and reject an invalid 
   }
 });
 
-test('a failed template request cancels its unread response', async t => {
-  let signal: AbortSignal | null | undefined;
-  t.mock.method(globalThis, 'fetch', async (_url: unknown, init?: RequestInit) => {
-    signal = init?.signal;
-    return new Response('Unavailable', { status: 503 });
-  });
-  await assert.rejects(
-    fetchComponentTemplates(['example-card'], '', '/templates', '', () => {}),
-    /Template request failed: 503/,
-  );
-  assert.equal(signal?.aborted, true);
-});
-
 interface RegistrationDetail {
-  templates: Record<string, unknown>;
+  staticHosts: readonly string[];
   waitUntil(promise: PromiseLike<unknown>): void;
 }
 
@@ -193,7 +170,7 @@ test('a stream context without incremental accounting measures grown state at se
   assert.equal(data.chain?.[0].state?.text, 'x'.repeat(2_000));
 });
 
-test('template registration waits for synchronous runtime readiness', async () => {
+test('static-host registration waits for synchronous runtime readiness', async () => {
   let release!: () => void;
   const blocker = new Promise<void>(resolve => {
     release = resolve;
@@ -204,10 +181,10 @@ test('template registration waits for synchronous runtime readiness', async () =
     waitUntil = detail.waitUntil;
     detail.waitUntil(blocker);
   };
-  window.addEventListener('webui:templates-registered', listener);
+  window.addEventListener('webui:static-hosts-registered', listener);
   try {
     const ready = registerTemplatesAndStyles(
-      { templates: { 'delayed-card': { h: '<p>Delayed</p>' } } },
+      { staticHosts: ['delayed-card'] },
       '',
       () => {},
     );
@@ -227,20 +204,20 @@ test('template registration waits for synchronous runtime readiness', async () =
       /must be called during event dispatch/,
     );
   } finally {
-    window.removeEventListener('webui:templates-registered', listener);
+    window.removeEventListener('webui:static-hosts-registered', listener);
   }
 });
 
-test('inventory is acknowledged only after resource readiness succeeds', async () => {
+test('styleInventory is acknowledged only after resource readiness succeeds', async () => {
   const preparation = Promise.withResolvers<void>();
   const listener = (event: Event): void => {
     (event as CustomEvent<RegistrationDetail>).detail.waitUntil(preparation.promise);
   };
-  window.addEventListener('webui:templates-registered', listener);
+  window.addEventListener('webui:static-hosts-registered', listener);
   const inventories: string[] = [];
   try {
     const ready = registerTemplatesAndStyles(
-      { templates: { 'inventory-card': { h: '<p></p>' } }, inventory: '04' },
+      { staticHosts: ['inventory-card'], styleInventory: '04' },
       '',
       inventory => inventories.push(inventory),
     );
@@ -250,20 +227,20 @@ test('inventory is acknowledged only after resource readiness succeeds', async (
     await ready;
     assert.deepEqual(inventories, ['04']);
   } finally {
-    window.removeEventListener('webui:templates-registered', listener);
+    window.removeEventListener('webui:static-hosts-registered', listener);
   }
 });
 
-test('failed readiness cannot acknowledge templates that did not become usable', async () => {
+test('failed readiness cannot acknowledge styleInventory for resources that did not become usable', async () => {
   const failure = new Error('definition failed');
   const listener = (event: Event): void => {
     (event as CustomEvent<RegistrationDetail>).detail.waitUntil(Promise.reject(failure));
   };
-  window.addEventListener('webui:templates-registered', listener);
+  window.addEventListener('webui:static-hosts-registered', listener);
   let acknowledged = false;
   try {
     const ready = registerTemplatesAndStyles(
-      { templates: { 'rejected-inventory-card': { h: '<p></p>' } }, inventory: '08' },
+      { staticHosts: ['rejected-inventory-card'], styleInventory: '08' },
       '',
       () => { acknowledged = true; },
     );
@@ -271,38 +248,7 @@ test('failed readiness cannot acknowledge templates that did not become usable',
     await assert.rejects(ready, failure);
     assert.equal(acknowledged, false);
   } finally {
-    window.removeEventListener('webui:templates-registered', listener);
-  }
-});
-
-test('resource publication and cached responses reuse renderer-canonical templates', () => {
-  const original = window.__webuiPrepareTemplates;
-  const canonical = { h: '<p>Canonical</p>' };
-  window.__webuiPrepareTemplates = templates => { templates['canonical-card'] = canonical; };
-  const data = { templates: { 'canonical-card': { h: '<p>Canonical</p>' } } };
-  try {
-    registerTemplatesAndStyles(data, '', () => {});
-    assert.equal(data.templates['canonical-card'], canonical);
-  } finally {
-    window.__webuiPrepareTemplates = original;
-  }
-});
-
-test('renderer preparation failures do not publish invalid templates or inventory', () => {
-  const original = window.__webuiPrepareTemplates;
-  const failure = new Error('conflicting resource');
-  window.__webuiPrepareTemplates = () => { throw failure; };
-  let acknowledged = false;
-  try {
-    assert.throws(() => registerTemplatesAndStyles(
-      { templates: { 'unpublished-card': { h: '<p></p>' } }, inventory: '20' },
-      '',
-      () => { acknowledged = true; },
-    ), failure);
-    assert.equal(acknowledged, false);
-    assert.equal(Reflect.get(window.__webui ?? {}, 'templates')?.['unpublished-card'], undefined);
-  } finally {
-    window.__webuiPrepareTemplates = original;
+    window.removeEventListener('webui:static-hosts-registered', listener);
   }
 });
 
@@ -361,7 +307,7 @@ test('streaming registration rejects a stale navigation after readiness wait', a
     detail.waitUntil(blocker);
     registrationSeen();
   };
-  window.addEventListener('webui:templates-registered', listener);
+  window.addEventListener('webui:static-hosts-registered', listener);
 
   let generation = 1;
   let deferredReaderSet = false;
@@ -386,7 +332,7 @@ test('streaming registration rejects a stale navigation after readiness wait', a
         `${JSON.stringify({
           chain: [],
           css: ['/stale.css'],
-          templates: { 'stale-card': { h: '<p>Stale</p>' } },
+          staticHosts: ['stale-card'],
         })}\n`,
       ));
       controller.close();
@@ -407,7 +353,7 @@ test('streaming registration rejects a stale navigation after readiness wait', a
     assert.equal(await pending, null);
     assert.equal(deferredReaderSet, false);
   } finally {
-    window.removeEventListener('webui:templates-registered', listener);
+    window.removeEventListener('webui:static-hosts-registered', listener);
   }
 });
 
@@ -425,7 +371,7 @@ test('streaming defers chunk-two state until route commit', async () => {
     detail.waitUntil(blocker);
     registrationSeen();
   };
-  window.addEventListener('webui:templates-registered', listener);
+  window.addEventListener('webui:static-hosts-registered', listener);
 
   class StatefulCard extends HTMLElement {}
   const tag = 'stream-readiness-card';
@@ -468,7 +414,7 @@ test('streaming defers chunk-two state until route commit', async () => {
       controller.enqueue(new TextEncoder().encode(
         `${JSON.stringify({
           chain: [{ component: tag, path: '/new' }],
-          templates: { [tag]: { h: '<p>New</p>' } },
+          staticHosts: [tag],
         })}\n`,
       ));
     },
@@ -505,7 +451,7 @@ test('streaming defers chunk-two state until route commit', async () => {
     assert.deepEqual(newReceived, [{ message: 'new state' }]);
     assert.deepEqual(data.chain?.[0].state, { message: 'new state' });
   } finally {
-    window.removeEventListener('webui:templates-registered', listener);
+    window.removeEventListener('webui:static-hosts-registered', listener);
   }
 });
 
@@ -636,7 +582,7 @@ test('streaming registration releases its reader when readiness rejects', async 
     const detail = (event as CustomEvent<RegistrationDetail>).detail;
     detail.waitUntil(Promise.reject(rejection));
   };
-  window.addEventListener('webui:templates-registered', listener);
+  window.addEventListener('webui:static-hosts-registered', listener);
 
   let cancelled = false;
   const body = new ReadableStream<Uint8Array>({
@@ -644,7 +590,7 @@ test('streaming registration releases its reader when readiness rejects', async 
       controller.enqueue(new TextEncoder().encode(
         `${JSON.stringify({
           chain: [],
-          templates: { 'failed-card': { h: '<p>Failed</p>' } },
+          staticHosts: ['failed-card'],
         })}\n`,
       ));
     },
@@ -673,7 +619,7 @@ test('streaming registration releases its reader when readiness rejects', async 
     assert.equal(cancelled, true);
     assert.equal(response.body?.locked, false);
   } finally {
-    window.removeEventListener('webui:templates-registered', listener);
+    window.removeEventListener('webui:static-hosts-registered', listener);
   }
 });
 
@@ -736,10 +682,10 @@ test('router cancels an unread deferred stream when commit rejects', async () =>
   assert.equal(response.body?.locked, false);
 });
 
-test('template registration remains immediate without a runtime listener', () => {
+test('static-host registration remains immediate without a runtime listener', () => {
   assert.equal(
     registerTemplatesAndStyles(
-      { templates: { 'immediate-card': { h: '<p>Immediate</p>' } } },
+      { staticHosts: ['immediate-card'] },
       '',
       () => {},
     ),

@@ -4,6 +4,9 @@
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { register as registerStreamingPage } from '../.webui/aot/components/streaming-page.client.mjs';
+import { register as registerMessageComposer } from '../.webui/aot/components/message-composer.client.mjs';
+import { register as registerFeedItem } from '../.webui/aot/components/feed-item.client.mjs';
 /**
  * Streaming priority-hydration entry point.
  *
@@ -47,7 +50,11 @@ function logHydrationTiming(): void {
 import './message-composer/message-composer.js';
 import './feed-item/feed-item.js';
 
-startRuntime({ styles: inlineStyles, staticHosts });
+startRuntime({
+  client: [registerStreamingPage, registerMessageComposer, registerFeedItem],
+  styles: inlineStyles,
+  staticHosts,
+});
 
 // Fallback: if hydration already completed before the listener attached,
 // log now instead of missing the event.

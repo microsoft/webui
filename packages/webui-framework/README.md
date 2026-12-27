@@ -141,10 +141,11 @@ pending batched updates and affected descendants. See
 [Migrating render calls](https://microsoft.github.io/webui/learn/interactivity#migrating-render-calls)
 for existing applications.
 
-For `<if lazy>` regions, import the generated `lazy.webui.js` before
-`startRuntime()`. Use `$prefetch(path?)` or `prefetchLazy()` from
-`@microsoft/webui-framework/lazy-prefetch.js` (`mode: 'assets-only'`) to warm a
-region before activation. See [Lazy UI](https://microsoft.github.io/webui/learn/lazy).
+For `<if lazy>` regions, `aot/entry.client.mjs` automatically registers lazy
+region loaders and scripts before `startRuntime()`. Setting the condition state
+loads the region at high priority immediately; use `void this.$prefetch(path?)`
+on hover or focus for optional speculative warming after `window` `load`. See
+[Lazy UI](https://microsoft.github.io/webui/learn/lazy).
 
 For high-frequency token or log streaming, import `createStreamText()` from
 `@microsoft/webui-framework/stream-text.js` (0 B when unused) to coalesce

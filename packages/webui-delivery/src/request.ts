@@ -41,7 +41,6 @@ export class ResourceRequest {
 export function resourceHeaders(accept: string): Record<string, string> {
   const runtime = window.__webui;
   const headers: Record<string, string> = { Accept: accept };
-  if (runtime?.inventory) headers['X-WebUI-Inventory'] = runtime.inventory;
   if (runtime?.styleInventory) headers['X-WebUI-Style-Inventory'] = runtime.styleInventory;
   if (runtime?.buildId) headers['X-WebUI-Build'] = runtime.buildId;
   return headers;

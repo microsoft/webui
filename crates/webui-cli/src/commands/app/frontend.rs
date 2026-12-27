@@ -46,6 +46,7 @@ pub(super) fn prepare_resources(project: &Project) -> Result<PathBuf> {
             )],
         );
     }
+    paths.insert("#webui/aot/*".into(), vec!["./modules/aot/*".into()]);
     let mut options = serde_json::Map::new();
     options.insert("paths".into(), serde_json::to_value(paths)?);
     let mut config = serde_json::Map::new();
@@ -106,6 +107,7 @@ pub(super) async fn build_frontend(
                 minify: !development,
                 sourcemap: if development { SourceMap::File } else { SourceMap::None },
                 defines,
+                aliases: BTreeMap::from([("#webui/aot".into(), "./.webui/modules/aot".into())]),
                 ..Default::default()
             }) => result.map_err(NativeError::Build)?,
         };

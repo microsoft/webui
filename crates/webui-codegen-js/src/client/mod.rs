@@ -50,6 +50,11 @@ pub struct JsClientOptions {
     /// ESM import specifier for the thin AOT client runtime
     /// (default: `"@microsoft/webui-framework/aot-runtime.js"`).
     pub runtime_specifier: String,
+    /// Resolved dynamic-import script specifiers per `<if lazy>` region ID
+    /// (`region_id -> [(tag, specifier)]`), relative to `aot/lazy.client.mjs`
+    /// (or bare package specifiers). When non-empty, `aot/lazy.client.mjs`
+    /// automatically wires `_rls(...)` alongside `_rll(...)`.
+    pub lazy_scripts: BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl Default for JsClientOptions {
@@ -57,6 +62,7 @@ impl Default for JsClientOptions {
         Self {
             entry: DEFAULT_CLIENT_ENTRY.to_owned(),
             runtime_specifier: DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_owned(),
+            lazy_scripts: BTreeMap::new(),
         }
     }
 }
@@ -119,11 +125,12 @@ fn validate_protocol_fragments(protocol: &WebUIProtocol) -> Result<(), CodegenEr
 #[must_use = "the generated split ESM client modules must be written or bundled"]
 pub fn emit_client(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     options: &JsClientOptions,
 ) -> Result<JsClientOutput, CodegenError> {
     validate_protocol_fragments(protocol)?;
 
-    let components = collect_emittable_components(protocol)?;
+    let components = collect_emittable_components(protocol, template_jsons)?;
     let runtime_spec = if options.runtime_specifier.is_empty() {
         DEFAULT_CLIENT_RUNTIME_SPECIFIER
     } else {
@@ -141,28 +148,41 @@ pub fn emit_client(
         Vec::with_capacity(2 + style_units.len() + components.len() * 2 + 4);
 
     styles::emit_shared_and_style_files(protocol, &style_units, &mut files);
+    let known_set: BTreeSet<&str> = components.keys().copied().collect();
+    let module_graph = graph::plan_client_module_graph(protocol, entry_name, &known_set)?;
+    let lazy_ctx = lazy::LazyEmitCtx {
+        known_components: &known_set,
+        component_stems: &component_stems,
+        style_units: &style_units,
+        comp_style_plans: &comp_style_plans,
+        lazy_scripts: &options.lazy_scripts,
+        template_jsons,
+        runtime_spec,
+    };
+    let lazy_out = lazy::emit_lazy_files(protocol, &lazy_ctx, &mut files)?;
+
     let comp_ctx = ComponentEmitCtx {
         style_units: &style_units,
         comp_style_plans: &comp_style_plans,
         component_stems: &component_stems,
+        owner_exported_blocks: &lazy_out.owner_exported_blocks,
+        owner_lazy: &lazy_out.owner_lazy,
+        template_jsons,
         runtime_spec,
     };
     emit_component_files(&components, &comp_ctx, &mut files)?;
 
-    let known_set: BTreeSet<&str> = components.keys().copied().collect();
-    let module_graph = graph::plan_client_module_graph(protocol, entry_name, &known_set)?;
-    let has_lazy = lazy::emit_lazy_files(
-        protocol,
-        &known_set,
-        &component_stems,
-        runtime_spec,
-        &mut files,
-    )?
-    .is_some();
     emit_entry_file(
         &module_graph.entry_components,
         &component_stems,
-        has_lazy,
+        lazy_out.has_orphan_lazy,
+        &mut files,
+    );
+    emit_component_asset_styles_file(
+        protocol,
+        &style_units,
+        &comp_style_plans,
+        &module_graph.entry_components,
         &mut files,
     );
     let routes_entry = routes::emit_route_files(&module_graph, &component_stems, &mut files);
@@ -175,33 +195,25 @@ pub fn emit_client(
     })
 }
 
-/// Decode protobuf bytes (`protocol.bin`) and compile them into a split AOT JS
-/// client ESM module graph.
-///
-/// # Errors
-///
-/// Returns [`CodegenError`] if decoding, validation, or emission fails.
-#[must_use = "the generated split ESM client modules must be written or bundled"]
-pub fn emit_client_from_protobuf(
-    bytes: &[u8],
-    options: &JsClientOptions,
-) -> Result<JsClientOutput, CodegenError> {
-    let protocol = WebUIProtocol::from_protobuf(bytes)?;
-    emit_client(&protocol, options)
-}
-
-fn collect_emittable_components(
-    protocol: &WebUIProtocol,
-) -> Result<BTreeMap<&str, &ComponentData>, CodegenError> {
+fn collect_emittable_components<'a>(
+    protocol: &'a WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
+) -> Result<BTreeMap<&'a str, &'a ComponentData>, CodegenError> {
     let mut components: BTreeMap<&str, &ComponentData> = BTreeMap::new();
     for (tag, data) in &protocol.components {
         if data.inert_ssr_only {
             continue;
         }
-        if data.template_json.is_empty() {
+        let has_json = template_jsons.get(tag).is_some_and(|j| !j.is_empty());
+        if !has_json {
             if !data.template.is_empty() {
                 return Err(CodegenError::UnsupportedPlugin(format!(
                     "component <{tag}> uses non-WebUI template metadata; AOT client codegen requires `--plugin webui`"
+                )));
+            }
+            if data.has_client_template {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "component <{tag}> is missing build-time client template metadata"
                 )));
             }
             continue;
@@ -228,6 +240,9 @@ struct ComponentEmitCtx<'a> {
     style_units: &'a BTreeMap<String, StyleUnitInfo>,
     comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
     component_stems: &'a HashMap<&'a str, String>,
+    owner_exported_blocks: &'a HashMap<String, BTreeSet<usize>>,
+    owner_lazy: &'a HashMap<String, Vec<lazy::OwnerLazyEntry>>,
+    template_jsons: &'a HashMap<String, String>,
     runtime_spec: &'a str,
 }
 
@@ -237,18 +252,34 @@ fn emit_component_files(
     files: &mut Vec<JsClientFile>,
 ) -> Result<(), CodegenError> {
     let comp_decl = emit_component_declaration(ctx.runtime_spec);
+    let empty_exports = BTreeSet::new();
     for (&tag, &data) in components {
-        let meta = parse_meta::parse_component_meta(tag, &data.template_json)?;
+        let json = ctx.template_jsons.get(tag).map_or("", String::as_str);
+        let meta = parse_meta::parse_component_meta(tag, json)?;
+        let exported = ctx.owner_exported_blocks.get(tag).unwrap_or(&empty_exports);
+        for &bi in exported {
+            if bi >= meta.blocks.len() {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "lazy fragment references owner block b[{bi}] out of bounds ({}) on <{tag}>",
+                    meta.blocks.len()
+                )));
+            }
+        }
         let mut imports = RuntimeImports::default();
-        imports.need("_reg");
+        imports.need("_r1");
         let mut body = String::with_capacity(1024);
-        emit_block::emit_component(&mut body, 0, &meta, data.ssr_only_html, &mut imports)?;
+        emit_block::emit_component(&mut body, &meta, data.ssr_only_html, exported, &mut imports)?;
+
+        let mut owner_lazy_js = String::new();
+        if let Some(entries) = ctx.owner_lazy.get(tag) {
+            lazy::emit_owner_lazy_statements(&mut owner_lazy_js, entries, &mut imports);
+        }
 
         let style_plan = ctx
             .comp_style_plans
             .get(tag)
             .filter(|p| !p.unit_ids.is_empty());
-        let mut comp_js = String::with_capacity(body.len() + 384);
+        let mut comp_js = String::with_capacity(body.len() + owner_lazy_js.len() + 384);
         comp_js.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n");
         comp_js
             .push_str("// Zero-eval, strict CSP & Trusted Types compliant static ES module.\n\n");
@@ -274,9 +305,21 @@ fn emit_component_files(
 
         styles::append_component_styles_export(&mut comp_js, tag, style_plan);
 
-        comp_js.push_str("let _done;\nexport function register(){if(_done)return;_done=1;_reg({");
+        comp_js.push_str("let _done;\nexport function register(){if(_done)return;_done=1;");
+        comp_js.push_str(&owner_lazy_js);
+        comp_js.push_str("_r1(");
         push_js_string(&mut comp_js, tag);
-        comp_js.push_str(":_c0},componentStyles,buildId);}\n");
+        comp_js.push_str(",_c0,componentStyles,buildId);}\n");
+        if !exported.is_empty() {
+            comp_js.push_str("export const _ob={");
+            for (ei, &bi) in exported.iter().enumerate() {
+                if ei > 0 {
+                    comp_js.push(',');
+                }
+                let _ = write!(comp_js, "{bi}:_b0_{bi}");
+            }
+            comp_js.push_str("};\n");
+        }
 
         let stem = ctx.component_stems.get(tag).map_or(tag, String::as_str);
         files.push(JsClientFile {
@@ -329,6 +372,69 @@ fn emit_entry_file(
     files.push(JsClientFile {
         path: "aot/entry.client.d.mts".to_owned(),
         content: emit_entry_declaration().to_owned(),
+    });
+}
+
+fn emit_component_asset_styles_file(
+    protocol: &WebUIProtocol,
+    style_units: &BTreeMap<String, styles::StyleUnitInfo>,
+    comp_style_plans: &BTreeMap<String, styles::ComponentStylePlan>,
+    entry_components: &[String],
+    files: &mut Vec<JsClientFile>,
+) {
+    let mut map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for preload in &protocol.component_asset_style_preloads {
+        if !preload.style_hrefs.is_empty() {
+            map.insert(
+                preload.root.as_str(),
+                preload.style_hrefs.iter().map(String::as_str).collect(),
+            );
+        }
+    }
+    for (tag, plan) in comp_style_plans {
+        if map.contains_key(tag.as_str()) || entry_components.iter().any(|e| e == tag) {
+            continue;
+        }
+        let hrefs: Vec<&str> = plan
+            .unit_ids
+            .iter()
+            .filter_map(|id| style_units.get(id)?.link_href.as_deref())
+            .collect();
+        if !hrefs.is_empty() {
+            map.insert(tag.as_str(), hrefs);
+        }
+    }
+    if map.is_empty() {
+        return;
+    }
+    let mut out = String::with_capacity(256 + map.len() * 64);
+    out.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n");
+    out.push_str(
+        "// Stylesheet preload closures for programmatically imported AOT components.\n\n",
+    );
+    out.push_str("export const componentAssetStyles={");
+    for (i, (root, hrefs)) in map.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_js_string(&mut out, root);
+        out.push_str(":[");
+        for (j, href) in hrefs.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            push_js_string(&mut out, href);
+        }
+        out.push(']');
+    }
+    out.push_str("};\nexport function preloadComponentAssetStyles(root,priority){const h=componentAssetStyles[root];return h&&typeof window<\"u\"?window.__webuiPreloadStyles?.(h,priority):void 0;}\n");
+    files.push(JsClientFile {
+        path: "aot/component-assets.client.mjs".to_owned(),
+        content: out,
+    });
+    files.push(JsClientFile {
+        path: "aot/component-assets.client.d.mts".to_owned(),
+        content: "// Generated by WebUI AOT Client JS backend. Do not edit.\n\n/** Ordered stylesheet href closures keyed by component-asset root tag. */\nexport const componentAssetStyles: Readonly<Record<string, readonly string[]>>;\n\n/** Start stylesheet preloads for a component-asset root before dynamic `import()`. */\nexport function preloadComponentAssetStyles(root: string, priority?: RequestPriority): Promise<void> | undefined;\n".to_owned(),
     });
 }
 

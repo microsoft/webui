@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use webui::{emit_js_client, emit_js_client_from_protobuf, JsClientOptions};
+use webui::{emit_js_client, JsClientOptions};
 use webui_css::{minify_css, CssMinifyOptions};
 use webui_handler::{BoundaryMode, Protocol, SessionOptions, StreamingSession, WebUIHandler};
 use webui_parser::{ComponentRegistration, HtmlParser};
@@ -170,22 +170,22 @@ fn replay_fuzz_client_codegen_corpus() {
     assert!(!seeds.is_empty(), "expected client_codegen fuzz seeds");
     let opts = JsClientOptions::default();
     for data in seeds {
-        let _ = emit_js_client_from_protobuf(&data, &opts);
         if let Ok(template_json) = std::str::from_utf8(&data) {
             let mut components = HashMap::new();
             components.insert(
                 "fuzz-box".to_owned(),
                 ComponentData {
-                    template_json: template_json.to_owned(),
+                    has_client_template: !template_json.is_empty(),
                     ..Default::default()
                 },
             );
+            let template_jsons = HashMap::from([("fuzz-box".to_owned(), template_json.to_owned())]);
             let proto = WebUIProtocol {
                 components,
                 build_id: "sha256:fuzz".to_owned(),
                 ..Default::default()
             };
-            if let Ok(output) = emit_js_client(&proto, &opts) {
+            if let Ok(output) = emit_js_client(&proto, &template_jsons, &opts) {
                 for file in &output.files {
                     assert!(
                         !file.content.contains("eval(") && !file.content.contains("new Function"),

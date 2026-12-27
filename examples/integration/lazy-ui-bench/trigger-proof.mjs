@@ -169,13 +169,11 @@ export function installTriggerProbe() {
       return value;
     });
   };
-  const dispatch = window.dispatchEvent;
-  window.dispatchEvent = function (event) {
+  const define = customElements.define;
+  customElements.define = function (...args) {
     const start = performance.now();
-    try { return dispatch.call(this, event); }
-    finally {
-      if (event.type === 'webui:templates-registered') record('registration', start);
-    }
+    try { return define.apply(this, args); }
+    finally { record('registration', start); }
   };
   const clone = Document.prototype.importNode;
   Document.prototype.importNode = function (...args) {

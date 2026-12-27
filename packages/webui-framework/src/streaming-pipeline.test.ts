@@ -1610,10 +1610,10 @@ describe('streaming coordinator pipeline', () => {
     }
   });
 
-  test('merges inventory, css, and style checkpoint deltas cumulatively', async () => {
+  test('merges styleInventory, staticHosts, css, and style checkpoint deltas cumulatively', async () => {
     const first = buildBoundary(0, 0, [], {
-      inventory: '01',
       styleInventory: '0100',
+      staticHosts: ['host-a'],
       css: ['a.css'],
       styles: ['my-a'],
     });
@@ -1621,57 +1621,57 @@ describe('streaming coordinator pipeline', () => {
     await flush();
 
     const second = buildBoundary(1, 0, [], {
-      inventory: '02',
       styleInventory: '0002',
+      staticHosts: ['host-b'],
       css: ['b.css'],
       styles: ['my-b'],
     });
     enqueue(second.sentinel);
     await flush();
 
-    assert.equal(webuiGlobal().inventory, '03', '01 OR 02 is retained as compact 03');
     assert.equal(webuiGlobal().styleInventory, '0102');
+    assert.deepEqual(webuiGlobal().staticHosts, ['host-a', 'host-b']);
     assert.deepEqual(webuiGlobal().css, ['a.css', 'b.css']);
     assert.deepEqual(webuiGlobal().styles, ['my-a', 'my-b']);
 
     const repeated = buildBoundary(2, 0, [], {
-      inventory: '01',
       styleInventory: '01',
+      staticHosts: ['host-a'],
       css: ['a.css'],
       styles: ['my-a'],
     });
     enqueue(repeated.sentinel);
     await flush();
-    assert.equal(webuiGlobal().inventory, '03', 'a repeated delta cannot erase prior bits');
     assert.equal(webuiGlobal().styleInventory, '0102', 'a shorter repeated style delta preserves bits');
+    assert.deepEqual(webuiGlobal().staticHosts, ['host-a', 'host-b'], 'a repeated staticHosts delta is deduplicated');
     assert.deepEqual(webuiGlobal().css, ['a.css', 'b.css'], 'a repeated CSS delta is deduplicated');
     assert.deepEqual(webuiGlobal().styles, ['my-a', 'my-b'], 'a repeated style delta is deduplicated');
 
     const empty = buildMarkerless(3, 1, {});
     enqueue(empty.sentinel);
     await flush();
-    assert.equal(webuiGlobal().inventory, '03', 'an empty delta cannot erase prior bits');
     assert.equal(webuiGlobal().styleInventory, '0102');
+    assert.deepEqual(webuiGlobal().staticHosts, ['host-a', 'host-b']);
   });
 
-  test('ORs inventory bytes by position when checkpoint lengths differ', async () => {
-    const first = buildBoundary(0, 0, [], { inventory: '01' });
-    const second = buildBoundary(1, 0, [], { inventory: '0002' });
+  test('ORs styleInventory bytes by position when checkpoint lengths differ', async () => {
+    const first = buildBoundary(0, 0, [], { styleInventory: '01' });
+    const second = buildBoundary(1, 0, [], { styleInventory: '0002' });
     enqueue(first.sentinel);
     await flush();
     enqueue(second.sentinel);
     await flush();
 
-    assert.equal(webuiGlobal().inventory, '0102', 'short inventory strings are padded on the right');
+    assert.equal(webuiGlobal().styleInventory, '0102', 'short styleInventory strings are padded on the right');
   });
 
-  test('accepts uppercase and lowercase ASCII inventory hex', async () => {
-    const boundary = buildBoundary(0, 0, [], { inventory: '0123456789abcdefABCDEF' });
+  test('accepts uppercase and lowercase ASCII styleInventory hex', async () => {
+    const boundary = buildBoundary(0, 0, [], { styleInventory: '0123456789abcdefABCDEF' });
     enqueue(boundary.sentinel);
     await flush();
 
     assert.equal(__isHaltedForTests(), false);
-    assert.equal(webuiGlobal().inventory, '0123456789abcdefabcdef');
+    assert.equal(webuiGlobal().styleInventory, '0123456789abcdefabcdef');
   });
 
   test('halts the stream when a checkpoint omits componentStyles', async () => {
@@ -2020,7 +2020,7 @@ describe('streaming coordinator pipeline', () => {
     const emptyCatalog = { version: 1, strategy: 'link', resources: {}, closures: {} };
     try {
       enqueue(buildBoundary(0, 0, [panel], {
-        inventory: '01',
+        styleInventory: '01',
         componentStyles: nonEmptyCatalog,
       }).sentinel);
       enqueue(buildBoundary(1, 0, [], {
@@ -2031,7 +2031,7 @@ describe('streaming coordinator pipeline', () => {
 
       assert.equal(__isHaltedForTests(), false);
       assert.equal(__getLifecycleStateForTests().completed, true);
-      assert.equal(webuiGlobal().inventory, '01');
+      assert.equal(webuiGlobal().styleInventory, '01');
 
       const queued = (styleCatalogContract.pendingCatalogStyles ?? [])
         .filter((entry) => (entry[1] ?? document) === document)

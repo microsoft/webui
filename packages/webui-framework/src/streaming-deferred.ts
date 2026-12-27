@@ -35,8 +35,13 @@ import {
 import { applyStateUpdate } from './streaming-state.js';
 import { streamingHooks } from './streaming-hooks.js';
 import { staticHostsInstalled } from './element/style-catalog-contract.js';
-import { templateRuntimeReady } from './template-registry.js';
-import { needsStaticHost } from './template-roots.js';
+import { aotRegistry, aotRuntimeReady } from './element/registry.js';
+
+function needsAotStaticHost(tag: string): boolean {
+  if (typeof window < 'u' && window.__webui?.templateHostExclusions?.has(tag)) return false;
+  const spec = aotRegistry.get(tag);
+  return spec ? !!spec.th : !!(typeof window < 'u' && window.__webui?.staticHosts?.includes(tag));
+}
 
 declare const __WEBUI_DEV__: boolean;
 
@@ -172,7 +177,7 @@ function joinBoundaryUpdates(
 }
 
 function isMissingStaticHostTag(tag: string): boolean {
-  return !streamingHooks.h && !staticHostsInstalled && needsStaticHost(window.__webui?.templates?.[tag], tag);
+  return !streamingHooks.h && !staticHostsInstalled && needsAotStaticHost(tag);
 }
 
 /** Fail if any deferred scriptless `th` waiter still lacks a static-host runtime. */
@@ -210,9 +215,8 @@ function activateMarkedElement(
     return ELEMENT_DEFERRED;
   } else {
     if (isMissingStaticHostTag(tag)) {
-      if (templateRuntimeReady) return ELEMENT_MISSING_STATIC_HOSTS;
-      // isMissingStaticHostTag() guarantees window.__webui exists.
-      (window.__webui as { __sh?: () => void }).__sh = checkPendingStaticHosts;
+      if (aotRuntimeReady) return ELEMENT_MISSING_STATIC_HOSTS;
+      ((window.__webui ??= {}) as { __sh?: () => void }).__sh = checkPendingStaticHosts;
     }
     if (pendingUndefinedRoots >= MAX_PENDING_UNDEFINED_ROOTS) return ELEMENT_LIMIT_FAILURE;
     stashPendingRecord(el, state, updates, bypass);

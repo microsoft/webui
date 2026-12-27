@@ -24,7 +24,7 @@
 //! string from initial `#webui-data` and streaming checkpoints while preserving
 //! full `template_json` in `protocol.bin` for partial navigation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtocol};
 
@@ -34,6 +34,7 @@ use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtoco
 #[must_use]
 pub fn compute_client_instantiable_components(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     component_asset_roots: &[String],
 ) -> HashSet<String> {
     let mut seeds: Vec<&str> = Vec::new();
@@ -73,8 +74,11 @@ pub fn compute_client_instantiable_components(
             seeds.push(dep.as_str());
         }
     }
-    for (tag, data) in &protocol.components {
-        if root_template_contains_style_or_link(&data.template_json) {
+    for tag in protocol.components.keys() {
+        if template_jsons
+            .get(tag)
+            .is_some_and(|json| root_template_contains_style_or_link(json))
+        {
             seeds.push(tag.as_str());
         }
     }
@@ -134,6 +138,7 @@ pub fn compute_client_instantiable_components(
 #[must_use]
 pub fn compute_ssr_only_html_components(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     entry: &str,
     component_asset_roots: &[String],
     keep_client_templates: bool,
@@ -143,7 +148,7 @@ pub fn compute_ssr_only_html_components(
     }
 
     let client_instantiable =
-        compute_client_instantiable_components(protocol, component_asset_roots);
+        compute_client_instantiable_components(protocol, template_jsons, component_asset_roots);
     let mut reachable: HashSet<String> = HashSet::new();
     let mut visited_records: HashSet<&str> = HashSet::new();
     let mut stack: Vec<&str> = vec![entry];
@@ -173,10 +178,7 @@ pub fn compute_ssr_only_html_components(
         .into_iter()
         .filter(|tag| {
             !client_instantiable.contains(tag)
-                && protocol
-                    .components
-                    .get(tag)
-                    .is_some_and(|data| !data.template_json.is_empty())
+                && template_jsons.get(tag).is_some_and(|json| !json.is_empty())
         })
         .collect()
 }
@@ -409,6 +411,7 @@ mod tests {
                 },
             ),
         ]);
+        let mut template_jsons = HashMap::new();
         for tag in [
             "app-shell",
             "static-header",
@@ -421,13 +424,15 @@ mod tests {
             protocol.components.insert(
                 tag.into(),
                 ComponentData {
-                    template_json: format!(r#"{{"v":8,"h":"<div>{tag}</div>"}}"#),
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
+            template_jsons.insert(tag.into(), format!(r#"{{"v":8,"h":"<div>{tag}</div>"}}"#));
         }
 
-        let ssr_only = compute_ssr_only_html_components(&protocol, "index.html", &[], false);
+        let ssr_only =
+            compute_ssr_only_html_components(&protocol, &template_jsons, "index.html", &[], false);
         // Non-structural top-level component is SSR-only.
         assert!(ssr_only.contains("static-header"));
         // Structural-block owner (`app-shell` owns <for>/<if>) and its descendants
@@ -440,6 +445,13 @@ mod tests {
         assert!(!ssr_only.contains("unreferenced-modal"));
 
         // Explicit opt-out disables all elision.
-        assert!(compute_ssr_only_html_components(&protocol, "index.html", &[], true).is_empty());
+        assert!(compute_ssr_only_html_components(
+            &protocol,
+            &template_jsons,
+            "index.html",
+            &[],
+            true,
+        )
+        .is_empty());
     }
 }

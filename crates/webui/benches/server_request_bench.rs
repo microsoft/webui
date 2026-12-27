@@ -51,7 +51,8 @@ fn benchmark_protocol() -> Protocol {
     protocol.components.insert(
         "bench-page".to_string(),
         ComponentData {
-            template_json: r#"{"h":"<main>ready</main>","th":1}"#.to_string(),
+            is_template_host: true,
+            has_client_template: true,
             navigation_keys: vec!["selected".to_string()],
             navigation_mode: Some(StateProjectionMode::Keys as i32),
             ..Default::default()

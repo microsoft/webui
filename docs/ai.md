@@ -343,58 +343,39 @@ this.settingsDialog.showModal();
   state, event methods, refs, and loop scope. Shadow/Light behavior is unchanged.
 - An initially false body is omitted until needed; an initially true body
   renders on the server and hydrates normally.
-- Before `startRuntime()`, import the generated `lazy.webui.js` for the
-  integration. Generation writes it and `lazy.webui.d.ts` to `--modules-out`
-  (default `--out`).
-  Never edit generated files or register custom loaders. Without lazy regions,
-  skip the integration.
-- Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming, or
-  `prefetchLazy(target, { path?, mode?: 'assets-only' | 'compile' | 'ready', concurrency?, signal? })`
-  from `@microsoft/webui-framework/lazy-prefetch.js` to warm packs, stylesheets,
-  and module chunks in HTTP cache without retaining `TemplateMeta` objects or
-  evaluating custom-element modules (`'assets-only'`). `lazy="intent"` warms on
-  interactions anywhere in the owner.
-- Sibling lazy packs automatically extract shared component payloads into
-  content-addressed `_webui/packs/shared.<hash>.json` chunks, and nested lazy
-  owners split into co-imported `lazy.<owner>.webui.js` sidecars. For warm
-  full-page loads, pass build-guarded `inventory` (`"<buildId>:<hex>"`) on
-  `RenderOptions` / `StreamOptions` alongside
-  `protocol.renderSharedTemplatesModule()` so `#webui-data` omits
-  already-registered templates (pass `styleInventory` only when those
-  `componentStyles` definitions are already registered in the current document).
-  Full-page HTML rendered with `inventory` / `styleInventory` depends on
-  per-client state: serve the HTML with `Cache-Control: private` / `no-store`
-  (or `Vary` on the header or cookie carrying the inventory), while keeping the
-  content-addressed `templates.<hash>.js` module immutable-cacheable.
+- Each `<if lazy>` region compiles automatically into a code-split ES module
+  wired through `aot/entry.client.mjs` (passing `client: registerAotClient` to
+  `startRuntime()`). Without lazy regions, lazy-loading hooks are automatically
+  tree-shaken out when using `webui app build`, `webui-press`, or
+  `createRuntimeDefines()`.
+- When passing `styleInventory` (`"<buildId>:<hex>"` or `"<hex>"`) on
+  `RenderOptions` / `StreamOptions`, pass it only when those `componentStyles`
+  definitions are already registered in the current `Document` (never across a
+  fresh full-page navigation), and serve the resulting per-client HTML with
+  `Cache-Control: private` / `no-store` (or `Vary` on the header/cookie carrying
+  it) so shared caches never serve warm HTML to cold clients.
+- Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming.
+  `lazy="intent"` warms on interactions anywhere in the owner.
+- Sibling lazy regions share common components and sub-blocks via standard ES
+  module imports so the bundler splits and deduplicates them once.
 - Inline bodies do not split their owner's JavaScript. Put expensive behavior
   in independently loadable child components and enable bundler code splitting.
-  The integration loads templates and component scripts before rendering.
 - Avoid static value imports of `<if lazy>`-only components from eager modules
   (use `import type` when only TypeScript types are needed); builds emit a
   `lazy-static-import-defeat` warning naming the region, component, and
   importer. For Vite/Rollup/Rolldown multi-route apps, use
   `createManualChunks()` / `createAdvancedChunks()` from
   `@microsoft/webui/chunks.js` with `chunkGroups` to coalesce co-loaded route
-  and lazy-pack components without crossing `<if lazy>` boundaries.
+  and lazy-region components without crossing `<if lazy>` boundaries.
 - State remains application-owned; lazy regions never fetch it. Await
   `$whenRendered()` only before using body DOM; it is a pure completion observer
   and never retries failed regions. Handle activation failures through its
   rejection or the owner's `lazyerror` (`{ region, url, error, transient }`) and
   `lazyload` (`{ region, url, recovered }`) events; reset and re-enable the condition
-  to retry transient failures. Terminal failures (HTTP `404`/`410` packs, pack
-  mismatches, missing script declarations, and native `import()` fetch/parse
-  failures) are not retried and are reported at most once per owner (and once
-  globally when uncanceled); an ordinary module evaluation error invokes the
-  loader once more on explicit reactivation (without the browser refetching or
-  re-evaluating the module) and becomes terminal without re-reporting when it
-  returns the identical cached error.
-- Where `AbortSignal.timeout` is supported, pack fetches time out after
-  10 seconds. That deadline does not bound component script imports or
-  stylesheet readiness; stylesheet waits have no deadline.
-- Closing a region does not unload JavaScript. Let the framework manage template
-  lifetimes rather than caching packs yourself.
+  to retry transient failures.
+- Closing a region does not unload JavaScript.
 - `<if>` accepts only `condition` and `lazy`. `id` and other attributes fail
-  the build. Rebuild protocol, packs, and client together.
+  the build. Rebuild the protocol and generated client modules together.
 - Do not combine this protocol-backed feature with `--emit-component-assets`.
 
 #### Lazy boundaries (Do's and Don'ts)
@@ -412,10 +393,7 @@ this.settingsDialog.showModal();
   nested `<if lazy>` when a **distinct secondary user interaction** inside an
   already-lazy surface opens a genuinely heavy sub-surface (such as a code
   editor/workspace or rich picker inside a lazy drawer or modal), paired with
-  hover/focus prefetching (`prefetchLazy(this, { path, mode: 'ready' })` after
-  the outer body loads for same-template nesting, since `$prefetch(path)` only
-  scans the owner's root template; a separate child component owning the inner
-  region can use its own `$prefetch(path)`).
+  hover/focus prefetching (`$prefetch(path)`).
 - **Do** render SSR-initially-`true` regions, default-open tabs, sign-in/landing
   views, SSR-rendered notices, loading skeletons, and error/empty fallbacks
   inline. **Don't** mark them `lazy`.
@@ -424,12 +402,12 @@ this.settingsDialog.showModal();
   picker imports; dynamically `import()` dialogs, menus, pickers, and rich-card
   renderers only on user intent or when matching data renders. **Don't**
   unconditionally `import()` a barrel module on mount.
-- **Do** let `lazy.webui.js` (and `lazy.<owner>.webui.js` sidecars) load
-  `<if lazy>`-only component definitions on demand, and pair intent triggers
-  with `@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()` -
-  removing stale prefetch calls whenever `lazy` is removed from a branch.
-  **Don't** statically import `<if lazy>`-only components from eager modules or
-  pre-register them in eager route preload lists.
+- **Do** let WebUI's generated lazy loaders (wired through `aot/entry.client.mjs`)
+  load `<if lazy>`-only component definitions on demand, and pair intent triggers
+  with `@pointerenter` / `@focus` `$prefetch(path)` - removing stale prefetch
+  calls whenever `lazy` is removed from a branch. **Don't** statically import
+  `<if lazy>`-only components from eager modules or pre-register them in eager
+  route preload lists.
 - **Do** keep consolidated `<if condition="a || b || c" lazy>` wrappers within
   the 5-logical-operator limit (and never mix `&&` and `||`), or expose a
   single derived boolean when combining more than 6 branches.
@@ -521,10 +499,9 @@ when needed).
 </div>
 ```
 
-- Import only the needed `@microsoft/webui-framework/virtual/*` subpath(s) once
-  before `startRuntime()`: `virtual/fixed.js` (fixed 1D), `virtual/measured.js`
-  (variable-height 1D), `virtual/grid.js` (uniform 2D grids), and
-  `virtual/rail.js` (extreme scroll extents).
+- Import `@microsoft/webui-framework/virtual.js` once before `startRuntime()`
+  to enable fixed 1D lists, measured variable-height 1D lists, uniform 2D grids,
+  and extreme scroll-rail extents.
 - Always provide one sizing attribute (`virtual-row-size` for fixed heights or
   `virtual-estimate-size` for variable heights; accepts bare `px` numbers or
   CSS length units like `rem`, `em`, `lh`, `vh`) and a compiler-only
@@ -1124,10 +1101,10 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
 | `protected hydratedCallback()` | Run synchronously once after the first successful hydration or client mount |
 | `this.$hydratedFromSSR` | Read-only boolean: `true` if the instance's initial mount hydrated existing SSR DOM (eager, deferred, or streamed), `false` for client-created mounts; sticky across reconnect |
-| `getSSRState(key?)` | Read initial server-projected state from `#webui-data` while the startup bootstrap window is open (`undefined` once released) |
-| `retainSSRState(promise?, timeoutMs?)` | Hold `#webui-data` bootstrap state across an async component-module import; auto-releases on settlement, timeout, or route change |
+| `getSSRState(key?)` | Read initial server-projected state while the startup bootstrap window is open (`undefined` once released) |
+| `retainSSRState(promise?, timeoutMs?)` | Hold initial SSR bootstrap state across an async component-module import; auto-releases on settlement, timeout, or route change |
 | `static define(tagName)` | Register as a custom element |
-| Generated component asset root | Import a stable generated `<tag>.webui.js` payload, then wrap its default export with `defineComponentAsset()` |
+| Generated component asset root | Dynamically `import()` the generated `aot/components/<tag>.client.mjs` module, call `register()`, and create `<tag>` |
 
 **Change state, await rendering, then use the DOM.** Reactive assignments
 request updates automatically:
@@ -1271,48 +1248,53 @@ With a nonce-based CSP, give authored module scripts and host-authored
 module-preload links the same response nonce passed to the renderer.
 See [CSP and delivery](/build/hydration#csp-and-delivery).
 
-The package root and `runtime.js` are pure API entries with zero monolithic CSS,
-static-host, or render-completion runtime overhead by default (~54 KB raw /
-~19 KB gzip). Call `startRuntime(options?)` after importing selected installers
+The package root and `runtime.js` are pure API entries with no CSS strategy,
+static-host, or render-completion runtime overhead by default. Call
+`startRuntime(options?)` after importing selected installers
 and component modules, including in an interaction-loaded component-definitions
 entry, opting into only the capabilities your app uses:
 
-- **`styles`** - omit with bare `startRuntime()` on styleless apps or Light DOM
-  SSR-only Link/Style pages (browser `<head>` owns CSS with **0 B** client style
-  runtime), or pass the strategy matching your build: `linkStyles`
-  (`@microsoft/webui-framework/styles/link.js` for Shadow + Light `--css link`),
-  `lightLinkStyles` (`@microsoft/webui-framework/styles/light-link.js` for
-  Light-only `--dom light --css link`), `inlineStyles`
+- **`styles`** - omit on styleless apps or Light DOM SSR-only Link/Style pages
+  (where `<head>` already owns CSS), or pass the strategy matching your build:
+  `linkStyles` (`@microsoft/webui-framework/styles/link.js` for Shadow + Light
+  `--css link`), `lightLinkStyles`
+  (`@microsoft/webui-framework/styles/light-link.js` for Light-only
+  `--dom light --css link`), `inlineStyles`
   (`@microsoft/webui-framework/styles/style.js` for `--css style` or
   `.style.css` overrides), or `moduleStyles`
   (`@microsoft/webui-framework/styles/module.js` for `--css module` or
   `.module.css` overrides). Pass a single installer when all components share
   one strategy, or pass an array (for example `[linkStyles, inlineStyles]`) when
   per-component `.link.css` / `.style.css` / `.module.css` overrides mix
-  strategies in the same build. Initial hydration, lazy packs, component assets,
-  and router responses all share the installed style engines and document-owned
-  catalog.
+  strategies in the same build. Initial hydration, lazy region modules,
+  component assets, and router responses all share the installed style engines
+  and document-owned catalog.
+- **`client`** (`registerAotClient` from generated `aot/entry.client.mjs`) -
+  wires the compiled client templates, styles, and lazy region loaders before
+  hydration begins.
 - **`staticHosts`** (`@microsoft/webui-framework/static-hosts.js`) - opt in
   only when scriptless components mount dynamically in routes, `<if>`, or `<for>`
   (or imperatively on the client).
 - **`renderCompletion`** (`@microsoft/webui-framework/render-completion.js`) -
   opt in only when app code calls `$whenRendered()` directly (auto-enabled by
-  `lazy.js` and `virtual/*`). Pass `renderCompletion: hydrationCompletion` from
-  `@microsoft/webui-framework/hydration.js` (or call standalone `whenHydrated(el)`)
-  when code needs to passively await custom-element upgrade or deferred/pre-mount
-  hydration via `$whenHydrated()` without forcing activation.
+  `@microsoft/webui-framework/virtual.js` or when the app registers `<if lazy>`
+  regions). Pass `renderCompletion: hydrationCompletion`
+  from `@microsoft/webui-framework/hydration.js` (or call standalone
+  `whenHydrated(el)`) when code needs to passively await custom-element upgrade
+  or deferred/pre-mount hydration via `$whenHydrated()` without forcing activation.
 
-`startRuntime()` validates `#webui-data` capabilities immediately at startup and
-throws an actionable error naming the exact missing import if a required style
-strategy is omitted.
+`startRuntime()` validates required runtime and style capabilities immediately
+at startup and throws an actionable error naming the exact missing import if a
+required style strategy is omitted.
 
-Full-featured replacement for the removed side-effect `import '@microsoft/webui-framework'`
-(pass only the CSS strategy matching your build's `--css` flag, or an array of
-only the strategies used by per-component overrides, then drop `staticHosts` /
+Standard startup entry (pass `registerAotClient` from generated
+`aot/entry.client.mjs`, pick only the CSS strategy matching your build's `--css`
+flag or an array for mixed overrides, and drop `staticHosts` /
 `renderCompletion` if unused):
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 // Pick the strategy matching your build's --css flag (or pass an array when
 // mixing per-component .link.css / .style.css / .module.css overrides):
 // linkStyles (styles/link.js), lightLinkStyles (styles/light-link.js),
@@ -1322,6 +1304,7 @@ import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 startRuntime({
+  client: registerAotClient,
   styles: linkStyles,
   staticHosts,
   renderCompletion,
@@ -1331,21 +1314,15 @@ startRuntime({
 Streaming and visibility coordinators remain explicit opt-ins.
 
 On top of pure-ESM capability selection, `webui app build` and `webui-press`
-automatically inject a compiler-derived 7-bit `__WEBUI_FEATURES__`
-template-engine bitmask (`FOR`, `RAW_HTML`, `CLIENT_MOUNT`, `STREAMING`,
-`CONDITIONS`, `FORMS`, `HYDRATE`) so Rolldown dead-code-eliminates unused
-`TemplateElement` subsystems (`element/diff.ts`, raw HTML patching, `$wire`
-cloning, streaming hooks, `<if>` conditions, pre-hydration form preservation,
-and SSR hydration adoption when an app mounts purely client-side) with zero
-application changes. Proven SSR-only components (never inside `<for>`, `<if>`,
-`<route>`, lazy fragments, or `--emit-component-assets`, and owning no
-`<if>`/`<for>` structural blocks) also elide their root `TemplateMeta.h` static
-HTML from initial `#webui-data` and streaming checkpoints (and completely inert
-styleless Light DOM SSR-only scriptless components omit their
-`#webui-data.templates` entry altogether) while preserving full templates in
-`protocol.bin` for partial navigation (opt out of SSR-only elision with
-`--keep-client-templates` on `webui build`/`webui serve`; `webui app build`
-preserves elided templates automatically when source calls `createElement`).
+automatically inject build-derived bundler defines so unused runtime subsystems
+(such as `<if>`, `<for>`, `<if lazy>`, forms, streaming, deferred hydration,
+client mounting, or SSR hydration) are tree-shaken out with zero application
+changes. Proven SSR-only components (never inside `<for>`, `<if>`, `<route>`,
+lazy fragments, or `--emit-component-assets`, and owning no `<if>`/`<for>`
+structural blocks) also omit client-creation markup from the compiled bundle
+(opt out with `--keep-client-templates` on `webui build`/`webui serve`;
+`webui app build` preserves them automatically when source calls
+`createElement`).
 WebUI builds (`webui build`, `webui serve`, `webui app build`, `webui::build()`,
 and `prepare_build`/`prepareBuild` without `--keep-client-templates` or a
 pending projection manifest barrier) also automatically inline eligible pure
@@ -1358,18 +1335,14 @@ from `@microsoft/webui-framework/island-delegation.js` defers loading and
 hydrating each island until first interaction (with ancestor-first nested
 hydration, click and coalesced `input`/`change` replay, and optional
 `visible`/`idle` triggers). Custom Vite, Rollup, Rolldown, and esbuild builds
-get the same 7-bit template pruning via `createRuntimeDefines(prepared)` — or
+get the same automatic runtime pruning via `createRuntimeDefines(prepared)` - or
 auto-wired bundler helpers `createViteConfig(prepared)`,
-`createRolldownOptions(prepared)`, and `createEsbuildOptions(prepared)` — from
+`createRolldownOptions(prepared)`, and `createEsbuildOptions(prepared)` - from
 `@microsoft/webui/build.js` (or `@microsoft/webui/chunks.js`). Attempting to
-hydrate SSR markup when `FEATURE_HYDRATE` was compiled out fails loudly at
-startup/mount and in `assertClientCapabilities()`.
+hydrate SSR markup when hydration was disabled (`{ hydrate: false }`) fails
+loudly at startup/mount and in `assertClientCapabilities()`.
 
-Optional template collection requires
-`@microsoft/webui-framework/template-cache.js` before `startRuntime()` or template lookups and a
-matching rebuilt protocol. `collectTemplates(keep?)` releases cache ownership,
-not live component dependencies or browser module definitions. See
-[runtime entrypoints](/learn/interactivity#runtime-entrypoints).
+See [runtime entrypoints](/learn/interactivity#runtime-entrypoints).
 
 ### The hydration boundary
 
@@ -1509,10 +1482,10 @@ in the entry document or inside Light-DOM component templates and routed
 `resume_current()` (`resumeCurrent()`), while still allowing fast boundaries
 (and ShadowRoot-enclosed boundaries) to stream inline in order in the same
 response. Out-of-order
-deferral uses native HTML `<template for>` on Chrome/Edge 150+ and an automatic
-lazy fallback (~1.4 KB brotli, O(1) observers) on Firefox/Safari. Start the
-browser streaming coordinator with pure-ESM `startStreaming(options?)` from
-`@microsoft/webui-framework/streaming-runtime.js` (~8 KB gzip): call bare
+deferral uses native HTML `<template for>` when supported and an automatic
+lazy fallback on other browsers. Start the browser streaming coordinator with
+pure-ESM `startStreaming(options?)` from
+`@microsoft/webui-framework/streaming-runtime.js`: call bare
 `startStreaming()` when `<boundary>` is only in the entry document with external
 `<link>` or no CSS and scripted/native elements; pass `spans: streamingSpans`
 (`streaming/spans.js`) when `<boundary>` lives inside reusable component
@@ -1520,16 +1493,14 @@ templates (enabling early Light-DOM shell hydration while inner deferred
 boundaries resolve before `</body>`); pass `styles: streamingStyles`
 (`streaming/styles.js`) when streaming `--css style` inline stylesheets or
 components with `.style.css` overrides; and pass `staticHosts: streamingStaticHosts(...)`
-(`streaming/static-hosts.js`) when boundaries stream scriptless `th: 1`
+(`streaming/static-hosts.js`) when boundaries stream scriptless
 custom-element hosts (or use a conditional
 `@microsoft/webui-framework/dpu-fallback.js` import for zero-JS scriptless HTML
-out-of-order streaming on Chrome/Edge 150+). `startStreaming()` fails
-immediately and loudly with exact import instructions if any of these markers or
-records are encountered without the matching capability. Never author generated
-`<webui-hydrate>` elements or construct browser streaming records yourself.
+out-of-order streaming on browsers with native `<template for>` support).
+`startStreaming()` fails immediately and loudly with exact import instructions
+if any required streaming capability is missing.
 
-Full 1:1 equivalent for the removed side-effect
-`import '@microsoft/webui-framework/streaming.js'`:
+Full-featured `startStreaming()` setup:
 
 ```typescript
 import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
@@ -1559,30 +1530,31 @@ mounting a lazily loaded component through the component-asset API into an
 explicit `w-ref` slot. It does not authorize manually building
 ordinary UI or removing a child owned by a parent template.
 
-Prefer the template-driven form, which needs no DOM insertion at all:
+Prefer the template-driven `<if lazy>` form, which needs no DOM insertion at all:
 
 ```typescript
-await router.ensureLoaded('settings-dialog');
-this.showSettings = true;
+// Optional speculative warming on hover/focus (unawaited; waits until window load):
+onSettingsIntent(): void {
+  void this.$prefetch('showSettings');
+}
+
+// Opening sets state directly and loads at high priority without waiting for load:
+openSettings(): void {
+  this.showSettings = true;
+}
 ```
 
-With the framework loaded, `ensureLoaded()` also waits for stylesheet cache
-warming or a native-link fallback decision. If the applying stylesheet fails,
-WebUI reports it and completes hydration rather than keeping the component
-hidden; the component may be unstyled. See
-[on-demand loading](/build/routing#on-demand-component-loading).
-
 ```html
-<if condition="showSettings">
+<if condition="showSettings" lazy>
   <settings-dialog @close="{onCloseSettings()}"></settings-dialog>
 </if>
 ```
 
-Without delivery, follow [static component assets](/learn/interactivity#loading-static-component-assets)
-to prebuild and import a generated root, register it with
-`defineComponentAsset()`, await `asset.create()`, and mount into an explicit
-`w-ref` slot. Load the normal entry first. Component assets cannot be combined
-with `<route>`; use the router for routed components.
+Without `<if lazy>`, follow [static component assets](/learn/interactivity#loading-static-component-assets)
+to dynamically import the generated `aot/components/<tag>.client.mjs` module
+alongside the component script, call `register()`, and mount the custom element
+into an explicit `w-ref` slot. Load the normal entry first. Component assets
+cannot be combined with `<route>`; use the router for routed components.
 
 The bundler owns code splitting and asset URLs. Do not invent hashed stylesheet
 paths or edit generated modules. Real open failures need visible errors; resetting
@@ -1947,8 +1919,7 @@ Before emitting WebUI code, confirm:
       waterfalls or tiny sub-UI) and paired with prefetching, mount-time
       `hydratedCallback()` boot imports no dialog/menu/picker barrels,
       `<if lazy>`-only components are not pre-registered in eager route preload
-      lists, and stale `$prefetch()` / `prefetchLazy()` calls are removed when
-      `lazy` is removed.
+      lists, and stale `$prefetch()` calls are removed when `lazy` is removed.
 - [ ] Every runtime native `<slot>` resolves to Shadow DOM (`<template shadowrootmode="open">`
       in a `--dom light` build); Light DOM static `<slot>` projection uses
       `<template w-inline>` or `<template w-inline="host">`.
@@ -2021,17 +1992,12 @@ npm install @microsoft/webui @microsoft/webui-framework
 # Dev server with live reload
 webui serve ./src --state ./data/state.json --servedir ./dist --plugin=webui --watch
 
-# Production build (add --minify to minify component .css files and <style> tags)
+# Production build (emits protocol.bin, CSS assets, and generated client ES modules for --plugin=webui)
 webui build ./src --out ./dist --plugin=webui --minify
 
 # Optional: also emit a zero-addon AOT ESM SSR module (protocol.ssr.mjs + .d.mts)
 # Note: rejects protocols with <if lazy> or virtualized <for> repeats; omit and use native SSR for those (see CLI reference).
 webui build ./src --out ./dist --plugin=webui --emit-js-ssr
-
-# Optional: also emit a split, code-splittable AOT ESM client module graph under aot/
-# (aot/entry.client.mjs, aot/components/<tag>.client.mjs, aot/styles/<id>.client.mjs, aot/lazy/*.client.mjs, and aot/routes/*.client.mjs)
-# Paired with @microsoft/webui-framework/aot.js (plus opt-in aot-form.js and aot-virtual.js); requires --plugin=webui (cannot combine with --emit-component-assets).
-webui build ./src --out ./dist --plugin=webui --emit-js-client
 
 # Inspect the compiled protocol
 webui inspect ./dist/protocol.bin
@@ -2060,7 +2026,7 @@ If the browser entry imports generated modules, use the
 
 For custom Node hosts, import `Protocol`, streaming APIs, and runtime types
 from `@microsoft/webui`. Build scripts import `build`, `prepareBuild`,
-`emitJsSsr`, `emitJsClient`, `compileProjection`, `verifyRuntimeCapabilities`,
+`emitJsSsr`, `compileProjection`, `verifyRuntimeCapabilities`,
 `assertClientCapabilities`, and compiler types from `@microsoft/webui/build.js`,
 not the root:
 
@@ -2069,22 +2035,17 @@ not the root:
   (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) without re-decoding
   `protocol.bin`, or call `emitJsSsr(protocolBytes, { plugin, defaultEntry })`
   to emit `{ code, declaration }` from existing `protocol.bin` bytes.
-- **Programmatic AOT JS Client:** pass `emitJsClient: true` (with `plugin: 'webui'`)
-  to `build()` or `prepared.finish()` to receive split ES module outputs:
-  `result.jsClientEntry` (`"aot/entry.client.mjs"`), optional
-  `result.jsClientRoutesEntry` (`"aot/routes.client.mjs"` for routed apps), and
-  `result.jsClientFiles` (`Record<string, string>` containing per-component
-  `aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
-  `aot/entry.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` + `.d.mts`),
-  or call `emitJsClient(protocolBytes, { entry?, runtimeSpecifier? })`. Pass
+- **Generated client ES modules:** `build({ appDir, plugin: 'webui' })` and
+  `prepareBuild({ appDir, plugin: 'webui' })` emit code-splittable client ES
+  modules by default (`result.jsClientEntry`, optional
+  `result.jsClientRoutesEntry` for routed apps, and `result.jsClientFiles`). Pass
   `registerAotClient` from `aot/entry.client.mjs` to
-  `startRuntime({ client: registerAotClient, ... })` (and load per-route modules
-  on demand via `loadRouteAotClient(path)` from `aot/routes.client.mjs` or
-  `router.start({ aotRoutes: loadRouteAotClient })`) alongside
-  `@microsoft/webui-framework/aot.js` (`WebUIElement`, `observable`, `attr`,
-  `startRuntime`, `staticHosts`, `renderCompletion`) for compiled client mount, SSR hydration,
-  and reactive updates under strict CSP and Trusted Types while shipping only
-  the components and styles used on each route.
+  `startRuntime({ client: registerAotClient, ... })` (and for routed apps, pass
+  `loadRouteAotClient` from `aot/routes.client.mjs` to
+  `router.start({ aotRoutes: loadRouteAotClient })`) alongside root
+  `@microsoft/webui-framework` exports (`WebUIElement`, `observable`, `attr`,
+  `flush`, `getSSRState`, `retainSSRState`), `./runtime.js`, `./static-hosts.js`,
+  `./form.js` (`WebUIFormElement`), and `./virtual.js`.
 - **Build-time capability verification:** `built.requiredCapabilities` exposes
   `{ styles: 'link' | 'light-link' | 'style' | 'module' | null, styleStrategies: ('link' | 'light-link' | 'style' | 'module')[], staticHosts: boolean, streaming: boolean, streamingSpans: boolean, streamingStyles: boolean, streamingStaticHosts: boolean }`.
   Verify client bundles with `verifyRuntimeCapabilities(built, { metafile })` or
@@ -2160,8 +2121,8 @@ binding's guide for rendering and partial responses rather than translating API
 names between languages. With nonce-based CSP, use the same response nonce for
 renderer output, authored module scripts, and modulepreload links.
 
-For on-demand routing, implement the
-[component template endpoint](/build/routing#on-demand-component-loading).
+For client-side routing, pair partial-navigation responses with AOT route
+loaders; see [routing](/build/routing).
 Streaming additionally requires host lifecycle and transport handling; follow
 the [streaming guide](/build/hydration#progressive-streaming-hydration), not a
 hand-built browser record format.

@@ -6,7 +6,7 @@
  * increasing `aot.js` static ESM import chain depth.
  */
 
-import type { AotComponentSpec, AotHost } from './types.js';
+import type { AotComponentSpec, AotHost } from './element/aot-types.js';
 
 export interface AotStaticHostBridge {
   readonly Base: CustomElementConstructor;

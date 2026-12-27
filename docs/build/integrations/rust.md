@@ -83,33 +83,17 @@ project's `target/` directory, independently of inherited `CARGO_TARGET_DIR`.
 See [app commands](/reference/cli/#webui-app) for native development and
 production workflows.
 
-## Lazy template packs
+## Client modules & lazy regions
 
-[Lazy bodies](/learn/lazy) need no request-time API. `webui::build()`
-returns their packs in `BuildResult::lazy_pack_files`, and
-`webui::build_to_disk()` writes them; call `webui::write_lazy_packs(out_dir,
-&packs)` when you build in memory. Serve `<out>/_webui/packs/` as immutable
-static files. Templates reference packs by paths relative to the asset base
-(`BuildOptions::asset_base`, or `$webui.assetBase` per request).
-
-When the build has lazy regions, `BuildResult::lazy_scripts_module` is the
-generated `lazy.webui.js` (`webui::LAZY_SCRIPTS_MODULE`). It registers
-dynamic imports of scripted components not already loaded at startup.
-Import it before starting the renderer; registration starts no component loads.
-Your bundler owns splitting and public paths.
-Its `declaration` is `lazy.webui.d.ts` (`webui::LAZY_SCRIPTS_DECLARATION`),
-which supplies the runtime types without `allowJs`; write it next to the module. Relative
-specifiers start at `BuildOptions::modules_out`, or at `app_dir` without one.
-`build_to_disk()` writes both files to `modules_out`, defaulting to the output
-directory. Each `LazyPackFile` also reports its `region`, `owner`, `trigger`,
-`components`, `scripts`, `stylesheets`, and, when `metafile` is set,
-`brotli_bytes`; `path()`, `bytes()`, and `hash()` return its asset-base path,
-raw size, and content hash. `stylesheets` holds the paths, relative to the
-asset base, of the stylesheets the region loads with its pack in a
-`CssStrategy::Link` build (entries of `BuildResult::css_files`, including
-bundled chunks); it is empty for `Style` and `Module` builds, whose packs carry
-the CSS. A service worker that precaches a region needs its `path()`, its
-`stylesheets`, and the bundler outputs for its `scripts`.
+For `Plugin::WebUI`, `webui::build()` and `webui::prepare_build()` compile
+components, styles, routes, and `<if lazy>` regions into code-split ES modules
+under `modules_out` (defaulting to `out_dir`). `webui::build_to_disk()` writes
+them alongside `protocol.bin` and CSS files. [Lazy bodies](/learn/lazy) need no
+request-time API: your bundler splits, fingerprints, and serves the dynamic
+`import()` chunks automatically. Relative module specifiers start at
+`BuildOptions::modules_out`, or at `app_dir` without one. Link-mode stylesheet
+paths remain relative to `BuildOptions::asset_base` (or per-request
+`$webui.assetBase`).
 
 ## Examples
 
@@ -646,7 +630,7 @@ progressive flushes and boundary checkpoints.
 |----------|-------------|
 | `build(options)` | Build templates into a protocol. Returns `BuildResult` |
 | `prepare_build(options)` | Compile once and retain a `PreparedBuild` across client bundling; `finish(manifests)` consumes it and returns `BuildResult` |
-| `build_to_disk(options, out_dir)` | Build and write `protocol.bin`, CSS files, and lazy packs to `out_dir`, and component ESM inputs, `lazy.webui.js`, and `lazy.webui.d.ts` to `modules_out` (default `out_dir`) |
+| `build_to_disk(options, out_dir)` | Build and write `protocol.bin` and CSS files to `out_dir`, and generated client ES modules and component ESM inputs to `modules_out` (default `out_dir`) |
 | `inspect(path)` | Read a protocol file and return JSON |
 | `inspect_bytes(bytes)` | Convert protocol bytes to JSON |
 
@@ -661,9 +645,9 @@ progressive flushes and boundary checkpoints.
 | `plugin` | `Option<Plugin>` | `None` | Parser plugin (see [Plugins](/reference/plugins/) for the available identifiers) |
 | `components` | `Vec<String>` | `[]` | External component sources |
 | `component_asset_roots` | `Vec<String>` | `[]` | Root component tags emitted as static `.webui.js` ESM assets |
-| `metafile` | `bool` | `false` | Produce `BuildResult::metafile`: the component asset graph and the `lazyPacks` report, when the build emits either. Also measures each pack's `brotli_bytes` |
-| `component_modules` | `BTreeMap<String, String>` | `{}` | Module specifiers keyed by custom element tag, for components without a usable `.ts` or `.js` sibling. Written verbatim in `lazy.webui.js`; checked by `webui::validate_component_module` |
-| `modules_out` | `Option<PathBuf>` | `None` | Directory for generated modules; relative specifiers in `lazy.webui.js` start here, at `app_dir` when `None` |
+| `metafile` | `bool` | `false` | Produce `BuildResult::metafile` (the component asset graph and `chunkGroups`) |
+| `component_modules` | `BTreeMap<String, String>` | `{}` | Module specifiers keyed by custom element tag, for components without a usable `.ts` or `.js` sibling. Written verbatim in generated client modules; checked by `webui::validate_component_module` |
+| `modules_out` | `Option<PathBuf>` | `None` | Directory for generated client modules; relative specifiers start here, at `app_dir` when `None` |
 | `projection_manifests` | `Vec<ProjectionManifestSource>` | `[]` | Optional bundle proof; an empty list derives WebUI state requirements from source |
 | `css_file_name_template` | `String` | `"[name].[ext]"` | Emitted filename template for Link-mode CSS. Tokens: `[name]`, `[hash]`, `[ext]` |
 | `asset_base` | `Option<String>` | `None` | Public URL or path ending in `/` that maps to the build output. Stored in the protocol; requests override it with `$webui.assetBase`. Checked by `webui::validate_asset_base` |
@@ -684,8 +668,8 @@ splitting, hashes, public paths, caching, and delivery. Component assets cannot
 be combined with `<route>`.
 
 Set `metafile: true` to populate `BuildResult::metafile` when the build emits
-component assets or lazy packs. Its `inputs` and `outputs` use esbuild's
-metafile format, and its `lazyPacks` array lists every pack, as described in
+component assets or `chunkGroups`. Its `inputs` and `outputs` use esbuild's
+metafile format, as described in
 [Build metafile](/reference/cli/#webui-build):
 
 ```rust
@@ -704,17 +688,16 @@ if let Some(metafile) = result.metafile {
 
 Root outputs in the metafile have `entryPoint` records and static
 `import-statement` edges to component inputs. `build_to_disk()` validates
-`protocol.bin`, CSS files, component assets, `lazy.webui.js`, and
-`lazy.webui.d.ts` as one output set before writing, so filename collisions fail
-without leaving partial output.
+`protocol.bin`, CSS files, component assets, and split AOT client modules as
+one output set before writing, so filename collisions fail without leaving
+partial output.
 
 Component input publication is shared with the CLI through
 `webui::component_asset_output`. `publish()` writes immutable dependencies before
 stable roots and preserves unchanged input modification times. `publish_with()`
 also runs a caller's atomic output finalizer inside the asset rollback boundary,
-and `publish_modules_with()` also publishes generated modules such as
-`lazy.webui.js`, each with its declaration, as stable roots. Serialize
-publishers targeting one directory.
+and `publish_modules_with()` also publishes generated modules and their
+declarations as stable roots. Serialize publishers targeting one directory.
 
 Publication, including `build_to_disk()`, overwrites current stable roots but
 does not delete older generated payloads or unrelated files. If your pipeline
@@ -731,8 +714,8 @@ from every theme it is reported as a non-fatal advisory in
 When generated modules must exist before client bundling, call
 `prepare_build(options)` and `prepared.write_modules()` first. It writes to
 `modules_out`, or `app_dir` when omitted, with the shared transactional publisher.
-The `lazy_scripts_module()`, `component_asset_files()`, and `lazy_pack_files()`
-accessors also support caller-owned publication or virtual bundler inputs.
+The `component_asset_files()` accessor also supports caller-owned publication
+or virtual bundler inputs.
 After the client bundle completes, call `prepared.finish(Vec::new())` to use
 automatic WebUI state projection. If you have optional bundle proof, pass
 `vec![manifest_path.into()]` instead. Finalization merges any manifests passed

@@ -25,7 +25,9 @@ use std::fs;
 use std::path::Path;
 
 use webui_parser::plugin::ComponentTemplateArtifact;
-use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtocol};
+use webui_protocol::{
+    web_ui_fragment::Fragment, ComponentWorkPolicy, WebUIFragmentRoute, WebUIProtocol,
+};
 
 /// `<for>` repeat hydration, updates, and keyed/positional reconciliation (`element/diff.ts`).
 pub const FEATURE_FOR: u32 = 1 << 0;
@@ -41,6 +43,10 @@ pub const FEATURE_CONDITIONS: u32 = 1 << 4;
 pub const FEATURE_FORMS: u32 = 1 << 5;
 /// SSR markup hydration and marker-based DOM adoption (`$hydrate`, `element/markers.ts`, `template-layout.ts`).
 pub const FEATURE_HYDRATE: u32 = 1 << 6;
+/// `<if lazy>` on-demand dynamic region loading hooks (`lazySlots`, `loadAotLazyBlock`).
+pub const FEATURE_LAZY: u32 = 1 << 7;
+/// `w-hydrate` / `w-render` deferred hydration work-policy hooks (`lazy-hydration-contract.ts`).
+pub const FEATURE_WORK_POLICY: u32 = 1 << 8;
 
 /// Bitmask enabling every built-in template-engine feature.
 pub const FEATURE_ALL: u32 = FEATURE_FOR
@@ -49,7 +55,9 @@ pub const FEATURE_ALL: u32 = FEATURE_FOR
     | FEATURE_STREAMING
     | FEATURE_CONDITIONS
     | FEATURE_FORMS
-    | FEATURE_HYDRATE;
+    | FEATURE_HYDRATE
+    | FEATURE_LAZY
+    | FEATURE_WORK_POLICY;
 
 const MAX_SCAN_FILES: usize = 2_048;
 const MAX_SCAN_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -62,6 +70,7 @@ struct ProtocolScan {
     has_conditions: bool,
     has_streaming: bool,
     has_routes: bool,
+    has_work_policy_markup: bool,
 }
 
 /// Derive the compile-time `__WEBUI_FEATURES__` bitmask from a compiled protocol.
@@ -87,24 +96,59 @@ pub fn derive_runtime_features_for_entry(
     components: &[ComponentTemplateArtifact],
     has_component_assets: bool,
 ) -> u32 {
+    let mut jsons = Vec::with_capacity(components.len());
+    for component in components {
+        if !component.template_json.is_empty() {
+            jsons.push(component.template_json.as_str());
+        }
+        for fragment in &component.lazy_templates {
+            if !fragment.template_json.is_empty() {
+                jsons.push(fragment.template_json.as_str());
+            }
+        }
+    }
+    let has_lazy_artifact = components.iter().any(|c| !c.lazy_templates.is_empty());
+    derive_runtime_features_inner(
+        protocol,
+        entry,
+        &jsons,
+        has_lazy_artifact,
+        has_component_assets,
+    )
+}
+
+pub(crate) fn derive_runtime_features_from_template_jsons(
+    protocol: &WebUIProtocol,
+    entry: Option<&str>,
+    template_jsons: &std::collections::HashMap<String, String>,
+    has_component_assets: bool,
+) -> u32 {
+    let jsons: Vec<&str> = template_jsons.values().map(String::as_str).collect();
+    derive_runtime_features_inner(protocol, entry, &jsons, false, has_component_assets)
+}
+
+fn derive_runtime_features_inner(
+    protocol: &WebUIProtocol,
+    entry: Option<&str>,
+    template_jsons: &[&str],
+    has_lazy_artifact: bool,
+    has_component_assets: bool,
+) -> u32 {
     let scan = scan_protocol(protocol);
-    let has_lazy = !protocol.client_fragments.is_empty();
+    let has_lazy = !protocol.client_fragments.is_empty() || has_lazy_artifact;
+    let has_work_policy = scan.has_work_policy_markup
+        || !protocol.component_render_css.is_empty()
+        || protocol
+            .components
+            .values()
+            .any(|c| c.work_policy() != ComponentWorkPolicy::Eager)
+        || template_jsons.iter().any(|json| json.contains(r#""wp":"#));
     let has_assets = has_component_assets || !protocol.component_asset_style_preloads.is_empty();
     let has_preserved_client_template = protocol
         .components
         .values()
-        .any(|c| !c.template_json.is_empty() && !c.ssr_only_html);
-    let has_forms = protocol
-        .components
-        .values()
-        .any(|c| c.template_json.contains(r#""fc":1"#))
-        || protocol
-            .client_fragments
-            .values()
-            .any(|f| f.template_json.contains(r#""fc":1"#))
-        || components
-            .iter()
-            .any(|c| c.template_json.contains(r#""fc":1"#));
+        .any(|c| c.has_client_template && !c.ssr_only_html);
+    let has_forms = template_jsons.iter().any(|json| json.contains(r#""fc":1"#));
     let needs_client_mount = scan.has_for
         || scan.has_conditions
         || scan.has_routes
@@ -114,7 +158,8 @@ pub fn derive_runtime_features_for_entry(
         || has_preserved_client_template;
     let needs_hydrate = scan.has_streaming
         || scan.has_routes
-        || protocol_may_hydrate_ssr(protocol, entry, has_assets);
+        || has_work_policy
+        || protocol_may_hydrate_ssr(protocol, entry, template_jsons, has_assets);
 
     let mut mask = 0_u32;
     if scan.has_for {
@@ -137,6 +182,12 @@ pub fn derive_runtime_features_for_entry(
     }
     if needs_hydrate {
         mask |= FEATURE_HYDRATE;
+    }
+    if has_lazy {
+        mask |= FEATURE_LAZY;
+    }
+    if has_work_policy {
+        mask |= FEATURE_WORK_POLICY;
     }
     mask
 }
@@ -173,15 +224,16 @@ fn raw_html_may_contain_custom_element(html: &str) -> bool {
 fn protocol_may_hydrate_ssr(
     protocol: &WebUIProtocol,
     entry: Option<&str>,
+    template_jsons: &[&str],
     has_assets: bool,
 ) -> bool {
     if protocol.fragments.is_empty() || protocol.components.is_empty() {
         return true;
     }
-    if protocol
-        .components
-        .values()
-        .any(|c| c.ssr_only_html || c.template_json.contains(r#""clonable":true"#))
+    if protocol.components.values().any(|c| c.ssr_only_html)
+        || template_jsons
+            .iter()
+            .any(|json| json.contains(r#""clonable":true"#))
     {
         return true;
     }
@@ -278,8 +330,12 @@ pub fn refine_runtime_features_for_source(
     features: u32,
     source_dir: &Path,
 ) -> u32 {
-    const FALLBACK_BITS: u32 =
-        FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE;
+    const FALLBACK_BITS: u32 = FEATURE_CLIENT_MOUNT
+        | FEATURE_STREAMING
+        | FEATURE_FORMS
+        | FEATURE_HYDRATE
+        | FEATURE_LAZY
+        | FEATURE_WORK_POLICY;
     let mut mask = features;
     let Some(summary) = scan_source_scripts(source_dir, true) else {
         return mask | FALLBACK_BITS;
@@ -294,8 +350,14 @@ pub fn refine_runtime_features_for_source(
     if summary.has_hydration_import {
         mask |= FEATURE_HYDRATE;
     }
+    if summary.has_work_policy_import {
+        mask |= FEATURE_HYDRATE | FEATURE_WORK_POLICY;
+    }
     if summary.has_form_import {
         mask |= FEATURE_FORMS;
+    }
+    if summary.has_lazy_region_import {
+        mask |= FEATURE_CLIENT_MOUNT | FEATURE_CONDITIONS | FEATURE_LAZY;
     }
     if summary.has_router_import || summary.has_client_create || summary.has_lazy_or_virtual_import
     {
@@ -367,6 +429,12 @@ fn scan_protocol(protocol: &WebUIProtocol) -> ProtocolScan {
                 Some(Fragment::Boundary(_)) => {
                     scan.has_streaming = true;
                 }
+                Some(Fragment::Raw(raw))
+                    if !scan.has_work_policy_markup
+                        && (raw.value.contains("w-hydrate") || raw.value.contains("w-render")) =>
+                {
+                    scan.has_work_policy_markup = true;
+                }
                 Some(Fragment::Route(route)) => {
                     scan.has_routes = true;
                     scan_route_tree(route, &mut scan);
@@ -393,8 +461,10 @@ struct SourceScanSummary {
     has_client_create: bool,
     has_streaming_import: bool,
     has_hydration_import: bool,
+    has_work_policy_import: bool,
     has_router_import: bool,
     has_lazy_or_virtual_import: bool,
+    has_lazy_region_import: bool,
     has_form_import: bool,
     has_uninspectable_imports: bool,
 }
@@ -477,23 +547,35 @@ fn apply_source_specifier(specifier: &str, summary: &mut SourceScanSummary) {
         summary.has_streaming_import = true;
     }
     if specifier.starts_with("@microsoft/webui-framework/hydration")
-        || specifier.starts_with("@microsoft/webui-framework/lazy-hydration")
-        || specifier.starts_with("@microsoft/webui-framework/interaction-hydration")
         || specifier.starts_with("@microsoft/webui-framework/island-delegation")
     {
         summary.has_hydration_import = true;
+    }
+    if specifier.starts_with("@microsoft/webui-framework/lazy-hydration")
+        || specifier.starts_with("@microsoft/webui-framework/interaction-hydration")
+    {
+        summary.has_hydration_import = true;
+        summary.has_work_policy_import = true;
     }
     if specifier == "@microsoft/webui-delivery"
         || specifier.starts_with("@microsoft/webui-delivery/")
     {
         summary.has_router_import = true;
     }
-    if specifier.starts_with("@microsoft/webui-framework/lazy")
-        || specifier.starts_with("@microsoft/webui-framework/virtual/")
+    if specifier.starts_with("@microsoft/webui-framework/lazy") {
+        summary.has_lazy_or_virtual_import = true;
+        if !specifier.starts_with("@microsoft/webui-framework/lazy-hydration") {
+            summary.has_lazy_region_import = true;
+        }
+    }
+    if specifier.starts_with("@microsoft/webui-framework/virtual")
+        || specifier.starts_with("@microsoft/webui-framework/aot-virtual")
     {
         summary.has_lazy_or_virtual_import = true;
     }
-    if specifier.starts_with("@microsoft/webui-framework/form") {
+    if specifier.starts_with("@microsoft/webui-framework/form")
+        || specifier.starts_with("@microsoft/webui-framework/aot-form")
+    {
         summary.has_form_import = true;
     }
 }
@@ -551,8 +633,15 @@ fn inspect_script_text(
     if text.contains("createElement") || text.contains("defineComponentAsset") {
         summary.has_client_create = true;
     }
-    if text.contains("lazy.webui") {
+    if text.contains("lazy.webui")
+        || text.contains("aot/lazy")
+        || text.contains("loadLazyAotRegion")
+    {
         summary.has_lazy_or_virtual_import = true;
+        summary.has_lazy_region_import = true;
+    }
+    if text.contains("w-hydrate") || text.contains("w-render") {
+        summary.has_work_policy_import = true;
     }
     let Some(scanner) = scanner else {
         return;
@@ -624,7 +713,7 @@ mod tests {
         protocol.components.insert(
             "my-widget".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<button>Go</button>"}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -636,11 +725,29 @@ mod tests {
         protocol.components.insert(
             "my-form-asset".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
-        let with_form = derive_runtime_features_for_entry(&protocol, Some("index.html"), &[], true);
+        let form_components = vec![ComponentTemplateArtifact {
+            tag_name: "my-form-asset".into(),
+            template: String::new(),
+            template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+            hydration: webui_parser::plugin::StateSurface::None,
+            navigation: webui_parser::plugin::StateSurface::None,
+            template_roots: Vec::new(),
+            hydration_reads: None,
+            reactive_read_triggers: None,
+            is_scripted: true,
+            uses_shadow_dom: false,
+            lazy_templates: Vec::new(),
+        }];
+        let with_form = derive_runtime_features_for_entry(
+            &protocol,
+            Some("index.html"),
+            &form_components,
+            true,
+        );
         assert_eq!(with_form, FEATURE_CLIENT_MOUNT | FEATURE_FORMS);
     }
 
@@ -677,7 +784,7 @@ mod tests {
         protocol.components.insert(
             "my-widget".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -705,7 +812,7 @@ mod tests {
             raw_sig.components.insert(
                 "my-widget".into(),
                 ComponentData {
-                    template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
@@ -733,7 +840,7 @@ mod tests {
             ext_ce.components.insert(
                 "my-widget".into(),
                 ComponentData {
-                    template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
@@ -782,12 +889,45 @@ mod tests {
         protocol.components.insert(
             "my-form".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+                has_client_template: true,
+                work_policy: ComponentWorkPolicy::LazyHydration as i32,
+                ..Default::default()
+            },
+        );
+        protocol.client_fragments.insert(
+            "my-form::lazy:@0".into(),
+            webui_protocol::ClientFragmentData::default(),
+        );
+        let components = vec![ComponentTemplateArtifact {
+            tag_name: "my-form".into(),
+            template: String::new(),
+            template_json: r#"{"v":8,"h":"<input>","fc":1,"wp":1}"#.into(),
+            hydration: webui_parser::plugin::StateSurface::None,
+            navigation: webui_parser::plugin::StateSurface::None,
+            template_roots: Vec::new(),
+            hydration_reads: None,
+            reactive_read_triggers: None,
+            is_scripted: true,
+            uses_shadow_dom: false,
+            lazy_templates: Vec::new(),
+        }];
+        let features = derive_runtime_features(&protocol, &components, false);
+        assert_eq!(features, FEATURE_ALL);
+    }
+
+    #[test]
+    fn lazy_and_work_policy_bits_stay_off_when_unused() {
+        let mut protocol = WebUIProtocol::default();
+        protocol.components.insert(
+            "my-card".into(),
+            ComponentData {
+                has_client_template: true,
                 ..Default::default()
             },
         );
         let features = derive_runtime_features(&protocol, &[], false);
-        assert_eq!(features, FEATURE_ALL);
+        assert_eq!(features & FEATURE_LAZY, 0);
+        assert_eq!(features & FEATURE_WORK_POLICY, 0);
     }
 
     #[test]
@@ -797,12 +937,25 @@ mod tests {
             "my-form".into(),
             ComponentData {
                 ssr_only_html: true,
-                template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
+        let components = vec![ComponentTemplateArtifact {
+            tag_name: "my-form".into(),
+            template: String::new(),
+            template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+            hydration: webui_parser::plugin::StateSurface::None,
+            navigation: webui_parser::plugin::StateSurface::None,
+            template_roots: Vec::new(),
+            hydration_reads: None,
+            reactive_read_triggers: None,
+            is_scripted: true,
+            uses_shadow_dom: false,
+            lazy_templates: Vec::new(),
+        }];
         assert_eq!(
-            derive_runtime_features(&protocol, &[], false),
+            derive_runtime_features(&protocol, &components, false),
             FEATURE_FORMS | FEATURE_HYDRATE
         );
     }
@@ -814,7 +967,12 @@ mod tests {
         let refined = refine_runtime_features_for_source(&protocol, 0, missing);
         assert_eq!(
             refined,
-            FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
+            FEATURE_CLIENT_MOUNT
+                | FEATURE_STREAMING
+                | FEATURE_FORMS
+                | FEATURE_HYDRATE
+                | FEATURE_LAZY
+                | FEATURE_WORK_POLICY
         );
     }
 
@@ -826,7 +984,8 @@ mod tests {
             "my-banner".into(),
             ComponentData {
                 ssr_only_html: true,
-                template_json: r#"{"v":8,"h":"<header>Banner</header>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 ..Default::default()
             },
         )]);
@@ -857,7 +1016,7 @@ mod tests {
         assert_eq!(dev.get("__WEBUI_DEV__").map(String::as_str), Some("true"));
         assert_eq!(
             dev.get("__WEBUI_FEATURES__").map(String::as_str),
-            Some("127")
+            Some("511")
         );
     }
 
@@ -880,11 +1039,11 @@ mod tests {
             ("@microsoft/webui-framework/hydration", FEATURE_HYDRATE),
             (
                 "@microsoft/webui-framework/lazy-hydration",
-                FEATURE_HYDRATE | FEATURE_CLIENT_MOUNT,
+                FEATURE_HYDRATE | FEATURE_CLIENT_MOUNT | FEATURE_WORK_POLICY,
             ),
             (
                 "@microsoft/webui-framework/interaction-hydration",
-                FEATURE_HYDRATE,
+                FEATURE_HYDRATE | FEATURE_WORK_POLICY,
             ),
             (
                 "@microsoft/webui-framework/island-delegation",
@@ -936,7 +1095,12 @@ mod tests {
         )?;
         assert_eq!(
             refine_runtime_features_for_source(&protocol, 0, mixed_dir.path()),
-            FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
+            FEATURE_CLIENT_MOUNT
+                | FEATURE_STREAMING
+                | FEATURE_FORMS
+                | FEATURE_HYDRATE
+                | FEATURE_LAZY
+                | FEATURE_WORK_POLICY
         );
         assert!(!source_may_create_client_elements(mixed_dir.path()));
 
@@ -971,7 +1135,12 @@ mod tests {
             )?;
             assert_eq!(
                 refine_runtime_features_for_source(&protocol, 0, escape_dir.path()),
-                FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE,
+                FEATURE_CLIENT_MOUNT
+                    | FEATURE_STREAMING
+                    | FEATURE_FORMS
+                    | FEATURE_HYDRATE
+                    | FEATURE_LAZY
+                    | FEATURE_WORK_POLICY,
                 "expected fallback bits for unscanned import {unscanned_specifier}"
             );
         }
@@ -984,7 +1153,12 @@ mod tests {
         )?;
         assert_eq!(
             refine_runtime_features_for_source(&protocol, 0, escaped_req_dir.path()),
-            FEATURE_CLIENT_MOUNT | FEATURE_STREAMING | FEATURE_FORMS | FEATURE_HYDRATE
+            FEATURE_CLIENT_MOUNT
+                | FEATURE_STREAMING
+                | FEATURE_FORMS
+                | FEATURE_HYDRATE
+                | FEATURE_LAZY
+                | FEATURE_WORK_POLICY
         );
         Ok(())
     }
@@ -1006,8 +1180,7 @@ mod tests {
         protocol.components.insert(
             "clonable-card".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<p></p>","sd":{"mode":"open","clonable":true}}"#
-                    .into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );

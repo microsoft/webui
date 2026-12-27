@@ -29,81 +29,51 @@ the optional capabilities your application uses:
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import './my-component.js';
 
-startRuntime({ styles: linkStyles });
+startRuntime({ client: registerAotClient, styles: linkStyles });
 ```
 
-`startRuntime(options?)` is lean by default (0 B of CSS engine, static-host, or
-`$whenRendered()` runtime) so every bundler tree-shakes unused subsystems with
-zero defines. Styleless apps and Light DOM SSR-only Link/Style pages can call
-bare `startRuntime()` directly. Pass `{ styles }` (`lightLinkStyles`,
-`linkStyles`, `inlineStyles`, or `moduleStyles`, or an array such as
-`[linkStyles, inlineStyles]` when per-component `.link.css` / `.style.css` /
-`.module.css` overrides mix strategies in one build) for Shadow DOM or
-client-created styled components; pass `{ staticHosts }` for scriptless dormant
-custom elements; pass `{ renderCompletion }` if your components call
-`$whenRendered()` directly. Initial hydration, route partials, lazy packs, and
-component assets all share the single installed stylesheet catalog and engine.
-Component modules declare their classes with `.define()`. `startRuntime()`
-registers available declarations synchronously; declarations without metadata
-wait for it to arrive. Repeated startup calls do not repeat installation.
+`startRuntime(options?)` is lean by default so standard ES module bundlers
+tree-shake unused subsystems automatically. Pass `{ client: registerAotClient }`
+from generated `aot/entry.client.mjs` to wire your compiled component modules.
+Styleless apps and Light DOM SSR-only Link/Style pages can omit `styles`. Pass
+`{ styles }` (`lightLinkStyles`, `linkStyles`, `inlineStyles`, or
+`moduleStyles`, or an array such as `[linkStyles, inlineStyles]` when
+per-component `.link.css` / `.style.css` / `.module.css` overrides mix
+strategies in one build) for Shadow DOM or client-created styled components;
+pass `{ staticHosts }` for scriptless dormant custom elements; pass
+`{ renderCompletion }` if your components call `$whenRendered()` directly.
+Initial hydration, route partials, lazy region modules, and component assets
+all share the single installed stylesheet catalog and engine. Component modules
+declare their classes with `.define()`. `startRuntime()` registers available
+declarations synchronously; declarations whose compiled module loads later wait
+for it to arrive. Repeated startup calls do not repeat installation.
 
 | Entry | Use |
 | --- | --- |
-| Package root | Pure component, decorator, and data API exports |
-| `runtime.js` | `startRuntime(options?)` starts compiled hydration/client mounting with pure-ESM opt-in `{ styles, staticHosts, renderCompletion }` |
-| `styles/light-link.js` | `lightLinkStyles` — Light DOM `<link>` stylesheet runtime (`--dom light --css link`) |
-| `styles/link.js` | `linkStyles` — Shadow + Light DOM `<link>` stylesheet runtime (`--css link`) |
-| `styles/style.js` | `inlineStyles` — inline `<style>` harvesting and shared-sheet promotion (`--css style`) |
-| `styles/module.js` | `moduleStyles` — CSS Modules import-map and `with { type: 'css' }` loader (`--css module`) |
-| `static-hosts.js` | `staticHosts` — compiler-owned dormant custom-element host runtime for scriptless components |
-| `render-completion.js` | `renderCompletion` — opt-in `$whenRendered()` observer (auto-enabled by `lazy.js` and `virtual/*`) |
-| `hydration.js` | `hydrationCompletion` and `whenHydrated()` — opt-in `$whenHydrated()` / pre-upgrade hydration completion |
-| `templates.js` | `getTemplate()` and `registerTemplateData(templates, componentStyles?)` without installing a renderer |
-| `template-cache.js` | Optional lifetime-aware template collection |
-| `lazy.js` | Loads `<if lazy>` packs and releases inactive regions; import through generated `lazy.webui.js`. Bare lazy is activation-only; use selective idle or path prefetch for warming |
-| `streaming-runtime.js` | `startStreaming(options?)` — progressive HTML streaming hydration with pure-ESM opt-in `{ spans, styles, staticHosts }` |
-| `lazy-hydration.js` | Visibility-based hydration coordination |
-| `interaction-hydration.js` | Interaction-based activation |
-| `island-delegation.js` | ~1.7 KB gzip per-island event-delegated resumable loader |
+| Package root | `WebUIElement`, `observable`, `attr`, `flush`, `getSSRState`, `retainSSRState`, `hydrationStart`, `hydrationEnd`, and `ComponentStyles` (side-effect-free) |
+| `runtime.js` | `startRuntime(options?)` starts hydration and client mounting with pure-ESM opt-in `{ client, styles, staticHosts, renderCompletion }` |
+| `styles/light-link.js` | `lightLinkStyles` - Light DOM `<link>` stylesheet runtime (`--dom light --css link`) |
+| `styles/link.js` | `linkStyles` - Shadow + Light DOM `<link>` stylesheet runtime (`--css link`) |
+| `styles/style.js` | `inlineStyles` - inline `<style>` harvesting and shared-sheet promotion (`--css style`) |
+| `styles/module.js` | `moduleStyles` - CSS Modules import-map and `with { type: 'css' }` loader (`--css module`) |
+| `static-hosts.js` | `staticHosts` - dormant custom-element host runtime for scriptless components |
+| `render-completion.js` | `renderCompletion` - opt-in `$whenRendered()` observer (auto-enabled by `virtual.js` or `<if lazy>` regions) |
+| `hydration.js` | `hydrationCompletion` and `whenHydrated()` - opt-in `$whenHydrated()` / pre-upgrade hydration completion |
+| `streaming-runtime.js` | `startStreaming(options?)` - progressive HTML streaming hydration with pure-ESM opt-in `{ spans, styles, staticHosts }` |
+| `lazy-hydration.js` | Visibility-based hydration coordination (`w-hydrate="lazy"` / `w-render="lazy"`) |
+| `interaction-hydration.js` | Interaction-based activation (`w-hydrate="interaction"`) |
+| `island-delegation.js` | Lightweight per-island event-delegated resumable loader |
+| `virtual.js` | Opt-in virtualizer for `<for virtual-*>` (fixed 1D, measured 1D, 2D grids, segmented rail) |
 | `form.js` | Opt-in `WebUIFormElement` base class for Form-Associated Custom Elements |
-| `stream-text.js` | Opt-in `createStreamText()` rAF-coalesced `Text.appendData()` primitive for high-frequency token streaming (0 B when unused) |
-
-### Releasing unused templates
-
-Import the cache entry before `startRuntime()` or any template lookups. Rebuild the protocol
-with the matching compiler when enabling this capability.
-Independently bundled application entries must share one framework instance.
-
-```typescript
-import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { collectTemplates } from '@microsoft/webui-framework/template-cache.js';
-import './app-shell.js';
-
-startRuntime();
-
-// Later, release cached templates that no live component needs.
-const released = collectTemplates();
-```
-
-`collectTemplates(keep?)` returns the number of cache entries released, not the
-number of objects already garbage-collected. Pass component tags in `keep` to
-retain their ordinary dependencies for a later operation. Live components and
-existing SSR hosts keep the templates they can still use; unused bodies become
-eligible for collection. The client inventory is reset conservatively so missing
-resources can be requested again.
-
-This does not unload imported JavaScript, custom-element definitions, or styles
-still needed by the document. Do not call collection on every state update.
-Older protocols without dependency metadata and late cache installation fail
-explicitly.
+| `stream-text.js` | Opt-in `createStreamText()` rAF-coalesced `Text.appendData()` primitive for high-frequency token streaming |
 
 [Lazy template bodies](./lazy) let an ordinary `<if>` keep complex UI out
-of initial delivery until it is needed. The build emits each body as a static
-template pack and a loader module for the components the body introduces;
-`lazy.js` loads both in the existing owner.
+of initial delivery until it is needed. The build compiles each lazy body into
+a code-split ES module loaded on demand when the condition becomes true.
 
 ## Component Files
 
@@ -336,11 +306,12 @@ example in an event handler.
 
 **Change state, await rendering, then use the updated DOM.** Pass
 `{ renderCompletion }` from `@microsoft/webui-framework/render-completion.js` to
-`startRuntime()` (installed automatically when `lazy.js` or `virtual/*` is
-loaded), then use `await this.$whenRendered()` for focus, scrolling, or other
-DOM work that depends on the change. It waits for this component **and its
-affected WebUI descendants**. Reactive assignments already request rendering; no
-explicit update or flush is needed.
+`startRuntime()` (installed automatically when
+`@microsoft/webui-framework/virtual.js` is loaded), then use
+`await this.$whenRendered()` for focus, scrolling, or other DOM work that
+depends on the change. It waits for this component **and its affected WebUI
+descendants**. Reactive assignments already request rendering; no explicit
+update or flush is needed.
 
 For example, show a button in the template:
 
@@ -492,10 +463,11 @@ opt into `@microsoft/webui-framework/hydration.js`:
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 import { hydrationCompletion, whenHydrated } from '@microsoft/webui-framework/hydration.js';
 
-// Installs both $whenRendered() and $whenHydrated() on TemplateElement:
-startRuntime({ renderCompletion: hydrationCompletion });
+// Installs both $whenRendered() and $whenHydrated() on WebUIElement:
+startRuntime({ client: registerAotClient, renderCompletion: hydrationCompletion });
 
 // Works even before the custom element's class has upgraded:
 const panel = document.querySelector('my-lazy-panel')!;
@@ -504,7 +476,7 @@ await whenHydrated(panel);
 // Guarded callback form (skips and resolves undefined if disconnected before delivery):
 const height = await whenHydrated(panel, () => panel.offsetHeight);
 
-// Inside a TemplateElement subclass method, you can also call this.$whenHydrated():
+// Inside a WebUIElement subclass method, you can also call this.$whenHydrated():
 // const height = await this.$whenHydrated(() => this.panelEl.offsetHeight);
 ```
 
@@ -1033,8 +1005,9 @@ For high-frequency text streaming (such as live token or log streams arriving at
 full accumulated prefix on each update and resets active user text selection.
 
 Use the opt-in pure-ESM `@microsoft/webui-framework/stream-text.js` subpath
-(**0 B** in `startRuntime()` when unused) to coalesce incoming deltas into a
-single `CharacterData.prototype.appendData(delta)` write per animation frame:
+(not included in `startRuntime()` unless imported) to coalesce incoming deltas
+into a single `CharacterData.prototype.appendData(delta)` write per animation
+frame:
 
 ```typescript
 import { WebUIElement } from '@microsoft/webui-framework';
@@ -1168,19 +1141,17 @@ fixed number of watch rebuilds is not a safe cleanup boundary. Unchanged inputs
 keep their modification times. A successful watch build atomically replaces `--metafile`; a
 failed build preserves the previous valid graph and generated files.
 
-Load the asset before creating or revealing the component:
+Load the component module before creating or revealing the component:
 
 ```typescript
 import { WebUIElement, observable } from '@microsoft/webui-framework';
-import {
-  defineComponentAsset,
-  preloadComponentAssetStyles,
-} from '@microsoft/webui-framework/component-asset-runtime.js';
 
-const loadSettings = () => {
-  preloadComponentAssetStyles('settings-dialog');
-  return import('../../.webui/settings-dialog.webui.js')
-    .then(module => defineComponentAsset(module.default));
+const loadSettings = async () => {
+  const [client] = await Promise.all([
+    import('../../.webui/aot/components/settings-dialog.client.mjs'),
+    import('../settings-dialog/settings-dialog.js'),
+  ]);
+  client.register();
 };
 
 export class AppShell extends WebUIElement {
@@ -1188,19 +1159,19 @@ export class AppShell extends WebUIElement {
   panelSlot!: HTMLDivElement;
 
   preloadSettings(): void {
-    void loadSettings().then(asset => asset.preload()).catch(() => {});
+    void loadSettings().catch(() => {});
   }
 
   async openSettings(): Promise<void> {
     try {
-      const [asset, state] = await Promise.all([
+      const [, state] = await Promise.all([
         loadSettings(),
         fetch('/settings-dialog-data.json').then(response => {
           if (!response.ok) throw new Error(`Settings data: HTTP ${response.status}`);
           return response.json();
         }),
       ]);
-      const dialog = await asset.create();
+      const dialog = document.createElement('settings-dialog');
       (dialog as HTMLElement & { setState(value: unknown): void }).setState(state);
       this.panelSlot.replaceChildren(dialog);
       this.loadError = '';

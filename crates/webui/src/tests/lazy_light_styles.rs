@@ -160,7 +160,7 @@ fn lazy_style_roots_preserve_shared_eager_and_nested_delivery() {
                         serde_json::json!({ "open": true, "nested": false }),
                         "index.html",
                         "/",
-                        inactive["inventory"].as_str().unwrap(),
+                        inactive["styleInventory"].as_str().unwrap_or_default(),
                     )
                     .unwrap(),
             )
@@ -222,12 +222,12 @@ fn lazy_style_roots_preserve_shared_eager_and_nested_delivery() {
                         serde_json::json!({ "open": true, "nested": false }),
                         "index.html",
                         "/",
-                        cold["inventory"].as_str().unwrap(),
+                        cold["styleInventory"].as_str().unwrap(),
                     )
                     .unwrap(),
             )
             .unwrap();
-            assert_eq!(warm["templates"], serde_json::json!({}));
+            assert!(warm.get("templates").is_none());
             assert_eq!(warm["componentStyles"]["resources"], serde_json::json!({}));
         }
     }

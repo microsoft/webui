@@ -124,6 +124,7 @@ impl AppArgs {
             legal_comments: self.legal_comments,
             minify: self.minify,
             keep_client_templates: self.keep_client_templates,
+            js_client_runtime_specifier: None,
             theme: None,
             projection_manifests: self
                 .projection_manifests

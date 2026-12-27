@@ -16,8 +16,8 @@ produces compatible artifacts and actionable errors.
 | Complex component prop | `:prop="{{path}}"` | Forwards structured state values (objects/arrays/primitives) to child component scope without HTML serialization; unresolved forwarded props shadow outer state as absent rather than `""`. |
 | Native live property | `:value="{{path}}"` / `:checked="cond"` / `:selected="cond"` / `:indeterminate="cond"` | On supported native form controls (`<input>` with omitted, non-file, or dynamic `type` — rejecting static `type="file"` at build time and guarding `el.type !== 'file'` at runtime — plus `<textarea>`, `<select>`, `<option>`), writes the live DOM property in the browser and emits the HTML default during SSR (leading LF + escaped content inside empty `<textarea :value>`). |
 | Event binding | `@click="{handler(arg)}"`, `.capture`, `.passive` | Compiled into grouped `[name, bindings, flags?]` tuples (`1` = capture, `2` = passive, `3` = both). Root-level host events on `<template shadowrootmode="open" @event>` or unwrapped Light `<template @event>` emit into `re`. |
-| Ref binding | `w-ref="{name}"` | Stripped from SSR HTML and compiled `h`; delivered exclusively in `TemplateMeta.rf` as `[name, elementIndex]`. Unbraced `w-ref="name"` is rejected with `invalid-w-ref`. |
-| Conditional | `<if condition="expr" [lazy[="intent\|idle\|eager\|demand"]]>...</if>` | Compile-time directive; not emitted as a browser element. Lazy bodies compile into `client_fragments` and content-addressed packs. |
+| Ref binding | `w-ref="{name}"` | Stripped from SSR HTML and compiled static client HTML; compiled directly into AOT client slot/ref resolution (and protocol IR `rf`). Unbraced `w-ref="name"` is rejected with `invalid-w-ref`. |
+| Conditional | `<if condition="expr" [lazy[="intent\|idle\|eager\|demand"]]>...</if>` | Compile-time directive; not emitted as a browser element. Lazy bodies compile into `client_fragments` and bundler-split AOT ES modules (`aot/lazy/<slug>.client.mjs`). |
 | Repeat | `<for each="item in collection" [key="{{item.id}}"] [id="name"] [virtual-*]>...</for>` | Compile-time directive; `key` MUST be braced (`{{item}}` or `{{item.field}}`). Named `<for id="name">` allows finite data-driven recursive reuse without expanding at callsites. |
 | Route & Outlet | `<route path="..." component="..." [exact] [query="a,b"] [keep-alive] [pending="..."] [error="..."]>`, `<outlet />` | Nested route tree inside the fragment graph; at most one `<outlet />` per component (`multiple-outlets`). |
 | Streaming boundary | `<boundary name="..." [key="{{...}}"] [defer]>[<fallback>...</fallback>]...</boundary>` | Cannot nest (`nested-boundary`) or execute inside `<for>` (`boundary-in-repeat`). Out-of-order deferral (`defer` / `<fallback>`) is forbidden inside ShadowRoots (`boundary-not-deferrable`) and foreign namespaces (`<svg>`, `<math>`). |
@@ -61,7 +61,7 @@ produces compatible artifacts and actionable errors.
    - Scriptless Light-DOM fragments expand at compile time with static `<slot>`
      and `<slot name="...">` projection, strict lexical prop isolation, and
      caller `class`/`style`/attribute/`@event`/`w-ref`/`key` passthrough while
-     emitting zero standalone `TemplateMeta`.
+     emitting zero standalone client component modules.
 
 ## Stable diagnostic code inventory (98 codes)
 

@@ -81,16 +81,6 @@ pub fn escape_script_safe_json(json: &str) -> String {
     out
 }
 
-/// Elide top-level `"h":"..."` to `""` and append `,"se":1`, script-safe escaped.
-#[must_use]
-pub fn elide_and_escape_template_json(json: &str) -> String {
-    let mut out = String::with_capacity(json.len());
-    let mut sink = super::StringSink(&mut out);
-    let mut bridge = super::DynWriterBridge(&mut sink);
-    let _ = crate::write_elided_template_json(&mut bridge, json);
-    out
-}
-
 /// Collect static reachable component order for a route-free, lazy-free entry.
 #[must_use]
 pub fn collect_static_reachable_components(

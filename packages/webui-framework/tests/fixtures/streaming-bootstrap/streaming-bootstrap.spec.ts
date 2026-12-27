@@ -1,11 +1,14 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+type TemplateMeta = Record<string, unknown>;
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
 import { expect, test } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import type { StreamingFixtureAssets } from '@microsoft/webui-test-support/fixture-streaming';
-import type { TemplateMeta } from '@microsoft/webui-framework';
 import type { BoundaryBootstrap } from '../../../src/streaming-protocol.js';
 
 test.beforeEach(async ({ page }) => {
@@ -354,12 +357,12 @@ test('joins navigation readiness for scriptless templates before any streamed ho
     await page.goto(`/streaming-bootstrap/fixture.html?id=${id}&before=1`, { waitUntil: 'commit' });
     await page.waitForFunction(() => !!customElements.get('webui-hydrate'));
     const payload: {
-      templates: Record<string, TemplateMeta>;
-      componentStyles: unknown;
+      staticHosts: string[];
+      componentStyles?: unknown;
     } = await (await request.get('/streaming-bootstrap/static-templates')).json();
     const defined = await page.evaluate(async (data) => {
       const waits: PromiseLike<unknown>[] = [];
-      window.dispatchEvent(new CustomEvent('webui:templates-registered', {
+      window.dispatchEvent(new CustomEvent('webui:static-hosts-registered', {
         detail: {
           ...data,
           waitUntil: (promise: PromiseLike<unknown>): void => { waits.push(promise); },

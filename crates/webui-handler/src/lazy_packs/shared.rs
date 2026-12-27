@@ -38,6 +38,7 @@ pub(super) struct SharedExtraction {
 
 pub(super) fn extract_shared_packs(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     contents: &HashMap<&str, Vec<String>>,
     children: &HashMap<String, Children>,
     view: &Protocol,
@@ -75,8 +76,12 @@ pub(super) fn extract_shared_packs(
         tags.sort_unstable();
         let raw_bytes: usize = tags
             .iter()
-            .filter_map(|tag| protocol.components.get(*tag))
-            .map(|c| c.template_json.len() + c.css.len())
+            .filter_map(|tag| {
+                protocol
+                    .components
+                    .get(*tag)
+                    .map(|c| template_jsons.get(*tag).map_or(0, String::len) + c.css.len())
+            })
             .sum();
         if raw_bytes >= MIN_SHARED_PACK_BYTES {
             let savings_weight = raw_bytes.saturating_mul(consumers.len().saturating_sub(1));
@@ -100,7 +105,8 @@ pub(super) fn extract_shared_packs(
         }) {
             continue;
         }
-        let (file_name, content, stylesheets) = view.render_shared_lazy_pack(&tags, &dir_prefix)?;
+        let (file_name, content, stylesheets) =
+            view.render_shared_lazy_pack(&tags, &dir_prefix, template_jsons)?;
         let chunk_path = format!("{dir_prefix}{file_name}");
         for &region in &consumers {
             let plan = by_region

@@ -69,14 +69,12 @@ component scripts; it never renders or requests application state.
 
 Prefetching limits competition with the page's startup work:
 
-- Eager and idle prefetches use low fetch priority. Intent and `$prefetch()` use
-  low priority until the window `load` event and high priority after it. Opening
-  a region always uses high priority.
-- Component scripts load through your bundler's `import()`, which takes no
-  priority hint, and browsers raise stylesheet preloads to high priority. So a
-  prefetch before the window `load` event fetches only the pack and starts the
-  region's stylesheets and scripts once the page has loaded. Opening a region
-  loads everything immediately.
+- Compiled lazy modules and component scripts load through your bundler's
+  `import()`, which takes no priority hint, and browsers raise stylesheet
+  preloads to high priority. So speculative prefetches (`eager`, `idle`,
+  `intent`, and `$prefetch()`) wait until the window `load` event before
+  starting the region's module, stylesheets, and scripts. Opening a region
+  bypasses the wait and loads everything immediately.
 - While the browser prerenders the page (`document.prerendering`), nothing is
   prefetched; prefetching starts when the page is shown. Opening a region never
   waits.
@@ -127,71 +125,34 @@ onPrimaryContentReady(): void {
 ```
 
 Prefetch failures are silent. Opening the region surfaces the failure (retrying
-transient failures, while terminal failures such as HTTP `404`/`410`, pack
-mismatches, or rejected native `import()` calls are reported without
-refetching).
-
-### Steerable low-memory prefetch (`prefetchLazy`)
-
-Warming many large lazy views ahead of time with `$prefetch()` or `lazy="idle"`
-evaluates their JavaScript modules and registers `TemplateMeta` objects on the
-V8 heap immediately. To warm network and disk caches without growing idle V8
-heap, import `prefetchLazy` from `@microsoft/webui-framework/lazy-prefetch.js`:
-
-```typescript
-import { prefetchLazy } from '@microsoft/webui-framework/lazy-prefetch.js';
-
-const abort = new AbortController();
-await prefetchLazy(this, {
-  path: 'activeTab',
-  mode: 'assets-only',
-  concurrency: 2,
-  signal: abort.signal,
-});
-```
-
-- `target`: a host `Element`, an owner tag name (`'app-shell'`), a region ID
-  (`'app-shell::lazy:@0'`), or an array of targets.
-- `mode`:
-  - `'assets-only'` (default): low-priority `fetch()` warms HTTP/disk cache for
-    the `.json` pack (and any shared pack chunks), Link CSS stylesheets, and
-    manifest-resolved JS module chunks without parsing `TemplateMeta` or
-    executing custom-element modules.
-  - `'compile'`: `'assets-only'` plus `<link rel="modulepreload">` for JS chunks.
-  - `'ready'`: full template registration and dynamic `import()` evaluation.
-- `concurrency`: positive integer limit on concurrent region prefetch tasks
-  (default `2`); each started task warms that region's pack, stylesheets, and
-  module chunks, and new task starts yield while an in-flight lazy activation
-  render task is pending.
-- `signal` / `ignoreSaveData`: cancel queued or in-flight work via `AbortSignal`
-  (in `'ready'` mode, aborting rejects the returned promise while shared runtime
-  installs finish cleanly) and optionally bypass `navigator.connection.saveData`
-  on explicit user intent.
+transient failures, while terminal failures such as rejected native `import()`
+calls are reported without refetching).
 
 ## Set up the runtime
 
-`webui build` writes `lazy.webui.js` next to its other generated modules (the
-`--modules-out` directory, which defaults to `--out`). Import it once before
-starting the renderer:
+For `--plugin webui`, `webui build` automatically compiles every `<if lazy>`
+region into code-split ES modules under `--modules-out` (defaulting to `--out`)
+and wires them into `aot/entry.client.mjs`. Pass `registerAotClient` to
+`startRuntime()` as usual:
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import '../dist/lazy.webui.js';
+import { registerAotClient } from '../dist/aot/entry.client.mjs';
 import './app-shell.js';
 
-startRuntime();
+startRuntime({ client: registerAotClient });
 ```
 
-The generated module imports the optional lazy runtime and registers one
-dynamic `import()` per component tag, shared across regions. Registration does
-not invoke those imports or fetch packs. Explicit preload declarations can
-start loading after registration; bare `lazy` waits for activation.
+Registration wires each lazy region as a dynamic `import()` without invoking it
+at startup. Explicit preload declarations (`lazy="intent"`, `lazy="idle"`,
+`lazy="eager"`) warm their region chunks according to their trigger; bare
+`lazy` waits for activation.
 
-Your bundler compiles those imports like any other, so it controls chunk groups,
-public paths, fingerprints, and manifests. Enable its code splitting when you
-want separate chunks. A dynamic import alone does not force your bundler to
-split. Avoid static imports of lazy-only behavior unless you deliberately want
-it in startup JavaScript.
+Your bundler compiles those dynamic imports like any other, so it controls
+chunk groups, public paths, fingerprints, and manifests. Enable its code
+splitting when you want separate chunks. A dynamic import alone does not force
+your bundler to split. Avoid static imports of lazy-only behavior unless you
+deliberately want it in startup JavaScript.
 
 At build time, WebUI checks eager modules (entry scripts, eager components, and
 their transitive static value imports) for leftover static imports of
@@ -207,15 +168,13 @@ For multi-route apps using Vite, Rollup, or Rolldown, pass WebUI's derived
 `chunkGroups` (from `prepareBuild().chunkGroups`, `build().chunkGroups`, or
 `webui build --metafile`) to `createManualChunks()` or `createAdvancedChunks()`
 from `@microsoft/webui/chunks.js` (or `@microsoft/webui/build.js`) to coalesce
-co-loaded route and lazy-pack components without crossing `<if lazy>`
+co-loaded route and lazy-region components without crossing `<if lazy>`
 boundaries. See
-[Route and lazy-pack chunk grouping](../build/integrations/node#route-and-lazy-pack-chunk-grouping).
+[Route and lazy-region chunk grouping](../build/integrations/node#route-and-lazy-pack-chunk-grouping).
 
-A region loads its pack and its components' scripts in parallel, and renders its body
-only after both have arrived, so the custom elements are defined before they
-are inserted. In development builds the runtime also warns when a component that
-only lazy regions use is already defined at startup, which means a static import
-pulled it into your startup bundle, and when a region's components have no loader.
+A region dynamically imports its compiled chunk together with its exclusive
+components, styles, and authored scripts, and renders its body once ready so
+custom elements are defined before insertion.
 
 A component's script is the `.ts` or `.js` file next to its `.html`. For a
 component whose module lives elsewhere, such as in a package without sibling
@@ -242,7 +201,7 @@ The condition keeps the ordinary expression language:
 ```
 
 Set `help` to `'hello'` in `showHelp()` and clear it in `hideHelp()`. Only that
-active body's missing templates, component modules, and styles load. Closed
+active body's lazy ES module, component modules, and styles load. Closed
 sibling and nested lazy bodies stay closed and unfetched. Put `lazy="idle"` on
 a particular declaration to warm that body independently, without rendering it.
 Alternatively, `@pointerenter="{$prefetch('help')}"` warms without changing state.
@@ -255,37 +214,25 @@ in an independently imported component such as `help-panel`; methods on the
 page owner arrive with that owner. Your route can dynamically import its own
 page module without importing other page modules.
 
-A true multi-page app can use a separate entry/build for each document. In a
-single build with dynamically imported routes, the generated installer registers
-small region/tag maps and import callbacks for the whole compiled graph at
-startup. Those records are not downloaded/evaluated behavior modules, but they
-are not zero startup bytes or memory. Importing the installer does not itself
-activate any route or lazy body. There is no additional loader-manifest fetch.
-
 `--component-module tag=specifier` can point the generated import at an
 application facade that declares one or several tags. Explicit relative
 specifiers resolve from `--modules-out`, not from the source template. Bare
 package specifiers and bundler aliases remain your bundler's responsibility.
-This changes behavior-code wiring only: the compiler still owns template-pack
-contents, nested boundaries, and CSS ownership. There is no second dependency
-list for the application to maintain. There is no supported custom-loader
-registration API. Keep generated files in your bundler pipeline, not on a CDN
-as already-built entries, and inspect **all** emitted chunks. Bundlers can merge
-shared/eager dependencies, and Light-DOM global styles keep their normal global
-ownership; lazy cannot make an already-eager dependency private to a preview.
+This changes behavior-code wiring only: the compiler still owns compiled module
+contents, nested boundaries, and CSS ownership. Keep generated files in your
+bundler pipeline, not on a CDN as already-built entries, and inspect **all**
+emitted chunks. Bundlers can merge shared/eager dependencies, and Light-DOM
+global styles keep their normal global ownership; lazy cannot make an
+already-eager dependency private to a preview.
 
-Pages without lazy regions do not need any of this and pay nothing for the
-feature: the rendering core contains no lazy code. The import also adds
-`$prefetch()` to your components; the build writes
-`lazy.webui.d.ts` beside the module, so
-TypeScript sees the element methods without `allowJs`.
-Activating a lazy region without the import throws an error that names it.
+Pages without lazy regions do not ship lazy-loading hooks when bundled with
+`webui app build`, `webui-press`, or `createRuntimeDefines(prepared)`.
 
 ## Data
 
 Lazy regions never fetch application state. Load data the way you normally do
 and assign it to the component. If you set the condition before awaiting your
-request, the body's pack downloads at the same time.
+request, the body's split ES module downloads at the same time.
 
 ## Dialogs, popovers, and focus
 
@@ -417,69 +364,41 @@ application, and its pack carries them like a route partial does:
 
 ## Memory
 
-Once a region whose pack was loaded has been shown and no instance of it is
-rendered anymore, the framework releases its body template at the next idle
-period and clears its inventory bit. Regions that were only prefetched stay
-loaded until they are first shown, and idle or eager prefetch does not load a
-released region again. If a released region opens again before the browser
-reclaims its template, it is reused without a request; otherwise its pack is
-fetched again, normally from the HTTP cache. Component templates delivered by a
-pack stay registered like other templates; use `collectTemplates()` from
-`@microsoft/webui-framework/template-cache.js` to release those.
-Template collection does not unload JavaScript modules or undefine custom
-elements. Their code remains in the browser's module registry for the page's
-lifetime.
+Once a lazy region has been shown and no instance of it is rendered anymore,
+closing it tears down its mounted DOM nodes and listeners. Regions that were
+only prefetched stay ready until they are first shown. Closing a region does not
+unload JavaScript modules or undefine custom elements; imported modules remain
+in the browser's module registry for the page's lifetime.
 
-## Build and host packs
+## Build and host lazy modules
 
-`webui build` writes packs to `<out>/_webui/packs/<owner>.<hash>.json` (plus
-content-addressed `<out>/_webui/packs/shared.<hash>.json` chunks when sibling
-lazy regions share component payloads, and co-imported `lazy.<owner>.webui.js`
-sidecars when a lazy-only component owns nested lazy regions), and
-`webui serve` serves them during development. Serve them as static files
-beside the page:
+For `--plugin webui`, `webui build` compiles every `<if lazy>` region into
+code-split ES modules under `--modules-out` (defaulting to `--out`) wired into
+`aot/entry.client.mjs`:
 
-- File names change whenever their content changes, so serve them with long-lived
-  immutable caching, such as `Cache-Control: public, max-age=31536000, immutable`.
-- Keep the previous build's packs available during a deployment window, as you
-  would JavaScript chunks; a page always requests the packs of its own build.
-- Pack paths are relative to the asset base, which maps to the build output and
-  defaults to the document's base URL. Pass `--asset-base https://cdn.example.com/app/`
-  (or `assetBase` in `build()`) to publish the output elsewhere, or set
-  `$webui.assetBase` in the render state when the base is only known per
-  request. Cross-origin packs need CORS. Document responses also carry the base
-  in `<meta name="webui-asset-base">`, so the first lines of your entry can point
-  your bundler's runtime public path at the same host before `startRuntime()`.
-  That steers chunks your bundler's runtime loads; with native ES module output,
-  chunks load relative to the entry script, so serve the entry from the same
-  base.
+- Your bundler splits, fingerprints, and serves lazy region chunks alongside
+  your application's other dynamic `import()` chunks with immutable caching.
+- Keep the previous build's JS chunks available during a deployment window so
+  already-open pages can still load their matching build's modules.
+- Link-mode stylesheet paths remain relative to the asset base (`--asset-base`
+  or per-request `$webui.assetBase`). Document responses also carry the base
+  in `<meta name="webui-asset-base">`, so the first lines of your entry can
+  point your bundler's runtime public path at the same host before
+  `startRuntime()`.
 
-Packs contain only compiled templates, styles, and
-inventory data. Hosts render pages with the usual APIs; there is no lazy-specific
-host API. When you build programmatically, publish the returned pack files and
-write the returned loader module where your bundler imports it:
-`lazyPackFiles` and `lazyScriptsModule` from [Node](../build/integrations/node)
-`build()`, `lazy_pack_files` and `lazy_scripts_module` from the
-[Rust](../build/integrations/rust) `build()` (or call `webui::write_lazy_packs`),
-and the same fields from `buildApp()` in the [WASM](../build/integrations/wasm)
-build. Write its `declaration` beside it as well. Each pack entry also names its region, owner, trigger, size, the
-component scripts it loads, and, in link builds, its stylesheets. `--metafile`
-writes that report as `lazyPacks`, with brotli-compressed sizes, so your
-deployment can upload and precache everything a region loads, for example in a
-service worker, and CI can budget each region.
+Hosts render pages with the usual APIs; there is no lazy-specific host API.
+Generated client modules comply with strict CSP and use the private `webui`
+Trusted Types policy when Trusted Types are enforced.
 
-Packs carry conditions as data, not scripts. Compiled template HTML still uses
-the private `webui` policy; allow that policy name when you enforce Trusted Types.
-
-Build with the WebUI plugin and matching compiler and runtime versions.
+Build with `--plugin webui` and matching compiler and runtime versions.
 
 ## Lazy regions and component assets
 
 Use a lazy region for on-demand UI that a template owns: its body keeps the
-owner's state, bindings, events, and refs, and its templates are freed after it
-closes. Use [component assets](./interactivity#loading-static-component-assets)
-for UI that application code creates outside templates with `create()`.
-Component assets cannot contain lazy regions.
+owner's state, bindings, events, and refs. Use
+[component assets](./interactivity#loading-static-component-assets) for UI that
+application code imports and registers outside templates with `register()` and
+`document.createElement()`. Component assets cannot contain lazy regions.
 
 ## Designing lazy boundaries
 
@@ -488,9 +407,8 @@ Component assets cannot contain lazy regions.
 Place **one** `<if lazy>` around an entire secondary section, dialog host,
 drawer, or popover rather than micro-splitting small elements. Tiny fragments
 (`< 1-2 KiB` gzipped), individual `<svg>` icons, short error `<p>` tags, empty
-states, loading skeletons, or individual sibling notice bars cost more in pack
-metadata, manifest overhead, and async fetch round-trips than inlining them in
-the owning template.
+states, loading skeletons, or individual sibling notice bars cost more in chunk
+overhead and async fetch round-trips than inlining them in the owning template.
 
 When a shell owns several sibling notice bars or modal hosts, consolidate them
 behind a single coarse `<if lazy>` wrapper with ordinary non-lazy inner `<if>`
@@ -532,7 +450,7 @@ intra-template or across components whose parent only renders inside an outer
 - **Don't** nest `<if lazy>` when the inner branch activates on the **same
   render or click** as the outer branch - the outer pack and its component
   scripts must arrive and render before the inner condition can start fetching
-  its own pack, turning a single user action into a 2-3x serial round-trip
+  its own chunk, turning a single user action into a 2-3x serial round-trip
   waterfall. Likewise, do not nest `<if lazy>` for tiny sub-UI (`< 1-2 KiB`
   gzipped, errors, spinners, or small tabs) inside an already-lazy drawer,
   dock, action card, or utility dialog; keep those branches as ordinary
@@ -541,13 +459,7 @@ intra-template or across components whose parent only renders inside an outer
   interaction** inside an already-lazy surface opens a genuinely heavy
   sub-surface - for example, opening a heavy code editor/workspace or rich
   picker from a button inside a lazy drawer or modal. Pair the secondary trigger
-  with hover/focus prefetching (`@pointerenter` / `@focus`): when a separate
-  child component owns the inner region, it can call its own `$prefetch(path)`
-  (WebUI automatically splits nested lazy owners into co-imported
-  `lazy.<owner>.webui.js` sidecars); for nested `<if lazy>` bodies in the **same
-  template**, `$prefetch(path)` only scans the owner's root template and misses
-  the inner condition, so call `prefetchLazy(this, { path, mode: 'ready' })`
-  (or `'assets-only'` / `'compile'`) after the outer body has loaded.
+  with hover/focus prefetching (`@pointerenter` / `@focus` `$prefetch(path)`).
 
 ### 3. Keep SSR-initial regions, skeletons, and error states inline
 
@@ -585,28 +497,26 @@ async openCommandPicker(): Promise<void> {
 
 ### 5. Do not pre-register `<if lazy>`-only components in eager route preload lists
 
-Let the generated `lazy.webui.js` loader (and co-imported
-`lazy.<owner>.webui.js` sidecars) load `<if lazy>`-only component definitions
-strictly on demand when their templates activate. Do not statically import
-`<if lazy>`-only components from eager modules (builds report this with the
-`lazy-static-import-defeat` warning) and do not list `<if lazy>`-only custom
-elements in eager startup registrations or eager route preload lists - both
-defeat JavaScript deferral on route navigation.
+Let WebUI's generated lazy loaders (wired through `aot/entry.client.mjs`) load
+`<if lazy>`-only component definitions strictly on demand when their conditions
+activate. Do not statically import `<if lazy>`-only components from eager
+modules (builds report this with the `lazy-static-import-defeat` warning) and
+do not list `<if lazy>`-only custom elements in eager startup registrations or
+eager route preload lists - both defeat JavaScript deferral on route navigation.
 
 Pair user-intent triggers (such as toolbar buttons or menu triggers) with
-`@pointerenter` / `@focus` `$prefetch(path)` or `prefetchLazy()` so packs and
-chunks warm right before click. Whenever you remove `lazy` from a branch during
-refactoring, remove its now-stale `$prefetch()` / `prefetchLazy()` calls as
-well so triggers do not warm unrelated regions or leave dead code behind.
+`@pointerenter` / `@focus` `$prefetch(path)` so lazy ES chunks warm right
+before click. Whenever you remove `lazy` from a branch during refactoring,
+remove its now-stale `$prefetch()` calls as well so triggers do not warm
+unrelated regions or leave dead code behind.
 
 ## When not to use it
 
-The lazy runtime adds about 2.3 KB (brotli) to an application that imports it,
-and each pack costs a request plus pack metadata and manifest bookkeeping.
-Small fragments (`< 1-2 KiB` gzipped), SSR-visible initial content, default-open
-tabs, loading skeletons, empty/error states, and UI that is used immediately
-are cheaper and faster as ordinary `<if>` blocks. Lazy regions pay off at
-coarse-grained boundaries when an application has large or numerous secondary
-sections, dialogs, drawers, or popovers that stay closed on initial load. Their
+Each lazy region adds a dynamic `import()` chunk boundary. Small fragments
+(`< 1-2 KiB` gzipped), SSR-visible initial content, default-open tabs, loading
+skeletons, empty/error states, and UI that is used immediately are cheaper and
+faster as ordinary `<if>` blocks. Lazy regions pay off at coarse-grained
+boundaries when an application has large or numerous secondary sections,
+dialogs, drawers, or popovers that stay closed on initial load. Their
 trade-offs are measured in the
 [lazy UI benchmark](https://github.com/microsoft/webui/tree/main/examples/integration/lazy-ui-bench).

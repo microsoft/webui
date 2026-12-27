@@ -609,12 +609,8 @@ fn serve_app(
         app = app.route("/api/{tail:.*}", web::route().to(handle_api_proxy));
     }
 
-    app.route(
-        "/_webui/templates",
-        web::get().to(handle_component_templates),
-    )
-    .route("/{tail:.*}", web::get().to(handle_asset))
-    .default_service(web::route().to(handle_not_found))
+    app.route("/{tail:.*}", web::get().to(handle_asset))
+        .default_service(web::route().to(handle_not_found))
 }
 
 fn ensure_local_port_available(port: u16) -> Result<()> {
@@ -760,11 +756,25 @@ fn build_and_render(
         &[]
     };
     if let Some(output_dir) = &config.modules_out {
+        let client_out = config
+            .publishes_lazy_scripts
+            .then_some(build_result.js_client_output.as_ref())
+            .flatten();
         component_asset_output::publish_with(
             output_dir,
             &build_result.component_asset_files,
             lazy_scripts,
-            write_metafile,
+            || {
+                if let Some(client_out) = client_out {
+                    webui::write_js_client_files(output_dir, client_out).with_context(|| {
+                        format!(
+                            "Failed to write split AOT client modules to {}",
+                            output_dir.display()
+                        )
+                    })?;
+                }
+                write_metafile()
+            },
         )?;
     } else {
         write_metafile()?;
@@ -1415,60 +1425,6 @@ async fn handle_index(req: HttpRequest, context: web::Data<ServerContext>) -> Ht
         .body(html)
 }
 
-async fn handle_component_templates(
-    req: HttpRequest,
-    context: web::Data<ServerContext>,
-) -> HttpResponse {
-    let qs = req.query_string();
-    let mut tags: Vec<&str> = Vec::new();
-    let mut inv = String::new();
-    for pair in qs.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "t" => tags.extend(v.split(',')),
-                "inv" => inv = v.to_string(),
-                _ => {}
-            }
-        }
-    }
-    if tags.is_empty() {
-        return HttpResponse::BadRequest()
-            .content_type("application/json")
-            .body(r#"{"error":"missing ?t= parameter"}"#);
-    }
-    // Snapshot the protocol and rebuild status from one generation, then drop
-    // the mutex before graph traversal and response serialization.
-    let protocol = match context.state.lock() {
-        Ok(state) => {
-            if let Some(error) = state.rebuild_error.as_deref() {
-                return rebuild_error_json_response(error);
-            }
-            state.protocol.clone()
-        }
-        Err(_) => {
-            return HttpResponse::InternalServerError()
-                .content_type("application/json")
-                .body(r#"{"error":"lock poisoned"}"#);
-        }
-    };
-    let Some(protocol) = protocol else {
-        return HttpResponse::InternalServerError()
-            .content_type("application/json")
-            .body(r#"{"error":"no protocol"}"#);
-    };
-    let result = match protocol.render_component_templates(&tags, &inv) {
-        Ok(v) => v,
-        Err(e) => {
-            return HttpResponse::InternalServerError()
-                .content_type("application/json")
-                .body(format!(r#"{{"error":"{}"}}"#, e));
-        }
-    };
-    HttpResponse::Ok()
-        .content_type("application/json")
-        .json(result)
-}
-
 enum DiskAsset {
     Found(Vec<u8>),
     Missing,
@@ -1771,10 +1727,11 @@ async fn handle_json_partial(
         }
     }
 
-    // Get needed component templates via the handler's graph walk + inventory filter
+    // Get client style inventory header for partial style deduplication.
     let client_inv_hex = req
         .headers()
-        .get("x-webui-inventory")
+        .get("x-webui-style-inventory")
+        .or_else(|| req.headers().get("x-webui-inventory"))
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
@@ -2090,9 +2047,7 @@ mod tests {
     use actix_web::test as actix_test;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::TempDir;
-    use webui_protocol::{
-        ComponentData, FragmentList, WebUIFragment, WebUIProtocol, WebUiFragmentRoute,
-    };
+    use webui_protocol::{FragmentList, WebUIFragment, WebUIProtocol, WebUiFragmentRoute};
 
     fn create_app_dir(files: &[(&str, &str)]) -> TempDir {
         let dir = TempDir::new().unwrap();
@@ -2743,12 +2698,11 @@ mod tests {
             .entry("mp-page-product".to_string())
             .or_default()
             .template = "<f-template id=product></f-template>".to_string();
-        let (needed, inventory) =
+        let (needed, _) =
             collect_needed_template_names(&protocol, "index.html", "/search/shirts", "");
 
         assert_eq!(needed, vec!["mp-page-search".to_string()]);
         assert!(!needed.contains(&"mp-page-product".to_string()));
-        assert!(!inventory.is_empty());
     }
 
     #[actix_web::test]
@@ -3479,125 +3433,6 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn component_template_http_response_matches_protocol_api() {
-        let mut document = WebUIProtocol::default();
-        document.components.insert(
-            "first-card".to_string(),
-            ComponentData {
-                template: "<p>first</p>".to_string(),
-                ..Default::default()
-            },
-        );
-        document.components.insert(
-            "second-card".to_string(),
-            ComponentData {
-                template: "<p>second</p>".to_string(),
-                ..Default::default()
-            },
-        );
-        let protocol = Arc::new(Protocol::new(document));
-        let expected = protocol
-            .render_component_templates(&["first-card", "second-card"], "")
-            .unwrap();
-        let context = test_route_context(protocol);
-        let app = actix_test::init_service(App::new().app_data(context).route(
-            "/_webui/templates",
-            web::get().to(handle_component_templates),
-        ))
-        .await;
-
-        let response = actix_test::call_service(
-            &app,
-            actix_test::TestRequest::get()
-                .uri("/_webui/templates?t=first-card,second-card")
-                .to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value = serde_json::from_slice(&actix_test::read_body(response).await).unwrap();
-        assert_eq!(body, expected);
-    }
-
-    #[actix_web::test]
-    async fn component_template_rebuild_error_precedes_stale_protocol() {
-        let protocol = Arc::new(Protocol::new(WebUIProtocol::default()));
-        let context = test_route_context(protocol);
-        context.state.lock().unwrap().rebuild_error = Some("template rebuild failed".to_string());
-        let app = actix_test::init_service(App::new().app_data(context).route(
-            "/_webui/templates",
-            web::get().to(handle_component_templates),
-        ))
-        .await;
-
-        let response = actix_test::call_service(
-            &app,
-            actix_test::TestRequest::get()
-                .uri("/_webui/templates?t=stale-card")
-                .to_request(),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let body: Value = serde_json::from_slice(&actix_test::read_body(response).await).unwrap();
-        assert_eq!(body["error"], "template rebuild failed");
-    }
-
-    #[test]
-    fn component_template_render_releases_shared_state_lock() {
-        const COMPONENT_COUNT: usize = 256;
-        const TEMPLATE_BYTES: usize = 64 * 1024;
-
-        let template = "x".repeat(TEMPLATE_BYTES);
-        let mut document = WebUIProtocol::default();
-        let mut query = String::from("/_webui/templates?t=");
-        for index in 0..COMPONENT_COUNT {
-            let tag = format!("large-card-{index}");
-            if index > 0 {
-                query.push(',');
-            }
-            query.push_str(&tag);
-            document.components.insert(
-                tag,
-                ComponentData {
-                    template: template.clone(),
-                    ..Default::default()
-                },
-            );
-        }
-        let protocol = Arc::new(Protocol::new(document));
-        let context = test_route_context(Arc::clone(&protocol));
-        let render_context = context.clone();
-        let render_thread = std::thread::spawn(move || {
-            let request = actix_test::TestRequest::get().uri(&query).to_http_request();
-            actix_web::rt::System::new().block_on(async move {
-                handle_component_templates(request, render_context)
-                    .await
-                    .status()
-            })
-        });
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut lock_released_during_render = false;
-        while std::time::Instant::now() < deadline {
-            if let Ok(_state) = context.state.try_lock() {
-                if Arc::strong_count(&protocol) >= 3 {
-                    lock_released_during_render = true;
-                    break;
-                }
-            }
-            std::thread::yield_now();
-        }
-
-        let status = render_thread.join().unwrap();
-        assert!(
-            lock_released_during_render,
-            "component template rendering must not hold the rebuild-state mutex"
-        );
-        assert_eq!(status, StatusCode::OK);
-    }
-
-    #[actix_web::test]
     async fn partial_serialization_errors_are_valid_json() {
         let response = partial_error_response("invalid \"metadata\"\n");
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -4121,9 +3956,10 @@ mod tests {
         let declaration_path = generated.join(webui::LAZY_SCRIPTS_DECLARATION);
         assert!(fs::read_to_string(&declaration_path)
             .unwrap()
-            .contains("import '@microsoft/webui-framework/lazy.js';"));
+            .contains("export {};"));
         let declared = fs::metadata(&declaration_path).unwrap().modified().unwrap();
         assert!(!generated.join("lazy-regions.webui.js").exists());
+        assert!(generated.join("aot/entry.client.mjs").is_file());
         build_and_render(&config, None).unwrap();
         assert_eq!(
             fs::metadata(&module_path).unwrap().modified().unwrap(),
@@ -4156,6 +3992,7 @@ mod tests {
         assert!(result.has_lazy_scripts);
         assert!(!owned.path().join(webui::LAZY_SCRIPTS_MODULE).exists());
         assert!(!owned.path().join(webui::LAZY_SCRIPTS_DECLARATION).exists());
+        assert!(!owned.path().join("aot/entry.client.mjs").exists());
     }
 
     #[test]
@@ -4641,10 +4478,8 @@ mod tests {
         assert!(path.starts_with("_webui/packs/app-shell."), "{path}");
         assert!(pack.starts_with(r#"{"type":"webui-pack""#), "{pack}");
         assert!(
-            result
-                .html
-                .contains(&format!(r#""lp":{{"app-shell::lazy:@0":"{path}"}}"#)),
-            "owner metadata references the pack: {}",
+            !result.html.contains(r#""templates":"#),
+            "AOT-only SSR HTML must not embed interpreted templates JSON: {}",
             result.html
         );
         assert!(!result.html.contains("Lazy body"));
@@ -4944,12 +4779,14 @@ mod tests {
             .await
             .expect("body bytes");
         let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).expect("valid JSON");
-        let inv = parsed["inventory"].as_str().expect("inventory hex");
+        let style_inv = parsed["styleInventory"]
+            .as_str()
+            .expect("styleInventory hex");
 
         let warm_req = actix_web::test::TestRequest::get()
             .uri("/items")
             .insert_header(("accept", "application/json"))
-            .insert_header(("x-webui-inventory", inv))
+            .insert_header(("x-webui-style-inventory", style_inv))
             .to_http_request();
         let warm_resp = handle_json_partial(
             &warm_req,

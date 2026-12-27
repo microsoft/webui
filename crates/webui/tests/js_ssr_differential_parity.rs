@@ -192,9 +192,6 @@ for (const c of cases) {
     const st = resolveInput(c, "stateString", "stateBytes", "state");
     const json = mod.renderPartial(st, c.entry, c.requestPath, c.inventory);
     results.push({ name: c.name, json });
-  } else if (c.kind === "templates") {
-    const json = mod.renderComponentTemplates(c.tags, c.inventory);
-    results.push({ name: c.name, json });
   } else if (c.kind === "tokens") {
     results.push({ name: c.name, tokens: mod.tokens() });
   } else if (c.kind === "stream") {
@@ -741,24 +738,18 @@ fn parity_routes_outlets_render_partial_and_component_templates() {
         .render_partial_json(&state_json_str, "index.html", "/contacts/42", "")
         .expect("rust partial cold");
     let cold_val: Value = serde_json::from_str(&rust_partial_cold).unwrap();
-    let warm_inv = cold_val["inventory"].as_str().unwrap().to_owned();
+    assert!(
+        cold_val.get("templates").is_none(),
+        "AOT-only partial must not emit templates: {rust_partial_cold}"
+    );
+    assert!(
+        cold_val.get("inventory").is_none(),
+        "AOT-only partial must not emit template inventory: {rust_partial_cold}"
+    );
     let rust_partial_warm = fx
         .protocol
-        .render_partial_json(&state_json_str, "index.html", "/contacts/add", &warm_inv)
+        .render_partial_json(&state_json_str, "index.html", "/contacts/add", "")
         .expect("rust partial warm");
-
-    let rust_tmpls_cold = serde_json::to_string(
-        &fx.protocol
-            .render_component_templates(&["home-page", "contact-detail"], "")
-            .unwrap(),
-    )
-    .unwrap();
-    let rust_tmpls_warm = serde_json::to_string(
-        &fx.protocol
-            .render_component_templates(&["home-page", "contact-detail"], &warm_inv)
-            .unwrap(),
-    )
-    .unwrap();
 
     cases.push(json!({
         "kind": "partial",
@@ -774,19 +765,7 @@ fn parity_routes_outlets_render_partial_and_component_templates() {
         "state": state,
         "entry": "index.html",
         "requestPath": "/contacts/add",
-        "inventory": warm_inv
-    }));
-    cases.push(json!({
-        "kind": "templates",
-        "name": "templates:cold",
-        "tags": ["home-page", "contact-detail"],
         "inventory": ""
-    }));
-    cases.push(json!({
-        "kind": "templates",
-        "name": "templates:warm",
-        "tags": ["home-page", "contact-detail"],
-        "inventory": warm_inv
     }));
 
     let res = run_node_cases(&fx.js_path, &Value::Array(cases));
@@ -803,16 +782,6 @@ fn parity_routes_outlets_render_partial_and_component_templates() {
         "partial warm",
         res[5]["json"].as_str().unwrap(),
         &rust_partial_warm,
-    );
-    assert_json_parity(
-        "templates cold",
-        res[6]["json"].as_str().unwrap(),
-        &rust_tmpls_cold,
-    );
-    assert_json_parity(
-        "templates warm",
-        res[7]["json"].as_str().unwrap(),
-        &rust_tmpls_warm,
     );
 }
 

@@ -8,6 +8,35 @@ import { relative, resolve, sep } from 'node:path';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
 import type { FixtureRequestContext } from './fixture-server.js';
 import { bundleFixtureClient, workspaceRoot } from './fixture-build.ts';
+import { writeAotClientFiles } from './fixture-render.ts';
+
+const LICENSE_HEADER = '// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\n';
+
+function resolveLazyChunkPaths(
+  lazyClientSource: string,
+  subdir: string,
+  outputs: Record<string, { inputs: string[] }>,
+  packs: readonly { region: string; path: string; scripts: readonly string[]; stylesheets: readonly string[] }[],
+): { region: string; path: string; scripts: readonly string[]; stylesheets: readonly string[] }[] {
+  const slugByRegion = new Map<string, string>();
+  for (const match of lazyClientSource.matchAll(/"([^"]+)":\(\)=>import\("\.\/lazy\/([^"]+)\.client\.mjs"\)/g)) {
+    slugByRegion.set(match[1], match[2]);
+  }
+  const outputEntries = Object.entries(outputs);
+  return packs.map(pack => {
+    const slug = slugByRegion.get(pack.region);
+    const inputSuffix = slug ? `/generated/${subdir}/aot/lazy/${slug}.client.mjs` : undefined;
+    const chunk = inputSuffix
+      ? outputEntries.find(([, details]) => details.inputs.some(input => input.endsWith(inputSuffix)))?.[0]
+      : undefined;
+    return {
+      region: pack.region,
+      path: chunk ?? `/lazy-pages/${pack.path}`,
+      scripts: pack.scripts,
+      stylesheets: pack.stylesheets,
+    };
+  });
+}
 
 /** Generated lazy graph with manual page switching and real partial route navigation. */
 export async function prepareLazyPages(
@@ -17,28 +46,57 @@ export async function prepareLazyPages(
 ): Promise<(context: FixtureRequestContext) => boolean> {
   const generatedDir = resolve(outDir, 'generated');
   mkdirSync(generatedDir, { recursive: true });
+  const srcDir = resolve(fixture, 'src');
+  const pageAotDir = resolve(generatedDir, 'page');
+  const routedAotDir = resolve(generatedDir, 'routed');
   const options = {
-    appDir: resolve(fixture, 'src'), plugin: 'webui', css: 'link' as const,
-    modulesOut: generatedDir, assetBase: '/lazy-pages/', entry: 'page.html',
+    appDir: srcDir, plugin: 'webui', css: 'link' as const,
+    modulesOut: pageAotDir, assetBase: '/lazy-pages/', entry: 'page.html',
   };
   const prepared = prepareBuild(options);
-  const first = { lazyScriptsModule: prepared.lazyScriptsModule };
-  if (!first.lazyScriptsModule) throw new Error('Lazy pages fixture must generate its installer.');
-  prepared.writeModules();
-  const entryPoints: Record<string, string> = {};
-  const applications = {
-    application: resolve(fixture, 'application.ts'),
-    routed: resolve(fixture, '../../../../webui-delivery/tests/fixtures/lazy-routes/index.ts'),
-  };
-  for (const [name, source] of Object.entries(applications)) {
-    const entry = resolve(generatedDir, `${name}.ts`);
-    const specifier = relative(generatedDir, source).split(sep).join('/');
-    writeFileSync(entry,
-      '// Copyright (c) Microsoft Corporation.\n// Licensed under the MIT license.\n\n'
-      + `import ${JSON.stringify(`./${first.lazyScriptsModule.fileName}`)};\n`
-      + `import ${JSON.stringify(specifier)};\n`);
-    entryPoints[name] = entry;
+  const preparedRouted = prepareBuild({ ...options, modulesOut: routedAotDir, entry: 'routed.html' });
+  if (!prepared.jsClientFiles || !prepared.jsClientEntry) {
+    throw new Error('Lazy pages fixture emitted no AOT client modules for page.html.');
   }
+  if (!preparedRouted.jsClientFiles || !preparedRouted.jsClientEntry) {
+    throw new Error('Lazy pages fixture emitted no AOT client modules for routed.html.');
+  }
+  writeAotClientFiles(pageAotDir, prepared.jsClientFiles);
+  writeAotClientFiles(routedAotDir, preparedRouted.jsClientFiles);
+
+  const entryPoints: Record<string, string> = {};
+  const pageRegister = resolve(generatedDir, 'application-register.ts');
+  writeFileSync(
+    pageRegister,
+    `${LICENSE_HEADER}import { registerAotClient } from ${JSON.stringify(`./page/${prepared.jsClientEntry}`)};\n` +
+      `registerAotClient();\n`,
+  );
+  const applicationEntry = resolve(generatedDir, 'application.ts');
+  writeFileSync(
+    applicationEntry,
+    `${LICENSE_HEADER}import './application-register.ts';\n` +
+      `import ${JSON.stringify(relative(generatedDir, resolve(fixture, 'application.ts')).split(sep).join('/'))};\n`,
+  );
+  entryPoints.application = applicationEntry;
+
+  const routedRegister = resolve(generatedDir, 'routed-register.ts');
+  const routedRoutesCode = preparedRouted.jsClientRoutesEntry
+    ? `import { loadRouteAotClient } from ${JSON.stringify(`./routed/${preparedRouted.jsClientRoutesEntry}`)};\n` +
+      `(window as unknown as { __lazyAotRoutes?: (path: string) => Promise<unknown> }).__lazyAotRoutes = loadRouteAotClient;\n`
+    : '';
+  writeFileSync(
+    routedRegister,
+    `${LICENSE_HEADER}import { registerAotClient } from ${JSON.stringify(`./routed/${preparedRouted.jsClientEntry}`)};\n` +
+      `registerAotClient();\n${routedRoutesCode}`,
+  );
+  const routedEntry = resolve(generatedDir, 'routed.ts');
+  writeFileSync(
+    routedEntry,
+    `${LICENSE_HEADER}import './routed-register.ts';\n` +
+      `import ${JSON.stringify(relative(generatedDir, resolve(fixture, '../../../../webui-delivery/tests/fixtures/lazy-routes/index.ts')).split(sep).join('/'))};\n`,
+  );
+  entryPoints.routed = routedEntry;
+
   const manifest = resolve(outDir, 'webui-projection.json');
   const publicPath = '/dist/lazy-pages/';
   const output = await bundleFixtureClient({
@@ -49,13 +107,26 @@ export async function prepareLazyPages(
     defines: { __WEBUI_DEV__: 'false' },
     manifestPath: manifest,
   });
+  const preparedClientFiles = prepared.jsClientFiles;
+  const preparedRoutedClientFiles = preparedRouted.jsClientFiles;
   const built = prepared.finish({ projectionManifests: [manifest] });
-  const routed = prepareBuild({ ...options, entry: 'routed.html' }).finish({ projectionManifests: [manifest] });
+  const routed = preparedRouted.finish({ projectionManifests: [manifest] });
+  const assertMatchingClientFiles = (
+    label: string,
+    before: Record<string, string> | undefined,
+    after: Record<string, string> | undefined,
+  ): void => {
+    const beforeKeys = Object.keys(before ?? {}).sort();
+    const afterKeys = Object.keys(after ?? {}).sort();
+    if (beforeKeys.length !== afterKeys.length || beforeKeys.some((k, i) => k !== afterKeys[i] || before![k] !== after![k])) {
+      throw new Error(`${label} prepareBuild() AOT client modules diverged from finish() output.`);
+    }
+  };
+  assertMatchingClientFiles('lazy-pages', preparedClientFiles, built.jsClientFiles);
+  assertMatchingClientFiles('lazy-pages routed', preparedRoutedClientFiles, routed.jsClientFiles);
   const independent = prepareBuild({ ...options, entry: 'other-document.html' }).finish();
-  if (built.lazyScriptsModule?.content !== first.lazyScriptsModule.content
-    || routed.lazyScriptsModule?.content !== first.lazyScriptsModule.content) {
-    throw new Error('Generated installer changed after projection.');
-  }
+  const registration = built.jsClientFiles?.['aot/lazy.client.mjs'] ?? built.lazyScriptsModule?.content ?? '';
+  const independentRegistration = independent.jsClientFiles?.['aot/lazy.client.mjs'] ?? independent.lazyScriptsModule?.content ?? '';
   const protocol = new Protocol(built.protocol, { plugin: 'webui' });
   const routeProtocol = new Protocol(routed.protocol, { plugin: 'webui' });
   const outputs: Record<string, {
@@ -92,24 +163,27 @@ export async function prepareLazyPages(
   }
   const graph = JSON.stringify({
     application, routeApplication, outputs,
-    registrationBytes: Buffer.byteLength(first.lazyScriptsModule.content),
-    registration: first.lazyScriptsModule.content,
-    independentEntryRegistration: independent.lazyScriptsModule?.content,
-    packs: built.lazyPackFiles.map(pack => ({ region: pack.region, path: `/lazy-pages/${pack.path}`, scripts: pack.scripts, stylesheets: pack.stylesheets })),
-    routePacks: routed.lazyPackFiles.map(pack => ({ region: pack.region, path: `/lazy-pages/${pack.path}`, scripts: pack.scripts, stylesheets: pack.stylesheets })),
+    registrationBytes: Buffer.byteLength(registration),
+    registration,
+    independentEntryRegistration: independentRegistration,
+    packs: resolveLazyChunkPaths(
+      built.jsClientFiles?.['aot/lazy.client.mjs'] ?? '',
+      'page',
+      outputs,
+      built.lazyPackFiles,
+    ),
+    routePacks: resolveLazyChunkPaths(
+      routed.jsClientFiles?.['aot/lazy.client.mjs'] ?? '',
+      'routed',
+      outputs,
+      routed.lazyPackFiles,
+    ),
   });
   writeFileSync(resolve(outDir, 'graph.json'), graph);
   return ({ req, url, send }): boolean => {
-    if (url.pathname === '/lazy-routes/templates') {
-      send(200, routeProtocol.renderComponentTemplates(
-        (url.searchParams.get('t') ?? '').split(','),
-        url.searchParams.get('inv') ?? '',
-      ), 'application/json');
-      return true;
-    }
     if (['/lazy-routes/', '/lazy-routes/preview', '/lazy-routes/other'].includes(url.pathname)) {
       if (req.headers.accept === 'application/json') {
-        const inventory = req.headers['x-webui-inventory'];
+        const inventory = req.headers['x-webui-style-inventory'];
         send(200, routeProtocol.renderPartial(
           state, 'routed.html', url.pathname, typeof inventory === 'string' ? inventory : '',
         ), 'application/json');

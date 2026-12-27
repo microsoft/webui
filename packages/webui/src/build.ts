@@ -19,8 +19,10 @@ export {
   RUNTIME_FEATURE_FOR,
   RUNTIME_FEATURE_FORMS,
   RUNTIME_FEATURE_HYDRATE,
+  RUNTIME_FEATURE_LAZY,
   RUNTIME_FEATURE_RAW_HTML,
   RUNTIME_FEATURE_STREAMING,
+  RUNTIME_FEATURE_WORK_POLICY,
   type AdvancedChunkGroup,
   type AdvancedChunksConfig,
   type AdvancedChunksOptions,
@@ -247,14 +249,8 @@ export interface BuildOptions {
    */
   emitJsSsr?: boolean;
   /**
-   * Emit split AOT JavaScript ESM client modules (`jsClientEntry`, optional
-   * `jsClientRoutesEntry`, and `jsClientFiles`) directly from the compiled
-   * protocol in memory. Requires `plugin: "webui"`.
-   */
-  emitJsClient?: boolean;
-  /**
-   * Optional runtime import specifier override for `emitJsClient`
-   * (default: `"@microsoft/webui-framework/aot-runtime.js"`).
+   * Optional runtime import specifier override for emitted split AOT client
+   * ES modules (default: `"@microsoft/webui-framework/aot-runtime.js"`).
    */
   jsClientRuntimeSpecifier?: string;
 }
@@ -276,24 +272,6 @@ export interface JsSsrOutput {
   code: string;
   /** Static TypeScript declaration source (`*.ssr.d.mts`). */
   declaration: string;
-}
-
-/** Options controlling standalone split AOT JavaScript ESM client code generation. */
-export interface JsClientOptions {
-  /** Entry HTML fragment name used to partition startup vs. per-route modules (default: `"index.html"`). */
-  entry?: string;
-  /** ESM import specifier for the thin AOT client runtime (default: `"@microsoft/webui-framework/aot-runtime.js"`). */
-  runtimeSpecifier?: string;
-}
-
-/** Split AOT JavaScript ESM client module graph emitted from `protocol.bin`. */
-export interface JsClientOutput {
-  /** Relative path of the startup entry module (`"aot/entry.client.mjs"`). */
-  entry: string;
-  /** Relative path of the dynamic route-loader module (`"aot/routes.client.mjs"`) for routed protocols. */
-  routesEntry?: string;
-  /** All emitted `.client.mjs` and `.client.d.mts` files keyed by portable relative path. */
-  files: Record<string, string>;
 }
 
 /** Native compilation statistics. */
@@ -394,7 +372,7 @@ export interface ClientCapabilityInput {
   sources?: string | Iterable<string>;
   checkRuntime?: boolean;
   /**
-   * Verify that `FEATURE_HYDRATE` (`template-layout.js`) was retained when the
+   * Verify that `FEATURE_HYDRATE` (`element/markers.js`) was retained when the
    * protocol's `runtimeFeatures` includes `RUNTIME_FEATURE_HYDRATE`
    * (default: `true` when `checkRuntime` is enabled). Pass `false` when
    * intentionally opting out via `createRuntimeDefines(built, { hydrate: false })`.
@@ -450,11 +428,11 @@ export interface BuildResult {
   jsSsr?: string;
   /** TypeScript declaration source (`*.ssr.d.mts`), when `emitJsSsr` was enabled. */
   jsSsrDeclaration?: string;
-  /** Startup entry path (`"aot/entry.client.mjs"`) for split AOT client modules, when `emitJsClient` was enabled. */
+  /** Startup entry path (`"aot/entry.client.mjs"`) for split AOT client modules. */
   jsClientEntry?: string;
-  /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules, when `emitJsClient` was enabled. */
+  /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules. */
   jsClientRoutesEntry?: string;
-  /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path, when `emitJsClient` was enabled. */
+  /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path. */
   jsClientFiles?: Record<string, string>;
   /** Nonfatal plain-text compiler advisories. */
   warnings: string[];
@@ -462,14 +440,12 @@ export interface BuildResult {
   stats: BuildStats;
 }
 
-/** Optional v1 projection proof and AOT JS SSR/client settings used to finalize retained templates. */
+/** Optional v1 projection proof and AOT JS SSR settings used to finalize retained templates. */
 export type FinishBuildOptions = Pick<
   BuildOptions,
   | "projectionManifests"
   | "projectionManifestObjects"
   | "emitJsSsr"
-  | "emitJsClient"
-  | "jsClientRuntimeSpecifier"
 >;
 
 /** Single-use compilation retained while its generated modules are bundled. */
@@ -484,6 +460,12 @@ export interface PreparedBuild {
   readonly chunkGroups: ChunkGroup[];
   /** Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`). */
   readonly runtimeFeatures: number;
+  /** Startup entry path (`"aot/entry.client.mjs"`) for split AOT client modules (`plugin: "webui"`). */
+  readonly jsClientEntry?: string;
+  /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules. */
+  readonly jsClientRoutesEntry?: string;
+  /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path (`plugin: "webui"`). */
+  readonly jsClientFiles?: Record<string, string>;
   /** Structured manifest mapping logical CSS resources, bundled chunks, and per-root closures to emitted filenames. */
   readonly cssManifest: CssManifest;
   /** Return exact opt-in browser runtime capabilities required by this protocol. */
@@ -508,12 +490,6 @@ interface NativeRequiredCapabilities {
   streamingStaticHosts: boolean;
 }
 
-type NativeJsClientOutput = {
-  entry: string;
-  routesEntry?: string | null;
-  files: string[];
-};
-
 type NativeBuildResult = Omit<
   BuildResult,
   "requiredCapabilities" | "jsClientFiles" | "jsClientRoutesEntry"
@@ -529,6 +505,9 @@ interface NativePreparedBuild {
   readonly lazyPackFiles: LazyPackFile[];
   readonly chunkGroups: ChunkGroup[];
   readonly runtimeFeatures: number;
+  readonly jsClientEntry: string | null;
+  readonly jsClientRoutesEntry: string | null;
+  readonly jsClientFiles: string[] | null;
   readonly cssManifest: CssManifest;
   requiredCapabilities(): NativeRequiredCapabilities;
   writeModules(): void;
@@ -537,8 +516,6 @@ interface NativePreparedBuild {
     | "projectionManifests"
     | "projectionManifestObjects"
     | "emitJsSsr"
-    | "emitJsClient"
-    | "jsClientRuntimeSpecifier"
   >): NativeBuildResult;
 }
 
@@ -549,10 +526,6 @@ interface NativeBuildAddon {
     protocol: Buffer,
     options?: { defaultEntry?: string; plugin?: string },
   ): JsSsrOutput;
-  emitJsClient(
-    protocol: Buffer,
-    options?: { entry?: string; runtimeSpecifier?: string },
-  ): NativeJsClientOutput;
 }
 
 function normalizeRequiredCapabilities(raw: NativeRequiredCapabilities): RequiredCapabilities {
@@ -674,15 +647,16 @@ function isFrameworkModulePath(path: string): boolean {
 }
 
 interface ScannedCapabilities {
-  hasAotRuntime: boolean;
   hasLinkStyles: boolean;
   hasLightLinkStyles: boolean;
   hasInlineStyles: boolean;
   hasModuleStyles: boolean;
   hasStaticHosts: boolean;
-  hasAotStaticHosts: boolean;
-  hasTemplateElement: boolean;
-  hasTemplateLayout: boolean;
+  hasElement: boolean;
+  hasMarkers: boolean;
+  hasAotRuntime: boolean;
+  hasZeroByteMarkers: boolean;
+  hasMetafileOutputs: boolean;
   hasStreamingRuntime: boolean;
   hasStreamingSpans: boolean;
   hasStreamingStyles: boolean;
@@ -692,14 +666,6 @@ interface ScannedCapabilities {
 function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void {
   const text = raw.includes("\\") ? raw.replaceAll("\\", "/") : raw;
   if (!isFrameworkModulePath(text)) return;
-  if (
-    hasMarker(text, "aot.") ||
-    hasMarker(text, "aot/index.") ||
-    hasMarker(text, "aot/element.") ||
-    hasMarker(text, "aot/runtime.")
-  ) {
-    flags.hasAotRuntime = true;
-  }
   if (
     hasMarker(text, "styles/link.") ||
     hasMarker(text, "element/link-only-styles.") ||
@@ -725,19 +691,17 @@ function scanCapabilityModulePath(raw: string, flags: ScannedCapabilities): void
   ) {
     flags.hasModuleStyles = true;
   }
-  if (hasMarker(text, "aot/static-hosts.")) {
-    flags.hasAotStaticHosts = true;
-  } else if (
-    hasMarker(text, "static-hosts.", "streaming/") ||
-    hasMarker(text, "static-host.")
-  ) {
+  if (hasMarker(text, "static-hosts.", "streaming/")) {
     flags.hasStaticHosts = true;
   }
-  if (hasMarker(text, "template-element.")) {
-    flags.hasTemplateElement = true;
+  if (hasMarker(text, "element.")) {
+    flags.hasElement = true;
   }
-  if (hasMarker(text, "template-layout.")) {
-    flags.hasTemplateLayout = true;
+  if (hasMarker(text, "element/markers.")) {
+    flags.hasMarkers = true;
+  }
+  if (hasMarker(text, "aot-runtime.")) {
+    flags.hasAotRuntime = true;
   }
   if (
     hasMarker(text, "streaming-runtime.") ||
@@ -781,9 +745,6 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}styles/module.`)) {
     flags.hasModuleStyles = true;
   }
-  if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}static-hosts.`)) {
-    flags.hasStaticHosts = true;
-  }
   if (hasMarker(raw, `${FRAMEWORK_SPECIFIER_PREFIX}streaming-runtime.`)) {
     flags.hasStreamingRuntime = true;
   }
@@ -800,15 +761,16 @@ function scanCapabilitySource(raw: string, flags: ScannedCapabilities): void {
 
 function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabilities {
   const flags: ScannedCapabilities = {
-    hasAotRuntime: false,
     hasLinkStyles: false,
     hasLightLinkStyles: false,
     hasInlineStyles: false,
     hasModuleStyles: false,
     hasStaticHosts: false,
-    hasAotStaticHosts: false,
-    hasTemplateElement: false,
-    hasTemplateLayout: false,
+    hasElement: false,
+    hasMarkers: false,
+    hasAotRuntime: false,
+    hasZeroByteMarkers: false,
+    hasMetafileOutputs: false,
     hasStreamingRuntime: false,
     hasStreamingSpans: false,
     hasStreamingStyles: false,
@@ -823,6 +785,7 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
     const outputs = input.metafile.outputs ? Object.values(input.metafile.outputs) : [];
     const outputInputs = outputs.filter((output) => output?.inputs);
     if (outputInputs.length > 0) {
+      flags.hasMetafileOutputs = true;
       for (const output of outputInputs) {
         for (const [key, contribution] of Object.entries(output.inputs!)) {
           if (
@@ -831,6 +794,10 @@ function scanClientCapabilities(input: ClientCapabilityInput): ScannedCapabiliti
             "bytesInOutput" in contribution &&
             (contribution as { bytesInOutput?: unknown }).bytesInOutput === 0
           ) {
+            const text = key.includes("\\") ? key.replaceAll("\\", "/") : key;
+            if (isFrameworkModulePath(text) && hasMarker(text, "element/markers.")) {
+              flags.hasZeroByteMarkers = true;
+            }
             continue;
           }
           scanCapabilityModulePath(key, flags);
@@ -916,27 +883,14 @@ export function verifyRuntimeCapabilities(
       }
     }
 
-    const hasMatchingStaticHosts = flags.hasAotRuntime
-      ? flags.hasAotStaticHosts
-      : flags.hasStaticHosts;
-    if (required.staticHosts && !hasMatchingStaticHosts) {
-      missing.push(
-        flags.hasAotRuntime
-          ? {
-              capability: "staticHosts",
-              importName: "staticHosts",
-              importSpecifier: "@microsoft/webui-framework/aot.js",
-              message:
-                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/aot.js' and pass startRuntime({ staticHosts }).",
-            }
-          : {
-              capability: "staticHosts",
-              importName: "staticHosts",
-              importSpecifier: "@microsoft/webui-framework/static-hosts.js",
-              message:
-                "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
-            },
-      );
+    if (required.staticHosts && !flags.hasStaticHosts) {
+      missing.push({
+        capability: "staticHosts",
+        importName: "staticHosts",
+        importSpecifier: "@microsoft/webui-framework/static-hosts.js",
+        message:
+          "Missing dormant static-host capability: import { staticHosts } from '@microsoft/webui-framework/static-hosts.js' and pass startRuntime({ staticHosts }).",
+      });
     }
 
     const checkHydrate = input.checkHydrate ?? true;
@@ -948,8 +902,9 @@ export function verifyRuntimeCapabilities(
       checkHydrate &&
       runtimeFeatures !== undefined &&
       (runtimeFeatures & RUNTIME_FEATURE_HYDRATE) !== 0 &&
-      flags.hasTemplateElement &&
-      !flags.hasTemplateLayout
+      flags.hasElement &&
+      !flags.hasMarkers &&
+      (!flags.hasMetafileOutputs || flags.hasZeroByteMarkers || flags.hasAotRuntime)
     ) {
       missing.push({
         capability: "hydrate",
@@ -1055,32 +1010,6 @@ export function emitJsSsr(protocol: Uint8Array, options?: JsSsrOptions): JsSsrOu
   return native.emitJsSsr(toUnsharedBuffer(protocol, "emitJsSsr"), nativeOptions);
 }
 
-/**
- * Compile serialized `protocol.bin` bytes into a split AOT JavaScript ESM
- * client module graph (`entry`, optional `routesEntry`, and per-component/style/route `files`).
- */
-export function emitJsClient(protocol: Uint8Array, options?: JsClientOptions): JsClientOutput {
-  const native = loadBinding<Partial<NativeBuildAddon>>("build-addon");
-  if (typeof native.emitJsClient !== "function") {
-    throw new Error(
-      `[webui] Native build addon is incompatible: emitJsClient() is required. ${addonInstallHelp("build-addon")}`,
-    );
-  }
-  const nativeOptions =
-    options?.entry || options?.runtimeSpecifier
-      ? {
-          ...(options.entry ? { entry: options.entry } : {}),
-          ...(options.runtimeSpecifier ? { runtimeSpecifier: options.runtimeSpecifier } : {}),
-        }
-      : undefined;
-  const raw = native.emitJsClient(toUnsharedBuffer(protocol, "emitJsClient"), nativeOptions);
-  return {
-    entry: raw.entry,
-    ...(raw.routesEntry ? { routesEntry: raw.routesEntry } : {}),
-    files: pairsToRecord(raw.files),
-  };
-}
-
 function nativeBuildOptions<T extends FinishBuildOptions>(options: T) {
   const { projectionManifestObjects, ...nativeOptions } = options;
   return {
@@ -1118,6 +1047,12 @@ export function prepareBuild(options: BuildOptions): PreparedBuild {
     get lazyPackFiles() { return prepared.lazyPackFiles; },
     get chunkGroups() { return prepared.chunkGroups; },
     get runtimeFeatures() { return prepared.runtimeFeatures; },
+    get jsClientEntry() { return prepared.jsClientEntry ?? undefined; },
+    get jsClientRoutesEntry() { return prepared.jsClientRoutesEntry ?? undefined; },
+    get jsClientFiles() {
+      const files = prepared.jsClientFiles;
+      return files ? pairsToRecord(files) : undefined;
+    },
     get cssManifest() { return normalizeCssManifest(prepared.cssManifest); },
     requiredCapabilities() {
       return normalizeRequiredCapabilities(prepared.requiredCapabilities());

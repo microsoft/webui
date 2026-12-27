@@ -63,7 +63,7 @@ try {
       const packs = [];
       page.on('response', response => {
         if (response.url().endsWith('/state')) responses.push(response);
-        else if (response.url().includes('/_webui/packs/')) packs.push(response);
+        else if (/\/bench-owner-lazy-0\.client-[A-Za-z0-9_-]+\.js$/.test(new URL(response.url()).pathname)) packs.push(response);
       });
       try {
         await session.send('Performance.enable');
@@ -92,9 +92,8 @@ try {
         const packBody = packs[0] ? await packs[0].body() : Buffer.alloc(0);
         if (mode === 'lazy') {
           assert.equal(responses.length, 3);
-          const pack = JSON.parse(packBody);
-          assert.equal(pack.type, 'webui-pack');
-          assert.ok(pack.templates?.['bench-owner::lazy:@0']);
+          const chunkSource = packBody.toString('utf8');
+          assert.ok(chunkSource.includes('bench-owner::lazy:@0'), 'expected AOT lazy region module');
           assert.equal(packs.length, packsBeforeWarm, 'a warm open fetches only state');
           assert.deepEqual(JSON.parse(bodies[2]), { value: 'Fresh' });
         }

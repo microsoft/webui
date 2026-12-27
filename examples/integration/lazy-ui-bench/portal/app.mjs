@@ -395,15 +395,14 @@ function uiMethods(id, variant) {
     ].join('\n');
     lines.push(`
   preload${C}(): void {
-    preloadComponentAssetStyles('${ui.component}');
-    void load${C}().then(asset => asset.preload()).catch(() => undefined);
+    void load${C}(false).catch(() => undefined);
   }
 
   async open${C}(): Promise<void> {
     ${flag} = true;
-    preloadComponentAssetStyles('${ui.component}');
-    const element = await (await load${C}()).create();
+    await load${C}(true);
     if (!${flag}) return;
+    const element = document.createElement('${ui.component}');
 ${wire}
     this.${id}Slot.replaceChildren(element);${modal ? `
     if (!this.${id}Dialog.open) this.${id}Dialog.showModal();` : ''}
@@ -472,11 +471,11 @@ import { bench } from './bench-client.js';
 import { track } from './portal-telemetry.js';
 `;
   if (assetDialogs.length > 0) {
-    text += `import { defineComponentAsset, preloadComponentAssetStyles } from '@microsoft/webui-framework/component-asset-runtime.js';\n`;
+    text += `import { preloadComponentAssetStyles } from './.webui/aot/component-assets.client.mjs';\n`;
   }
   text += '\n';
   for (const id of assetDialogs) {
-    text += `const load${cap(id)} = () => import('./${UIS[id].component}.asset.js').then(module => defineComponentAsset(module.default));\n`;
+    text += `const load${cap(id)} = (open = false) => { const s = preloadComponentAssetStyles('${UIS[id].component}', open ? undefined : 'low'); return Promise.all([import('./${UIS[id].component}.asset.js').then(module => module.register()), open ? s : undefined]); };\n`;
   }
   text += spec.prelude ?? '';
   text += `\nexport class ${spec.className} extends WebUIElement {\n`;
@@ -556,10 +555,14 @@ export function writeApp(dir, variant, triggers) {
     write(`${tag}.ts`, ownerScript(tag, variant));
   }
   if (variant === 'assets') {
-    // One chunk per dialog: its generated asset and the scripts of the custom elements it renders.
+    // One chunk per dialog: its compiled AOT component modules and authored element classes.
     for (const ui of Object.values(UIS).filter(entry => entry.kind === 'dialog')) {
-      write(`${ui.component}.asset.ts`, `import asset from './.webui/${ui.component}.webui.js';\n`
-        + ui.scripts.map(tag => `import './${tag}.js';\n`).join('') + 'export default asset;\n');
+      const aotImports = ui.scripts
+        .map((tag, i) => `import { register as _r${i} } from './.webui/aot/components/${tag}.client.mjs';\n`)
+        .join('');
+      const classImports = ui.scripts.map(tag => `import './${tag}.js';\n`).join('');
+      const calls = ui.scripts.map((_, i) => `_r${i}();`).join('');
+      write(`${ui.component}.asset.ts`, `${aotImports}${classImports}export function register(){${calls}}\n`);
     }
   }
 }
@@ -569,13 +572,12 @@ export function writeMain(dir, variant, config) {
   let text = `import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
-import '@microsoft/webui-framework/template-cache.js';
+import { registerAotClient } from './.webui/aot/entry.client.mjs';
 `;
-  if (variant === 'lazy') text += `import './.webui/lazy.webui.js';\n`;
   text += `import { bench } from './bench-client.js';\n`;
   for (const tag of OWNER_TAGS) text += `import './${tag}.js';\n`;
   if (variant === 'eager') for (const tag of DEFERRED) text += `import './${tag}.js';\n`;
-  text += `\nbench.configure(${JSON.stringify(config)});\nstartRuntime({ styles: linkStyles, renderCompletion });\n`;
+  text += `\nbench.configure(${JSON.stringify(config)});\nstartRuntime({ client: registerAotClient, styles: linkStyles, renderCompletion });\n`;
   writeFileSync(join(dir, 'main.ts'), text);
 }
 

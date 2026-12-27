@@ -36,14 +36,13 @@ test.describe('split repeat fixture', () => {
     await expect(page.locator('test-split-repeat .secondary .primary-item')).toHaveCount(0);
 
     const compiledMarkers = await page.evaluate(() => {
-      const meta = window.__webui?.templates?.['test-split-repeat'];
-      const rootHtml = meta?.h ?? '';
-      const blockHtml = (meta?.b ?? []).map((block) => block.h).join('');
+      const host = document.querySelector('test-split-repeat');
+      const renderedHtml = host?.shadowRoot?.innerHTML ?? host?.innerHTML ?? '';
       return {
-        hasTextMarker: rootHtml.includes('<!--t:') || blockHtml.includes('<!--t:'),
-        hasRepeatMarker: rootHtml.includes('<!--r:') || blockHtml.includes('<!--r:'),
-        hasBindingAttr: rootHtml.includes('data-w-') || blockHtml.includes('data-w-'),
-        hasEventAttr: rootHtml.includes('data-ev') || blockHtml.includes('data-ev'),
+        hasTextMarker: renderedHtml.includes('<!--t:'),
+        hasRepeatMarker: renderedHtml.includes('<!--r:'),
+        hasBindingAttr: renderedHtml.includes('data-w-'),
+        hasEventAttr: renderedHtml.includes('data-ev'),
       };
     });
 

@@ -20,7 +20,7 @@ const { parseBoundaryEnvelope } = await import('./streaming.js');
 describe('parseBoundaryEnvelope', () => {
   test('accepts a well-formed non-terminal boundary envelope', () => {
     const result = parseBoundaryEnvelope(
-      '[0,0,0,{"declarationId":7,"inventory":"01","state":{"count":1},"templates":{"my-counter":{"h":"<button></button>"}}}]',
+      '[0,0,0,{"declarationId":7,"styleInventory":"01","state":{"count":1},"staticHosts":["my-counter"]}]',
     );
     assert.equal(result.ok, true);
     if (!result.ok) return;
@@ -30,9 +30,9 @@ describe('parseBoundaryEnvelope', () => {
     assert.equal(kind, 0);
     assert.equal(target, 0);
     assert.equal(bootstrap.declarationId, 7);
-    assert.equal(bootstrap.inventory, '01');
+    assert.equal(bootstrap.styleInventory, '01');
     assert.deepEqual(bootstrap.state, { count: 1 });
-    assert.ok(bootstrap.templates?.['my-counter']);
+    assert.deepEqual(bootstrap.staticHosts, ['my-counter']);
   });
 
   test('accepts the empty terminal boundary envelope', () => {
@@ -59,7 +59,7 @@ describe('parseBoundaryEnvelope', () => {
 
   test('accepts a component span completion in its separate target namespace', () => {
     const result = parseBoundaryEnvelope(
-      '[3,3,0,{"state":{"parent":"complete"},"inventory":"03"}]',
+      '[3,3,0,{"state":{"parent":"complete"},"styleInventory":"03"}]',
     );
     assert.equal(result.ok, true);
     if (!result.ok) return;
@@ -69,7 +69,7 @@ describe('parseBoundaryEnvelope', () => {
     assert.equal(target, 0);
     assert.deepEqual(payload, {
       state: { parent: 'complete' },
-      inventory: '03',
+      styleInventory: '03',
     });
   });
 

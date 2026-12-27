@@ -27,6 +27,10 @@ export const FEATURE_CONDITIONS = 1 << 4;
 export const FEATURE_FORMS = 1 << 5;
 /** SSR markup hydration and marker-based DOM adoption (`$hydrate`, `element/markers.ts`, `template-layout.ts`). */
 export const FEATURE_HYDRATE = 1 << 6;
+/** `<if lazy>` on-demand dynamic region loading hooks (`lazySlots`, `loadAotLazyBlock`). */
+export const FEATURE_LAZY = 1 << 7;
+/** `w-hydrate` / `w-render` deferred hydration work-policy hooks (`lazy-hydration-contract.ts`). */
+export const FEATURE_WORK_POLICY = 1 << 8;
 
 /** Bitmask with every built-in template feature enabled (matches undefined `__WEBUI_FEATURES__`). */
 export const FEATURE_ALL =
@@ -36,4 +40,6 @@ export const FEATURE_ALL =
   FEATURE_STREAMING |
   FEATURE_CONDITIONS |
   FEATURE_FORMS |
-  FEATURE_HYDRATE;
+  FEATURE_HYDRATE |
+  FEATURE_LAZY |
+  FEATURE_WORK_POLICY;

@@ -100,7 +100,7 @@ export class RouteLinks {
   required(chain: readonly RouteChainEntry[], install: boolean, previous?: readonly RouteChainEntry[]): Set<HTMLLinkElement> {
     const { closures, resources } = this.source.catalog;
     const ids = new Set(closures.get(this.entry));
-    const templates = (window.__webui as { templates?: Record<string, { sd?: unknown }> })?.templates;
+    const hasShadow = (window as { __webuiHasShadow?: (tag: string) => boolean }).__webuiHasShadow;
     let reused = true;
     for (let i = 0; i < chain.length; i++) {
       const { component, path } = chain[i];
@@ -108,7 +108,7 @@ export class RouteLinks {
       const old = previous?.[i];
       reused &&= old?.component === component && old.path === path;
       const el = chain[i].el ?? (reused ? old?.el : undefined);
-      if (templates?.[component]?.sd || (el && el.getRootNode() !== document)) break;
+      if (hasShadow?.(component) || (el && el.getRootNode() !== document)) break;
       const closure = closures.get(component);
       if (closure) for (const id of closure) ids.add(id);
       else ids.add(component); // A registered bundle may cover an omitted member closure.

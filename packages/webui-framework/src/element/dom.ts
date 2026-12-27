@@ -7,12 +7,12 @@
  */
 
 import {
-  buildSSRIndex,
+  buildSSRIndexAot,
   findByOrdinal,
   rangeChildAt,
-} from '../element/markers.js';
-import { dotWalk } from '../element/path.js';
-import { isComponentStyleResourceMarker } from '../element/style-markers.js';
+} from './markers.js';
+import { dotWalk } from './path.js';
+import { isComponentStyleResourceMarker } from './style-markers.js';
 import { fail } from '../fail.js';
 import {
   enterFormHydration,
@@ -21,8 +21,6 @@ import {
 } from '../form-preservation.js';
 import { blockRenderWork, renderWork } from '../render-completion-contract.js';
 import { batchingRender, FLUSH_UPDATES } from '../render-scheduler.js';
-import { isConditionTruthy } from '../template-conditions.js';
-import { collectTemplateElements } from '../template-content.js';
 import { registerTrustedTemplateBlock, setTemplateContent } from '../trusted-types-policy.js';
 import type {
   AotBlockSpec,
@@ -37,67 +35,32 @@ import type {
   AotScope,
   AotView,
   ComponentStyles,
-} from './types.js';
+} from './aot-types.js';
 import type { PathSpec } from '../template-types.js';
 
 declare const __WEBUI_DEV__: boolean;
+declare const __WEBUI_FEATURES__: number | undefined;
 
 /** Tree-shakeable form-hydration hook getter imported only by components with `fc`. */
 export const _fh: AotFormHooks = () => [enterFormHydration, leaveFormHydration];
 
 /** Shared AOT component spec registry populated by generated `*.client.mjs` modules. */
-export const aotRegistry = new Map<string, AotComponentSpec>();
-const aotLazyBlocks = new Map<string, AotBlockSpec>();
-const aotLazyLoaders = new Map<string, () => Promise<{ register(): void }>>();
-const aotLazyPending = new Map<string, Promise<AotBlockSpec | undefined>>();
+import { aotRegistry } from './registry.js';
+import { lazyAotEngine, setLazyStylesSink } from './lazy-contract.js';
+export { aotRegistry };
 export let pendingAotStyles: ComponentStyles[] | undefined;
-
-/** Register a compiled `<if lazy>` block descriptor and its Trusted Types HTML boxes. */
-export function _rlz(id: string, block: AotBlockSpec, boxes?: readonly AotHtmlBox[]): void {
-  registerTrustedBox(block.h);
-  if (boxes) for (let i = 0; i < boxes.length; i++) registerTrustedBox(boxes[i]);
-  aotLazyBlocks.set(id, block);
-}
-
-/** Register bundler-splittable dynamic `import()` loaders for `<if lazy>` regions. */
-export function _rll(map: Readonly<Record<string, () => Promise<{ register(): void }>>>): void {
-  for (const id of Object.keys(map)) aotLazyLoaders.set(id, map[id]);
-}
-
-/** Synchronously look up an already-registered `<if lazy>` block descriptor. */
-export function _glz(id: string): AotBlockSpec | undefined {
-  return aotLazyBlocks.get(id);
-}
-
-/** Load and register an `<if lazy>` region module on demand, deduplicating concurrent calls. */
-export function loadAotLazyBlock(id: string): Promise<AotBlockSpec | undefined> {
-  const ready = aotLazyBlocks.get(id);
-  if (ready) return Promise.resolve(ready);
-  const inflight = aotLazyPending.get(id);
-  if (inflight) return inflight;
-  const loader = aotLazyLoaders.get(id);
-  if (!loader) return Promise.resolve(undefined);
-  const pending = Promise.resolve()
-    .then(() => loader())
-    .then((mod) => {
-      mod?.register();
-      return aotLazyBlocks.get(id);
-    })
-    .finally(() => {
-      aotLazyPending.delete(id);
-    });
-  aotLazyPending.set(id, pending);
-  return pending;
-}
 let onAotRegistered: ((tag: string, spec: AotComponentSpec) => void) | undefined;
-let onAotStyles: ((styles: ComponentStyles) => void) | undefined;
+let onAotStyles: ((styles: ComponentStyles, deferLinks?: boolean) => void) | undefined;
 
 export function connectAotRegistry(
   onSpec: (tag: string, spec: AotComponentSpec) => void,
-  onStyles: (styles: ComponentStyles) => void,
+  onStyles: (styles: ComponentStyles, deferLinks?: boolean) => void,
 ): void {
   onAotRegistered = onSpec;
   onAotStyles = onStyles;
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+    setLazyStylesSink(onStyles);
+  }
   if (pendingAotStyles) {
     const queued = pendingAotStyles;
     pendingAotStyles = undefined;
@@ -113,27 +76,69 @@ export function buildMismatch(): never {
   );
 }
 
+export function sameBuildId(a: string, b: string): boolean {
+  return a === b || (
+    (a.length === 23 ? b.startsWith(a) : b.length === 23 && a.startsWith(b))
+    && a.startsWith('sha256:')
+  );
+}
+
+function checkBuildId(buildId?: string): void {
+  if (typeof buildId === 'string' && buildId && typeof window < 'u') {
+    const prev = window.__webui?.buildId;
+    if (prev && !sameBuildId(prev, buildId)) buildMismatch();
+    if (!prev) (window.__webui ??= {}).buildId = buildId;
+  }
+}
+
+function applyAotStyles(componentStyles: ComponentStyles): void {
+  const deferLinks = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128) !== 0)
+    && !!lazyAotEngine?.d();
+  if (deferLinks) lazyAotEngine!.r(componentStyles);
+  if (onAotStyles) onAotStyles(componentStyles, deferLinks);
+  else (pendingAotStyles ??= []).push(componentStyles);
+}
+
+function registerOneAot(tag: string, spec: AotComponentSpec): void {
+  registerTrustedBox(spec.r.h);
+  const bs = spec.bs;
+  if (bs) for (let j = 0; j < bs.length; j++) registerTrustedBox(bs[j]);
+  aotRegistry.set(tag, spec);
+  onAotRegistered?.(tag, spec);
+}
+
+/** Zero-wrapper single-component registration emitted by `aot/components/*.client.mjs`. */
+export function _r1(
+  tag: string,
+  spec: AotComponentSpec,
+  componentStyles?: ComponentStyles,
+  buildId?: string,
+): void {
+  checkBuildId(buildId);
+  if (aotRegistry.get(tag) === spec) return;
+  if (componentStyles) applyAotStyles(componentStyles);
+  registerOneAot(tag, spec);
+}
+
 /** Register compiled AOT component specs, optional stylesheet catalog, and optional buildId. */
 export function registerAotTemplates(
   templates: Readonly<Record<string, AotComponentSpec>>,
   componentStyles?: ComponentStyles,
   buildId?: string,
 ): void {
-  if (typeof buildId === 'string' && buildId && typeof window < 'u') {
-    const prev = window.__webui?.buildId;
-    if (prev && prev !== buildId) buildMismatch();
-    if (!prev) (window.__webui ??= {}).buildId = buildId;
+  checkBuildId(buildId);
+  const keys = Object.keys(templates);
+  let hasNew = keys.length === 0;
+  for (let i = 0; i < keys.length; i++) {
+    if (aotRegistry.get(keys[i]) !== templates[keys[i]]) {
+      hasNew = true;
+      break;
+    }
   }
-  if (componentStyles) {
-    if (onAotStyles) onAotStyles(componentStyles);
-    else (pendingAotStyles ??= []).push(componentStyles);
-  }
-  for (const tag of Object.keys(templates)) {
-    const spec = templates[tag];
-    registerTrustedBox(spec.r.h);
-    if (spec.bs) for (let i = 0; i < spec.bs.length; i++) registerTrustedBox(spec.bs[i]);
-    aotRegistry.set(tag, spec);
-    onAotRegistered?.(tag, spec);
+  if (!hasNew) return;
+  if (componentStyles) applyAotStyles(componentStyles);
+  for (let i = 0; i < keys.length; i++) {
+    registerOneAot(keys[i], templates[keys[i]]);
   }
 }
 
@@ -286,8 +291,33 @@ export function _vw(
   return view;
 }
 
-/** WebUI condition truthiness (shared with `template-conditions.ts`). */
-export { isConditionTruthy as _t };
+/** WebUI condition truthiness (empty arrays and plain objects are falsy). */
+export function _t(value: unknown): boolean {
+  if (!value) return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') {
+    for (const _ in value as Record<string, unknown>) return true;
+    return false;
+  }
+  return true;
+}
+
+/** Collect all Element descendants of `root` in pre-order (index 0 = `root`). */
+function collectTemplateElements(root: Node): Node[] {
+  const out: Node[] = [root];
+  const stack: Node[] = [];
+  for (let child = root.lastChild; child; child = child.previousSibling) {
+    if (child.nodeType === 1) stack.push(child);
+  }
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    out.push(el);
+    for (let child = el.lastChild; child; child = child.previousSibling) {
+      if (child.nodeType === 1) stack.push(child);
+    }
+  }
+  return out;
+}
 
 /** UTF-8 byte length matching Rust `str::len()` for string `.length` bindings. */
 export function _ul(value: string): number {
@@ -409,7 +439,10 @@ export function _sb(node: Node | undefined, name: string, value: boolean): void 
 export function _sp(host: AotHost, node: Node | undefined, name: string, value: unknown): void {
   const el = node as (Element & Record<string, unknown>) | undefined;
   if (!el || (name === 'value' && el.localName === 'input' && el.type === 'file') || el[name] === value) return;
-  if (shouldPreserveFormEdit(host, el, name)) return;
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32))
+    && shouldPreserveFormEdit(host, el, name)
+  ) return;
   el[name] = value;
 }
 
@@ -432,7 +465,7 @@ function isUnupgradedCustomElement(el: Element): boolean {
   const ctor = customElements.get(tag);
   return ctor
     ? WEBUI_SET_STATE_KEY in (ctor.prototype as object)
-    : !!(isKnownWebUITag?.(tag) || window.__webui?.templates?.[tag]);
+    : !!(isKnownWebUITag?.(tag) || window.__webui?.staticHosts?.includes(tag));
 }
 
 function queuePendingParentAttr(el: Element, name: string): void {
@@ -644,16 +677,8 @@ export function _mv(container: ParentNode & Node, node: Node, ref: Node | null):
 
 export const _els = collectTemplateElements;
 
-export function _ssi(
-  shape: readonly number[],
-  root: Node,
-  need: number,
-  first: ChildNode | null,
-  end: Node | null,
-) {
-  const idx = buildSSRIndex(shape, root, need, first, end);
-  return { e: idx.elements, c: idx.conds, r: idx.repeats, w: idx.raws };
-}
+/** Build SSR element + marker index without allocating an intermediate wrapper object. */
+export const _ssi = buildSSRIndexAot;
 
 /** First non-style-resource element child starting from `rs?.nextSibling ?? root.firstChild`. */
 export function _fc(root: Node | null | undefined, rangeStart?: Node): Element | null {

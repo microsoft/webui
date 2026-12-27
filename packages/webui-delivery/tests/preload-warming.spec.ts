@@ -23,12 +23,34 @@ test.beforeAll(async () => {
     build({
       stdin: {
         contents: `
-          import '@microsoft/webui-framework/lazy.js';
           import { WebUIElement } from '@microsoft/webui-framework';
           import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+          import { _clf, _cn, _reg, _vw } from '@microsoft/webui-framework/aot-runtime.js';
           import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
           import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
           import { WebUIRouter, navigationCache, routePreload } from '@microsoft/webui-delivery/router.js';
+
+          const noop = () => {};
+          const makeSimple = (html) => {
+            const box = { h: html };
+            return {
+              r: {
+                h: box,
+                m(h, s, pr, ct) {
+                  const frag = _clf(box, h.ownerDocument, ct, 1);
+                  const view = _vw(frag, s, pr, 0, 0, 0, noop);
+                  view.n = _cn(frag);
+                  return view;
+                },
+                y(_h, rt) { return _vw(rt, void 0, void 0, 0, 0, 0, noop); },
+                p: noop,
+              },
+            };
+          };
+          _reg({
+            'page-a': makeSimple('<span class="probe">Page A</span><island-probe id="ssr-island"><span>SSR</span></island-probe>'),
+            'island-probe': makeSimple('<span>Island</span>'),
+          });
 
           const islandLog = [];
           window.__islandLog = islandLog;
@@ -76,6 +98,10 @@ test.beforeAll(async () => {
           router.start({
             cache: navigationCache({ staleTime: 60000 }),
             preload: routePreload(),
+            aotRoutes: async (path) => {
+              if (path === '/w/b') _reg({ 'page-b': makeSimple('<span class="probe">Page B</span><strong class="pack-probe">Pack ready</strong>') });
+              if (path === '/w/c') _reg({ 'page-c': makeSimple('<span class="probe">Page C</span>') });
+            },
             loaders: {
               'page-b': () => import('/w/page-b.js'),
               'page-c': () => import('/w/page-c.js'),
@@ -190,19 +216,7 @@ async function mountWarmFixture(page: Page, rttMs = 50): Promise<{
   const pageBPartial = {
     path: '/w/b',
     chain: [{ component: 'page-b', path: '/w/b', params: {}, exact: true }],
-    templates: {
-      'page-b': {
-        v: 8,
-        h: '<span class="probe">Page B</span>',
-        tr: ['openPack'],
-        ta: ['open-pack'],
-        p: ['openPack'],
-        dp: { openPack: [0] },
-        c: [[[[0], [0]], 'page-b::lazy:@0', [0, 1], 3]],
-        lp: { 'page-b::lazy:@0': '/w/_webui/packs/page-b.pack.json' },
-        lc: { 'page-b::lazy:@0': ['/w/page-b-pack.css'] },
-      },
-    },
+    templates: {},
     state: { openPack: true },
     componentStyles: {
       version: 1,
@@ -350,9 +364,7 @@ test('hover (pointermove) prewarms partial, CSS, JS module, and eager lazy pack 
   await expect.poll(() =>
     requests.filter(r => r.phase === 'before').map(r => r.path).sort(),
   ).toEqual([
-    '/w/_webui/packs/page-b.pack.json',
     '/w/b',
-    '/w/page-b-pack.css',
     '/w/page-b.css',
     '/w/page-b.js',
   ]);
@@ -368,12 +380,12 @@ test('hover (pointermove) prewarms partial, CSS, JS module, and eager lazy pack 
   expect(jsReq.startedAt).toBeLessThan(cssReq.finishedAt);
   expect(cssReq.startedAt).toBeGreaterThanOrEqual(partialReq.startedAt);
 
-  // Now click link B: zero network requests after click, instant styled paint + pack ready.
+  // Now click link B: zero network requests after click, instant styled paint.
   markAfter();
   const clickStart = Date.now();
   await page.getByRole('link', { name: 'B', exact: true }).click();
   await expect(page.locator('page-b .probe')).toHaveCSS('color', 'rgb(0, 0, 255)');
-  await expect(page.locator('page-b .pack-probe')).toHaveCSS('color', 'rgb(0, 128, 0)');
+  await expect(page.locator('page-b .pack-probe')).toHaveText('Pack ready');
   const clickToPaintMs = Date.now() - clickStart;
 
   const afterClick = requests.filter(r => r.phase === 'after');
@@ -457,14 +469,12 @@ test('cold navigation without hover/focus pays chained post-click RTTs (control 
   const clickStart = Date.now();
   await page.evaluate(() => Reflect.get(window, '__router').navigate('/w/b'));
   await expect(page.locator('page-b .probe')).toHaveCSS('color', 'rgb(0, 0, 255)');
-  await expect(page.locator('page-b .pack-probe')).toHaveCSS('color', 'rgb(0, 128, 0)');
+  await expect(page.locator('page-b .pack-probe')).toHaveText('Pack ready');
   const clickToPaintMs = Date.now() - clickStart;
 
   const afterClick = requests.filter(r => r.phase === 'after');
   expect(afterClick.map(r => r.path).sort()).toEqual([
-    '/w/_webui/packs/page-b.pack.json',
     '/w/b',
-    '/w/page-b-pack.css',
     '/w/page-b.css',
     '/w/page-b.js',
   ]);

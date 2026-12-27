@@ -4,6 +4,7 @@
 import { fail } from './fail.js';
 import {
   ensureStyleCatalogBridge,
+  existingCatalogFor,
   isPendingInline,
 } from './element/style-catalog.js';
 import { streamingHooks } from './streaming-hooks.js';
@@ -33,8 +34,15 @@ export function streamingStyles(): void {
     const resources = styles?.resources as Record<string, { kind: string; css?: string | null }> | undefined;
     if (!resources) return;
     const keys = Object.keys(resources);
+    const cat = existingCatalogFor(range?.[0]?.ownerDocument ?? document);
     let pending = 0;
-    for (const id of keys) if (isPendingInline(resources[id])) pending++;
+    for (const id of keys) {
+      const r = resources[id];
+      if (!isPendingInline(r)) continue;
+      const reg = cat?.resources.get(id);
+      if (reg?.kind === 'style' && typeof reg.css === 'string') (r as { css: string | null }).css = reg.css;
+      else pending++;
+    }
     if (!pending) return;
 
     const root = range?.[0].parentNode;

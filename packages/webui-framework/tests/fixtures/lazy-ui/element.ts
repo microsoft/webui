@@ -3,27 +3,27 @@
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
-import '@microsoft/webui-framework/template-cache.js';
-import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
-import { attr, getTemplate, observable, WebUIElement } from '@microsoft/webui-framework';
-import { whenRendered } from '@microsoft/webui-framework/render-completion.js';
+import * as aotRuntime from '@microsoft/webui-framework/aot-runtime.js';
+import { attr, observable, WebUIElement } from '@microsoft/webui-framework';
+import { renderCompletion, whenRendered } from '@microsoft/webui-framework/render-completion.js';
 import { whenHydrated } from '@microsoft/webui-framework/hydration.js';
-import { collectTemplates } from '@microsoft/webui-framework/template-cache.js';
 
 /** The document readiness each time the search region's script loader ran. */
 const imports: DocumentReadyState[] = [];
 // Records the loader's timing and declares the fixture's lazy component.
-registerGeneratedLazyScripts({
-  'test-lazy-search::lazy:@0': ['test-lazy-search-chip'],
-}, {
-  'test-lazy-search-chip': () => {
+(aotRuntime as {
+  _rls?: (scripts: Readonly<Record<string, readonly (() => Promise<unknown>)[]>>) => void;
+})._rls?.({
+  'test-lazy-search::lazy:@0': [() => {
     imports.push(document.readyState);
-    customElements.define('test-lazy-search-chip', class extends HTMLElement {});
+    if (!customElements.get('test-lazy-search-chip')) {
+      customElements.define('test-lazy-search-chip', class extends HTMLElement {});
+    }
     return Promise.resolve();
-  },
+  }],
 });
 
-startRuntime({ styles: inlineStyles });
+startRuntime({ styles: inlineStyles, renderCompletion });
 
 export class LazyOwner extends WebUIElement {
   @attr label = '';
@@ -137,32 +137,25 @@ declare global {
       imports(): DocumentReadyState[];
       whenRendered(element: Element): Promise<void>;
       whenHydrated<T = void>(element: Element, cb?: () => T): Promise<Awaited<T> | undefined | void>;
-      registerLazyScripts: typeof registerGeneratedLazyScripts;
+      registerLazyScripts(map: Readonly<Record<string, readonly (() => Promise<unknown>)[]>>): void;
     };
   }
 }
 let observed: WeakRef<object> | undefined;
 window.__lazyFixture = {
-  collect: collectTemplates,
-  registered: (owner, ordinal = 0) => window.__webui?.templates?.[`${owner}::lazy:@${ordinal}`] !== undefined,
-  packUrl(owner, ordinal = 0) {
-    const region = `${owner}::lazy:@${ordinal}`;
-    const templates = window.__webui?.templates ?? {};
-    for (const name in templates) {
-      const url = templates[name].lp?.[region];
-      if (url) return new URL(url, document.baseURI).href;
-    }
-    return '';
-  },
-  inventory: () => window.__webui?.inventory ?? '',
+  collect: () => 0,
+  registered: (owner, ordinal = 0) => aotRuntime._glz(`${owner}::lazy:@${ordinal}`) !== undefined,
+  packUrl: () => '',
+  inventory: () => window.__webui?.styleInventory ?? '',
   track(owner) {
-    const metadata = getTemplate(`${owner}::lazy:@0`);
-    if (!metadata) throw new Error('The observed lazy body must be loaded.');
-    observed = new WeakRef(metadata);
+    const host = document.querySelector(owner);
+    const body = (host?.shadowRoot ?? host)?.querySelector('.lazy-body');
+    if (!body) throw new Error('The observed lazy body must be mounted.');
+    observed = new WeakRef(body);
   },
   retained: () => observed?.deref() !== undefined,
   imports: () => [...imports],
   whenRendered: element => whenRendered(element),
   whenHydrated: (element, cb) => whenHydrated(element, cb),
-  registerLazyScripts: registerGeneratedLazyScripts,
+  registerLazyScripts: map => { aotRuntime._rls(map); },
 };

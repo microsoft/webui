@@ -154,7 +154,8 @@ fn parser_protocol(boundaries: usize) -> Protocol {
     document.components.insert(
         ISLAND_TAG.to_string(),
         ComponentData {
-            template_json: r#"{"h":"<button></button>","th":1}"#.to_string(),
+            is_template_host: true,
+            has_client_template: true,
             uses_shadow_dom: true,
             hydration_mode: StateProjectionMode::Keys as i32,
             hydration_keys: vec!["count".to_string(), "title".to_string()],
@@ -911,7 +912,8 @@ fn full_state_protocol(boundaries: usize) -> Protocol {
     document.components.insert(
         ISLAND_TAG.to_string(),
         ComponentData {
-            template_json: r#"{"h":"<button></button>","th":1}"#.to_string(),
+            is_template_host: true,
+            has_client_template: true,
             uses_shadow_dom: true,
             hydration_mode: StateProjectionMode::All as i32,
             ..Default::default()
@@ -968,7 +970,8 @@ fn projected_plan_protocol(boundaries: usize, projected_keys: usize) -> Protocol
     document.components.insert(
         ISLAND_TAG.to_string(),
         ComponentData {
-            template_json: r#"{"h":"<button></button>","th":1}"#.to_string(),
+            is_template_host: true,
+            has_client_template: true,
             uses_shadow_dom: true,
             hydration_mode: StateProjectionMode::Keys as i32,
             hydration_keys,

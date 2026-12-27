@@ -14,11 +14,11 @@ import {
 
 const PRELOAD_TTL_MS = 5_000;
 const MAX_PRELOAD_BYTES = 2_000_000;
-const INVENTORY_FIELD = '"inventory":"';
+const STYLE_INVENTORY_FIELD = '"styleInventory":"';
 
 export interface RawPreloadedPartial {
   readonly controller: AbortController;
-  readonly inventory: string;
+  readonly styleInventory: string;
   readonly response: Response;
   readonly timestamp: number;
 }
@@ -98,7 +98,7 @@ export class PreparedRoutePreload {
 
   async take(
     requestPath: string,
-    inventory: string,
+    styleInventory: string,
     signal?: AbortSignal,
   ): Promise<RawPreloadedPartial | null> {
     if (this.path !== requestPath || !this.pending) return null;
@@ -120,7 +120,7 @@ export class PreparedRoutePreload {
     this.clearExpiry();
     if (
       !result
-      || result.inventory !== inventory
+      || result.styleInventory !== styleInventory
       || Date.now() - result.timestamp > PRELOAD_TTL_MS
     ) {
       result?.controller.abort();
@@ -151,12 +151,12 @@ export class PreparedRoutePreload {
     this.controller?.abort();
     this.clearExpiry();
     const controller = new AbortController();
-    const inventory = hydrationInventory();
+    const styleInventory = hydrationStyleInventory();
     this.controller = controller;
     this.path = requestPath;
     const pending = fetchRawPartial(
       prependBasePath(requestPath, this.basePath),
-      inventory,
+      styleInventory,
       controller,
       this.warmLinks,
       this.releaseWarmLink,
@@ -209,13 +209,13 @@ export class PreparedRoutePreload {
   }
 }
 
-function hydrationInventory(): string {
-  if (window.__webui?.inventory) return window.__webui.inventory;
+function hydrationStyleInventory(): string {
+  if (window.__webui?.styleInventory) return window.__webui.styleInventory;
   const text = document.getElementById('webui-data')?.textContent;
   if (!text) return '';
-  const start = text.indexOf(INVENTORY_FIELD);
+  const start = text.indexOf(STYLE_INVENTORY_FIELD);
   if (start < 0) return '';
-  const valueStart = start + INVENTORY_FIELD.length;
+  const valueStart = start + STYLE_INVENTORY_FIELD.length;
   const valueEnd = text.indexOf('"', valueStart);
   if (valueEnd < valueStart) return '';
   const inventory = text.slice(valueStart, valueEnd);
@@ -236,7 +236,7 @@ function hydrationInventory(): string {
 
 async function fetchRawPartial(
   path: string,
-  inventory: string,
+  styleInventory: string,
   controller: AbortController,
   warmLinks: Map<string, TrackedWarmLink>,
   releaseWarmLink: (key: string) => void,
@@ -246,7 +246,7 @@ async function fetchRawPartial(
     const headers: Record<string, string> = {
       Accept: 'application/json',
     };
-    if (inventory) headers['X-WebUI-Inventory'] = inventory;
+    if (styleInventory) headers['X-WebUI-Style-Inventory'] = styleInventory;
     const response = await fetch(path, { headers, signal });
     const contentType = response.headers.get('content-type') ?? '';
     if (
@@ -263,7 +263,7 @@ async function fetchRawPartial(
     return prepared
       ? {
           controller,
-          inventory,
+          styleInventory,
           response: prepared,
           timestamp: Date.now(),
         }

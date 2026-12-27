@@ -1578,7 +1578,8 @@ mod tests {
         document.components.insert(
             ISLAND_TAG.to_string(),
             ComponentData {
-                template_json: r#"{"h":"<button></button>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 uses_shadow_dom: true,
                 hydration_mode: hydration_mode as i32,
                 hydration_keys: if matches!(hydration_mode, StateProjectionMode::Keys) {
@@ -1644,7 +1645,8 @@ mod tests {
         for artifact in templates {
             let data = ComponentData {
                 uses_shadow_dom: artifact.uses_shadow_dom,
-                template_json: artifact.template_json,
+                is_template_host: artifact.template_json.contains(r#""th":1"#),
+                has_client_template: !artifact.template_json.is_empty(),
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: whole.iter().map(|key| (*key).to_owned()).collect(),
                 ..Default::default()

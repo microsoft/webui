@@ -558,7 +558,7 @@ Object.defineProperty(globalThis, 'document', {
 
 Object.defineProperty(globalThis, 'window', {
   value: {
-    __webui: { templates: {} },
+    __webui: {},
     dispatchEvent(): boolean {
       return true;
     },
@@ -573,15 +573,15 @@ const { attr, attributeNameForProperty, getObservableNames, isAttributeProperty 
 function markHydrated(el: object): void {
   const target = el as Record<string, unknown>;
   target['isConnected'] = true;
-  target['$hydrated'] = true;
+  target['$h'] = true;
   target['$ready'] = true;
-  target['$root'] = {
-    meta: { h: '' },
-    targets: [],
-    conds: [],
-    repeats: [],
-    nodes: [],
-    container: null,
+  target['$r'] = {
+    c: null,
+    n: [],
+    t: [],
+    cd: [],
+    rp: [],
+    up: () => {},
   };
   (target['$ra'] as () => boolean)();
 }

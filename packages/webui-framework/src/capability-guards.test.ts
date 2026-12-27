@@ -104,10 +104,9 @@ function installBrowserMocks(
   };
 }
 
-test('bare startRuntime() fails immediately at startup when #webui-data declares Shadow or client-mounted styles', async () => {
+test('bare startRuntime() fails immediately at startup when AOT styles declare Shadow or client-mounted styles', async () => {
   const env = installBrowserMocks({
     state: {},
-    templates: { 'styled-card': { v: 8, h: '', sd: 1 } },
     componentStyles: {
       version: 1,
       strategy: 'link',
@@ -116,7 +115,13 @@ test('bare startRuntime() fails immediately at startup when #webui-data declares
     },
   });
   try {
-    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`);
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
+    `);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'styled-card': { sd: 1, r: { h: { h: '' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     assert.throws(
       () => (mod.startRuntime as () => void)(),
       /Pass \{ styles \} to startRuntime\(\) before mounting styled <styled-card>.*linkStyles/,
@@ -126,10 +131,9 @@ test('bare startRuntime() fails immediately at startup when #webui-data declares
   }
 });
 
-test('startRuntime({ styles: lightLinkStyles }) fails immediately when #webui-data contains Shadow DOM link styles', async () => {
+test('startRuntime({ styles: lightLinkStyles }) fails immediately when AOT component contains Shadow DOM link styles', async () => {
   const env = installBrowserMocks({
     state: {},
-    templates: { 'shadow-card': { v: 8, h: '<p></p>', sd: 1 } },
     componentStyles: {
       version: 1,
       strategy: 'link',
@@ -140,8 +144,12 @@ test('startRuntime({ styles: lightLinkStyles }) fails immediately when #webui-da
   try {
     const mod = await loadIsolated(`
       export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
       export { lightLinkStyles } from './styles/light-link.js';
     `);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'shadow-card': { sd: 1, r: { h: { h: '<p></p>' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     assert.throws(
       () => (mod.startRuntime as (o: unknown) => void)({ styles: mod.lightLinkStyles }),
       /linkStyles.*@microsoft\/webui-framework\/styles\/link\.js/,
@@ -154,7 +162,6 @@ test('startRuntime({ styles: lightLinkStyles }) fails immediately when #webui-da
 test('bare startRuntime() succeeds on Light DOM SSR-only Link/Style pages (0 B CSS runtime)', async () => {
   const env = installBrowserMocks({
     state: {},
-    templates: { 'ssr-island': { v: 8, h: '' } },
     componentStyles: {
       version: 1,
       strategy: 'link',
@@ -174,7 +181,7 @@ test('bare startRuntime() succeeds on server-routed MPA pages with scriptless ro
   const env = installBrowserMocks({
     state: {},
     chain: [{ component: 'route-shell' }],
-    templates: { 'route-shell': { v: 8, h: '<slot></slot>', th: 1 } },
+    staticHosts: ['route-shell'],
   });
   try {
     const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`);
@@ -250,11 +257,11 @@ function makeStreamedHostRange(tag: string) {
 test('scriptless th:1 streamed checkpoint defers before startRuntime() and succeeds when startRuntime({ staticHosts }) runs', async () => {
   const env = installBrowserMocks({
     state: {},
-    templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+    staticHosts: ['static-shell'],
   });
   try {
     (globalThis.window as unknown as { __webui: unknown }).__webui = {
-      templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
+      staticHosts: ['static-shell'],
     };
     const { start, end } = makeStreamedHostRange('static-shell');
     const mod = await loadIsolated(`
@@ -273,19 +280,17 @@ test('scriptless th:1 streamed checkpoint defers before startRuntime() and succe
 });
 
 test('scriptless th:1 streamed checkpoint fails once startRuntime() runs without staticHosts (before or after checkpoint)', async () => {
-  const envBefore = installBrowserMocks({
-    state: {},
-    templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
-  });
+  const envBefore = installBrowserMocks({ state: {} });
   try {
-    (globalThis.window as unknown as { __webui: unknown }).__webui = {
-      templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
-    };
     const { start, end } = makeStreamedHostRange('static-shell');
     const mod = await loadIsolated(`
       export { activateRootsBetween } from './streaming-deferred.js';
       export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
     `);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'static-shell': { th: 1, r: { h: { h: '<div></div>' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     // Checkpoint arrives before startRuntime() -> defers, then fails when bare startRuntime() runs.
     assert.doesNotThrow(() =>
       (mod.activateRootsBetween as (s: unknown, e: unknown, st: unknown) => void)(start, end, {}),
@@ -298,15 +303,16 @@ test('scriptless th:1 streamed checkpoint fails once startRuntime() runs without
     envBefore.restore();
   }
 
-  const envAfter = installBrowserMocks({
-    state: {},
-    templates: { 'static-shell': { v: 8, h: '<div></div>', th: 1 } },
-  });
+  const envAfter = installBrowserMocks({ state: {} });
   try {
     const mod = await loadIsolated(`
       export { activateRootsBetween } from './streaming-deferred.js';
       export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
     `);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'static-shell': { th: 1, r: { h: { h: '<div></div>' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     (mod.startRuntime as () => void)();
     const { start, end } = makeStreamedHostRange('static-shell');
     assert.throws(
@@ -366,7 +372,6 @@ test('applyBoundaryBootstrap fails on pending .style.css override under strategy
 test('startRuntime validates every resource kind in a mixed-strategy closure and accepts an array of installers', async () => {
   const mixedBootstrap = {
     state: {},
-    templates: { 'mixed-shell': { v: 8, h: '<p></p>', sd: 1 } },
     componentStyles: {
       version: 1,
       strategy: 'link',
@@ -382,8 +387,12 @@ test('startRuntime validates every resource kind in a mixed-strategy closure and
   try {
     const mod = await loadIsolated(`
       export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
       export { linkStyles } from './styles/link.js';
     `);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'mixed-shell': { sd: 1, r: { h: { h: '<p></p>' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     assert.throws(
       () => (mod.startRuntime as (o: unknown) => void)({ styles: mod.linkStyles }),
       /inlineStyles.*@microsoft\/webui-framework\/styles\/style\.js/,
@@ -396,9 +405,13 @@ test('startRuntime validates every resource kind in a mixed-strategy closure and
   try {
     const mod = await loadIsolated(`
       export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
       export { linkStyles } from './styles/link.js';
       export { inlineStyles } from './styles/style.js';
     `);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'mixed-shell': { sd: 1, r: { h: { h: '<p></p>' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     assert.doesNotThrow(() =>
       (mod.startRuntime as (o: unknown) => void)({ styles: [mod.linkStyles, mod.inlineStyles] }),
     );
@@ -411,7 +424,7 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   const docTarget = () => ({ nodeType: 9, head: { children: [] }, querySelectorAll: () => [] });
 
   // Missing inlineStyles for a dynamic .style.css override under linkStyles.
-  const styleEnv = installBrowserMocks({ state: {}, templates: {} });
+  const styleEnv = installBrowserMocks({ state: {} });
   try {
     const doc = docTarget();
     const mod = await loadIsolated(`
@@ -442,7 +455,7 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   }
 
   // Missing moduleStyles for a dynamic .module.css override under linkStyles.
-  const moduleEnv = installBrowserMocks({ state: {}, templates: {} });
+  const moduleEnv = installBrowserMocks({ state: {} });
   try {
     const doc = docTarget();
     const mod = await loadIsolated(`
@@ -472,7 +485,7 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   }
 
   // Missing Shadow linkStyles for a dynamic Shadow root under lightLinkStyles.
-  const shadowEnv = installBrowserMocks({ state: {}, templates: {} });
+  const shadowEnv = installBrowserMocks({ state: {} });
   try {
     const doc = docTarget();
     const mod = await loadIsolated(`
@@ -509,7 +522,6 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
   // Dev hint in requireComponentStyleRuntime names the actual closure resource kind.
   const hintEnv = installBrowserMocks({
     state: {},
-    templates: {},
     componentStyles: {
       version: 1,
       strategy: 'link',
@@ -544,7 +556,6 @@ test('dynamic mixed-strategy closures fail fast when a resource strategy engine 
 test('lightLinkStyles rejects dynamically registered Shadow template containing authored <link rel="stylesheet">', async () => {
   const shadowLinkEnv = installBrowserMocks({
     state: {},
-    templates: {},
   });
   try {
     const mod = await loadIsolated(`
@@ -577,7 +588,6 @@ test('inlineStyles and moduleStyles allow Shadow templates containing authored <
   for (const [fn, sub] of [['inlineStyles', 'style'], ['moduleStyles', 'module']] as const) {
     const env = installBrowserMocks({
       state: {},
-      templates: {},
     });
     try {
       const mod = await loadIsolated(`
@@ -603,7 +613,7 @@ test('inlineStyles and moduleStyles allow Shadow templates containing authored <
 
 test('composed [lightLinkStyles, inlineStyles/moduleStyles] allows Shadow authored <link>, matching standalone inlineStyles/moduleStyles', async () => {
   for (const [fn, sub] of [['inlineStyles', 'style'], ['moduleStyles', 'module']] as const) {
-    const env = installBrowserMocks({ state: {}, templates: {} });
+    const env = installBrowserMocks({ state: {} });
     try {
       const mod = await loadIsolated(`
         export { startRuntime } from './runtime.js';
@@ -627,12 +637,15 @@ test('composed [lightLinkStyles, inlineStyles/moduleStyles] allows Shadow author
 });
 
 test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an active SSR-only template, while ignoring dormant th:1 hosts without staticHosts', async () => {
-  const env = installBrowserMocks({
-    state: {},
-    templates: { 'ssr-island': { v: 8, h: '', se: 1 } },
-  });
+  const env = installBrowserMocks({ state: {} });
   try {
-    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
+    `, true, 4);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'ssr-island': { se: 1, r: { h: { h: '' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     assert.throws(
       () => (mod.startRuntime as () => void)(),
       /ssr-island.*FEATURE_HYDRATE.*RUNTIME_FEATURE_HYDRATE/,
@@ -642,24 +655,30 @@ test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an 
   }
 
   // Dormant HTML-only host (`th: 1`) without `staticHosts` is never activated and must not fail startup.
-  const dormantEnv = installBrowserMocks({
-    state: {},
-    templates: { 'dormant-banner': { v: 8, h: '', se: 1, th: 1 } },
-  });
+  const dormantEnv = installBrowserMocks({ state: {} });
   try {
-    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
+    `, true, 4);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'dormant-banner': { se: 1, th: 1, r: { h: { h: '' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     assert.doesNotThrow(() => (mod.startRuntime as () => void)());
   } finally {
     dormantEnv.restore();
   }
 
   // When `staticHosts` IS enabled, the `th: 1, se: 1` host is scheduled for activation and fails startup.
-  const activeStaticEnv = installBrowserMocks({
-    state: {},
-    templates: { 'active-banner': { v: 8, h: '', se: 1, th: 1 } },
-  });
+  const activeStaticEnv = installBrowserMocks({ state: {} });
   try {
-    const mod = await loadIsolated(`export { startRuntime } from './runtime.js';`, true, 4);
+    const mod = await loadIsolated(`
+      export { startRuntime } from './runtime.js';
+      export { registerAotTemplates } from './element.js';
+    `, true, 4);
+    (mod.registerAotTemplates as (t: unknown) => void)({
+      'active-banner': { se: 1, th: 1, r: { h: { h: '' }, m: 0, y: () => ({}), p: () => {} } },
+    });
     assert.throws(
       () => (mod.startRuntime as (o: unknown) => void)({ staticHosts: () => {} }),
       /active-banner.*FEATURE_HYDRATE.*RUNTIME_FEATURE_HYDRATE/,
@@ -669,24 +688,27 @@ test('startRuntime() fails loudly in dev when FEATURE_HYDRATE is disabled on an 
   }
 });
 
-test('TemplateElement fails loudly when hydrating SSR DOM or empty SSR-only host with FEATURE_HYDRATE disabled (dev and prod)', async () => {
+test('AotElement fails loudly when hydrating SSR DOM or empty SSR-only host with FEATURE_HYDRATE disabled (dev and prod)', async () => {
   for (const dev of [true, false]) {
-    for (const [tag, meta, firstChild, devPattern] of [
-      ['ssr-box', { v: 8, h: '<p></p>', l: [3, 1] }, { nodeType: 1 }, /ssr-box.*FEATURE_HYDRATE.*createRuntimeDefines/],
-      ['ssr-empty', { v: 8, h: '', se: 1, l: [1] }, null, /ssr-empty.*keepClientTemplates.*FEATURE_CLIENT_MOUNT/],
+    for (const [tag, spec, firstChild, devPattern] of [
+      ['ssr-box', { r: { h: { h: '<p></p>' }, m: 0, y: () => ({}), p: () => {} } }, { nodeType: 1 }, /ssr-box.*FEATURE_HYDRATE.*createRuntimeDefines/],
+      ['ssr-empty', { se: 1, r: { h: { h: '' }, m: 0, y: () => ({}), p: () => {} } }, null, /ssr-empty.*keepClientTemplates.*FEATURE_CLIENT_MOUNT/],
     ] as const) {
-      const env = installBrowserMocks({
-        state: {},
-        templates: { [tag]: meta },
-      });
+      const env = installBrowserMocks({ state: {} });
       try {
         const mod = await loadIsolated(
-          `export { TemplateElement } from './template-element.js'; export { startRuntime } from './runtime.js';`,
+          `export { AotElement as TemplateElement, registerAotTemplates } from './element.js'; export { startRuntime } from './runtime.js';`,
           dev,
           4,
         );
-        if (!dev || !('se' in meta)) {
+        (mod.registerAotTemplates as (t: unknown) => void)({ [tag]: spec });
+        if (!dev || !('se' in spec)) {
           (mod.startRuntime as () => void)();
+        } else {
+          assert.throws(
+            () => (mod.startRuntime as () => void)(),
+            /ssr-empty.*FEATURE_HYDRATE/,
+          );
         }
         const Ctor = mod.TemplateElement as new () => {
           localName: string;
@@ -702,15 +724,12 @@ test('TemplateElement fails loudly when hydrating SSR DOM or empty SSR-only host
         el.shadowRoot = null;
         el.ownerDocument = globalThis.document;
         el.isConnected = true;
-        if (dev && 'se' in meta) {
-          (globalThis.window as unknown as { __webui: unknown }).__webui = {
-            templates: { [tag]: meta },
-          };
+        if (!dev || !('se' in spec)) {
+          assert.throws(
+            () => el.connectedCallback(),
+            dev ? devPattern : /\[WebUI\] (Hydration disabled|Client mount unavailable)\./,
+          );
         }
-        assert.throws(
-          () => el.connectedCallback(),
-          dev ? devPattern : /\[WebUI\] Missing\./,
-        );
       } finally {
         env.restore();
       }

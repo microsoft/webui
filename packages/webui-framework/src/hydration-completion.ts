@@ -11,9 +11,9 @@
  * hanging on terminal lazy-script / template / streaming failures.
  */
 
-import { getTemplate, hasPendingTemplateDefinition } from './template-registry.js';
+import { aotRegistry, hasPendingDefinition } from './element/registry.js';
 import { isStreamingHydrationMode, STREAMED_HOST_ATTR } from './streaming-mode.js';
-import { TemplateElement } from './template-element.js';
+import { AotElement } from './element.js';
 import {
   inScope,
   installRenderCompletionRuntime,
@@ -35,8 +35,8 @@ import {
 
 declare const __WEBUI_DEV__: boolean;
 
-declare module './template-element.js' {
-  interface TemplateElement {
+declare module './element.js' {
+  interface AotElement {
     /**
      * Await this component's own upgrade and initial hydration or client mount.
      *
@@ -198,22 +198,6 @@ function findPendingLoadFailure(
           if (respectNestedBoundary) pendingTags = undefined;
         }
       }
-      if (loaders && pendingTags?.length && (target as HydratableElement).$deferredSSR) {
-        const packs = getTemplate(tag)?.lp;
-        if (packs) {
-          if (loaders.has('lazy:' + tag)) {
-            pendingTags = undefined;
-            sawManaged = true;
-          } else {
-            for (const region in packs) {
-              const body = getTemplate(region);
-              const entry = body?.f === region && body.o === tag ? loaders.get(region) : undefined;
-              if (entry) pendingTags = pendingTags.filter(t => !entry[0].includes(t));
-              if (!pendingTags.length) { sawManaged = true; break; }
-            }
-          }
-        }
-      }
       if (isCustomCandidate(target) && !registryFor(target).get(tag)) {
         const status = queryLazyScript(tag);
         if (status !== undefined) {
@@ -222,8 +206,8 @@ function findPendingLoadFailure(
         } else if (target === el) {
           (pendingTags ??= []).push(tag);
         } else {
-          const meta = getTemplate(tag);
-          if (meta && meta.th !== 1) (pendingTags ??= []).push(tag);
+          const spec = aotRegistry.get(tag);
+          if (spec && spec.th !== 1) (pendingTags ??= []).push(tag);
         }
       }
       if (failedBounds && pendingTags?.length) {
@@ -353,7 +337,7 @@ function storedOrMissingFailure(el: HydratableElement): { readonly e: unknown } 
     !el.$deferredSSR &&
     !el.$dm &&
     !el.$meta &&
-    !getTemplate(el.localName)
+    !aotRegistry.get(el.localName)
   ) {
     return { e: hydrationInvalidState(el, 'template metadata is unavailable') };
   }
@@ -367,7 +351,7 @@ function isAlreadyHydrated(element: HydratableElement): boolean {
   if ('$hydrated' in element) {
     return Boolean(
       (element.$hydrated && element.$ready && element.$mp === 2 && !element.$deferredSSR && !element.$dm) ||
-      (element.$deferredSSR && !streamed && getTemplate(tag)?.th === 1 && !element.$hw?.()),
+      (element.$deferredSSR && !streamed && aotRegistry.get(tag)?.th === 1 && !element.$hw?.()),
     );
   }
   if (!isCustomCandidate(element)) return true;
@@ -375,7 +359,7 @@ function isAlreadyHydrated(element: HydratableElement): boolean {
   const ctor = registryFor(element).get(tag);
   if (ctor) return isNativeDefined(element, ctor);
   const bridge = getBridge();
-  return getTemplate(tag)?.th === 1 && !hasPendingTemplateDefinition(tag) &&
+  return aotRegistry.get(tag)?.th === 1 && !hasPendingDefinition(tag) &&
     !(bridge?.__th && !bridge.templateHostExclusions?.has(tag));
 }
 
@@ -550,6 +534,7 @@ function wrapOps(base: RenderCompletionOps): RenderCompletionOps {
     },
     base[6],
     work => (work ? wrapRenderObserver(work) : idleWork),
+    base[8],
   ];
 }
 
@@ -693,8 +678,8 @@ export function installHydrationCompletionRuntime(): void {
   ensureHooks();
   if (!methodInstalled) {
     methodInstalled = true;
-    (TemplateElement.prototype as unknown as Record<string, unknown>).$whenHydrated = function <T>(
-      this: TemplateElement,
+    (AotElement.prototype as unknown as Record<string, unknown>).$whenHydrated = function <T>(
+      this: AotElement,
       callback?: () => T,
     ): Promise<Awaited<T> | undefined | void> {
       return whenHydrated(this, callback);

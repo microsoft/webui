@@ -74,6 +74,7 @@ impl TraversalScratch {
         protocol: &WebUIProtocol,
         index: &GraphIndex<'_>,
         root: &str,
+        allow_lazy: bool,
     ) -> Result<CollectedClosure, WebUIError> {
         self.begin();
         let Some(&root_id) = index.fragment_ids.get(root) else {
@@ -106,6 +107,7 @@ impl TraversalScratch {
                     fragment_name,
                     index,
                     &mut self.stack,
+                    allow_lazy,
                 )?;
             }
         }
@@ -134,7 +136,7 @@ impl TraversalScratch {
 }
 
 pub(super) fn has_template_payload(component: &webui_protocol::ComponentData) -> bool {
-    !component.template_json.is_empty() || !component.template.is_empty()
+    component.has_client_template || !component.template.is_empty()
 }
 
 fn enqueue_dependency(
@@ -142,11 +144,14 @@ fn enqueue_dependency(
     owner: &str,
     index: &GraphIndex<'_>,
     stack: &mut Vec<usize>,
+    allow_lazy: bool,
 ) -> Result<(), WebUIError> {
     let dependency = match fragment {
         Some(Fragment::Component(component)) => Some(component.fragment_id.as_str()),
         Some(Fragment::ForLoop(for_loop)) => Some(for_loop.fragment_id.as_str()),
-        Some(Fragment::IfCond(if_cond)) if if_cond.lazy => return Err(deferred_unsupported(owner)),
+        Some(Fragment::IfCond(if_cond)) if if_cond.lazy && !allow_lazy => {
+            return Err(deferred_unsupported(owner));
+        }
         Some(Fragment::IfCond(if_cond)) => Some(if_cond.fragment_id.as_str()),
         Some(Fragment::Attribute(attribute)) if !attribute.template.is_empty() => {
             Some(attribute.template.as_str())

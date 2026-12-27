@@ -289,12 +289,19 @@ test.describe('streaming priority hydration', () => {
     await page.waitForFunction(() => window.__hydrationCompleteFired);
 
     // The island is a separate entry point: its code must never be inside
-    // the critical bundle, or splitting it bought nothing.
+    // the critical bundle, or splitting it bought nothing. (The parent
+    // `<streaming-page>` AOT template legitimately references the `<weather-panel>`
+    // tag and `<script src="./weather-panel.js">`, so check for the island's own
+    // template/implementation markers.)
     const critical = await page.evaluate(async () => {
       const source = await (await fetch('./index.js')).text();
-      return { bytes: source.length, mentionsPanel: source.includes('weather-panel') };
+      return {
+        bytes: source.length,
+        hasIslandImpl: source.includes('data-testid="weather-panel"')
+          || source.includes('weather-skeleton'),
+      };
     });
-    expect(critical.mentionsPanel).toBe(false);
+    expect(critical.hasIslandImpl).toBe(false);
 
     // It is fetched because the boundary's own <script> reached the parser,
     // so it is requested after the critical entry rather than alongside it.

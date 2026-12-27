@@ -42,7 +42,7 @@ fn build_protocol(component_count: usize) -> Vec<u8> {
         protocol.components.insert(
             name,
             ComponentData {
-                template_json: r#"{"html":"<div>component</div>"}"#.to_string(),
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["title".to_string(), "items".to_string()],
                 ..Default::default()

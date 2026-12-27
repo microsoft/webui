@@ -1,9 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { mergeInventoryBits, registerTemplateData } from './template-registry.js';
 import { fail } from './fail.js';
-import { isPendingInline, styleCatalogBridge } from './element/style-catalog-contract.js';
+import { isPendingInline, queueCatalogStyles, styleCatalogBridge } from './element/style-catalog-contract.js';
 import { streamingHooks } from './streaming-hooks.js';
 import type { HydrationRange } from './streaming-dom.js';
 import {
@@ -15,22 +14,33 @@ import {
 declare const __WEBUI_DEV__: boolean;
 
 const SKIP_BOOTSTRAP_KEYS = new Set(
-  'templates,state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId,pendingDeferred'.split(','),
+  'state,stateRef,stateDelta,componentStyles,declarationId,enclosingSpanInstanceId,pendingDeferred'.split(','),
 );
 
 const isEmptyObj = (v: unknown): boolean => isPlainObject(v) && !Object.keys(v).length;
 
-/** Register template data and merge response-scoped checkpoint metadata. */
+function mergeInventoryBits(current = '', delta = ''): string {
+  let merged = '';
+  for (let i = 0; delta && (i < current.length || i < delta.length); i++) {
+    merged += (+('0x' + (current[i] || 0)) | +('0x' + (delta[i] || 0))).toString(16);
+  }
+  return delta ? merged : current;
+}
+
+/** Register component styles and merge response-scoped checkpoint metadata. */
 export function applyBoundaryBootstrap(
   bootstrap: BoundaryBootstrap | SpanCompletionPayload,
   range?: HydrationRange,
 ): void {
   const buildId = bootstrap.buildId;
   const expected = window.__webui?.buildId;
-  if (buildId !== undefined && (
-    typeof buildId !== 'string' || !buildId ||
-    (expected !== undefined && expected !== buildId)
-  )) {
+  const same = expected === undefined || expected === buildId || (
+    typeof buildId === 'string'
+    && ((expected.length === 23 && buildId.startsWith(expected))
+      || (buildId.length === 23 && expected.startsWith(buildId)))
+    && expected.startsWith('sha256:')
+  );
+  if (buildId !== undefined && (typeof buildId !== 'string' || !buildId || !same)) {
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'Resources use a different document build. Reload the document.'
@@ -59,26 +69,28 @@ export function applyBoundaryBootstrap(
         : 'styles',
     );
   }
-  registerTemplateData(
-    bootstrap.templates ?? {},
+  const hasStyles = !(
     !styleCatalogBridge
-      && isPlainObject(styles)
-      && styles.version === 1
-      && ['link', 'style', 'module'].includes(styles.strategy as string)
-      && isEmptyObj(styles.resources)
-      && isEmptyObj(styles.closures)
-      ? undefined
-      : styles,
+    && isPlainObject(styles)
+    && styles.version === 1
+    && ['link', 'style', 'module'].includes(styles.strategy as string)
+    && isEmptyObj(styles.resources)
+    && isEmptyObj(styles.closures)
   );
+  if (hasStyles) {
+    const reg = window.__webuiRegisterComponentStyles;
+    if (reg) void reg(styles);
+    else queueCatalogStyles(styles);
+  }
 
   const runtime = window.__webui ??= {};
   for (const key of Object.keys(bootstrap)) {
     if (SKIP_BOOTSTRAP_KEYS.has(key)) continue;
     const val = (bootstrap as Record<string, unknown>)[key];
     const cur = runtime[key];
-    if (key === 'inventory' || key === 'styleInventory') {
+    if (key === 'styleInventory') {
       runtime[key] = mergeInventoryBits(typeof cur === 'string' ? cur : '', (val as string) ?? '');
-    } else if (key === 'css' || key === 'styles') {
+    } else if (key === 'css' || key === 'styles' || key === 'staticHosts') {
       if (Array.isArray(val)) {
         const list = Array.isArray(cur) ? (cur as string[]) : (runtime[key] = []);
         for (const item of val) if (!list.includes(item)) list.push(item);

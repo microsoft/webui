@@ -22,7 +22,6 @@ import { resolve as resolveNative } from '@microsoft/webui/platform.js';
 import type { BuildOptions } from '@microsoft/webui/build.js';
 import type {
   BoundaryDescriptor,
-  ComponentTemplatesResponse,
   PreparedState,
   StreamStep,
 } from '@microsoft/webui';
@@ -85,7 +84,10 @@ test('retained public build bundles generated imports once and finishes the same
       class AppShell extends WebUIElement { @observable open = false; }
       AppShell.define('app-shell');
     `);
-    writeFileSync(join(directory, 'main.ts'), "import './.webui/lazy.webui.js'; import './app-shell.ts';");
+    writeFileSync(
+      join(directory, 'main.ts'),
+      "import { registerAotClient } from './.webui/aot/entry.client.mjs'; import './app-shell.ts'; registerAotClient();",
+    );
     const options = { appDir: directory, plugin: 'webui', modulesOut: join(directory, '.webui') };
     const prepared = prepareBuild(options);
     const generated = prepared.lazyScriptsModule;
@@ -164,15 +166,14 @@ test('generated lazy installer emits only selected behavior in deferred chunks t
     writeFileSync(join(directory, 'lazy-card.html'), '<p>Lazy</p>');
     writeFileSync(join(directory, 'lazy-card.ts'), 'globalThis.defaultLazyModule = true;');
     writeFileSync(join(directory, 'unrelated-card.ts'), 'globalThis.unrelatedModule = true;');
-    const generated = build({ appDir: directory, plugin: 'webui', modulesOut: directory }).lazyScriptsModule;
-    assert.ok(generated);
-    assert.doesNotMatch(generated.content, /lazy-regions\.webui/);
-    assert.equal('dependencies' in generated, false);
-    writeFileSync(join(directory, generated.fileName), generated.content);
-    const modulePath = JSON.stringify(join(directory, generated.fileName));
+    const prepared = prepareBuild({ appDir: directory, plugin: 'webui', modulesOut: directory });
+    assert.ok(prepared.jsClientFiles);
+    assert.ok(prepared.jsClientFiles['aot/lazy.client.mjs']);
+    prepared.writeModules();
+    const entryPath = JSON.stringify(join(directory, prepared.jsClientEntry!));
     const output = await bundle({
       stdin: {
-        contents: `import ${modulePath};`,
+        contents: `import { registerAotClient } from ${entryPath}; registerAotClient();`,
         // Resolve the installed public framework entry, with no source aliases.
         resolveDir: resolve(process.cwd(), '..', 'webui-delivery'),
       },
@@ -181,17 +182,18 @@ test('generated lazy installer emits only selected behavior in deferred chunks t
       metafile: true, minify: true, platform: 'browser',
       define: { __WEBUI_DEV__: 'false' },
     });
+    prepared.finish();
     const inputs = Object.values(output.metafile!.outputs).flatMap(file =>
       Object.entries(file.inputs).filter(([, contribution]) => contribution.bytesInOutput > 0)
         .map(([path]) => path.replaceAll('\\', '/')));
-    assert.equal(inputs.some(path => path.endsWith('/lazy-card.ts')), true);
+    assert.equal(inputs.some(path => path.endsWith('/aot/components/lazy-card.client.mjs')), true);
     assert.equal(inputs.some(path => path.endsWith('/unrelated-card.ts')), false);
-    assert.equal(inputs.some(path => path.endsWith('/lazy-entry.js')), true);
+    assert.equal(inputs.some(path => path.includes('/webui-framework/dist/')), true);
     assert.equal(inputs.some(path => path.includes('/webui-delivery/dist/')), false);
     const entry = Object.values(output.metafile!.outputs).find(file => file.entryPoint === '<stdin>');
     assert.ok(entry);
     assert.ok(entry.imports.some(edge => edge.kind === 'dynamic-import'));
-    assert.equal(Object.keys(entry.inputs).some(path => path.endsWith('/lazy-card.ts')), false,
+    assert.equal(Object.keys(entry.inputs).some(path => path.endsWith('/aot/components/lazy-card.client.mjs')), false,
       'registration must not evaluate deferred component behavior');
   } finally {
     rmSync(directory, { recursive: true, force: true });
@@ -1211,50 +1213,6 @@ describe('streamResponse', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
-
-  test('renderSharedTemplatesModule and RenderOptions.inventory omit cached templates on warm renders', () => {
-    const directory = mkdtempSync(join(tmpdir(), 'webui-warm-inventory-'));
-    try {
-      writeFileSync(
-        join(directory, 'index.html'),
-        '<html><head></head><body><warm-card></warm-card></body></html>',
-      );
-      writeFileSync(
-        join(directory, 'warm-card.html'),
-        '<article class="warm-card"><h2>{{heading}}</h2></article>',
-      );
-      writeFileSync(
-        join(directory, 'warm-card.ts'),
-        'import { WebUIElement, observable } from "@microsoft/webui-framework";\n' +
-          'export class WarmCard extends WebUIElement { @observable heading = ""; }\n' +
-          'WarmCard.define("warm-card");\n',
-      );
-
-      const compiled = build({ appDir: directory, plugin: 'webui' });
-      const protocol = new Protocol(compiled.protocol, { plugin: 'webui' });
-      const sharedMod = protocol.renderSharedTemplatesModule();
-      assert.match(sharedMod.fileName, /^templates\.[0-9a-f]{16}\.js$/);
-      assert.ok(sharedMod.content.includes('registerTemplateData('));
-      assert.ok(sharedMod.components.includes('warm-card'));
-      assert.equal(sharedMod.cookieValue, `${sharedMod.buildId}:${sharedMod.inventory}`);
-
-      const coldHtml = protocol.render({ heading: 'Hello' }).toString('utf8');
-      const warmHtml = protocol
-        .render({ heading: 'Hello' }, { inventory: sharedMod.cookieValue })
-        .toString('utf8');
-      assert.ok(coldHtml.includes('"warm-card":'), 'cold render embeds warm-card template');
-      assert.ok(!warmHtml.includes('"warm-card":{"h"'), 'warm render omits cached template');
-      assert.ok(warmHtml.length < coldHtml.length, 'warm render shrinks #webui-data');
-
-      // Stale buildId falls back cleanly to cold emission.
-      const staleHtml = protocol
-        .render({ heading: 'Hello' }, { inventory: 'stale-build-id:ffff' })
-        .toString('utf8');
-      assert.equal(staleHtml, coldHtml);
-    } finally {
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
 });
 
 describe('streamResponse over node:http', () => {
@@ -1397,7 +1355,7 @@ describe('lazy template packs', () => {
       assert.equal(brotliBytes, undefined, 'brotli sizes are measured only for a metafile');
       assert.deepEqual(scripts, []);
       assert.deepEqual(stylesheets, [], 'an unstyled region loads no stylesheets');
-      assert.match(result.lazyScriptsModule?.content ?? '', /registerGeneratedLazyScripts\(\{\n\}, \{\n\}\);/);
+      assert.match(result.lazyScriptsModule?.content ?? '', /_rls\(\{\n\}\);/);
       const pack = JSON.parse(content) as Record<string, unknown>;
       assert.equal(pack.type, 'webui-pack');
       assert.equal(pack.version, 1);
@@ -1408,9 +1366,7 @@ describe('lazy template packs', () => {
       const protocol = new Protocol(result.protocol, { plugin: 'webui' });
       const closed = protocol.render({ show: false, message: 'Hidden', items: [] }).toString('utf8');
       assert.ok(!closed.includes('Inline lazy body'));
-      // Pack paths stay relative; the browser resolves them against assetBase.
-      assert.ok(closed.includes(`"_webui/packs/${fileName}"`));
-      assert.ok(!closed.includes(`/static/_webui/packs/${fileName}`));
+      assert.ok(!closed.includes('"templates":'));
       assert.ok(closed.includes('"assetBase":"/static/"'));
       // Bundlers can read the base before the runtime starts.
       assert.ok(closed.includes('<meta name="webui-asset-base" content="&#x2F;static&#x2F;">'));
@@ -1467,20 +1423,21 @@ describe('lazy template packs', () => {
       assert.equal(result.lazyScriptsModule?.fileName, 'lazy.webui.js');
       assert.deepEqual(result.lazyScriptsModule?.declaration, {
         fileName: 'lazy.webui.d.ts',
-        content: "// Generated by WebUI. Do not edit.\nimport '@microsoft/webui-framework/lazy.js';\n",
+        content: '// Generated by WebUI. Do not edit.\nexport {};\n',
       });
       assert.equal(
         result.lazyScriptsModule?.content,
         [
           '// Generated by WebUI. Do not edit.',
-          "import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';",
+          "import { _rls } from '@microsoft/webui-framework/aot-runtime.js';",
           '',
-          'registerGeneratedLazyScripts({',
-          '  "app-shell::lazy:@0": ["settings-panel"],',
-          '  "app-shell::lazy:@1": ["theme-picker"],',
-          '}, {',
+          'const _s = {',
           '  "settings-panel": () => import("../settings-panel.ts"),',
           '  "theme-picker": () => import("../theme-picker.js"),',
+          '};',
+          '_rls({',
+          '  "app-shell::lazy:@0": [_s["settings-panel"]],',
+          '  "app-shell::lazy:@1": [_s["theme-picker"]],',
           '});',
           '',
         ].join('\n'),
@@ -1492,15 +1449,11 @@ describe('lazy template packs', () => {
       // The report lists the stylesheets each region loads, for precaching.
       assert.deepEqual(packs.get('app-shell::lazy:@0')?.stylesheets, ['settings-panel.css']);
       assert.deepEqual(packs.get('app-shell::lazy:@1')?.stylesheets, []);
-      // Link builds list a region's stylesheets beside its pack path, so the
-      // browser fetches them in parallel with the pack: the same paths.
+      // Closed lazy regions omit both body markup and stylesheet links during SSR.
       const html = new Protocol(result.protocol, { plugin: 'webui' })
         .render({ open: false })
         .toString('utf8');
-      assert.ok(
-        html.includes('"lc":{"app-shell::lazy:@0":["settings-panel.css"]}'),
-        html,
-      );
+      assert.ok(!html.includes('"templates":'), html);
       assert.ok(!html.includes('href="settings-panel.css"'), html);
       assert.ok(result.metafile);
       const metafile = JSON.parse(result.metafile) as Metafile & {
@@ -1561,30 +1514,6 @@ describe('lazy template packs', () => {
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
-  });
-});
-
-describe('renderComponentTemplates', () => {
-  test('returns valid response shape', () => {
-    const result = build({ appDir, entry: 'index2.html' });
-    const protocol = new Protocol(result.protocol);
-    const json = protocol.renderComponentTemplates(['my-card'], '');
-    const parsed: ComponentTemplatesResponse = JSON.parse(json);
-    assert.equal(typeof parsed.templates, 'object');
-    assert.equal(typeof parsed.componentStyles, 'object');
-    assert.equal(Object.hasOwn(parsed, 'templateFunctions'), false);
-    assert.equal(typeof parsed.inventory, 'string');
-  });
-
-  test('returns empty template maps for unknown component', () => {
-    const result = build({ appDir });
-    const protocol = new Protocol(result.protocol);
-    const json = protocol.renderComponentTemplates(['nonexistent-widget'], '');
-    const parsed: ComponentTemplatesResponse = JSON.parse(json);
-    assert.deepEqual(parsed.templates, {});
-    assert.equal(Object.hasOwn(parsed, 'templateFunctions'), false);
-    assert.deepEqual(parsed.componentStyles.resources, {});
-    assert.deepEqual(parsed.componentStyles.closures, {});
   });
 });
 

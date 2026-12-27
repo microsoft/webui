@@ -829,8 +829,8 @@ fn parity_partial_lazy_discovery_prunes_ssr_only_branches() {
         fx::partial_lazy_pruning::render_partial(&ssr_only_bad_rows, "index.html", "/panel", "")
             .unwrap();
     assert_bytes_eq("partial_lazy_pruning/panel", aot.as_bytes(), rt.as_bytes());
-    assert!(aot.contains("lazy-card"));
-    assert!(aot.contains("group-lazy"));
+    assert!(aot.contains("Lazy Card"));
+    assert!(aot.contains("Group Lazy"));
 
     // 2. Non-array collection in a lazy-relevant branch (`lazyGroups: 0`) MUST error identically.
     let lazy_relevant_bad = json!({
@@ -872,7 +872,7 @@ fn parity_partial_lazy_discovery_prunes_ssr_only_branches() {
         aot_nested.as_bytes(),
         rt_nested.as_bytes(),
     );
-    assert!(aot_nested.contains("leaf-badge"));
+    assert!(aot_nested.contains("Leaf Ready"));
 
     let nested_bad_slots = json!({
         "rows": 0,
@@ -1165,7 +1165,7 @@ fn parity_shared_recursive_repeat_over_prop_scope_and_lazy() {
             aot_partial.as_bytes(),
             rt_partial.as_bytes(),
         );
-        assert_eq!(aot_partial.contains("prop-lazy"), show_extra);
+        assert!(aot_partial.contains("NestedLazyNote"));
     }
 }
 

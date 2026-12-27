@@ -1670,7 +1670,6 @@ function _writeBootstrapJson(b) {
   if (b.chain.length > 0) f("chain", _jstr(b.chain));
   f("componentStyles", _sj(b.stylesJson));
   if (b.cssHrefs.length > 0) f("css", _jstr(b.cssHrefs));
-  f("inventory", _jstr(b.inv));
   if (b.nonce !== null) f("nonce", _jstr(b.nonce));
   if (b.stateRef !== null) {
     f("stateRef", "" + b.stateRef);
@@ -1679,33 +1678,21 @@ function _writeBootstrapJson(b) {
     f("state", _sj(b.stateJson));
   }
   if (b.styleSpecs.length > 0) f("styles", _jstr(b.styleSpecs));
-  if (b.templatesJson !== null) f("templates", b.templatesJson);
+  if (b.templatesJson !== null) f("staticHosts", b.templatesJson);
   if (b.virtualSeeds && b.virtualSeeds.length > 0) f("virtualSeeds", _jstr(b.virtualSeeds));
   return out + "}";
 }
-function _buildBootstrapTemplatesJson(tags, knownInv) {
-  let out = "{", wrote = false;
+function _buildBootstrapTemplatesJson(tags, _knownInv) {
+  let out = "[", wrote = false;
   for (let i = 0; i < tags.length; i++) {
     const tag = tags[i];
-    if (knownInv && knownInv.length > 0) {
-      const idx = _CIDX[tag];
-      if (idx !== undefined && _hasBit(knownInv, idx)) continue;
-    }
     const c = _COMP[tag];
-    if (c) {
-      if (!c.btj || c.inert) continue;
-      if (wrote) out += ",";
-      wrote = true;
-      out += _jstr(tag) + ":" + c.btj;
-    } else {
-      const cf = _CFRAG[tag];
-      if (!cf || !cf.btj) continue;
-      if (wrote) out += ",";
-      wrote = true;
-      out += _jstr(tag) + ":" + cf.btj;
-    }
+    if (!c || !c.th || c.inert) continue;
+    if (wrote) out += ",";
+    wrote = true;
+    out += _jstr(tag);
   }
-  return wrote ? out + "}" : null;
+  return wrote ? out + "]" : null;
 }
 "#,
     );
@@ -1783,13 +1770,13 @@ function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
         if (sel && r.f) {
           const cb = reqPath !== null ? _computeBase(reqPath, best.m.consumed) : q.base;
           const comp = _COMP[r.f];
-          stack.push({ id: r.f, inv: !!(comp && (comp.tj || comp.lt)), base: cb });
+          stack.push({ id: r.f, inv: !!(comp && (comp.ht || comp.lt)), base: cb });
           // Collect pending/error boundary components for the route subtree
           const rs = [r];
           while (rs.length > 0) {
             const nr = rs.pop();
-            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.tj || c.lt)), base: cb }); }
-            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.tj || c.lt)), base: cb }); }
+            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.ht || c.lt)), base: cb }); }
+            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.ht || c.lt)), base: cb }); }
             for (let j = 0; j < nr.ch.length; j++) rs.push(nr.ch[j]);
           }
           if (r.ch.length > 0 && reqPath !== null) {
@@ -1799,9 +1786,9 @@ function _collectReachable(entryId, reqPath, activeLazy, rootInv) {
               if (cm === null || !cm.r.f) break;
               const nb = cm.m.consumed > 0 ? _computeBase(reqPath, cm.m.consumed) : cbase;
               const c = _COMP[cm.r.f];
-              stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });
-              if (cm.r.pe) { const pc = _COMP[cm.r.pe]; stack.push({ id: cm.r.pe, inv: !!(pc && (pc.tj || pc.lt)), base: nb }); }
-              if (cm.r.er) { const ec = _COMP[cm.r.er]; stack.push({ id: cm.r.er, inv: !!(ec && (ec.tj || ec.lt)), base: nb }); }
+              stack.push({ id: cm.r.f, inv: !!(c && (c.ht || c.lt)), base: nb });
+              if (cm.r.pe) { const pc = _COMP[cm.r.pe]; stack.push({ id: cm.r.pe, inv: !!(pc && (pc.ht || pc.lt)), base: nb }); }
+              if (cm.r.er) { const ec = _COMP[cm.r.er]; stack.push({ id: cm.r.er, inv: !!(ec && (ec.ht || ec.lt)), base: nb }); }
               cur = cm.r.ch; cbase = nb;
             }
           }
@@ -1895,12 +1882,12 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
           chain.push({ comp: r.f, p: r.p, params: best.m.params, ex: r.ex, aq: r.aq, ka: r.ka, ct: r.ct, inv: r.inv, pe: r.pe, er: r.er });
           const cb = _computeBase(reqPath, best.m.consumed);
           const comp = _COMP[r.f];
-          stack.push({ id: r.f, inv: !!(comp && (comp.tj || comp.lt)), base: cb });
+          stack.push({ id: r.f, inv: !!(comp && (comp.ht || comp.lt)), base: cb });
           const rs = [r];
           while (rs.length > 0) {
             const nr = rs.pop();
-            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.tj || c.lt)), base: cb }); }
-            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.tj || c.lt)), base: cb }); }
+            if (nr.pe) { const c = _COMP[nr.pe]; stack.push({ id: nr.pe, inv: !!(c && (c.ht || c.lt)), base: cb }); }
+            if (nr.er) { const c = _COMP[nr.er]; stack.push({ id: nr.er, inv: !!(c && (c.ht || c.lt)), base: cb }); }
             for (let j = 0; j < nr.ch.length; j++) rs.push(nr.ch[j]);
           }
           let cur = r.ch, cbase = cb;
@@ -1910,7 +1897,7 @@ function _collectInvAndChain(entryId, reqPath, activeLazy) {
             const nb = cm.m.consumed > 0 ? _computeBase(reqPath, cm.m.consumed) : cbase;
             chain.push({ comp: cm.r.f, p: cm.r.p, params: cm.m.params, ex: cm.r.ex, aq: cm.r.aq, ka: cm.r.ka, ct: cm.r.ct, inv: cm.r.inv, pe: cm.r.pe, er: cm.r.er });
             const c = _COMP[cm.r.f];
-            stack.push({ id: cm.r.f, inv: !!(c && (c.tj || c.lt)), base: nb });
+            stack.push({ id: cm.r.f, inv: !!(c && (c.ht || c.lt)), base: nb });
             cur = cm.r.ch; cbase = nb;
           }
         }

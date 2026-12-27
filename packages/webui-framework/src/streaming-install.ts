@@ -10,7 +10,6 @@ import {
   sortInitialUpgradedQueue,
 } from './streaming-coordinator.js';
 import { isStreamingHydrationMode } from './streaming-mode.js';
-import { installTemplateRegistry } from './template-registry.js';
 import { setImportMapJson } from './trusted-types-policy.js';
 
 const SENTINEL_TAG = 'webui-hydrate';
@@ -71,7 +70,6 @@ function watchNonDpuPatches(): void {
 export function installStreamingCoordinator(): void {
   if (installed || !isStreamingHydrationMode()) return;
   installed = true;
-  installTemplateRegistry();
   beginStreamingGate();
 
   if (
@@ -87,8 +85,14 @@ export function installStreamingCoordinator(): void {
     sortInitialUpgradedQueue();
   }
   installStreamingTruncationGuard();
+  if (typeof window < 'u') {
+    const b = (window.__webui ??= {}) as { __si?: number; __sr?: () => void };
+    b.__si = 1;
+    b.__sr?.();
+  }
 }
 
 export function resetStreamingInstallForTests(): void {
   installed = false;
+  if (typeof window < 'u') delete (window.__webui as { __si?: number } | undefined)?.__si;
 }

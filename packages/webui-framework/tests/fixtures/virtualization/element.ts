@@ -1,27 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import '@microsoft/webui-framework/virtual/fixed.js';
-import '@microsoft/webui-framework/virtual/measured.js';
-import '@microsoft/webui-framework/virtual/grid.js';
-import '@microsoft/webui-framework/virtual/rail.js';
+import '@microsoft/webui-framework/virtual.js';
 import '@microsoft/webui-framework/lazy-hydration.js';
-import { registerGridStrategy, registerRailEngine } from '@microsoft/webui-framework/virtual/fixed.js';
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 import { WebUIElement, observable } from '@microsoft/webui-framework';
-import type { VirtualFocusRecoveredDetail, VirtualRangeDetail } from '@microsoft/webui-framework/virtual/fixed.js';
+import type { VirtualFocusRecoveredDetail, VirtualRangeDetail } from '@microsoft/webui-framework/virtual.js';
 
-(window as unknown as {
-  __clearGridStrategy?: () => void;
-  __clearRailEngine?: () => void;
-}).__clearGridStrategy = () => registerGridStrategy(undefined);
-(window as unknown as {
-  __clearGridStrategy?: () => void;
-  __clearRailEngine?: () => void;
-}).__clearRailEngine = () => registerRailEngine(undefined);
-
-startRuntime({ styles: linkStyles });
+startRuntime({ styles: linkStyles, renderCompletion });
 
 export class TestVirtualFixed extends WebUIElement {
   @observable fixedItems: Array<{ id: string; idx: number; label: string }> = [];
@@ -31,7 +19,7 @@ export class TestVirtualFixed extends WebUIElement {
   override connectedCallback(): void {
     super.connectedCallback();
     this.addEventListener('virtualfocusrecovered', (e) => {
-      this.recoveredEvents.push(e.detail);
+      this.recoveredEvents.push((e as CustomEvent<VirtualFocusRecoveredDetail>).detail);
     });
   }
 
@@ -236,7 +224,7 @@ export class TestVirtualTree extends WebUIElement {
   override connectedCallback(): void {
     super.connectedCallback();
     this.addEventListener('virtualfocusrecovered', (e) => {
-      this.recoveredEvents.push(e.detail);
+      this.recoveredEvents.push((e as CustomEvent<VirtualFocusRecoveredDetail>).detail);
     });
   }
 

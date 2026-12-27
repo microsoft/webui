@@ -2,8 +2,8 @@
   <button class="button primary settings-trigger"
     w-ref="{triggerElement}" aria-busy="{{settingsLoading}}"
     @click="{onTrigger()}"
-    @pointerenter="{$prefetch('settingsReady')}"
-    @focus="{$prefetch('settingsReady')}">
+    @pointerenter="{prefetch()}"
+    @focus="{prefetch()}">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6" /></svg>
     <if condition="settingsLoading">Cancel settings load</if>
     <if condition="!settingsLoading">View settings</if>

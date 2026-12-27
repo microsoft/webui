@@ -158,10 +158,6 @@ void main() {
         ),
         throwsStateError,
       );
-      expect(
-        () => renderer.renderComponentTemplatesBytes(<String>['greeting-card']),
-        throwsStateError,
-      );
       expect(renderer.openStream, throwsStateError);
       expect(
         () => renderer.streamBytes(
@@ -377,10 +373,6 @@ void main() {
           requestPath: '/about',
           inventoryHex: '00\x00ff',
         ),
-        throwsArgumentError,
-      );
-      expect(
-        () => renderer.renderComponentTemplatesBytes(<String>['bad\x00tag']),
         throwsArgumentError,
       );
 
@@ -621,7 +613,7 @@ void main() {
       expect(partialJson, isNot(contains(r'$webui')));
     });
 
-    test('reads CSS tokens, partial route JSON, component templates, and >128 KiB payloads', () {
+    test('reads CSS tokens, partial route JSON, and >128 KiB payloads', () {
       final tokens = renderer.readTokens();
       expect(
         tokens,
@@ -638,15 +630,13 @@ void main() {
         }),
         requestPath: '/about',
       );
-      final partialMap =
-          jsonDecode(utf8.decode(partialBytes)) as Map<String, Object?>;
-      expect(partialMap, isNotEmpty);
-      expect(utf8.decode(partialBytes), contains('about-route'));
-
-      final templatesBytes = renderer.renderComponentTemplatesBytes(<String>[
-        'greeting-card',
-      ]);
-      expect(utf8.decode(templatesBytes), contains('greeting-card'));
+      final partialText = utf8.decode(partialBytes);
+      final partialMap = jsonDecode(partialText) as Map<String, Object?>;
+      expect(partialMap['path'], '/about');
+      expect(partialMap['state'], isA<Map<String, Object?>>());
+      expect(partialMap['componentStyles'], isA<Map<String, Object?>>());
+      expect(partialMap.containsKey('templates'), isFalse);
+      expect(partialText, contains('about-page'));
 
       final largeMessage = 'L' * (140 * 1024);
       final largeHtml = renderer.renderHtml(

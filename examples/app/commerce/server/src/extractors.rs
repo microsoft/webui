@@ -84,7 +84,8 @@ impl FromRequest for RequestContext {
             wants_json: wants_json(req),
             inventory_hex: req
                 .headers()
-                .get("x-webui-inventory")
+                .get("x-webui-style-inventory")
+                .or_else(|| req.headers().get("x-webui-inventory"))
                 .and_then(|value| value.to_str().ok())
                 .map_or_else(String::new, ToString::to_string),
             cart_read: cart::read_cart(req),

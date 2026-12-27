@@ -21,13 +21,20 @@ export {
   supportsConstructableStylesheets,
 } from './sheet-adopt.js';
 import {
+  finishRenderWork,
+  MOUNT_WORK,
+  queueRenderWork,
+  renderWork,
+} from '../render-completion-contract.js';
+import type { AotHost, AotListener, AotView } from './aot-types.js';
+import {
+  getTemplateStylesheets,
   isAsciiWhitespace,
   isStylesheetRelation,
   matchesAsciiLower,
   templateHasMarkup,
   templateHtmlMayContainLink,
   templateHtmlMayContainStyles,
-  getTemplateStylesheets,
   type TemplateStylesheetDescriptor,
 } from '../template-content.js';
 import type { TemplateBlockMeta, TemplateMeta } from '../template-types.js';
@@ -460,6 +467,52 @@ export function templateMayContainAuthorStyles(meta: TemplateMeta): boolean {
 /** Return whether a template can create a stylesheet link after bindings run. */
 export function templateMayContainLinkStyles(meta: TemplateBlockMeta): boolean {
   return getTemplateLinkStyleState(meta) !== NO_LINK_STYLE_STATE;
+}
+
+/** AOT adapter for `installTemplateLinkStyles` — collects view listener targets and wires render-work hooks. */
+export function installAotTemplateLinkStyles(
+  host: HTMLElement & AotHost,
+  meta: TemplateMeta,
+  staging: DocumentFragment | Element,
+  view: AotView,
+  hasHydratedCb: boolean,
+  onCommit: () => void,
+): boolean {
+  let targets = view.t;
+  const ls = view.ls;
+  if (ls) {
+    if (Array.isArray(ls)) {
+      let extra: Node[] | undefined;
+      for (let i = 0; i < ls.length; i++) {
+        const l: AotListener | undefined = ls[i];
+        if (l && l.t !== host) (extra ??= []).push(l.t as Node);
+      }
+      if (extra) targets = [...targets, ...extra];
+    } else if (ls.t !== host) {
+      targets = [...targets, ls.t as Node];
+    }
+  }
+  const state = host as unknown as { $r?: AotView | null; $h?: boolean };
+  return installTemplateLinkStyles(host, meta, host.shadowRoot, staging, targets, [
+    () => { queueRenderWork(host, MOUNT_WORK); },
+    () => { finishRenderWork(host, MOUNT_WORK); },
+    (append) => {
+      const prev = renderWork?.n(host);
+      try {
+        host.$b(append);
+      } catch (error) {
+        renderWork?.x(host, error);
+        finishRenderWork(host, MOUNT_WORK);
+        throw error;
+      } finally {
+        renderWork?.l(host, prev);
+      }
+    },
+    (error) => { renderWork?.x(host, error); },
+    hasHydratedCb,
+    () => { if (state.$r === view && state.$h) view.up(host, view, void 0, void 0, false, true); },
+    onCommit,
+  ]);
 }
 
 /**

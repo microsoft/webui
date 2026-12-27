@@ -18,6 +18,13 @@ import { runWebUIClientBuild } from "../../build-client.mjs";
 import { fileURLToPath } from "node:url";
 
 await runWebUIClientBuild({
+  prepare: {
+    plugin: "webui",
+    dom: "light",
+    css: "link",
+    theme: "@microsoft/webui-examples-theme",
+    minify: true,
+  },
   entries: {
     streaming: fileURLToPath(new URL("src/streaming.ts", import.meta.url)),
     app: fileURLToPath(new URL("src/app.ts", import.meta.url)),

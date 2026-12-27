@@ -33,7 +33,7 @@ import type { RouterConfig, NavigationEvent } from './types.js';
 import { ResourceRequest, resourceHeaders, validateTimeout, DEFAULT_TIMEOUT_MS } from './request.js';
 import { jsonTransport } from './transport.js';
 import { readStreamingPartial } from './streaming.js';
-import { acceptInventory, acceptStyleInventory, clearInventory, inventoryEpoch } from './inventory.js';
+import { acceptStyleInventory, inventoryEpoch } from './inventory.js';
 import { loadRuntimeBootstrap } from './runtime-bootstrap.js';
 import type { NavigationTarget } from './navigation-path.js';
 import {
@@ -59,9 +59,8 @@ import type {
   RawPreloadedPartial,
 } from './prepared-preload.js';
 import {
-  fetchComponentTemplates,
-  notifyTemplatesRegistered,
-  registerInitialTemplatesAndStyles,
+  notifyStaticHostsRegistered,
+  registerInitialResources,
   waitForTemplateReadiness,
 } from './templates.js';
 import type { StreamingContext } from './streaming.js';
@@ -83,10 +82,6 @@ import {
 export { parseQuery, filterQuery, WebUIRouteElement };
 
 const SSR_PRELOAD_SELECTOR = 'link[data-webui-ssr-preload]';
-
-type RouterRuntimeGlobal = WebUIRuntimeGlobal & {
-  templates?: Record<string, unknown>;
-};
 
 interface PartialReadResult {
   readonly data: StreamingPartialResponse | null;
@@ -127,7 +122,6 @@ export class WebUIRouter {
   private pending: PendingState | null = null;
   private pendingTimer: ReturnType<typeof setTimeout> | null = null;
   private excludePaths: string[] = [];
-  private loadPromises = new Map<string, Promise<void>>();
   private ssrPreloadsCleared = false;
   private documentNavigationUrl: string | null = null;
   /** True when the host grants `NavigateEvent.intercept()`; see fallback-navigation.ts. */
@@ -237,24 +231,23 @@ export class WebUIRouter {
     // Normalize window.__webui — ensure it exists with sensible defaults.
     // Serves as the single source of truth for SSR metadata.
     if (!window.__webui) window.__webui = {};
-    const meta = window.__webui as RouterRuntimeGlobal;
+    const meta = window.__webui;
     // Ensure sub-fields exist
-    if (!meta.inventory) meta.inventory = '';
     if (!meta.nonce) meta.nonce = '';
     if (!meta.css) meta.css = [];
     if (
       (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) &&
       !(meta as { __th?: number }).__th &&
       Array.isArray(meta.chain) &&
-      meta.templates
+      Array.isArray(meta.staticHosts) &&
+      meta.staticHosts.length > 0
     ) {
-      const tmpl = meta.templates as Record<string, { th?: number } | undefined>;
-      const excl = (meta as { templateHostExclusions?: Set<string> }).templateHostExclusions;
+      const excl = meta.templateHostExclusions;
       for (const entry of meta.chain as Array<{ component?: string }>) {
         const tag = entry?.component;
         if (
           tag &&
-          tmpl[tag]?.th &&
+          meta.staticHosts.includes(tag) &&
           !this.loaders[tag] &&
           !excl?.has(tag) &&
           (typeof customElements > 'u' || !customElements.get(tag))
@@ -266,7 +259,6 @@ export class WebUIRouter {
       }
     }
     if (!meta.styles) meta.styles = [];
-    if (!meta.templates) meta.templates = {};
     if (!meta.templateHostExclusions) meta.templateHostExclusions = new Set();
     const loaderTags = Object.keys(this.loaders);
     for (let i = 0; i < loaderTags.length; i++) {
@@ -336,7 +328,10 @@ export class WebUIRouter {
           hasCache: (p) => cache.has(p) || this.preparedPreload?.has(p) === true,
           storeCache: (p, d, pre, streaming) =>
             cache.store(p, d, pre, streaming),
-          fetchPartial: (p, s, spec, onResp, onMeta) => this.fetchPartial(p, s, spec, onResp, onMeta),
+          fetchPartial: (p, s, spec, onResp, onMeta) => {
+            if (this.config.aotRoutes) void this.config.aotRoutes(p).catch(() => {});
+            return this.fetchPartial(p, s, spec, onResp, onMeta);
+          },
       }));
     }
 
@@ -393,102 +388,14 @@ export class WebUIRouter {
     this.navCache?.invalidate(path);
   }
 
-  /**
-   * Ensure one or more components' templates + CSS are loaded before use.
-   * Batch-fetches missing templates from `/_webui/templates` in a single request.
-   */
-  async ensureLoaded(...tags: string[]): Promise<void> {
-    if (tags.length === 0) return;
-    const registry = (window.__webui as RouterRuntimeGlobal | undefined)?.templates;
-    const retained = new Array<unknown>(tags.length);
-    const missing: string[] = [];
-    for (let i = 0; i < tags.length; i++) {
-      const tag = tags[i];
-      retained[i] = registry?.[tag] ?? window.__webuiRetainTemplate?.(tag);
-      if (!retained[i] && !this.loadPromises.has(tag)) {
-        missing.push(tag);
-      }
-    }
-
-    const promises: Promise<void>[] = [];
-
-    if (missing.length > 0) {
-      const epoch = inventoryEpoch();
-      const inv = window.__webui!.inventory!;
-      const endpoint = this.config.templateEndpoint ?? '/_webui/templates';
-      const fetchPromise = fetchComponentTemplates(
-        missing,
-        inv,
-        endpoint,
-        window.__webui!.nonce!,
-        (inv, styles) => this.updateInventory(inv, epoch, styles),
-      ).finally(() => {
-        for (const tag of missing) {
-          if (this.loadPromises.get(tag) === fetchPromise) this.loadPromises.delete(tag);
-        }
-      });
-      for (const tag of missing) this.loadPromises.set(tag, fetchPromise);
-      promises.push(fetchPromise);
-    }
-
-    for (const tag of tags) {
-      const existing = this.loadPromises.get(tag);
-      if (existing) promises.push(existing);
-    }
-
-    if (promises.length > 0) await Promise.all(promises);
-    const current = (window.__webui as RouterRuntimeGlobal).templates ??= {};
-    for (let i = 0; i < tags.length; i++) {
-      const tag = tags[i];
-      // The operation, not its registry object, owns resident entries across awaits.
-      const template = current[tag] ?? retained[i] ?? window.__webuiRetainTemplate?.(tag);
-      if (!template) {
-        // FAST owns its declarative templates in the document, not this registry.
-        if (!document.querySelector(`f-template[name="${tag}"]`)) {
-          throw new Error(`[Router] Template <${tag}> is missing after loading. Check the component template endpoint and matching build.`);
-        }
-        continue;
-      }
-      current[tag] = template;
-    }
-  }
-
-  /** Garbage-collect all cached templates to free memory. */
+  /** Garbage-collect cached navigation responses to free memory. */
   gc(): void {
-    const collect = window.__webuiCollectTemplates;
-    if (collect) {
-      const keep: string[] = [];
-      for (const entry of this.activeChain) {
-        if (entry.pendingComponent) keep.push(entry.pendingComponent);
-        if (entry.errorComponent) keep.push(entry.errorComponent);
-      }
-      collect(keep);
-      this.navCache?.clear();
-      return;
-    }
-    const runtime = window.__webui as RouterRuntimeGlobal | undefined;
-    const registry = runtime?.templates;
-    if (registry) {
-      for (const template of Object.values(registry)) {
-        if (template && typeof template === 'object') {
-          throw new Error(
-            '[Router] Template collection requires an ownership-aware cache adapter. ' +
-            "Import your renderer's template-cache entry before component definitions.",
-          );
-        }
-      }
-      for (const tag of Object.keys(registry)) {
-        delete registry[tag];
-      }
-    }
-    clearInventory();
     this.navCache?.clear();
   }
 
   /** Tear down. */
   destroy(): void {
     this.loaderPromises.clear();
-    this.loadPromises.clear();
     this.loaders = {};
     this.activeChain = [];
     for (const fn of this.cleanupFns) fn();
@@ -605,7 +512,7 @@ export class WebUIRouter {
         // SSR state was consumed by framework $applySSRState() during
         // DOMContentLoaded — free it (or arm _rb) even if a soft navigation
         // superseded startup before loaders settled.
-        const rt = window.__webui as (RouterRuntimeGlobal & { _sl?: number; _rb?: () => void }) | undefined;
+        const rt = window.__webui as (WebUIRuntimeGlobal & { _sl?: number; _rb?: () => void }) | undefined;
         if (rt) {
           if (rt._sl) rt._rb = () => { if (!rt._sl) delete rt.state; };
           else delete rt.state;
@@ -812,7 +719,7 @@ export class WebUIRouter {
     const epoch = inventoryEpoch();
     const raw = await this.preparedPreload?.take(
       requestPath,
-      window.__webui!.inventory!,
+      window.__webui?.styleInventory ?? '',
       signal,
     );
     if (!raw) return null;
@@ -957,7 +864,7 @@ export class WebUIRouter {
         if (requestController) self.releasePartialRequest(requestController);
       },
       setDeferredGeneration(g) { self.deferredGeneration = g; },
-      updateInventory(inv, styles) { self.updateInventory(inv, epoch, styles); },
+      updateInventory(styles) { self.updateInventory(styles, epoch); },
       settleCacheStream(path, data, completed, accounted) {
         self.navCache?.settleStream(
           path, data, completed && !requestController?.signal.aborted, accounted,
@@ -981,9 +888,8 @@ export class WebUIRouter {
     return buildNavigationTarget(new URL(window.location.href), this.basePath);
   }
 
-  private updateInventory(serverInventory: string, epoch = inventoryEpoch(), styles?: string): void {
-    acceptInventory(serverInventory, epoch);
-    if (styles !== undefined) acceptStyleInventory(styles, epoch);
+  private updateInventory(styleInventory: string, epoch = inventoryEpoch()): void {
+    acceptStyleInventory(styleInventory, epoch);
   }
 
   private navigateDocument(requestPath: string): void {
@@ -1001,11 +907,11 @@ export class WebUIRouter {
     if (transitions) this.cleanupFns.push(transitions.install());
   }
 
-  private startInitialNavigation(meta: RouterRuntimeGlobal): void {
+  private startInitialNavigation(meta: WebUIRuntimeGlobal): void {
     if (meta.componentStyles) {
-      registerInitialTemplatesAndStyles(meta.templates ?? {}, meta.componentStyles);
+      registerInitialResources(meta.staticHosts, meta.componentStyles);
     } else {
-      notifyTemplatesRegistered(meta.templates);
+      notifyStaticHostsRegistered(meta.staticHosts);
     }
     if (meta.documentLinkRoot && window.__webuiDocumentLinks) {
       this.routeLinks = new RouteLinks(window.__webuiDocumentLinks(document), meta.documentLinkRoot, !this.isInitialNavigation);
@@ -1093,7 +999,7 @@ export class WebUIRouter {
   // ── Commit ─────────────────────────────────────────────────────
 
   private async commitWithData(
-    partialData: PartialResponse & { inventory?: string },
+    partialData: PartialResponse,
     requestPath: string,
     query: Record<string, string>,
     navigationGeneration: number,
@@ -1170,7 +1076,7 @@ export class WebUIRouter {
       // Release initial SSR bootstrap state and active leases once a route
       // swap actually commits (true query-only updates keep the active chain intact).
       if (!isQueryOnlyChange || this.activeChain.length !== newChain.length) {
-        const rt = window.__webui as (RouterRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
+        const rt = window.__webui as (WebUIRuntimeGlobal & { _sc?: () => void; _sl?: number; _rb?: () => void }) | undefined;
         if (rt) {
           rt._sc?.();
           delete rt._sc;

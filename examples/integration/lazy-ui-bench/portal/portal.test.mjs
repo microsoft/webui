@@ -181,7 +181,7 @@ test('writeApp, writeMain, benchConfig, regionsOf, and uiEntries produce consist
 
     writeMain(dir, variant, config);
     const main = readFileSync(join(dir, 'main.ts'), 'utf8');
-    assert.equal(main.includes("import './.webui/lazy.webui.js';"), variant === 'lazy');
+    assert.ok(main.includes("import { registerAotClient } from './.webui/aot/entry.client.mjs';"));
     for (const tag of DEFERRED) {
       assert.equal(main.includes(`import './${tag}.js';`), variant === 'eager');
     }

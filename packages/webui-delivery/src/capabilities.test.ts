@@ -25,7 +25,7 @@ interface PartialRouter {
 }
 
 test('selected action and preload listeners are ready before start returns', t => {
-  window.__webui = { inventory: '', nonce: '' };
+  window.__webui = { nonce: '' };
   const listeners = new Map<string, EventListenerOrEventListenerObject>();
   t.mock.method(document, 'addEventListener', (type: string, listener: EventListenerOrEventListenerObject) => {
     listeners.set(type, listener);
@@ -57,7 +57,7 @@ test('a declared preload policy can be disposed after adoption without retaining
   t.mock.method(document, 'removeEventListener', () => { count--; });
   const policy = routePreload();
   const dispose = policy.install({
-    basePath: '', excludePaths: [], currentRequestPath: '/', inventory: '',
+    basePath: '', excludePaths: [], currentRequestPath: '/',
     hasCache: () => false, storeCache() {}, fetchPartial: async () => null,
   });
   assert.equal(count, 2);
@@ -67,11 +67,11 @@ test('a declared preload policy can be disposed after adoption without retaining
 });
 
 test('lean routing requests JSON without opting into streaming negotiation', async t => {
-  window.__webui = Object.assign({ inventory: '', nonce: '' }, { templates: {} });
+  window.__webui = { nonce: '' };
   let accept = '';
   t.mock.method(globalThis, 'fetch', async (_input: unknown, options?: RequestInit) => {
     accept = new Headers(options?.headers).get('accept') ?? '';
-    return Response.json({ chain: [], templates: {}, path: '/json' });
+    return Response.json({ chain: [], path: '/json' });
   });
   const router = new WebUIRouter();
   const data = await (router as unknown as PartialRouter).fetchPartial('/json');
@@ -81,11 +81,11 @@ test('lean routing requests JSON without opting into streaming negotiation', asy
 });
 
 test('selecting NDJSON readies the partial decoder without changing commit ownership', async t => {
-  window.__webui = Object.assign({ inventory: '', nonce: '' }, { templates: {} });
+  window.__webui = { nonce: '' };
   let accept = '';
   t.mock.method(globalThis, 'fetch', async (_input: unknown, options?: RequestInit) => {
     accept = new Headers(options?.headers).get('accept') ?? '';
-    return new Response('{"chain":[],"templates":{},"path":"/stream"}\n{"states":[]}\n', {
+    return new Response('{"chain":[],"path":"/stream"}\n{"states":[]}\n', {
       headers: { 'content-type': 'application/x-ndjson' },
     });
   });
@@ -108,7 +108,7 @@ test('ndjson transport transparently accepts buffered application/json responses
   t.mock.method(globalThis, 'fetch', async (_input: unknown, options?: RequestInit) => {
     accept = new Headers(options?.headers).get('accept') ?? '';
     return new Response(
-      JSON.stringify({ chain: [], templates: {}, path: '/buffered', state: { greeting: 'ok' } }),
+      JSON.stringify({ chain: [], path: '/buffered', state: { greeting: 'ok' } }),
       { headers: { 'content-type': contentType } },
     );
   });
@@ -116,7 +116,7 @@ test('ndjson transport transparently accepts buffered application/json responses
   for (const nextContentType of ['application/json', 'application/json; charset=utf-8']) {
     contentType = nextContentType;
     accept = '';
-    window.__webui = Object.assign({ inventory: '', nonce: '' }, { templates: {} });
+    window.__webui = { nonce: '' };
     const router = new WebUIRouter();
     router.start({ transport: ndjson() });
     const internals = router as unknown as PartialRouter;
@@ -190,12 +190,12 @@ test('explicit cache and boundary implementations can be composed independently'
 for (const start of [false, true]) {
   test(`the partial deadline releases a ${start ? 'started' : 'unread'} state tail`, async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    window.__webui = Object.assign({ inventory: '', nonce: '' }, { templates: {} });
+    window.__webui = { nonce: '' };
     let signal: AbortSignal | null | undefined;
     let cancelled = false;
     const response = new Response(new ReadableStream<Uint8Array>({
       start(controller) {
-        controller.enqueue(new TextEncoder().encode('{"chain":[],"templates":{},"path":"/slow"}\n'));
+        controller.enqueue(new TextEncoder().encode('{"chain":[],"path":"/slow"}\n'));
       },
       cancel() { cancelled = true; },
     }), { headers: { 'content-type': 'application/x-ndjson' } });
@@ -319,7 +319,7 @@ test('the JSON resource reader validates shape and respects cancellation', async
   const controller = new AbortController();
   controller.abort();
   assert.equal(
-    await readJsonPartial(Response.json({ templates: { 'x-cancelled': { h: '' } } }), context, controller.signal),
+    await readJsonPartial(Response.json({ staticHosts: ['x-cancelled'] }), context, controller.signal),
     null,
   );
 });
@@ -329,7 +329,7 @@ test('router.start() fails in dev when SSR chain contains a scriptless th:1 rout
   try {
     window.__webui = {
       chain: [{ component: 'scriptless-route', path: '/', params: {} }],
-      templates: { 'scriptless-route': { v: 8, h: '<main></main>', th: 1 } },
+      staticHosts: ['scriptless-route'],
     };
     const router = new WebUIRouter();
     assert.throws(

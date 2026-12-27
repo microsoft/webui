@@ -214,19 +214,13 @@ pass trusted build-time markup or markup you have already escaped yourself.
 
 </webui-blockquote>
 
-## Partial navigation, component templates, and CSS tokens
+## Partial navigation and CSS tokens
 
 ```dart
 // Complete JSON payload for client router partial navigation:
 final partialJson = renderer.renderPartialBytes(
   RenderState.fromMap({'title': 'Profile'}),
   requestPath: '/users/42',
-  inventoryHex: clientInventoryHex,
-);
-
-// On-demand component <template> payloads:
-final templatesJson = renderer.renderComponentTemplatesBytes(
-  ['user-card', 'greeting-card'],
   inventoryHex: clientInventoryHex,
 );
 

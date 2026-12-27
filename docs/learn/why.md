@@ -68,8 +68,8 @@ a scriptless page).
 
 Interactive components hydrate the existing server-rendered DOM, with opt-in
 policies to defer offscreen or inactive work (`w-hydrate="lazy"`,
-`w-render="lazy"`, `w-hydrate="interaction"`, `<if lazy>` template packs,
-`--emit-component-assets`, and progressive `<boundary>` streaming). Nested
+`w-render="lazy"`, `w-hydrate="interaction"`, `<if lazy>` bundler-split ES
+modules, `--emit-component-assets`, and progressive `<boundary>` streaming). Nested
 hydration respects parent ownership; islands are not a promise that every
 component activates independently of its ancestors. Scriptless components can
 also activate later for browser-applied state or navigation when the runtime
@@ -104,9 +104,9 @@ memory on both server and browser:
   surfaces; scriptless components require no browser JavaScript; automatic
   build-time state projection trims initial hydration JSON; deferred policies
   (`w-hydrate="lazy"`, `w-render="lazy"`, `w-hydrate="interaction"`) and
-  `<if lazy>` template packs keep offscreen and inactive code and listeners out
-  of startup; and direct `EventListenerObject` listeners avoid per-binding
-  closures. Client runtime bundle ceilings are enforced in CI (see
+  `<if lazy>` bundler-split ES modules keep offscreen and inactive code and
+  listeners out of startup; and direct `EventListenerObject` listeners avoid
+  per-binding closures. Client runtime bundle ceilings are enforced in CI (see
   [client runtime bundle budgets](/build/performance#client-runtime-bundle-budgets)).
 
 The [benchmark page](/reference/benchmarks/) renders the uniform official

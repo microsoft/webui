@@ -327,38 +327,40 @@ uses:
 ```ts
 // Minimal tree-shaken entry (for Shadow + Light `--css link`)
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import './my-counter.js';
 
-startRuntime({ styles: linkStyles });
+startRuntime({ client: registerAotClient, styles: linkStyles });
 ```
 
-Choose or omit each `startRuntime()` option to tree-shake unused bytes:
+Choose or omit each `startRuntime()` option to tree-shake unused subsystems:
 
+- `client: registerAotClient` from generated `aot/entry.client.mjs` (emitted automatically for `--plugin webui`).
 - `styles: linkStyles` from `@microsoft/webui-framework/styles/link.js` for Shadow + Light `--css link`.
 - `styles: lightLinkStyles` from `@microsoft/webui-framework/styles/light-link.js` for Light-only `--dom light --css link`.
 - `styles: inlineStyles` from `@microsoft/webui-framework/styles/style.js` for `--css style`.
 - `styles: moduleStyles` from `@microsoft/webui-framework/styles/module.js` for `--css module`.
-- Bare `startRuntime()` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
+- Omit `styles` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` from `@microsoft/webui-framework/static-hosts.js` only when scriptless components mount dynamically in routes, `<if>`, or `<for>`.
 - `renderCompletion` from `@microsoft/webui-framework/render-completion.js` only when calling `$whenRendered()` directly.
 - `renderCompletion: hydrationCompletion` (and standalone `whenHydrated()`) from `@microsoft/webui-framework/hydration.js` when awaiting pre-upgrade or deferred component hydration via `$whenHydrated()` / `whenHydrated()`.
 
-`startRuntime()` validates `#webui-data` capabilities immediately at startup and
-throws an actionable error naming the exact missing import if a required style
-strategy is omitted.
+`startRuntime()` validates required runtime and style capabilities immediately
+at startup and throws an actionable error naming the exact missing import if a
+required style strategy is omitted.
 
-### Migrating legacy side-effect imports
+### Full startup example
 
-If you are upgrading from the removed side-effect `import '@microsoft/webui-framework'`,
-pass the CSS strategy matching your build's `--css` flag - or an array of the
-matching installers when per-component `.link.css`, `.style.css`, or
-`.module.css` overrides mix strategies (pass only the strategies reported in
-`requiredCapabilities.styleStrategies` so unused engines tree-shake) - and omit
+Pass `registerAotClient` from generated `aot/entry.client.mjs`, pick the CSS
+strategy matching your build's `--css` flag - or an array of the matching
+installers listed in `requiredCapabilities.styleStrategies` when per-component
+`.link.css`, `.style.css`, or `.module.css` overrides mix strategies - and omit
 `staticHosts` or `renderCompletion` if your app does not need them:
 
 ```ts
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 // Match your build's --css flag: linkStyles (styles/link.js),
 // lightLinkStyles (styles/light-link.js), inlineStyles (styles/style.js),
 // or moduleStyles (styles/module.js).
@@ -367,6 +369,7 @@ import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 
 startRuntime({
+  client: registerAotClient,
   styles: linkStyles,
   staticHosts,
   renderCompletion,
@@ -376,8 +379,7 @@ startRuntime({
 For progressive streaming (`<boundary>`), call bare `startStreaming()` from
 `@microsoft/webui-framework/streaming-runtime.js` when `<boundary>` is only in
 the entry document with external `<link>` or no CSS and scripted/native
-elements, or use this **full 1:1 equivalent** for the removed side-effect
-`import '@microsoft/webui-framework/streaming.js'`:
+elements, or pass the optional streaming capabilities your page uses:
 
 ```ts
 import { startStreaming } from '@microsoft/webui-framework/streaming-runtime.js';
@@ -397,10 +399,10 @@ startStreaming({
 Include `spans: streamingSpans` when `<boundary>` lives inside reusable
 component templates, `styles: streamingStyles` when streaming `--css style`
 inline stylesheets, and `staticHosts: streamingStaticHosts(...)` when boundaries
-stream scriptless `th: 1` custom-element hosts. `startStreaming()` fails
-immediately and loudly with exact import instructions if any of these markers or
-records are encountered without the matching capability. See
-[Hydration](/build/hydration) for full details.
+stream scriptless custom-element hosts. `startStreaming()` fails immediately
+and loudly with exact import instructions if any of these capabilities are
+needed at runtime without the matching import. See [Hydration](/build/hydration)
+for full details.
 
 ## Next steps
 

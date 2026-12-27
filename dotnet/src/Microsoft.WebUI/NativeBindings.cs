@@ -188,12 +188,6 @@ internal static class NativeBindings
         [MarshalAs(UnmanagedType.LPUTF8Str)] string inventoryHex);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
-    internal static extern IntPtr webui_protocol_render_component_templates(
-        WebUIProtocolSafeHandle protocolPtr,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string componentTagsJson,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string inventoryHex);
-
-    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr webui_protocol_tokens(
         WebUIProtocolSafeHandle protocolPtr);
 

@@ -61,46 +61,60 @@ test.describe('SSR routing', () => {
     expect(html).toContain('component="topic-page" style="display:none">');
   });
 
-  test('only rendered component templates emitted on initial page', async ({ page }) => {
-    // Root page should only have routes-app template, not all 4
+  test('only active route AOT modules load on initial page without legacy templates JSON', async ({ page }) => {
+    const requestedJs = (list: string[]) => (req: { url(): string }) => {
+      const p = new URL(req.url()).pathname;
+      if (p.endsWith('.js')) list.push(p);
+    };
+
+    // Root page loads no legacy #webui-data.templates and only root route AOT modules.
+    const rootJs: string[] = [];
+    page.on('request', requestedJs(rootJs));
     await page.goto('/');
-    const rootTemplates = await page.evaluate(
-      () => Object.keys(window.__webui?.templates ?? {}),
-    );
-    expect(rootTemplates).toEqual(['routes-app']);
+    await expect(page.locator('routes-app')).toHaveJSProperty('$ready', true);
+    expect(await page.evaluate(() => window.__webui?.templates)).toBeUndefined();
+    expect(rootJs.some(p => p.includes('sections-sectionid-topics'))).toBe(false);
 
-    // Section page should have routes-app + section-page
-    await page.goto('/sections/frontend');
-    const sectionTemplates = await page.evaluate(
-      () => Object.keys(window.__webui?.templates ?? {}).sort(),
-    );
-    expect(sectionTemplates).toEqual(['routes-app', 'section-page']);
-
-    // Deep page should have all 4
+    // Deep page hydrates all 4 route hosts cleanly without legacy templates JSON.
     await page.goto('/sections/frontend/topics/react/lessons/hooks');
-    const deepTemplates = await page.evaluate(
-      () => Object.keys(window.__webui?.templates ?? {}).sort(),
-    );
-    expect(deepTemplates).toEqual(['lesson-page', 'routes-app', 'section-page', 'topic-page']);
+    await expect(page.locator('main h4')).toContainText('React Hooks');
+    expect(await page.evaluate(() => window.__webui?.templates)).toBeUndefined();
+    for (const tag of ['routes-app', 'section-page', 'topic-page', 'lesson-page']) {
+      await expect(page.locator(tag)).toHaveCount(1);
+    }
   });
 
-  test('partial response delivers missing templates during client navigation', async ({ page }) => {
-    await page.goto('/');
-    // Only routes-app on root
-    let templates = await page.evaluate(() => Object.keys(window.__webui?.templates ?? {}));
-    expect(templates).toEqual(['routes-app']);
+  test('client navigation loads route AOT modules on demand without legacy templates payload', async ({ page }) => {
+    const jsRequests: string[] = [];
+    const partialPayloads: string[] = [];
+    page.on('request', req => {
+      const p = new URL(req.url()).pathname;
+      if (p.endsWith('.js')) jsRequests.push(p);
+    });
+    page.on('response', async res => {
+      if (res.headers()['content-type']?.includes('ndjson') || res.headers()['content-type']?.includes('json')) {
+        try { partialPayloads.push(await res.text()); } catch { /* ignore */ }
+      }
+    });
 
-    // Navigate to Frontend — section-page template should arrive via partial
+    await page.goto('/');
+    await expect(page.locator('routes-app')).toHaveJSProperty('$ready', true);
+    const beforeNav = jsRequests.length;
+
+    // Navigate to Frontend — section-page AOT route chunk loads on demand.
     await page.getByRole('link', { name: 'Frontend' }).click();
     await expect(page.locator('main h2')).toContainText('Frontend');
-    templates = await page.evaluate(() => Object.keys(window.__webui?.templates ?? {}).sort());
-    expect(templates).toContain('section-page');
+    expect(jsRequests.length).toBeGreaterThan(beforeNav);
 
-    // Navigate to React — topic-page template should arrive
+    // Navigate to React — topic-page AOT route chunk loads on demand.
+    const beforeTopic = jsRequests.length;
     await page.getByRole('link', { name: 'React' }).click();
     await expect(page.locator('main h3')).toContainText('React');
-    templates = await page.evaluate(() => Object.keys(window.__webui?.templates ?? {}).sort());
-    expect(templates).toContain('topic-page');
+    expect(jsRequests.length).toBeGreaterThan(beforeTopic);
+    expect(partialPayloads.length).toBeGreaterThan(0);
+    for (const body of partialPayloads) {
+      expect(body).not.toContain('"templates":');
+    }
   });
 });
 

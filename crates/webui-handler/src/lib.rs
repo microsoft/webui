@@ -22,7 +22,6 @@ mod response_writer;
 pub mod route_handler;
 pub mod route_matcher;
 pub(crate) mod route_renderer;
-pub mod shared_templates;
 pub(crate) mod small_sort;
 pub(crate) mod streaming;
 mod template_assets;
@@ -45,7 +44,6 @@ pub use mpa::{
     SpeculationAction, SpeculationEagerness,
 };
 pub use route_handler::Protocol;
-pub use shared_templates::SharedTemplatesModule;
 #[cfg(feature = "derive")]
 #[doc(hidden)]
 pub use webui_state::__derive::WebUIStateFacade;
@@ -1678,6 +1676,7 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Placed at the tail of the context so hot-path field offsets stay intact.
     pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
     pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
+    #[allow(dead_code)]
     pub(crate) client_inventory: Option<&'protocol str>,
     pub(crate) client_style_inventory: Option<&'protocol str>,
     /// True only when the protocol carries style-only compile-time inlined
@@ -2107,6 +2106,7 @@ pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value
     pub(crate) pending_deferred: Option<u32>,
     pub(crate) state: WebUiBootstrapState<'a>,
     pub(crate) chain: &'a [Value],
+    #[allow(dead_code)]
     pub(crate) inventory: &'a str,
     pub(crate) nonce: Option<&'a str>,
     pub(crate) css_hrefs: &'a [&'a str],
@@ -3253,13 +3253,6 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
             bootstrap.css_hrefs,
         )?;
     }
-    write_json_field(
-        writer,
-        scratch,
-        &mut wrote_field,
-        "inventory",
-        bootstrap.inventory,
-    )?;
     if let Some(nonce) = bootstrap.nonce {
         write_json_field(writer, scratch, &mut wrote_field, "nonce", nonce)?;
     }
@@ -3314,10 +3307,22 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
     if bootstrap
         .templates
         .iter()
-        .any(|template| !template.template_json.is_empty())
+        .any(|template| template.is_template_host)
     {
-        write_json_field_name(writer, &mut wrote_field, "templates")?;
-        write_webui_template_json_map(writer, scratch, bootstrap.templates)?;
+        write_json_field_name(writer, &mut wrote_field, "staticHosts")?;
+        writer.write("[")?;
+        let mut first = true;
+        for template in bootstrap.templates {
+            if !template.is_template_host {
+                continue;
+            }
+            if !first {
+                writer.write(",")?;
+            }
+            first = false;
+            write_script_safe_json(writer, scratch, &template.tag_name)?;
+        }
+        writer.write("]")?;
     }
     if !bootstrap.virtual_seeds.is_empty() {
         write_json_field(
@@ -3415,129 +3420,6 @@ fn write_component_asset_styles(context: &mut WebUIProcessContext<'_, '_, '_>) -
         context.component_asset_style_manifest,
         context.nonce,
     )
-}
-
-fn write_webui_template_json_map(
-    writer: &mut dyn ResponseWriter,
-    scratch: &mut Vec<u8>,
-    templates: &[WebUiTemplatePayload<'_>],
-) -> Result<()> {
-    writer.write("{")?;
-    let mut wrote = false;
-    for template in templates {
-        if template.template_json.is_empty() {
-            continue;
-        }
-        if wrote {
-            writer.write(",")?;
-        }
-        wrote = true;
-        write_script_safe_json(writer, scratch, template.tag_name)?;
-        writer.write(":")?;
-        if template.elide_root_html {
-            write_elided_template_json(writer, template.template_json)?;
-        } else {
-            write_script_safe_json_str(writer, template.template_json)?;
-        }
-    }
-    writer.write("}")
-}
-
-/// Zero-allocation writer that replaces only the top-level `"h":"..."` string
-/// value with `""` and appends `,"se":1` before the closing `}`.
-///
-/// Nested `b[i].h` blocks are never touched. If `"h"` is absent or already
-/// empty, the JSON is written verbatim without `"se":1`.
-#[inline(never)]
-pub(crate) fn write_elided_template_json(
-    writer: &mut dyn ResponseWriter,
-    json: &str,
-) -> Result<()> {
-    let trimmed = json.trim_end();
-    if let (Some((val_start, val_end)), true) =
-        (find_top_level_h_value_span(trimmed), trimmed.ends_with('}'))
-    {
-        if val_start < val_end {
-            write_script_safe_json_str(writer, &trimmed[..val_start])?;
-            write_script_safe_json_str(writer, &trimmed[val_end..trimmed.len() - 1])?;
-            writer.write(",\"se\":1}")?;
-            return Ok(());
-        }
-    }
-    write_script_safe_json_str(writer, json)
-}
-
-/// Locate the byte range inside the quotes of the top-level `"h"` string value.
-fn find_top_level_h_value_span(json: &str) -> Option<(usize, usize)> {
-    let bytes = json.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= len || bytes[i] != b'{' {
-        return None;
-    }
-    i += 1;
-    let mut depth = 1_usize;
-    let mut expecting_key = true;
-
-    while i < len {
-        match bytes[i] {
-            b'"' => {
-                let key_start = i + 1;
-                i = scan_json_str_end(bytes, i)?;
-                let key_end = i - 1;
-                if depth == 1 && expecting_key {
-                    let is_h = key_end == key_start + 1 && bytes[key_start] == b'h';
-                    while i < len && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    if i < len && bytes[i] == b':' {
-                        i += 1;
-                        while i < len && bytes[i].is_ascii_whitespace() {
-                            i += 1;
-                        }
-                        if is_h && i < len && bytes[i] == b'"' {
-                            let val_start = i + 1;
-                            let after_quote = scan_json_str_end(bytes, i)?;
-                            return Some((val_start, after_quote - 1));
-                        }
-                    }
-                    expecting_key = false;
-                }
-            }
-            b'{' | b'[' => {
-                depth += 1;
-                i += 1;
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            b',' if depth == 1 => {
-                expecting_key = true;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn scan_json_str_end(bytes: &[u8], open_quote: usize) -> Option<usize> {
-    let mut i = open_quote + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b'"' => return Some(i + 1),
-            _ => i += 1,
-        }
-    }
-    None
 }
 
 fn resolve_value_from_sources<'ctx, 'state>(
@@ -5532,7 +5414,7 @@ impl WebUIHandler {
                 // Try to collect split WebUI template payloads. If the plugin
                 // returns None (non-WebUI templates, e.g. FAST), fall back to
                 // separate emission.
-                let mut template_payloads = context
+                let template_payloads = context
                     .plugin
                     .as_ref()
                     .and_then(|p| p.collect_template_payloads(context.protocol, &reachable));
@@ -5548,44 +5430,11 @@ impl WebUIHandler {
                     }
                 }
 
-                let known_inventory = route_handler::resolve_client_inventory(
-                    &context.protocol.build_id,
-                    context.client_inventory,
-                )?;
                 let known_style_inventory = route_handler::resolve_client_inventory(
                     &context.protocol.build_id,
                     context.client_style_inventory,
                 )?;
-                if !known_inventory.is_empty() {
-                    if let Some(ref mut list) = template_payloads {
-                        list.retain(|payload| {
-                            context
-                                .component_index
-                                .get(payload.tag_name)
-                                .is_none_or(|&idx| {
-                                    !route_handler::has_component(&known_inventory, idx)
-                                })
-                        });
-                    }
-                }
-
-                // Compute the inventory hex from actually rendered components (+ known client inventory).
-                let mut inventory_hex = crate::route_handler::encode_component_inventory(
-                    &context.rendered_components,
-                    context.component_index,
-                );
-                if !context.protocol.client_fragments.is_empty() || !known_inventory.is_empty() {
-                    let mut inventory = route_handler::parse_inventory(&inventory_hex)?;
-                    for name in &reachable {
-                        if context.protocol.client_fragments.contains_key(name) {
-                            if let Some(&index) = context.component_index.get(name) {
-                                route_handler::set_component(&mut inventory, index);
-                            }
-                        }
-                    }
-                    route_handler::merge_inventory_bytes(&mut inventory, &known_inventory);
-                    inventory_hex = route_handler::encode_inventory(&inventory);
-                }
+                let inventory_hex = String::new();
 
                 // Chain
                 Self::ensure_request_route_chain(context);
@@ -12904,7 +12753,7 @@ mod tests {
             .entry("my-card".to_string())
             .or_default();
         comp.css_href = "my-card.css".to_string();
-        comp.template_json = r#"{"h":"<div>card</div>"}"#.to_string();
+        comp.has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
 
         let state = test_json!({});
@@ -12983,7 +12832,7 @@ mod tests {
         for tag in ["comp-a", "comp-b", "comp-c"] {
             let comp = protocol.components.entry(tag.to_string()).or_default();
             comp.css_href = format!("{tag}.css");
-            comp.template_json = format!(r#"{{"h":"<div>{tag}</div>"}}"#);
+            comp.has_client_template = true;
         }
         protocol.populate_style_closures(&["index.html"]);
 
@@ -13056,7 +12905,7 @@ mod tests {
             .entry("my-card".to_string())
             .or_default();
         component.css_href = "my-card.css".to_string();
-        component.template_json = r#"{"h":"<div>card</div>"}"#.to_string();
+        component.has_client_template = true;
         component.uses_shadow_dom = true;
         protocol.populate_style_closures(&["index.html"]);
 
@@ -13261,7 +13110,7 @@ mod tests {
         for tag in ["app-shell", "dashboard-page", "detail-page"] {
             let component = protocol.components.entry(tag.to_string()).or_default();
             component.css_href = format!("/{tag}.css");
-            component.template_json = r#"{"h":""}"#.to_string();
+            component.has_client_template = true;
         }
         protocol.populate_style_closures(&["index.html"]);
 
@@ -13416,7 +13265,7 @@ mod tests {
         for tag in ["app-shell", "dashboard-page"] {
             let component = protocol.components.entry(tag.to_string()).or_default();
             component.css_href = format!("{tag}.css");
-            component.template_json = r#"{"h":""}"#.to_string();
+            component.has_client_template = true;
         }
         protocol.asset_base = "/static/b7/".to_string();
         protocol.populate_style_closures(&["index.html"]);
@@ -13893,7 +13742,7 @@ mod tests {
         for tag in ["app-shell", "dashboard-page", "detail-page", "shared-card"] {
             let component = protocol.components.entry(tag.to_string()).or_default();
             component.css = format!(".{tag}{{display:block}}");
-            component.template_json = r#"{"h":""}"#.to_string();
+            component.has_client_template = true;
         }
         protocol
             .components
@@ -14336,14 +14185,14 @@ mod tests {
             .entry("z-widget".to_string())
             .or_default();
         z.css_href = "z-widget.css".to_string();
-        z.template_json = r#"{"h":"<div>z</div>"}"#.to_string();
+        z.has_client_template = true;
 
         let a = protocol
             .components
             .entry("a-widget".to_string())
             .or_default();
         a.css_href = "a-widget.css".to_string();
-        a.template_json = r#"{"h":"<div>a</div>"}"#.to_string();
+        a.has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
 
         let state = test_json!({});
@@ -14523,7 +14372,7 @@ mod tests {
             .entry("dash-page".to_string())
             .or_default();
         comp.css = "h1{font-size:2rem}".to_string();
-        comp.template_json = r#"{"h":"<h1>Dashboard</h1>"}"#.to_string();
+        comp.has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
         let state = test_json!({});
         let mut writer = TestWriter::new();
@@ -14617,7 +14466,7 @@ mod tests {
             .components
             .entry("no-css".to_string())
             .or_default()
-            .template_json = r#"{"h":"<p>plain</p>"}"#.to_string();
+            .has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
 
         let state = test_json!({});
@@ -14715,7 +14564,7 @@ mod tests {
         protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
         for name in ["app-shell", "cart-panel", "product-card"] {
             let comp = protocol.components.entry(name.to_string()).or_default();
-            comp.template_json = format!(r#"{{"h":"<div class=\"{name}\"></div>"}}"#);
+            comp.has_client_template = true;
             comp.css = format!(".{name}{{display:block}}");
             if name == "cart-panel" {
                 comp.hydration_mode = StateProjectionMode::Keys as i32;
@@ -14751,8 +14600,12 @@ mod tests {
             "SSR state should live in the JSON data block: {html}"
         );
         assert!(
-            html.contains(r#""inventory":"#),
-            "SSR inventory should live in the JSON data block: {html}"
+            !html.contains(r#""inventory":"#),
+            "AOT-only SSR must not emit legacy template inventory: {html}"
+        );
+        assert!(
+            !html.contains(r#""templates":"#),
+            "AOT-only SSR must not emit interpreted template JSON: {html}"
         );
         assert!(
             !html.contains("window.__webui={\""),
@@ -14771,28 +14624,15 @@ mod tests {
             "compiled conditions must not use a script side channel: {html}"
         );
 
-        // product-card template IS in the output — it's a known component
-        // whose template must be available for client-side <if> activation.
-        assert!(
-            html.contains(r#""product-card":{"h":"<div class=\"product-card\"><\/div>"}"#),
-            "product-card template should be emitted even when unrendered: {html}"
-        );
-
         // product-card CSS module IS in the output — reachable components need
         // their stylesheet definitions for client-side <if> activation.
         assert!(
             html.contains(r#""product-card":"data:text/css,"#),
             "reachable product-card CSS module importmap should be emitted: {html}"
         );
-
-        // app-shell and cart-panel SHOULD be in the output (they were rendered)
         assert!(
-            html.contains(r#""app-shell":{"h":"<div class=\"app-shell\"><\/div>"}"#),
-            "rendered app-shell template should be emitted: {html}"
-        );
-        assert!(
-            html.contains(r#""cart-panel":{"h":"<div class=\"cart-panel\"><\/div>"}"#),
-            "rendered cart-panel template should be emitted: {html}"
+            html.contains(r#""styles":["app-shell","cart-panel","product-card"]"#),
+            "reachable style specifiers should be emitted: {html}"
         );
     }
 
@@ -14974,7 +14814,7 @@ mod tests {
             .entry("dash-page".to_string())
             .or_default();
         comp.css = "h1{font-size:2rem}".to_string();
-        comp.template_json = r#"{"h":"<h1>Dashboard</h1>"}"#.to_string();
+        comp.has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
         let state = test_json!({});
         let mut writer = TestWriter::new();
@@ -15048,7 +14888,7 @@ mod tests {
         protocol.set_css_strategy(webui_protocol::CssStrategy::Module);
         for name in ["app-shell", "product-card"] {
             let comp = protocol.components.entry(name.to_string()).or_default();
-            comp.template_json = format!(r#"{{"h":"<div class=\"{name}\"></div>"}}"#);
+            comp.has_client_template = true;
             comp.css = format!(".{name}{{display:block}}");
         }
         protocol.populate_style_closures(&["index.html"]);
@@ -15431,7 +15271,8 @@ mod tests {
         protocol.components.insert(
             "items-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Items</p>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 navigation_mode: Some(StateProjectionMode::Keys as i32),
                 navigation_keys: vec!["items".into()],
                 ..Default::default()
@@ -15677,7 +15518,7 @@ mod tests {
         protocol.components.insert(
             "home-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: "{}".to_string(),
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["homeTitle".to_string()],
                 ..Default::default()
@@ -15686,7 +15527,7 @@ mod tests {
         protocol.components.insert(
             "admin-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: "{}".to_string(),
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["adminToken".to_string()],
                 ..Default::default()
@@ -17459,7 +17300,8 @@ mod tests {
         document.components.insert(
             "my-counter".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<button>Count</button>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["count".to_string()],
                 ..Default::default()
@@ -17576,8 +17418,10 @@ mod tests {
             boundary_flush.contains(r#"[0,0,0,{"declarationId":0,"componentStyles":"#),
             "boundary flush: {boundary_flush}"
         );
-        assert!(boundary_flush.contains(r#""inventory":"01","state":{"count":1}"#));
-        assert!(boundary_flush.contains(r#""templates":{"my-counter":"#));
+        assert!(boundary_flush.contains(r#""state":{"count":1}"#));
+        assert!(boundary_flush.contains(r#""staticHosts":["my-counter"]"#));
+        assert!(!boundary_flush.contains(r#""templates":"#));
+        assert!(!boundary_flush.contains(r#""inventory":"#));
         assert!(!boundary_flush.contains("slow tail"));
         assert!(!writer.output.contains("id=\"webui-data\""));
         // The terminal flush commits the scriptless tail without manufacturing
@@ -18293,7 +18137,8 @@ mod tests {
         document.components.insert(
             "comp-a".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<i>A</i>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["a_count".to_string()],
                 ..Default::default()
@@ -18302,7 +18147,8 @@ mod tests {
         document.components.insert(
             "comp-b".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<i>B</i>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["b_count".to_string()],
                 ..Default::default()
@@ -18801,7 +18647,8 @@ mod tests {
             document.components.insert(
                 name.to_string(),
                 webui_protocol::ComponentData {
-                    template_json: format!(r#"{{"h":"<{name}></{name}>","th":1}}"#),
+                    is_template_host: true,
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
@@ -18823,13 +18670,14 @@ mod tests {
 
         let first = &writer.output[..writer.flushes[0]];
         assert!(
-            first.contains(r#""details-loading":"#),
-            "relative-route pending metadata missing: {first}"
+            first.contains(r#""details-loading""#),
+            "relative-route pending staticHost missing: {first}"
         );
         assert!(
-            first.contains(r#""details-error":"#),
-            "relative-route error metadata missing: {first}"
+            first.contains(r#""details-error""#),
+            "relative-route error staticHost missing: {first}"
         );
+        assert!(!first.contains(r#""templates":"#));
     }
 
     #[test]
@@ -18921,7 +18769,8 @@ mod tests {
             document.components.insert(
                 name.to_string(),
                 webui_protocol::ComponentData {
-                    template_json: format!(r#"{{"h":"<{name}></{name}>","th":1}}"#),
+                    is_template_host: true,
+                    has_client_template: true,
                     hydration_mode: StateProjectionMode::Keys as i32,
                     hydration_keys: keys.into_iter().map(str::to_string).collect(),
                     css_href: format!("/{name}.css"),
@@ -19044,38 +18893,39 @@ mod tests {
         let b1 = segment(1);
         let b2 = segment(2);
 
-        // Boundary 0: only comp-a's template/state; no comp-b artifacts.
-        assert!(b0.contains(r#""templates":{"comp-a":"#), "b0: {b0}");
+        // Boundary 0: only comp-a's staticHost/state; no comp-b artifacts and no legacy templates JSON.
+        assert!(b0.contains(r#""staticHosts":["comp-a"]"#), "b0: {b0}");
         assert!(b0.contains(r#""a_count":1"#), "b0: {b0}");
         assert!(
             b0.contains(r#"[0,0,0,{"declarationId":0,"componentStyles":"#),
             "b0: {b0}"
         );
-        assert!(b0.contains(r#""inventory":"01""#), "b0: {b0}");
+        assert!(!b0.contains(r#""templates""#), "b0 emitted templates: {b0}");
+        assert!(!b0.contains(r#""inventory""#), "b0 emitted inventory: {b0}");
         assert!(!b0.contains("comp-b"), "b0 leaked comp-b: {b0}");
         assert!(!b0.contains("b_count"), "b0 leaked b_count: {b0}");
 
-        // Boundary 1: only comp-b's template/state; no duplicate comp-a template.
-        assert!(b1.contains(r#""templates":{"comp-b":"#), "b1: {b1}");
+        // Boundary 1: only comp-b's staticHost/state; no duplicate comp-a.
+        assert!(b1.contains(r#""staticHosts":["comp-b"]"#), "b1: {b1}");
         assert!(b1.contains(r#""b_count":2"#), "b1: {b1}");
         assert!(
             b1.contains(r#"[1,0,1,{"declarationId":1,"componentStyles":"#),
             "b1: {b1}"
         );
-        assert!(b1.contains(r#""inventory":"02""#), "b1: {b1}");
-        assert!(
-            !b1.contains(r#""templates":{"comp-a"#),
-            "b1 re-sent comp-a: {b1}"
-        );
+        assert!(!b1.contains(r#""templates""#), "b1 emitted templates: {b1}");
+        assert!(!b1.contains("comp-a"), "b1 re-sent comp-a: {b1}");
         assert!(!b1.contains("a_count"), "b1 leaked a_count: {b1}");
 
-        // Boundary 2: comp-a reused — state present, template absent (empty delta).
+        // Boundary 2: comp-a reused — state present, staticHosts absent (empty delta).
         assert!(b2.contains(r#""a_count":1"#), "b2: {b2}");
         assert!(
             b2.contains(r#"[2,0,2,{"declarationId":2,"componentStyles":"#),
             "b2: {b2}"
         );
-        assert!(b2.contains(r#""inventory":"""#), "b2: {b2}");
+        assert!(
+            !b2.contains(r#""staticHosts""#),
+            "b2 re-sent staticHosts: {b2}"
+        );
         assert!(
             !b2.contains(r#""templates""#),
             "b2 re-sent a template: {b2}"
@@ -19215,7 +19065,8 @@ mod tests {
         document.components.insert(
             "comp-a".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<div></div>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["show_hidden".to_string()],
                 ..Default::default()
@@ -19224,7 +19075,8 @@ mod tests {
         document.components.insert(
             "comp-hidden".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>hidden</p>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 css: ".hidden{display:block}".to_string(),
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["hidden_count".to_string()],
@@ -19268,11 +19120,14 @@ mod tests {
         let first = boundary(0);
         let second = boundary(1);
 
-        assert!(first.contains(r#""comp-a":"#), "first: {first}");
-        assert!(first.contains(r#""comp-hidden":"#), "first: {first}");
+        assert!(
+            first.contains(r#""staticHosts":["comp-a","comp-hidden"]"#),
+            "first: {first}"
+        );
         assert!(first.contains(r#""show_hidden":false"#), "first: {first}");
         assert!(first.contains(r#""hidden_count":7"#), "first: {first}");
-        assert!(first.contains(r#""inventory":"01""#), "first: {first}");
+        assert!(!first.contains(r#""inventory""#), "first: {first}");
+        assert!(!first.contains(r#""templates""#), "first: {first}");
         let (_, record) = first
             .split_once(
                 r#"<!--/wb:0--><script type="application/json" data-webui-boundary nonce="css-nonce">"#,
@@ -19300,7 +19155,8 @@ mod tests {
             "second re-sent CSS: {second}"
         );
         assert!(second.contains(r#""hidden_count":7"#), "second: {second}");
-        assert!(second.contains(r#""inventory":"02""#), "second: {second}");
+        assert!(!second.contains(r#""inventory""#), "second: {second}");
+        assert!(!second.contains(r#""staticHosts""#), "second: {second}");
         assert_eq!(
             writer.output.matches(r#"<script type="importmap""#).count(),
             1,
@@ -19429,32 +19285,6 @@ mod tests {
         assert_eq!(keys, ["b", "shared"]);
         assert_eq!(scratch.as_ptr(), pointer);
         assert_eq!(scratch.capacity(), capacity);
-    }
-
-    #[test]
-    fn write_elided_template_json_strips_only_root_h_and_preserves_nested_blocks() {
-        let input = r#"{"v":8,"h":"<section class=\"hero\">Hello \"world\"</section>","l":[2],"b":[{"h":"<p>Nested block</p>","l":[2]}]}"#;
-        let mut writer = TestWriter::new();
-        write_elided_template_json(&mut writer, input).unwrap();
-        let parsed: Value = serde_json::from_str(&writer.content.borrow()).unwrap();
-        assert_eq!(parsed["h"], "");
-        assert_eq!(parsed["se"], 1);
-        assert_eq!(parsed["b"][0]["h"], "<p>Nested block</p>");
-        assert_eq!(parsed["l"], test_json!([2]));
-
-        // Already-empty h must not gain an unnecessary "se":1 flag.
-        let empty = r#"{"v":8,"h":"","l":[0]}"#;
-        let mut writer2 = TestWriter::new();
-        write_elided_template_json(&mut writer2, empty).unwrap();
-        assert_eq!(*writer2.content.borrow(), empty);
-
-        // Minimal {"h":"..."} with no trailing fields still produces valid JSON.
-        let minimal = r#"{"h":"<div>only</div>"}"#;
-        let mut writer3 = TestWriter::new();
-        write_elided_template_json(&mut writer3, minimal).unwrap();
-        let parsed3: Value = serde_json::from_str(&writer3.content.borrow()).unwrap();
-        assert_eq!(parsed3["h"], "");
-        assert_eq!(parsed3["se"], 1);
     }
 
     #[test]

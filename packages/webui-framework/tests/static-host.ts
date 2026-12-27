@@ -8,8 +8,8 @@
  * runtime entry proves they do not need empty component stubs.
  */
 
-import { startRuntime } from '../src/runtime.js';
-import { inlineStyles } from '../src/styles/style.js';
-import { staticHosts } from '../src/static-hosts.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';
+import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 
 startRuntime({ styles: inlineStyles, staticHosts });

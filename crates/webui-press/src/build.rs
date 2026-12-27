@@ -3,7 +3,7 @@
 
 //! Build orchestrator: content pipeline → protocol build → parallel render → output.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -15,13 +15,15 @@ use rayon::prelude::*;
 use serde_json::{Map, Value};
 use webui::BuildOptions;
 use webui_handler::{Protocol, RenderOptions, WebUIHandler};
+use webui_protocol::{web_ui_fragment::Fragment, WebUIProtocol};
 use webui_tokens::TokenFile;
 
 use crate::appearance::{PreparedAppearance, BOOTSTRAP_SCRIPT};
 use crate::bundler::{
-    bundle_assets, collect_component_scripts_for_html, discover_component_scripts,
-    extract_bundle_scripts, inject_module_script_tags, inject_script_tag, module_script_tag,
-    page_bundle_signature, resolve_config_component_source, resolve_node_modules, BundleOptions,
+    bundle_assets, collect_component_scripts_for_html, collect_custom_element_tags_in_html,
+    discover_component_scripts, extract_bundle_scripts, has_framework_package,
+    inject_module_script_tags, inject_script_tag, module_script_tag, page_bundle_signature,
+    resolve_config_component_source, resolve_node_modules, AotClientBundle, BundleOptions,
     BundleResult, BundleThread, PageBundleEntry, RootBundleEntry, ScriptSource,
 };
 use crate::bundler_features::{derive_press_runtime_features, PressHtmlInputs};
@@ -42,6 +44,131 @@ fn region_layout(page: &PageDescriptor) -> &str {
     } else {
         layout
     }
+}
+
+fn collect_site_component_tags(
+    root: Option<&RootBundleEntry>,
+    pages: &[PageBundleEntry],
+) -> BTreeSet<String> {
+    let mut tags = BTreeSet::new();
+    if let Some(root) = root {
+        for path in &root.component_scripts {
+            if let Some(tag) = path.file_stem().and_then(|s| s.to_str()) {
+                tags.insert(tag.to_string());
+            }
+        }
+    }
+    for bundle in pages {
+        for path in &bundle.component_scripts {
+            if let Some(tag) = path.file_stem().and_then(|s| s.to_str()) {
+                tags.insert(tag.to_string());
+            }
+        }
+    }
+    tags
+}
+
+fn collect_component_deps(protocol: &WebUIProtocol) -> HashMap<String, Vec<String>> {
+    let mut deps = HashMap::with_capacity(protocol.components.len());
+    for tag in protocol.components.keys() {
+        let mut children = BTreeSet::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = vec![tag.as_str()];
+        while let Some(frag_id) = stack.pop() {
+            if !visited.insert(frag_id) {
+                continue;
+            }
+            let Some(list) = protocol.fragments.get(frag_id) else {
+                continue;
+            };
+            for frag in &list.fragments {
+                match frag.fragment.as_ref() {
+                    Some(Fragment::Component(comp)) => {
+                        children.insert(comp.fragment_id.clone());
+                    }
+                    Some(Fragment::ForLoop(fl)) => stack.push(&fl.fragment_id),
+                    Some(Fragment::IfCond(ic)) => stack.push(&ic.fragment_id),
+                    Some(Fragment::Boundary(boundary)) => {
+                        if !boundary.fallback_fragment_id.is_empty() {
+                            stack.push(&boundary.fallback_fragment_id);
+                        }
+                    }
+                    Some(Fragment::Route(route)) => {
+                        if !route.fragment_id.is_empty() {
+                            stack.push(&route.fragment_id);
+                        }
+                        if !route.content_fragment_id.is_empty() {
+                            stack.push(&route.content_fragment_id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !children.is_empty() {
+            deps.insert(tag.clone(), children.into_iter().collect());
+        }
+    }
+    deps
+}
+
+fn build_press_aot_client(
+    scratch_root: &Path,
+    component_sources: &[String],
+    tags: &BTreeSet<String>,
+    theme: Option<TokenFile>,
+    dev_mode: bool,
+) -> Result<Option<AotClientBundle>> {
+    if tags.is_empty() {
+        return Ok(None);
+    }
+    let nonce = REBUILD_NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let aot_tmp = scratch_root.join(format!("webui-press-aot-{}-{nonce:x}", std::process::id(),));
+    if aot_tmp.exists() {
+        fs::remove_dir_all(&aot_tmp).ok();
+    }
+    fs::create_dir_all(&aot_tmp)
+        .map_err(|e| Error::Io(format!("Cannot create AOT component temp: {e}")))?;
+
+    let mut html = String::with_capacity(64 + tags.len() * 32);
+    html.push_str("<!DOCTYPE html><html><body>");
+    for tag in tags {
+        html.push('<');
+        html.push_str(tag);
+        html.push_str("></");
+        html.push_str(tag);
+        html.push('>');
+    }
+    html.push_str("</body></html>");
+    fs::write(aot_tmp.join("index.html"), &html)
+        .map_err(|e| Error::Io(format!("Cannot write AOT component index: {e}")))?;
+
+    let built = webui::build(BuildOptions {
+        app_dir: aot_tmp.clone(),
+        entry: "index.html".to_string(),
+        plugin: Some(webui::Plugin::WebUI),
+        components: component_sources.to_vec(),
+        minify: !dev_mode,
+        theme,
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    });
+    fs::remove_dir_all(&aot_tmp).ok();
+
+    let result = built
+        .map_err(|e| Error::Build(format!("AOT client build failed: {}", e.chain_message())))?;
+    let Some(output) = result.js_client_output else {
+        return Ok(None);
+    };
+    let component_deps = collect_component_deps(&result.protocol);
+    Ok(Some(AotClientBundle {
+        build_id: result.protocol.build_id,
+        output,
+        static_hosts: result.required_capabilities.static_hosts,
+        component_deps,
+        root_tags: Vec::new(),
+        page_tags: HashMap::new(),
+    }))
 }
 
 fn template_css(template_dir: &Path, show: ShowMode) -> Result<String> {
@@ -585,6 +712,7 @@ pub fn build_docs_with_cache(
         None
     };
     let template_shell = regions.template_shell();
+    let root_html_tags = collect_custom_element_tags_in_html(&[template_shell.as_str()]);
     let root_component_scripts =
         collect_component_scripts_for_html(&[template_shell.as_str()], &component_script_index)?;
     let root_bundle = if template_script.is_some() || !root_component_scripts.is_empty() {
@@ -602,6 +730,7 @@ pub fn build_docs_with_cache(
     let mut page_bundles: Vec<PageBundleEntry> = Vec::new();
     let mut page_bundle_ids: HashMap<String, usize> = HashMap::with_capacity(pages.len());
     let mut page_bundle_signatures: HashMap<String, usize> = HashMap::new();
+    let mut page_bundle_tags: HashMap<usize, Vec<String>> = HashMap::new();
     for page in &pages {
         let content = page_contents_with_scripts
             .get(&page.path)
@@ -621,7 +750,17 @@ pub fn build_docs_with_cache(
         if component_scripts.is_empty() && explicit_scripts.is_empty() {
             continue;
         }
-        let signature = page_bundle_signature(&component_scripts, &explicit_scripts, config_dir);
+        let mut extra_tags = collect_custom_element_tags_in_html(&html_sources);
+        if root_bundle.is_some() {
+            extra_tags.retain(|tag| !root_html_tags.contains(tag));
+        }
+        let mut signature =
+            page_bundle_signature(&component_scripts, &explicit_scripts, config_dir);
+        for tag in &extra_tags {
+            signature.push_str("tag:");
+            signature.push_str(tag);
+            signature.push('\n');
+        }
         if let Some(&id) = page_bundle_signatures.get(&signature) {
             page_bundle_ids.insert(page.path.clone(), id);
             continue;
@@ -630,6 +769,9 @@ pub fn build_docs_with_cache(
         let id = page_bundles.len();
         page_bundle_signatures.insert(signature, id);
         page_bundle_ids.insert(page.path.clone(), id);
+        if !extra_tags.is_empty() {
+            page_bundle_tags.insert(id, extra_tags);
+        }
         page_bundles.push(PageBundleEntry {
             id,
             page_path: page.path.clone(),
@@ -656,13 +798,25 @@ pub fn build_docs_with_cache(
         if not_found_component_scripts.is_empty() && not_found_scripts.is_empty() {
             None
         } else {
-            let signature =
+            let mut extra_tags = collect_custom_element_tags_in_html(&not_found_sources);
+            if root_bundle.is_some() {
+                extra_tags.retain(|tag| !root_html_tags.contains(tag));
+            }
+            let mut signature =
                 page_bundle_signature(&not_found_component_scripts, &not_found_scripts, config_dir);
+            for tag in &extra_tags {
+                signature.push_str("tag:");
+                signature.push_str(tag);
+                signature.push('\n');
+            }
             if let Some(&id) = page_bundle_signatures.get(&signature) {
                 Some(id)
             } else {
                 let id = page_bundles.len();
                 page_bundle_signatures.insert(signature, id);
+                if !extra_tags.is_empty() {
+                    page_bundle_tags.insert(id, extra_tags);
+                }
                 page_bundles.push(PageBundleEntry {
                     id,
                     page_path: format!("{base_path}404/"),
@@ -680,6 +834,31 @@ pub fn build_docs_with_cache(
     } else {
         None
     };
+    let dev_mode = cache.dev_mode;
+    let aot_client = if has_framework_package(node_modules.as_deref()) {
+        let mut site_tags = collect_site_component_tags(root_bundle.as_ref(), &page_bundles);
+        if root_bundle.is_some() {
+            site_tags.extend(root_html_tags.iter().cloned());
+        }
+        for tags in page_bundle_tags.values() {
+            site_tags.extend(tags.iter().cloned());
+        }
+        build_press_aot_client(
+            &scratch_root,
+            &component_sources,
+            &site_tags,
+            appearance.validation_tokens(),
+            dev_mode,
+        )?
+        .map(|mut aot| {
+            aot.root_tags = root_html_tags;
+            aot.page_tags = page_bundle_tags;
+            aot
+        })
+    } else {
+        None
+    };
+    let aot_build_id = aot_client.as_ref().map(|aot| aot.build_id.clone());
     let (projection_source, projection_completer) = webui::projection_manifest_barrier();
     let site_dir_for_bundle = site_dir.clone();
     let root_bundle_for_bundle = root_bundle.clone();
@@ -688,7 +867,6 @@ pub fn build_docs_with_cache(
     let config_dir_for_bundle = config_dir.to_path_buf();
     let content_dir_for_bundle = PathBuf::from(&config.content_dir);
     let base_path_for_bundle = base_path.to_string();
-    let dev_mode = cache.dev_mode;
     // Published before the projection completer wakes page builds. This keeps
     // parsing overlapped with native bundling while making exact generated URLs
     // available before each protocol is handed to the renderer.
@@ -754,6 +932,7 @@ pub fn build_docs_with_cache(
             config_dir: &config_dir_for_bundle,
             content_dir: &content_dir_for_bundle,
             runtime_features: press_runtime_features,
+            aot_client: aot_client.as_ref(),
         }) {
             Ok(result) => {
                 if generated_preloads_for_bundle
@@ -847,6 +1026,9 @@ pub fn build_docs_with_cache(
             page_bundle_ids.get(&page.path).copied(),
         );
         build_result.protocol.module_preloads = hrefs;
+        if let Some(ref bid) = aot_build_id {
+            build_result.protocol.build_id = bid.clone();
+        }
         build_result.warnings.append(&mut preload_warnings);
 
         total_bytes.fetch_add(
@@ -981,6 +1163,9 @@ pub fn build_docs_with_cache(
     let (hrefs, mut preload_warnings) =
         preloads.resolve(&nf_build.protocol.module_preloads, not_found_bundle_id);
     nf_build.protocol.module_preloads = hrefs;
+    if let Some(ref bid) = aot_build_id {
+        nf_build.protocol.build_id = bid.clone();
+    }
     nf_build.warnings.append(&mut preload_warnings);
 
     if let Some(token_file) = token_file {
@@ -1853,6 +2038,86 @@ mod tests {
             "placeholder marker must not survive output: {html}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn press_aot_client_emits_and_bundles_component_registrations() -> TestResult {
+        let scratch = tempfile::tempdir()?;
+        let site = scratch.path().join("dist");
+        let config_dir = scratch.path().join("config");
+        fs::create_dir_all(&site)?;
+        fs::create_dir_all(&config_dir)?;
+
+        let press_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let components_dir = press_root.join("components");
+        let template_dir = press_root.join("template");
+        let repo_root = press_root
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("missing workspace root")?;
+        let node_modules = repo_root.join("node_modules");
+        if !has_framework_package(Some(&node_modules)) {
+            return Ok(());
+        }
+
+        let component_sources = vec![
+            components_dir.to_string_lossy().into_owned(),
+            template_dir.to_string_lossy().into_owned(),
+        ];
+        let root_bundle = RootBundleEntry {
+            script_path: Some(template_dir.join("index.ts")),
+            component_scripts: vec![template_dir.join("docs-appearance/docs-appearance.ts")],
+        };
+        let page_bundles = vec![PageBundleEntry {
+            id: 0,
+            page_path: "/guide/".to_string(),
+            component_scripts: vec![components_dir.join("code-block/code-block.ts")],
+            explicit_scripts: Vec::new(),
+        }];
+        let tags = collect_site_component_tags(Some(&root_bundle), &page_bundles);
+        let aot = build_press_aot_client(scratch.path(), &component_sources, &tags, None, false)?
+            .ok_or("expected AOT client bundle")?;
+        assert!(!aot.build_id.is_empty());
+        assert!(aot
+            .output
+            .files
+            .iter()
+            .any(|f| f.path == "aot/components/docs-appearance.client.mjs"));
+        assert!(aot
+            .output
+            .files
+            .iter()
+            .any(|f| f.path == "aot/components/code-block.client.mjs"));
+
+        let bundled = bundle_assets(&BundleOptions {
+            site_dir: &site,
+            base_path: "/",
+            node_modules: Some(&node_modules),
+            root_bundle: Some(&root_bundle),
+            page_bundles: &page_bundles,
+            bundler_config: None,
+            dev_mode: false,
+            config_dir: &config_dir,
+            content_dir: scratch.path(),
+            runtime_features: None,
+            aot_client: Some(&aot),
+        })?;
+        assert!(bundled.root_script.is_some());
+        let root_js = fs::read_to_string(site.join("index.js"))?;
+        let page_js = fs::read_to_string(site.join("assets/page-0.js"))?;
+        assert!(
+            root_js.contains("docs-appearance"),
+            "root bundle must register docs-appearance AOT spec"
+        );
+        assert!(
+            !root_js.contains("code-block"),
+            "root bundle must stay code-split from page-only code-block"
+        );
+        assert!(
+            page_js.contains("code-block"),
+            "page bundle must register code-block AOT spec"
+        );
         Ok(())
     }
 

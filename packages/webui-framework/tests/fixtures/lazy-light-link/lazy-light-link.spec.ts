@@ -118,10 +118,11 @@ test('a prefetched open region in a new Shadow host installs Light CSS in that r
     const host = document.querySelector('test-light-link-owner') as LightLinkOwner;
     host.showShadow = true;
     await host.$whenRendered();
-    const warm = document.querySelector('test-shadow-link-owner') as ShadowLinkOwner;
+    const warm = document.querySelector('test-shadow-link-owner') as ShadowLinkOwner & { $prefetch(path?: string): void };
     warm.$prefetch('open');
   });
-  await page.waitForFunction(() => !!window.__webui?.templates?.['test-shadow-link-owner::lazy:@0']);
+  await page.waitForFunction(() =>
+    (window as unknown as { __lazyLoaded(id: string): boolean }).__lazyLoaded('test-shadow-link-owner::lazy:@0'));
   await page.evaluate(async () => {
     const owner = document.createElement('test-shadow-link-owner') as ShadowLinkOwner;
     owner.id = 'client-open';
@@ -231,70 +232,72 @@ test('lightLinkStyles propagates meta[name="webui-nonce"] under strict CSP, dedu
   expect(consoleWarnings.filter(w => w.includes('preloaded using link preload'))).toEqual([]);
 });
 
-test('$whenRendered() waits for pending Light-DOM link loads and settles cleanly on stylesheet error', async ({ page }) => {
-  const gate = Promise.withResolvers<void>();
-  await page.route('**/lazy-light-link/dynamic-card.css', async route => {
-    await gate.promise;
-    await route.fulfill({
-      status: 200,
-      contentType: 'text/css',
-      body: '.dynamic-light-card { color: rgb(17, 47, 83); }',
+for (const mode of ['light-link', 'link'] as const) {
+  test(`$whenRendered() waits for pending Light-DOM link loads and settles cleanly on stylesheet error (${mode})`, async ({ page }) => {
+    const gate = Promise.withResolvers<void>();
+    await page.route('**/lazy-light-link/dynamic-card.css', async route => {
+      await gate.promise;
+      await route.fulfill({
+        status: 200,
+        contentType: 'text/css',
+        body: '.dynamic-light-card { color: rgb(17, 47, 83); }',
+      });
     });
-  });
 
-  await page.goto('/lazy-light-link/fixture.html?mode=light-link');
-  await page.waitForFunction(() => (document.querySelector('test-light-link-owner') as { $ready?: boolean })?.$ready);
+    await page.goto(mode === 'light-link' ? '/lazy-light-link/fixture.html?mode=light-link' : '/lazy-light-link/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-light-link-owner') as { $ready?: boolean })?.$ready);
 
-  // Mount a Light-DOM component while its stylesheet request is gated.
-  await page.evaluate(() => {
-    window.__webuiRegisterComponentStyles?.({
-      version: 1,
-      strategy: 'link',
-      resources: { 'test-light-link-card': { kind: 'link', href: '/lazy-light-link/dynamic-card.css' } },
-      closures: { 'test-light-link-card': ['test-light-link-card'] },
+    // Mount a Light-DOM component while its stylesheet request is gated.
+    await page.evaluate(() => {
+      window.__webuiRegisterComponentStyles?.({
+        version: 1,
+        strategy: 'link',
+        resources: { 'test-light-link-card': { kind: 'link', href: '/lazy-light-link/dynamic-card.css' } },
+        closures: { 'test-light-link-card': ['test-light-link-card'] },
+      });
+      const w = window as unknown as { __cardState: string };
+      w.__cardState = 'pending';
+      const card = document.createElement('test-light-link-card') as HTMLElement & { $whenRendered(): Promise<void> };
+      card.id = 'gated-card';
+      document.body.append(card);
+      void card.$whenRendered().then(
+        () => { w.__cardState = `resolved:${getComputedStyle(card.querySelector('.dynamic-light-card')!).color}`; },
+        err => { w.__cardState = `rejected:${String(err)}`; },
+      );
     });
-    const w = window as unknown as { __cardState: string };
-    w.__cardState = 'pending';
-    const card = document.createElement('test-light-link-card') as HTMLElement & { $whenRendered(): Promise<void> };
-    card.id = 'gated-card';
-    document.body.append(card);
-    void card.$whenRendered().then(
-      () => { w.__cardState = `resolved:${getComputedStyle(card.querySelector('.dynamic-light-card')!).color}`; },
-      err => { w.__cardState = `rejected:${String(err)}`; },
+
+    await expect(page.locator('head link[data-webui-resource="test-light-link-card"]')).toHaveCount(1);
+    await page.waitForTimeout(80);
+    // $whenRendered() must still be waiting on STYLE_WORK while the stylesheet is in-flight.
+    expect(await page.evaluate(() => (window as unknown as { __cardState: string }).__cardState)).toBe('pending');
+
+    // Release the stylesheet: $whenRendered() resolves with styled DOM.
+    gate.resolve();
+    await expect.poll(() =>
+      page.evaluate(() => (window as unknown as { __cardState: string }).__cardState),
+    ).toBe('resolved:rgb(17, 47, 83)');
+
+    // Now test 404 error settlement: $whenRendered() rejects cleanly without hanging and evicts the failed link.
+    await page.route('**/lazy-light-link/broken-card.css', route =>
+      route.fulfill({ status: 404, contentType: 'text/css', body: '' }),
     );
-  });
-
-  await expect(page.locator('head link[data-webui-resource="test-light-link-card"]')).toHaveCount(1);
-  await page.waitForTimeout(80);
-  // $whenRendered() must still be waiting on STYLE_WORK while the stylesheet is in-flight.
-  expect(await page.evaluate(() => (window as unknown as { __cardState: string }).__cardState)).toBe('pending');
-
-  // Release the stylesheet: $whenRendered() resolves with styled DOM.
-  gate.resolve();
-  await expect.poll(() =>
-    page.evaluate(() => (window as unknown as { __cardState: string }).__cardState),
-  ).toBe('resolved:rgb(17, 47, 83)');
-
-  // Now test 404 error settlement: $whenRendered() rejects cleanly without hanging and evicts the failed link.
-  await page.route('**/lazy-light-link/broken-card.css', route =>
-    route.fulfill({ status: 404, contentType: 'text/css', body: '' }),
-  );
-  const errorResult = await page.evaluate(async () => {
-    window.__webuiRegisterComponentStyles?.({
-      version: 1,
-      strategy: 'link',
-      resources: { 'test-light-link-broken': { kind: 'link', href: '/lazy-light-link/broken-card.css' } },
-      closures: { 'test-light-link-broken': ['test-light-link-broken'] },
+    const errorResult = await page.evaluate(async () => {
+      window.__webuiRegisterComponentStyles?.({
+        version: 1,
+        strategy: 'link',
+        resources: { 'test-light-link-broken': { kind: 'link', href: '/lazy-light-link/broken-card.css' } },
+        closures: { 'test-light-link-broken': ['test-light-link-broken'] },
+      });
+      const card = document.createElement('test-light-link-broken') as HTMLElement & { $whenRendered(): Promise<void> };
+      document.body.append(card);
+      try {
+        await card.$whenRendered();
+        return 'resolved';
+      } catch (err) {
+        return `rejected:${err instanceof Error ? err.message : String(err)}`;
+      }
     });
-    const card = document.createElement('test-light-link-broken') as HTMLElement & { $whenRendered(): Promise<void> };
-    document.body.append(card);
-    try {
-      await card.$whenRendered();
-      return 'resolved';
-    } catch (err) {
-      return `rejected:${err instanceof Error ? err.message : String(err)}`;
-    }
+    expect(errorResult).toContain('rejected:');
+    await expect(page.locator('head link[data-webui-resource="test-light-link-broken"]')).toHaveCount(0);
   });
-  expect(errorResult).toContain('rejected:');
-  await expect(page.locator('head link[data-webui-resource="test-light-link-broken"]')).toHaveCount(0);
-});
+}

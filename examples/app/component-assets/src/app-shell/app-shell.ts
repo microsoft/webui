@@ -2,10 +2,7 @@
 // Licensed under the MIT license.
 
 import { WebUIElement, attr, observable } from '@microsoft/webui-framework';
-import {
-  defineComponentAsset,
-  preloadComponentAssetStyles,
-} from '@microsoft/webui-framework/component-asset-runtime.js';
+import { preloadComponentAssetStyles } from '../../.webui/aot/component-assets.client.mjs';
 
 async function fetchPanelData() {
   const response = await fetch('./lazy-panel-data.json');
@@ -23,16 +20,19 @@ export class AppShell extends WebUIElement {
   async loadPanel(name: 'lazy-panel' | 'secondary-panel', open = false): Promise<void> {
     const primary = name === 'lazy-panel';
     try {
-      preloadComponentAssetStyles(name);
-      const root = primary
-        ? import('../../.webui/lazy-panel.webui.js')
-        : import('../../.webui/secondary-panel.webui.js');
-      const loaded = root.then<HTMLElement | void>(({ default: payload }) => {
-        const asset = defineComponentAsset(payload);
-        return open ? asset.create() : asset.preload();
-      });
-      const [panel, state] = await Promise.all([loaded, open && primary ? fetchPanelData() : undefined]);
-      if (!panel) return;
+      const styles = preloadComponentAssetStyles(name, open ? undefined : 'low');
+      const [panelMod, sharedMod, state] = await Promise.all([
+        primary
+          ? import('../../.webui/aot/components/lazy-panel.client.mjs')
+          : import('../../.webui/aot/components/secondary-panel.client.mjs'),
+        import('../../.webui/aot/components/shared-detail.client.mjs'),
+        open && primary ? fetchPanelData() : undefined,
+        open ? styles : undefined,
+      ]);
+      sharedMod.register();
+      panelMod.register();
+      if (!open) return;
+      const panel = document.createElement(name);
       if (primary) (panel as HTMLElement & { setState(value: unknown): void }).setState(state);
       const slot = primary ? this.panelSlot : this.secondaryPanelSlot;
       slot.replaceChildren(panel);

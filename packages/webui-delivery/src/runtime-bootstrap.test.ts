@@ -32,16 +32,11 @@ function installDataElement(json: unknown): { textContent: string; removed: bool
   return el;
 }
 
-test('loadRuntimeBootstrap losslessly merges pre-registered templates, inventory, and styles', () => {
+test('loadRuntimeBootstrap losslessly merges pre-registered staticHosts, styleInventory, and styles', () => {
   window.__webui = {
     buildId: 'b-1',
-    inventory: '01',
     styleInventory: '04',
-    templates: {
-      'preloaded-card': { v: 8, h: '<article>Full</article>' },
-      'preloaded-elided': { v: 8, h: '', se: 1 },
-      'cached-only': { v: 8, h: '<aside></aside>' },
-    },
+    staticHosts: ['preloaded-host', 'shared-host'],
     componentStyles: {
       version: 1,
       strategy: 'style',
@@ -52,14 +47,9 @@ test('loadRuntimeBootstrap losslessly merges pre-registered templates, inventory
 
   const el = installDataElement({
     buildId: 'b-1',
-    inventory: '02',
     styleInventory: '08',
     state: { page: 'home' },
-    templates: {
-      'preloaded-card': { v: 8, h: '', se: 1 },
-      'preloaded-elided': { v: 8, h: '<main>Upgraded</main>' },
-      'ssr-card': { v: 8, h: '<p></p>' },
-    },
+    staticHosts: ['shared-host', 'ssr-host'],
     componentStyles: {
       version: 1,
       strategy: 'style',
@@ -72,62 +62,40 @@ test('loadRuntimeBootstrap losslessly merges pre-registered templates, inventory
 
   assert.equal(el.removed, true);
   assert.deepEqual(window.__webui?.state, { page: 'home' });
-  const templates = (window.__webui as { templates?: Record<string, { h?: string; se?: number }> })?.templates;
-  assert.equal(templates?.['cached-only']?.h, '<aside></aside>');
-  assert.equal(templates?.['ssr-card']?.h, '<p></p>');
-  assert.equal(templates?.['preloaded-card']?.h, '<article>Full</article>');
-  assert.equal(templates?.['preloaded-card']?.se, undefined);
-  assert.equal(templates?.['preloaded-elided']?.h, '<main>Upgraded</main>');
-  assert.equal(window.__webui?.inventory, '03');
+  assert.deepEqual(window.__webui?.staticHosts, ['preloaded-host', 'shared-host', 'ssr-host']);
   assert.equal(window.__webui?.styleInventory, '0c');
   assert.ok(window.__webui?.componentStyles?.resources['cached-only']);
   assert.ok(window.__webui?.componentStyles?.resources['ssr-card']);
 });
 
-test('loadRuntimeBootstrap merges pre-registered shared-module templates and preserves buildId', () => {
-  const preRegisteredHome = { v: 8 as const, h: '<main>Cached</main>' };
+test('loadRuntimeBootstrap merges pre-registered staticHosts and preserves buildId', () => {
   window.__webui = {
     buildId: 'sha256:warm-build',
-    templates: {
-      'shell-header': { v: 8, h: '<header>Warm</header>' },
-      'route-home': preRegisteredHome,
-    },
+    staticHosts: ['shell-header'],
   };
   const el = installDataElement({
     state: { user: 'Ada' },
     chain: [{ component: 'route-home', path: '/', params: {} }],
-    inventory: '03',
-    templates: {
-      'route-home': { v: 8, h: '<main>Cached</main>' },
-      'uncached-leaf': { v: 8, h: '<span>Fresh</span>' },
-    },
+    styleInventory: '03',
+    staticHosts: ['shell-header', 'uncached-leaf'],
   });
 
   loadRuntimeBootstrap();
 
   assert.equal(window.__webui?.buildId, 'sha256:warm-build');
-  assert.equal(
-    window.__webui?.templates?.['route-home'],
-    preRegisteredHome,
-    'pre-registered TemplateMeta identity must win over duplicate #webui-data entry',
-  );
-  assert.deepEqual(Object.keys(window.__webui?.templates ?? {}).sort(), [
-    'route-home',
-    'shell-header',
-    'uncached-leaf',
-  ]);
+  assert.deepEqual(window.__webui?.staticHosts, ['shell-header', 'uncached-leaf']);
+  assert.equal(window.__webui?.styleInventory, '03');
   assert.equal(el.removed, true);
 });
 
-test('loadRuntimeBootstrap rejects mismatched buildId between shared module and #webui-data', () => {
+test('loadRuntimeBootstrap rejects mismatched buildId between pre-registered metadata and #webui-data', () => {
   window.__webui = {
     buildId: 'sha256:old-build',
-    templates: { 'shell-header': { v: 8, h: '<header></header>' } },
+    staticHosts: ['shell-header'],
   };
   installDataElement({
     buildId: 'sha256:new-build',
     state: {},
-    templates: {},
   });
 
   assert.throws(() => loadRuntimeBootstrap(), /Resources use different builds/);
@@ -172,61 +140,28 @@ test('router-first bootstrap preserves lazy-entry _ls so existing and late guard
   let router: WebUIRouter | undefined;
   Object.defineProperty(globalThis, 'Element', { configurable: true, value: MockEl });
   try {
-    // 1. Evaluate lazy-entry.js before router initialization (publishes window.__webui._ls).
-    const { registerGeneratedLazyScripts } = await import('@microsoft/webui-framework/lazy.js');
-    const { whenHydrated } = await import('@microsoft/webui-framework/hydration.js');
-    const { WebUIElement } = await import('@microsoft/webui-framework');
-    assert.ok(Array.isArray((window.__webui as { _ls?: unknown } | undefined)?._ls));
+    // 1. Pre-populate window.__webui._ls before router initialization.
+    const failErr = new SyntaxError('routed lazy chunk syntax error');
+    const bridge = [new Map<string, unknown>([['route-failed-child', [failErr, true]]]), new Map()] as const;
+    (window as { __webui?: Record<string, unknown> }).__webui = { _ls: bridge };
 
     // 2. Start the router before any framework template lookup; start() -> initialize() calls loadRuntimeBootstrap().
     installDataElement({
       state: { user: 'Ada' },
       chain: [{ component: 'route-owner', path: '/', params: {} }],
-      templates: {
-        'route-owner': { v: 8, h: '', lp: { 'route-owner::lazy:@0': '/packs/route-owner.json' } },
-        'route-owner::lazy:@0': { v: 8, h: '', f: 'route-owner::lazy:@0', o: 'route-owner' },
-      },
     });
     router = new WebUIRouter();
     router.start({});
-    assert.ok(
-      Array.isArray((window.__webui as { _ls?: unknown } | undefined)?._ls),
+    assert.equal(
+      (window.__webui as { _ls?: unknown } | undefined)?._ls,
+      bridge,
       'loadRuntimeBootstrap must preserve _ls on window.__webui',
     );
 
-    // 3. Register a terminal lazy script failure, open an existing guarded wait, and trigger activation.
-    const failErr = new SyntaxError('routed lazy chunk syntax error');
-    registerGeneratedLazyScripts(
-      { 'route-owner::lazy:@0': ['route-failed-child'] },
-      { 'route-failed-child': () => Promise.reject(failErr) },
-    );
-
-    const owner = new MockEl() as unknown as Element & { $meta?: unknown };
-    (owner as unknown as MockEl).localName = 'route-owner';
-    owner.$meta = window.__webui?.templates?.['route-owner'];
+    // 3. whenHydrated observes the preserved _ls terminal failure without hanging.
+    const { whenHydrated } = await import('@microsoft/webui-framework/hydration.js');
     const child = new MockEl() as unknown as Element;
     (child as unknown as MockEl).localName = 'route-failed-child';
-    (child as unknown as MockEl).parentNode = owner;
-
-    let existingRan = 0;
-    const existingWait = whenHydrated(child, () => {
-      existingRan++;
-      return 'should-not-run';
-    });
-
-    const toggleCond = (WebUIElement.prototype as unknown as {
-      $toggleCond: (inst: unknown, index: number) => void;
-    }).$toggleCond;
-    const fakeComment = { parentNode: owner };
-    toggleCond.call(owner, {
-      meta: { c: [[[() => true], 'route-owner::lazy:@0']] },
-      conds: [fakeComment],
-      scope: {},
-      fragment: undefined,
-    }, 0);
-
-    await assert.rejects(existingWait, err => err === failErr);
-    assert.equal(existingRan, 0);
 
     let lateRan = 0;
     await assert.rejects(

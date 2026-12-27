@@ -54,14 +54,6 @@ pub struct BuildArgs {
     /// zero native addon required; runs on Node, Bun, Deno, and edge runtimes.
     #[arg(long)]
     pub emit_js_ssr: bool,
-
-    /// Emit split ahead-of-time JavaScript ESM client modules (`aot/entry.client.mjs`,
-    /// `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`, and for routed
-    /// apps `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`, each with `.d.mts`)
-    /// into `--modules-out` (defaulting to `--out`). Zero `eval`, strict CSP &
-    /// Trusted Types compliant; requires `--plugin webui`.
-    #[arg(long)]
-    pub emit_js_client: bool,
 }
 
 /// Derive `(module_filename, declaration_filename)` for `--emit-js-ssr` from the
@@ -75,18 +67,6 @@ fn js_ssr_output_names(protocol_name: &std::ffi::OsStr) -> (OsString, OsString) 
     let mut decl_name = stem.to_os_string();
     decl_name.push(".ssr.d.mts");
     (module_name, decl_name)
-}
-
-fn resolve_js_client_plugin(plugin: Option<Plugin>) -> Result<()> {
-    match plugin {
-        Some(Plugin::WebUI) => Ok(()),
-        Some(other) => anyhow::bail!(
-            "--emit-js-client requires `--plugin webui`, not `--plugin {other}`.\nhelp: Omit --emit-js-client or build with `--plugin webui`."
-        ),
-        None => anyhow::bail!(
-            "--emit-js-client requires `--plugin webui`.\nhelp: Pass `--plugin webui` alongside `--emit-js-client`."
-        ),
-    }
 }
 
 fn resolve_js_ssr_plugin(plugin: Option<Plugin>) -> Result<webui::JsSsrPlugin> {
@@ -303,14 +283,6 @@ fn run(args: &BuildArgs) -> Result<()> {
     let js_ssr_names = args
         .emit_js_ssr
         .then(|| js_ssr_output_names(&protocol_name));
-    if args.emit_js_client {
-        resolve_js_client_plugin(args.app_args.plugin)?;
-        if !args.emit_component_assets.is_empty() {
-            anyhow::bail!(
-                "--emit-js-client cannot be combined with --emit-component-assets: emitted component assets carry interpreted runtime metadata. Omit --emit-js-client when emitting component assets."
-            );
-        }
-    }
 
     let mut build_options = args.app_args.to_build_options(&app)?;
     build_options.component_asset_roots = args.emit_component_assets.clone();
@@ -335,27 +307,14 @@ fn run(args: &BuildArgs) -> Result<()> {
         ),
         None => None,
     };
-    let js_client_output = if args.emit_js_client {
-        Some(
-            webui::emit_js_client(
-                &result.protocol,
-                &webui::JsClientOptions {
-                    entry: args.app_args.entry.clone(),
-                    ..webui::JsClientOptions::default()
-                },
-            )
-            .with_context(|| "Failed to emit split AOT JS client modules")?,
-        )
-    } else {
-        None
-    };
+    let js_client_output = result.js_client_output.as_ref();
     validate_output_file_names(
         &OutputValidation {
             out_dir: &out_dir,
             modules_out,
             protocol_name: &protocol_name,
             js_ssr_names: js_ssr_names.as_ref(),
-            js_client_output: js_client_output.as_ref(),
+            js_client_output,
             metafile: metafile.as_deref(),
         },
         &result,
@@ -383,16 +342,13 @@ fn run(args: &BuildArgs) -> Result<()> {
             },
         )?;
     }
-    if let Some(client_out) = &js_client_output {
-        for file in &client_out.files {
-            let dest = modules_out.join(&file.path);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("Failed to create {}", parent.display()))?;
-            }
-            fs::write(&dest, &file.content)
-                .with_context(|| format!("Failed to write {}", dest.display()))?;
-        }
+    if let Some(client_out) = js_client_output {
+        webui::write_js_client_files(modules_out, client_out).with_context(|| {
+            format!(
+                "Failed to write AOT client modules to {}",
+                modules_out.display()
+            )
+        })?;
     }
     for (name, content) in &result.css_files {
         fs::write(out_dir.join(name), content)
@@ -490,7 +446,7 @@ fn run(args: &BuildArgs) -> Result<()> {
             .sum::<usize>()
         + usize::from(metafile_written)
         + if js_ssr_names.is_some() { 2 } else { 0 }
-        + js_client_output.as_ref().map_or(0, |c| c.files.len());
+        + js_client_output.map_or(0, |c| c.files.len());
     output::success(&format!(
         "Wrote {}",
         console::style(Path::new(&protocol_name).display()).bold()
@@ -502,7 +458,7 @@ fn run(args: &BuildArgs) -> Result<()> {
             console::style(Path::new(decl_name).display()).bold()
         ));
     }
-    if let Some(client_out) = &js_client_output {
+    if let Some(client_out) = js_client_output {
         output::success(&format!(
             "Wrote {} ({} split AOT client files) to {}",
             console::style(&client_out.entry).bold(),
@@ -552,7 +508,6 @@ pub fn build(app: &std::path::Path, out: &std::path::Path, entry: &str) -> Resul
         metafile: None,
         theme: None,
         emit_js_ssr: false,
-        emit_js_client: false,
     })
 }
 
@@ -645,7 +600,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -679,7 +633,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         }
     }
 
@@ -707,9 +660,11 @@ mod tests {
         assert_eq!(protocol.asset_base, "https://cdn.example.com/b123/");
         assert_eq!(protocol.components["my-card"].css_href, "my-card.css");
         assert!(out_dir.path().join("my-card.css").exists());
-        let template = &protocol.components["my-card"].template_json;
-        assert!(template.contains(r#""lp":{"my-card::lazy:@0":"_webui/packs/my-card."#));
-        assert!(!template.contains("cdn.example.com"));
+        assert!(protocol.components["my-card"].has_client_template);
+        let aot_card =
+            fs::read_to_string(out_dir.path().join("aot/components/my-card.client.mjs")).unwrap();
+        assert!(aot_card.contains("../lazy/my-card-lazy-0.client.mjs"));
+        assert!(!aot_card.contains("cdn.example.com"));
 
         let error = run(&asset_base_build_args(
             app_dir.path(),
@@ -763,7 +718,6 @@ mod tests {
             metafile: Some(out_dir.path().join("component-assets.meta.json")),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -842,7 +796,6 @@ mod tests {
             metafile: Some(metafile.clone()),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -898,7 +851,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -939,7 +891,6 @@ mod tests {
             metafile: Some(collision.clone()),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -987,7 +938,6 @@ mod tests {
             metafile: Some(real_out.join("protocol.bin")),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -1035,7 +985,6 @@ mod tests {
             metafile: Some(target.join("protocol.bin")),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -1082,7 +1031,6 @@ mod tests {
             metafile: Some(metafile_alias),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -1127,7 +1075,6 @@ mod tests {
             metafile: Some(metafile),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         });
 
         assert!(result.is_err());
@@ -1163,7 +1110,6 @@ mod tests {
             metafile: Some(out_dir.path().join("meta.json")),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -1201,7 +1147,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         }
     }
 
@@ -1229,7 +1174,7 @@ mod tests {
 
         let module_path = out_dir.path().join(webui::LAZY_SCRIPTS_MODULE);
         let module = fs::read_to_string(&module_path).unwrap();
-        assert!(module.contains("registerGeneratedLazyScripts({"));
+        assert!(module.contains("_rls({"));
         assert!(!out_dir.path().join("lazy-regions.webui.js").exists());
         let (_, import) = module
             .split_once("\"settings-panel\": () => import(\"")
@@ -1384,7 +1329,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         });
 
         let error = result.unwrap_err();
@@ -1426,7 +1370,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -1558,7 +1501,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -1636,7 +1578,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -1719,7 +1660,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -1794,7 +1734,6 @@ mod tests {
                     .to_string(),
             ),
             emit_js_ssr: false,
-            emit_js_client: false,
         });
 
         let err = result.expect_err("missing theme token must fail");
@@ -1841,7 +1780,6 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         })
         .unwrap();
 
@@ -1937,7 +1875,6 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         };
         execute(&link_args).unwrap();
 
@@ -1991,7 +1928,6 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         };
         execute(&style_args).unwrap();
         let style_proto =
@@ -2027,7 +1963,6 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: false,
         };
         execute(&module_args).unwrap();
         let module_proto = WebUIProtocol::from_protobuf(
@@ -2075,7 +2010,6 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: true,
-            emit_js_client: false,
         };
         run(&args).unwrap();
 
@@ -2161,7 +2095,6 @@ mod tests {
   renderToBytes,
   streamResponse,
   renderPartial,
-  renderComponentTemplates,
   tokens,
   type RenderOptions,
   type StreamOptions,
@@ -2177,10 +2110,9 @@ const streamOpts: StreamOptions = { entry: "index.html" };
 const session: StreamingSession = streamResponse(streamOpts);
 const step: StreamStep = session.start({ msg: "hi" });
 const partial: string = renderPartial({ msg: "hi" }, "index.html", "/", "");
-const tmpls: string = renderComponentTemplates(["my-card"], "");
 const toks: string[] = tokens();
 const customHtml: string = renderCustom({ msg: "hi" });
-void [html, bytes, step, partial, tmpls, toks, customHtml];
+void [html, bytes, step, partial, toks, customHtml];
 "#,
         )
         .unwrap();
@@ -2226,7 +2158,6 @@ void [html, bytes, step, partial, tmpls, toks, customHtml];
             modules_out: None,
             theme: None,
             emit_js_ssr: true,
-            emit_js_client: false,
         })
         .unwrap_err();
         assert!(
@@ -2271,7 +2202,6 @@ void [html, bytes, step, partial, tmpls, toks, customHtml];
             modules_out: Some(modules_dir.clone()),
             theme: None,
             emit_js_ssr: false,
-            emit_js_client: true,
         })
         .unwrap();
 
@@ -2306,11 +2236,11 @@ void [html, bytes, step, partial, tmpls, toks, customHtml];
     }
 
     #[test]
-    fn test_build_emit_js_client_requires_webui_plugin() {
+    fn test_build_skips_js_client_without_webui_plugin() {
         let app_dir = create_app_dir(&[("index.html", "<div>{{msg}}</div>")]);
-        let out_dir = TempDir::new().unwrap();
         for plugin in [None, Some(Plugin::FastV3)] {
-            let err = run(&BuildArgs {
+            let out_dir = TempDir::new().unwrap();
+            run(&BuildArgs {
                 app_args: AppArgs {
                     app: app_dir.path().to_path_buf(),
                     entry: "index.html".to_string(),
@@ -2333,12 +2263,11 @@ void [html, bytes, step, partial, tmpls, toks, customHtml];
                 modules_out: None,
                 theme: None,
                 emit_js_ssr: false,
-                emit_js_client: true,
             })
-            .unwrap_err();
+            .unwrap();
             assert!(
-                err.to_string().contains("--emit-js-client"),
-                "unexpected error for plugin {plugin:?}: {err}"
+                !out_dir.path().join("aot").exists(),
+                "expected no aot/ output for plugin {plugin:?}"
             );
         }
     }

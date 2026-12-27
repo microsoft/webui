@@ -112,10 +112,9 @@ fn options(app: &Path, css: CssStrategy) -> BuildOptions {
 }
 
 fn metadata(result: &BuildResult, id: &str) -> Value {
-    let json = result.protocol.components.get(id).map_or_else(
-        || &result.protocol.client_fragments[id].template_json,
-        |component| &component.template_json,
-    );
+    let json = result
+        .component_template_json(id)
+        .expect("build-time template artifact");
     serde_json::from_str(json).unwrap()
 }
 
@@ -151,16 +150,14 @@ fn registered_stylesheets(pack: &LazyPackFile) -> Vec<String> {
 
 fn templates(result: &BuildResult) -> impl Iterator<Item = &str> {
     result
-        .protocol
-        .components
-        .values()
+        .component_templates
+        .iter()
         .map(|component| component.template_json.as_str())
         .chain(
             result
-                .protocol
-                .client_fragments
+                .client_fragment_templates
                 .values()
-                .map(|fragment| fragment.template_json.as_str()),
+                .map(String::as_str),
         )
 }
 

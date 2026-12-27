@@ -19,7 +19,7 @@ test.describe('HTML-only dormant host fixture', () => {
   });
 
   test('registers without consuming bootstrap state or hydrating SSR DOM', async ({ page }) => {
-    await expect(page.locator('script[src="/dist/static-host.js"]')).toHaveCount(1);
+    await expect(page.locator('script[src="/dist/html-only-ssr/static-host.js"]')).toHaveCount(1);
     expect(await page.evaluate(() => customElements.get('test-html-only') !== undefined)).toBe(true);
 
     await expect(page.locator('test-html-only .heading')).toHaveText('Contacts');
@@ -30,10 +30,10 @@ test.describe('HTML-only dormant host fixture', () => {
     await expect(page.locator('test-html-only .details')).toHaveCount(0);
     const data = await page.evaluate(() => ({
       state: window.__webui?.state,
-      templates: window.__webui?.templates,
+      hasAotSpec: (document.querySelector('test-html-only') as { $s?: unknown } | null)?.$s !== undefined,
     }));
     expect(data.state).toEqual({});
-    expect(Object.keys(data.templates ?? {})).toEqual(['test-html-only']);
+    expect(data.hasAotSpec).toBe(true);
     expect(await page.evaluate(
       () => performance.getEntriesByName('webui:hydrate:total', 'measure').length,
     )).toBe(0);

@@ -316,16 +316,6 @@ fn fast_link_templates_resolve_asset_bases_without_rewriting_authored_links() {
             );
             assert!(template.contains(r#"href="authored.css""#), "{template}");
         }
-        let partial = protocol
-            .render_component_templates(&["my-card"], "")
-            .unwrap();
-        let template = partial["templates"]["my-card"].as_str().unwrap();
-        assert!(template.contains("data-webui-stylesheet"), "{template}");
-        assert!(
-            template.contains(&format!(r#"href="{filename}""#)),
-            "{template}"
-        );
-        assert!(template.contains(r#"href="authored.css""#), "{template}");
     }
 }
 

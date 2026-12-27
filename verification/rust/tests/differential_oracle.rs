@@ -352,11 +352,11 @@ fn rust_ssr_and_ts_framework_condition_plans_agree_across_edge_cases() {
         .and_then(|p| p.parent())
         .expect("workspace root")
         .to_path_buf();
-    let fw_template_el = workspace_root.join("packages/webui-framework/dist/template-element.js");
+    let fw_aot_runtime = workspace_root.join("packages/webui-framework/dist/aot-runtime.js");
     assert!(
-        fw_template_el.exists(),
+        fw_aot_runtime.exists(),
         "missing built framework artifact {}; run `pnpm --filter @microsoft/webui-framework build` first",
-        fw_template_el.display()
+        fw_aot_runtime.display()
     );
 
     let conditions: &[(&str, &str)] = &[
@@ -408,13 +408,16 @@ fn rust_ssr_and_ts_framework_condition_plans_agree_across_edge_cases() {
     })
     .expect("build expr-probe");
 
-    let template_json = built
-        .protocol
-        .components
-        .get("expr-probe")
-        .expect("expr-probe component")
-        .template_json
-        .clone();
+    let js_client = built
+        .js_client_output
+        .as_ref()
+        .expect("default AOT js_client_output");
+    let shared_src = js_client
+        .file("aot/_shared.client.mjs")
+        .expect("aot/_shared.client.mjs");
+    let probe_src = js_client
+        .file("aot/components/expr-probe.client.mjs")
+        .expect("aot/components/expr-probe.client.mjs");
     let protocol = Protocol::new(built.protocol);
     let handler = WebUIHandler::new();
 
@@ -462,27 +465,46 @@ fn rust_ssr_and_ts_framework_condition_plans_agree_across_edge_cases() {
         rust_results.push(row);
     }
 
-    // Evaluate the exact compiled condition plans through @microsoft/webui-framework's
-    // `evalCondition` + `dotWalk` in Node.js and assert 100% agreement with Rust SSR.
-    let fw_url = format!(
+    // Evaluate the exact AOT-compiled condition functions emitted by webui-codegen-js
+    // through @microsoft/webui-framework's built `aot-runtime.js` (`_t`, `_ul`, `_r`)
+    // in Node.js and assert 100% agreement with Rust SSR across all proptest states.
+    let aot_runtime_url = format!(
         "file:///{}",
-        fw_template_el.to_string_lossy().replace('\\', "/")
+        fw_aot_runtime.to_string_lossy().replace('\\', "/")
     );
-    let diff_url = format!(
+    let aot_dir = dir.path().join("aot");
+    fs::create_dir_all(aot_dir.join("components")).expect("mkdir aot");
+    fs::write(aot_dir.join("_shared.client.mjs"), shared_src).expect("write _shared");
+    // Redirect `@microsoft/webui-framework/aot-runtime.js` to a tiny shim that re-exports
+    // the real built `aot-runtime.js` while intercepting `_cond` to record each boolean result.
+    let shim_file = aot_dir.join("_oracle_runtime.mjs");
+    fs::write(
+        &shim_file,
+        format!(
+            "export * from {aot_runtime_url:?};\nexport function _cond(_h, v, i, val) {{ v.out[i] = Boolean(val); }}\n"
+        ),
+    )
+    .expect("write _oracle_runtime.mjs");
+    let shim_url = format!(
         "file:///{}",
-        workspace_root
-            .join("packages/webui-framework/dist/element/diff.js")
-            .to_string_lossy()
-            .replace('\\', "/")
+        shim_file.to_string_lossy().replace('\\', "/")
     );
+    let rewritten_probe = probe_src.replace(
+        "\"@microsoft/webui-framework/aot-runtime.js\"",
+        &serde_json::to_string(&shim_url).expect("shim url json"),
+    );
+    let probe_file = aot_dir.join("components/expr-probe.client.mjs");
+    fs::write(&probe_file, rewritten_probe).expect("write probe module");
+    let probe_url = format!(
+        "file:///{}",
+        probe_file.to_string_lossy().replace('\\', "/")
+    );
+
     let payload_file = dir.path().join("expr_payload.json");
     fs::write(
         &payload_file,
-        serde_json::to_string(&json!({
-            "meta": serde_json::from_str::<Value>(&template_json).expect("parse template_json"),
-            "states": states,
-        }))
-        .expect("serialize payload"),
+        serde_json::to_string(&json!({ "states": states, "count": conditions.len() }))
+            .expect("serialize payload"),
     )
     .expect("write payload");
     let payload_path_json =
@@ -492,20 +514,13 @@ fn rust_ssr_and_ts_framework_condition_plans_agree_across_edge_cases() {
     let runner_src = format!(
         r#"if (typeof globalThis.HTMLElement === 'undefined') {{ globalThis.HTMLElement = class {{}}; }}
 import {{ readFileSync }} from 'node:fs';
-const {{ evalCondition }} = await import({fw_url:?});
-const {{ dotWalk }} = await import({diff_url:?});
-const {{ meta, states }} = JSON.parse(readFileSync({payload_path_json}, 'utf8'));
-const paths = meta.p ?? [];
-const conds = meta.c ?? [];
+const {{ template }} = await import({probe_url:?});
+const {{ states, count }} = JSON.parse(readFileSync({payload_path_json}, 'utf8'));
 const out = states.map(state => {{
-  const host = {{
-    $resolveValue(pathSpec) {{
-      if (typeof pathSpec === 'string') return dotWalk(state, pathSpec, 0);
-      if (Array.isArray(pathSpec)) return dotWalk(state, pathSpec, 0);
-      return undefined;
-    }},
-  }};
-  return conds.map(entry => Boolean(evalCondition(host, entry[0], undefined, paths)));
+  const host = {{ $ts: state, $a: () => false, $k: () => true }};
+  const view = {{ out: new Array(count).fill(false) }};
+  template.r.p(host, view, undefined, undefined, false, true);
+  return view.out;
 }});
 process.stdout.write(JSON.stringify(out));
 "#

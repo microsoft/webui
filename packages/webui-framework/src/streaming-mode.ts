@@ -23,8 +23,12 @@
 let cached: boolean | undefined;
 
 /** Shared activation hook installed on streamed template elements. */
-export const STREAMING_BOUNDARY_ACTIVATE = Symbol.for(
+export const STREAMING_BOUNDARY_ACTIVATE = /* @__PURE__ */ Symbol.for(
   'microsoft.webui.boundaryActivate',
+);
+/** Shared abandon hook invoked on fatal streaming failure to clear deferred roots. */
+export const STREAMING_BOUNDARY_ABANDON = /* @__PURE__ */ Symbol.for(
+  'microsoft.webui.boundaryAbandon',
 );
 /** Optional coordinator-owned resume seam; ordinary pages allocate no registry. */
 export let resumeStreamingRoot: ((element: Element) => boolean) | undefined;
@@ -89,7 +93,7 @@ export type ActivationOutcome =
 export function isStreamingHydrationMode(): boolean {
   if (cached !== undefined) return cached;
   cached = typeof document !== 'undefined' &&
-    !!document.querySelector('meta[name="webui-streaming"][content="1"]');
+    !!document.querySelector?.('meta[name="webui-streaming"][content="1"]');
   return cached;
 }
 

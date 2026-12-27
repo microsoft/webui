@@ -3,9 +3,10 @@
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js';
+import { registerAotClient } from '../.webui/aot/entry.client.mjs';
 import './metric-card/metric-card.js';
 
-startRuntime({ styles: lightLinkStyles });
+startRuntime({ client: registerAotClient, styles: lightLinkStyles });
 
 // Populate the browser-capability pill and live commit timeline from
 // performance marks recorded unconditionally by the streaming coordinator.

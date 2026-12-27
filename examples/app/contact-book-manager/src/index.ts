@@ -5,6 +5,8 @@ import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+import { registerAotClient } from '../.webui/aot/entry.client.mjs';
+import { loadRouteAotClient } from '../.webui/aot/routes.client.mjs';
 /**
  * Contact-book-manager entry point — bootstraps WebUI Framework hydration
  * and the client-side router.
@@ -17,7 +19,7 @@ import { router } from './router.js';
 // Shell component — eagerly loaded.
 import './cb-app/cb-app.js';
 
-startRuntime({ styles: linkStyles, staticHosts, renderCompletion });
+startRuntime({ client: registerAotClient, aotRoutes: loadRouteAotClient, styles: linkStyles, staticHosts, renderCompletion });
 
 // Listen for the framework's global hydration-complete event.
 window.addEventListener('webui:hydration-complete', onHydrationComplete);
@@ -29,6 +31,7 @@ function onHydrationComplete(): void {
   // Start router AFTER hydration — shadow roots are ready.
   // Page components use lazy loaders for code-split navigation.
   router.start({
+    aotRoutes: loadRouteAotClient,
     transport: ndjson(),
     boundaries: routeBoundaries,
     transitions: viewTransitions,

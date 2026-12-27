@@ -2,17 +2,20 @@
 // Licensed under the MIT license.
 
 /**
- * Chromium memory & frame-time benchmark for `@microsoft/webui-framework/virtual/*`:
+ * Chromium memory & frame-time benchmark for `@microsoft/webui-framework/virtual.js`:
  * Compares plain `<for>` (Before) vs opt-in virtualized `<for virtual-*>` (After) across:
- * 1. Flat lists at 1,000, 10,000 (mount/unmount, PURE_FLAT_ROW, measured), and 50,000 rows.
+ * 1. Flat lists at 1,000, 10,000 (fixed & measured), and 50,000 rows.
  * 2. Heavy Shadow DOM custom-element rows (5,000 `<bench-card>` instances).
  * 3. 2D uniform ARIA grid (200 x 20 = 4,000 cells).
- * 4. Sparse 10,000,000-row virtual list with `@microsoft/webui-framework/virtual/rail.js`.
+ * 4. Sparse 10,000,000-row virtual list with automatic scroll-rail scaling.
  */
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadWorkspaceWebui } from './lib/index.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 const require = createRequire(join(root, 'packages', 'webui-framework', 'package.json'));
@@ -26,6 +29,40 @@ const percentile = (values, p) => {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))];
 };
+
+async function compileVirtAot() {
+  const { buildWebuiProtocol, createRuntimeDefines } = await loadWorkspaceWebui();
+  const dir = mkdtempSync(join(tmpdir(), 'webui-virt-bench-'));
+  const write = (rel, text) => {
+    const full = join(dir, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, text, 'utf8');
+  };
+  write('index.html', '<!doctype html><html><body><bench-plain></bench-plain><bench-vfixed></bench-vfixed><bench-vmeasured></bench-vmeasured><bench-vsparse></bench-vsparse><bench-plain-shadow></bench-plain-shadow><bench-vfixed-shadow></bench-vfixed-shadow><bench-plain-grid></bench-plain-grid><bench-vgrid></bench-vgrid><bench-card></bench-card></body></html>');
+  const flatBody = '<div class="row"><span>{{item.label}}</span><small>{{item.sub}}</small></div>';
+  const cardBody = '<bench-card class="row" title="{{item.label}}" subtitle="{{item.sub}}"></bench-card>';
+  const gridBody = '<div class="gcell" role="gridcell"><span>{{item.label}}</span></div>';
+  const comps = [
+    ['bench-card', '<div class="card"><strong>{{title}}</strong><span>{{subtitle}}</span><button type="button">Open</button></div>'],
+    ['bench-plain', `<div class="vp"><for each="item in items" key="{{item.id}}">${flatBody}</for></div>`],
+    ['bench-vfixed', `<div class="vp"><for each="item in items" key="{{item.id}}" virtual-row-size="36px">${flatBody}</for></div>`],
+    ['bench-vmeasured', `<div class="vp"><for each="item in items" key="{{item.id}}" virtual-estimate-size="44px">${flatBody}</for></div>`],
+    ['bench-vsparse', `<div class="vp"><for each="item in items" key="{{item.id}}" virtual-row-size="36px" virtual-count="{{total}}" virtual-start="{{offset}}" @virtual-range="{onRange(e)}">${flatBody}</for></div>`],
+    ['bench-plain-shadow', `<div class="vp"><for each="item in items" key="{{item.id}}">${cardBody}</for></div>`],
+    ['bench-vfixed-shadow', `<div class="vp"><for each="item in items" key="{{item.id}}" virtual-row-size="48px">${cardBody}</for></div>`],
+    ['bench-plain-grid', `<div class="vp grid-plain"><for each="item in items" key="{{item.id}}">${gridBody}</for></div>`],
+    ['bench-vgrid', `<div class="vp" role="grid"><for each="item in items" key="{{item.id}}" virtual-row-size="40px" virtual-column-size="100px" virtual-columns="20">${gridBody}</for></div>`],
+  ];
+  for (const [tag, html] of comps) {
+    write(`${tag}/${tag}.html`, html);
+    write(`${tag}/${tag}.ts`, 'export {};\n');
+  }
+  const built = buildWebuiProtocol({ appDir: dir, entry: 'index.html', css: 'style', dom: 'shadow', plugin: 'webui', minify: true, keepClientTemplates: true });
+  for (const [rel, content] of Object.entries(built.jsClientFiles)) write(rel, content);
+  return { dir, entry: join(dir, built.jsClientEntry), defines: createRuntimeDefines(built) };
+}
+
+const aot = await compileVirtAot();
 
 async function bundleInline(contents) {
   const result = await build({
@@ -42,120 +79,29 @@ async function bundleInline(contents) {
     target: 'es2022',
     supported: { 'import-attributes': true },
     tsconfig: join(root, 'packages', 'webui-framework', 'tsconfig.test.json'),
-    define: { __WEBUI_DEV__: 'false' },
+    define: { __WEBUI_DEV__: 'false', ...aot.defines },
+    alias: {
+      '@microsoft/webui-framework/aot-runtime.js': join(root, 'packages', 'webui-framework', 'src', 'aot-runtime.ts'),
+      '@microsoft/webui-framework/render-completion.js': join(root, 'packages', 'webui-framework', 'src', 'render-completion-entry.ts'),
+      '@microsoft/webui-framework/runtime.js': join(root, 'packages', 'webui-framework', 'src', 'runtime.ts'),
+      '@microsoft/webui-framework/virtual.js': join(root, 'packages', 'webui-framework', 'src', 'virtual.ts'),
+      '@microsoft/webui-framework': join(root, 'packages', 'webui-framework', 'src', 'index.ts'),
+    },
     write: false,
   });
   return result.outputFiles[0].text;
 }
 
-const harnessCode = await bundleInline(`
-  import { __setPureFlatReuseEnabled } from '@microsoft/webui-framework/virtual/fixed.js';
-  import '@microsoft/webui-framework/virtual/measured.js';
-  import '@microsoft/webui-framework/virtual/grid.js';
-  import '@microsoft/webui-framework/virtual/rail.js';
+let harnessCode;
+try {
+  harnessCode = await bundleInline(`
+  import '@microsoft/webui-framework/virtual.js';
+  import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
   import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-  import { WebUIElement, observable, registerTemplateData } from '@microsoft/webui-framework';
+  import { WebUIElement, observable } from '@microsoft/webui-framework';
+  import { registerAotClient } from ${JSON.stringify(aot.entry)};
 
-  const listPaths = ['items', 'id', ['item', 'label'], ['item', 'sub']];
-  const gridPaths = ['items', 'id', ['item', 'label']];
-
-  const flatRowBlock = {
-    h: '<div class="row"><span></span><small></small></div>',
-    l: [2, 4, 0, 0],
-    tx: [
-      [[2, 0], [2]],
-      [[3, 0], [3]],
-    ],
-  };
-
-  const cardMeta = {
-    v: 8,
-    h: '<div class="card"><strong></strong><span></span><button type="button">Open</button></div>',
-    l: [2, 6, 0, 0, 0],
-    tx: [
-      [[2, 0], [0]],
-      [[3, 0], [1]],
-    ],
-    dp: { title: [0], subtitle: [1] },
-    p: ['title', 'subtitle'],
-    tr: ['title', 'subtitle'],
-    sd: 1,
-  };
-
-  const cardRowBlock = {
-    h: '<bench-card class="row"></bench-card>',
-    l: [2, 0],
-    a: [
-      ['title', 0, 2],
-      ['subtitle', 0, 3],
-    ],
-    ag: [[1, 0, 2]],
-  };
-
-  const gridCellBlock = {
-    h: '<div class="gcell" role="gridcell"><span></span></div>',
-    l: [2, 2, 0],
-    tx: [[[2, 0], [2]]],
-  };
-
-  registerTemplateData({
-    'bench-card': cardMeta,
-    'bench-plain': {
-      v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [[0, 'item', 0, [1, 0], 1]],
-      dp: { items: [0] }, p: listPaths,
-      b: [flatRowBlock], tr: ['items'], sd: 1,
-    },
-    'bench-vfixed': {
-      v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [[0, 'item', 0, [1, 0], 1]],
-      vp: [{ v: 1, r: 0, m: 0, rs: 36, sr: 0, an: 0, ck: 0, fl: 1 }],
-      dp: { items: [0] }, p: listPaths,
-      b: [flatRowBlock], tr: ['items'], sd: 1,
-    },
-    'bench-vmeasured': {
-      v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [[0, 'item', 0, [1, 0], 1]],
-      vp: [{ v: 1, r: 0, m: 1, rs: 44, sr: 0, an: 0, ck: 0, fl: 1 }],
-      dp: { items: [0] }, p: listPaths,
-      b: [flatRowBlock], tr: ['items'], sd: 1,
-    },
-    'bench-vsparse': {
-      v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [[0, 'item', 0, [1, 0], 1]],
-      vp: [{ v: 1, r: 0, m: 0, rs: 36, sr: 0, an: 0, ck: 0, fl: 3, ct: 'total', st: 'offset', rh: ['onRange', [['e']]] }],
-      dp: { items: [0], total: [0], offset: [0] }, p: listPaths,
-      b: [flatRowBlock], tr: ['items', 'total', 'offset'], sd: 1,
-    },
-    'bench-plain-shadow': {
-      v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [[0, 'item', 0, [1, 0], 1]],
-      dp: { items: [0] }, p: listPaths,
-      b: [cardRowBlock], tr: ['items'], sd: 1,
-    },
-    'bench-vfixed-shadow': {
-      v: 8, h: '<div class="vp"></div>', l: [2, 1],
-      r: [[0, 'item', 0, [1, 0], 1]],
-      vp: [{ v: 1, r: 0, m: 0, rs: 48, sr: 0, an: 0, ck: 0, fl: 0 }],
-      dp: { items: [0] }, p: listPaths,
-      b: [cardRowBlock], tr: ['items'], sd: 1,
-    },
-    'bench-plain-grid': {
-      v: 8, h: '<div class="vp grid-plain"></div>', l: [2, 1],
-      r: [[0, 'item', 0, [1, 0], 1]],
-      dp: { items: [0] }, p: gridPaths,
-      b: [gridCellBlock], tr: ['items'], sd: 1,
-    },
-    'bench-vgrid': {
-      v: 8, h: '<div class="vp" role="grid"></div>', l: [2, 1],
-      r: [[0, 'item', 0, [1, 0], 1]],
-      vp: [{ v: 1, r: 0, m: 2, rs: 40, sr: 0, an: 0, ck: 3, fl: 9, cs: 100, cp: 20 }],
-      dp: { items: [0] }, p: gridPaths,
-      b: [gridCellBlock], tr: ['items'], sd: 1,
-    },
-  });
-
-  startRuntime();
+  startRuntime({ client: registerAotClient, renderCompletion });
 
   class BenchCard extends WebUIElement {
     @observable title = '';
@@ -194,9 +140,12 @@ const harnessCode = await bundleInline(`
   BenchSparse.define('bench-vsparse');
 
   (window as any).__bench = {
-    setPureFlatReuse: __setPureFlatReuseEnabled,
+    setPureFlatReuse: (_enabled: boolean) => {},
   };
 `);
+} finally {
+  rmSync(aot.dir, { recursive: true, force: true });
+}
 
 const pageHtml = `<!doctype html>
 <html>

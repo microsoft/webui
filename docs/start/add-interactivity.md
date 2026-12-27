@@ -127,9 +127,10 @@ Create a browser entry that imports the component:
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { registerAotClient } from '../dist/aot/entry.client.mjs';
 import './my-counter/my-counter.js';
 
-startRuntime({ styles: linkStyles });
+startRuntime({ client: registerAotClient, styles: linkStyles });
 ```
 
 The `.js` import is intentional: esbuild and WebUI's automatic source
@@ -208,7 +209,7 @@ Keep your dependencies, script approvals, and other fields.
   "scripts": {
     "build:client": "node build-client.mjs",
     "build:protocol": "webui build ./src --out ./dist --plugin webui",
-    "build": "npm run build:client && npm run build:protocol",
+    "build": "npm run build:protocol && npm run build:client",
     "dev": "webui serve ./src --state ./data/state.json --plugin webui --servedir ./dist"
   }
 }

@@ -25,7 +25,7 @@ import type {
   TemplateBlockMeta,
   TemplateBlockReference,
   TemplateMeta,
-} from '../template.js';
+} from '../template-types.js';
 
 /** Mutable ownership state for one raw HTML (`{{{...}}}`) text binding. */
 export interface RawTextState {

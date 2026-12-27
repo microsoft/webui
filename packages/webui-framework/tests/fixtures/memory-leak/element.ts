@@ -1,19 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '@microsoft/webui-framework/runtime.js';
-import '@microsoft/webui-framework/lazy.js';
+import { releaseSSRBootstrapState, startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { _glz } from '@microsoft/webui-framework/aot-runtime.js';
 import { hydrationCompletion, whenHydrated } from '@microsoft/webui-framework/hydration.js';
 import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import {
   WebUIElement,
   attr,
   getSSRState,
-  getTemplate,
   observable,
   retainSSRState,
 } from '@microsoft/webui-framework';
-import { releaseNonRoutedSSRBootstrapState } from '../../../src/template-registry.js';
 
 startRuntime({ renderCompletion: hydrationCompletion });
 
@@ -263,7 +261,7 @@ window.__leakHarness = {
   },
 
   isLazyRegistered(): boolean {
-    return window.__webui?.templates?.[LAZY_REGION_ID] !== undefined;
+    return _glz(LAZY_REGION_ID) !== undefined;
   },
 
   runComponentDestroyScenario(count: number, mode: 'destroy' | 'disconnect') {
@@ -599,10 +597,9 @@ window.__leakHarness = {
     lazy.open = true;
     await lazy.$whenRendered();
 
-    const meta = getTemplate(LAZY_REGION_ID);
+    const meta = _glz(LAZY_REGION_ID);
     const panel = lazy.shadowRoot!.querySelector('.lazy-panel');
     const input = lazy.lazyInputEl;
-    if (meta) track(bucket, meta);
     if (panel) track(bucket, panel);
     if (input) track(bucket, input);
 
@@ -665,8 +662,6 @@ window.__leakHarness = {
     }
     await Promise.all(waits);
 
-    const meta = getTemplate(LAZY_REGION_ID);
-    if (meta) track(bucket, meta);
     for (let i = 0; i < mounted; i++) {
       const el = children[i] as LeakLazy;
       track(bucket, el);
@@ -701,7 +696,7 @@ window.__leakHarness = {
     const chunkPromise = new Promise<void>((resolve) => { finishChunk = resolve; });
     retainSSRState(chunkPromise, 5_000);
     // Simulate startup hydration completion firing while async chunk is still in flight.
-    releaseNonRoutedSSRBootstrapState();
+    releaseSSRBootstrapState();
     const visibleWhileLeased = getSSRState<string>('marker') === 'leased-ssr-state';
 
     stateObj = undefined;

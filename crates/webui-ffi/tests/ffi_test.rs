@@ -277,29 +277,19 @@ fn render_partial_returns_templates_inventory_and_chain() {
             "state should contain the passed-in data"
         );
 
-        assert!(
-            value.get("templates").is_some(),
-            "partial response should contain 'templates' field"
-        );
+        // Legacy FAST templates (`<f-template>`) are still emitted in `templates`,
+        // while interpreted component template `inventory` is no longer emitted.
         assert!(
             value["templates"].is_object(),
-            "templates should be an object"
+            "FAST legacy templates should still be returned as an object"
         );
         assert!(
-            !value["templates"]
-                .as_object()
-                .expect("templates is object")
-                .is_empty(),
-            "templates should not be empty for an empty inventory"
-        );
-
-        assert!(
-            value.get("inventory").is_some(),
-            "partial response should contain 'inventory' field"
+            value.get("inventory").is_none(),
+            "AOT-only partial response must not contain 'inventory' field"
         );
         assert!(
-            value["inventory"].is_string(),
-            "inventory should be a string"
+            value.get("componentStyles").is_some(),
+            "partial response should contain 'componentStyles' field"
         );
 
         assert!(

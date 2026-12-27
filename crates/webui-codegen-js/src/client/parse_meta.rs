@@ -94,19 +94,26 @@ pub(crate) struct AttrGroupMeta {
     pub(crate) count: usize,
 }
 
-/// Target of a compiled `<if>` conditional block: local block index or external lazy region ID.
-#[derive(Debug, Clone)]
-pub(crate) enum CondTarget {
-    Block(usize),
-    Lazy(String),
+/// Target of a compiled `<if>` or `<for>` block reference:
+/// - `Local(idx)`: block inside this module's own `b[idx]`
+/// - `Owner(idx)`: owner component's eager `b[idx]` (inside lazy fragments with `"o": owner`)
+/// - `External(id)`: another `client_fragments[id]` entry (either a nested `<if lazy>` when
+///   `entry == true` or a shared/private eager sub-block like `"owner::b0"` when `entry == false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlockRef {
+    Local(usize),
+    Owner(usize),
+    External(String),
 }
 
 /// Compiled `<if>` block metadata (`c[i]`).
 #[derive(Debug, Clone)]
 pub(crate) struct CondMeta {
     pub(crate) cond: PlannedCond,
-    pub(crate) target: CondTarget,
+    pub(crate) target: BlockRef,
     pub(crate) slot: TemplateSlot,
+    /// Lazy trigger kind (`1` = intent, `2` = idle, `3` = eager, `4` = demand/default).
+    pub(crate) trigger: u8,
 }
 
 /// Compiled virtualized `<for>` plan metadata (`vp[i]`).
@@ -123,7 +130,7 @@ pub(crate) struct VirtualPlanMeta {
 pub(crate) struct RepeatMeta {
     pub(crate) collection: usize,
     pub(crate) item_var: String,
-    pub(crate) block_index: usize,
+    pub(crate) target: BlockRef,
     pub(crate) slot: TemplateSlot,
     pub(crate) key_path: Option<usize>,
 }
@@ -240,6 +247,7 @@ pub(crate) struct ComponentMeta {
     pub(crate) shadow: ShadowDomConfig,
     pub(crate) static_host: bool,
     pub(crate) work_policy: Option<u8>,
+    pub(crate) owner: Option<String>,
 }
 
 /// Parse one component's `template_json` string into a validated [`ComponentMeta`].
@@ -258,7 +266,14 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         )));
     }
 
-    let root = parse_block(tag, "root", obj)?;
+    let owner = obj
+        .get("o")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let is_lazy_fragment = owner.is_some();
+
+    let root = parse_block(tag, "root", obj, is_lazy_fragment)?;
 
     let mut blocks = Vec::new();
     if let Some(arr) = obj.get("b").and_then(Value::as_array) {
@@ -269,7 +284,12 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
                     "block b[{i}] for <{tag}> must be a JSON object"
                 ))
             })?;
-            blocks.push(parse_block(tag, &format!("b[{i}]"), bobj)?);
+            blocks.push(parse_block(
+                tag,
+                &format!("b[{i}]"),
+                bobj,
+                is_lazy_fragment,
+            )?);
         }
     }
 
@@ -324,9 +344,9 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         }
     };
 
-    if let Some(wp) = work_policy.filter(|&w| w > 2) {
+    if let Some(wp) = work_policy.filter(|&w| w > 4) {
         return Err(CodegenError::InvalidProtocol(format!(
-            "unsupported `wp` work policy value `{wp}` for <{tag}>: expected 0, 1, or 2"
+            "unsupported `wp` work policy value `{wp}` for <{tag}>: expected 0..=4"
         )));
     }
 
@@ -347,6 +367,7 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         shadow,
         static_host,
         work_policy,
+        owner,
     })
 }
 
@@ -365,8 +386,8 @@ fn validate_cond_cycles(tag: &str, blocks: &[BlockMeta]) -> Result<(), CodegenEr
             let cur = *bi;
             if *next_edge < blocks[cur].conds.len() {
                 let target_opt = match &blocks[cur].conds[*next_edge].target {
-                    CondTarget::Block(idx) => Some(*idx),
-                    CondTarget::Lazy(_) => None,
+                    BlockRef::Local(idx) => Some(*idx),
+                    BlockRef::Owner(_) | BlockRef::External(_) => None,
                 };
                 *next_edge += 1;
                 if let Some(target) = target_opt {
@@ -443,7 +464,7 @@ fn validate_block_refs(
         }
     }
     for c in &block.conds {
-        if let CondTarget::Block(bi) = c.target {
+        if let BlockRef::Local(bi) = c.target {
             if bi >= block_count {
                 return Err(CodegenError::InvalidProtocol(format!(
                     "cond block_index {bi} out of bounds ({block_count}) in <{tag}> ({label})"
@@ -452,11 +473,12 @@ fn validate_block_refs(
         }
     }
     for r in &block.repeats {
-        if r.block_index >= block_count {
-            return Err(CodegenError::InvalidProtocol(format!(
-                "repeat block_index {} out of bounds ({block_count}) in <{tag}> ({label})",
-                r.block_index
-            )));
+        if let BlockRef::Local(bi) = r.target {
+            if bi >= block_count {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "repeat block_index {bi} out of bounds ({block_count}) in <{tag}> ({label})"
+                )));
+            }
         }
     }
     for g in &block.attr_groups {
@@ -528,6 +550,7 @@ fn parse_block(
     tag: &str,
     label: &str,
     obj: &serde_json::Map<String, Value>,
+    is_lazy_fragment: bool,
 ) -> Result<BlockMeta, CodegenError> {
     let virtual_plans = parse_virtual_plans(tag, label, obj.get("vp"))?;
     if obj.get("f").is_some() {
@@ -555,8 +578,8 @@ fn parse_block(
     let texts = parse_texts(tag, label, obj.get("tx"))?;
     let attrs = parse_attrs(tag, label, obj.get("a"))?;
     let attr_groups = parse_attr_groups(tag, label, obj.get("ag"))?;
-    let conds = parse_conds(tag, label, obj.get("c"))?;
-    let repeats = parse_repeats(tag, label, obj.get("r"))?;
+    let conds = parse_conds(tag, label, obj.get("c"), is_lazy_fragment)?;
+    let repeats = parse_repeats(tag, label, obj.get("r"), is_lazy_fragment)?;
     let events = parse_event_groups(tag, label, obj.get("eg"))?;
     let deps = parse_deps(tag, label, obj.get("dp"))?;
     let has_form_controls = obj.get("fc").and_then(Value::as_u64) == Some(1);
@@ -959,7 +982,42 @@ fn parse_attr_groups(
     Ok(out)
 }
 
-fn parse_conds(tag: &str, label: &str, val: Option<&Value>) -> Result<Vec<CondMeta>, CodegenError> {
+fn parse_block_ref(
+    val: &Value,
+    is_lazy_fragment: bool,
+    ctx: &str,
+) -> Result<BlockRef, CodegenError> {
+    if let Some(id) = val.as_str() {
+        return Ok(BlockRef::External(id.to_owned()));
+    }
+    if let Some(n) = val.as_i64() {
+        if n < 0 && is_lazy_fragment {
+            let local = usize::try_from(-(n + 1)).map_err(|_| {
+                CodegenError::InvalidProtocol(format!("negative block index out of range in {ctx}"))
+            })?;
+            return Ok(BlockRef::Local(local));
+        }
+        if n >= 0 {
+            let idx = usize::try_from(n)
+                .map_err(|_| CodegenError::InvalidProtocol(format!("integer overflow in {ctx}")))?;
+            return Ok(if is_lazy_fragment {
+                BlockRef::Owner(idx)
+            } else {
+                BlockRef::Local(idx)
+            });
+        }
+    }
+    Err(CodegenError::InvalidProtocol(format!(
+        "expected valid block reference in {ctx}"
+    )))
+}
+
+fn parse_conds(
+    tag: &str,
+    label: &str,
+    val: Option<&Value>,
+    is_lazy_fragment: bool,
+) -> Result<Vec<CondMeta>, CodegenError> {
     let Some(val) = val else {
         return Ok(Vec::new());
     };
@@ -976,15 +1034,17 @@ fn parse_conds(tag: &str, label: &str, val: Option<&Value>) -> Result<Vec<CondMe
                 "`c` tuple too short in <{tag}> ({label})"
             )));
         }
-        let target = if let Some(lazy_id) = tuple[1].as_str() {
-            CondTarget::Lazy(lazy_id.to_owned())
-        } else {
-            CondTarget::Block(as_usize(&tuple[1], "c.blockIndex")?)
-        };
+        let target = parse_block_ref(&tuple[1], is_lazy_fragment, "c.blockIndex")?;
+        let trigger = tuple
+            .get(3)
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(4);
         out.push(CondMeta {
             cond: parse_condition(&tuple[0], "c.cond")?,
             target,
             slot: parse_slot(&tuple[2], "c.slot")?,
+            trigger,
         });
     }
     Ok(out)
@@ -994,6 +1054,7 @@ fn parse_repeats(
     tag: &str,
     label: &str,
     val: Option<&Value>,
+    is_lazy_fragment: bool,
 ) -> Result<Vec<RepeatMeta>, CodegenError> {
     let Some(val) = val else {
         return Ok(Vec::new());
@@ -1027,7 +1088,7 @@ fn parse_repeats(
         out.push(RepeatMeta {
             collection: as_usize(&tuple[0], "r.collection")?,
             item_var,
-            block_index: as_usize(&tuple[2], "r.blockIndex")?,
+            target: parse_block_ref(&tuple[2], is_lazy_fragment, "r.blockIndex")?,
             slot: parse_slot(&tuple[3], "r.slot")?,
             key_path,
         });

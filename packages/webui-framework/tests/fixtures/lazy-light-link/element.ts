@@ -6,21 +6,18 @@ import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
-import { registerGeneratedLazyScripts } from '@microsoft/webui-framework/lazy.js';
-import { observable, registerTemplateData, WebUIElement } from '@microsoft/webui-framework';
+import { _glz, _r1, _stb } from '@microsoft/webui-framework/aot-runtime.js';
+import { observable, WebUIElement } from '@microsoft/webui-framework';
 
 const lightOnly = new URLSearchParams(location.search).get('mode') === 'light-link';
 
-registerGeneratedLazyScripts({
-  'test-light-link-owner::lazy:@0': [],
-  'test-light-link-owner::lazy:@1': [],
-  'test-shadow-link-owner::lazy:@0': [],
-}, {});
 startRuntime({
   styles: lightOnly ? lightLinkStyles : linkStyles,
   staticHosts,
   renderCompletion,
 });
+(window as unknown as { __lazyLoaded(id: string): boolean }).__lazyLoaded =
+  id => _glz(id) !== undefined;
 
 export class LightLinkOwner extends WebUIElement {
   @observable open = false;
@@ -34,19 +31,11 @@ export class ShadowLinkOwner extends WebUIElement {
 }
 ShadowLinkOwner.define('test-shadow-link-owner');
 
-if (lightOnly) {
-  registerTemplateData({
-    'test-light-link-card': {
-      v: 8,
-      h: '<p class="dynamic-light-card">Styled card</p>',
-    },
-    'test-light-link-broken': {
-      v: 8,
-      h: '<p class="broken-light-card">Broken card</p>',
-    },
-  });
-  class LightLinkCard extends WebUIElement {}
-  LightLinkCard.define('test-light-link-card');
-  class LightLinkBroken extends WebUIElement {}
-  LightLinkBroken.define('test-light-link-broken');
-}
+const cardBox = { h: '<p class="dynamic-light-card">Styled card</p>' };
+const brokenBox = { h: '<p class="broken-light-card">Broken card</p>' };
+_r1('test-light-link-card', { r: _stb(cardBox), bs: [cardBox] });
+_r1('test-light-link-broken', { r: _stb(brokenBox), bs: [brokenBox] });
+class LightLinkCard extends WebUIElement {}
+LightLinkCard.define('test-light-link-card');
+class LightLinkBroken extends WebUIElement {}
+LightLinkBroken.define('test-light-link-broken');

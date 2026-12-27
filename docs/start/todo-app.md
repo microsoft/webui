@@ -37,7 +37,7 @@ cd todo-webui
   "scripts": {
     "build:client": "node build-client.mjs",
     "build:protocol": "webui build ./src --out ./dist --plugin webui",
-    "build": "npm run build:client && npm run build:protocol",
+    "build": "npm run build:protocol && npm run build:client",
     "dev": "webui serve ./src --state ./data/state.json --plugin webui --servedir ./dist"
   }
 }
@@ -387,10 +387,11 @@ across Shadow DOM boundaries.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+import { registerAotClient } from '../dist/aot/entry.client.mjs';
 import './todo-app/todo-app.js';
 import './todo-item/todo-item.js';
 
-startRuntime({ styles: linkStyles });
+startRuntime({ client: registerAotClient, styles: linkStyles });
 ```
 
 `startRuntime()` registers the imported components, adopts the rendered DOM, and

@@ -5,11 +5,6 @@ import { randomBytes } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import type { PartialResponse } from '@microsoft/webui-delivery/resources.js';
 
-function conditionPlan(response: PartialResponse): unknown {
-  const template = response.templates?.['page-keepalive'] as { c?: [[readonly unknown[]]] } | undefined;
-  return template?.c?.[0]?.[0]?.[0];
-}
-
 async function useNonceCsp(page: Page) {
   const nonce = randomBytes(16).toString('base64');
   const policy = `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'self' 'nonce-${nonce}'; require-trusted-types-for 'script'; trusted-types webui`;
@@ -91,7 +86,7 @@ for (const transport of ['JSON', 'NDJSON'] as const) {
     const metadata = (transport === 'JSON'
       ? await response.json()
       : JSON.parse((await response.text()).split('\n', 1)[0])) as PartialResponse;
-    expect(conditionPlan(metadata)).toEqual([1, 0, 0]);
+    expect(Object.hasOwn(metadata, 'templates')).toBe(false);
     expect(Object.hasOwn(metadata, 'templateFunctions')).toBe(false);
 
     try {
@@ -106,78 +101,3 @@ for (const transport of ['JSON', 'NDJSON'] as const) {
     expect(errors).toEqual([]);
   });
 }
-
-test('ensureLoaded registers a cold conditional template under Trusted Types', async ({ page }) => {
-  const { errors, policy } = await useNonceCsp(page);
-  const documentResponse = await page.goto('/alpha?cache=zero');
-  expect(await documentResponse?.headerValue('content-security-policy')).toBe(policy);
-  await page.waitForFunction(() => {
-    const router = (window as Window & { __testRouter?: { activeComponent: string } }).__testRouter;
-    return router?.activeComponent === 'page-alpha';
-  });
-  expect(await page.evaluate(() => {
-    document.body.dataset.instance = 'same-document';
-    const runtime = window.__webui as
-      | (WebUIRuntimeGlobal & { templates?: Record<string, unknown> })
-      | undefined;
-    return Object.hasOwn(runtime?.templates ?? {}, 'page-keepalive');
-  })).toBe(false);
-  const [response] = await Promise.all([
-    page.waitForResponse(response => new URL(response.url()).pathname === '/_webui/templates'),
-    page.evaluate(() => {
-      const router = (window as Window & {
-        __testRouter: { ensureLoaded(tag: string): Promise<void> };
-      }).__testRouter;
-      return router.ensureLoaded('page-keepalive');
-    }),
-  ]);
-  expect(response.ok()).toBe(true);
-  const metadata = await response.json() as PartialResponse;
-  expect(conditionPlan(metadata)).toEqual([1, 0, 0]);
-  expect(Object.hasOwn(metadata, 'templateFunctions')).toBe(false);
-
-  const partial = page.waitForResponse(response =>
-    new URL(response.url()).pathname === '/keepalive' &&
-    response.headers()['content-type']?.includes('application/json'),
-  );
-  await page.getByRole('link', { name: 'Keep-Alive' }).click();
-  const cached = await (await partial).json() as PartialResponse;
-  expect(cached.templates?.['page-keepalive']).toBeUndefined();
-  await expect(page.getByTestId('incremented')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Increment' }).click();
-  await expect(page.getByTestId('incremented')).toHaveText('Counter updated');
-  await expect(page.locator('body')).toHaveAttribute('data-instance', 'same-document');
-  expect(errors).toEqual([]);
-});
-
-test('ensureLoaded rejects an incompatible template version before accepting template inventory', async ({ page }) => {
-  const { errors } = await useNonceCsp(page);
-  await page.goto('/alpha?cache=zero');
-  await page.waitForFunction(() => {
-    const router = (window as Window & { __testRouter?: { activeComponent: string } }).__testRouter;
-    return router?.activeComponent === 'page-alpha';
-  });
-  const before = await page.evaluate(() => window.__webui?.inventory);
-  await page.route(url => url.pathname === '/_webui/templates', async route => {
-    const response = await route.fetch();
-    expect(response.ok()).toBe(true);
-    const payload = await response.json() as PartialResponse;
-    expect(conditionPlan(payload)).toEqual([1, 0, 0]);
-    const template = payload.templates!['page-keepalive'] as { v: number };
-    template.v = 6;
-    await route.fulfill({ response, json: payload });
-  });
-
-  const load = page.evaluate(() => {
-    const router = (window as Window & {
-      __testRouter: { ensureLoaded(tag: string): Promise<void> };
-    }).__testRouter;
-    return router.ensureLoaded('page-keepalive');
-  });
-  await expect(load).rejects.toThrow(/Unsupported template metadata version/);
-  expect(await page.evaluate(() => ({
-    inventory: window.__webui?.inventory,
-    hasDestination: Object.hasOwn(window.__webui?.templates ?? {}, 'page-keepalive'),
-  }))).toEqual({ inventory: before, hasDestination: false });
-  expect(errors).toEqual([]);
-});

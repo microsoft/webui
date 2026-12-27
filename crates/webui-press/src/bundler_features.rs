@@ -51,7 +51,9 @@ const ALL_HTML_FEATURE_BITS: u32 = webui::FEATURE_FOR
     | webui::FEATURE_CLIENT_MOUNT
     | webui::FEATURE_STREAMING
     | webui::FEATURE_CONDITIONS
-    | webui::FEATURE_FORMS;
+    | webui::FEATURE_FORMS
+    | webui::FEATURE_LAZY
+    | webui::FEATURE_WORK_POLICY;
 
 fn is_non_runtime_script_name(name: &str) -> bool {
     name.ends_with(".d.ts")
@@ -125,22 +127,31 @@ fn resolve_press_script_specifier(dir: &Path, specifier: &str) -> Option<PathBuf
     None
 }
 
-fn apply_tag_attr_features(attrs: &str, mask: &mut u32) {
-    const ATTR_BITS: u32 =
-        webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT | webui::FEATURE_FORMS;
+fn apply_tag_attr_features(tag: &str, attrs: &str, mask: &mut u32) {
+    const ATTR_BITS: u32 = webui::FEATURE_CONDITIONS
+        | webui::FEATURE_CLIENT_MOUNT
+        | webui::FEATURE_FORMS
+        | webui::FEATURE_LAZY
+        | webui::FEATURE_WORK_POLICY;
     if (*mask & ATTR_BITS) == ATTR_BITS {
         return;
     }
+    let is_if = tag.eq_ignore_ascii_case("if");
     for attr in HtmlAttrs::new(attrs) {
         let name = attr.name;
-        if name.starts_with('?') {
+        if is_if && name.eq_ignore_ascii_case("lazy") {
+            *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT | webui::FEATURE_LAZY;
+        } else if name.eq_ignore_ascii_case("w-hydrate") || name.eq_ignore_ascii_case("w-render") {
+            *mask |= webui::FEATURE_WORK_POLICY;
+        } else if name.starts_with('?') {
             *mask |= webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT;
         } else if name.starts_with(':') {
             if name.eq_ignore_ascii_case(":checked")
                 || name.eq_ignore_ascii_case(":indeterminate")
                 || name.eq_ignore_ascii_case(":selected")
             {
-                *mask |= ATTR_BITS;
+                *mask |=
+                    webui::FEATURE_CONDITIONS | webui::FEATURE_CLIENT_MOUNT | webui::FEATURE_FORMS;
             } else if name.eq_ignore_ascii_case(":disabled")
                 || name.eq_ignore_ascii_case(":readonly")
                 || name.eq_ignore_ascii_case(":read-only")
@@ -236,7 +247,7 @@ fn scan_press_html_features(text: &str, kind: HtmlScanKind, mask: &mut u32) {
         let in_html = ns.is_html_context();
         apply_tag_name_features(tag.name, kind, mask);
         if !tag.attrs.is_empty() {
-            apply_tag_attr_features(tag.attrs, mask);
+            apply_tag_attr_features(tag.name, tag.attrs, mask);
         }
         if !tag.self_closing && in_html {
             if is_raw_text_element(tag.name) {

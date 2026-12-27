@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 using System;
-using System.Text.Json;
 using System.Threading;
 
 namespace Microsoft.WebUI;
@@ -55,8 +54,8 @@ public sealed class Protocol : IDisposable
     /// <param name="stateJson">JSON-encoded application state.</param>
     /// <param name="entryId">The persistent entry identifier.</param>
     /// <param name="requestPath">The current route path.</param>
-    /// <param name="inventoryHex">Hex-encoded component inventory.</param>
-    /// <returns>A JSON string containing state, templates, inventory, path, and chain.</returns>
+    /// <param name="inventoryHex">Hex-encoded style inventory.</param>
+    /// <returns>A JSON string containing state, component styles, style inventory, path, and chain.</returns>
     /// <exception cref="ObjectDisposedException">Thrown when the protocol has been disposed.</exception>
     /// <exception cref="WebUIException">Thrown when the operation fails.</exception>
     public string RenderPartial(
@@ -81,37 +80,6 @@ public sealed class Protocol : IDisposable
         if (resultPtr == IntPtr.Zero)
         {
             string error = NativeBindings.GetLastError() ?? "RenderPartial failed.";
-            throw new WebUIException(error);
-        }
-
-        return NativeBindings.ReadAndFreeString(resultPtr)!;
-    }
-
-    /// <summary>
-    /// Returns component template payloads for the requested tags as JSON.
-    /// </summary>
-    /// <param name="componentTags">Component tag names to load.</param>
-    /// <param name="inventoryHex">Hex-encoded component inventory.</param>
-    /// <returns>A JSON string containing templates, styles, functions, and updated inventory.</returns>
-    /// <exception cref="ObjectDisposedException">Thrown when the protocol has been disposed.</exception>
-    /// <exception cref="WebUIException">Thrown when the operation fails.</exception>
-    public string RenderComponentTemplates(
-        string[] componentTags,
-        string inventoryHex)
-    {
-        ThrowIfDisposed();
-        ArgumentNullException.ThrowIfNull(componentTags);
-        ArgumentNullException.ThrowIfNull(inventoryHex);
-
-        string componentTagsJson = JsonSerializer.Serialize(componentTags);
-        IntPtr resultPtr = NativeBindings.webui_protocol_render_component_templates(
-            _handle,
-            componentTagsJson,
-            inventoryHex);
-
-        if (resultPtr == IntPtr.Zero)
-        {
-            string error = NativeBindings.GetLastError() ?? "RenderComponentTemplates failed.";
             throw new WebUIException(error);
         }
 

@@ -212,10 +212,10 @@ fn create_multi_route_fixture() -> (TempDir, Vec<String>, Vec<String>, Vec<Strin
         write_component(root, "lazy", tag, class_name, "<div>lazy</div>", helper);
     }
 
-    // Minimal local stub for `@microsoft/webui-framework/lazy.js` used by generated `lazy.webui.js`
+    // Minimal local stub for `@microsoft/webui-framework/aot-runtime.js` used by generated `lazy.webui.js`
     fs::write(
         root.join("src/lazy-runtime-stub.ts"),
-        "export const registered: any[] = [];\nexport function registerGeneratedLazyScripts(regions: any, loaders: any) { registered.push([regions, loaders]); }\n",
+        "export const registered: any[] = [];\nexport function _rls(regions: any) { registered.push(regions); }\n",
     )
     .expect("write stub");
 
@@ -363,7 +363,7 @@ async fn run_rolldown(
         code_splitting: Some(code_splitting),
         resolve: Some(rolldown::ResolveOptions {
             alias: Some(vec![(
-                "@microsoft/webui-framework/lazy.js".to_string(),
+                "@microsoft/webui-framework/aot-runtime.js".to_string(),
                 vec![Some(stub.to_string_lossy().into_owned())],
             )]),
             ..Default::default()

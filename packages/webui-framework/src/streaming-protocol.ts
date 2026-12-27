@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import type { TemplateMeta } from './template.js';
 import type { ComponentStyleResource, ComponentStyles } from './element/style-catalog.js';
 
 type StreamedStyleResource = Exclude<ComponentStyleResource, { kind: 'style' }>
@@ -29,8 +28,7 @@ export interface BoundaryBootstrap {
   stateRef?: number;
   /** Top-level additions or replacements over `stateRef`. */
   stateDelta?: Record<string, unknown>;
-  templates?: Record<string, TemplateMeta>;
-  inventory?: string;
+  staticHosts?: string[];
   nonce?: string;
   chain?: unknown[];
   css?: string[];
@@ -60,9 +58,10 @@ export type BoundaryRecordKind =
 /**
  * Frozen state and metadata emitted when an unfinished component host closes.
  *
- * It deliberately reuses the bootstrap fields that register template and asset
- * deltas. Unlike a boundary checkpoint it has no boundary declaration identity:
- * the record target is a runtime SpanInstanceId in a separate kind namespace.
+ * It deliberately reuses the bootstrap fields that register static hosts and
+ * asset deltas. Unlike a boundary checkpoint it has no boundary declaration
+ * identity: the record target is a runtime SpanInstanceId in a separate kind
+ * namespace.
  */
 export interface SpanCompletionPayload {
   buildId?: string;
@@ -74,8 +73,7 @@ export interface SpanCompletionPayload {
   stateRef?: number;
   /** Top-level additions or replacements over `stateRef`. */
   stateDelta?: Record<string, unknown>;
-  templates?: Record<string, TemplateMeta>;
-  inventory?: string;
+  staticHosts?: string[];
   nonce?: string;
   chain?: unknown[];
   css?: string[];

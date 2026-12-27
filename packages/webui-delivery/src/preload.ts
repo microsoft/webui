@@ -3,16 +3,14 @@
 
 /**
  * Speculative prefetch — preloads route partials and warms discovered route
- * assets (CSS, lazy packs, and component JS modules) on link hover
- * (`pointermove`) and keyboard focus (`focusin`) so click/activation avoids
- * chained RTTs on high-latency links.
+ * assets (CSS and component JS modules) on link hover (`pointermove`) and
+ * keyboard focus (`focusin`) so click/activation avoids chained RTTs on
+ * high-latency links.
  */
 
 import {
   focusPreloadPath,
   pointerPreloadPath,
-  appendWarmLink,
-  resolveAssetUrl,
   warmFromLinkHeader,
   type TrackedWarmLink,
 } from './preload-path.js';
@@ -63,13 +61,12 @@ export interface PreloadContext {
   readonly basePath: string;
   readonly excludePaths: string[];
   readonly currentRequestPath: string;
-  readonly inventory?: string;
   readonly loaders?: Record<string, () => Promise<unknown>>;
   readonly loaderPromises?: Map<string, Promise<void>>;
   hasCache(requestPath: string): boolean;
   storeCache(
     requestPath: string,
-    data: PartialResponse & { inventory?: string },
+    data: PartialResponse,
     preload: boolean,
     streaming: boolean,
   ): void;
@@ -82,20 +79,10 @@ export interface PreloadContext {
   ): Promise<StreamingPartialResponse | null>;
 }
 
-interface PreloadTemplateMeta {
-  readonly d?: readonly string[];
-  readonly lp?: Readonly<Record<string, string>>;
-  readonly lc?: Readonly<Record<string, readonly string[]>>;
-  readonly c?: ReadonlyArray<readonly [unknown, string | number, unknown, number?]>;
-  readonly b?: ReadonlyArray<{
-    readonly c?: ReadonlyArray<readonly [unknown, string | number, unknown, number?]>;
-  }>;
-}
-
 /**
  * Register delegated `pointermove` and `focusin` listeners that speculatively
- * fetch the partial response for internal links and prewarm route CSS, lazy
- * packs, and component JS modules.
+ * fetch the partial response for internal links and prewarm route CSS and
+ * component JS modules.
  *
  * Returns a cleanup function to remove the listeners.
  */
@@ -131,7 +118,7 @@ export function setupPreloadListeners(ctx: PreloadContext): () => void {
     const warmOnce = (data: PartialResponse): void => {
       if (warmed || gen !== preloadGeneration || controller.signal.aborted) return;
       warmed = true;
-      warmDiscoveredAssets(data.chain, data.templates, ctx, warmLinks, releaseWarmLink);
+      warmDiscoveredAssets(data.chain, ctx);
     };
 
     ctx.fetchPartial(
@@ -193,10 +180,7 @@ export function setupPreloadListeners(ctx: PreloadContext): () => void {
 
 function warmDiscoveredAssets(
   chain: PartialResponse['chain'],
-  delivered: Record<string, unknown> | undefined,
   ctx: PreloadContext,
-  warmLinks: Map<string, TrackedWarmLink>,
-  releaseWarmLink: (key: string) => void,
 ): void {
   if ((document as { prerendering?: boolean }).prerendering || !chain?.length) return;
 
@@ -207,21 +191,9 @@ function warmDiscoveredAssets(
   }
   if (routeTags.size === 0) return;
 
-  // Expand one level (`d`) strictly from the matched route chain for JS module
-  // and stylesheet warming; never seed from arbitrary delivered templates
-  // (such as transitive children or inactive sibling boundary components).
-  const registry = (window.__webui as { templates?: Record<string, unknown> } | undefined)?.templates;
-  const directRoots = new Set<string>(routeTags);
-  for (const tag of routeTags) {
-    const meta = (delivered?.[tag] ?? registry?.[tag]) as PreloadTemplateMeta | undefined;
-    const deps = meta?.d;
-    if (deps) {
-      for (let j = 0; j < deps.length; j++) directRoots.add(deps[j]);
-    }
-  }
-  const roots = [...directRoots];
+  const roots = [...routeTags];
 
-  // 1. Prewarm route & direct-dependency component JS modules (never runs static loader()).
+  // 1. Prewarm route component JS modules (never runs static loader()).
   if (ctx.loaders && ctx.loaderPromises) {
     for (let i = 0; i < roots.length; i++) {
       void ensureComponentLoaded(roots[i], ctx.loaders, ctx.loaderPromises).catch(noop);
@@ -230,9 +202,6 @@ function warmDiscoveredAssets(
 
   // 2. Prewarm non-resident Link stylesheets at low priority without applying them.
   warmRouteStyles(roots);
-
-  // 3. Prewarm eager/idle lazy template packs (`lp` / `lc`) across the route's resident `d` closure.
-  warmRouteLazyPacks(roots, delivered, registry, warmLinks, releaseWarmLink);
 }
 
 function warmRouteStyles(roots: readonly string[]): void {
@@ -265,50 +234,4 @@ function warmRouteStyles(roots: readonly string[]): void {
     return;
   }
   window.__webuiPrepareResources?.(roots, 'low');
-}
-
-function warmRouteLazyPacks(
-  roots: readonly string[],
-  delivered: Record<string, unknown> | undefined,
-  registry: Record<string, unknown> | undefined,
-  warmLinks: Map<string, TrackedWarmLink>,
-  releaseWarmLink: (key: string) => void,
-): void {
-  if ((navigator as { connection?: { saveData?: boolean } }).connection?.saveData) return;
-  const prefetchLazy = window.__webuiPrefetchLazy;
-  const visited = new Set<string>(roots);
-  const queue = [...roots];
-  for (let i = 0; i < queue.length; i++) {
-    const meta = (delivered?.[queue[i]] ?? registry?.[queue[i]]) as PreloadTemplateMeta | undefined;
-    if (!meta) continue;
-    const deps = meta.d;
-    if (deps) {
-      for (let j = 0; j < deps.length; j++) {
-        if (!visited.has(deps[j])) {
-          visited.add(deps[j]);
-          queue.push(deps[j]);
-        }
-      }
-    }
-    if (!meta.lp) continue;
-    const blocks = meta.b;
-    for (let b = -1; b < (blocks?.length ?? 0); b++) {
-      const conds = b < 0 ? meta.c : blocks![b].c;
-      if (!conds) continue;
-      for (let c = 0; c < conds.length; c++) {
-        const region = conds[c][1];
-        const trigger = conds[c][3];
-        if (typeof region !== 'string' || (trigger !== 3 && trigger !== 2)) continue;
-        const url = meta.lp[region];
-        if (!url) continue;
-        const styles = meta.lc?.[region];
-        if (prefetchLazy) {
-          prefetchLazy(region, url, styles);
-        } else if (!registry?.[region]) {
-          if (styles?.length) window.__webuiPreloadStyles?.(styles, 'low');
-          appendWarmLink('fetch', resolveAssetUrl(url), warmLinks, releaseWarmLink);
-        }
-      }
-    }
-  }
 }

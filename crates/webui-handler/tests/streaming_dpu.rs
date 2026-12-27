@@ -59,7 +59,7 @@ fn build_protocol(
                 } else {
                     String::new()
                 },
-                template_json: r#"{"v":8,"h":"<div></div>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["title".to_string(), "count".to_string()],
@@ -1008,7 +1008,7 @@ fn deferred_resume_hoists_link_override_under_style_default() {
             css: String::new(),
             css_href: "/link-panel.css".to_string(),
             css_strategy: Some(webui_protocol::CssStrategy::Link as i32),
-            template_json: r#"{"v":8,"h":"<div class=\"lp\"></div>"}"#.to_string(),
+            has_client_template: true,
             uses_shadow_dom: true,
             hydration_mode: StateProjectionMode::Keys as i32,
             hydration_keys: vec!["title".to_string()],

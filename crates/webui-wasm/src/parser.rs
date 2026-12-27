@@ -120,7 +120,8 @@ fn build_protocol_inner_with_options(
     projection_manifests: &[ProjectionManifest],
     options: CompileOptions,
 ) -> Result<Vec<u8>, WasmError> {
-    let (mut protocol, _) = compile(files, entry, projection_manifests, options)?;
+    let compiled = compile(files, entry, projection_manifests, options)?;
+    let mut protocol = compiled.protocol;
     if protocol
         .client_fragments
         .values()
@@ -375,7 +376,7 @@ pub(crate) fn parse_to_protocol_with_dom(
     projection_manifests: &[ProjectionManifest],
     dom: DomStrategy,
 ) -> Result<WebUIProtocol, WasmError> {
-    let (mut protocol, _) = compile(
+    let mut protocol = compile(
         files,
         entry,
         projection_manifests,
@@ -385,12 +386,19 @@ pub(crate) fn parse_to_protocol_with_dom(
             minify: false,
             external_client_owned: Vec::new(),
         },
-    )?;
+    )?
+    .protocol;
     protocol.assign_build_id().map_err(WasmError::Protocol)?;
     Ok(protocol)
 }
 
-/// Compile virtual files into a protocol and parser warnings.
+pub(crate) struct CompiledProtocol {
+    pub(crate) protocol: WebUIProtocol,
+    pub(crate) template_jsons: HashMap<String, String>,
+    pub(crate) warnings: Vec<Diagnostic>,
+}
+
+/// Compile virtual files into a protocol, build-time template JSONs, and parser warnings.
 ///
 /// Lazy-region packs and build identity are assigned by the caller, after the
 /// final metadata exists.
@@ -399,7 +407,7 @@ fn compile(
     entry: &str,
     projection_manifests: &[ProjectionManifest],
     options: CompileOptions,
-) -> Result<(WebUIProtocol, Vec<Diagnostic>), WasmError> {
+) -> Result<CompiledProtocol, WasmError> {
     let entry_html = files
         .get(entry)
         .ok_or_else(|| WasmError::MissingEntry(entry.to_string()))?;
@@ -467,6 +475,7 @@ fn compile(
             )));
         }
     }
+    let mut template_jsons: HashMap<String, String> = HashMap::with_capacity(templates.len());
     for artifact in &mut templates {
         let manifest_entry = if artifact.is_scripted {
             projection
@@ -480,7 +489,14 @@ fn compile(
             .entry(artifact.tag_name.clone())
             .or_default();
         component.template = std::mem::take(&mut artifact.template);
-        component.template_json = std::mem::take(&mut artifact.template_json);
+        component.is_template_host = artifact.template_json.contains(r#""th":1"#);
+        component.has_client_template = !artifact.template_json.is_empty();
+        if !artifact.template_json.is_empty() {
+            template_jsons.insert(
+                artifact.tag_name.clone(),
+                std::mem::take(&mut artifact.template_json),
+            );
+        }
         let hydration = manifest_entry.map_or_else(
             || std::mem::replace(&mut artifact.hydration, StateSurface::None),
             |entry| StateSurface::Keys(entry.hydration_keys.clone()),
@@ -500,11 +516,18 @@ fn compile(
         for fragment in std::mem::take(&mut artifact.lazy_templates) {
             let mut data = fragment.data;
             data.inherit_owner_state(component);
+            if !fragment.template_json.is_empty() {
+                template_jsons.insert(fragment.id.clone(), fragment.template_json);
+            }
             protocol.client_fragments.insert(fragment.id, data);
         }
     }
-    let _ = webui_parser::plugin::webui::finalize_descendant_state(&mut protocol, &mut templates)
-        .map_err(WasmError::Parse)?;
+    let _ = webui_parser::plugin::webui::finalize_descendant_state(
+        &mut protocol,
+        &mut template_jsons,
+        &mut templates,
+    )
+    .map_err(WasmError::Parse)?;
     webui_parser::plugin::webui::finalize_hydration_reads(&mut protocol, &mut templates);
     apply_component_delivery(&mut protocol, component_delivery, entry);
     protocol.asset_base = asset_base;
@@ -547,7 +570,11 @@ fn compile(
         keys.dedup();
         keys
     }
-    Ok((protocol, warnings))
+    Ok(CompiledProtocol {
+        protocol,
+        template_jsons,
+        warnings,
+    })
 }
 
 fn encode_state_surface(surface: StateSurface) -> (i32, Vec<String>) {
@@ -623,7 +650,7 @@ mod tests {
         );
         assert_eq!(component.hydration_mode, StateProjectionMode::All as i32);
         assert!(component.hydration_keys.is_empty());
-        assert!(!component.template_json.is_empty());
+        assert!(component.has_client_template);
         assert!(component.uses_shadow_dom);
         assert!(protocol.style_closures.contains_key("my-card"));
     }
@@ -783,7 +810,8 @@ mod tests {
         let component = protocol.components.get("my-card").unwrap();
         assert!(component.hydration_keys.is_empty());
         assert_eq!(component.navigation_keys, ["name"]);
-        assert!(component.template_json.contains(r#""th":1"#));
+        assert!(component.is_template_host);
+        assert!(component.has_client_template);
     }
 
     #[test]
@@ -814,7 +842,10 @@ mod tests {
 
         let protocol = parse_to_protocol(&files, "index.html", &[]).unwrap();
         let component = protocol.components.get("my-card").unwrap();
-        assert!(component.template_json.contains(r#""wp":2"#));
+        assert_eq!(
+            component.work_policy,
+            webui_protocol::ComponentWorkPolicy::LazyRender as i32
+        );
         assert_eq!(
             protocol.component_render_css,
             concat!(
@@ -844,7 +875,6 @@ mod tests {
 
         let protocol = parse_to_protocol(&files, "index.html", &[]).unwrap();
         let component = protocol.components.get("my-panel").unwrap();
-        assert!(component.template_json.contains(r#""wp":4"#));
         assert_eq!(
             component.work_policy,
             webui_protocol::ComponentWorkPolicy::LazyRenderInteraction as i32
@@ -889,7 +919,7 @@ mod tests {
             .components
             .get("styled-leaf")
             .expect("style-only inlined leaf CSS record must be retained in WASM builds");
-        assert!(leaf.template_json.is_empty());
+        assert!(!leaf.has_client_template);
         assert_eq!(leaf.css, "styled-leaf .leaf { color: crimson; }");
         assert_eq!(
             protocol.style_closure("index.html").unwrap(),

@@ -275,19 +275,10 @@ fn webui_collect_payloads<'a, 'b>(
     let mut templates: Vec<super::WebUiTemplatePayload<'a>> = Vec::new();
     for name in tags {
         if let Some((id, comp)) = protocol.components.get_key_value(name) {
-            if !comp.template_json.is_empty() && !comp.inert_ssr_only {
+            if comp.has_webui_template() && !comp.inert_ssr_only {
                 templates.push(super::WebUiTemplatePayload {
                     tag_name: id,
-                    template_json: &comp.template_json,
-                    elide_root_html: comp.ssr_only_html,
-                });
-            }
-        } else if let Some((id, frag)) = protocol.client_fragments.get_key_value(name) {
-            if !frag.template_json.is_empty() {
-                templates.push(super::WebUiTemplatePayload {
-                    tag_name: id,
-                    template_json: &frag.template_json,
-                    elide_root_html: false,
+                    is_template_host: comp.is_static_template_host(),
                 });
             }
         }

@@ -2,6 +2,9 @@
 // Licensed under the MIT license.
 
 import { WebUIElement, attr } from '@microsoft/webui-framework';
+import { register as registerWeatherPanel } from '../../.webui/aot/components/weather-panel.client.mjs';
+
+registerWeatherPanel();
 
 /**
  * A deferred island whose data arrives through its original HTML response.

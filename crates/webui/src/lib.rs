@@ -54,8 +54,8 @@ pub use prepared_build::{prepare_build, PreparedBuild};
 pub use runtime_features::{
     derive_runtime_features, derive_runtime_features_for_entry, refine_runtime_features_for_source,
     runtime_defines, source_may_create_client_elements, FEATURE_ALL, FEATURE_CLIENT_MOUNT,
-    FEATURE_CONDITIONS, FEATURE_FOR, FEATURE_FORMS, FEATURE_HYDRATE, FEATURE_RAW_HTML,
-    FEATURE_STREAMING,
+    FEATURE_CONDITIONS, FEATURE_FOR, FEATURE_FORMS, FEATURE_HYDRATE, FEATURE_LAZY,
+    FEATURE_RAW_HTML, FEATURE_STREAMING, FEATURE_WORK_POLICY,
 };
 pub use source_projection::FULL_STATE_WARNING;
 pub use webui_handler::lazy_packs::{
@@ -75,7 +75,6 @@ extern crate self as webui;
 pub use style_bundle::{CssBundleTier, CssManifest, CssManifestChunk};
 pub use webui_codegen_js::{
     emit as emit_js_ssr, emit_client as emit_js_client,
-    emit_client_from_protobuf as emit_js_client_from_protobuf,
     emit_declaration as emit_js_ssr_declaration, emit_from_protobuf as emit_js_ssr_from_protobuf,
     CodegenError, JsClientFile, JsClientOptions, JsClientOutput, JsSsrOptions, JsSsrPlugin,
     AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
@@ -95,9 +94,9 @@ pub use webui_handler::{
     with_thread_local_tape, write_mpa_head_tags, BoundaryDescriptor, BoundaryInstanceId,
     BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf,
     MpaNavigationConfig, OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, SessionOptions,
-    SharedTemplatesModule, SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef,
-    StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus,
-    StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError, WebUIHandler,
+    SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef, StateKind, StateObject,
+    StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep, StreamingResponse,
+    StreamingSession, StreamingState, TapeError, WebUIHandler,
 };
 #[doc(hidden)]
 pub use webui_handler::{
@@ -442,6 +441,9 @@ pub struct BuildOptions {
     /// Opt-out for hosts that imperatively instantiate SSR-only components via
     /// `document.createElement()` on the client.
     pub keep_client_templates: bool,
+    /// Optional runtime import specifier override for emitted split AOT client
+    /// ES modules (defaults to [`DEFAULT_CLIENT_RUNTIME_SPECIFIER`]).
+    pub js_client_runtime_specifier: Option<String>,
 }
 
 impl BuildOptions {
@@ -478,6 +480,7 @@ impl Default for BuildOptions {
             theme: None,
             projection_manifests: Vec::new(),
             keep_client_templates: false,
+            js_client_runtime_specifier: None,
         }
     }
 }
@@ -540,10 +543,19 @@ pub struct BuildResult {
     pub runtime_features: u32,
     /// Exact opt-in browser runtime capabilities required by this protocol.
     pub required_capabilities: RequiredCapabilities,
+    /// Split AOT JavaScript ESM client module graph (`aot/entry.client.mjs`,
+    /// `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`,
+    /// optional `aot/lazy/*.client.mjs`, and optional `aot/routes/*.client.mjs`).
+    /// Emitted automatically whenever `plugin == Some(Plugin::WebUI)`.
+    pub js_client_output: Option<JsClientOutput>,
     /// Component client template payloads.
     /// Includes templates for all components encountered during parsing,
     /// including route-referenced components.
     pub component_templates: Vec<ComponentTemplateArtifact>,
+    /// Finalized build-time template metadata JSON for lazy `<if lazy>` client
+    /// fragments, kept in memory for build-time inspection after `template_json`
+    /// is stripped from `protocol` / `protocol.bin`. Never serialized.
+    pub(crate) client_fragment_templates: BTreeMap<String, String>,
     /// Non-fatal build advisories as warning-severity [`Diagnostic`]s.
     ///
     /// Includes parser advisories and CSS token warnings. Carries the same
@@ -552,6 +564,23 @@ pub struct BuildResult {
     pub warnings: Vec<Diagnostic>,
     /// Build statistics.
     pub stats: BuildStats,
+}
+
+impl BuildResult {
+    /// Look up the finalized build-time client template metadata JSON for `id`
+    /// (component tag or lazy fragment ID).
+    ///
+    /// For `--plugin webui`, `template_json` is stripped out of `protocol` /
+    /// `protocol.bin` once AOT client JS is emitted; this accessor reads the
+    /// in-memory `component_templates` build artifact.
+    #[must_use]
+    pub fn component_template_json(&self, id: &str) -> Option<&str> {
+        self.component_templates
+            .iter()
+            .find(|artifact| artifact.tag_name == id && !artifact.template_json.is_empty())
+            .map(|artifact| artifact.template_json.as_str())
+            .or_else(|| self.client_fragment_templates.get(id).map(String::as_str))
+    }
 }
 
 /// Reject an invalid build-default asset base before any build work.
@@ -625,9 +654,42 @@ pub fn build_to_disk(mut options: BuildOptions, out_dir: &Path) -> Result<BuildS
             || Ok(()),
         )?;
     }
+    if let Some(client_out) = result.js_client_output.as_ref() {
+        write_js_client_files(&modules_dir, client_out)?;
+    }
     write_lazy_packs(out_dir, &result.lazy_pack_files)?;
 
     Ok(result.stats)
+}
+
+/// Write split AOT JavaScript ESM client modules (`aot/*.client.mjs` + `.d.mts`)
+/// into `modules_dir`, creating parent directories and preserving modification
+/// times for unchanged files.
+///
+/// # Errors
+///
+/// Returns [`WebUIError::Io`] when a directory or file cannot be written.
+pub fn write_js_client_files(
+    modules_dir: &Path,
+    output: &JsClientOutput,
+) -> Result<(), WebUIError> {
+    for file in &output.files {
+        let dest = modules_dir.join(&file.path);
+        if fs::read(&dest).is_ok_and(|existing| existing == file.content.as_bytes()) {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|source| WebUIError::Io {
+                context: format!("Failed to create {}", parent.display()),
+                source,
+            })?;
+        }
+        fs::write(&dest, &file.content).map_err(|source| WebUIError::Io {
+            context: format!("Failed to write {}", dest.display()),
+            source,
+        })?;
+    }
+    Ok(())
 }
 
 /// Write content-addressed lazy-region packs under [`PACK_OUTPUT_DIR`].
@@ -702,6 +764,15 @@ pub(crate) struct PreparedComponentSource {
 /// Internal intermediate build output before stats are computed.
 struct RawBuildOutput {
     protocol: WebUIProtocol,
+    /// Build-time compiled template metadata JSON keyed by component tag and
+    /// lazy fragment ID. Kept in memory for AOT JS client codegen, lazy-pack
+    /// emission, and build-time inspection; never serialized into `protocol.bin`.
+    template_jsons: std::collections::HashMap<String, String>,
+    /// Unpruned protocol snapshot retained only when `--emit-component-assets`
+    /// roots are configured so AOT client codegen emits `aot/components/<tag>.client.mjs`
+    /// for asset-only roots with the main protocol's `buildId` while keeping
+    /// `protocol.bin` pruned to the SSR entry closure.
+    unpruned_asset_protocol: Option<WebUIProtocol>,
     css_files: Vec<(String, String)>,
     css_manifest: CssManifest,
     component_asset_files: Vec<ComponentAssetFile>,
@@ -1333,16 +1404,23 @@ fn build_protocol_inner_with_sources(
         )?;
     }
 
-    // Store compiled client templates in the protocol so any host server can
-    // query them. Scriptless templates retain navigation metadata but contribute
-    // no initial hydration state.
+    // Store compiled client template flags in the protocol and keep the
+    // build-time template metadata JSON in memory for AOT JS client codegen
+    // and build-time analysis. Scriptless templates retain navigation metadata
+    // but contribute no initial hydration state.
+    let mut template_jsons: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(component_templates.len());
     for artifact in &component_templates {
         let component = protocol
             .components
             .entry(artifact.tag_name.clone())
             .or_default();
         component.template = artifact.template.clone();
-        component.template_json = artifact.template_json.clone();
+        component.is_template_host = artifact.template_json.contains(r#""th":1"#);
+        component.has_client_template = !artifact.template_json.is_empty();
+        if !artifact.template_json.is_empty() {
+            template_jsons.insert(artifact.tag_name.clone(), artifact.template_json.clone());
+        }
         let (hydration_mode, hydration_keys) = encode_state_surface(&artifact.hydration);
         component.hydration_mode = hydration_mode;
         component.hydration_keys = hydration_keys;
@@ -1353,11 +1431,15 @@ fn build_protocol_inner_with_sources(
             protocol
                 .client_fragments
                 .insert(fragment.id.clone(), fragment.data.clone());
+            if !fragment.template_json.is_empty() {
+                template_jsons.insert(fragment.id.clone(), fragment.template_json.clone());
+            }
         }
     }
 
     let (mut component_asset_graph, asset_metafile) = component_assets::render_graph(
         &protocol,
+        &template_jsons,
         &options.entry,
         &options.component_asset_roots,
         options.metafile,
@@ -1369,6 +1451,7 @@ fn build_protocol_inner_with_sources(
     // their root `h` and asset-only `<for>`/raw/Shadow CSS features stay enabled.
     let ssr_only_tags = webui_parser::compute_ssr_only_html_components(
         &protocol,
+        &template_jsons,
         &options.entry,
         &options.component_asset_roots,
         options.keep_client_templates,
@@ -1388,6 +1471,7 @@ fn build_protocol_inner_with_sources(
         let style_closure_empty = style_closures.get(tag).is_none_or(|closure| {
             closure.component_tags.is_empty() && closure.style_chunks.is_empty()
         });
+        let template_json = template_jsons.get(tag).map_or("", String::as_str);
         component.inert_ssr_only = !has_streaming
             && component.ssr_only_html
             && !scripted_tags.contains(tag.as_str())
@@ -1397,7 +1481,7 @@ fn build_protocol_inner_with_sources(
             && style_closure_empty
             && component.hydration_mode == webui_protocol::StateProjectionMode::None as i32
             && component.navigation_mode == Some(webui_protocol::StateProjectionMode::None as i32)
-            && runtime_features::is_inert_static_scriptless_json(&component.template_json);
+            && runtime_features::is_inert_static_scriptless_json(template_json);
     }
     let mut derived_runtime_features = runtime_features::derive_runtime_features_for_entry(
         &protocol,
@@ -1409,8 +1493,19 @@ fn build_protocol_inner_with_sources(
         derived_runtime_features |= runtime_features::FEATURE_CLIENT_MOUNT;
     }
 
-    let required_capabilities =
-        capabilities::derive_required_capabilities(&protocol, options.keep_client_templates);
+    let required_capabilities = capabilities::derive_required_capabilities_with_client_owned(
+        &protocol,
+        &template_jsons,
+        options.keep_client_templates,
+        extra_client_owned,
+    );
+
+    let unpruned_asset_protocol =
+        if !options.component_asset_roots.is_empty() && options.plugin == Some(Plugin::WebUI) {
+            Some(protocol.clone())
+        } else {
+            None
+        };
 
     component_asset_graph.retain_entry_protocol(&mut protocol)?;
     if bundle_enabled && options.prune_standalone_css {
@@ -1432,6 +1527,8 @@ fn build_protocol_inner_with_sources(
 
     Ok(RawBuildOutput {
         protocol,
+        template_jsons,
+        unpruned_asset_protocol,
         css_files,
         css_manifest,
         component_asset_files,
@@ -1705,19 +1802,13 @@ mod tests {
                 writer.buf
             );
             assert_eq!(writer.buf.contains("Nested settings content"), shown);
-            // A closed region's stylesheet is only listed beside its pack path
-            // for preloading; nothing links or registers it.
             assert!(
-                writer
-                    .buf
-                    .contains(r#""lc":{"app-shell::lazy:@0":["settings-panel.css"]}"#),
-                "{}",
+                !writer.buf.contains(r#""templates":"#),
+                "AOT-only SSR must not embed interpreted templates JSON: {}",
                 writer.buf
             );
             assert_eq!(writer.buf.contains(r#"href="settings-panel.css""#), shown);
             assert_eq!(writer.buf.contains(r#""href":"settings-panel.css""#), shown);
-            assert_eq!(writer.buf.contains(r#""settings-panel":{"h":"#), shown);
-            assert_eq!(writer.buf.contains(r#""settings-child":{"h":"#), shown);
             let head = writer.buf.split("</head>").next().expect("document head");
             assert_eq!(head.contains("settings-panel.css"), shown);
         }
@@ -1764,10 +1855,9 @@ mod tests {
                 .iter()
                 .any(|id| id == nested));
             let owner: serde_json::Value =
-                serde_json::from_str(&built.protocol.components["app-shell"].template_json)
-                    .unwrap();
+                serde_json::from_str(built.component_template_json("app-shell").unwrap()).unwrap();
             let region: serde_json::Value =
-                serde_json::from_str(&built.protocol.client_fragments[root].template_json).unwrap();
+                serde_json::from_str(built.component_template_json(root).unwrap()).unwrap();
             assert_eq!(owner["c"][0][3], 4, "bare lazy loads only on activation");
             let nested_entry = region["c"]
                 .as_array()
@@ -1790,11 +1880,13 @@ mod tests {
                     .iter()
                     .any(|pack| pack.file_name == name));
             }
-            assert!(!built.protocol.components["app-shell"]
-                .template_json
+            assert!(!built
+                .component_template_json("app-shell")
+                .unwrap()
                 .contains("Inline lazy settings"));
-            assert!(!built.protocol.components["app-shell"]
-                .template_json
+            assert!(!built
+                .component_template_json("app-shell")
+                .unwrap()
                 .contains("pick"));
             assert!(built.protocol.fragments["app-shell"].fragments.iter().any(|fragment| {
                 matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy && condition.fragment_id == root)
@@ -1846,11 +1938,10 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
         let owner: serde_json::Value =
-            serde_json::from_str(&built.protocol.components["app-shell"].template_json).unwrap();
-        let region: serde_json::Value = serde_json::from_str(
-            &built.protocol.client_fragments["app-shell::lazy:@0"].template_json,
-        )
-        .unwrap();
+            serde_json::from_str(built.component_template_json("app-shell").unwrap()).unwrap();
+        let region: serde_json::Value =
+            serde_json::from_str(built.component_template_json("app-shell::lazy:@0").unwrap())
+                .unwrap();
         assert_eq!(owner["b"].as_array().unwrap().len(), 1);
         assert_eq!(region["r"][0][2], 0);
         assert_eq!(region["o"], "app-shell");
@@ -1966,7 +2057,7 @@ mod tests {
             assert_eq!(pack.file_name, format!("app-shell.{hex}.json"));
         }
         let owner: serde_json::Value =
-            serde_json::from_str(&built.protocol.components["app-shell"].template_json).unwrap();
+            serde_json::from_str(built.component_template_json("app-shell").unwrap()).unwrap();
         let url = owner["lp"][root].as_str().unwrap();
         let outer = built
             .lazy_pack_files
@@ -2030,7 +2121,7 @@ mod tests {
         assert_eq!(built.css_files, without.css_files);
         assert_ne!(built.protocol.build_id, without.protocol.build_id);
         let owner: serde_json::Value =
-            serde_json::from_str(&built.protocol.components["app-owner"].template_json).unwrap();
+            serde_json::from_str(built.component_template_json("app-owner").unwrap()).unwrap();
         assert_eq!(
             owner["lp"]["app-owner::lazy:@0"],
             format!("_webui/packs/{}", built.lazy_pack_files[0].file_name)
@@ -2139,18 +2230,15 @@ mod tests {
             options.plugin = Some(Plugin::WebUI);
             let built = build(options).unwrap();
             let metadata: serde_json::Value =
-                serde_json::from_str(&built.protocol.components["app-owner"].template_json)
-                    .unwrap();
+                serde_json::from_str(built.component_template_json("app-owner").unwrap()).unwrap();
             assert_eq!(metadata["v"], 8);
             assert_eq!(metadata["rf"], serde_json::json!([["rootInput", 1]]));
             assert_eq!(metadata["l"], serde_json::json!([3, 1]));
             let block = if lazy.is_empty() {
                 metadata["b"][0].clone()
             } else {
-                serde_json::from_str(
-                    &built.protocol.client_fragments["app-owner::lazy:@0"].template_json,
-                )
-                .unwrap()
+                serde_json::from_str(built.component_template_json("app-owner::lazy:@0").unwrap())
+                    .unwrap()
             };
             assert_eq!(block["rf"], serde_json::json!([["action", 1]]));
             assert_eq!(block["l"], serde_json::json!([3, 1]));
@@ -2203,10 +2291,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(writer.buf.contains("Streamed inline body"), shown);
-            assert_eq!(
-                writer.buf.contains(r#""stream-owner::lazy:@0":{"h":"#),
-                shown
-            );
+            assert!(!writer.buf.contains(r#""templates":"#));
         }
     }
 
@@ -2589,7 +2674,8 @@ mod tests {
             .expect("scriptless component metadata should be retained");
         assert!(component.hydration_keys.is_empty());
         assert_eq!(component.navigation_keys, ["name", "serverTitle"]);
-        assert!(component.template_json.contains(r#""th":1"#));
+        assert!(component.is_template_host);
+        assert!(component.has_client_template);
 
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let state = serde_json::json!({ "name": "Server rendered" });
@@ -2605,7 +2691,8 @@ mod tests {
             .unwrap();
         assert!(writer.buf.contains("Server rendered"));
         assert!(writer.buf.contains(r#""state":{}"#));
-        assert!(writer.buf.contains(r#""templates":{"demo-card":"#));
+        assert!(writer.buf.contains(r#""staticHosts":["demo-card"]"#));
+        assert!(!writer.buf.contains(r#""templates":"#));
     }
 
     #[test]
@@ -2957,8 +3044,13 @@ mod tests {
         };
         let first = partial(input, "/choose", "");
         assert_eq!(first["state"], expected);
-        let cached = partial(input, "/choose", first["inventory"].as_str().unwrap());
-        assert_eq!(cached["templates"], serde_json::json!({}));
+        assert!(first.get("templates").is_none());
+        let cached = partial(
+            input,
+            "/choose",
+            first["styleInventory"].as_str().unwrap_or_default(),
+        );
+        assert!(cached.get("templates").is_none());
         assert_eq!(cached["state"], expected);
         let owned = protocol
             .prepare_partial(state.clone(), "index.html", "/choose", "")
@@ -3706,8 +3798,8 @@ mod tests {
         let built = build(options).unwrap();
         let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
 
-        let modal_meta = &built.protocol.components["modal-host"].template_json;
-        let wrapper_meta = &built.protocol.components["wrapper-box"].template_json;
+        let modal_meta = built.component_template_json("modal-host").unwrap();
+        let wrapper_meta = built.component_template_json("wrapper-box").unwrap();
         assert!(
             modal_meta.contains(r#""ds":["lazyStrings","strings"]"#)
                 || modal_meta.contains(r#""ds":["strings","lazyStrings"]"#),
@@ -4111,8 +4203,8 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
 
-        let outer_meta = &built.protocol.components["outer-host"].template_json;
-        let middle_meta = &built.protocol.components["middle-box"].template_json;
+        let outer_meta = built.component_template_json("outer-host").unwrap();
+        let middle_meta = built.component_template_json("middle-box").unwrap();
         assert!(
             outer_meta.contains(r#""ds":["lazyOnly","shared","showInner"]"#),
             "outer-host must forward nested lazy descendant roots: {outer_meta}"
@@ -4260,19 +4352,21 @@ mod tests {
         // from wildcard ds:1 to exact scoped descendant key lists, while
         // pre-projection standalone component assets stay conservatively ds:1.
         assert!(
-            built.protocol.components["host-shell"]
-                .template_json
+            built
+                .component_template_json("host-shell")
+                .unwrap()
                 .contains(r#""ds":["jsOnlySecret","leafStrings","strings"]"#),
             "expected scoped ds on host-shell: {}",
-            built.protocol.components["host-shell"].template_json
+            built.component_template_json("host-shell").unwrap()
         );
         for tag in ["wrapper-a", "wrapper-b"] {
             assert!(
-                built.protocol.components[tag]
-                    .template_json
+                built
+                    .component_template_json(tag)
+                    .unwrap()
                     .contains(r#""ds":["jsOnlySecret","leafStrings"]"#),
                 "expected scoped ds on {tag}: {}",
-                built.protocol.components[tag].template_json
+                built.component_template_json(tag).unwrap()
             );
         }
         assert!(
@@ -4281,11 +4375,12 @@ mod tests {
         );
         // Binding :strings on panel-x must NOT suppress grand-leaf's free global `strings` root.
         assert!(
-            built.protocol.components["panel-x"]
-                .template_json
+            built
+                .component_template_json("panel-x")
+                .unwrap()
                 .contains(r#""ds":["strings"]"#),
             "panel-x must forward global strings to grand-leaf: {}",
-            built.protocol.components["panel-x"].template_json
+            built.component_template_json("panel-x").unwrap()
         );
 
         let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
@@ -4432,7 +4527,7 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
 
-        let shell_json = &built.protocol.components["shell-host"].template_json;
+        let shell_json = built.component_template_json("shell-host").unwrap();
         assert!(
             shell_json.contains(r#""ds":["childLabel","childSecret","lazyTitle","lazyToken"]"#),
             "shell-host must receive scoped ds without unrelated `view` or wildcard ds:1: {shell_json}"
@@ -4447,17 +4542,19 @@ mod tests {
             "rewriting ds and re-emitting lazy packs must keep exactly one lp entry: {shell_json}"
         );
         assert!(
-            !built.protocol.components["empty-scripted"]
-                .template_json
+            !built
+                .component_template_json("empty-scripted")
+                .unwrap()
                 .contains(r#""ds""#),
             "leaf without mountable children must not emit ds"
         );
         assert!(
-            built.protocol.components["fallback-host"]
-                .template_json
+            built
+                .component_template_json("fallback-host")
+                .unwrap()
                 .contains(r#""ds":1"#),
             "host with All-mode unproven descendant must fall back to ds:1: {}",
-            built.protocol.components["fallback-host"].template_json
+            built.component_template_json("fallback-host").unwrap()
         );
     }
 
@@ -4634,8 +4731,7 @@ mod tests {
                 ["tree-view", "token-leaf"]
             );
             let meta: serde_json::Value =
-                serde_json::from_str(&result.protocol.components["tree-view"].template_json)
-                    .unwrap();
+                serde_json::from_str(result.component_template_json("tree-view").unwrap()).unwrap();
             let blocks = meta["b"].as_array().unwrap();
             assert_eq!(
                 blocks.len(),
@@ -6013,12 +6109,9 @@ mod tests {
             "handler Shadow-root resource should use the asset base: {}",
             writer.buf
         );
-        let payload = protocol
-            .render_component_templates(&["my-card"], "")
-            .expect("component resource payload");
         assert_eq!(
-            payload["componentStyles"]["resources"]["my-card"]["href"],
-            filename.as_str()
+            result.protocol.component_style_resource("my-card"),
+            Some(filename.as_str())
         );
     }
 
@@ -6040,7 +6133,9 @@ mod tests {
         let result = build(options).unwrap();
 
         let filename = &result.css_files[0].0;
-        let template = &result.protocol.components["my-card"].template_json;
+        let template = result
+            .component_template_json("my-card")
+            .expect("build-time template artifact");
         assert_eq!(
             result.protocol.component_style_resource("my-card"),
             Some(filename.as_str())
@@ -6562,8 +6657,9 @@ mod tests {
         let result = build(options).unwrap();
 
         assert!(result.protocol.component_uses_shadow_dom("shadow-card"));
-        assert!(result.protocol.components["shadow-card"]
-            .template_json
+        assert!(result
+            .component_template_json("shadow-card")
+            .unwrap()
             .contains("\"sd\":1"));
 
         let component_html: String = result.protocol.fragments["shadow-card"]
@@ -6739,7 +6835,8 @@ mod tests {
             .expect("external scriptless component metadata should be retained");
         assert!(component.hydration_keys.is_empty());
         assert_eq!(component.navigation_keys, ["title"]);
-        assert!(component.template_json.contains(r#""th":1"#));
+        assert!(component.is_template_host);
+        assert!(component.has_client_template);
     }
 
     #[test]
@@ -7089,7 +7186,10 @@ mod tests {
                 webui_protocol::ComponentWorkPolicy::Interaction as i32
             );
             if is_webui {
-                assert!(component.template_json.contains(r#""wp":3"#));
+                assert!(result
+                    .component_template_json("interaction-shell")
+                    .unwrap()
+                    .contains(r#""wp":3"#));
             }
         }
     }
@@ -7125,7 +7225,10 @@ mod tests {
                 .component_render_css
                 .contains("interaction-panel"));
             if is_webui {
-                assert!(component.template_json.contains(r#""wp":4"#));
+                assert!(result
+                    .component_template_json("interaction-panel")
+                    .unwrap()
+                    .contains(r#""wp":4"#));
             }
         }
     }
@@ -7910,7 +8013,7 @@ mod tests {
         );
         let href = &style_result.protocol.components["lazy-linked"].css_href;
         assert!(!href.is_empty(), "lazy-linked must have css_href");
-        let owner_template = &style_result.protocol.components["lazy-host"].template_json;
+        let owner_template = style_result.component_template_json("lazy-host").unwrap();
         let all_style_packs: String = style_result
             .lazy_pack_files
             .iter()

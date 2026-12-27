@@ -48,7 +48,7 @@ Object.defineProperty(globalThis, 'document', {
 
 Object.defineProperty(globalThis, 'window', {
   value: {
-    __webui: { templates: {} },
+    __webui: {},
     dispatchEvent(): boolean {
       return true;
     },
@@ -57,13 +57,15 @@ Object.defineProperty(globalThis, 'window', {
 });
 
 const { WebUIElement, flush } = await import('./index.js');
+const { resolveAotLazyHydrationMode } = await import('./element.js');
 const {
   registerLazyHydrationCoordinator,
   __resetLazyHydrationContractForTests,
 } = await import('./lazy-hydration-contract.js');
 type LazyHydrationTarget = import('./lazy-hydration-contract.js').LazyHydrationTarget;
 type LazyHydrationMode = import('./lazy-hydration-contract.js').LazyHydrationMode;
-type TemplateMeta = import('./template.js').TemplateMeta;
+type AotComponentSpec = import('./element/aot-types.js').AotComponentSpec;
+type TemplateMeta = import('./template-types.js').TemplateMeta;
 
 /** A no-op coordinator implementation, overridable per test. */
 function fakeCoordinator(
@@ -89,13 +91,12 @@ function fakeCoordinator(
   };
 }
 
-/** Bypass the `protected` modifier the same way `template-element.test.ts` does. */
+/** Check whether the compiler work policy defers hydration for `el`. */
 function shouldDefer(el: object, wp?: 1 | 2 | 3 | 4): boolean {
-  return (
-    el as unknown as {
-      $sd(meta: TemplateMeta): boolean;
-    }
-  ).$sd({ v: 8, h: '', wp });
+  return resolveAotLazyHydrationMode(
+    el as Element,
+    { r: { h: { h: '' }, m: 0, y: () => ({} as never), p: () => {} }, wp } as AotComponentSpec,
+  ) !== undefined;
 }
 
 function withConsoleWarn<T>(run: (calls: unknown[][]) => T): T {
@@ -297,9 +298,15 @@ describe('WebUIElement.$whenRendered', () => {
 });
 
 describe('WebUIElement — pre-upgrade own property capture', () => {
-  test('captures non-enumerable own properties and tracks detached post-upgrade writes on undecorated template roots', () => {
+  test('captures non-enumerable own properties and tracks detached post-upgrade writes on undecorated template roots', async () => {
     const tag = 'pre-upgrade-non-enum';
-    window.__webui!.templates![tag] = { v: 8, h: '<p></p>', tr: ['title', 'hiddenProp'] };
+    const { registerAotTemplates } = await import('./element.js');
+    registerAotTemplates({
+      [tag]: {
+        tr: ['title', 'hiddenProp'],
+        r: { h: { h: '<p></p>' }, m: 0, y: () => ({} as never), p: () => {} },
+      },
+    });
 
     let isDefined = false;
     const BaseHTMLElement = globalThis.HTMLElement;
@@ -351,7 +358,8 @@ describe('WebUIElement — pre-upgrade own property capture', () => {
 });
 
 describe('WebUIElement — event listener modifiers and Light DOM root events', () => {
-  test('wires default, capture, passive, and capture+passive element and root listeners and removes with matching capture flag', () => {
+  test('wires default, capture, passive, and capture+passive element and root listeners and removes with matching capture flag', async () => {
+    const { _ev, _vw } = await import('./element/dom.js');
     type RecordedCall = { type: string; listener: EventListenerObject; options: unknown };
     const added: RecordedCall[] = [];
     const removed: RecordedCall[] = [];
@@ -381,33 +389,14 @@ describe('WebUIElement — event listener modifiers and Light DOM root events', 
     }
 
     const host = new ListHost();
-    const targetA = makeNode();
-    const targetB = makeNode();
-    const meta: TemplateMeta = {
-      v: 8,
-      h: '<div><button></button></div>',
-      eg: [
-        ['click', [['onPlain', [['e']], 1]]],
-        ['focus', [['onFocusCapture', [['e']], 1, 1]], 1],
-        ['wheel', [['onWheelPassive', [], 2]], 2],
-        ['scroll', [['onScrollBoth', [], 2]], 3],
-      ],
-      re: [
-        ['click', 'onRootClick', [['e']], 1],
-      ],
-    };
-    const instance = {
-      meta,
-      container: null,
-      nodes: [],
-      targets: [],
-      conds: [],
-      repeats: [],
-    };
-
-    (host as unknown as {
-      $finalize(inst: unknown, m: TemplateMeta, els: readonly unknown[]): void;
-    }).$finalize(instance, meta, [undefined, targetA, targetB]);
+    const targetA = makeNode() as unknown as Node;
+    const targetB = makeNode() as unknown as Node;
+    const view = _vw(null, undefined, undefined, 0, 0, 0, () => {});
+    _ev(host, view, targetA, 'click', 'onPlain', 1, 0, undefined);
+    _ev(host, view, targetA, 'focus', 'onFocusCapture', 1, 1, undefined);
+    _ev(host, view, targetB, 'wheel', 'onWheelPassive', 0, 2, undefined);
+    _ev(host, view, targetB, 'scroll', 'onScrollBoth', 0, 3, undefined);
+    _ev(host, view, host, 'click', 'onRootClick', 1, 1, undefined);
 
     assert.equal(added.length, 5);
     assert.equal(added[0].type, 'click');
@@ -430,7 +419,7 @@ describe('WebUIElement — event listener modifiers and Light DOM root events', 
     assert.equal(host.calls[199], 'root:199');
 
     // Teardown via $destroy() must pass matching boolean capture flags to removeEventListener
-    (host as unknown as { $root: unknown }).$root = instance;
+    (host as unknown as { $r: unknown }).$r = view;
     host.$destroy();
     assert.equal(removed.length, 5);
     assert.equal(removed[0].options, false);
@@ -456,6 +445,141 @@ describe('WebUIElement.$flush and top-level flush()', () => {
     assert.doesNotThrow(() => host.$flush());
     assert.equal(overrideCalls, 1);
     assert.doesNotThrow(() => flush());
+  });
+});
+
+describe('downstream Step 3 regressions', () => {
+  test('style-catalog accepts unbundled AOT closures when SSR already registered a consolidated bundle', async () => {
+    const { registerComponentStyleCatalog, existingCatalogFor } = await import('./element/style-catalog.js');
+    const doc = {} as Document;
+    registerComponentStyleCatalog({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        'frame0-bundle': { kind: 'link', href: '/frame0.css', members: ['mail-app', 'o-button'] },
+      },
+      closures: { 'mail-app': ['frame0-bundle'] },
+    }, doc);
+    assert.doesNotThrow(() => {
+      registerComponentStyleCatalog({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'mail-app': { kind: 'link', href: '/mail-app.css' },
+          'o-button': { kind: 'link', href: '/o-button.css' },
+        },
+        closures: { 'mail-app': ['mail-app', 'o-button'] },
+      }, doc);
+    });
+    assert.deepEqual(existingCatalogFor(doc)?.closures.get('mail-app'), ['frame0-bundle']);
+  });
+
+  test('$prefetch resolves a Promise<void> and matches dotted paths against root lazyMeta.p', async () => {
+    const { _rll } = await import('./element/lazy-aot.js');
+    let loaded = 0;
+    _rll(
+      {
+        'ctx-host::lazy:@0': async () => {
+          loaded++;
+          return { register() {} };
+        },
+      },
+      { 'ctx-host::lazy:@0': { t: 4, o: 'ctx-host', p: ['ctxMenu'] } },
+    );
+    class CtxHost extends WebUIElement {
+      override localName = 'ctx-host';
+    }
+    const host = new CtxHost();
+    const res = host.$prefetch('ctxMenu.open');
+    assert.equal(typeof res?.then, 'function');
+    await res;
+    assert.equal(loaded, 1);
+  });
+
+  test('noopAotHost implements STREAMING_BOUNDARY_ACTIVATE returning ACTIVATION_STATIC_HOST_OPT_OUT', async () => {
+    const { staticHosts } = await import('./static-hosts.js');
+    const { bindAotStaticHostBridge } = await import('./static-hosts-contract.js');
+    const { aotRegistry } = await import('./element/registry.js');
+    const {
+      ACTIVATION_STATIC_HOST_OPT_OUT,
+      STREAMING_BOUNDARY_ABANDON,
+      STREAMING_BOUNDARY_ACTIVATE,
+    } = await import('./streaming-mode.js');
+    const defined = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defined.get(t),
+        define: (t: string, c: CustomElementConstructor) => { defined.set(t, c); },
+      },
+    });
+    try {
+      bindAotStaticHostBridge({
+        Base: HTMLElement,
+        define: () => {},
+        mount: () => {},
+        prime: () => {},
+        attrRoot: () => undefined,
+        hasPending: () => false,
+        setHook: () => {},
+      });
+      aotRegistry.set('empty-stream-host', {
+        th: 1,
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never) },
+      } as never);
+      staticHosts();
+      const Ctor = defined.get('empty-stream-host') as (new () => HTMLElement & {
+        [STREAMING_BOUNDARY_ACTIVATE](): number;
+        [STREAMING_BOUNDARY_ABANDON](): void;
+      }) | undefined;
+      assert.ok(Ctor, 'empty scriptless host should be defined');
+      const el = new Ctor!();
+      assert.equal(typeof el[STREAMING_BOUNDARY_ACTIVATE], 'function');
+      assert.equal(el[STREAMING_BOUNDARY_ACTIVATE](), ACTIVATION_STATIC_HOST_OPT_OUT);
+      assert.equal(typeof el[STREAMING_BOUNDARY_ABANDON], 'function');
+      assert.doesNotThrow(() => el[STREAMING_BOUNDARY_ABANDON]());
+    } finally {
+      aotRegistry.delete('empty-stream-host');
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+    }
+  });
+
+  test('aotUpgradeDeferHook defers child custom-element upgrades until after SSR lazy _y0_r commits', async () => {
+    const { aotUpgradeDeferHook } = await import('./element/lazy-contract.js');
+    const { registerAotTemplates } = await import('./element.js');
+    const { aotRegistry, aotRuntimeReady, setAotRuntimeReady } = await import('./element/registry.js');
+    assert.equal(typeof aotUpgradeDeferHook, 'function');
+    const defined: string[] = [];
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevReady = aotRuntimeReady;
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: () => undefined,
+        define: (t: string) => { defined.push(t); },
+      },
+    });
+    try {
+      setAotRuntimeReady(true);
+      aotUpgradeDeferHook!(1);
+      class DeferredLazyChild extends WebUIElement {}
+      DeferredLazyChild.define('deferred-lazy-child');
+      registerAotTemplates({
+        'deferred-lazy-child': {
+          r: { h: { h: '<span></span>' }, m: () => ({} as never), y: () => ({} as never) },
+        } as never,
+      });
+      // Child must NOT upgrade while SSR lazy parent is still loading before _y0_r runs.
+      assert.deepEqual(defined, []);
+      aotUpgradeDeferHook!(-1);
+      // Once _y0_r commits and releases the defer hook, child upgrades with parent :props queued.
+      assert.deepEqual(defined, ['deferred-lazy-child']);
+    } finally {
+      aotRegistry.delete('deferred-lazy-child');
+      setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+    }
   });
 });
 

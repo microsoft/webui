@@ -4,6 +4,7 @@
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { registerAotClient } from '../.webui/aot/entry.client.mjs';
 /**
  * Calculator hydration entry point.
  *
@@ -25,7 +26,7 @@ function logHydrationTiming(): void {
 import './calc-app/calc-app.js';
 import './calc-button/calc-button.js';
 
-startRuntime({ styles: linkStyles, staticHosts });
+startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts });
 
 // Fallback: if hydration already completed before the listener, log now
 if (performance.getEntriesByName('webui:hydrate:total', 'measure').length > 0) {

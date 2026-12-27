@@ -610,17 +610,30 @@ impl LocalTagScan {
         let Some(parent) = probe.parent() else {
             return false;
         };
-        if !paths_equal_platform(parent, &self.generated_modules_dir) {
-            return false;
-        }
         let Some(name) = probe.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        if name == "lazy.webui.js" || webui_handler::lazy_packs::is_sidecar_module_name(name) {
-            return true;
+        if paths_equal_platform(parent, &self.generated_modules_dir) {
+            if name == "lazy.webui.js" || webui_handler::lazy_packs::is_sidecar_module_name(name) {
+                return true;
+            }
+            return name
+                .strip_suffix(".webui.js")
+                .is_some_and(|tag| self.component_asset_roots.contains(tag));
         }
-        name.strip_suffix(".webui.js")
-            .is_some_and(|tag| self.component_asset_roots.contains(tag))
+        // Exempt compiler-emitted AOT client ES modules (`<modules_out>/aot/**/*.client.mjs`),
+        // which are generated after ownership discovery during `webui::build()`.
+        if name.ends_with(".client.mjs") {
+            let aot_dir = self.generated_modules_dir.join("aot");
+            if paths_equal_platform(parent, &aot_dir)
+                || parent
+                    .parent()
+                    .is_some_and(|gp| paths_equal_platform(gp, &aot_dir))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn queue_relative_specifier(

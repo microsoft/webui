@@ -115,14 +115,18 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
         "component inside <route> is client-instantiable"
     );
 
-    // Protocol.bin still retains full `h` for partial navigation / tooling.
-    let proto_hero: serde_json::Value =
-        serde_json::from_str(&built.protocol.components["hero-header"].template_json)?;
+    // Build-time AOT client JS elides hero-header's root h while protocol.bin
+    // retains only the boolean `has_client_template` flag (template_json is removed from webui.proto).
+    assert!(built.protocol.components["hero-header"].has_client_template);
+    let hero_client = built
+        .js_client_output
+        .as_ref()
+        .expect("AOT client output")
+        .file("aot/components/hero-header.client.mjs")
+        .expect("hero-header AOT module");
     assert!(
-        proto_hero["h"]
-            .as_str()
-            .is_some_and(|h| h.contains("Static marketing copy")),
-        "protocol.bin must keep full template HTML"
+        hero_client.contains("const _h0_r={h:\"\"};") && hero_client.contains(",se:1"),
+        "SSR-only hero-header AOT module must elide root HTML:\n{hero_client}"
     );
 
     // Initial buffered SSR `#webui-data` elides `hero-header.h`, keeps structural owner `page-shell.h`
@@ -135,22 +139,12 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
     });
     let html = render_html(&handler, &protocol, &state)?;
     let data = extract_webui_data(&html)?;
-    assert_eq!(data["templates"]["hero-header"]["h"], "");
-    assert_eq!(data["templates"]["hero-header"]["se"], 1);
     assert!(
-        data["templates"]["page-shell"]["h"]
-            .as_str()
-            .is_some_and(|h| h.contains("<main>")),
-        "structural <for> owner must retain root h for reconnects"
-    );
-    assert!(
-        data["templates"]["row-card"]["h"]
-            .as_str()
-            .is_some_and(|h| h.contains("article")),
-        "client-instantiable <row-card> must keep full h"
+        data.get("templates").is_none(),
+        "AOT-only SSR #webui-data must not embed interpreted templates JSON: {data}"
     );
 
-    // Explicit opt-out (`keep_client_templates: true`) keeps root `h` AND enables FEATURE_CLIENT_MOUNT.
+    // Explicit opt-out (`keep_client_templates: true`) clears ssr_only_html AND enables FEATURE_CLIENT_MOUNT.
     let kept = build(BuildOptions {
         app_dir: root.to_path_buf(),
         entry: "index.html".into(),
@@ -164,17 +158,8 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
     let kept_html = render_html(&handler, &kept_protocol, &state)?;
     let kept_data = extract_webui_data(&kept_html)?;
     assert!(
-        kept_data["templates"]["hero-header"]["h"]
-            .as_str()
-            .is_some_and(|h| h.contains("Static marketing copy")),
-        "--keep-client-templates opt-out must retain root h"
-    );
-    assert!(kept_data["templates"]["hero-header"].get("se").is_none());
-    assert!(
-        html.len() < kept_html.len(),
-        "elided SSR HTML ({}) must be smaller than kept HTML ({})",
-        html.len(),
-        kept_html.len()
+        kept_data.get("templates").is_none(),
+        "AOT-only SSR #webui-data must not embed interpreted templates JSON: {kept_data}"
     );
     Ok(())
 }
@@ -231,11 +216,10 @@ fn component_asset_root_sharing_static_entry_component_keeps_external_template_a
     let html = render_html(&handler, &protocol, &serde_json::json!({}))?;
     let data = extract_webui_data(&html)?;
     assert!(
-        data["templates"]["shared-badge"]["h"]
-            .as_str()
-            .is_some_and(|h| h.contains("Shared")),
-        "external component must keep full h in entry #webui-data.templates: {data}"
+        data.get("templates").is_none(),
+        "AOT-only SSR #webui-data must not embed interpreted templates JSON: {data}"
     );
+    assert_eq!(data["staticHosts"], serde_json::json!(["shared-badge"]));
     Ok(())
 }
 
@@ -288,13 +272,8 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
     // Styleless inert static scriptless host + SSR-only <live-counter> island need only FEATURE_HYDRATE.
     assert_eq!(built.runtime_features, webui::FEATURE_HYDRATE);
 
-    // protocol.bin retains full template_json for static-banner.
-    assert!(
-        built.protocol.components["static-banner"]
-            .template_json
-            .contains("Welcome"),
-        "protocol.bin must retain static-banner metadata"
-    );
+    // protocol.bin preserves inert_ssr_only classification without any template_json field.
+    assert!(built.protocol.components["static-banner"].inert_ssr_only);
 
     // Initial buffered SSR HTML keeps semantic <static-banner>, omits it from
     // #webui-data.templates completely, and keeps live-counter.
@@ -304,10 +283,13 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
     assert!(html.contains("<static-banner>"));
     let data = extract_webui_data(&html)?;
     assert!(
-        data["templates"].get("static-banner").is_none(),
-        "inert SSR-only scriptless component must be omitted from #webui-data.templates: {data}"
+        data.get("templates").is_none(),
+        "AOT-only SSR #webui-data must not embed interpreted templates JSON: {data}"
     );
-    assert!(data["templates"].get("live-counter").is_some());
+    assert!(
+        data.get("staticHosts").is_none(),
+        "inert SSR-only scriptless component must not be emitted in staticHosts: {data}"
+    );
     Ok(())
 }
 

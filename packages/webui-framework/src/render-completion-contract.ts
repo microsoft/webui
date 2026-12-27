@@ -18,6 +18,10 @@ export interface WorkElement extends Element {
   [RENDER_PENDING]?: number;
 }
 
+export interface RenderTask {
+  readonly element: Element;
+}
+
 /**
  * Internal render-completion observer surface read dynamically by `TemplateElement`.
  * Single-letter member names keep the opt-in boundary compact in minified bundles:
@@ -46,6 +50,16 @@ export interface RenderObserverLike {
   u(previous: unknown): void;
 }
 
+export interface RenderTaskOps {
+  readonly q: (task: RenderTask) => void;
+  readonly n: (task: RenderTask) => unknown;
+  readonly l: (previous: unknown) => void;
+  readonly f: (task: RenderTask, error?: { readonly value: unknown }) => void;
+  readonly c: (task: RenderTask) => void;
+  readonly a: (task: RenderTask, element: WorkElement) => boolean;
+  readonly s: (element: Element, root: Node) => boolean;
+}
+
 export type RenderCompletionOps = readonly [
   queue: (element: WorkElement, kind: number, immediate?: boolean) => boolean,
   finish: (element: WorkElement, kind: number) => void,
@@ -64,6 +78,7 @@ export type RenderCompletionOps = readonly [
     callback?: () => T,
   ) => Promise<Awaited<T> | undefined | void>,
   wrapObserver?: (work: RenderObserverLike | undefined) => RenderObserverLike | undefined,
+  tasks?: RenderTaskOps,
 ];
 
 export const UPDATE_WORK = 1;
@@ -122,6 +137,34 @@ export function unblockRenderWork(element: Element): void {
 export function destroyRenderWork(element: WorkElement): void {
   if (ops) ops[5](element);
   else finishRender(element);
+}
+
+export function queueRenderTask(task: RenderTask): void {
+  ops?.[8]?.q(task);
+}
+
+export function enterRenderTask(task: RenderTask): unknown {
+  return ops?.[8]?.n(task);
+}
+
+export function leaveRenderTask(previous: unknown): void {
+  ops?.[8]?.l(previous);
+}
+
+export function finishRenderTask(task: RenderTask, error?: { readonly value: unknown }): void {
+  ops?.[8]?.f(task, error);
+}
+
+export function cancelRenderTask(task: RenderTask): void {
+  ops?.[8]?.c(task);
+}
+
+export function associateRenderTask(task: RenderTask, element: WorkElement): boolean {
+  return !!ops?.[8]?.a(task, element);
+}
+
+export function isElementInRenderScope(element: Element, root: Node): boolean {
+  return !!ops?.[8]?.s(element, root);
 }
 
 export function requestWhenRendered<T>(

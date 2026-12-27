@@ -24,6 +24,7 @@ pub struct PreparedBuild {
     lazy_pack_files: Vec<LazyPackFile>,
     lazy_scripts_module: Option<GeneratedModule>,
     chunk_groups: Vec<ChunkGroup>,
+    js_client_output: Option<crate::JsClientOutput>,
     runtime_features: u32,
     duration: Duration,
 }
@@ -38,7 +39,7 @@ pub struct PreparedBuild {
 /// while late projection manifests claiming an inlined tag deterministically
 /// dematerialize that tag during `finish()`.
 pub fn prepare_build(options: BuildOptions) -> Result<PreparedBuild, WebUIError> {
-    prepare_build_inner(options, true)
+    prepare_build_inner(options, true, true)
 }
 
 /// Internal entry used by one-shot [`crate::build`] where every projection
@@ -49,7 +50,8 @@ pub(crate) fn prepare_build_for_build(options: BuildOptions) -> Result<PreparedB
         .projection_manifests
         .iter()
         .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
-    prepare_build_inner(options, has_pending)
+    let has_manifests = !options.projection_manifests.is_empty();
+    prepare_build_inner(options, has_pending, has_manifests)
 }
 
 struct PreparedArtifacts {
@@ -62,7 +64,8 @@ fn derive_prepared_artifacts(
     options: &BuildOptions,
     raw: &mut RawBuildOutput,
 ) -> Result<PreparedArtifacts, WebUIError> {
-    let mut lazy_pack_files = webui_handler::lazy_packs::emit(&mut raw.protocol)?;
+    let mut lazy_pack_files =
+        webui_handler::lazy_packs::emit(&raw.protocol, &mut raw.template_jsons)?;
     let (startup, lazy_only_owners) = if lazy_pack_files.is_empty() {
         (HashSet::new(), std::collections::BTreeSet::new())
     } else {
@@ -127,6 +130,7 @@ fn derive_prepared_artifacts(
 fn prepare_build_inner(
     options: BuildOptions,
     allow_late_manifests: bool,
+    emit_client_now: bool,
 ) -> Result<PreparedBuild, WebUIError> {
     let started = Instant::now();
     if let Some(base) = options.asset_base.as_deref() {
@@ -140,6 +144,11 @@ fn prepare_build_inner(
         lazy_scripts_module,
         chunk_groups,
     } = derive_prepared_artifacts(&options, &mut raw)?;
+    let js_client_output = if emit_client_now {
+        emit_default_js_client(&options, &raw, &lazy_pack_files)?
+    } else {
+        None
+    };
     let runtime_features = raw.runtime_features;
     Ok(PreparedBuild {
         options,
@@ -147,9 +156,103 @@ fn prepare_build_inner(
         lazy_pack_files,
         lazy_scripts_module,
         chunk_groups,
+        js_client_output,
         runtime_features,
         duration: started.elapsed(),
     })
+}
+
+fn adjust_specifier_for_aot_subdir(specifier: &str) -> String {
+    if let Some(rest) = specifier.strip_prefix("./") {
+        format!("../{rest}")
+    } else if specifier.starts_with("../") {
+        format!("../{specifier}")
+    } else {
+        specifier.to_owned()
+    }
+}
+
+fn emit_default_js_client(
+    options: &BuildOptions,
+    raw: &RawBuildOutput,
+    lazy_pack_files: &[LazyPackFile],
+) -> Result<Option<crate::JsClientOutput>, WebUIError> {
+    if options.plugin != Some(Plugin::WebUI) {
+        return Ok(None);
+    }
+    let runtime_specifier = options
+        .js_client_runtime_specifier
+        .clone()
+        .unwrap_or_else(|| crate::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
+    let mut lazy_scripts: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    if options.modules_out.is_some() {
+        for pack in lazy_pack_files {
+            if pack.is_shared_chunk() || pack.scripts.is_empty() {
+                continue;
+            }
+            let mut entries: Vec<(String, String)> = pack
+                .scripts
+                .iter()
+                .map(|s| (s.tag.clone(), adjust_specifier_for_aot_subdir(&s.specifier)))
+                .collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            entries.dedup_by(|a, b| a.0 == b.0);
+            lazy_scripts.insert(pack.region.clone(), entries);
+        }
+    }
+    let client_options = crate::JsClientOptions {
+        entry: options.entry.clone(),
+        runtime_specifier,
+        lazy_scripts,
+    };
+    let output = if let Some(asset_proto) = raw.unpruned_asset_protocol.as_ref() {
+        // Merge asset-only roots (and their transitive deps/styles) onto a clone
+        // of the entry protocol so emitted `aot/components/<tag>.client.mjs`
+        // modules carry the main build's client identity prefix, lazy
+        // `client_fragments`, and `asset_base` while `protocol.bin` remains
+        // pruned to the SSR entry closure.
+        let mut merged = raw.protocol.clone();
+        if merged.build_id.is_empty() {
+            merged.build_id = raw.protocol.client_build_id()?;
+        }
+        for (tag, comp) in &asset_proto.components {
+            merged
+                .components
+                .entry(tag.clone())
+                .or_insert_with(|| comp.clone());
+        }
+        for (name, frags) in &asset_proto.fragments {
+            merged
+                .fragments
+                .entry(name.clone())
+                .or_insert_with(|| frags.clone());
+        }
+        for (name, closure) in &asset_proto.style_closures {
+            merged
+                .style_closures
+                .entry(name.clone())
+                .or_insert_with(|| {
+                    let mut cloned = closure.clone();
+                    // Asset-only closures were snapshotted before `retain_entry_protocol`
+                    // renumbered `protocol.style_chunks` and before standalone-CSS pruning
+                    // dropped asset-only chunk files. Clear stale chunk indices so AOT
+                    // delivery resolves per-component stylesheets kept via
+                    // `referenced_style_hrefs`.
+                    cloned.style_chunks.clear();
+                    cloned
+                });
+        }
+        crate::emit_js_client(&merged, &raw.template_jsons, &client_options)
+    } else if raw.protocol.build_id.is_empty() {
+        let mut with_id = raw.protocol.clone();
+        with_id.build_id = raw.protocol.client_build_id()?;
+        crate::emit_js_client(&with_id, &raw.template_jsons, &client_options)
+    } else {
+        crate::emit_js_client(&raw.protocol, &raw.template_jsons, &client_options)
+    }
+    .map_err(|err| WebUIError::JsClientCodegen(Box::new(err)))?;
+    Ok(Some(output))
 }
 
 impl PreparedBuild {
@@ -181,6 +284,7 @@ impl PreparedBuild {
     pub fn has_non_route_static_hosts(&self) -> bool {
         crate::capabilities::has_non_route_static_hosts(
             &self.raw.protocol,
+            &self.raw.template_jsons,
             self.options.keep_client_templates,
         )
     }
@@ -267,20 +371,33 @@ impl PreparedBuild {
         &self.chunk_groups
     }
 
+    /// Split AOT JavaScript ESM client module graph generated for
+    /// `Plugin::WebUI` builds.
+    #[must_use]
+    pub fn js_client_output(&self) -> Option<&crate::JsClientOutput> {
+        self.js_client_output.as_ref()
+    }
+
     /// Atomically publish bundler inputs to `modules_out` (or `app_dir`).
     ///
     /// Uses the same collision checks, dependency-first publication, and
     /// unchanged-file handling as [`crate::build_to_disk`].
     pub fn write_modules(&self) -> Result<(), WebUIError> {
+        let modules_dir = self
+            .options
+            .modules_out
+            .as_deref()
+            .unwrap_or(&self.options.app_dir);
         crate::component_asset_output::publish_modules_with(
-            self.options
-                .modules_out
-                .as_deref()
-                .unwrap_or(&self.options.app_dir),
+            modules_dir,
             &self.raw.component_asset_files,
             self.lazy_scripts_module.as_slice(),
             || Ok(()),
-        )
+        )?;
+        if let Some(client_out) = self.js_client_output.as_ref() {
+            crate::write_js_client_files(modules_dir, client_out)?;
+        }
+        Ok(())
     }
 
     /// Finalize the retained compilation, deriving WebUI state from source if
@@ -305,6 +422,7 @@ impl PreparedBuild {
             apply_projection(&mut self.raw, &self.options, &mut self.lazy_pack_files)?;
         let ds_changed = webui_parser::plugin::webui::finalize_descendant_state(
             &mut self.raw.protocol,
+            &mut self.raw.template_jsons,
             &mut self.raw.component_templates,
         )
         .map_err(|source| WebUIError::Parse {
@@ -328,7 +446,8 @@ impl PreparedBuild {
                 .map(|pack| (pack.region, pack.scripts))
                 .collect();
             self.lazy_pack_files = webui_handler::lazy_packs::emit_with_module_chunks(
-                &mut self.raw.protocol,
+                &self.raw.protocol,
+                &mut self.raw.template_jsons,
                 &module_chunks,
             )?;
             for pack in &mut self.lazy_pack_files {
@@ -348,8 +467,32 @@ impl PreparedBuild {
             &self.options.component_asset_roots,
         );
         inherit_fragment_state(&mut self.raw);
-        self.raw.protocol.asset_base = self.options.asset_base.unwrap_or_default();
+        self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
+        let js_client_output = if let Some(prepared) = self.js_client_output.take() {
+            Some(prepared)
+        } else {
+            emit_default_js_client(&self.options, &self.raw, &self.lazy_pack_files)?
+        };
+        let mut client_fragment_templates = std::collections::BTreeMap::new();
+        if self.options.plugin == Some(Plugin::WebUI) {
+            // Sync in-memory build artifacts (`component_templates` / `client_fragment_templates`)
+            // with finalized post-projection metadata (e.g. `ds`, `lc`) for build-time inspection.
+            for artifact in &mut self.raw.component_templates {
+                if let Some(json) = self.raw.template_jsons.get(&artifact.tag_name) {
+                    if !json.is_empty() {
+                        artifact.template_json.clone_from(json);
+                    }
+                }
+            }
+            for id in self.raw.protocol.client_fragments.keys() {
+                if let Some(json) = self.raw.template_jsons.remove(id) {
+                    if !json.is_empty() {
+                        client_fragment_templates.insert(id.clone(), json);
+                    }
+                }
+            }
+        }
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
         let metafile = if self.options.metafile
             && (self.raw.asset_metafile.is_some()
@@ -386,7 +529,9 @@ impl PreparedBuild {
             chunk_groups: self.chunk_groups,
             runtime_features: self.runtime_features,
             required_capabilities: self.raw.required_capabilities,
+            js_client_output,
             component_templates: self.raw.component_templates,
+            client_fragment_templates,
             warnings: self.raw.warnings,
             stats,
         })
@@ -467,6 +612,7 @@ impl PreparedBuild {
                 &late_owned,
                 retained,
             )?;
+            self.js_client_output = None;
             let widened = self.raw.runtime_features & !prev_runtime_features;
             if widened != 0 {
                 return Err(WebUIError::InvalidBuildOptions(format!(
@@ -738,10 +884,8 @@ mod tests {
             "v2 manifest declaring shared-leaf must prevent inlining"
         );
         assert!(
-            !v2_result.protocol.components["shared-leaf"]
-                .template_json
-                .is_empty(),
-            "v2 manifest declaring shared-leaf must retain TemplateMeta"
+            v2_result.protocol.components["shared-leaf"].has_client_template,
+            "v2 manifest declaring shared-leaf must retain compiled WebUI client template flag"
         );
         assert_eq!(
             v2_result.protocol.components["host-shell"].hydration_keys,

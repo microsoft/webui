@@ -53,8 +53,8 @@ for (const fixture of directiveCases) {
   test(`${fixture.name}: SSR hydration and updates`, async ({ page }) => {
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
-    const { html } = compileFixture(fixture, workspace);
-    await loadSsr(page, html, browserModule);
+    const { html, aotFiles } = compileFixture(fixture, workspace);
+    await loadSsr(page, html, browserModule, aotFiles);
     if (fixture.kind === 'keyed') {
       await exerciseKeyed(page);
     } else {
@@ -65,7 +65,7 @@ for (const fixture of directiveCases) {
 }
 
 test('compiled exponent comparisons agree across SSR, hydration, and reactive updates', async ({ page }) => {
-  const { html } = compileFixture({
+  const { html, aotFiles } = compileFixture({
     name: 'condition plan parity',
     kind: 'if',
     conditions: 3,
@@ -77,7 +77,7 @@ test('compiled exponent comparisons agree across SSR, hydration, and reactive up
       <if condition="enabled && items.length == 2e0 && !false"><p id="compound">Enabled two</p></if>
     </article>`,
   }, workspace);
-  await loadSsr(page, html, browserModule);
+  await loadSsr(page, html, browserModule, aotFiles);
   const root = page.locator('test-directive-whitespace');
   await expect(root.locator('#equal')).toHaveText('Two');
   await expect(root.locator('#unequal')).toHaveCount(0);
@@ -101,7 +101,7 @@ test('compiled exponent comparisons agree across SSR, hydration, and reactive up
 });
 
 test('whitespace-preserving elements, initial-LF directives, and shared named repeats match across SSR, hydration, and client remount', async ({ page }) => {
-  const { html } = compileFixture({
+  const { html, aotFiles } = compileFixture({
     name: 'pre whitespace parity',
     kind: 'if',
     conditions: 2,
@@ -119,7 +119,7 @@ test('whitespace-preserving elements, initial-LF directives, and shared named re
       '</article>',
     ].join(''),
   }, workspace);
-  await loadSsr(page, html, browserModule);
+  await loadSsr(page, html, browserModule, aotFiles);
   const root = page.locator('test-directive-whitespace');
 
   const snapshotDom = () => page.evaluate(() => {

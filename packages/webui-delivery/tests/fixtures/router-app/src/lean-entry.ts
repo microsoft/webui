@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import '@microsoft/webui-framework/template-cache.js';
 import { WebUIRouter } from '@microsoft/webui-delivery/router.js';
 import './component-definitions';
 import { routerConfig } from './router-config';

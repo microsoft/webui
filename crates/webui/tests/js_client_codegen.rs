@@ -3,12 +3,40 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::HashMap;
 use std::fs;
 use tempfile::TempDir;
 use webui::{
-    build, emit_js_client, emit_js_client_from_protobuf, BuildOptions, CssStrategy, DomStrategy,
-    JsClientOptions, Plugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH,
+    build, emit_js_client, BuildOptions, BuildResult, CssStrategy, DomStrategy, JsClientOptions,
+    Plugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH,
 };
+use webui_protocol::web_ui_fragment::Fragment;
+
+/// Verify `built.protocol` emits zero dead `Fragment::Plugin` (`WebUIElementData`)
+/// ops and collect the build-time `template_jsons` map from `BuildResult`.
+fn build_template_jsons(built: &BuildResult) -> HashMap<String, String> {
+    for (fid, list) in &built.protocol.fragments {
+        assert!(
+            !list
+                .fragments
+                .iter()
+                .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::Plugin(_)))),
+            "dead Fragment::Plugin op must not be emitted for WebUI plugin fragment <{fid}>"
+        );
+    }
+    let mut jsons = HashMap::new();
+    for tag in built.protocol.components.keys() {
+        if let Some(json) = built.component_template_json(tag) {
+            jsons.insert(tag.clone(), json.to_owned());
+        }
+    }
+    for id in built.protocol.client_fragments.keys() {
+        if let Some(json) = built.component_template_json(id) {
+            jsons.insert(id.clone(), json.to_owned());
+        }
+    }
+    jsons
+}
 
 fn write_files(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -78,12 +106,15 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     })
     .unwrap();
 
-    let out = emit_js_client(&result.protocol, &JsClientOptions::default()).unwrap();
-    let out_from_bytes =
-        emit_js_client_from_protobuf(&result.protocol_bytes, &JsClientOptions::default()).unwrap();
+    let templates = build_template_jsons(&result);
+    let out = emit_js_client(&result.protocol, &templates, &JsClientOptions::default()).unwrap();
     assert_eq!(
-        out, out_from_bytes,
-        "in-memory and protobuf codegen must be byte-identical"
+        result
+            .js_client_output
+            .as_ref()
+            .expect("default AOT client"),
+        &out,
+        "build() js_client_output must match standalone emit_js_client"
     );
     assert_eq!(out.entry, AOT_ENTRY_MODULE_PATH);
     assert_eq!(out.routes_entry, None);
@@ -123,10 +154,10 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     );
     assert!(bench_code.contains("_o.label"));
     assert!(bench_code.contains("_o.selected"));
-    assert!(bench_code.contains("h.headerText"));
-    assert!(leaf_code.contains("h.value"));
+    assert!(bench_code.contains("_r(h,\"headerText\")"));
+    assert!(leaf_code.contains("_r(h,\"value\")"));
     assert!(
-        !leaf_code.contains("h.headerText"),
+        !leaf_code.contains("\"headerText\""),
         "deep-leaf module must not contain bench-app code"
     );
 
@@ -177,6 +208,7 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
 
     let out = emit_js_client(
         &result.protocol,
+        &build_template_jsons(&result),
         &JsClientOptions {
             runtime_specifier: "./custom-aot.js".to_owned(),
             ..JsClientOptions::default()
@@ -234,8 +266,12 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
         ..BuildOptions::default()
     })
     .unwrap();
-    let lazy_out =
-        emit_js_client(&lazy_built.protocol, &JsClientOptions::default()).expect("lazy <if> emit");
+    let lazy_out = emit_js_client(
+        &lazy_built.protocol,
+        &build_template_jsons(&lazy_built),
+        &JsClientOptions::default(),
+    )
+    .expect("lazy <if> emit");
     let lazy_index = lazy_out
         .file("aot/lazy.client.mjs")
         .expect("expected split aot/lazy.client.mjs loader index");
@@ -245,15 +281,17 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
     );
     let lazy_entry = lazy_out.file("aot/entry.client.mjs").expect("entry");
     assert!(
-        lazy_entry.contains("./lazy.client.mjs"),
-        "entry must auto-register lazy loaders:\n{lazy_entry}"
+        !lazy_entry.contains("./lazy.client.mjs"),
+        "entry must not eagerly pull app-wide lazy.client.mjs when owner components self-register:\n{lazy_entry}"
     );
     let lazy_host = lazy_out
         .file("aot/components/lazy-host.client.mjs")
         .expect("lazy-host module");
     assert!(
-        lazy_host.contains("lazy-host::lazy:"),
-        "lazy-host should reference lazy region ID:\n{lazy_host}"
+        lazy_host.contains("lazy-host::lazy:")
+            && lazy_host.contains("_rll(")
+            && lazy_host.contains("../lazy/"),
+        "lazy-host should self-register its own lazy region loaders:\n{lazy_host}"
     );
     let lazy_chunk = lazy_out
         .files
@@ -283,8 +321,12 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
         ..BuildOptions::default()
     })
     .unwrap();
-    let virt_out = emit_js_client(&virt_built.protocol, &JsClientOptions::default())
-        .expect("virtual <for> emit");
+    let virt_out = emit_js_client(
+        &virt_built.protocol,
+        &build_template_jsons(&virt_built),
+        &JsClientOptions::default(),
+    )
+    .expect("virtual <for> emit");
     let virt_mod = virt_out
         .file("aot/components/virt-list.client.mjs")
         .expect("virt-list module");
@@ -303,7 +345,12 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
         ..BuildOptions::default()
     })
     .unwrap();
-    let err = emit_js_client(&fast_built.protocol, &JsClientOptions::default()).unwrap_err();
+    let err = emit_js_client(
+        &fast_built.protocol,
+        &HashMap::new(),
+        &JsClientOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         err.to_string().contains("--plugin webui"),
         "expected actionable plugin error, got: {err}"
@@ -336,7 +383,12 @@ fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_bl
     })
     .unwrap();
 
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .unwrap();
     let price_code = out
         .file("aot/components/price-list.client.mjs")
         .expect("price-list module");
@@ -357,13 +409,17 @@ fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_bl
     );
 
     // Malformed protocol with out-of-bounds block_index must return Err, never panic.
-    let mut bad_proto = built.protocol.clone();
-    if let Some(comp) = bad_proto.components.get_mut("price-list") {
-        comp.template_json =
-            r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],99,[1,0]]],"p":["x"]}"#
-                .to_owned();
-    }
-    let err = emit_js_client(&bad_proto, &JsClientOptions::default()).unwrap_err();
+    let mut bad_proto_jsons = build_template_jsons(&built);
+    bad_proto_jsons.insert(
+        "price-list".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],99,[1,0]]],"p":["x"]}"#.to_owned(),
+    );
+    let err = emit_js_client(
+        &built.protocol,
+        &bad_proto_jsons,
+        &JsClientOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         err.to_string().contains("out of bounds"),
         "expected InvalidProtocol bounds error, got: {err}"
@@ -387,7 +443,12 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .unwrap();
     let code = out
         .file("aot/components/cond-box.client.mjs")
         .expect("cond-box module");
@@ -395,15 +456,18 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         !code.contains("}}})()"),
         "shared-node condition IIFE must not have an extra closing brace:\n{code}"
     );
-    assert!(code.contains("_reg({\"cond-box\":_c0},componentStyles,buildId)"));
+    assert!(code.contains("_r1(\"cond-box\",_c0,componentStyles,buildId)"));
 
     // Explicit shared-node DAG condition plan (both branches of node 2 jump to node 0)
     // must emit syntactically balanced IIFE (`}})()`, never `}}})()`).
-    let mut dag_proto = built.protocol.clone();
-    if let Some(comp) = dag_proto.components.get_mut("cond-box") {
-        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0,2,true,-2,-1,0,1,true,0,-1,0,0,true,0,1],[0,1,2]],0,[1,0]]],"p":["a","b","c"],"b":[{"h":"<span></span>","l":[3,0]}]}"#.to_owned();
-    }
-    let dag_out = emit_js_client(&dag_proto, &JsClientOptions::default()).unwrap();
+    let mut dag_proto_jsons = build_template_jsons(&built);
+    dag_proto_jsons.insert("cond-box".to_owned(), r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0,2,true,-2,-1,0,1,true,0,-1,0,0,true,0,1],[0,1,2]],0,[1,0]]],"p":["a","b","c"],"b":[{"h":"<span></span>","l":[3,0]}]}"#.to_owned());
+    let dag_out = emit_js_client(
+        &built.protocol,
+        &dag_proto_jsons,
+        &JsClientOptions::default(),
+    )
+    .unwrap();
     let dag_code = dag_out
         .file("aot/components/cond-box.client.mjs")
         .expect("cond-box dag module");
@@ -435,8 +499,12 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let stream_out = emit_js_client(&stream_built.protocol, &JsClientOptions::default())
-        .expect("streaming emit");
+    let stream_out = emit_js_client(
+        &stream_built.protocol,
+        &build_template_jsons(&stream_built),
+        &JsClientOptions::default(),
+    )
+    .expect("streaming emit");
     let stream_entry = stream_out
         .file("aot/entry.client.mjs")
         .expect("streaming entry");
@@ -457,7 +525,12 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let wp_out = emit_js_client(&wp_built.protocol, &JsClientOptions::default()).expect("wp emit");
+    let wp_out = emit_js_client(
+        &wp_built.protocol,
+        &build_template_jsons(&wp_built),
+        &JsClientOptions::default(),
+    )
+    .expect("wp emit");
     let wp_mod = wp_out
         .file("aot/components/wp-box.client.mjs")
         .expect("wp-box module");
@@ -467,13 +540,14 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
     );
 
     // Malformed `dp` direct slot out of bounds must return Err, never panic.
-    let mut bad_dp = built.protocol.clone();
-    if let Some(comp) = bad_dp.components.get_mut("cond-box") {
-        comp.template_json =
-            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0],[0]]],"p":["x"],"dp":{"x":[1]}}"#
-                .to_owned();
-    }
-    let dp_err = emit_js_client(&bad_dp, &JsClientOptions::default()).unwrap_err();
+    let mut bad_dp_jsons = build_template_jsons(&built);
+    bad_dp_jsons.insert(
+        "cond-box".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0],[0]]],"p":["x"],"dp":{"x":[1]}}"#
+            .to_owned(),
+    );
+    let dp_err =
+        emit_js_client(&built.protocol, &bad_dp_jsons, &JsClientOptions::default()).unwrap_err();
     assert!(dp_err.to_string().contains("out of bounds"));
 
     // Nested auto-closing HTML elements (`<a>` inside `<a>`) must fall back to `_els(_r)`
@@ -501,8 +575,13 @@ NestedLink.define("nested-link");"#,
         ..BuildOptions::default()
     })
     .expect("nested-link build");
-    let nested_a_out =
-        emit_js_client(&nested_a_built.protocol, &JsClientOptions::default()).expect("emit");
+    let nested_a_jsons = build_template_jsons(&nested_a_built);
+    let nested_a_out = emit_js_client(
+        &nested_a_built.protocol,
+        &nested_a_jsons,
+        &JsClientOptions::default(),
+    )
+    .expect("emit");
     let nested_a_code = nested_a_out
         .file("aot/components/nested-link.client.mjs")
         .expect("nested-link module");
@@ -514,6 +593,7 @@ NestedLink.define("nested-link");"#,
     // Custom runtime_specifier must flow into component .client.d.mts declarations.
     let custom_out = emit_js_client(
         &nested_a_built.protocol,
+        &nested_a_jsons,
         &JsClientOptions {
             runtime_specifier: "./vendor/aot-rt.js".to_owned(),
             ..JsClientOptions::default()
@@ -529,22 +609,27 @@ NestedLink.define("nested-link");"#,
     );
 
     // Out-of-range element ordinals against supplied layout must be rejected before emission.
-    let mut bad_ord = built.protocol.clone();
-    if let Some(comp) = bad_ord.components.get_mut("cond-box") {
-        comp.template_json =
-            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[9,0],[0]]],"p":["x"]}"#.to_owned();
-    }
-    let ord_err = emit_js_client(&bad_ord, &JsClientOptions::default()).unwrap_err();
+    let mut bad_ord_jsons = build_template_jsons(&built);
+    bad_ord_jsons.insert(
+        "cond-box".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[9,0],[0]]],"p":["x"]}"#.to_owned(),
+    );
+    let ord_err =
+        emit_js_client(&built.protocol, &bad_ord_jsons, &JsClientOptions::default()).unwrap_err();
     assert!(ord_err.to_string().contains("element ordinal"));
 
     // Overflowing slot order (`usize::MAX` / `>= RAW_MARKER_BOUNDARY_BASE`) must be rejected.
-    let mut bad_order = built.protocol.clone();
-    if let Some(comp) = bad_order.components.get_mut("cond-box") {
-        comp.template_json =
-            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0,1073741824],[0]]],"p":["x"]}"#
-                .to_owned();
-    }
-    let order_err = emit_js_client(&bad_order, &JsClientOptions::default()).unwrap_err();
+    let mut bad_order_jsons = build_template_jsons(&built);
+    bad_order_jsons.insert(
+        "cond-box".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0,1073741824],[0]]],"p":["x"]}"#.to_owned(),
+    );
+    let order_err = emit_js_client(
+        &built.protocol,
+        &bad_order_jsons,
+        &JsClientOptions::default(),
+    )
+    .unwrap_err();
     assert!(order_err.to_string().contains("slot order"));
 
     // Direct imports from `@microsoft/webui-framework/aot.js` must achieve exact SSR state
@@ -608,8 +693,12 @@ RefLeaf.define("ref-leaf");"#,
         ..BuildOptions::default()
     })
     .expect("ref-leaf build");
-    let ref_leaf_out =
-        emit_js_client(&ref_leaf_built.protocol, &JsClientOptions::default()).expect("emit");
+    let ref_leaf_out = emit_js_client(
+        &ref_leaf_built.protocol,
+        &build_template_jsons(&ref_leaf_built),
+        &JsClientOptions::default(),
+    )
+    .expect("emit");
     let ref_leaf_code = ref_leaf_out
         .file("aot/components/ref-leaf.client.mjs")
         .expect("ref-leaf module");
@@ -620,20 +709,29 @@ RefLeaf.define("ref-leaf");"#,
     assert!(ref_leaf_code.contains("_rf("));
 
     // Self-referential conditional-only block cycle must be rejected before emission.
-    let mut cyclic_cond = built.protocol.clone();
-    if let Some(comp) = cyclic_cond.components.get_mut("cond-box") {
-        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]],"p":["x"],"b":[{"h":"<span></span>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]]}]}"#.to_owned();
-    }
-    let cyc_err = emit_js_client(&cyclic_cond, &JsClientOptions::default()).unwrap_err();
+    let mut cyclic_cond_jsons = build_template_jsons(&built);
+    cyclic_cond_jsons.insert("cond-box".to_owned(), r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]],"p":["x"],"b":[{"h":"<span></span>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]]}]}"#.to_owned());
+    let cyc_err = emit_js_client(
+        &built.protocol,
+        &cyclic_cond_jsons,
+        &JsClientOptions::default(),
+    )
+    .unwrap_err();
     assert!(cyc_err.to_string().contains("cyclic conditional"));
 
     // Malformed `wp` values must return InvalidProtocol instead of silently becoming None.
     for bad_wp in [r#""2""#, "1.5", "-1", "null", "300"] {
-        let mut bad_wp_proto = built.protocol.clone();
-        if let Some(comp) = bad_wp_proto.components.get_mut("cond-box") {
-            comp.template_json = format!(r#"{{"v":8,"h":"<div></div>","l":[3,1],"wp":{bad_wp}}}"#);
-        }
-        let err = emit_js_client(&bad_wp_proto, &JsClientOptions::default()).unwrap_err();
+        let mut bad_wp_proto_jsons = build_template_jsons(&built);
+        bad_wp_proto_jsons.insert(
+            "cond-box".to_owned(),
+            format!(r#"{{"v":8,"h":"<div></div>","l":[3,1],"wp":{bad_wp}}}"#),
+        );
+        let err = emit_js_client(
+            &built.protocol,
+            &bad_wp_proto_jsons,
+            &JsClientOptions::default(),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("invalid `wp`"),
             "expected invalid `wp` error for {bad_wp}, got: {err}"
@@ -667,8 +765,12 @@ RawStyle.define("raw-style");"#,
         ..BuildOptions::default()
     })
     .expect("raw-style build");
-    let raw_style_out =
-        emit_js_client(&raw_style_built.protocol, &JsClientOptions::default()).expect("emit");
+    let raw_style_out = emit_js_client(
+        &raw_style_built.protocol,
+        &build_template_jsons(&raw_style_built),
+        &JsClientOptions::default(),
+    )
+    .expect("emit");
     let raw_style_code = raw_style_out
         .file("aot/components/raw-style.client.mjs")
         .expect("raw-style module");
@@ -678,28 +780,242 @@ RawStyle.define("raw-style");"#,
     );
 
     // Recursive block entered with two conflicting repeat item variable names must terminate.
-    let mut conflict_rec = built.protocol.clone();
-    if let Some(comp) = conflict_rec.components.get_mut("cond-box") {
-        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"r":[[0,"a",0,[1,0]],[0,"b",0,[1,0]]],"p":["xs"],"b":[{"h":"<span></span>","l":[3,1],"r":[[0,"a",0,[1,0]]]}]}"#.to_owned();
-    }
-    let conflict_out =
-        emit_js_client(&conflict_rec, &JsClientOptions::default()).expect("conflict rec emit");
+    let mut conflict_rec_jsons = build_template_jsons(&built);
+    conflict_rec_jsons.insert("cond-box".to_owned(), r#"{"v":8,"h":"<div></div>","l":[3,1],"r":[[0,"a",0,[1,0]],[0,"b",0,[1,0]]],"p":["xs"],"b":[{"h":"<span></span>","l":[3,1],"r":[[0,"a",0,[1,0]]]}]}"#.to_owned());
+    let conflict_out = emit_js_client(
+        &built.protocol,
+        &conflict_rec_jsons,
+        &JsClientOptions::default(),
+    )
+    .expect("conflict rec emit");
     assert!(conflict_out
         .file("aot/components/cond-box.client.mjs")
         .is_some());
 
     // Out-of-range 32-bit layout shape and incomplete layout trees must return InvalidProtocol.
     for bad_l in ["[2147483648,0]", "[5,0]"] {
-        let mut bad_l_proto = built.protocol.clone();
-        if let Some(comp) = bad_l_proto.components.get_mut("cond-box") {
-            comp.template_json = format!(r#"{{"v":8,"h":"<div></div>","l":{bad_l}}}"#);
-        }
-        let err = emit_js_client(&bad_l_proto, &JsClientOptions::default()).unwrap_err();
+        let mut bad_l_proto_jsons = build_template_jsons(&built);
+        bad_l_proto_jsons.insert(
+            "cond-box".to_owned(),
+            format!(r#"{{"v":8,"h":"<div></div>","l":{bad_l}}}"#),
+        );
+        let err = emit_js_client(
+            &built.protocol,
+            &bad_l_proto_jsons,
+            &JsClientOptions::default(),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("SSR layout"),
             "expected invalid SSR layout error for {bad_l}, got: {err}"
         );
     }
+}
+
+#[test]
+fn downstream_regressions_dg_lazy_props_rls_and_aot_generated_imports() {
+    // 1. Sibling computed getters inside `<if>` forward `k` via `_dc(..., k)` and MUST NOT
+    //    collapse into a shared `dg` wildcard deduplication group.
+    let dg_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><dg-box></dg-box></body></html>"#,
+        ),
+        (
+            "dg-box/dg-box.html",
+            r#"<template><if condition="open"><button :disabled="{{canSend}}">{{labelA}}</button><span>{{labelB}}</span></if></template>"#,
+        ),
+        (
+            "dg-box/dg-box.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class DgBox extends WebUIElement {
+  @observable open = true;
+  get canSend() { return false; }
+  get labelA() { return "a"; }
+  get labelB() { return "b"; }
+}
+DgBox.define("dg-box");"#,
+        ),
+    ]);
+    let dg_built = build(BuildOptions {
+        app_dir: dg_app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("dg build");
+    let dg_code = dg_built
+        .js_client_output
+        .as_ref()
+        .expect("js client")
+        .file("aot/components/dg-box.client.mjs")
+        .expect("dg-box module");
+    assert!(
+        !dg_code.contains(",dg:["),
+        "keys forwarding `k` into `<if>` via `_dc` must not share a `dg` group:\n{dg_code}"
+    );
+
+    // 2. SSR-active `<if lazy>` child `:prop` forwarding must NOT be gated by `if(!h.$mp)`,
+    //    `aot/lazy.client.mjs` must automatically emit `_rls(lazyRegionScripts)`, and
+    //    `defined_tags` must exempt relative imports to `<modules_out>/aot/*.client.mjs`.
+    let lazy_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><lazy-host></lazy-host></body></html>"#,
+        ),
+        (
+            "index.ts",
+            r#"import { registerAotClient } from "./.webui/aot/entry.client.mjs";
+import "./lazy-host/lazy-host.ts";
+registerAotClient();"#,
+        ),
+        (
+            "lazy-host/lazy-host.html",
+            r#"<template><if condition="open" lazy><lazy-child :payload="{{payload}}"></lazy-child></if></template>"#,
+        ),
+        (
+            "lazy-host/lazy-host.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class LazyHost extends WebUIElement { @observable open = true; @observable payload = "hi"; }
+LazyHost.define("lazy-host");"#,
+        ),
+        (
+            "lazy-child/lazy-child.html",
+            r#"<template><p>{{payload}}</p></template>"#,
+        ),
+        (
+            "lazy-child/lazy-child.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class LazyChild extends WebUIElement { @observable payload = ""; }
+LazyChild.define("lazy-child");"#,
+        ),
+    ]);
+    let lazy_built = build(BuildOptions {
+        app_dir: lazy_app.path().to_path_buf(),
+        modules_out: Some(lazy_app.path().join(".webui")),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy build with aot/entry.client.mjs import");
+    let lazy_client = lazy_built.js_client_output.as_ref().expect("js client");
+    let lazy_index = lazy_client
+        .file("aot/lazy.client.mjs")
+        .expect("aot/lazy.client.mjs");
+    assert!(
+        lazy_index.contains("_rls(lazyRegionScripts)"),
+        "aot/lazy.client.mjs must auto-register lazy scripts via _rls:\n{lazy_index}"
+    );
+    assert!(
+        lazy_index.contains("lazy-child/lazy-child.ts"),
+        "aot/lazy.client.mjs must import scripted lazy components:\n{lazy_index}"
+    );
+    let lazy_frag = lazy_client
+        .files
+        .iter()
+        .find(|f| f.path.starts_with("aot/lazy/") && f.path.ends_with(".client.mjs"))
+        .expect("lazy fragment module");
+    assert!(
+        !lazy_frag.content.contains("if(!h.$mp)"),
+        "lazy fragment SSR hydration must not guard child :prop forwarding with if(!h.$mp):\n{}",
+        lazy_frag.content
+    );
+
+    // 3. Same-build programmatic `component_asset_roots` alongside entry `<if lazy>`:
+    //    `aot/components/settings-dialog.client.mjs` (and its deps) must be emitted with the
+    //    main protocol's `buildId`, stay absent from `protocol.bin` and `aot/entry.client.mjs`,
+    //    and coexist with entry `<if lazy>` `_rll` + `_rls` loaders.
+    let mixed_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><ntp-shell></ntp-shell></body></html>"#,
+        ),
+        (
+            "ntp-shell/ntp-shell.html",
+            r#"<template><if condition="feedOn" lazy><feed-panel></feed-panel></if></template>"#,
+        ),
+        (
+            "ntp-shell/ntp-shell.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class NtpShell extends WebUIElement { @observable feedOn = false; }
+NtpShell.define("ntp-shell");"#,
+        ),
+        (
+            "feed-panel/feed-panel.html",
+            r#"<template><section>Feed</section></template>"#,
+        ),
+        (
+            "feed-panel/feed-panel.ts",
+            r#"import { WebUIElement } from "@microsoft/webui-framework";
+export class FeedPanel extends WebUIElement {}
+FeedPanel.define("feed-panel");"#,
+        ),
+        (
+            "settings-dialog/settings-dialog.html",
+            r#"<template><dialog><dialog-badge></dialog-badge>{{heading}}</dialog></template>"#,
+        ),
+        (
+            "settings-dialog/settings-dialog.css",
+            "dialog { padding: 8px; }",
+        ),
+        (
+            "settings-dialog/settings-dialog.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SettingsDialog extends WebUIElement { @observable heading = "Settings"; }
+SettingsDialog.define("settings-dialog");"#,
+        ),
+        (
+            "dialog-badge/dialog-badge.html",
+            r#"<template><span>Badge</span></template>"#,
+        ),
+    ]);
+    let mixed_built = build(BuildOptions {
+        app_dir: mixed_app.path().to_path_buf(),
+        modules_out: Some(mixed_app.path().join(".webui")),
+        plugin: Some(Plugin::WebUI),
+        component_asset_roots: vec!["settings-dialog".into()],
+        ..BuildOptions::default()
+    })
+    .expect("build with both entry <if lazy> and component_asset_roots");
+    assert!(
+        !mixed_built
+            .protocol
+            .components
+            .contains_key("settings-dialog"),
+        "componentAssetRoots must stay pruned from SSR protocol.bin"
+    );
+    assert!(
+        !mixed_built.protocol.build_id.is_empty(),
+        "main protocol must have a non-empty build_id"
+    );
+    let mixed_client = mixed_built.js_client_output.as_ref().expect("js client");
+    let shared_js = mixed_client
+        .file("aot/_shared.client.mjs")
+        .expect("aot/_shared.client.mjs");
+    let client_prefix = &mixed_built.protocol.build_id[..23];
+    assert!(
+        shared_js.contains(client_prefix),
+        "AOT _shared must carry the main protocol client buildId prefix ({client_prefix}):\n{shared_js}"
+    );
+    let entry_js = mixed_client
+        .file("aot/entry.client.mjs")
+        .expect("aot/entry.client.mjs");
+    assert!(
+        !entry_js.contains("settings-dialog"),
+        "aot/entry.client.mjs must not eagerly import componentAssetRoots:\n{entry_js}"
+    );
+    assert!(
+        mixed_client
+            .file("aot/components/settings-dialog.client.mjs")
+            .is_some(),
+        "aot/components/settings-dialog.client.mjs must be emitted for componentAssetRoots"
+    );
+    let mixed_lazy = mixed_client
+        .file("aot/lazy.client.mjs")
+        .expect("aot/lazy.client.mjs");
+    assert!(
+        mixed_lazy.contains("_rls(lazyRegionScripts)")
+            && mixed_lazy.contains("feed-panel/feed-panel.ts"),
+        "entry <if lazy> scripts must still be emitted alongside componentAssetRoots:\n{mixed_lazy}"
+    );
 }
 
 #[test]
@@ -747,7 +1063,12 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     })
     .expect("routed app build");
 
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).expect("split emit");
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .expect("split emit");
     assert_eq!(out.entry, AOT_ENTRY_MODULE_PATH);
     assert_eq!(out.routes_entry.as_deref(), Some(AOT_ROUTES_MODULE_PATH));
 
@@ -833,7 +1154,12 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     })
     .expect("nested routed app build");
 
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).expect("nested emit");
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .expect("nested emit");
     let routes_idx = out.file("aot/routes.client.mjs").expect("routes loader");
 
     // Server-exact path joining: `./profile` -> `/account/profile`, absolute `/settings` -> `/settings`
@@ -856,18 +1182,22 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
 
     // Valid custom-element tag containing `.` emits a safe unique module stem while preserving tag name.
     let mut dotted_proto = built.protocol.clone();
+    let mut dotted_jsons = build_template_jsons(&built);
     if let Some(comp) = dotted_proto.components.get("profile-view").cloned() {
         dotted_proto
             .components
             .insert("my-card.v2".to_owned(), comp);
+        if let Some(json) = dotted_jsons.get("profile-view").cloned() {
+            dotted_jsons.insert("my-card.v2".to_owned(), json);
+        }
     }
-    let dotted_out =
-        emit_js_client(&dotted_proto, &JsClientOptions::default()).expect("dotted tag emit");
+    let dotted_out = emit_js_client(&dotted_proto, &dotted_jsons, &JsClientOptions::default())
+        .expect("dotted tag emit");
     let dotted_mod = dotted_out
         .file("aot/components/my-card-v2.client.mjs")
         .expect("sanitized stem for my-card.v2");
     assert!(dotted_mod.contains("export const tag=\"my-card.v2\";"));
-    assert!(dotted_mod.contains("_reg({\"my-card.v2\":_c0}"));
+    assert!(dotted_mod.contains("_r1(\"my-card.v2\",_c0"));
 
     // Self-referential relative route cycle must return Err(InvalidProtocol), never hang.
     use webui_protocol::{
@@ -900,7 +1230,7 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
             ..Default::default()
         },
     );
-    let cyc_err = emit_js_client(&cyc, &JsClientOptions::default()).unwrap_err();
+    let cyc_err = emit_js_client(&cyc, &HashMap::new(), &JsClientOptions::default()).unwrap_err();
     assert!(
         cyc_err.to_string().contains("cyclic route"),
         "expected cyclic route error, got: {cyc_err}"
@@ -931,8 +1261,12 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         ..BuildOptions::default()
     })
     .expect("reused layout build");
-    let reused_out =
-        emit_js_client(&reused_built.protocol, &JsClientOptions::default()).expect("reused emit");
+    let reused_out = emit_js_client(
+        &reused_built.protocol,
+        &build_template_jsons(&reused_built),
+        &JsClientOptions::default(),
+    )
+    .expect("reused emit");
     let reused_routes = reused_out
         .file("aot/routes.client.mjs")
         .expect("reused routes.client.mjs");
@@ -955,8 +1289,12 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         ..BuildOptions::default()
     })
     .expect("entry lazy build");
-    let entry_lazy_out = emit_js_client(&entry_lazy_built.protocol, &JsClientOptions::default())
-        .expect("entry lazy emit");
+    let entry_lazy_out = emit_js_client(
+        &entry_lazy_built.protocol,
+        &build_template_jsons(&entry_lazy_built),
+        &JsClientOptions::default(),
+    )
+    .expect("entry lazy emit");
     let entry_lazy_js = entry_lazy_out
         .file("aot/entry.client.mjs")
         .expect("entry lazy module");
@@ -994,13 +1332,358 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         ..BuildOptions::default()
     })
     .expect("multi-slot build");
-    let multi_out =
-        emit_js_client(&multi_built.protocol, &JsClientOptions::default()).expect("multi emit");
+    let multi_out = emit_js_client(
+        &multi_built.protocol,
+        &build_template_jsons(&multi_built),
+        &JsClientOptions::default(),
+    )
+    .expect("multi emit");
     let multi_routes = multi_out
         .file("aot/routes.client.mjs")
         .expect("multi routes.client.mjs");
     assert!(
         multi_routes.contains("const _rootGroups=[[0],[1]];"),
         "expected two independent fragment-local root groups, got:\n{multi_routes}"
+    );
+}
+
+#[test]
+fn component_asset_roots_with_css_bundle_avoids_stale_style_chunk_indices() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><entry-shell></entry-shell></body></html>",
+        ),
+        (
+            "entry-shell/entry-shell.html",
+            "<template shadowrootmode=\"open\"><entry-leaf></entry-leaf></template>",
+        ),
+        ("entry-shell/entry-shell.css", ":host { color: navy; }"),
+        ("entry-shell/entry-shell.ts", "export class EntryShell {}"),
+        (
+            "entry-leaf/entry-leaf.html",
+            "<template><p>{{msg}}</p></template>",
+        ),
+        ("entry-leaf/entry-leaf.css", "p { color: teal; }"),
+        (
+            "asset-dialog/asset-dialog.html",
+            "<template shadowrootmode=\"open\"><asset-detail></asset-detail></template>",
+        ),
+        ("asset-dialog/asset-dialog.css", ":host { padding: 12px; }"),
+        (
+            "asset-detail/asset-detail.html",
+            "<template><span class=\"detail\">{{body}}</span></template>",
+        ),
+        (
+            "asset-detail/asset-detail.css",
+            ".detail { color: crimson; }",
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Shadow,
+        css_bundle: true,
+        prune_standalone_css: true,
+        plugin: Some(Plugin::WebUI),
+        component_asset_roots: vec!["asset-dialog".to_string()],
+        ..BuildOptions::default()
+    })
+    .expect("build with component_asset_roots and css_bundle");
+
+    let client = built.js_client_output.as_ref().expect("AOT client output");
+    let dialog_mod = client
+        .file("aot/components/asset-dialog.client.mjs")
+        .expect("asset-dialog AOT module");
+    assert!(
+        dialog_mod.contains("../styles/asset-dialog.client.mjs"),
+        "asset-dialog must reference its own per-component style module, not a stale chunk:\n{dialog_mod}"
+    );
+    assert!(
+        dialog_mod.contains("../styles/asset-detail.client.mjs"),
+        "asset-dialog must reference its child per-component style module:\n{dialog_mod}"
+    );
+    assert!(
+        !dialog_mod.contains("../styles/chunk-"),
+        "asset-dialog must not reference renumbered/pruned style chunks:\n{dialog_mod}"
+    );
+    let emitted_css: std::collections::HashSet<&str> = built
+        .css_files
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        emitted_css.contains("asset-dialog.css") && emitted_css.contains("asset-detail.css"),
+        "per-component CSS for asset-only closure must survive standalone-CSS pruning; emitted: {emitted_css:?}"
+    );
+}
+
+#[test]
+fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_lazy_per_owner() {
+    let app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body>
+  <route path="/" component="home-view"></route>
+  <route path="/tasks" component="task-view"></route>
+</body></html>"#,
+        ),
+        (
+            "home-view/home-view.html",
+            r#"<template>
+  <if condition="a || b || c || d" lazy>
+    <if condition="b"><dialog w-ref={dlg}>ok</dialog></if>
+  </if>
+  <if condition="showStatic"><div class="empty">Nothing yet</div></if>
+  <for each="item in items" key="{{item.id}}">
+    <div data-id="{{item.id}}" data-name="{{item.name}}" data-role="{{item.role}}" title="{{item.title}}">
+      <span>{{item.name}}</span>
+      <if condition="item.active"><em>active</em></if>
+    </div>
+  </for>
+</template>"#,
+        ),
+        ("home-view/home-view.ts", "export class HomeView {}"),
+        (
+            "task-view/task-view.html",
+            r#"<template><if condition="taskOpen" lazy><section>Task modal</section></if></template>"#,
+        ),
+        ("task-view/task-view.ts", "export class TaskView {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("build");
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .expect("emit");
+
+    let home = out
+        .file("aot/components/home-view.client.mjs")
+        .expect("home-view module");
+    let task = out
+        .file("aot/components/task-view.client.mjs")
+        .expect("task-view module");
+    let entry = out.file("aot/entry.client.mjs").expect("entry module");
+
+    // 1. 4-key `<if condition="a || b || c || d">` emits `_cond` ONCE in unified `_p`, not 5×.
+    assert_eq!(
+        home.matches("\"home-view::lazy:@0\"").count(),
+        // 1 in _y0_r (_hc), 1 in _p0_r (_cond), 1 in _b0_r.lz, 2 in _rll (loader + meta)
+        5,
+        "expected unified single-copy _cond for 4-key <if>:\n{home}"
+    );
+    assert_eq!(
+        home.matches("_cond(h,v,0,").count(),
+        2,
+        "expected 1 _cond for root 4-key <if> and 1 _cond for nested item.active <if>:\n{home}"
+    );
+
+    // 2. Static `<if>` branch uses shared `_stb(...)` descriptor instead of 3 closures.
+    assert!(
+        home.contains("_stb(_h0_"),
+        "expected shared _stb static-block descriptor:\n{home}"
+    );
+
+    // 3. `<for>` block deduplicates 4 attributes on the same `<div>` into 1 `v.t[]` element slot
+    //    and hoists `_sv` + emits dotted `_hs(h,s,"item.name")` (no `["item","name"]` array literal).
+    assert!(
+        home.contains("const _sv=s&&s.v!=null&&typeof s.v===\"object\"?s.v:void 0;"),
+        "expected hoisted _sv object guard:\n{home}"
+    );
+    assert!(
+        home.contains("_sv?.name") && !home.contains("[\"item\",\"name\"]"),
+        "expected _sv?.name and dotted _hs path literal:\n{home}"
+    );
+    // 1 text slot + 1 deduplicated attr target slot = tc == 2 (not 1 + 4 = 5).
+    assert!(
+        home.contains("_vw(_r,s,pr,2,1,0,"),
+        "expected deduplicated tc=2 (1 text + 1 unique attr element):\n{home}"
+    );
+
+    // 4. Per-owner lazy scoping: entry does not import app-wide lazy.client.mjs, and home-view
+    //    only registers home-view's lazy region (never task-view's).
+    assert!(!entry.contains("lazy.client.mjs"));
+    assert!(home.contains("_rll(") && !home.contains("task-view::lazy:"));
+    assert!(task.contains("_rll(") && task.contains("task-view::lazy:"));
+    assert!(home.contains("_r1(\"home-view\",_c0,componentStyles,buildId)"));
+}
+
+#[test]
+fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_standalone_css() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><home-page></home-page></body></html>",
+        ),
+        (
+            "home-page/home-page.html",
+            "<section class=\"home\"><if condition=\"showGrid\"><tile-grid></tile-grid></if><suggestion-card></suggestion-card></section>",
+        ),
+        ("home-page/home-page.css", ".home { display: grid; }"),
+        ("home-page/home-page.ts", "export class HomePage {}"),
+        (
+            "tile-grid/tile-grid.html",
+            "<div class=\"tiles\"><button @click=\"{onA()}\">A</button><button @click=\"{onB()}\">B</button><button @click=\"{onC()}\">C</button><span data-a=\"{{label}}\">{{label}}</span></div>",
+        ),
+        ("tile-grid/tile-grid.css", ".tiles { gap: 8px; }"),
+        ("tile-grid/tile-grid.ts", "export class TileGrid {}"),
+        (
+            "suggestion-card/suggestion-card.html",
+            "<article class=\"card\">{{title}}</article>",
+        ),
+        ("suggestion-card/suggestion-card.css", ".card { padding: 8px; }"),
+        (
+            "suggestion-card/suggestion-card.ts",
+            "export class SuggestionCard {}",
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        css_bundle: true,
+        prune_standalone_css: true,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("bundled light-dom build");
+
+    let emitted_css: std::collections::HashSet<&str> = built
+        .css_files
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        !emitted_css.contains("tile-grid.css") && !emitted_css.contains("suggestion-card.css"),
+        "bundled member standalone CSS files must be pruned: {emitted_css:?}"
+    );
+
+    let client = built.js_client_output.as_ref().expect("AOT client output");
+    for file in &client.files {
+        if file.path.starts_with("aot/styles/") && file.path.ends_with(".client.mjs") {
+            assert!(
+                !file.content.contains("\"tile-grid.css\"")
+                    && !file.content.contains("\"suggestion-card.css\""),
+                "style module {} must never reference a pruned standalone .css href:\n{}",
+                file.path,
+                file.content
+            );
+        }
+    }
+
+    let tile_mod = client
+        .file("aot/components/tile-grid.client.mjs")
+        .expect("tile-grid module");
+    let card_mod = client
+        .file("aot/components/suggestion-card.client.mjs")
+        .expect("suggestion-card module");
+    assert!(
+        tile_mod.contains("../styles/_chunk-") && card_mod.contains("../styles/_chunk-"),
+        "bundled member components must import their merged chunk style module:\ntile={tile_mod}\ncard={card_mod}"
+    );
+    // Also verify shared `_w0_r` event wiring and hoisted `rk&&!_hs` guard on `tile-grid`.
+    assert!(
+        tile_mod.contains("function _w0_r(") && tile_mod.matches("_ev(").count() == 3,
+        "expected shared _w0_r wiring emitted once instead of duplicated in _m and _y:\n{tile_mod}"
+    );
+    assert!(
+        tile_mod.contains("if(rk&&!_hs(h,s,\"label\"))break;")
+            && tile_mod.matches("_hs(h,s,\"label\")").count() == 1,
+        "expected hoisted per-key _hs guard emitted once for multi-binding key `label`:\n{tile_mod}"
+    );
+}
+
+#[test]
+fn css_bundle_mixed_strategy_chunk_uses_per_chunk_strategy_not_global_default() {
+    // Global default is Link, while two contiguous Light-DOM siblings override to `.style.css`
+    // and bundle into a Style chunk (`chunk.css` populated, `chunk.css_href` empty).
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><mixed-shell></mixed-shell></body></html>",
+        ),
+        (
+            "mixed-shell/mixed-shell.html",
+            "<section class=\"shell\"><if condition=\"show\"><inline-a></inline-a><inline-b></inline-b></if></section>",
+        ),
+        ("mixed-shell/mixed-shell.css", ".shell { display: block; }"),
+        ("mixed-shell/mixed-shell.ts", "export class MixedShell {}"),
+        (
+            "inline-a/inline-a.html",
+            "<span class=\"a\">{{a}}</span>",
+        ),
+        ("inline-a/inline-a.style.css", ".a { color: crimson; }"),
+        ("inline-a/inline-a.ts", "export class InlineA {}"),
+        (
+            "inline-b/inline-b.html",
+            "<span class=\"b\">{{b}}</span>",
+        ),
+        ("inline-b/inline-b.style.css", ".b { color: teal; }"),
+        ("inline-b/inline-b.ts", "export class InlineB {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        css_bundle: true,
+        prune_standalone_css: true,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("mixed-strategy css_bundle build");
+
+    let style_chunk = built
+        .protocol
+        .style_chunks
+        .iter()
+        .find(|chunk| {
+            chunk.component_tags.iter().any(|t| t == "inline-a")
+                && chunk.component_tags.iter().any(|t| t == "inline-b")
+        })
+        .expect("expected inline-a and inline-b to bundle into a Style chunk");
+    assert_eq!(
+        built.protocol.style_chunk_css_strategy(style_chunk),
+        webui_protocol::CssStrategy::Style
+    );
+    assert!(style_chunk.css_href.is_empty() && !style_chunk.css.is_empty());
+
+    let client = built.js_client_output.as_ref().expect("AOT client output");
+    let a_mod = client
+        .file("aot/components/inline-a.client.mjs")
+        .expect("inline-a module");
+    let b_mod = client
+        .file("aot/components/inline-b.client.mjs")
+        .expect("inline-b module");
+    assert!(
+        a_mod.contains("../styles/_chunk-") && b_mod.contains("../styles/_chunk-"),
+        "bundled .style.css members must import their merged Style chunk module:\na={a_mod}\nb={b_mod}"
+    );
+    let chunk_style_file = client
+        .files
+        .iter()
+        .find(|f| {
+            f.path.starts_with("aot/styles/_chunk-")
+                && f.path.ends_with(".client.mjs")
+                && f.content.contains("kind:\"style\"")
+                && f.content.contains("crimson")
+                && f.content.contains("teal")
+        })
+        .expect(
+            "expected AOT style chunk module with kind:\"style\" for overridden .style.css chunk",
+        );
+    assert!(
+        !chunk_style_file.content.contains("kind:\"link\""),
+        "Style chunk must not be emitted with global Link strategy:\n{}",
+        chunk_style_file.content
     );
 }

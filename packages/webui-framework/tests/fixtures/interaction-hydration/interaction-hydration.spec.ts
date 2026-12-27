@@ -12,7 +12,7 @@ test.describe('interaction hydration boundary', () => {
   test('combines compiler-owned render and interaction policy', async ({ page }) => {
     expect(await page.locator('test-interaction').evaluate((root) => ({
       contentVisibility: getComputedStyle(root).contentVisibility,
-      policy: window.__webui?.templates?.['test-interaction']?.wp,
+      policy: (window as unknown as { __interactionPolicy?: () => number | undefined }).__interactionPolicy?.(),
     }))).toEqual({
       contentVisibility: 'auto',
       policy: 4,

@@ -88,7 +88,7 @@ Light-DOM `<link>` stylesheets never trigger runtime cascade-layer invalidations
 - Build-wide default: `WebUIProtocol.css_strategy` (`Link`, `Style`, or `Module`).
 - Optional per-component (`ComponentData.css_strategy`) and per-chunk
   (`StyleChunk.css_strategy`) overrides supersede the build default across Rust
-  SSR, AOT Rust/JS codegen, lazy packs, partial navigation, and browser
+  SSR, AOT Rust/JS codegen, lazy region modules, partial navigation, and browser
   installers.
 - **Inline `<style>` safety:** Any CSS emitted inside `<style>...</style>` must
   escape mixed-case `</style` sequences as `<\/style` (`style_text_needs_escape`
@@ -121,7 +121,10 @@ styles into `StyleChunk` entries:
   standalone per-component `.css` files by default (`pruneStandalone: true`),
   retaining all emitted chunks, unchunked components, and standalone files
   referenced by `componentAssetRoots`. Every build emits a deterministic
-  `CssManifest` (`logicalToHashed`, `chunks`, `routeClosures`).
+  `CssManifest` (`logicalToHashed`, `chunks`, `routeClosures`). Generated AOT
+  style modules (`aot/styles/<member>.client.mjs`) for bundled member
+  components resolve directly to their merged `_chunk-*.client.mjs` chunk
+  module rather than emitting pruned standalone `.css` hrefs.
 
 ## Design tokens (`webui-tokens`)
 

@@ -92,10 +92,26 @@ pub type StyleChunk = proto::StyleChunk;
 pub struct ClientTemplatePayload<'a> {
     /// Canonical resource identity.
     pub id: &'a str,
-    /// JSON-safe metadata, when emitted by the selected compiler plugin.
-    pub metadata: &'a str,
     /// Non-WebUI template markup for legacy plugin payloads.
     pub legacy_html: &'a str,
+    /// Whether this resource is a compiled WebUI AOT template.
+    pub has_webui_template: bool,
+    /// Whether this component is a scriptless static template host (`"th":1`).
+    pub is_template_host: bool,
+}
+
+impl ComponentData {
+    /// Whether this component is a scriptless static template host (`"th":1`).
+    #[must_use]
+    pub fn is_static_template_host(&self) -> bool {
+        self.is_template_host
+    }
+
+    /// Whether this component has a compiled WebUI AOT client template.
+    #[must_use]
+    pub fn has_webui_template(&self) -> bool {
+        self.has_client_template
+    }
 }
 
 /// A mapping of unique fragment identifiers to their corresponding fragment lists.
@@ -672,16 +688,18 @@ impl WebUiProtocol {
         if let Some((name, data)) = self.components.get_key_value(id) {
             return Some(ClientTemplatePayload {
                 id: name,
-                metadata: &data.template_json,
                 legacy_html: &data.template,
+                has_webui_template: data.has_client_template,
+                is_template_host: data.is_template_host,
             });
         }
         self.client_fragments
             .get_key_value(id)
-            .map(|(name, data)| ClientTemplatePayload {
+            .map(|(name, _)| ClientTemplatePayload {
                 id: name,
-                metadata: &data.template_json,
                 legacy_html: "",
+                has_webui_template: true,
+                is_template_host: false,
             })
     }
 
@@ -698,6 +716,17 @@ impl WebUiProtocol {
     pub fn assign_build_id(&mut self) -> Result<()> {
         self.build_id = content_identity::compute(self)?;
         Ok(())
+    }
+
+    /// Compute the deterministic 23-char (`"sha256:<16-hex>"`) pre-projection
+    /// client build identity prefix shared by `prepare_build()` and `finish()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error if the protocol cannot be serialized.
+    #[cfg(feature = "content-identity")]
+    pub fn client_build_id(&self) -> Result<String> {
+        content_identity::compute_client(self)
     }
 
     /// Return whether a component authored a declarative Shadow DOM root.
@@ -1616,12 +1645,11 @@ mod tests {
             "owner::lazy:body".into(),
             ClientFragmentData {
                 owner: "owner".into(),
-                template_json: r#"{"h":"<p>Body</p>"}"#.into(),
                 ..Default::default()
             },
         );
         let payload = protocol.client_template("owner::lazy:body").unwrap();
-        assert_eq!(payload.metadata, r#"{"h":"<p>Body</p>"}"#);
+        assert!(payload.has_webui_template);
         assert!(payload.legacy_html.is_empty());
         assert!(protocol.components.is_empty());
     }

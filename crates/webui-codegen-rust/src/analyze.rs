@@ -87,8 +87,8 @@ pub(crate) struct AnalyzedComponent {
     pub(crate) uses_shadow_dom: bool,
     pub(crate) inert_ssr_only: bool,
     pub(crate) has_template_payload: bool,
-    pub(crate) ssr_template_json: String,
-    pub(crate) full_template_json: String,
+    pub(crate) has_client_template: bool,
+    pub(crate) is_template_host: bool,
     pub(crate) legacy_template: String,
     pub(crate) css_href: String,
     pub(crate) css: String,
@@ -134,7 +134,6 @@ pub(crate) struct StaticEntryBootstrap {
     pub(crate) reachable_shadow_preload_units: Vec<usize>,
     pub(crate) full_state: bool,
     pub(crate) hydration_keys: Vec<String>,
-    pub(crate) templates_json: String,
     pub(crate) css_hrefs_json: String,
     pub(crate) style_specs_json: String,
     pub(crate) style_inventory_hex: String,
@@ -592,8 +591,8 @@ fn build_components(
             uses_shadow_dom,
             inert_ssr_only,
             has_template_payload,
-            ssr_template_json,
-            full_template_json,
+            has_client_template,
+            is_template_host,
             legacy_template,
             css_href,
             css,
@@ -602,26 +601,20 @@ fn build_components(
             navigation_mode,
             navigation_keys,
         ) = if let Some(comp) = protocol.components.get(name) {
-            let ssr_json = if comp.template_json.is_empty() || comp.inert_ssr_only {
-                String::new()
-            } else if comp.ssr_only_html {
-                codegen::elide_and_escape_template_json(&comp.template_json)
-            } else {
-                codegen::escape_script_safe_json(&comp.template_json)
-            };
             let nav_mode = match comp.navigation_mode {
                 Some(m) => clamp_nav_mode(m),
                 None if !comp.navigation_keys.is_empty() => StaticNavigationMode::Keys,
                 None => StaticNavigationMode::Absent,
             };
+            let has_webui = comp.has_webui_template();
             (
                 false,
                 false,
                 comp.uses_shadow_dom,
                 comp.inert_ssr_only,
-                !comp.template_json.is_empty() || !comp.template.is_empty(),
-                ssr_json,
-                comp.template_json.clone(),
+                has_webui || !comp.template.is_empty(),
+                has_webui,
+                comp.is_static_template_host(),
                 comp.template.clone(),
                 comp.css_href.clone(),
                 comp.css.clone(),
@@ -632,11 +625,6 @@ fn build_components(
             )
         } else if let Some(frag) = protocol.client_fragments.get(name) {
             let owner = protocol.components.get(&frag.owner);
-            let ssr_json = if frag.template_json.is_empty() {
-                String::new()
-            } else {
-                codegen::escape_script_safe_json(&frag.template_json)
-            };
             let (hyd_mode, hyd_keys) = match owner {
                 Some(c) => (clamp_proj_mode(c.hydration_mode), c.hydration_keys.clone()),
                 None => (StaticProjectionMode::All, Vec::new()),
@@ -649,9 +637,9 @@ fn build_components(
                 frag.entry,
                 false,
                 false,
-                !frag.template_json.is_empty(),
-                ssr_json,
-                frag.template_json.clone(),
+                true,
+                true,
+                false,
                 String::new(),
                 String::new(),
                 String::new(),
@@ -667,8 +655,8 @@ fn build_components(
                 false,
                 false,
                 false,
-                String::new(),
-                String::new(),
+                false,
+                false,
                 String::new(),
                 String::new(),
                 String::new(),
@@ -713,8 +701,8 @@ fn build_components(
             uses_shadow_dom,
             inert_ssr_only,
             has_template_payload,
-            ssr_template_json,
-            full_template_json,
+            has_client_template,
+            is_template_host,
             legacy_template,
             css_href,
             css,
@@ -1648,43 +1636,6 @@ fn build_static_entry_bootstrap_from_plan(
         }
     }
 
-    // Pre-baked templates map JSON.
-    let mut templates_json = String::new();
-    let mut wrote_template = false;
-    for name in &reachable {
-        let payload = if let Some(comp) = protocol.components.get(name) {
-            if comp.template_json.is_empty() || comp.inert_ssr_only {
-                None
-            } else if comp.ssr_only_html {
-                Some(codegen::elide_and_escape_template_json(&comp.template_json))
-            } else {
-                Some(codegen::escape_script_safe_json(&comp.template_json))
-            }
-        } else if let Some(frag) = protocol.client_fragments.get(name) {
-            if frag.template_json.is_empty() {
-                None
-            } else {
-                Some(codegen::escape_script_safe_json(&frag.template_json))
-            }
-        } else {
-            None
-        };
-        if let Some(json_body) = payload {
-            if !wrote_template {
-                templates_json.push('{');
-                wrote_template = true;
-            } else {
-                templates_json.push(',');
-            }
-            templates_json.push_str(&script_safe_json_string(name));
-            templates_json.push(':');
-            templates_json.push_str(&json_body);
-        }
-    }
-    if wrote_template {
-        templates_json.push('}');
-    }
-
     // Pre-baked css hrefs and module style specs (completed after componentStyles
     // so style-only compile-time inlined Light-DOM leaf CSS resources are included).
     let mut css_hrefs: Vec<&str> = if protocol.uses_css_strategy(CssStrategy::Link) {
@@ -1855,7 +1806,6 @@ fn build_static_entry_bootstrap_from_plan(
         reachable_shadow_preload_units,
         full_state,
         hydration_keys,
-        templates_json,
         css_hrefs_json,
         style_specs_json,
         style_inventory_hex,

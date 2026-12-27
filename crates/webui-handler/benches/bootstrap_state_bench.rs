@@ -206,15 +206,11 @@ fn build_partial_protocol(
         },
     );
     let mut protocol = WebUIProtocol::new(fragments);
-    let template_json = if compiler_owned {
-        r#"{"h":"<p>Benchmark</p>","th":1}"#
-    } else {
-        r#"{"h":"<p>Benchmark</p>"}"#
-    };
     protocol.components.insert(
         "benchmark-page".to_string(),
         ComponentData {
-            template_json: template_json.to_string(),
+            is_template_host: compiler_owned,
+            has_client_template: true,
             hydration_mode: if hydration_keys.is_empty() && !compiler_owned {
                 StateProjectionMode::Keys as i32
             } else {
@@ -283,7 +279,7 @@ fn build_routed_protocol() -> WebUIProtocol {
     protocol.components.insert(
         "dashboard-page".to_string(),
         ComponentData {
-            template_json: "{}".to_string(),
+            has_client_template: true,
             hydration_mode: StateProjectionMode::Keys as i32,
             hydration_keys: vec!["page".to_string(), "recentContacts".to_string()],
             ..Default::default()
@@ -292,7 +288,7 @@ fn build_routed_protocol() -> WebUIProtocol {
     protocol.components.insert(
         "contacts-page".to_string(),
         ComponentData {
-            template_json: "{}".to_string(),
+            has_client_template: true,
             hydration_mode: StateProjectionMode::Keys as i32,
             hydration_keys: vec!["contacts".to_string(), "page".to_string()],
             ..Default::default()
@@ -336,15 +332,11 @@ fn build_bootstrap_protocol(
     );
     let mut protocol = WebUIProtocol::new(fragments);
     protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
-    let template_json = if compiler_owned {
-        r#"{"h":"<p>ready</p>","tr":["count","generatedAt","items","title"],"th":1}"#
-    } else {
-        r#"{"h":"<p>ready</p>"}"#
-    };
     protocol.components.insert(
         "bench-component".to_string(),
         ComponentData {
-            template_json: template_json.to_string(),
+            is_template_host: compiler_owned,
+            has_client_template: true,
             hydration_mode: if hydration_keys.is_empty() && !compiler_owned {
                 StateProjectionMode::Keys as i32
             } else {
@@ -639,7 +631,8 @@ fn bootstrap_state_bench(c: &mut Criterion) {
         component.navigation_mode = Some(component.hydration_mode);
         component.hydration_keys.clear();
         component.hydration_mode = StateProjectionMode::None as i32;
-        component.template_json = r#"{"h":"<p>ready</p>","th":1}"#.to_string();
+        component.is_template_host = true;
+        component.has_client_template = true;
     }
     let mut missing_metadata_routed_protocol = dormant_routed_protocol.clone();
     missing_metadata_routed_protocol.components.clear();

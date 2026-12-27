@@ -118,7 +118,8 @@ fn inline_css_document() -> WebUIProtocol {
                 ComponentData {
                     css,
                     uses_shadow_dom: artifact.uses_shadow_dom,
-                    template_json: artifact.template_json,
+                    is_template_host: artifact.template_json.contains(r#""th":1"#),
+                    has_client_template: !artifact.template_json.is_empty(),
                     // This fixture's client surface uses only the authored bindings.
                     hydration_mode: StateProjectionMode::Keys as i32,
                     hydration_keys: artifact.template_roots,

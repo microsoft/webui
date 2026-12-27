@@ -82,15 +82,6 @@ final class _SpyWebUIRenderer implements WebUIRenderer {
   );
 
   @override
-  Uint8List renderComponentTemplatesBytes(
-    List<String> componentTags, {
-    String inventoryHex = '',
-  }) => _inner.renderComponentTemplatesBytes(
-    componentTags,
-    inventoryHex: inventoryHex,
-  );
-
-  @override
   WebUIStreamingSession openStream({
     RenderOptions options = const RenderOptions(),
   }) {

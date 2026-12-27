@@ -4,6 +4,8 @@
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
+import { registerAotClient } from '../.webui/aot/entry.client.mjs';
+import { loadRouteAotClient } from '../.webui/aot/routes.client.mjs';
 /**
  * Routes example — nested routing with WebUI Framework.
  *
@@ -28,6 +30,7 @@ function onHydrationComplete(): void {
   console.log(`Hydration complete in ${total?.duration.toFixed(1)}ms`);
 
   router.start({
+    aotRoutes: loadRouteAotClient,
     transport: ndjson(),
     boundaries: routeBoundaries,
     transitions: viewTransitions,
@@ -41,7 +44,12 @@ function onHydrationComplete(): void {
 // Side-effect imports — register custom elements and trigger hydration
 import './routes-app/routes-app.js';
 
-startRuntime({ styles: linkStyles, staticHosts });
+startRuntime({
+  client: registerAotClient,
+  aotRoutes: loadRouteAotClient,
+  styles: linkStyles,
+  staticHosts,
+});
 
 // Fallback: if hydration already completed before the listener, log now
 if (performance.getEntriesByName('webui:hydrate:total', 'measure').length > 0) {

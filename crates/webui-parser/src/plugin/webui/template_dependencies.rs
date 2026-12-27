@@ -34,7 +34,7 @@ pub(super) fn attach(
         payloads.push((tag, &mut template.template_json));
         for fragment in &mut template.lazy_templates {
             known.insert(fragment.id.as_str());
-            lazy_payloads.push(&mut fragment.data);
+            lazy_payloads.push((&mut fragment.data, &mut fragment.template_json));
         }
     }
     if payloads.is_empty() {
@@ -46,18 +46,18 @@ pub(super) fn attach(
         scratch.collect(fragments, &known, tag)?;
         append_metadata(tag, json, &scratch.dependencies, descendant_state.get(tag))?;
     }
-    for data in lazy_payloads {
+    for (data, json) in lazy_payloads {
         data.dependencies.retain(|id| known.contains(id.as_str()));
         if !data.dependencies.is_empty() {
-            data.template_json.truncate(data.template_json.len() - 1);
-            data.template_json.push_str(",\"d\":[");
+            json.truncate(json.len() - 1);
+            json.push_str(",\"d\":[");
             for (position, id) in data.dependencies.iter().enumerate() {
                 if position != 0 {
-                    data.template_json.push(',');
+                    json.push(',');
                 }
-                super::emit_js_string(id, &mut data.template_json);
+                super::emit_js_string(id, json);
             }
-            data.template_json.push_str("]}");
+            json.push_str("]}");
         }
     }
     Ok(())
@@ -75,6 +75,7 @@ pub(super) fn attach(
 /// Returns `Ok(true)` when at least one `template_json` payload was modified.
 pub fn finalize_descendant_state(
     protocol: &mut WebUIProtocol,
+    template_jsons: &mut HashMap<String, String>,
     templates: &mut [ComponentTemplateArtifact],
 ) -> Result<bool> {
     if protocol.initial_state_strategy != InitialStateStrategy::Components as i32 {
@@ -85,9 +86,9 @@ pub fn finalize_descendant_state(
     for template in templates {
         let tag = template.tag_name.as_str();
         let next = descendant_state.get(tag);
-        if let Some(component) = protocol.components.get_mut(tag) {
-            if !component.template_json.is_empty() {
-                changed |= rewrite_ds_metadata(tag, &mut component.template_json, next)?;
+        if let Some(json) = template_jsons.get_mut(tag) {
+            if !json.is_empty() {
+                changed |= rewrite_ds_metadata(tag, json, next)?;
             }
         }
         if !template.template_json.is_empty() {

@@ -6,13 +6,12 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { ResourceRequest, resourceHeaders } from './request.js';
 
-test('resource request headers share build and both inventory identities', () => {
+test('resource request headers share build and style inventory identities', () => {
   const previous = window.__webui;
   try {
-    window.__webui = { inventory: '01', styleInventory: '04', buildId: 'build-a' };
+    window.__webui = { styleInventory: '04', buildId: 'build-a' };
     assert.deepEqual(resourceHeaders('application/json'), {
       Accept: 'application/json',
-      'X-WebUI-Inventory': '01',
       'X-WebUI-Style-Inventory': '04',
       'X-WebUI-Build': 'build-a',
     });

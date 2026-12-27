@@ -315,6 +315,16 @@ export function installRenderCompletionRuntime(): void {
     unblockRenderWork,
     destroyRenderWork,
     whenRendered,
+    undefined,
+    {
+      q: queueRenderTask,
+      n: enterRenderTask,
+      l: (previous) => leaveRenderTask(previous as Set<Completion> | undefined),
+      f: finishRenderTask,
+      c: cancelRenderTask,
+      a: associateRenderTask,
+      s: inScope,
+    },
   ]);
   syncContract();
 }

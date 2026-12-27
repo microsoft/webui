@@ -69,7 +69,8 @@ fn build_event_protocol(entry: &str, template: &str) -> Protocol {
     for artifact in templates {
         let data = ComponentData {
             uses_shadow_dom: artifact.uses_shadow_dom,
-            template_json: artifact.template_json,
+            is_template_host: artifact.template_json.contains(r#""th":1"#),
+            has_client_template: !artifact.template_json.is_empty(),
             hydration_mode: StateProjectionMode::Keys as i32,
             ..Default::default()
         };
@@ -814,7 +815,8 @@ fn build_full_state_protocol(entry: &str, template: &str) -> Protocol {
     for artifact in templates {
         let data = ComponentData {
             uses_shadow_dom: artifact.uses_shadow_dom,
-            template_json: artifact.template_json,
+            is_template_host: artifact.template_json.contains(r#""th":1"#),
+            has_client_template: !artifact.template_json.is_empty(),
             hydration_mode: StateProjectionMode::All as i32,
             ..Default::default()
         };

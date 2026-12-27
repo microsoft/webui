@@ -18,9 +18,9 @@ External behavioral conformance is split into two machine-enforced levels
   `data-webui-*`, `data-ws-style`, SSR comment markers, or `TemplateMeta` keys).
   Runs on Chromium (PR) and Chromium + Firefox + WebKit (nightly).
 - **Level 2 (`--level2`, Wire, ABI & Runtime Conformance):** Verifies drop-in
-  wire compatibility (`protocol.bin`, `#webui-data`, `TemplateMeta` v8, SSR
-  markers, streaming 4-tuples, `webui_ffi.h` C/Go/Dart/C#/Python bindings),
-  WeakRef/CDP memory-leak gates, and explicit white-box runtime hooks.
+  wire compatibility (`protocol.bin`, `#webui-data`, compiled AOT client
+  modules, SSR markers, streaming 4-tuples, `webui_ffi.h` C/Go/Dart/C#/Python
+  bindings), WeakRef/CDP memory-leak gates, and explicit white-box runtime hooks.
 
 ## Verification Trigger Table (Required on High-Risk Changes)
 

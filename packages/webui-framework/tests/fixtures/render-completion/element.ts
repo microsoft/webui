@@ -4,7 +4,13 @@
 import '@microsoft/webui-framework/lazy-hydration.js';
 import { WebUIElement, attr, flush, observable } from '@microsoft/webui-framework';
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { aotRegistry } from '@microsoft/webui-framework/aot-runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
+
+(window as unknown as { __cloneAotSpec?: (from: string, to: string) => void }).__cloneAotSpec = (from, to) => {
+  const spec = aotRegistry.get(from);
+  if (spec) aotRegistry.set(to, spec);
+};
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
 import { whenHydrated } from '@microsoft/webui-framework/hydration.js';

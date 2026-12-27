@@ -265,10 +265,28 @@ pub(crate) fn page_bundle_signature(
     signature
 }
 
+pub(crate) fn collect_custom_element_tags_in_html(html_fragments: &[&str]) -> Vec<String> {
+    let mut tags = Vec::new();
+    for html in html_fragments {
+        scan_custom_element_tags(html, &mut tags, None);
+    }
+    tags.sort_unstable();
+    tags.dedup();
+    tags
+}
+
 fn push_custom_element_tags(
     html: &str,
     component_scripts: &BTreeMap<String, ComponentScript>,
     tags: &mut Vec<String>,
+) {
+    scan_custom_element_tags(html, tags, Some(component_scripts));
+}
+
+fn scan_custom_element_tags(
+    html: &str,
+    tags: &mut Vec<String>,
+    filter: Option<&BTreeMap<String, ComponentScript>>,
 ) {
     let bytes = html.as_bytes();
     let mut cursor = 0;
@@ -328,7 +346,10 @@ fn push_custom_element_tags(
             break;
         }
 
-        if has_hyphen && component_scripts.contains_key(tag) {
+        if has_hyphen
+            && first.is_ascii_lowercase()
+            && filter.is_none_or(|scripts| scripts.contains_key(tag))
+        {
             tags.push(tag.to_string());
         }
 
@@ -412,6 +433,24 @@ impl BundlePreloadMap {
     }
 }
 
+/// Compiled split AOT client modules and metadata shared across a Press build's
+/// root and per-page browser bundles.
+#[derive(Debug, Clone)]
+pub(crate) struct AotClientBundle {
+    /// Content-addressed build ID mirrored onto each rendered page's `#webui-data`.
+    pub(crate) build_id: String,
+    /// Emitted split AOT client ES modules (`aot/_shared.client.mjs`, `aot/components/*.client.mjs`, ...).
+    pub(crate) output: webui::JsClientOutput,
+    /// Whether any site component requires `startRuntime({ staticHosts })`.
+    pub(crate) static_hosts: bool,
+    /// Direct child component tags referenced by each component's template fragments.
+    pub(crate) component_deps: HashMap<String, Vec<String>>,
+    /// Additional custom-element tags present in the root shell HTML (e.g. npm catalog or static hosts).
+    pub(crate) root_tags: Vec<String>,
+    /// Additional custom-element tags present in each page bundle's HTML (indexed by `PageBundleEntry::id`).
+    pub(crate) page_tags: HashMap<usize, Vec<String>>,
+}
+
 /// Configuration for the [`bundle_assets`] function.
 pub(crate) struct BundleOptions<'a> {
     pub(crate) site_dir: &'a Path,
@@ -424,6 +463,7 @@ pub(crate) struct BundleOptions<'a> {
     pub(crate) config_dir: &'a Path,
     pub(crate) content_dir: &'a Path,
     pub(crate) runtime_features: Option<u32>,
+    pub(crate) aot_client: Option<&'a AotClientBundle>,
 }
 
 /// Convert a filesystem path to a forward-slash string for use as an ES module
@@ -1111,12 +1151,119 @@ fn default_framework_alias(node_modules: &Path) -> Option<PathBuf> {
     None
 }
 
-fn append_framework_runtime(entry: &mut String, has_components: bool, node_modules: Option<&Path>) {
-    if has_components && node_modules.and_then(default_framework_alias).is_some() {
-        entry.push_str("import { startRuntime } from '@microsoft/webui-framework/runtime.js';\n");
-        entry.push_str("import { linkStyles } from '@microsoft/webui-framework/styles/link.js';\n");
-        entry.push_str("startRuntime({ styles: linkStyles });\n");
+pub(crate) fn has_framework_package(node_modules: Option<&Path>) -> bool {
+    node_modules.and_then(default_framework_alias).is_some()
+}
+
+struct RuntimeAotConfig<'a> {
+    modules: &'a [String],
+    static_hosts: bool,
+}
+
+fn append_framework_runtime(
+    entry: &mut String,
+    has_components: bool,
+    node_modules: Option<&Path>,
+    aot: &RuntimeAotConfig<'_>,
+) {
+    if !has_components || node_modules.and_then(default_framework_alias).is_none() {
+        return;
     }
+    entry.push_str("import { startRuntime } from '@microsoft/webui-framework/runtime.js';\n");
+    entry.push_str("import { linkStyles } from '@microsoft/webui-framework/styles/link.js';\n");
+    if aot.static_hosts {
+        entry.push_str(
+            "import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';\n",
+        );
+    }
+    for (idx, specifier) in aot.modules.iter().enumerate() {
+        entry.push_str("import { register as _aot");
+        entry.push_str(&idx.to_string());
+        entry.push_str(" } from \"");
+        entry.push_str(specifier);
+        entry.push_str("\";\n");
+    }
+    entry.push_str("startRuntime({ ");
+    if !aot.modules.is_empty() {
+        entry.push_str("client: [");
+        for idx in 0..aot.modules.len() {
+            if idx > 0 {
+                entry.push_str(", ");
+            }
+            entry.push_str("_aot");
+            entry.push_str(&idx.to_string());
+        }
+        entry.push_str("], ");
+    }
+    entry.push_str("styles: linkStyles");
+    if aot.static_hosts {
+        entry.push_str(", staticHosts");
+    }
+    entry.push_str(" });\n");
+}
+
+fn extract_aot_component_tag(content: &str) -> Option<&str> {
+    const PREFIX: &str = "export const tag=\"";
+    let start = content.find(PREFIX)? + PREFIX.len();
+    let end = content[start..].find('"')?;
+    Some(&content[start..start + end])
+}
+
+fn write_aot_client_modules(
+    aot: &AotClientBundle,
+    bundle_tmp: &Path,
+) -> Result<HashMap<String, PathBuf>> {
+    webui::write_js_client_files(bundle_tmp, &aot.output)
+        .map_err(|e| Error::Build(format!("Cannot write Press AOT client modules: {e}")))?;
+    let mut map = HashMap::new();
+    for file in &aot.output.files {
+        if file.path.starts_with("aot/components/") && file.path.ends_with(".client.mjs") {
+            if let Some(tag) = extract_aot_component_tag(&file.content) {
+                map.insert(tag.to_string(), bundle_tmp.join(&file.path));
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn collect_bundle_aot_modules(
+    scripts: &[PathBuf],
+    extra_tags: &[String],
+    aot: Option<&AotClientBundle>,
+    aot_map: &HashMap<String, PathBuf>,
+) -> Vec<String> {
+    let Some(aot) = aot else {
+        return Vec::new();
+    };
+    let mut visited: HashSet<String> = HashSet::with_capacity(scripts.len() + extra_tags.len());
+    let mut stack: Vec<String> = Vec::with_capacity(scripts.len() + extra_tags.len());
+    for path in scripts {
+        if let Some(tag) = path.file_stem().and_then(|s| s.to_str()) {
+            if visited.insert(tag.to_string()) {
+                stack.push(tag.to_string());
+            }
+        }
+    }
+    for tag in extra_tags {
+        if visited.insert(tag.clone()) {
+            stack.push(tag.clone());
+        }
+    }
+    let mut resolved = Vec::new();
+    while let Some(tag) = stack.pop() {
+        if let Some(module_path) = aot_map.get(&tag) {
+            resolved.push((tag.clone(), path_for_js(module_path)));
+        }
+        if let Some(deps) = aot.component_deps.get(&tag) {
+            for dep in deps {
+                if visited.insert(dep.clone()) {
+                    stack.push(dep.clone());
+                }
+            }
+        }
+    }
+    resolved.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    resolved.into_iter().map(|(_, path)| path).collect()
 }
 
 fn normalized_alias_target(config_dir: &Path, target: &str) -> String {
@@ -1144,11 +1291,14 @@ fn build_aliases(opts: &BundleOptions<'_>) -> Result<BTreeMap<String, String>> {
             let base_dir = path.parent().unwrap_or(path.as_path());
             for (entry, file) in [
                 ("runtime", "runtime"),
+                ("aot-runtime", "aot-runtime"),
                 ("styles/link", "styles/link"),
                 ("styles/light-link", "styles/light-link"),
                 ("styles/style", "styles/style"),
                 ("styles/module", "styles/module"),
                 ("static-hosts", "static-hosts"),
+                ("form", "form"),
+                ("virtual", "virtual"),
                 ("render-completion", "render-completion-entry"),
                 ("hydration", "hydration-completion"),
             ] {
@@ -1472,17 +1622,38 @@ pub(crate) fn bundle_assets(opts: &BundleOptions<'_>) -> Result<BundleResult> {
     fs::create_dir_all(&assets_dir)
         .map_err(|e| Error::Io(format!("Cannot create assets dir: {e}")))?;
 
+    let aot_map = if let Some(aot) = opts.aot_client {
+        write_aot_client_modules(aot, bundle_tmp.path())?
+    } else {
+        HashMap::new()
+    };
+    let use_static_hosts = opts.aot_client.is_some_and(|aot| aot.static_hosts);
+
     let mut entry_files: Vec<(String, std::path::PathBuf)> = Vec::new();
     let mut component_imports = HashSet::new();
 
     if let Some(root) = opts.root_bundle {
         let entry_path = bundle_tmp.path().join("index.ts");
+        let root_extra = opts
+            .aot_client
+            .map(|aot| aot.root_tags.as_slice())
+            .unwrap_or(&[]);
+        let root_aot = collect_bundle_aot_modules(
+            &root.component_scripts,
+            root_extra,
+            opts.aot_client,
+            &aot_map,
+        );
         let mut entry = String::with_capacity(32 + root.component_scripts.len() * 80);
         entry.push_str("// Root template script\n");
         append_framework_runtime(
             &mut entry,
-            !root.component_scripts.is_empty(),
+            !root.component_scripts.is_empty() || !root_aot.is_empty(),
             opts.node_modules,
+            &RuntimeAotConfig {
+                modules: &root_aot,
+                static_hosts: use_static_hosts,
+            },
         );
         let mut imports = HashSet::with_capacity(
             root.component_scripts.len() + usize::from(root.script_path.is_some()),
@@ -1512,6 +1683,17 @@ pub(crate) fn bundle_assets(opts: &BundleOptions<'_>) -> Result<BundleResult> {
                 .map_err(|e| Error::Build(format!("Cannot create script entry dir: {e}")))?;
         }
 
+        let page_extra = opts
+            .aot_client
+            .and_then(|aot| aot.page_tags.get(&bundle.id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let page_aot = collect_bundle_aot_modules(
+            &bundle.component_scripts,
+            page_extra,
+            opts.aot_client,
+            &aot_map,
+        );
         let mut entry = String::with_capacity(
             32 + bundle.page_path.len()
                 + (bundle.component_scripts.len() + bundle.explicit_scripts.len()) * 80,
@@ -1521,8 +1703,12 @@ pub(crate) fn bundle_assets(opts: &BundleOptions<'_>) -> Result<BundleResult> {
         entry.push('\n');
         append_framework_runtime(
             &mut entry,
-            !bundle.component_scripts.is_empty(),
+            !bundle.component_scripts.is_empty() || !page_aot.is_empty(),
             opts.node_modules,
+            &RuntimeAotConfig {
+                modules: &page_aot,
+                static_hosts: use_static_hosts,
+            },
         );
         let mut imports =
             HashSet::with_capacity(bundle.component_scripts.len() + bundle.explicit_scripts.len());
@@ -1969,6 +2155,7 @@ mod tests {
             config_dir: &config,
             content_dir: fixture.path(),
             runtime_features: None,
+            aot_client: None,
         })?;
         assert_eq!(result.page_entry_count, 1);
         assert_eq!(result.component_count, 0);
@@ -2065,6 +2252,7 @@ mod tests {
             config_dir: &config,
             content_dir: fixture.path(),
             runtime_features: None,
+            aot_client: None,
         };
         let first = bundle_assets(&opts)?;
         let bytes = fs::read(site.join("assets/page-0.js"))?;
@@ -2089,13 +2277,38 @@ mod tests {
             .join("dist");
         fs::create_dir_all(&framework)?;
         fs::write(framework.join("index.js"), "export {};")?;
+        let empty = RuntimeAotConfig {
+            modules: &[],
+            static_hosts: false,
+        };
         let mut entry = String::new();
-        append_framework_runtime(&mut entry, false, Some(temporary.path()));
+        append_framework_runtime(&mut entry, false, Some(temporary.path()), &empty);
         assert!(entry.is_empty());
-        append_framework_runtime(&mut entry, true, Some(temporary.path()));
+        append_framework_runtime(&mut entry, true, Some(temporary.path()), &empty);
         assert_eq!(
             entry,
             "import { startRuntime } from '@microsoft/webui-framework/runtime.js';\nimport { linkStyles } from '@microsoft/webui-framework/styles/link.js';\nstartRuntime({ styles: linkStyles });\n"
+        );
+
+        let aot_mods = vec![
+            "/tmp/aot/components/code-block.client.mjs".to_string(),
+            "/tmp/aot/components/docs-search.client.mjs".to_string(),
+        ];
+        let with_aot = RuntimeAotConfig {
+            modules: &aot_mods,
+            static_hosts: false,
+        };
+        let mut aot_entry = String::new();
+        append_framework_runtime(&mut aot_entry, true, Some(temporary.path()), &with_aot);
+        assert_eq!(
+            aot_entry,
+            concat!(
+                "import { startRuntime } from '@microsoft/webui-framework/runtime.js';\n",
+                "import { linkStyles } from '@microsoft/webui-framework/styles/link.js';\n",
+                "import { register as _aot0 } from \"/tmp/aot/components/code-block.client.mjs\";\n",
+                "import { register as _aot1 } from \"/tmp/aot/components/docs-search.client.mjs\";\n",
+                "startRuntime({ client: [_aot0, _aot1], styles: linkStyles });\n",
+            )
         );
         Ok(())
     }
@@ -2126,6 +2339,7 @@ mod tests {
             config_dir: &config_dir,
             content_dir: fixture.path(),
             runtime_features: None,
+            aot_client: None,
         };
         let entries = [("assets/page-2".to_string(), config_dir.join("alias.ts"))];
         let tsconfig = config_dir.join("tsconfig.json");
@@ -2189,6 +2403,7 @@ mod tests {
             config_dir: fixture.path(),
             content_dir: fixture.path(),
             runtime_features: None,
+            aot_client: None,
         };
         let tsconfig = fixture.path().join("tsconfig.json");
         let prod = native_build_options(&opts, &[], &tsconfig)?;
@@ -2233,6 +2448,7 @@ mod tests {
             config_dir: fixture.path(),
             content_dir: fixture.path(),
             runtime_features: None,
+            aot_client: None,
         })?;
         assert_eq!(result.page_entry_count, 1);
         let source = fs::read_to_string(site.join("assets/page-0.js"))?;
@@ -2270,6 +2486,7 @@ mod tests {
             config_dir: fixture.path(),
             content_dir: fixture.path(),
             runtime_features: None,
+            aot_client: None,
         })?;
         let source = fs::read_to_string(site.join("assets/page-0.js"))?;
         assert!(source.contains("nativeDevOverride"));
@@ -2299,6 +2516,7 @@ mod tests {
             config_dir: fixture.path(),
             content_dir: fixture.path(),
             runtime_features: None,
+            aot_client: None,
         });
         assert!(result.is_err());
         assert!(!site.join("assets/page-0.js").exists());
@@ -2453,6 +2671,7 @@ mod tests {
             config_dir: &root,
             content_dir: &root,
             runtime_features: None,
+            aot_client: None,
         });
 
         fs::remove_dir_all(&root)?;
@@ -2788,6 +3007,7 @@ mod tests {
             config_dir: fixture.path(),
             content_dir: fixture.path(),
             runtime_features: Some(webui::FEATURE_HYDRATE | webui::FEATURE_CONDITIONS),
+            aot_client: None,
         };
         let derived = native_build_options(&opts, &[("root".into(), entry.clone())], &tsconfig)?;
         assert_eq!(

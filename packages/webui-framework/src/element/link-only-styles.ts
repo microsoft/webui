@@ -10,8 +10,8 @@
 
 import {
   cancelTemplateLinkStyleMount,
+  installAotTemplateLinkStyles,
   installComponentLinkStyles,
-  installTemplateLinkStyles,
   preloadComponentAssetStyles,
   prepareComponentStyleLinks,
   prepareComponentStyleRoots,
@@ -23,10 +23,10 @@ import {
   templateMayContainLinkStyles,
   tryAppendNativeComponentLink,
 } from './link-styles.js';
+import { aotRegistry } from './dom.js';
 import { adoptClosure, commitFreshShadow } from './shadow-adopt.js';
 import { documentLinks, enableLinkCommon } from './style-common.js';
 import { enableLinkStyleEngine } from './styles.js';
-import { installTemplateResourcePreparation } from '../template-registry.js';
 
 /** Install only the Link (Shadow + Light DOM) component stylesheet engine. */
 export function installLinkStylesRuntime(): void {
@@ -61,11 +61,11 @@ export function installLinkStylesRuntime(): void {
   runtime.pr = prepareRegisteredLinkStyles;
   runtime.ps = prepareComponentStyleLinks;
   runtime.hl = templateMayContainLinkStyles;
-  runtime.il = installTemplateLinkStyles;
+  runtime.il = installAotTemplateLinkStyles;
   if (typeof window < 'u' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
     window.__webuiDocumentLinks = documentLinks;
-    installTemplateResourcePreparation(prepareRegisteredLinkStyles);
+    (window as { __webuiHasShadow?: (tag: string) => boolean }).__webuiHasShadow = (tag: string) => Boolean(aotRegistry.get(tag)?.sd);
   }
 }

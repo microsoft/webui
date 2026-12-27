@@ -140,11 +140,12 @@ test('emitJsSsr, build({ emitJsSsr }), and prepareBuild({ emitJsSsr }) emit byte
     assert.equal(Buffer.from(ba3.bytes).toString('utf8'), bn3.bytes.toString('utf8'));
     assert.ok(Buffer.from(ba3.bytes).toString('utf8').includes('From toJSON'));
 
-    // Matching and stale build-qualified template/style inventories match byte-for-byte on buffered and streaming renders.
-    const sharedMod = native.renderSharedTemplatesModule();
+    // Matching and stale build-qualified style inventories match byte-for-byte on buffered and streaming renders.
+    const coldDataMatch = native.render(state).toString('utf8').match(/"buildId":"([^"]+)"/);
+    const buildId = coldDataMatch?.[1] ?? 'sha256:unknown';
     for (const invOpts of [
-      { inventory: sharedMod.cookieValue, styleInventory: `${sharedMod.buildId}:01` },
-      { inventory: 'sha256:stale-build:ffff', styleInventory: 'sha256:stale-build:ffff' },
+      { styleInventory: `${buildId}:01` },
+      { styleInventory: 'sha256:stale-build:ffff' },
     ]) {
       assert.equal(aot.render(state, invOpts), native.render(state, invOpts).toString('utf8'));
       const nw = native.streamResponse({ nonce: 'n123', ...invOpts });

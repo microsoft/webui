@@ -10,16 +10,10 @@ type LazyResource =
   | 'css'
   | 'data';
 
-interface WebUIWindow {
-  __webui?: {
-    templates?: Record<string, unknown>;
-  };
-}
-
 function classifyLazyResource(url: string): LazyResource | undefined {
   const { pathname } = new URL(url);
-  if (/\/lazy-panel\.webui-[A-Za-z0-9_-]+\.js$/.test(pathname)) return 'lazy-asset';
-  if (/\/secondary-panel\.webui-[A-Za-z0-9_-]+\.js$/.test(pathname)) {
+  if (/\/lazy-panel\.client-[A-Za-z0-9_-]+\.js$/.test(pathname)) return 'lazy-asset';
+  if (/\/secondary-panel\.client-[A-Za-z0-9_-]+\.js$/.test(pathname)) {
     return 'secondary-asset';
   }
   if (pathname.endsWith('.js') && !pathname.endsWith('/index.js')) return 'bundled-chunk';
@@ -32,11 +26,12 @@ function countLazyRequests(requests: LazyResource[], resource: LazyResource): nu
   return requests.filter((item) => item === resource).length;
 }
 
-async function loadedTemplateNames(page: Page): Promise<string[]> {
-  return page.evaluate(() => {
-    const webui = (window as typeof window & WebUIWindow).__webui;
-    return Object.keys(webui?.templates ?? {}).sort();
-  });
+async function definedComponentNames(page: Page): Promise<string[]> {
+  return page.evaluate(() =>
+    ['app-shell', 'asset-badge', 'lazy-panel', 'secondary-panel', 'shared-detail'].filter(
+      (tag) => customElements.get(tag) !== undefined,
+    ),
+  );
 }
 
 function lazyPanelStylesheets(
@@ -92,7 +87,7 @@ test.describe('static component assets', () => {
     let assetRequests = 0;
     const pageErrors: Error[] = [];
     page.on('pageerror', error => pageErrors.push(error));
-    await page.route('**/lazy-panel.webui-*.js', async route => {
+    await page.route('**/lazy-panel.client-*.js', async route => {
       assetRequests += 1;
       if (assetRequests === 1) {
         await route.abort('connectionfailed');
@@ -107,7 +102,7 @@ test.describe('static component assets', () => {
     await Promise.all([
       page.waitForEvent(
         'requestfailed',
-        request => request.url().includes('/lazy-panel.webui-'),
+        request => request.url().includes('/lazy-panel.client-'),
       ),
       button.hover(),
     ]);
@@ -145,7 +140,7 @@ test.describe('static component assets', () => {
     const cssSeen = new Promise<void>(resolve => {
       cssRequested = resolve;
     });
-    await page.route('**/lazy-panel.webui-*.js', async route => {
+    await page.route('**/lazy-panel.client-*.js', async route => {
       assetRequested();
       await assetGate;
       await route.continue();
@@ -265,9 +260,9 @@ test.describe('static component assets', () => {
     expect(countLazyRequests(lazyRequests, 'secondary-asset')).toBe(0);
     expect(countLazyRequests(lazyRequests, 'css')).toBe(0);
     expect(countLazyRequests(lazyRequests, 'data')).toBe(0);
-    expect(await loadedTemplateNames(page)).not.toContain('lazy-panel');
-    expect(await loadedTemplateNames(page)).not.toContain('secondary-panel');
-    expect(await loadedTemplateNames(page)).not.toContain('shared-detail');
+    expect(await definedComponentNames(page)).not.toContain('lazy-panel');
+    expect(await definedComponentNames(page)).not.toContain('secondary-panel');
+    expect(await definedComponentNames(page)).not.toContain('shared-detail');
     lazyRequests.length = 0;
 
     await page.getByRole('button', { name: 'Load secondary panel' }).click();
@@ -279,7 +274,7 @@ test.describe('static component assets', () => {
     expect(countLazyRequests(lazyRequests, 'lazy-asset')).toBe(0);
     const sharedRequests = countLazyRequests(lazyRequests, 'bundled-chunk');
     expect(sharedRequests).toBeGreaterThanOrEqual(1);
-    expect(await loadedTemplateNames(page)).toContain('shared-detail');
+    expect(await definedComponentNames(page)).toContain('shared-detail');
 
     await page.getByRole('button', { name: 'Load lazy panel' }).click();
     await expect(page.locator('lazy-panel')).toHaveCount(1);
@@ -310,9 +305,9 @@ test.describe('static component assets', () => {
     await expect(lazyPanel).toContainText('Fallback lazy panel');
     await expect(lazyPanel).toContainText('No authored lazy panel class required.');
 
-    expect(await loadedTemplateNames(page)).toContain('lazy-panel');
-    expect(await loadedTemplateNames(page)).toContain('secondary-panel');
-    expect(await loadedTemplateNames(page)).toContain('shared-detail');
+    expect(await definedComponentNames(page)).toContain('lazy-panel');
+    expect(await definedComponentNames(page)).toContain('secondary-panel');
+    expect(await definedComponentNames(page)).toContain('shared-detail');
     expect(countLazyRequests(lazyRequests, 'lazy-asset')).toBe(1);
     expect(countLazyRequests(lazyRequests, 'secondary-asset')).toBe(1);
     expect(countLazyRequests(lazyRequests, 'bundled-chunk')).toBe(sharedRequests);

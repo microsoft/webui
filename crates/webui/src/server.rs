@@ -274,7 +274,7 @@ impl<'a> ServeRequest<'a> {
     /// Create a server request from the complete per-render configuration.
     ///
     /// Set `accept_json` when the request accepts a partial-navigation response.
-    /// `inventory_hex` is the client's `X-WebUI-Inventory` value, or an empty
+    /// `inventory_hex` is the client's `X-WebUI-Style-Inventory` value, or an empty
     /// string when the header is absent.
     #[must_use]
     #[inline]
@@ -468,7 +468,8 @@ mod tests {
         protocol.components.insert(
             "my-page".to_string(),
             ComponentData {
-                template_json: r#"{"h":"<main>ready</main>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -533,7 +534,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        component.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        component.has_client_template = true;
         component.css = ".page{color:red}".to_string();
         add_page_style_closures(&mut protocol);
         let protocol = Protocol::new(protocol);
@@ -587,7 +588,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        comp.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        comp.has_client_template = true;
         comp.css_href = "my-page.css".to_string();
         add_page_style_closures(&mut protocol);
         let protocol = Protocol::new(protocol);
@@ -605,8 +606,8 @@ mod tests {
             json!({"kind": "link", "href": "my-page.css"})
         );
         assert!(
-            json["templates"].as_object().is_some_and(|a| a.len() == 1),
-            "Link strategy should still return templates"
+            json.get("templates").is_none(),
+            "AOT-only Link strategy must not return interpreted templates JSON"
         );
     }
 
@@ -634,7 +635,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        comp.template_json = r#"{"h":"<p/>"}"#.to_string();
+        comp.has_client_template = true;
         comp.css = ".p{color:red}".to_string();
         add_page_style_closures(&mut protocol);
         let protocol = Protocol::new(protocol);
@@ -652,8 +653,8 @@ mod tests {
             json!({"kind": "style", "css": ".p{color:red}"})
         );
         assert!(
-            json["templates"].as_object().is_some_and(|a| a.len() == 1),
-            "Style strategy should still return templates"
+            json.get("templates").is_none(),
+            "AOT-only Style strategy must not return interpreted templates JSON"
         );
     }
 

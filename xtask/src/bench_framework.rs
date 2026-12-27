@@ -34,21 +34,14 @@ pub(crate) const SUITES: &[FrameworkBench] = &[
         name: "runtime",
         script: "benchmarks/runtime-microbench.mjs",
         description: "ABBA hydration, keyed <for> mutations, and bulk unmount microbenchmark",
-        needs_native_addons: false,
-        supports_baselines: false,
-    },
-    FrameworkBench {
-        name: "conditions",
-        script: "benchmarks/conditions.mjs",
-        description: "Compiled <if> condition plan vs direct check microbenchmark",
-        needs_native_addons: false,
+        needs_native_addons: true,
         supports_baselines: false,
     },
     FrameworkBench {
         name: "virtualization",
         script: "benchmarks/virtualization.mjs",
         description: "Virtual list, grid, and rail memory and frame-time benchmark",
-        needs_native_addons: false,
+        needs_native_addons: true,
         supports_baselines: false,
     },
 ];
@@ -331,11 +324,11 @@ mod tests {
     fn registry_exposes_dom_ops_and_core_framework_suites() {
         assert!(find("dom-ops").is_some());
         assert!(find("runtime").is_some());
-        assert!(find("conditions").is_some());
         assert!(find("virtualization").is_some());
+        assert!(find("conditions").is_none());
         assert!(find("render-completion").is_none());
         assert!(find("unknown").is_none());
-        assert!(SUITES.len() >= 4);
+        assert!(SUITES.len() >= 3);
     }
 
     #[test]

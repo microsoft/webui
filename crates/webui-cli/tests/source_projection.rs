@@ -150,7 +150,12 @@ fn plain_webui_build_projects_the_active_route_without_touching_browser_code() -
         .is_some_and(|help| help.contains("decorators")));
     assert_eq!(fs::read_to_string(&bundled)?, bundle_bytes);
     assert_eq!(fs::metadata(&bundled)?.modified()?, modified);
-    assert_eq!(fs::read_dir(&dist)?.count(), 2, "only write protocol.bin");
+    assert_eq!(
+        fs::read_dir(&dist)?.count(),
+        3,
+        "only write protocol.bin and default aot/ modules alongside existing bundle.js"
+    );
+    assert!(dist.join("aot/entry.client.mjs").is_file());
 
     let bytes = fs::read(dist.join("protocol.bin"))?;
     let compiled = WebUIProtocol::from_protobuf(&bytes)?;
