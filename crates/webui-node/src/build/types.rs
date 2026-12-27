@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use napi::bindgen_prelude::Buffer;
+use napi::bindgen_prelude::{Buffer, Either};
 use napi_derive::napi;
 
 /// Build statistics returned from the build function.
@@ -51,6 +51,54 @@ pub struct JsRequiredCapabilities {
     pub streaming_static_hosts: bool,
 }
 
+/// One declarative CSS bundle tier.
+#[derive(Default, Clone)]
+#[napi(object)]
+pub struct JsCssBundleTier {
+    /// Stable tier name used to name the emitted chunk (`_tier-<name>`).
+    pub name: String,
+    /// Closure roots whose stylesheets belong to this tier.
+    pub roots: Option<Vec<String>>,
+    /// Explicit component tags to include in this tier.
+    pub components: Option<Vec<String>>,
+    /// Optional consuming-root allowlist for exclusive tier absorption.
+    pub exclusive_to: Option<Vec<String>>,
+}
+
+/// Declarative multi-tier CSS bundling options.
+#[derive(Default, Clone)]
+#[napi(object)]
+pub struct JsCssBundleOptions {
+    /// Declarative named tiers evaluated in declaration order.
+    pub tiers: Option<Vec<JsCssBundleTier>>,
+    /// Prune superseded standalone per-component CSS files (default: `true`).
+    pub prune_standalone: Option<bool>,
+}
+
+/// One bundled CSS chunk entry in [`JsCssManifest`].
+#[napi(object)]
+pub struct JsCssManifestChunk {
+    /// Emitted Link-mode filename, or empty string for inline `Style` chunks.
+    pub href: String,
+    /// Ordered component tags merged into this chunk (in cascade order).
+    pub members: Vec<String>,
+    /// Declarative tier name if produced by a tier, or `None` otherwise.
+    pub tier: Option<String>,
+}
+
+/// Structured manifest mapping logical CSS resources, bundled chunks, and
+/// per-root closures to their emitted content-hashed CSS assets.
+#[napi(object)]
+pub struct JsCssManifest {
+    /// Logical resource name (component tag or chunk name) -> emitted filename.
+    pub logical_to_hashed: HashMap<String, String>,
+    /// Bundled style chunks keyed by chunk name.
+    pub chunks: HashMap<String, JsCssManifestChunk>,
+    /// Ordered emitted stylesheet filenames (or logical resource names in
+    /// inline Style/Module builds) per CSS tree root.
+    pub route_closures: HashMap<String, Vec<String>>,
+}
+
 /// Result of a successful build operation.
 #[napi(object)]
 pub struct JsBuildResult {
@@ -58,6 +106,9 @@ pub struct JsBuildResult {
     pub protocol: Buffer,
     /// CSS files as alternating [filename, content, filename, content, ...].
     pub css_files: Vec<String>,
+    /// Structured manifest mapping logical CSS resources, chunks, and closures
+    /// to emitted filenames.
+    pub css_manifest: JsCssManifest,
     /// Static component asset files as alternating [filename, content, filename, content, ...].
     pub component_asset_files: Vec<String>,
     /// Lazy-region packs; publish each under `_webui/packs/` in the build output.
@@ -254,11 +305,19 @@ pub struct JsBuildOptions {
     pub css: Option<String>,
     /// Fallback DOM strategy: "shadow" (default) or "light".
     pub dom: Option<String>,
-    /// Merge component stylesheets into shared bundled chunks.
+    /// Merge component stylesheets into shared bundled chunks, or configure
+    /// declarative multi-tier bundling and standalone CSS pruning.
     ///
     /// Composes with `css`: bundling decides how stylesheets are grouped, `css`
     /// decides how they reach the page.
-    pub css_bundle: Option<bool>,
+    pub css_bundle: Option<Either<bool, JsCssBundleOptions>>,
+    /// Light-DOM style closure cascade order: `"pre-order"` (default) or
+    /// `"post-order"` (dependencies before dependents).
+    pub css_order: Option<String>,
+    /// Opt-in build-time CSS `@layer` lowering order (lowest to highest
+    /// priority). Sorts layered rules by declared layer order and specificity,
+    /// and lowers selectors via `:where(...)`.
+    pub lower_cascade_layers: Option<Vec<String>>,
     /// Plugin identifier: "webui", "fast-v3", "fast-v2", or "fast".
     pub plugin: Option<String>,
     /// Additional component sources (npm packages or local paths).

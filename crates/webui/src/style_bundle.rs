@@ -43,13 +43,90 @@
 //! bytes. Light components carry no such parse-time identity and merge freely,
 //! which under a Light-first default is nearly all of them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use webui_parser::CssLinkOptions;
+use webui_parser::{
+    lower_cascade_layers, minify_css, CssLinkOptions, CssMinifyOptions, LayerLowerOptions,
+};
 use webui_protocol::{web_ui_fragment, CssStrategy, StyleChunk, WebUIProtocol};
 
 use crate::chunking::{group_runs, ConsumerMatrix};
 use crate::WebUIError;
+
+/// One declarative CSS bundle tier evaluated in declaration order.
+///
+/// Explicit tiers allow applications to group stylesheets into coarse chunks
+/// (for example a startup shell tier plus per-route Frame-0 tiers) beyond the
+/// automatic identical-consumer heuristic. Earlier tiers claim shared
+/// stylesheets first so later route tiers only absorb route-specific rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CssBundleTier {
+    /// Stable tier name used to name the emitted chunk (`_tier-<name>`).
+    /// Must be non-empty and contain only ASCII alphanumerics, `-`, or `_`.
+    pub name: String,
+    /// Closure roots whose stylesheets belong to this tier (e.g., `"index.html"`,
+    /// route component tags, or lazy region IDs).
+    pub roots: Vec<String>,
+    /// Optional explicit component tags to include in this tier in addition to
+    /// components collected from [`Self::roots`].
+    pub components: Vec<String>,
+    /// Optional consuming-root allowlist: when non-empty, only components whose
+    /// consuming roots are a subset of `exclusive_to` are absorbed into this
+    /// tier, leaving shared components available for other tiers or standalone
+    /// chunks.
+    pub exclusive_to: Vec<String>,
+}
+
+/// One bundled CSS chunk entry recorded in [`CssManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CssManifestChunk {
+    /// Emitted Link-mode filename (content-hashed when the filename template
+    /// includes `[hash]`), or empty for inline `Style` chunks.
+    pub href: String,
+    /// Ordered component tags merged into this chunk (in cascade order).
+    pub members: Vec<String>,
+    /// Declarative tier name when produced by a [`CssBundleTier`], or `None`
+    /// for automatically grouped chunks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+}
+
+/// Structured mapping of logical CSS resources, bundled chunks, and per-root
+/// style closures to their emitted content-hashed CSS assets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CssManifest {
+    /// Logical resource name (component tag or chunk name) mapped to its
+    /// emitted CSS filename.
+    ///
+    /// When standalone files are pruned under CSS bundling, absorbed components
+    /// map to their covering chunk's emitted filename so every value refers to
+    /// a real emitted asset in [`crate::BuildResult::css_files`].
+    pub logical_to_hashed: BTreeMap<String, String>,
+    /// Bundled chunks keyed by chunk name (`_tier-<name>`, `_chunk-...`, or
+    /// single-member component tag). Empty when CSS bundling is disabled.
+    pub chunks: BTreeMap<String, CssManifestChunk>,
+    /// Ordered emitted stylesheet filenames (Link mode) or logical resource
+    /// names (inline Style/Module mode) for each CSS tree root (entry document,
+    /// route bodies/boundaries, lazy regions, and Shadow roots).
+    pub route_closures: BTreeMap<String, Vec<String>>,
+}
+
+/// Configuration for [`bundle_style_chunks`].
+pub(crate) struct BundleStyleConfig<'a> {
+    pub(crate) entry: &'a str,
+    pub(crate) tiers: &'a [CssBundleTier],
+    pub(crate) lower_cascade_layers: &'a [String],
+    pub(crate) minify_options: Option<CssMinifyOptions>,
+}
+
+/// Output of [`bundle_style_chunks`].
+#[derive(Debug)]
+pub(crate) struct StyleBundleOutput {
+    pub(crate) files: Vec<(String, String)>,
+    pub(crate) chunk_tiers: HashMap<String, String>,
+}
 
 /// Plan, name, and install bundled CSS chunks on `protocol`.
 ///
@@ -57,16 +134,22 @@ use crate::WebUIError;
 /// already moved that text into standalone files, so it cannot be read back off
 /// the protocol.
 ///
-/// Returns the chunk files a Link build must write. Style and Module builds
-/// carry chunk bytes in the protocol and return nothing.
+/// Returns the chunk files a Link build must write plus tier attribution for
+/// [`CssManifest`]. Style and Module builds carry chunk bytes in the protocol
+/// and return no files.
 pub(crate) fn bundle_style_chunks(
     protocol: &mut WebUIProtocol,
-    entry: &str,
     css_by_tag: &HashMap<&str, &str>,
     css_link_options: &CssLinkOptions,
-) -> Result<Vec<(String, String)>, WebUIError> {
-    let Some(plan) = plan_chunks(protocol, entry)? else {
-        return Ok(Vec::new());
+    config: &BundleStyleConfig<'_>,
+) -> Result<StyleBundleOutput, WebUIError> {
+    let roots = collect_roots(protocol, config.entry);
+    validate_tiers(protocol, &roots, config.tiers)?;
+    let Some(plan) = plan_chunks(protocol, &roots, config.tiers)? else {
+        return Ok(StyleBundleOutput {
+            files: Vec::new(),
+            chunk_tiers: HashMap::new(),
+        });
     };
     for chunk in &plan.chunks {
         for tag in &chunk.component_tags {
@@ -82,13 +165,35 @@ pub(crate) fn bundle_style_chunks(
     let default_strategy = protocol.css_strategy();
     let mut files = Vec::new();
     let mut chunks = Vec::with_capacity(plan.chunks.len());
+    let mut chunk_tiers = HashMap::new();
     for chunk in &plan.chunks {
-        let css = concatenate(&chunk.component_tags, css_by_tag)?;
-        let name = chunk_name(&chunk.component_tags);
+        let mut css = concatenate(&chunk.component_tags, css_by_tag)?;
+        let name = chunk
+            .explicit_name
+            .clone()
+            .unwrap_or_else(|| chunk_name(&chunk.component_tags));
+        if !config.lower_cascade_layers.is_empty() {
+            let lowered = lower_cascade_layers(
+                &css,
+                &LayerLowerOptions {
+                    layers: config.lower_cascade_layers,
+                },
+            )
+            .map_err(|err| layer_lower_chunk_error(&name, &err))?;
+            if let std::borrow::Cow::Owned(rewritten) = lowered {
+                css = match config.minify_options {
+                    Some(opts) => minify_css(&rewritten, opts),
+                    None => rewritten,
+                };
+            }
+        }
         let chunk_strategy = chunk
             .component_tags
             .first()
             .map_or(default_strategy, |tag| protocol.component_css_strategy(tag));
+        if let Some(tier_name) = &chunk.tier {
+            chunk_tiers.insert(name.clone(), tier_name.clone());
+        }
         let mut record = StyleChunk {
             name,
             css: String::new(),
@@ -112,11 +217,163 @@ pub(crate) fn bundle_style_chunks(
         }
     }
     protocol.style_chunks = chunks;
-    Ok(files)
+    Ok(StyleBundleOutput { files, chunk_tiers })
+}
+
+/// Remove standalone per-component Link CSS files that are completely absorbed
+/// into bundled chunks and not referenced by static component assets.
+pub(crate) fn prune_superseded_standalone_css(
+    protocol: &WebUIProtocol,
+    css_files: &mut Vec<(String, String)>,
+    asset_referenced_hrefs: &HashSet<String>,
+) {
+    if protocol.style_chunks.is_empty() {
+        return;
+    }
+    let chunk_index = protocol.style_chunk_index();
+    let mut retained: HashSet<&str> =
+        HashSet::with_capacity(protocol.style_chunks.len() + asset_referenced_hrefs.len());
+    for chunk in &protocol.style_chunks {
+        if !chunk.css_href.is_empty() {
+            retained.insert(chunk.css_href.as_str());
+        }
+    }
+    for (tag, component) in &protocol.components {
+        if !component.css_href.is_empty() && !chunk_index.contains_key(tag.as_str()) {
+            retained.insert(component.css_href.as_str());
+        }
+    }
+    for href in asset_referenced_hrefs {
+        retained.insert(href.as_str());
+    }
+    css_files.retain(|(name, _)| retained.contains(name.as_str()));
+}
+
+/// Construct a deterministic [`CssManifest`] for `protocol` and its emitted
+/// `css_files`.
+pub(crate) fn build_css_manifest(
+    protocol: &WebUIProtocol,
+    entry: &str,
+    css_files: &[(String, String)],
+    chunk_tiers: &HashMap<String, String>,
+) -> CssManifest {
+    let emitted: HashSet<&str> = css_files.iter().map(|(name, _)| name.as_str()).collect();
+    let chunk_index = protocol.style_chunk_index();
+    let mut logical_to_hashed = BTreeMap::new();
+    let mut chunks = BTreeMap::new();
+
+    for chunk in &protocol.style_chunks {
+        if !chunk.css_href.is_empty() {
+            logical_to_hashed.insert(chunk.name.clone(), chunk.css_href.clone());
+        }
+        chunks.insert(
+            chunk.name.clone(),
+            CssManifestChunk {
+                href: chunk.css_href.clone(),
+                members: chunk.component_tags.clone(),
+                tier: chunk_tiers.get(&chunk.name).cloned(),
+            },
+        );
+    }
+
+    for (tag, component) in &protocol.components {
+        if component.css_href.is_empty() {
+            continue;
+        }
+        if emitted.contains(component.css_href.as_str()) {
+            logical_to_hashed.insert(tag.clone(), component.css_href.clone());
+        } else if let Some(chunk_id) = chunk_index.get(tag.as_str()).copied() {
+            if let Some(chunk) = protocol.style_chunks.get(chunk_id as usize) {
+                if !chunk.css_href.is_empty() {
+                    logical_to_hashed.insert(tag.clone(), chunk.css_href.clone());
+                }
+            }
+        }
+    }
+
+    let roots = collect_roots(protocol, entry);
+    let mut route_closures = BTreeMap::new();
+    for root in roots {
+        let Some(closure) = protocol.style_closures.get(root) else {
+            continue;
+        };
+        let unit_count = WebUIProtocol::style_closure_unit_count(closure);
+        let mut items = Vec::with_capacity(unit_count);
+        let mut seen = HashSet::with_capacity(unit_count);
+        for position in 0..unit_count {
+            let Some(unit) = protocol.style_closure_unit(closure, &chunk_index, position) else {
+                continue;
+            };
+            if !seen.insert(unit.name) {
+                continue;
+            }
+            let entry_value = match unit.strategy {
+                CssStrategy::Link => unit.resource.unwrap_or(unit.name),
+                CssStrategy::Style | CssStrategy::Module => unit.name,
+            };
+            items.push(entry_value.to_string());
+        }
+        route_closures.insert(root.to_string(), items);
+    }
+
+    CssManifest {
+        logical_to_hashed,
+        chunks,
+        route_closures,
+    }
+}
+
+fn validate_tiers(
+    protocol: &WebUIProtocol,
+    css_tree_roots: &[&str],
+    tiers: &[CssBundleTier],
+) -> Result<(), WebUIError> {
+    let mut seen_names = HashSet::with_capacity(tiers.len());
+    for tier in tiers {
+        if tier.name.is_empty()
+            || !tier
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(invalid_tier_name(&tier.name));
+        }
+        if !seen_names.insert(tier.name.as_str()) {
+            return Err(duplicate_tier_name(&tier.name));
+        }
+        if tier.roots.is_empty() && tier.components.is_empty() {
+            return Err(empty_tier_definition(&tier.name));
+        }
+        for root in &tier.roots {
+            if !protocol.style_closures.contains_key(root) {
+                return Err(unknown_tier_root(&tier.name, "roots", root));
+            }
+        }
+        for root in &tier.exclusive_to {
+            if !css_tree_roots.contains(&root.as_str()) {
+                return Err(unknown_tier_exclusive_root(&tier.name, root));
+            }
+        }
+        for tag in &tier.components {
+            if !protocol.components.contains_key(tag) && !protocol.fragments.contains_key(tag) {
+                return Err(unknown_tier_component(&tier.name, tag));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct ChunkDraft {
+    explicit_name: Option<String>,
+    tier: Option<String>,
     component_tags: Vec<String>,
+}
+
+struct PlannedChunk {
+    explicit_name: Option<String>,
+    tier: Option<String>,
+    locked: bool,
+    members: Vec<usize>,
 }
 
 struct BundlePlan {
@@ -127,9 +384,12 @@ struct BundlePlan {
 /// Group every styled component into exactly one chunk.
 ///
 /// Returns `None` when the build has no component stylesheets to bundle.
-fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePlan>, WebUIError> {
-    let roots = collect_roots(protocol, entry);
-    let components = collect_components(protocol, &roots);
+fn plan_chunks(
+    protocol: &WebUIProtocol,
+    roots: &[&str],
+    tiers: &[CssBundleTier],
+) -> Result<Option<BundlePlan>, WebUIError> {
+    let components = collect_components(protocol, roots, tiers);
     if components.is_empty() {
         return Ok(None);
     }
@@ -142,6 +402,11 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
         .enumerate()
         .map(|(id, tag)| (*tag, id))
         .collect();
+    let root_ids: HashMap<&str, usize> = roots
+        .iter()
+        .enumerate()
+        .map(|(id, root)| (*root, id))
+        .collect();
     let mut consumers = ConsumerMatrix::new(components.len(), roots.len())
         .ok_or_else(style_bundle_graph_too_large)?;
     for (root_id, root) in roots.iter().enumerate() {
@@ -152,9 +417,6 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
         }
     }
 
-    // Chunks form from closure order, so a chunk's members start out contiguous
-    // in the closure that formed them. Every other consuming closure still has
-    // to agree, which `split_interleaved_chunks` verifies.
     let isolated: Vec<bool> = components
         .iter()
         .map(|tag| {
@@ -171,8 +433,25 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
         strategies: &strategies,
     };
     let mut owner = vec![usize::MAX; components.len()];
-    let mut chunks: Vec<Vec<usize>> = Vec::new();
-    for root in &roots {
+    let mut chunks: Vec<PlannedChunk> = Vec::new();
+
+    // Phase 1: Assign declarative tiers in declaration order.
+    assign_declarative_tiers(
+        protocol,
+        tiers,
+        &TierPlanningContext {
+            index: &index,
+            root_ids: &root_ids,
+            root_count: roots.len(),
+            traits: &traits,
+            consumers: &consumers,
+        },
+        &mut owner,
+        &mut chunks,
+    );
+
+    // Phase 2: Group remaining unassigned components via consumer-set runs.
+    for root in roots {
         let unassigned: Vec<usize> = closure_tags(protocol, root)
             .iter()
             .filter_map(|tag| index.get(tag.as_str()).copied())
@@ -180,24 +459,41 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
             .collect();
         assign_chunks(&unassigned, &traits, &consumers, &mut owner, &mut chunks);
     }
+    // Any styled component declared only in `tier.components` (not in a root
+    // closure) that was isolated still needs a chunk owner.
+    for (component, slot) in owner.iter_mut().enumerate() {
+        if *slot == usize::MAX {
+            *slot = chunks.len();
+            chunks.push(PlannedChunk {
+                explicit_name: None,
+                tier: None,
+                locked: false,
+                members: vec![component],
+            });
+        }
+    }
 
-    split_incompatible_chunks(protocol, &roots, &index, &mut owner, &mut chunks);
+    split_incompatible_chunks(protocol, roots, &index, &mut owner, &mut chunks);
 
-    let chunk_drafts = chunks
-        .iter()
-        .map(|members| ChunkDraft {
-            component_tags: members
-                .iter()
-                .map(|component| components[*component].to_string())
+    let chunk_drafts: Vec<ChunkDraft> = chunks
+        .into_iter()
+        .map(|chunk| ChunkDraft {
+            explicit_name: chunk.explicit_name,
+            tier: chunk.tier,
+            component_tags: chunk
+                .members
+                .into_iter()
+                .map(|component| components[component].to_string())
                 .collect(),
         })
         .collect();
+    let chunk_count = chunk_drafts.len();
     let root_chunks = roots
         .iter()
         .map(|root| {
             (
                 (*root).to_string(),
-                chunk_sequence(protocol, root, &index, &owner),
+                chunk_sequence(protocol, root, &index, &owner, chunk_count),
             )
         })
         .collect();
@@ -206,6 +502,100 @@ fn plan_chunks(protocol: &WebUIProtocol, entry: &str) -> Result<Option<BundlePla
         chunks: chunk_drafts,
         root_chunks,
     }))
+}
+
+struct TierPlanningContext<'a> {
+    index: &'a HashMap<&'a str, usize>,
+    root_ids: &'a HashMap<&'a str, usize>,
+    root_count: usize,
+    traits: &'a ComponentChunkTraits<'a>,
+    consumers: &'a ConsumerMatrix,
+}
+
+fn assign_declarative_tiers(
+    protocol: &WebUIProtocol,
+    tiers: &[CssBundleTier],
+    ctx: &TierPlanningContext<'_>,
+    owner: &mut [usize],
+    chunks: &mut Vec<PlannedChunk>,
+) {
+    let words = ctx.root_count.div_ceil(u64::BITS as usize);
+    let mut allowed_mask = vec![0u64; words];
+    let mut seen_candidate = vec![false; owner.len()];
+
+    for tier in tiers {
+        let has_exclusive = !tier.exclusive_to.is_empty();
+        if has_exclusive {
+            allowed_mask.fill(0);
+            for root in &tier.exclusive_to {
+                if let Some(&root_id) = ctx.root_ids.get(root.as_str()) {
+                    allowed_mask[root_id / u64::BITS as usize] |=
+                        1u64 << (root_id % u64::BITS as usize);
+                }
+            }
+        }
+
+        seen_candidate.fill(false);
+        let mut by_strategy: Vec<(CssStrategy, Vec<usize>)> = Vec::new();
+        let mut push_candidate = |component: usize| {
+            if seen_candidate[component]
+                || owner[component] != usize::MAX
+                || ctx.traits.isolated[component]
+            {
+                return;
+            }
+            if has_exclusive
+                && !consumer_row_within_mask(ctx.consumers.row(component), &allowed_mask)
+            {
+                return;
+            }
+            seen_candidate[component] = true;
+            let strategy = ctx.traits.strategies[component];
+            if let Some((_, list)) = by_strategy.iter_mut().find(|(s, _)| *s == strategy) {
+                list.push(component);
+            } else {
+                by_strategy.push((strategy, vec![component]));
+            }
+        };
+
+        for root in &tier.roots {
+            for tag in closure_tags(protocol, root) {
+                if let Some(&component) = ctx.index.get(tag.as_str()) {
+                    push_candidate(component);
+                }
+            }
+        }
+        for tag in &tier.components {
+            if let Some(&component) = ctx.index.get(tag.as_str()) {
+                push_candidate(component);
+            }
+        }
+
+        let multi_strategy = by_strategy.len() > 1;
+        for (strategy, members) in by_strategy {
+            let explicit_name = if multi_strategy {
+                format!("_tier-{}-{}", tier.name, strategy.wire_name())
+            } else {
+                format!("_tier-{}", tier.name)
+            };
+            let chunk_id = chunks.len();
+            for &member in &members {
+                owner[member] = chunk_id;
+            }
+            chunks.push(PlannedChunk {
+                explicit_name: Some(explicit_name),
+                tier: Some(tier.name.clone()),
+                locked: true,
+                members,
+            });
+        }
+    }
+}
+
+fn consumer_row_within_mask(row: &[u64], allowed_mask: &[u64]) -> bool {
+    row.iter()
+        .zip(allowed_mask.iter())
+        .all(|(bits, allowed)| (bits & !allowed) == 0)
 }
 
 /// Assign every still-unowned component of one closure to a chunk.
@@ -224,14 +614,19 @@ fn assign_chunks(
     traits: &ComponentChunkTraits<'_>,
     consumers: &ConsumerMatrix,
     owner: &mut [usize],
-    chunks: &mut Vec<Vec<usize>>,
+    chunks: &mut Vec<PlannedChunk>,
 ) {
     let mut start = 0;
     while start < unassigned.len() {
         let component = unassigned[start];
         if traits.isolated[component] {
             owner[component] = chunks.len();
-            chunks.push(vec![component]);
+            chunks.push(PlannedChunk {
+                explicit_name: None,
+                tier: None,
+                locked: false,
+                members: vec![component],
+            });
             start += 1;
             continue;
         }
@@ -249,32 +644,35 @@ fn assign_chunks(
             for member in &members {
                 owner[*member] = chunks.len();
             }
-            chunks.push(members);
+            chunks.push(PlannedChunk {
+                explicit_name: None,
+                tier: None,
+                locked: false,
+                members,
+            });
         }
         start = end;
     }
 }
 
-/// Break apart any chunk whose members are not contiguous and identically
-/// ordered in every closure that consumes it.
+/// Break apart any auto-grouped chunk whose members are not contiguous and
+/// identically ordered in every closure that consumes it.
 ///
-/// A chunk is contiguous in a closure exactly when walking that closure visits
-/// the chunk in one uninterrupted stretch. Member positions also have to advance
-/// from zero in the chunk's canonical order; a different relative order would
-/// silently change the cascade after concatenation.
+/// Explicit declarative tier chunks (`locked == true`) are intentionally coarse
+/// and are never split back into singletons.
 fn split_incompatible_chunks(
     protocol: &WebUIProtocol,
     roots: &[&str],
     index: &HashMap<&str, usize>,
     owner: &mut [usize],
-    chunks: &mut Vec<Vec<usize>>,
+    chunks: &mut Vec<PlannedChunk>,
 ) {
     let mut incompatible = vec![false; chunks.len()];
     let mut seen = vec![false; chunks.len()];
     let mut next_member = vec![0usize; chunks.len()];
     let mut member_position = vec![usize::MAX; owner.len()];
-    for members in chunks.iter() {
-        for (position, member) in members.iter().enumerate() {
+    for chunk in chunks.iter() {
+        for (position, member) in chunk.members.iter().enumerate() {
             member_position[*member] = position;
         }
     }
@@ -289,6 +687,10 @@ fn split_incompatible_chunks(
             };
             let chunk = owner[*component];
             if chunk == usize::MAX {
+                continue;
+            }
+            if chunks[chunk].locked {
+                current = chunk;
                 continue;
             }
             if chunk != current {
@@ -314,47 +716,54 @@ fn split_incompatible_chunks(
         return;
     }
 
-    let mut rebuilt: Vec<Vec<usize>> = Vec::with_capacity(chunks.len());
-    for (chunk, members) in chunks.iter().enumerate() {
-        if incompatible[chunk] {
-            for member in members {
-                owner[*member] = rebuilt.len();
-                rebuilt.push(vec![*member]);
+    let mut rebuilt: Vec<PlannedChunk> = Vec::with_capacity(chunks.len());
+    for (chunk_idx, chunk) in chunks.drain(..).enumerate() {
+        if incompatible[chunk_idx] {
+            for member in chunk.members {
+                owner[member] = rebuilt.len();
+                rebuilt.push(PlannedChunk {
+                    explicit_name: None,
+                    tier: None,
+                    locked: false,
+                    members: vec![member],
+                });
             }
         } else {
-            for member in members {
-                owner[*member] = rebuilt.len();
+            for &member in &chunk.members {
+                owner[member] = rebuilt.len();
             }
-            rebuilt.push(members.clone());
+            rebuilt.push(chunk);
         }
     }
     *chunks = rebuilt;
 }
 
-/// Map a closure's component order onto chunk indices, collapsing runs.
+/// Map a closure's component order onto deduplicated chunk indices, preserving
+/// first-seen order.
 fn chunk_sequence(
     protocol: &WebUIProtocol,
     root: &str,
     index: &HashMap<&str, usize>,
     owner: &[usize],
+    chunk_count: usize,
 ) -> Vec<u32> {
     let mut sequence: Vec<u32> = Vec::new();
+    let mut seen = vec![false; chunk_count];
     for tag in closure_tags(protocol, root) {
         let Some(component) = index.get(tag.as_str()) else {
             continue;
         };
         let chunk = owner[*component];
-        if chunk == usize::MAX {
+        if chunk == usize::MAX || chunk >= chunk_count || seen[chunk] {
             continue;
         }
         // `plan_chunks` bounds the component count, and chunks never outnumber
         // components, so this conversion always succeeds.
-        let Ok(chunk) = u32::try_from(chunk) else {
+        let Ok(chunk_u32) = u32::try_from(chunk) else {
             continue;
         };
-        if sequence.last() != Some(&chunk) {
-            sequence.push(chunk);
-        }
+        seen[chunk] = true;
+        sequence.push(chunk_u32);
     }
     sequence
 }
@@ -432,13 +841,25 @@ fn collect_route_roots<'a>(
     }
 }
 
-/// Collect every component reachable from a closure, in a stable order.
-fn collect_components<'a>(protocol: &'a WebUIProtocol, roots: &[&str]) -> Vec<&'a str> {
+/// Collect every component reachable from a closure or explicit tier, in a
+/// stable order.
+fn collect_components<'a>(
+    protocol: &'a WebUIProtocol,
+    roots: &[&str],
+    tiers: &'a [CssBundleTier],
+) -> Vec<&'a str> {
     let mut components: Vec<&str> = roots
         .iter()
         .flat_map(|root| closure_tags(protocol, root))
         .map(String::as_str)
         .collect();
+    for tier in tiers {
+        for tag in &tier.components {
+            if protocol.component_style_resource(tag).is_some() {
+                components.push(tag.as_str());
+            }
+        }
+    }
     components.sort_unstable();
     components.dedup();
     components
@@ -621,6 +1042,62 @@ fn style_bundle_graph_too_large() -> WebUIError {
     WebUIError::InvalidBuildOptions("CSS bundle graph is too large to index safely".to_string())
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_tier_name(name: &str) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "Invalid CSS bundle tier name '{name}': expected a non-empty ASCII name containing only letters, digits, '-', or '_'."
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn duplicate_tier_name(name: &str) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "Duplicate CSS bundle tier name '{name}': each tier must have a unique name."
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn empty_tier_definition(name: &str) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "CSS bundle tier '{name}' must specify at least one root in `roots` or component tag in `components`."
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_tier_root(tier: &str, field: &str, root: &str) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "CSS bundle tier '{tier}' references unknown closure root '{root}' in `{field}`."
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_tier_exclusive_root(tier: &str, root: &str) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "CSS bundle tier '{tier}' references '{root}' in `exclusiveTo`, which is not a CSS tree root (entry document, route root, lazy region, or Shadow component)."
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_tier_component(tier: &str, tag: &str) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "CSS bundle tier '{tier}' references unknown component '<{tag}>' in `components`."
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn layer_lower_chunk_error(chunk: &str, err: &webui_parser::LayerLowerError) -> WebUIError {
+    WebUIError::InvalidBuildOptions(format!(
+        "Failed to lower CSS @layer in bundle chunk '{chunk}': {err}"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +1158,14 @@ mod tests {
     }
 
     fn bundle(protocol: &mut WebUIProtocol) -> Vec<(String, String)> {
+        bundle_with(protocol, &[], &[])
+    }
+
+    fn bundle_with(
+        protocol: &mut WebUIProtocol,
+        tiers: &[CssBundleTier],
+        lower_cascade_layers: &[String],
+    ) -> Vec<(String, String)> {
         let css: HashMap<String, String> = protocol
             .components
             .iter()
@@ -690,13 +1175,15 @@ mod tests {
             .iter()
             .map(|(tag, value)| (tag.as_str(), value.as_str()))
             .collect();
-        bundle_style_chunks(
-            protocol,
-            "index.html",
-            &borrowed,
-            &CssLinkOptions::default(),
-        )
-        .expect("bundle")
+        let cfg = BundleStyleConfig {
+            entry: "index.html",
+            tiers,
+            lower_cascade_layers,
+            minify_options: None,
+        };
+        bundle_style_chunks(protocol, &borrowed, &CssLinkOptions::default(), &cfg)
+            .expect("bundle")
+            .files
     }
 
     /// The delivered rule sequence for a root, flattened back to component tags.
@@ -799,13 +1286,13 @@ mod tests {
         }
         let css = HashMap::from([("a-card", ".a-card{}"), ("b-card", ".b-card{}")]);
 
-        bundle_style_chunks(
-            &mut protocol,
-            "index.html",
-            &css,
-            &CssLinkOptions::default(),
-        )
-        .expect("bundle");
+        let cfg = BundleStyleConfig {
+            entry: "index.html",
+            tiers: &[],
+            lower_cascade_layers: &[],
+            minify_options: None,
+        };
+        bundle_style_chunks(&mut protocol, &css, &CssLinkOptions::default(), &cfg).expect("bundle");
 
         let chunks: Vec<Vec<String>> = protocol
             .style_chunks
@@ -913,13 +1400,14 @@ mod tests {
             ("page-body", ".body{}"),
         ]);
 
-        let error = bundle_style_chunks(
-            &mut protocol,
-            "index.html",
-            &css,
-            &CssLinkOptions::default(),
-        )
-        .expect_err("bundled @import must fail");
+        let cfg = BundleStyleConfig {
+            entry: "index.html",
+            tiers: &[],
+            lower_cascade_layers: &[],
+            minify_options: None,
+        };
+        let error = bundle_style_chunks(&mut protocol, &css, &CssLinkOptions::default(), &cfg)
+            .expect_err("bundled @import must fail");
         assert!(error.to_string().contains("disable --css-bundle"));
     }
 
@@ -982,5 +1470,231 @@ mod tests {
             assert_eq!(next.style_chunks, first.style_chunks);
             assert_eq!(next.style_closures, first.style_closures);
         }
+    }
+
+    #[test]
+    fn declarative_tiers_group_coarse_bundles_without_duplicating_chunks() {
+        // `ui-btn` and `ui-icon` have different consumer sets across routes, so
+        // automatic bundling cannot merge them; explicit tiers group them into
+        // one shell tier and one per-route tier while preserving deduplicated
+        // chunk sequences even when a route interleaves shell members.
+        let mut protocol = protocol_with(
+            &[
+                ("index.html", &["ui-btn", "ui-icon", "app-header"]),
+                (
+                    "home-page",
+                    &["ui-btn", "home-list", "ui-icon", "home-card"],
+                ),
+                ("settings-page", &["ui-btn", "settings-form"]),
+            ],
+            CssStrategy::Link,
+        );
+        let tiers = vec![
+            CssBundleTier {
+                name: "shell".to_string(),
+                roots: vec!["index.html".to_string()],
+                ..Default::default()
+            },
+            CssBundleTier {
+                name: "home-frame0".to_string(),
+                roots: vec!["home-page".to_string()],
+                ..Default::default()
+            },
+        ];
+
+        let files = bundle_with(&mut protocol, &tiers, &[]);
+        let shell_chunk = protocol
+            .style_chunks
+            .iter()
+            .find(|c| c.name == "_tier-shell")
+            .expect("shell tier chunk");
+        assert_eq!(
+            shell_chunk.component_tags,
+            ["ui-btn", "ui-icon", "app-header"]
+        );
+
+        let home_chunk = protocol
+            .style_chunks
+            .iter()
+            .find(|c| c.name == "_tier-home-frame0")
+            .expect("home tier chunk");
+        assert_eq!(home_chunk.component_tags, ["home-list", "home-card"]);
+
+        // `home-page` interleaves `ui-btn` and `ui-icon` around `home-list`,
+        // yet `_tier-shell` must appear only once in its `style_chunks`.
+        let home_chunks = protocol.style_closure_chunks("home-page").unwrap();
+        assert_eq!(home_chunks.len(), 2);
+        assert_ne!(home_chunks[0], home_chunks[1]);
+        assert!(files.iter().any(|(name, _)| name == "_tier-shell.css"));
+        assert!(files
+            .iter()
+            .any(|(name, _)| name == "_tier-home-frame0.css"));
+    }
+
+    #[test]
+    fn declarative_tier_exclusive_to_leaves_shared_components_outside_tier() {
+        let mut protocol = protocol_with(
+            &[
+                ("index.html", &["shell-bar"]),
+                ("route-a", &["shared-widget", "a-only"]),
+                ("route-b", &["shared-widget", "b-only"]),
+            ],
+            CssStrategy::Style,
+        );
+        let tiers = vec![CssBundleTier {
+            name: "route-a-only".to_string(),
+            roots: vec!["route-a".to_string()],
+            exclusive_to: vec!["route-a".to_string()],
+            ..Default::default()
+        }];
+
+        bundle_with(&mut protocol, &tiers, &[]);
+
+        let tier_chunk = protocol
+            .style_chunks
+            .iter()
+            .find(|c| c.name == "_tier-route-a-only")
+            .expect("exclusive tier chunk");
+        assert_eq!(tier_chunk.component_tags, ["a-only"]);
+        assert!(
+            protocol
+                .style_chunks
+                .iter()
+                .any(|c| c.component_tags == ["shared-widget"]),
+            "shared component used outside exclusiveTo must stay independent"
+        );
+    }
+
+    #[test]
+    fn declarative_tier_never_absorbs_shadow_or_module_components() {
+        let mut protocol = protocol_with(
+            &[("index.html", &["light-atom", "shadow-box", "mod-box"])],
+            CssStrategy::Style,
+        );
+        protocol
+            .components
+            .get_mut("shadow-box")
+            .unwrap()
+            .uses_shadow_dom = true;
+        protocol.components.get_mut("mod-box").unwrap().css_strategy =
+            Some(CssStrategy::Module as i32);
+
+        let tiers = vec![CssBundleTier {
+            name: "shell".to_string(),
+            roots: vec!["index.html".to_string()],
+            ..Default::default()
+        }];
+        bundle_with(&mut protocol, &tiers, &[]);
+
+        let tier_chunk = protocol
+            .style_chunks
+            .iter()
+            .find(|c| c.name == "_tier-shell")
+            .expect("shell tier");
+        assert_eq!(tier_chunk.component_tags, ["light-atom"]);
+        assert!(protocol
+            .style_chunks
+            .iter()
+            .any(|c| c.name == "shadow-box" && c.component_tags == ["shadow-box"]));
+        assert!(protocol
+            .style_chunks
+            .iter()
+            .any(|c| c.name == "mod-box" && c.component_tags == ["mod-box"]));
+    }
+
+    #[test]
+    fn declarative_tier_validation_rejects_invalid_configs() {
+        let mut protocol = protocol_with(&[("index.html", &["a-card"])], CssStrategy::Style);
+        // Plain Light component closure (not a CSS tree root).
+        protocol.style_closures.insert(
+            "a-card".to_string(),
+            ComponentStyleClosure {
+                component_tags: vec!["a-card".to_string()],
+                style_chunks: Vec::new(),
+            },
+        );
+        let css = HashMap::from([("a-card", ".a-card{}")]);
+        let run = |tiers: &[CssBundleTier]| {
+            let mut cloned = protocol.clone();
+            let cfg = BundleStyleConfig {
+                entry: "index.html",
+                tiers,
+                lower_cascade_layers: &[],
+                minify_options: None,
+            };
+            bundle_style_chunks(&mut cloned, &css, &CssLinkOptions::default(), &cfg)
+        };
+
+        assert!(run(&[CssBundleTier {
+            name: "../bad".to_string(),
+            roots: vec!["index.html".to_string()],
+            ..Default::default()
+        }])
+        .is_err());
+
+        assert!(run(&[
+            CssBundleTier {
+                name: "dup".to_string(),
+                roots: vec!["index.html".to_string()],
+                ..Default::default()
+            },
+            CssBundleTier {
+                name: "dup".to_string(),
+                roots: vec!["index.html".to_string()],
+                ..Default::default()
+            },
+        ])
+        .is_err());
+
+        assert!(run(&[CssBundleTier {
+            name: "empty".to_string(),
+            ..Default::default()
+        }])
+        .is_err());
+
+        assert!(run(&[CssBundleTier {
+            name: "missing-root".to_string(),
+            roots: vec!["no-such-route".to_string()],
+            ..Default::default()
+        }])
+        .is_err());
+
+        assert!(run(&[CssBundleTier {
+            name: "missing-comp".to_string(),
+            components: vec!["no-such-comp".to_string()],
+            ..Default::default()
+        }])
+        .is_err());
+
+        let non_root_err = run(&[CssBundleTier {
+            name: "bad-exclusive".to_string(),
+            roots: vec!["index.html".to_string()],
+            exclusive_to: vec!["a-card".to_string()],
+            ..Default::default()
+        }])
+        .expect_err("non-root exclusiveTo must fail explicitly");
+        assert!(non_root_err.to_string().contains("CSS tree root"));
+    }
+
+    #[test]
+    fn bundle_lowers_cascade_layers_across_concatenated_chunk_members() {
+        let mut protocol =
+            protocol_with(&[("index.html", &["atom-a", "atom-b"])], CssStrategy::Style);
+        protocol.components.get_mut("atom-a").unwrap().css =
+            "@layer atoms { .btn.primary { color: blue; } }".to_string();
+        protocol.components.get_mut("atom-b").unwrap().css =
+            "@layer reset { * { box-sizing: border-box; } } @layer atoms { .btn { color: gray; } }"
+                .to_string();
+
+        let layers = vec!["reset".to_string(), "atoms".to_string()];
+        bundle_with(&mut protocol, &[], &layers);
+
+        assert_eq!(protocol.style_chunks.len(), 1);
+        let css = &protocol.style_chunks[0].css;
+        assert!(!css.contains("@layer"), "{css}");
+        let reset_pos = css.find(":where(*)").unwrap();
+        let btn_pos = css.find(":where(.btn){").unwrap();
+        let primary_pos = css.find(":where(.btn.primary)").unwrap();
+        assert!(reset_pos < btn_pos && btn_pos < primary_pos, "{css}");
     }
 }

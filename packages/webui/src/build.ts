@@ -126,6 +126,55 @@ export async function compileProjection(input: ProjectionInput): Promise<Compile
   return { manifestPath, manifest: JSON.parse(manifestJson) as ProjectionManifest };
 }
 
+/** Cascade order for Light-DOM component style closures. */
+export type CssOrder = "pre-order" | "post-order";
+
+/** One declarative CSS bundle tier evaluated in declaration order. */
+export interface CssBundleTier {
+  /** Stable tier name used to name the emitted chunk (`_tier-<name>`). */
+  name: string;
+  /** Closure roots whose stylesheets belong to this tier (e.g., `"index.html"`, route component tags, or lazy region IDs). */
+  roots?: string[];
+  /** Optional explicit component tags to include in this tier. */
+  components?: string[];
+  /**
+   * Optional consuming-root allowlist: when non-empty, only components whose
+   * consuming roots are a subset of `exclusiveTo` are absorbed into this tier.
+   */
+  exclusiveTo?: string[];
+}
+
+/** Declarative multi-tier CSS bundling options. */
+export interface CssBundleOptions {
+  /** Declarative named tiers evaluated in declaration order. */
+  tiers?: CssBundleTier[];
+  /**
+   * Prune standalone per-component CSS files completely absorbed into bundled
+   * chunks (default: `true`). Set to `false` to retain standalone fallbacks.
+   */
+  pruneStandalone?: boolean;
+}
+
+/** One bundled CSS chunk entry recorded in {@link CssManifest}. */
+export interface CssManifestChunk {
+  /** Emitted Link-mode filename, or empty string for inline `Style` chunks. */
+  href: string;
+  /** Ordered component tags merged into this chunk (in cascade order). */
+  members: string[];
+  /** Declarative tier name if produced by a tier, omitted for auto-grouped chunks. */
+  tier?: string;
+}
+
+/** Structured manifest mapping logical CSS resources, bundled chunks, and per-root closures to emitted assets. */
+export interface CssManifest {
+  /** Logical resource name (component tag or chunk name) mapped to its emitted filename. */
+  logicalToHashed: Record<string, string>;
+  /** Bundled style chunks keyed by chunk name (`_tier-<name>`, `_chunk-...`, or single-member tag). */
+  chunks: Record<string, CssManifestChunk>;
+  /** Ordered emitted stylesheet filenames (Link mode) or logical resource names (Style/Module mode) per CSS tree root. */
+  routeClosures: Record<string, string[]>;
+}
+
 /** Options for compiling a WebUI application. */
 export interface BuildOptions {
   /** Application folder containing templates. */
@@ -136,8 +185,22 @@ export interface BuildOptions {
   css?: "link" | "style" | "module";
   /** Default DOM strategy for unwrapped components (default: "shadow"). */
   dom?: "shadow" | "light";
-  /** Merge shared CSS trees; not supported with css: "module". */
-  cssBundle?: boolean;
+  /**
+   * Merge shared CSS trees, or configure declarative multi-tier bundling and
+   * standalone CSS pruning; not supported with css: "module".
+   */
+  cssBundle?: boolean | CssBundleOptions;
+  /**
+   * Light-DOM style closure cascade order: `"pre-order"` (default, parents
+   * before descendants) or `"post-order"` (dependencies/atoms before dependents).
+   */
+  cssOrder?: CssOrder;
+  /**
+   * Opt-in build-time CSS `@layer` lowering order (lowest to highest priority).
+   * Sorts layered rules by declared layer order and specificity and lowers
+   * selectors via `:where(...)` so zero `@layer` blocks ship to the browser.
+   */
+  lowerCascadeLayers?: string[];
   /** Parser plugin name. */
   plugin?: string;
   /** Additional component sources, as npm packages or local paths. */
@@ -367,6 +430,8 @@ export interface BuildResult {
   protocol: Buffer;
   /** CSS files as alternating filename/content pairs. */
   cssFiles: string[];
+  /** Structured manifest mapping logical CSS resources, bundled chunks, and per-root closures to emitted filenames. */
+  cssManifest: CssManifest;
   /** Static component modules as alternating filename/content pairs. */
   componentAssetFiles: string[];
   /** Publish each pack under its path. */
@@ -419,6 +484,8 @@ export interface PreparedBuild {
   readonly chunkGroups: ChunkGroup[];
   /** Derived browser runtime feature bitmask (`__WEBUI_FEATURES__`). */
   readonly runtimeFeatures: number;
+  /** Structured manifest mapping logical CSS resources, bundled chunks, and per-root closures to emitted filenames. */
+  readonly cssManifest: CssManifest;
   /** Return exact opt-in browser runtime capabilities required by this protocol. */
   requiredCapabilities(): RequiredCapabilities;
   /** Atomically publish compiler-generated inputs into modulesOut. */
@@ -462,6 +529,7 @@ interface NativePreparedBuild {
   readonly lazyPackFiles: LazyPackFile[];
   readonly chunkGroups: ChunkGroup[];
   readonly runtimeFeatures: number;
+  readonly cssManifest: CssManifest;
   requiredCapabilities(): NativeRequiredCapabilities;
   writeModules(): void;
   finish(options: Pick<
@@ -513,10 +581,30 @@ function pairsToRecord(pairs: readonly string[]): Record<string, string> {
   return out;
 }
 
+function normalizeCssManifest(raw?: CssManifest | null): CssManifest {
+  if (!raw) {
+    return { logicalToHashed: {}, chunks: {}, routeClosures: {} };
+  }
+  const chunks: Record<string, CssManifestChunk> = {};
+  for (const [name, chunk] of Object.entries(raw.chunks ?? {})) {
+    chunks[name] = {
+      href: chunk.href,
+      members: chunk.members,
+      ...(chunk.tier ? { tier: chunk.tier } : {}),
+    };
+  }
+  return {
+    logicalToHashed: raw.logicalToHashed ?? {},
+    chunks,
+    routeClosures: raw.routeClosures ?? {},
+  };
+}
+
 function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
-  const { jsClientFiles, jsClientRoutesEntry, ...rest } = raw;
+  const { jsClientFiles, jsClientRoutesEntry, cssManifest, ...rest } = raw;
   return {
     ...rest,
+    cssManifest: normalizeCssManifest(cssManifest),
     ...(jsClientRoutesEntry ? { jsClientRoutesEntry } : {}),
     ...(jsClientFiles ? { jsClientFiles: pairsToRecord(jsClientFiles) } : {}),
     requiredCapabilities: normalizeRequiredCapabilities(raw.requiredCapabilities),
@@ -1030,6 +1118,7 @@ export function prepareBuild(options: BuildOptions): PreparedBuild {
     get lazyPackFiles() { return prepared.lazyPackFiles; },
     get chunkGroups() { return prepared.chunkGroups; },
     get runtimeFeatures() { return prepared.runtimeFeatures; },
+    get cssManifest() { return normalizeCssManifest(prepared.cssManifest); },
     requiredCapabilities() {
       return normalizeRequiredCapabilities(prepared.requiredCapabilities());
     },

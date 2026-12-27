@@ -131,6 +131,7 @@ impl AppArgs {
                 .cloned()
                 .map(Into::into)
                 .collect(),
+            ..webui::BuildOptions::default()
         })
     }
 

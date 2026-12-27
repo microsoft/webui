@@ -234,7 +234,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | API | Description |
 |----------|-------------|
 | `build(options)` | Build templates into a protocol. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
-| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, and pre-projection `lazyPackFiles` (publish final pack files from `finish().lazyPackFiles`) |
+| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `cssManifest`, `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, and pre-projection `lazyPackFiles` (publish final pack files from `finish().lazyPackFiles`) |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
 | `emitJsClient(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into split, code-splittable ESM files `{ entry, routesEntry?, files }` (`aot/entry.client.mjs`, `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`) for the thin `@microsoft/webui-framework/aot.js` runtime |
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`, plus optional `{ checkRuntime, checkHydrate, checkStreaming }`; `FEATURE_HYDRATE` retention requires `{ metafile }` or `{ modules }`, and `{ checkHydrate: false }` opts out when using `{ hydrate: false }`) against `built.requiredCapabilities` without throwing |
@@ -1120,7 +1120,9 @@ Import this type from `@microsoft/webui/build.js`.
 | `entry` | `string` | `"index.html"` | Entry file |
 | `css` | `"link" \| "style" \| "module"` | `"link"` | CSS delivery strategy |
 | `dom` | `"shadow" \| "light"` | `"shadow"` | Fallback for unwrapped components; Light builds retain authored Shadow islands |
-| `cssBundle` | `boolean` | `false` | Merge component stylesheets into shared chunks. Composes with `css`; rejected with `css: "module"` |
+| `cssBundle` | `boolean \| CssBundleOptions` | `false` | Merge component stylesheets into shared chunks, or configure declarative `{ tiers, pruneStandalone }`. Superseded standalone Link CSS files are pruned by default (`pruneStandalone: true`). Composes with `css`; rejected with `css: "module"` |
+| `cssOrder` | `"pre-order" \| "post-order"` | `"pre-order"` | Light-DOM style closure cascade order (`"post-order"` emits shared leaves/primitives before enclosing components) |
+| `lowerCascadeLayers` | `string[]` | `[]` | Opt-in build-time CSS `@layer` lowering order (lowest to highest priority). Sorts layered rules by layer and specificity and lowers selectors via `:where(...)` so zero `@layer` blocks ship to the browser |
 | `plugin` | `string` | - | Parser plugin name (see [Plugins](/reference/plugins/) for the available identifiers) |
 | `components` | `string[]` | - | External component sources |
 | `componentAssetRoots` | `string[]` | - | Root component tags emitted as static `.webui.js` ESM assets |
