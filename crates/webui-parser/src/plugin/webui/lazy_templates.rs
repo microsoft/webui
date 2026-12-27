@@ -199,9 +199,9 @@ impl Plan {
             json.push('}');
             emitted.push(LazyTemplateArtifact {
                 id: id.clone(),
+                template_json: json,
                 data: ClientFragmentData {
                     owner: owner.to_owned(),
-                    template_json: json,
                     dependencies,
                     state_keys: if meta.has_named_repeats {
                         super::collect_template_roots::<true, true>(section, &meta.blocks, false)
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(fragments.len(), 2);
         assert_ne!(fragments[0].id, fragments[1].id);
         for fragment in fragments {
-            let json = &fragment.data.template_json;
+            let json = &fragment.template_json;
             assert_eq!(json.matches(r#""h":"<option></option>""#).count(), 1);
             assert!(json.contains(r#"[0,"option",-1,"#), "{json}");
             assert!(json.contains(r#"[1,"option",-1,"#), "{json}");

@@ -2026,7 +2026,7 @@ If the browser entry imports generated modules, use the
 
 For custom Node hosts, import `Protocol`, streaming APIs, and runtime types
 from `@microsoft/webui`. Build scripts import `build`, `prepareBuild`,
-`emitJsSsr`, `emitJsClient`, `compileProjection`, `verifyRuntimeCapabilities`,
+`emitJsSsr`, `compileProjection`, `verifyRuntimeCapabilities`,
 `assertClientCapabilities`, and compiler types from `@microsoft/webui/build.js`,
 not the root:
 
@@ -2038,8 +2038,7 @@ not the root:
 - **Generated client ES modules:** `build({ appDir, plugin: 'webui' })` and
   `prepareBuild({ appDir, plugin: 'webui' })` emit code-splittable client ES
   modules by default (`result.jsClientEntry`, optional
-  `result.jsClientRoutesEntry` for routed apps, and `result.jsClientFiles`). You
-  can also call `emitJsClient(protocolBytes, { entry? })` directly. Pass
+  `result.jsClientRoutesEntry` for routed apps, and `result.jsClientFiles`). Pass
   `registerAotClient` from `aot/entry.client.mjs` to
   `startRuntime({ client: registerAotClient, ... })` (and for routed apps, pass
   `loadRouteAotClient` from `aot/routes.client.mjs` to

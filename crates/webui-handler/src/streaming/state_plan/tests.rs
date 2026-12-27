@@ -818,7 +818,7 @@ fn templateless_route_components_and_nested_inline_content_retain_server_roots()
     doc.components.insert(
         "html-only-leaf".to_string(),
         ComponentData {
-            template_json: String::new(),
+            has_client_template: false,
             hydration_mode: StateProjectionMode::None as i32,
             ..Default::default()
         },

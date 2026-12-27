@@ -121,7 +121,10 @@ styles into `StyleChunk` entries:
   standalone per-component `.css` files by default (`pruneStandalone: true`),
   retaining all emitted chunks, unchunked components, and standalone files
   referenced by `componentAssetRoots`. Every build emits a deterministic
-  `CssManifest` (`logicalToHashed`, `chunks`, `routeClosures`).
+  `CssManifest` (`logicalToHashed`, `chunks`, `routeClosures`). Generated AOT
+  style modules (`aot/styles/<member>.client.mjs`) for bundled member
+  components resolve directly to their merged `_chunk-*.client.mjs` chunk
+  module rather than emitting pruned standalone `.css` hrefs.
 
 ## Design tokens (`webui-tokens`)
 

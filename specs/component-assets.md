@@ -46,9 +46,11 @@ already made visible remain available to concurrent readers. Hosts must
 serialize publishers targeting the same generated input directory.
 
 Generated modules that are not component assets, such as split AOT client
-modules (`aot/entry.client.mjs`, `aot/routes.client.mjs`,
-`aot/lazy.client.mjs`, and their `.client.d.mts` declarations), share the
-generated input directory and the same publication contract. They are stable
+modules (`aot/entry.client.mjs`, `aot/routes.client.mjs`, per-component
+`aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
+per-lazy-region `aot/lazy/<slug>.client.mjs`, and their `.client.d.mts`
+declarations), share the generated input directory and the same publication
+contract. They are stable
 roots: published after content-addressed payloads, declarations before their
 modules, untouched when their bytes are unchanged, and restored with the other
 roots when finalization fails. They import application sources through

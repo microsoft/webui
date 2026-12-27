@@ -21,8 +21,9 @@ guides; `DESIGN.md` owns the high-level browser boundaries.
   `requiredCapabilities.styleStrategies`), `{ staticHosts }` from
   `@microsoft/webui-framework/static-hosts.js` for scriptless dormant custom
   elements, and `{ renderCompletion }` for `$whenRendered()` (also installed
-  automatically by `@microsoft/webui-framework/virtual.js`). Repeated startup
-  calls reuse the same installed runtime and registration bridge.
+  automatically by `@microsoft/webui-framework/virtual.js` and by `<if lazy>`
+  owner modules). Repeated startup calls reuse the same installed runtime and
+  registration bridge.
 - One router owns URL/history and authoritative-chain reconciliation.
   Its constructor takes no configuration. `start()` selects already-configured
   policies once (including `aotRoutes: loadRouteAotClient` from generated
@@ -32,11 +33,12 @@ guides; `DESIGN.md` owns the high-level browser boundaries.
   remains.
 - Lazy regions are not a delivery consumer. Each `<if lazy>` region compiles at
   build time into a bundler-split ES module (`aot/lazy/<slug>.client.mjs`)
-  indexed by `aot/lazy.client.mjs` and loaded via dynamic `import()` without
-  JSON template packs, router code, transport code, or an NDJSON reader.
-  Compile-time feature gating (`FEATURE_LAZY = 128` in `__WEBUI_FEATURES__`)
-  eliminates lazy-loading hooks to 0 B in applications that do not use
-  `<if lazy>`.
+  whose dynamic `import()` loader is registered directly by its owning
+  component module (`aot/components/<owner>.client.mjs`) without an app-wide
+  startup lazy index, JSON template packs, router code, transport code, or an
+  NDJSON reader. Compile-time feature gating (`FEATURE_LAZY = 128` in
+  `__WEBUI_FEATURES__`) eliminates lazy-loading hooks to 0 B in applications
+  that do not use `<if lazy>`.
 - JSON partial consumers import style/resource registration but not the NDJSON
   reader. Selecting NDJSON changes content negotiation and makes the decoder
   available before the first response.
@@ -157,12 +159,14 @@ Shadow trees, inline styles and CSS modules keep their own installation paths.
 ## Lazy template bodies
 
 `WebUIFragmentIf.lazy` extends the existing `<if>` instruction. `fragment_id`
-still references its ordinary server body. Client payloads live in the
-`client_fragments` table and compile at build time into bundler-split ES
-modules under `aot/lazy/<slug>.client.mjs` indexed by `aot/lazy.client.mjs`;
-they are not `ComponentData` entries or custom elements. Region identities are
-compiler-owned and build-local (`<owner>::lazy:@<ordinal>`); authors write no
-id.
+still references its ordinary server body. Region ownership, dependencies, and
+projected state surfaces live in the `client_fragments` table in `protocol.bin`
+(without serialized `template_json`), while the build-time template IR compiles
+directly into bundler-split ES modules under `aot/lazy/<slug>.client.mjs`
+registered by each region's owning `aot/components/<owner>.client.mjs`; lazy
+regions are not `ComponentData` entries or custom elements. Region identities
+are compiler-owned and build-local (`<owner>::lazy:@<ordinal>`); authors write
+no id.
 
 Owner modules retain only eager blocks and dynamic loader references to
 deferred roots. State, events, refs, and repeat scope always remain on the
@@ -186,13 +190,15 @@ Each lazy region compiles into `aot/lazy/<slug>.client.mjs` containing:
 - dynamic or static imports of authored custom-element scripts introduced by
   that region.
 
-`aot/lazy.client.mjs` maps each region identity to its dynamic
-`() => import('./lazy/<slug>.client.mjs')` loader and is wired automatically by
-`aot/entry.client.mjs`. The browser runtime consumes split AOT lazy chunks
-directly rather than JSON lazy packs (`_webui/packs/*.json`) or `lazy.webui.js`
-(which the compiler still retains only as build-report / legacy metadata artifacts
-during transition); the application bundler splits, deduplicates, fingerprints,
-and serves every lazy region chunk directly.
+Each owning component module (`aot/components/<owner>.client.mjs`) registers
+the dynamic `() => import('../lazy/<slug>.client.mjs')` loaders for its own
+lazy regions when that owner loads (`aot/entry.client.mjs` never imports an
+app-wide lazy index; `aot/lazy.client.mjs` is emitted only if orphan lazy
+regions exist without an emitted owner component). The browser runtime consumes
+split AOT lazy chunks directly rather than JSON lazy packs
+(`_webui/packs/*.json`) or `lazy.webui.js` (which the compiler retains only as
+build-report / legacy metadata artifacts); the application bundler splits,
+deduplicates, fingerprints, and serves every lazy region chunk directly.
 
 CSS closures cut lazy edges just as client module closures do. Each region has
 an ordered style root for the Light descendants in its containing tree; Shadow
@@ -237,11 +243,13 @@ Lazy region loading hooks are gated behind `FEATURE_LAZY = 128` (`1 << 7`) in
 0 B via `createRuntimeDefines(prepared)`.
 
 When a closed region's condition becomes true and its module is not yet loaded,
-the runtime invokes the registered dynamic `import()` loader from
-`aot/lazy.client.mjs`, waits for module evaluation and style readiness, and
+the runtime invokes the dynamic `import()` loader registered by the region's
+owning component module, waits for module evaluation and style readiness, and
 re-enters the owner to mount the conditional block. A region that closed
 meanwhile stays unmounted, and a disposed owner cannot mount. Activation and
-prefetch share one in-flight load per region.
+prefetch share one in-flight load per region. Installing the lazy engine also
+installs `renderCompletion` so `$whenRendered()` works automatically on owners
+with `<if lazy>`.
 
 Triggers arm when the block containing a closed region renders or hydrates:
 `intent` via delegated pointer/focus/touch listeners, `idle` in an idle

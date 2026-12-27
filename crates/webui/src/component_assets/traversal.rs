@@ -136,7 +136,7 @@ impl TraversalScratch {
 }
 
 pub(super) fn has_template_payload(component: &webui_protocol::ComponentData) -> bool {
-    !component.template_json.is_empty() || !component.template.is_empty()
+    component.has_client_template || !component.template.is_empty()
 }
 
 fn enqueue_dependency(

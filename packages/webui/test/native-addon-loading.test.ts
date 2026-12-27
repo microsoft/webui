@@ -183,7 +183,6 @@ test("runtime and compiler imports load only their own native binaries", t => {
       'createRolldownOptions',
       'createRuntimeDefines',
       'createViteConfig',
-      'emitJsClient',
       'emitJsSsr',
       'prepareBuild',
       'verifyRuntimeCapabilities',

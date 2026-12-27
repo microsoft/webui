@@ -132,7 +132,7 @@ pub(crate) fn build_app_inner(
             .map_err(WasmError::ComponentModules)?;
     }
     let dom = parse_dom(options.dom.clone()).map_err(WasmError::InvalidBuild)?;
-    let (mut protocol, diagnostics) = compile(
+    let mut compiled = compile(
         files,
         entry,
         &options.projection_manifests,
@@ -143,17 +143,19 @@ pub(crate) fn build_app_inner(
             external_client_owned: options.component_modules.keys().cloned().collect(),
         },
     )?;
-    let mut warnings: Vec<String> = diagnostics.iter().map(ToString::to_string).collect();
+    let mut warnings: Vec<String> = compiled.warnings.iter().map(ToString::to_string).collect();
     unknown_mapping_warnings(files, entry, &options.component_modules, &mut warnings);
     // Packs are referenced from final metadata, so identity is assigned last.
-    let mut packs = emit(&mut protocol).map_err(|error| WasmError::LazyPacks(error.to_string()))?;
+    let mut packs = emit(&compiled.protocol, &mut compiled.template_jsons)
+        .map_err(|error| WasmError::LazyPacks(error.to_string()))?;
+    let protocol = &mut compiled.protocol;
     protocol.assign_build_id().map_err(WasmError::Protocol)?;
     let modules_dir = Path::new(options.modules_out.as_deref().unwrap_or_default());
     let (startup, lazy_only_owners) = if packs.is_empty() {
         (HashSet::new(), std::collections::BTreeSet::new())
     } else {
-        let startup = startup_components(&protocol, entry);
-        let non_lazy = non_lazy_components(&protocol, entry);
+        let startup = startup_components(protocol, entry);
+        let non_lazy = non_lazy_components(protocol, entry);
         let owners: std::collections::BTreeSet<String> = packs
             .iter()
             .filter(|pack| !pack.is_shared_chunk())
@@ -440,14 +442,7 @@ mod tests {
         assert!(module.contains(r#""theme-picker": () => import("./theme-picker.js"),"#));
 
         let protocol = WebUIProtocol::from_protobuf(&app.protocol).unwrap();
-        // Pack paths stay relative to the asset base the protocol stores.
-        let reference = format!(
-            r#""lp":{{"app-owner::lazy:@0":"_webui/packs/{}"}}"#,
-            outer.file_name
-        );
-        assert!(protocol.components["app-owner"]
-            .template_json
-            .contains(&reference));
+        assert!(protocol.components["app-owner"].has_client_template);
         assert_eq!(protocol.asset_base, "https://cdn.example.com/app/");
         assert!(protocol.build_id.starts_with("sha256:"));
     }

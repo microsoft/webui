@@ -22,9 +22,8 @@ mod js_str;
 mod runtime;
 
 pub use client::{
-    emit_client, emit_client_from_protobuf, JsClientFile, JsClientOptions, JsClientOutput,
-    AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
-    DEFAULT_CLIENT_RUNTIME_SPECIFIER,
+    emit_client, JsClientFile, JsClientOptions, JsClientOutput, AOT_ENTRY_MODULE_PATH,
+    AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY, DEFAULT_CLIENT_RUNTIME_SPECIFIER,
 };
 
 use thiserror::Error;
@@ -300,16 +299,18 @@ mod tests {
     }
 
     #[test]
-    fn emit_rejects_invalid_component_template_json() {
+    fn emit_client_rejects_invalid_component_template_json() {
         let mut proto = WebUIProtocol::default();
         proto.components.insert(
             "bad-card".to_owned(),
             ComponentData {
-                template_json: "{not-json".to_owned(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
-        let err = emit(&proto, &JsSsrOptions::default()).unwrap_err();
+        let mut templates = std::collections::HashMap::new();
+        templates.insert("bad-card".to_owned(), "{not-json".to_owned());
+        let err = emit_client(&proto, &templates, &JsClientOptions::default()).unwrap_err();
         assert!(matches!(err, CodegenError::InvalidProtocol(_)));
     }
 

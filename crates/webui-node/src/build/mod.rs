@@ -18,9 +18,9 @@ pub use external_projection::compile_projection;
 pub use prepared_build::{prepare_build, JsFinishBuildOptions, JsPreparedBuild};
 pub use types::{
     JsBuildOptions, JsBuildResult, JsBuildStats, JsChunkGroup, JsChunkGroupComponent,
-    JsClientOptions, JsClientOutput, JsCssBundleOptions, JsCssBundleTier, JsCssManifest,
-    JsCssManifestChunk, JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile,
-    JsProjectionManifest, JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
+    JsCssBundleOptions, JsCssBundleTier, JsCssManifest, JsCssManifestChunk, JsGeneratedDeclaration,
+    JsGeneratedModule, JsLazyPackFile, JsProjectionManifest, JsRequiredCapabilities, JsSsrOptions,
+    JsSsrOutput,
 };
 
 pub(super) struct JsEmitConfig {
@@ -42,40 +42,6 @@ pub fn build(options: JsBuildOptions) -> napi::Result<JsBuildResult> {
     let result = webui::build(opts)
         .map_err(|e| NapiError::from_reason(format!("Build error: {}", e.chain_message())))?;
     js_build_result(result, &emit_cfg, &entry, plugin)
-}
-
-/// Compile serialized `protocol.bin` bytes into a split AOT JavaScript ESM
-/// client module graph (`aot/entry.client.mjs`, `aot/components/*.client.mjs`,
-/// `aot/styles/*.client.mjs`, and optional `aot/routes/*.client.mjs`).
-#[napi]
-pub fn emit_js_client(
-    protocol: Buffer,
-    options: Option<JsClientOptions>,
-) -> napi::Result<JsClientOutput> {
-    let entry = options
-        .as_ref()
-        .and_then(|o| o.entry.clone())
-        .unwrap_or_else(|| webui::DEFAULT_CLIENT_ENTRY.to_string());
-    let runtime_specifier = options
-        .and_then(|o| o.runtime_specifier)
-        .unwrap_or_else(|| webui::DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_string());
-    let client_opts = webui::JsClientOptions {
-        entry,
-        runtime_specifier,
-        ..webui::JsClientOptions::default()
-    };
-    let output = webui::emit_js_client_from_protobuf(&protocol, &client_opts)
-        .map_err(|e| NapiError::from_reason(format!("JS client codegen error: {e}")))?;
-    let files: Vec<String> = output
-        .files
-        .into_iter()
-        .flat_map(|f| [f.path, f.content])
-        .collect();
-    Ok(JsClientOutput {
-        entry: output.entry,
-        routes_entry: output.routes_entry,
-        files,
-    })
 }
 
 /// Compile serialized `protocol.bin` bytes into a self-contained AOT JavaScript

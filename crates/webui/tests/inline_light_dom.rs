@@ -281,9 +281,7 @@ fn delivers_inlined_leaf_css_across_all_strategies_for_light_and_shadow_parents(
                     "shadow_parent={parent_is_shadow} css={css:?} bundle={css_bundle}"
                 );
                 assert!(
-                    built.protocol.components["styled-leaf"]
-                        .template_json
-                        .is_empty(),
+                    !built.protocol.components["styled-leaf"].has_client_template,
                     "inlined CSS-bearing leaf must not ship TemplateMeta"
                 );
                 assert_eq!(built.protocol.tokens, vec!["brand"]);
@@ -367,9 +365,7 @@ fn delivers_inlined_leaf_css_across_all_strategies_for_light_and_shadow_parents(
                 let data = extract_webui_data(&html);
                 assert!(data.get("templates").is_none());
                 assert!(!built.protocol.fragments.contains_key("styled-leaf"));
-                assert!(built.protocol.components["styled-leaf"]
-                    .template_json
-                    .is_empty());
+                assert!(!built.protocol.components["styled-leaf"].has_client_template);
                 assert!(built.protocol.components.contains_key("card-host"));
             }
         }
@@ -474,11 +470,8 @@ fn size_budget_prevents_duplication_bloat_on_large_multi_use_leaf() {
     // Giant multi-use leaf (> 1 KiB body used 3 times) falls back cleanly to th: 1!
     assert!(built.protocol.fragments.contains_key("giant-leaf"));
     assert!(
-        built.protocol.components["giant-leaf"].is_template_host
-            && built.protocol.components["giant-leaf"]
-                .template_json
-                .is_empty(),
-        "non-inlined giant leaf must retain is_template_host flag with dead template_json stripped"
+        built.protocol.components["giant-leaf"].is_template_host,
+        "non-inlined giant leaf must retain is_template_host flag"
     );
     // Tiny multi-use leaf IS inlined!
     assert!(!built.protocol.fragments.contains_key("tiny-leaf"));
@@ -817,9 +810,6 @@ fn prepare_build_inlines_pure_leaves_and_preserves_shared_or_late_manifest_class
         "local shared.ts define('shared-leaf') must retain standalone template"
     );
     assert!(local_shared_built.protocol.components["shared-leaf"].has_client_template);
-    assert!(local_shared_built.protocol.components["shared-leaf"]
-        .template_json
-        .is_empty());
 
     // 3. Late manifest supplied only to finish(...) claiming shared-leaf -> dematerialized cleanly!
     let late_root = TempDir::new().unwrap();
@@ -901,11 +891,8 @@ fn prepare_build_inlines_pure_leaves_and_preserves_shared_or_late_manifest_class
         "late manifest claiming shared-leaf at finish() must dematerialize standalone template"
     );
     assert!(
-        built.protocol.components["shared-leaf"].has_client_template
-            && built.protocol.components["shared-leaf"]
-                .template_json
-                .is_empty(),
-        "late manifest claiming shared-leaf must retain compiled WebUI template flag with dead template_json stripped"
+        built.protocol.components["shared-leaf"].has_client_template,
+        "late manifest claiming shared-leaf must retain compiled WebUI template flag"
     );
 }
 

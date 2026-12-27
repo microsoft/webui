@@ -10,7 +10,7 @@
 //! required capability.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use webui_protocol::{
     web_ui_fragment::Fragment, ComponentData, CssStrategy, WebUIFragmentRoute, WebUIProtocol,
@@ -103,20 +103,33 @@ struct RetainedCapabilityFlags {
 #[must_use]
 pub fn derive_required_capabilities(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     keep_client_templates: bool,
 ) -> RequiredCapabilities {
-    derive_required_capabilities_with_client_owned(protocol, keep_client_templates, &[])
+    derive_required_capabilities_with_client_owned(
+        protocol,
+        template_jsons,
+        keep_client_templates,
+        &[],
+    )
 }
 
 pub(crate) fn derive_required_capabilities_with_client_owned(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     keep_client_templates: bool,
     client_owned: &[String],
 ) -> RequiredCapabilities {
-    let style_strategies = derive_style_capabilities(protocol, keep_client_templates);
+    let style_strategies =
+        derive_style_capabilities(protocol, template_jsons, keep_client_templates);
     let styles = style_strategies.first().copied();
-    let static_hosts =
-        derive_static_hosts_inner(protocol, keep_client_templates, true, client_owned);
+    let static_hosts = derive_static_hosts_inner(
+        protocol,
+        template_jsons,
+        keep_client_templates,
+        true,
+        client_owned,
+    );
     let streaming = derive_streaming_capabilities(protocol);
 
     RequiredCapabilities {
@@ -136,9 +149,10 @@ pub(crate) fn derive_required_capabilities_with_client_owned(
 /// client-side router.
 pub(crate) fn has_non_route_static_hosts(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     keep_client_templates: bool,
 ) -> bool {
-    derive_static_hosts_inner(protocol, keep_client_templates, false, &[])
+    derive_static_hosts_inner(protocol, template_jsons, keep_client_templates, false, &[])
 }
 
 /// Verify that a set of retained client module paths retains the SSR hydration
@@ -191,7 +205,7 @@ where
 }
 
 fn is_dormant_static_host(component: &ComponentData) -> bool {
-    !component.inert_ssr_only && component.template_json.contains(r#""th":1"#)
+    !component.inert_ssr_only && component.is_template_host
 }
 
 fn contains_link_start_tag(input: &str) -> bool {
@@ -280,6 +294,7 @@ fn record_closure_strategies(
 
 fn derive_style_capabilities(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     keep_client_templates: bool,
 ) -> Vec<RequiredStyleCapability> {
     let mut needs = StyleStrategyNeeds::default();
@@ -287,7 +302,8 @@ fn derive_style_capabilities(
     let mut has_non_link_light_authored_link = false;
 
     for (tag, comp) in &protocol.components {
-        if contains_link_start_tag(&comp.template_json) {
+        let json = template_jsons.get(tag).map_or("", String::as_str);
+        if contains_link_start_tag(json) {
             if protocol.component_css_strategy(tag) == CssStrategy::Link {
                 needs.shadow_link = true;
             } else if comp.uses_shadow_dom {
@@ -413,6 +429,7 @@ fn is_dormant_static_host_for(
 
 fn derive_static_hosts_inner(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     keep_client_templates: bool,
     include_routes: bool,
     client_owned: &[String],
@@ -428,15 +445,8 @@ fn derive_static_hosts_inner(
         return true;
     }
 
-    let mut component_seeds = Vec::new();
-    let mut record_stack = Vec::new();
-    collect_dynamic_static_host_seeds(
-        protocol,
-        include_routes,
-        client_owned,
-        &mut component_seeds,
-        &mut record_stack,
-    );
+    let (component_seeds, record_stack) =
+        collect_dynamic_static_host_seeds(protocol, template_jsons, include_routes, client_owned);
 
     if component_seeds
         .iter()
@@ -450,16 +460,16 @@ fn derive_static_hosts_inner(
 
 fn collect_dynamic_static_host_seeds<'a>(
     protocol: &'a WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     include_routes: bool,
     client_owned: &[String],
-    component_seeds: &mut Vec<&'a str>,
-    record_stack: &mut Vec<&'a str>,
-) {
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut component_seeds: Vec<&'a str> = Vec::new();
+    let mut record_stack: Vec<&'a str> = Vec::new();
     for (owner_id, list) in &protocol.fragments {
-        let owner_has_prop_bindings = protocol
-            .components
+        let owner_has_prop_bindings = template_jsons
             .get(owner_id)
-            .is_some_and(|comp| comp.template_json.contains(r#""p":["#));
+            .is_some_and(|json| json.contains(r#""p":["#));
         let mut open_tag_has_dynamic_attr = false;
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
@@ -489,7 +499,7 @@ fn collect_dynamic_static_host_seeds<'a>(
                 }
                 Some(Fragment::Route(route)) if include_routes => {
                     open_tag_has_dynamic_attr = false;
-                    collect_route_targets(route, component_seeds, record_stack);
+                    collect_route_targets(route, &mut component_seeds, &mut record_stack);
                 }
                 _ => {
                     open_tag_has_dynamic_attr = false;
@@ -503,6 +513,7 @@ fn collect_dynamic_static_host_seeds<'a>(
             record_stack.push(dep.as_str());
         }
     }
+    (component_seeds, record_stack)
 }
 
 fn reaches_dormant_static_host<'a>(
@@ -1114,7 +1125,7 @@ mod tests {
             "ssr-banner".to_string(),
             ComponentData {
                 css_href: "/ssr-banner.css".to_string(),
-                template_json: r#"{"v":8,"h":"<header></header>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: true,
                 ..Default::default()
@@ -1128,11 +1139,11 @@ mod tests {
             },
         );
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::new(), false);
         assert_eq!(caps.styles, None);
 
         // Opting into keep_client_templates requires light-link styles.
-        let kept = derive_required_capabilities(&protocol, true);
+        let kept = derive_required_capabilities(&protocol, &HashMap::new(), true);
         assert_eq!(kept.styles, Some(RequiredStyleCapability::LightLink));
 
         // Same Light DOM SSR-only component under --css style also needs 0 B CSS runtime.
@@ -1141,13 +1152,16 @@ mod tests {
             "ssr-banner".to_string(),
             ComponentData {
                 css: "header { color: red; }".to_string(),
-                template_json: r#"{"v":8,"h":"<header></header>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
-        assert_eq!(derive_required_capabilities(&protocol, false).styles, None);
+        assert_eq!(
+            derive_required_capabilities(&protocol, &HashMap::new(), false).styles,
+            None
+        );
     }
 
     #[test]
@@ -1160,14 +1174,14 @@ mod tests {
             "list-row".to_string(),
             ComponentData {
                 css_href: "/list-row.css".to_string(),
-                template_json: r#"{"v":8,"h":"<li></li>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: false,
                 ..Default::default()
             },
         );
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::new(), false);
         assert_eq!(caps.styles, Some(RequiredStyleCapability::LightLink));
         assert_eq!(RequiredStyleCapability::LightLink.as_str(), "light-link");
     }
@@ -1182,14 +1196,14 @@ mod tests {
             "shadow-card".to_string(),
             ComponentData {
                 css_href: "/shadow-card.css".to_string(),
-                template_json: r#"{"v":8,"h":"<article></article>","sd":1}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: true,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::new(), false);
         assert_eq!(caps.styles, Some(RequiredStyleCapability::Link));
         assert_eq!(RequiredStyleCapability::Link.as_str(), "link");
 
@@ -1201,15 +1215,22 @@ mod tests {
         authored_link.components.insert(
             "external-theme".to_string(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<LINK rel=\"stylesheet\" href=\"/a.css\">"}"#
-                    .to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
         assert_eq!(
-            derive_required_capabilities(&authored_link, false).styles,
+            derive_required_capabilities(
+                &authored_link,
+                &HashMap::from([(
+                    "external-theme".to_string(),
+                    r#"{"v":8,"h":"<LINK rel=\"stylesheet\" href=\"/a.css\">"}"#.to_string()
+                )]),
+                false
+            )
+            .styles,
             Some(RequiredStyleCapability::Link)
         );
     }
@@ -1224,14 +1245,14 @@ mod tests {
             "styled-box".to_string(),
             ComponentData {
                 css: ".box { padding: 8px; }".to_string(),
-                template_json: r#"{"v":8,"h":"<div class=\"box\"></div>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: false,
                 ..Default::default()
             },
         );
         assert_eq!(
-            derive_required_capabilities(&style_proto, false).styles,
+            derive_required_capabilities(&style_proto, &HashMap::new(), false).styles,
             Some(RequiredStyleCapability::Style)
         );
         assert_eq!(RequiredStyleCapability::Style.as_str(), "style");
@@ -1244,14 +1265,14 @@ mod tests {
             "mod-box".to_string(),
             ComponentData {
                 css: ":host { display: block; }".to_string(),
-                template_json: r#"{"v":8,"h":"<slot></slot>","sd":1}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: true,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
         assert_eq!(
-            derive_required_capabilities(&module_proto, false).styles,
+            derive_required_capabilities(&module_proto, &HashMap::new(), false).styles,
             Some(RequiredStyleCapability::Module)
         );
         assert_eq!(RequiredStyleCapability::Module.as_str(), "module");
@@ -1298,13 +1319,16 @@ mod tests {
         top_level_only.components.insert(
             "site-sidebar".to_string(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<nav></nav>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 inert_ssr_only: false,
                 ..Default::default()
             },
         );
-        assert!(!derive_required_capabilities(&top_level_only, false).static_hosts);
-        assert!(derive_required_capabilities(&top_level_only, true).static_hosts);
+        assert!(
+            !derive_required_capabilities(&top_level_only, &HashMap::new(), false).static_hosts
+        );
+        assert!(derive_required_capabilities(&top_level_only, &HashMap::new(), true).static_hosts);
 
         // Scriptless component inside <if> requires staticHosts.
         let mut inside_if = WebUIProtocol::default();
@@ -1334,13 +1358,18 @@ mod tests {
         inside_if.components.insert(
             "alert-badge".to_string(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<span></span>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 inert_ssr_only: false,
                 ..Default::default()
             },
         );
-        assert!(derive_required_capabilities(&inside_if, false).static_hosts);
-        assert!(has_non_route_static_hosts(&inside_if, false));
+        assert!(derive_required_capabilities(&inside_if, &HashMap::new(), false).static_hosts);
+        assert!(has_non_route_static_hosts(
+            &inside_if,
+            &HashMap::new(),
+            false
+        ));
 
         // Scriptless component inside <route> requires staticHosts (and is route-only).
         let mut inside_route = WebUIProtocol::default();
@@ -1364,13 +1393,18 @@ mod tests {
         inside_route.components.insert(
             "about-page".to_string(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<main></main>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 inert_ssr_only: false,
                 ..Default::default()
             },
         );
-        assert!(derive_required_capabilities(&inside_route, false).static_hosts);
-        assert!(!has_non_route_static_hosts(&inside_route, false));
+        assert!(derive_required_capabilities(&inside_route, &HashMap::new(), false).static_hosts);
+        assert!(!has_non_route_static_hosts(
+            &inside_route,
+            &HashMap::new(),
+            false
+        ));
 
         // Parent dynamically binding an attribute (`?playing`) onto a dormant static-host child
         // requires `staticHosts` so `_sa`/`_sb` pending-parent-attr work unblocks `$whenRendered()`.
@@ -1408,20 +1442,25 @@ mod tests {
         parent_attr.components.insert(
             "app-shell".to_string(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<qr-animation></qr-animation>"}"#.to_string(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
         parent_attr.components.insert(
             "qr-animation".to_string(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<svg></svg>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 inert_ssr_only: false,
                 ..Default::default()
             },
         );
-        assert!(derive_required_capabilities(&parent_attr, false).static_hosts);
-        assert!(has_non_route_static_hosts(&parent_attr, false));
+        assert!(derive_required_capabilities(&parent_attr, &HashMap::new(), false).static_hosts);
+        assert!(has_non_route_static_hosts(
+            &parent_attr,
+            &HashMap::new(),
+            false
+        ));
     }
 
     #[test]
@@ -1449,14 +1488,14 @@ mod tests {
             "hero-widget".to_string(),
             ComponentData {
                 css_href: "/hero-widget.css".to_string(),
-                template_json: r#"{"v":8,"h":"<section></section>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: true,
                 inert_ssr_only: false,
                 ..Default::default()
             },
         );
-        let entry_caps = derive_required_capabilities(&entry_only, false);
+        let entry_caps = derive_required_capabilities(&entry_only, &HashMap::new(), false);
         assert!(entry_caps.streaming);
         assert!(!entry_caps.streaming_spans);
         assert!(!entry_caps.streaming_styles);
@@ -1491,7 +1530,7 @@ mod tests {
         full_streaming.components.insert(
             "page-shell".to_string(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<main></main>"}"#.to_string(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -1499,11 +1538,12 @@ mod tests {
             "detail-panel".to_string(),
             ComponentData {
                 css: ".panel { display: grid; }".to_string(),
-                template_json: r#"{"v":8,"h":"<div class=\"panel\"></div>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 ..Default::default()
             },
         );
-        let full_caps = derive_required_capabilities(&full_streaming, false);
+        let full_caps = derive_required_capabilities(&full_streaming, &HashMap::new(), false);
         assert!(full_caps.streaming);
         assert!(full_caps.streaming_spans);
         assert!(full_caps.streaming_styles);
@@ -1682,7 +1722,7 @@ mod tests {
             "shadow-link".to_string(),
             ComponentData {
                 css_href: "/shadow-link.css".to_string(),
-                template_json: r#"{"v":8,"h":"<article></article>","sd":1}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: true,
                 ssr_only_html: true,
                 ..Default::default()
@@ -1693,7 +1733,7 @@ mod tests {
             ComponentData {
                 css: ".badge { color: green; }".to_string(),
                 css_strategy: Some(CssStrategy::Style as i32),
-                template_json: r#"{"v":8,"h":"<span></span>","sd":1}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: true,
                 ssr_only_html: true,
                 ..Default::default()
@@ -1704,14 +1744,14 @@ mod tests {
             ComponentData {
                 css: ":host { display: inline-block; }".to_string(),
                 css_strategy: Some(CssStrategy::Module as i32),
-                template_json: r#"{"v":8,"h":"<em></em>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::new(), false);
         assert_eq!(caps.styles, Some(RequiredStyleCapability::Link));
         assert_eq!(
             caps.style_strategies,
@@ -1769,12 +1809,12 @@ mod tests {
             ComponentData {
                 css: ".detail { color: purple; }".to_string(),
                 css_strategy: Some(CssStrategy::Style as i32),
-                template_json: r#"{"v":8,"h":"<div class=\"detail\"></div>"}"#.to_string(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::new(), false);
         assert!(caps.streaming);
         assert!(
             caps.streaming_styles,
@@ -1822,7 +1862,7 @@ mod tests {
             },
         );
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::new(), false);
         assert_eq!(
             caps.style_strategies,
             vec![RequiredStyleCapability::Link],
@@ -1844,7 +1884,7 @@ mod tests {
                 style_hrefs: vec!["pruned-asset.css".to_string()],
             });
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::new(), false);
         assert_eq!(
             caps.style_strategies,
             vec![RequiredStyleCapability::Link],
@@ -1862,16 +1902,14 @@ mod tests {
             "styled-card".to_string(),
             ComponentData {
                 css: ".card { color: navy; }".to_string(),
-                template_json:
-                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><div class=\"card\"></div>"}"#
-                        .to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: false,
                 ..Default::default()
             },
         );
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::from([("styled-card".to_string(), r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><div class=\"card\"></div>"}"#.to_string())]), false);
         assert_eq!(
             caps.style_strategies,
             vec![RequiredStyleCapability::Style],
@@ -1935,7 +1973,7 @@ mod tests {
             },
         );
 
-        let caps = derive_required_capabilities(&protocol, false);
+        let caps = derive_required_capabilities(&protocol, &HashMap::new(), false);
         assert_eq!(
             caps.style_strategies,
             vec![RequiredStyleCapability::Style, RequiredStyleCapability::Link],
@@ -1956,16 +1994,23 @@ mod tests {
             ComponentData {
                 css: ":host { display: block; }".to_string(),
                 css_strategy: Some(CssStrategy::Style as i32),
-                template_json:
-                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/theme.css\"><p></p>","sd":1}"#
-                        .to_string(),
+                has_client_template: true,
                 uses_shadow_dom: true,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
         assert_eq!(
-            derive_required_capabilities(&style_override, false).style_strategies,
+            derive_required_capabilities(
+                &style_override,
+                &HashMap::from([(
+                    "shadow-style".to_string(),
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/theme.css\"><p></p>","sd":1}"#
+                        .to_string()
+                )]),
+                false
+            )
+            .style_strategies,
             vec![RequiredStyleCapability::Style],
             "Shadow .style.css override with authored <link> must not pull Link under Link default"
         );
@@ -1979,16 +2024,14 @@ mod tests {
         no_css_under_style.components.insert(
             "authored-only".to_string(),
             ComponentData {
-                template_json:
-                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/theme.css\"><p></p>","sd":1}"#
-                        .to_string(),
+                has_client_template: true,
                 uses_shadow_dom: true,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
         assert_eq!(
-            derive_required_capabilities(&no_css_under_style, false).style_strategies,
+            derive_required_capabilities(&no_css_under_style, &HashMap::from([("authored-only".to_string(), r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/theme.css\"><p></p>","sd":1}"#.to_string())]), false).style_strategies,
             vec![RequiredStyleCapability::Style],
             "no-CSS component with authored <link> under Style default should fall back to Style capability"
         );
@@ -2004,7 +2047,7 @@ mod tests {
             ComponentData {
                 css_href: "/light-link-leaf.css".to_string(),
                 css_strategy: Some(CssStrategy::Link as i32),
-                template_json: r#"{"v":8,"h":"<span></span>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: false,
                 ..Default::default()
@@ -2014,17 +2057,23 @@ mod tests {
             "shadow-authored".to_string(),
             ComponentData {
                 css: ":host { display: block; }".to_string(),
-                template_json:
-                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><p></p>","sd":1}"#
-                        .to_string(),
+                has_client_template: true,
                 uses_shadow_dom: true,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
         assert_eq!(
-            derive_required_capabilities(&mixed_light_link_and_shadow_style, false)
-                .style_strategies,
+            derive_required_capabilities(
+                &mixed_light_link_and_shadow_style,
+                &HashMap::from([(
+                    "shadow-authored".to_string(),
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><p></p>","sd":1}"#
+                        .to_string()
+                )]),
+                false
+            )
+            .style_strategies,
             vec![
                 RequiredStyleCapability::Style,
                 RequiredStyleCapability::LightLink
@@ -2043,7 +2092,7 @@ mod tests {
             ComponentData {
                 css_href: "/light-link-leaf.css".to_string(),
                 css_strategy: Some(CssStrategy::Link as i32),
-                template_json: r#"{"v":8,"h":"<span></span>"}"#.to_string(),
+                has_client_template: true,
                 uses_shadow_dom: false,
                 ssr_only_html: false,
                 ..Default::default()
@@ -2052,17 +2101,23 @@ mod tests {
         light_link_only_and_shadow_authored.components.insert(
             "shadow-authored".to_string(),
             ComponentData {
-                template_json:
-                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><p></p>","sd":1}"#
-                        .to_string(),
+                has_client_template: true,
                 uses_shadow_dom: true,
                 ssr_only_html: true,
                 ..Default::default()
             },
         );
         assert_eq!(
-            derive_required_capabilities(&light_link_only_and_shadow_authored, false)
-                .style_strategies,
+            derive_required_capabilities(
+                &light_link_only_and_shadow_authored,
+                &HashMap::from([(
+                    "shadow-authored".to_string(),
+                    r#"{"v":8,"h":"<link rel=\"stylesheet\" href=\"/ext.css\"><p></p>","sd":1}"#
+                        .to_string()
+                )]),
+                false
+            )
+            .style_strategies,
             vec![RequiredStyleCapability::Link],
             "LightLink-only plus Shadow authored <link> must upgrade LightLink to Link"
         );

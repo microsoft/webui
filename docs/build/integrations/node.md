@@ -232,7 +232,6 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, cssManifest, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
 | `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `cssManifest`, `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, pre-projection `lazyPackFiles`, and generated client modules |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
-| `emitJsClient(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into code-splittable client ES modules `{ entry, routesEntry?, files }` for `@microsoft/webui-framework` |
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`, plus optional `{ checkRuntime, checkHydrate, checkStreaming }`; `{ checkHydrate: false }` opts out when building a client-only bundle with `{ hydrate: false }`) against `built.requiredCapabilities` without throwing |
 | `assertClientCapabilities(built, options)` | Verify client bundle evidence against `built.requiredCapabilities` (accepting the same options including `{ checkHydrate: false }`) and throw an actionable error if any required capability or hydration support is missing |
 | `compileProjection(input)` | Generate a validated manifest from captured external bundle evidence |
@@ -346,16 +345,13 @@ templates, `<if>`, `<if lazy>`, `<for>`, and routes into code-splittable,
 strict CSP and Trusted Types compatible ES modules:
 
 ```ts
-import { build, emitJsClient } from '@microsoft/webui/build.js';
+import { build } from '@microsoft/webui/build.js';
 
-// Option A: emitted by default during build() without re-decoding protocol.bin
+// Emitted by default during build() (and prepareBuild() / finish())
 const built = build({ appDir: './src', plugin: 'webui' });
 // built.jsClientEntry        -> "aot/entry.client.mjs"
 // built.jsClientRoutesEntry  -> "aot/routes.client.mjs" (present when <route> is used)
 // built.jsClientFiles        -> Record<relativePath, content>
-
-// Option B: emit standalone from existing protocol.bin bytes
-const { entry, routesEntry, files } = emitJsClient(built.protocol);
 ```
 
 Import `WebUIElement`, `observable`, `attr`, `flush`, `getSSRState`, and

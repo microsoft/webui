@@ -13,7 +13,6 @@ use super::scripts::push_json_string;
 use super::{invalid_metadata, LazyPackFile, LazyTrigger, PACK_OUTPUT_DIR};
 use crate::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use webui_protocol::WebUIProtocol;
 
 /// Lazy regions referenced by one template, sorted.
 pub(super) type Children = BTreeSet<String>;
@@ -65,22 +64,12 @@ pub(super) struct References {
 
 /// Map each template to the lazy regions whose conditions it contains, and
 /// each region to its trigger.
-pub(super) fn collect_references(protocol: &WebUIProtocol) -> Result<References> {
+pub(super) fn collect_references(template_jsons: &HashMap<String, String>) -> Result<References> {
     let mut references = References {
         children: HashMap::new(),
         triggers: HashMap::new(),
     };
-    let templates = protocol
-        .components
-        .iter()
-        .map(|(id, component)| (id, component.template_json.as_str()))
-        .chain(
-            protocol
-                .client_fragments
-                .iter()
-                .map(|(id, fragment)| (id, fragment.template_json.as_str())),
-        );
-    for (id, json) in templates {
+    for (id, json) in template_jsons {
         if json.is_empty() || !json.contains("::lazy:@") {
             continue;
         }
@@ -126,7 +115,7 @@ fn lazy_children(
 /// Append `lp`, and `lc` when a referenced pack registers stylesheets, to
 /// every template whose referenced regions have all been rendered.
 pub(super) fn finalize(
-    protocol: &mut WebUIProtocol,
+    template_jsons: &mut HashMap<String, String>,
     children: &HashMap<String, Children>,
     rendered: &Rendered,
     finalized: &mut HashSet<String>,
@@ -143,11 +132,7 @@ pub(super) fn finalize(
         else {
             continue;
         };
-        let json = if let Some(component) = protocol.components.get_mut(template) {
-            &mut component.template_json
-        } else if let Some(fragment) = protocol.client_fragments.get_mut(template) {
-            &mut fragment.template_json
-        } else {
+        let Some(json) = template_jsons.get_mut(template) else {
             continue;
         };
         if !json.ends_with('}') {
@@ -237,18 +222,8 @@ fn append_module_chunks(json: &mut String, packs: &[&LazyPackFile]) {
 
 /// Remove a previously finalized `,"lp":{...}` suffix from every template so
 /// packs can be re-emitted cleanly after projection populates `module_chunks`.
-pub(super) fn strip_appended_references(protocol: &mut WebUIProtocol) {
-    let templates = protocol
-        .components
-        .values_mut()
-        .map(|c| &mut c.template_json)
-        .chain(
-            protocol
-                .client_fragments
-                .values_mut()
-                .map(|f| &mut f.template_json),
-        );
-    for json in templates {
+pub(super) fn strip_appended_references(template_jsons: &mut HashMap<String, String>) {
+    for json in template_jsons.values_mut() {
         if let Some(pos) = find_top_level_lp_key(json) {
             json.truncate(pos);
             json.push('}');

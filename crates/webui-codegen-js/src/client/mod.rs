@@ -125,11 +125,12 @@ fn validate_protocol_fragments(protocol: &WebUIProtocol) -> Result<(), CodegenEr
 #[must_use = "the generated split ESM client modules must be written or bundled"]
 pub fn emit_client(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     options: &JsClientOptions,
 ) -> Result<JsClientOutput, CodegenError> {
     validate_protocol_fragments(protocol)?;
 
-    let components = collect_emittable_components(protocol)?;
+    let components = collect_emittable_components(protocol, template_jsons)?;
     let runtime_spec = if options.runtime_specifier.is_empty() {
         DEFAULT_CLIENT_RUNTIME_SPECIFIER
     } else {
@@ -155,6 +156,7 @@ pub fn emit_client(
         style_units: &style_units,
         comp_style_plans: &comp_style_plans,
         lazy_scripts: &options.lazy_scripts,
+        template_jsons,
         runtime_spec,
     };
     let lazy_out = lazy::emit_lazy_files(protocol, &lazy_ctx, &mut files)?;
@@ -165,6 +167,7 @@ pub fn emit_client(
         component_stems: &component_stems,
         owner_exported_blocks: &lazy_out.owner_exported_blocks,
         owner_lazy: &lazy_out.owner_lazy,
+        template_jsons,
         runtime_spec,
     };
     emit_component_files(&components, &comp_ctx, &mut files)?;
@@ -192,30 +195,17 @@ pub fn emit_client(
     })
 }
 
-/// Decode protobuf bytes (`protocol.bin`) and compile them into a split AOT JS
-/// client ESM module graph.
-///
-/// # Errors
-///
-/// Returns [`CodegenError`] if decoding, validation, or emission fails.
-#[must_use = "the generated split ESM client modules must be written or bundled"]
-pub fn emit_client_from_protobuf(
-    bytes: &[u8],
-    options: &JsClientOptions,
-) -> Result<JsClientOutput, CodegenError> {
-    let protocol = WebUIProtocol::from_protobuf(bytes)?;
-    emit_client(&protocol, options)
-}
-
-fn collect_emittable_components(
-    protocol: &WebUIProtocol,
-) -> Result<BTreeMap<&str, &ComponentData>, CodegenError> {
+fn collect_emittable_components<'a>(
+    protocol: &'a WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
+) -> Result<BTreeMap<&'a str, &'a ComponentData>, CodegenError> {
     let mut components: BTreeMap<&str, &ComponentData> = BTreeMap::new();
     for (tag, data) in &protocol.components {
         if data.inert_ssr_only {
             continue;
         }
-        if data.template_json.is_empty() {
+        let has_json = template_jsons.get(tag).is_some_and(|j| !j.is_empty());
+        if !has_json {
             if !data.template.is_empty() {
                 return Err(CodegenError::UnsupportedPlugin(format!(
                     "component <{tag}> uses non-WebUI template metadata; AOT client codegen requires `--plugin webui`"
@@ -223,7 +213,7 @@ fn collect_emittable_components(
             }
             if data.has_client_template {
                 return Err(CodegenError::InvalidProtocol(format!(
-                    "component <{tag}> has build-time `template_json` stripped from `protocol.bin`; use `BuildResult.js_client_output` / `jsClientFiles` from `build()` or `prepareBuild()` directly"
+                    "component <{tag}> is missing build-time client template metadata"
                 )));
             }
             continue;
@@ -252,6 +242,7 @@ struct ComponentEmitCtx<'a> {
     component_stems: &'a HashMap<&'a str, String>,
     owner_exported_blocks: &'a HashMap<String, BTreeSet<usize>>,
     owner_lazy: &'a HashMap<String, Vec<lazy::OwnerLazyEntry>>,
+    template_jsons: &'a HashMap<String, String>,
     runtime_spec: &'a str,
 }
 
@@ -263,7 +254,8 @@ fn emit_component_files(
     let comp_decl = emit_component_declaration(ctx.runtime_spec);
     let empty_exports = BTreeSet::new();
     for (&tag, &data) in components {
-        let meta = parse_meta::parse_component_meta(tag, &data.template_json)?;
+        let json = ctx.template_jsons.get(tag).map_or("", String::as_str);
+        let meta = parse_meta::parse_component_meta(tag, json)?;
         let exported = ctx.owner_exported_blocks.get(tag).unwrap_or(&empty_exports);
         for &bi in exported {
             if bi >= meta.blocks.len() {

@@ -8070,7 +8070,7 @@ mod tests {
             payload.template_json
         );
         assert_eq!(payload.lazy_templates.len(), 1);
-        let lazy_json = &payload.lazy_templates[0].data.template_json;
+        let lazy_json = &payload.lazy_templates[0].template_json;
         let (lazy_root, lazy_blocks) = lazy_json
             .split_once(r#","b":["#)
             .expect("lazy repeat block");

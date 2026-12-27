@@ -468,7 +468,8 @@ mod tests {
         protocol.components.insert(
             "my-page".to_string(),
             ComponentData {
-                template_json: r#"{"h":"<main>ready</main>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -533,7 +534,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        component.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        component.has_client_template = true;
         component.css = ".page{color:red}".to_string();
         add_page_style_closures(&mut protocol);
         let protocol = Protocol::new(protocol);
@@ -587,7 +588,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        comp.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        comp.has_client_template = true;
         comp.css_href = "my-page.css".to_string();
         add_page_style_closures(&mut protocol);
         let protocol = Protocol::new(protocol);
@@ -634,7 +635,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        comp.template_json = r#"{"h":"<p/>"}"#.to_string();
+        comp.has_client_template = true;
         comp.css = ".p{color:red}".to_string();
         add_page_style_closures(&mut protocol);
         let protocol = Protocol::new(protocol);

@@ -64,7 +64,8 @@ fn derive_prepared_artifacts(
     options: &BuildOptions,
     raw: &mut RawBuildOutput,
 ) -> Result<PreparedArtifacts, WebUIError> {
-    let mut lazy_pack_files = webui_handler::lazy_packs::emit(&mut raw.protocol)?;
+    let mut lazy_pack_files =
+        webui_handler::lazy_packs::emit(&raw.protocol, &mut raw.template_jsons)?;
     let (startup, lazy_only_owners) = if lazy_pack_files.is_empty() {
         (HashSet::new(), std::collections::BTreeSet::new())
     } else {
@@ -242,13 +243,13 @@ fn emit_default_js_client(
                     cloned
                 });
         }
-        crate::emit_js_client(&merged, &client_options)
+        crate::emit_js_client(&merged, &raw.template_jsons, &client_options)
     } else if raw.protocol.build_id.is_empty() {
         let mut with_id = raw.protocol.clone();
         with_id.build_id = raw.protocol.client_build_id()?;
-        crate::emit_js_client(&with_id, &client_options)
+        crate::emit_js_client(&with_id, &raw.template_jsons, &client_options)
     } else {
-        crate::emit_js_client(&raw.protocol, &client_options)
+        crate::emit_js_client(&raw.protocol, &raw.template_jsons, &client_options)
     }
     .map_err(|err| WebUIError::JsClientCodegen(Box::new(err)))?;
     Ok(Some(output))
@@ -283,6 +284,7 @@ impl PreparedBuild {
     pub fn has_non_route_static_hosts(&self) -> bool {
         crate::capabilities::has_non_route_static_hosts(
             &self.raw.protocol,
+            &self.raw.template_jsons,
             self.options.keep_client_templates,
         )
     }
@@ -420,6 +422,7 @@ impl PreparedBuild {
             apply_projection(&mut self.raw, &self.options, &mut self.lazy_pack_files)?;
         let ds_changed = webui_parser::plugin::webui::finalize_descendant_state(
             &mut self.raw.protocol,
+            &mut self.raw.template_jsons,
             &mut self.raw.component_templates,
         )
         .map_err(|source| WebUIError::Parse {
@@ -443,7 +446,8 @@ impl PreparedBuild {
                 .map(|pack| (pack.region, pack.scripts))
                 .collect();
             self.lazy_pack_files = webui_handler::lazy_packs::emit_with_module_chunks(
-                &mut self.raw.protocol,
+                &self.raw.protocol,
+                &mut self.raw.template_jsons,
                 &module_chunks,
             )?;
             for pack in &mut self.lazy_pack_files {
@@ -464,12 +468,6 @@ impl PreparedBuild {
         );
         inherit_fragment_state(&mut self.raw);
         self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
-        if self.options.plugin == Some(Plugin::WebUI) {
-            for comp in self.raw.protocol.components.values_mut() {
-                comp.is_template_host = comp.is_static_template_host();
-                comp.has_client_template = comp.has_webui_template();
-            }
-        }
         self.raw.protocol.assign_build_id()?;
         let js_client_output = if let Some(prepared) = self.js_client_output.take() {
             Some(prepared)
@@ -479,30 +477,21 @@ impl PreparedBuild {
         let mut client_fragment_templates = std::collections::BTreeMap::new();
         if self.options.plugin == Some(Plugin::WebUI) {
             // Sync in-memory build artifacts (`component_templates` / `client_fragment_templates`)
-            // with finalized post-projection metadata (e.g. `ds`, `lc`) before stripping
-            // `template_json` out of `protocol` / `protocol.bin`. Neither field is
-            // serialized into `protocol.bin`.
+            // with finalized post-projection metadata (e.g. `ds`, `lc`) for build-time inspection.
             for artifact in &mut self.raw.component_templates {
-                if let Some(comp) = self.raw.protocol.components.get(&artifact.tag_name) {
-                    if !comp.template_json.is_empty() {
-                        artifact.template_json.clone_from(&comp.template_json);
+                if let Some(json) = self.raw.template_jsons.get(&artifact.tag_name) {
+                    if !json.is_empty() {
+                        artifact.template_json.clone_from(json);
                     }
                 }
             }
-            for (id, frag) in &mut self.raw.protocol.client_fragments {
-                if !frag.template_json.is_empty() {
-                    client_fragment_templates
-                        .insert(id.clone(), std::mem::take(&mut frag.template_json));
+            for id in self.raw.protocol.client_fragments.keys() {
+                if let Some(json) = self.raw.template_jsons.remove(id) {
+                    if !json.is_empty() {
+                        client_fragment_templates.insert(id.clone(), json);
+                    }
                 }
             }
-            // Strip build-time interpreted `template_json` now that AOT client JS
-            // (`js_client_output`) and `is_template_host` / `has_client_template`
-            // flags are finalized. `ClientContent` omits `template_json`, so the
-            // 23-char client `build_id` prefix stays identical to `aot/_shared.client.mjs`.
-            for comp in self.raw.protocol.components.values_mut() {
-                comp.template_json.clear();
-            }
-            self.raw.protocol.assign_build_id()?;
         }
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
         let metafile = if self.options.metafile
@@ -897,12 +886,6 @@ mod tests {
         assert!(
             v2_result.protocol.components["shared-leaf"].has_client_template,
             "v2 manifest declaring shared-leaf must retain compiled WebUI client template flag"
-        );
-        assert!(
-            v2_result.protocol.components["shared-leaf"]
-                .template_json
-                .is_empty(),
-            "dead template_json must be stripped from protocol.bin"
         );
         assert_eq!(
             v2_result.protocol.components["host-shell"].hydration_keys,

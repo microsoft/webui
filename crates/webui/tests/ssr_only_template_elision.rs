@@ -115,13 +115,8 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
         "component inside <route> is client-instantiable"
     );
 
-    // protocol.bin strips dead interpreted template_json; build-time AOT client JS elides hero-header's root h.
-    assert!(
-        built.protocol.components["hero-header"]
-            .template_json
-            .is_empty(),
-        "protocol.bin must strip dead template_json"
-    );
+    // Build-time AOT client JS elides hero-header's root h while protocol.bin
+    // retains only the boolean `has_client_template` flag (template_json is removed from webui.proto).
     assert!(built.protocol.components["hero-header"].has_client_template);
     let hero_client = built
         .js_client_output
@@ -277,14 +272,8 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
     // Styleless inert static scriptless host + SSR-only <live-counter> island need only FEATURE_HYDRATE.
     assert_eq!(built.runtime_features, webui::FEATURE_HYDRATE);
 
-    // protocol.bin strips dead template_json while preserving inert_ssr_only classification.
+    // protocol.bin preserves inert_ssr_only classification without any template_json field.
     assert!(built.protocol.components["static-banner"].inert_ssr_only);
-    assert!(
-        built.protocol.components["static-banner"]
-            .template_json
-            .is_empty(),
-        "protocol.bin must strip dead template_json for static-banner"
-    );
 
     // Initial buffered SSR HTML keeps semantic <static-banner>, omits it from
     // #webui-data.templates completely, and keeps live-counter.

@@ -12,20 +12,28 @@ use std::collections::HashMap;
 use webui::{emit_js_client, JsClientOptions, WebUIProtocol};
 use webui_protocol::ComponentData;
 
-fn protocol_with_template_json(tag: &str, template_json: String) -> WebUIProtocol {
+fn protocol_with_template_json(
+    tag: &str,
+    template_json: String,
+) -> (WebUIProtocol, HashMap<String, String>) {
     let mut components = HashMap::new();
     components.insert(
         tag.to_owned(),
         ComponentData {
-            template_json,
+            has_client_template: !template_json.is_empty(),
             ..Default::default()
         },
     );
-    WebUIProtocol {
-        components,
-        build_id: "sha256:proptest".to_owned(),
-        ..Default::default()
-    }
+    let mut template_jsons = HashMap::new();
+    template_jsons.insert(tag.to_owned(), template_json);
+    (
+        WebUIProtocol {
+            components,
+            build_id: "sha256:proptest".to_owned(),
+            ..Default::default()
+        },
+        template_jsons,
+    )
 }
 
 #[test]
@@ -59,8 +67,8 @@ fn malformed_metadata_fuzz_seeds_never_panic() {
 
     let opts = JsClientOptions::default();
     for seed in seeds {
-        let proto = protocol_with_template_json("fuzz-box", seed.to_owned());
-        let _ = emit_js_client(&proto, &opts);
+        let (proto, jsons) = protocol_with_template_json("fuzz-box", seed.to_owned());
+        let _ = emit_js_client(&proto, &jsons, &opts);
     }
 }
 
@@ -80,8 +88,8 @@ proptest! {
             "h": html,
             "l": layout,
         }).to_string();
-        let proto = protocol_with_template_json("prop-box", json);
-        if let Ok(output) = emit_js_client(&proto, &JsClientOptions::default()) {
+        let (proto, jsons) = protocol_with_template_json("prop-box", json);
+        if let Ok(output) = emit_js_client(&proto, &jsons, &JsClientOptions::default()) {
             for file in &output.files {
                 prop_assert!(!file.content.contains("eval("));
                 prop_assert!(!file.content.contains("new Function"));
@@ -104,8 +112,8 @@ proptest! {
             "p": ["x"],
             "dp": { "x": [direct_slot] },
         }).to_string();
-        let proto_direct = protocol_with_template_json("dp-box", json_direct);
-        prop_assert!(emit_js_client(&proto_direct, &JsClientOptions::default()).is_err());
+        let (proto_direct, jsons_direct) = protocol_with_template_json("dp-box", json_direct);
+        prop_assert!(emit_js_client(&proto_direct, &jsons_direct, &JsClientOptions::default()).is_err());
 
         let json_neg = serde_json::json!({
             "v": 8,
@@ -113,7 +121,7 @@ proptest! {
             "l": [3, 1],
             "dp": { "x": [neg_slot] },
         }).to_string();
-        let proto_neg = protocol_with_template_json("dp-box", json_neg);
-        prop_assert!(emit_js_client(&proto_neg, &JsClientOptions::default()).is_err());
+        let (proto_neg, jsons_neg) = protocol_with_template_json("dp-box", json_neg);
+        prop_assert!(emit_js_client(&proto_neg, &jsons_neg, &JsClientOptions::default()).is_err());
     }
 }

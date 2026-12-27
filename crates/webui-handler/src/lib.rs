@@ -12753,7 +12753,7 @@ mod tests {
             .entry("my-card".to_string())
             .or_default();
         comp.css_href = "my-card.css".to_string();
-        comp.template_json = r#"{"h":"<div>card</div>"}"#.to_string();
+        comp.has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
 
         let state = test_json!({});
@@ -12832,7 +12832,7 @@ mod tests {
         for tag in ["comp-a", "comp-b", "comp-c"] {
             let comp = protocol.components.entry(tag.to_string()).or_default();
             comp.css_href = format!("{tag}.css");
-            comp.template_json = format!(r#"{{"h":"<div>{tag}</div>"}}"#);
+            comp.has_client_template = true;
         }
         protocol.populate_style_closures(&["index.html"]);
 
@@ -12905,7 +12905,7 @@ mod tests {
             .entry("my-card".to_string())
             .or_default();
         component.css_href = "my-card.css".to_string();
-        component.template_json = r#"{"h":"<div>card</div>"}"#.to_string();
+        component.has_client_template = true;
         component.uses_shadow_dom = true;
         protocol.populate_style_closures(&["index.html"]);
 
@@ -13110,7 +13110,7 @@ mod tests {
         for tag in ["app-shell", "dashboard-page", "detail-page"] {
             let component = protocol.components.entry(tag.to_string()).or_default();
             component.css_href = format!("/{tag}.css");
-            component.template_json = r#"{"h":""}"#.to_string();
+            component.has_client_template = true;
         }
         protocol.populate_style_closures(&["index.html"]);
 
@@ -13265,7 +13265,7 @@ mod tests {
         for tag in ["app-shell", "dashboard-page"] {
             let component = protocol.components.entry(tag.to_string()).or_default();
             component.css_href = format!("{tag}.css");
-            component.template_json = r#"{"h":""}"#.to_string();
+            component.has_client_template = true;
         }
         protocol.asset_base = "/static/b7/".to_string();
         protocol.populate_style_closures(&["index.html"]);
@@ -13742,7 +13742,7 @@ mod tests {
         for tag in ["app-shell", "dashboard-page", "detail-page", "shared-card"] {
             let component = protocol.components.entry(tag.to_string()).or_default();
             component.css = format!(".{tag}{{display:block}}");
-            component.template_json = r#"{"h":""}"#.to_string();
+            component.has_client_template = true;
         }
         protocol
             .components
@@ -14185,14 +14185,14 @@ mod tests {
             .entry("z-widget".to_string())
             .or_default();
         z.css_href = "z-widget.css".to_string();
-        z.template_json = r#"{"h":"<div>z</div>"}"#.to_string();
+        z.has_client_template = true;
 
         let a = protocol
             .components
             .entry("a-widget".to_string())
             .or_default();
         a.css_href = "a-widget.css".to_string();
-        a.template_json = r#"{"h":"<div>a</div>"}"#.to_string();
+        a.has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
 
         let state = test_json!({});
@@ -14372,7 +14372,7 @@ mod tests {
             .entry("dash-page".to_string())
             .or_default();
         comp.css = "h1{font-size:2rem}".to_string();
-        comp.template_json = r#"{"h":"<h1>Dashboard</h1>"}"#.to_string();
+        comp.has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
         let state = test_json!({});
         let mut writer = TestWriter::new();
@@ -14466,7 +14466,7 @@ mod tests {
             .components
             .entry("no-css".to_string())
             .or_default()
-            .template_json = r#"{"h":"<p>plain</p>"}"#.to_string();
+            .has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
 
         let state = test_json!({});
@@ -14564,7 +14564,7 @@ mod tests {
         protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
         for name in ["app-shell", "cart-panel", "product-card"] {
             let comp = protocol.components.entry(name.to_string()).or_default();
-            comp.template_json = format!(r#"{{"h":"<div class=\"{name}\"></div>"}}"#);
+            comp.has_client_template = true;
             comp.css = format!(".{name}{{display:block}}");
             if name == "cart-panel" {
                 comp.hydration_mode = StateProjectionMode::Keys as i32;
@@ -14814,7 +14814,7 @@ mod tests {
             .entry("dash-page".to_string())
             .or_default();
         comp.css = "h1{font-size:2rem}".to_string();
-        comp.template_json = r#"{"h":"<h1>Dashboard</h1>"}"#.to_string();
+        comp.has_client_template = true;
         protocol.populate_style_closures(&["index.html"]);
         let state = test_json!({});
         let mut writer = TestWriter::new();
@@ -14888,7 +14888,7 @@ mod tests {
         protocol.set_css_strategy(webui_protocol::CssStrategy::Module);
         for name in ["app-shell", "product-card"] {
             let comp = protocol.components.entry(name.to_string()).or_default();
-            comp.template_json = format!(r#"{{"h":"<div class=\"{name}\"></div>"}}"#);
+            comp.has_client_template = true;
             comp.css = format!(".{name}{{display:block}}");
         }
         protocol.populate_style_closures(&["index.html"]);
@@ -15271,7 +15271,8 @@ mod tests {
         protocol.components.insert(
             "items-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Items</p>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 navigation_mode: Some(StateProjectionMode::Keys as i32),
                 navigation_keys: vec!["items".into()],
                 ..Default::default()
@@ -15517,7 +15518,7 @@ mod tests {
         protocol.components.insert(
             "home-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: "{}".to_string(),
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["homeTitle".to_string()],
                 ..Default::default()
@@ -15526,7 +15527,7 @@ mod tests {
         protocol.components.insert(
             "admin-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: "{}".to_string(),
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["adminToken".to_string()],
                 ..Default::default()
@@ -17299,7 +17300,8 @@ mod tests {
         document.components.insert(
             "my-counter".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<button>Count</button>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["count".to_string()],
                 ..Default::default()
@@ -18135,7 +18137,8 @@ mod tests {
         document.components.insert(
             "comp-a".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<i>A</i>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["a_count".to_string()],
                 ..Default::default()
@@ -18144,7 +18147,8 @@ mod tests {
         document.components.insert(
             "comp-b".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<i>B</i>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["b_count".to_string()],
                 ..Default::default()
@@ -18643,7 +18647,8 @@ mod tests {
             document.components.insert(
                 name.to_string(),
                 webui_protocol::ComponentData {
-                    template_json: format!(r#"{{"h":"<{name}></{name}>","th":1}}"#),
+                    is_template_host: true,
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
@@ -18764,7 +18769,8 @@ mod tests {
             document.components.insert(
                 name.to_string(),
                 webui_protocol::ComponentData {
-                    template_json: format!(r#"{{"h":"<{name}></{name}>","th":1}}"#),
+                    is_template_host: true,
+                    has_client_template: true,
                     hydration_mode: StateProjectionMode::Keys as i32,
                     hydration_keys: keys.into_iter().map(str::to_string).collect(),
                     css_href: format!("/{name}.css"),
@@ -19059,7 +19065,8 @@ mod tests {
         document.components.insert(
             "comp-a".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<div></div>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["show_hidden".to_string()],
                 ..Default::default()
@@ -19068,7 +19075,8 @@ mod tests {
         document.components.insert(
             "comp-hidden".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>hidden</p>","th":1}"#.to_string(),
+                is_template_host: true,
+                has_client_template: true,
                 css: ".hidden{display:block}".to_string(),
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys: vec!["hidden_count".to_string()],

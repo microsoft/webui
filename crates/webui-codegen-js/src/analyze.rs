@@ -296,7 +296,7 @@ impl<'a> AnalyzedProtocol<'a> {
             .protocol
             .components
             .values()
-            .map(|c| c.css.len() + c.template_json.len() + c.template.len() + 64)
+            .map(|c| c.css.len() + c.template.len() + 64)
             .sum();
         frag_bytes + comp_bytes
     }
@@ -319,24 +319,6 @@ impl<'a> AnalyzedProtocol<'a> {
 fn validate_protocol(protocol: &WebUIProtocol) -> Result<(), CodegenError> {
     protocol.validate()?;
     validate_supported_features(protocol)?;
-    for (tag, component) in &protocol.components {
-        if !component.template_json.is_empty() {
-            serde_json::from_str::<serde_json::Value>(&component.template_json).map_err(|err| {
-                CodegenError::InvalidProtocol(format!(
-                    "failed to parse template metadata for {tag}: {err}"
-                ))
-            })?;
-        }
-    }
-    for (id, fragment) in &protocol.client_fragments {
-        if !fragment.template_json.is_empty() {
-            serde_json::from_str::<serde_json::Value>(&fragment.template_json).map_err(|err| {
-                CodegenError::InvalidProtocol(format!(
-                    "failed to parse template metadata for {id}: {err}"
-                ))
-            })?;
-        }
-    }
 
     if protocol.style_closures.is_empty() {
         let requires_closures = protocol.components.iter().any(|(tag, component)| {

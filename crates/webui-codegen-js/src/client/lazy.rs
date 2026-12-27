@@ -23,6 +23,7 @@ pub(crate) struct LazyEmitCtx<'a> {
     pub(crate) style_units: &'a BTreeMap<String, StyleUnitInfo>,
     pub(crate) comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
     pub(crate) lazy_scripts: &'a BTreeMap<String, Vec<(String, String)>>,
+    pub(crate) template_jsons: &'a HashMap<String, String>,
     pub(crate) runtime_spec: &'a str,
 }
 
@@ -267,7 +268,7 @@ pub(crate) fn emit_lazy_files(
     let ordered: BTreeMap<&str, &ClientFragmentData> = protocol
         .client_fragments
         .iter()
-        .filter(|(_, frag)| !frag.template_json.is_empty())
+        .filter(|(id, _)| ctx.template_jsons.get(*id).is_some_and(|j| !j.is_empty()))
         .map(|(id, frag)| (id.as_str(), frag))
         .collect();
     if ordered.is_empty() {
@@ -279,9 +280,9 @@ pub(crate) fn emit_lazy_files(
     }
 
     let mut trigger_map: HashMap<String, LazyTriggerInfo> = HashMap::new();
-    for (tag, comp) in &protocol.components {
-        if !comp.template_json.is_empty() {
-            if let Ok(meta) = parse_meta::parse_component_meta(tag, &comp.template_json) {
+    for tag in protocol.components.keys() {
+        if let Some(json) = ctx.template_jsons.get(tag).filter(|j| !j.is_empty()) {
+            if let Ok(meta) = parse_meta::parse_component_meta(tag, json) {
                 collect_cond_triggers(&meta, &mut trigger_map);
             }
         }
@@ -315,7 +316,8 @@ pub(crate) fn emit_lazy_files(
     let mut entry_meta_records: Vec<(&str, String, Vec<String>)> = Vec::new();
 
     for (&region_id, &frag) in &ordered {
-        let meta = parse_meta::parse_component_meta(region_id, &frag.template_json)?;
+        let frag_json = ctx.template_jsons.get(region_id).map_or("", String::as_str);
+        let meta = parse_meta::parse_component_meta(region_id, frag_json)?;
         collect_cond_triggers(&meta, &mut trigger_map);
         let (owner_refs, eager_ext_ids) = collect_fragment_block_refs(&meta, &ordered);
         let owner_tag = meta.owner.as_deref().unwrap_or(frag.owner.as_str());

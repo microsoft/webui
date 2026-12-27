@@ -167,29 +167,6 @@ pub struct JsSsrOutput {
     pub declaration: String,
 }
 
-/// Options for standalone split AOT JavaScript ESM client emission from `protocol.bin`.
-#[derive(Default)]
-#[napi(object)]
-pub struct JsClientOptions {
-    /// Entry HTML fragment name used to partition startup vs. per-route modules
-    /// (defaults to `"index.html"`).
-    pub entry: Option<String>,
-    /// ESM import specifier for the thin AOT client runtime
-    /// (defaults to `"@microsoft/webui-framework/aot-runtime.js"`).
-    pub runtime_specifier: Option<String>,
-}
-
-/// Split AOT JavaScript ESM client module graph emitted from `protocol.bin`.
-#[napi(object)]
-pub struct JsClientOutput {
-    /// Relative path of the startup entry module (`"aot/entry.client.mjs"`).
-    pub entry: String,
-    /// Optional relative path of the dynamic route-loader module (`"aot/routes.client.mjs"`).
-    pub routes_entry: Option<String>,
-    /// All emitted `.client.mjs` and `.client.d.mts` files as alternating `[path, content, ...]`.
-    pub files: Vec<String>,
-}
-
 /// One lazy-region template pack and its cost report.
 #[napi(object)]
 pub struct JsLazyPackFile {

@@ -75,7 +75,6 @@ extern crate self as webui;
 pub use style_bundle::{CssBundleTier, CssManifest, CssManifestChunk};
 pub use webui_codegen_js::{
     emit as emit_js_ssr, emit_client as emit_js_client,
-    emit_client_from_protobuf as emit_js_client_from_protobuf,
     emit_declaration as emit_js_ssr_declaration, emit_from_protobuf as emit_js_ssr_from_protobuf,
     CodegenError, JsClientFile, JsClientOptions, JsClientOutput, JsSsrOptions, JsSsrPlugin,
     AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
@@ -765,6 +764,10 @@ pub(crate) struct PreparedComponentSource {
 /// Internal intermediate build output before stats are computed.
 struct RawBuildOutput {
     protocol: WebUIProtocol,
+    /// Build-time compiled template metadata JSON keyed by component tag and
+    /// lazy fragment ID. Kept in memory for AOT JS client codegen, lazy-pack
+    /// emission, and build-time inspection; never serialized into `protocol.bin`.
+    template_jsons: std::collections::HashMap<String, String>,
     /// Unpruned protocol snapshot retained only when `--emit-component-assets`
     /// roots are configured so AOT client codegen emits `aot/components/<tag>.client.mjs`
     /// for asset-only roots with the main protocol's `buildId` while keeping
@@ -1401,16 +1404,23 @@ fn build_protocol_inner_with_sources(
         )?;
     }
 
-    // Store compiled client templates in the protocol so any host server can
-    // query them. Scriptless templates retain navigation metadata but contribute
-    // no initial hydration state.
+    // Store compiled client template flags in the protocol and keep the
+    // build-time template metadata JSON in memory for AOT JS client codegen
+    // and build-time analysis. Scriptless templates retain navigation metadata
+    // but contribute no initial hydration state.
+    let mut template_jsons: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(component_templates.len());
     for artifact in &component_templates {
         let component = protocol
             .components
             .entry(artifact.tag_name.clone())
             .or_default();
         component.template = artifact.template.clone();
-        component.template_json = artifact.template_json.clone();
+        component.is_template_host = artifact.template_json.contains(r#""th":1"#);
+        component.has_client_template = !artifact.template_json.is_empty();
+        if !artifact.template_json.is_empty() {
+            template_jsons.insert(artifact.tag_name.clone(), artifact.template_json.clone());
+        }
         let (hydration_mode, hydration_keys) = encode_state_surface(&artifact.hydration);
         component.hydration_mode = hydration_mode;
         component.hydration_keys = hydration_keys;
@@ -1421,11 +1431,15 @@ fn build_protocol_inner_with_sources(
             protocol
                 .client_fragments
                 .insert(fragment.id.clone(), fragment.data.clone());
+            if !fragment.template_json.is_empty() {
+                template_jsons.insert(fragment.id.clone(), fragment.template_json.clone());
+            }
         }
     }
 
     let (mut component_asset_graph, asset_metafile) = component_assets::render_graph(
         &protocol,
+        &template_jsons,
         &options.entry,
         &options.component_asset_roots,
         options.metafile,
@@ -1437,6 +1451,7 @@ fn build_protocol_inner_with_sources(
     // their root `h` and asset-only `<for>`/raw/Shadow CSS features stay enabled.
     let ssr_only_tags = webui_parser::compute_ssr_only_html_components(
         &protocol,
+        &template_jsons,
         &options.entry,
         &options.component_asset_roots,
         options.keep_client_templates,
@@ -1456,6 +1471,7 @@ fn build_protocol_inner_with_sources(
         let style_closure_empty = style_closures.get(tag).is_none_or(|closure| {
             closure.component_tags.is_empty() && closure.style_chunks.is_empty()
         });
+        let template_json = template_jsons.get(tag).map_or("", String::as_str);
         component.inert_ssr_only = !has_streaming
             && component.ssr_only_html
             && !scripted_tags.contains(tag.as_str())
@@ -1465,7 +1481,7 @@ fn build_protocol_inner_with_sources(
             && style_closure_empty
             && component.hydration_mode == webui_protocol::StateProjectionMode::None as i32
             && component.navigation_mode == Some(webui_protocol::StateProjectionMode::None as i32)
-            && runtime_features::is_inert_static_scriptless_json(&component.template_json);
+            && runtime_features::is_inert_static_scriptless_json(template_json);
     }
     let mut derived_runtime_features = runtime_features::derive_runtime_features_for_entry(
         &protocol,
@@ -1479,6 +1495,7 @@ fn build_protocol_inner_with_sources(
 
     let required_capabilities = capabilities::derive_required_capabilities_with_client_owned(
         &protocol,
+        &template_jsons,
         options.keep_client_templates,
         extra_client_owned,
     );
@@ -1510,6 +1527,7 @@ fn build_protocol_inner_with_sources(
 
     Ok(RawBuildOutput {
         protocol,
+        template_jsons,
         unpruned_asset_protocol,
         css_files,
         css_manifest,
@@ -2657,7 +2675,7 @@ mod tests {
         assert!(component.hydration_keys.is_empty());
         assert_eq!(component.navigation_keys, ["name", "serverTitle"]);
         assert!(component.is_template_host);
-        assert!(component.template_json.is_empty());
+        assert!(component.has_client_template);
 
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let state = serde_json::json!({ "name": "Server rendered" });
@@ -6115,7 +6133,9 @@ mod tests {
         let result = build(options).unwrap();
 
         let filename = &result.css_files[0].0;
-        let template = &result.protocol.components["my-card"].template_json;
+        let template = result
+            .component_template_json("my-card")
+            .expect("build-time template artifact");
         assert_eq!(
             result.protocol.component_style_resource("my-card"),
             Some(filename.as_str())
@@ -6816,7 +6836,7 @@ mod tests {
         assert!(component.hydration_keys.is_empty());
         assert_eq!(component.navigation_keys, ["title"]);
         assert!(component.is_template_host);
-        assert!(component.template_json.is_empty());
+        assert!(component.has_client_template);
     }
 
     #[test]

@@ -92,29 +92,25 @@ pub type StyleChunk = proto::StyleChunk;
 pub struct ClientTemplatePayload<'a> {
     /// Canonical resource identity.
     pub id: &'a str,
-    /// JSON-safe metadata, when still present in the protocol (empty once stripped for AOT).
-    pub metadata: &'a str,
     /// Non-WebUI template markup for legacy plugin payloads.
     pub legacy_html: &'a str,
-    /// Whether this resource is a compiled WebUI template (preserved after `template_json` stripping).
+    /// Whether this resource is a compiled WebUI AOT template.
     pub has_webui_template: bool,
     /// Whether this component is a scriptless static template host (`"th":1`).
     pub is_template_host: bool,
 }
 
 impl ComponentData {
-    /// Whether this component is a scriptless static template host (`is_template_host`
-    /// or legacy `"th":1` marker inside `template_json`).
+    /// Whether this component is a scriptless static template host (`"th":1`).
     #[must_use]
     pub fn is_static_template_host(&self) -> bool {
-        self.is_template_host || self.template_json.contains(r#""th":1"#)
+        self.is_template_host
     }
 
-    /// Whether this component has a compiled WebUI client template (`has_client_template`
-    /// or non-empty `template_json`).
+    /// Whether this component has a compiled WebUI AOT client template.
     #[must_use]
     pub fn has_webui_template(&self) -> bool {
-        self.has_client_template || !self.template_json.is_empty()
+        self.has_client_template
     }
 }
 
@@ -692,19 +688,17 @@ impl WebUiProtocol {
         if let Some((name, data)) = self.components.get_key_value(id) {
             return Some(ClientTemplatePayload {
                 id: name,
-                metadata: &data.template_json,
                 legacy_html: &data.template,
-                has_webui_template: data.has_webui_template(),
-                is_template_host: data.is_static_template_host(),
+                has_webui_template: data.has_client_template,
+                is_template_host: data.is_template_host,
             });
         }
         self.client_fragments
             .get_key_value(id)
-            .map(|(name, data)| ClientTemplatePayload {
+            .map(|(name, _)| ClientTemplatePayload {
                 id: name,
-                metadata: &data.template_json,
                 legacy_html: "",
-                has_webui_template: !data.template_json.is_empty(),
+                has_webui_template: true,
                 is_template_host: false,
             })
     }
@@ -1651,12 +1645,11 @@ mod tests {
             "owner::lazy:body".into(),
             ClientFragmentData {
                 owner: "owner".into(),
-                template_json: r#"{"h":"<p>Body</p>"}"#.into(),
                 ..Default::default()
             },
         );
         let payload = protocol.client_template("owner::lazy:body").unwrap();
-        assert_eq!(payload.metadata, r#"{"h":"<p>Body</p>"}"#);
+        assert!(payload.has_webui_template);
         assert!(payload.legacy_html.is_empty());
         assert!(protocol.components.is_empty());
     }

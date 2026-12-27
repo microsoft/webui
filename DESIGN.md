@@ -58,24 +58,26 @@ The **compiler** (`webui`, `webui-discovery`, `webui-parser`,
 artifact. The **handler** (`webui-handler`, `webui-state`,
 `webui-expressions`) owns request-scoped evaluation and output; it does not
 know how to find source files. The **AOT JS emitter** (`webui-codegen-js`)
-compiles the finalized `protocol.bin` IR at build time into two targets:
+compiles build-time compiler IR into two targets:
 
 - **Default AOT client module graph (`--plugin webui`):** emitted automatically
   by `webui build`, `webui app build`, `webui-press`, and `@microsoft/webui`
-  `build()` / `prepareBuild()` as split, zero-`eval`, strict CSP and Trusted
+  `build()` / `prepareBuild()` from the in-memory build-time template IR (never
+  serialized into `protocol.bin`) as split, zero-`eval`, strict CSP and Trusted
   Types compliant ES modules (`aot/entry.client.mjs`, per-component
   `aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
-  per-lazy-region `aot/lazy/<slug>.client.mjs` + `aot/lazy.client.mjs`, and
-  per-route `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`, each with
-  `.d.mts`). Paired with the `@microsoft/webui-framework` root runtime
-  (`@microsoft/webui-framework`, `./runtime.js`, `./aot-runtime.js`,
-  `./static-hosts.js`, `./form.js`, `./virtual.js`), it compiles mount, SSR
-  hydration adoption, and reactive updates into monomorphic JavaScript while
-  letting bundlers deliver only the entry/route/lazy components and styles
-  actually used.
+  per-lazy-region `aot/lazy/<slug>.client.mjs` registered by its owning
+  component module, and per-route `aot/routes/<slug>.client.mjs` +
+  `aot/routes.client.mjs`, each with `.d.mts`). Paired with the
+  `@microsoft/webui-framework` root runtime (`@microsoft/webui-framework`,
+  `./runtime.js`, `./aot-runtime.js`, `./static-hosts.js`, `./form.js`,
+  `./virtual.js`), it compiles mount, SSR hydration adoption, and reactive
+  updates into monomorphic JavaScript while letting bundlers deliver only the
+  entry/route/lazy components and styles actually used.
 - **Optional AOT JS SSR module (`--emit-js-ssr`):** a self-contained,
-  zero-`eval` ESM SSR renderer (`*.ssr.mjs` + `*.ssr.d.mts`) for JavaScript and
-  edge hosts without requiring a native runtime addon.
+  zero-`eval` ESM SSR renderer (`*.ssr.mjs` + `*.ssr.d.mts`) compiled from
+  `protocol.bin` for JavaScript and edge hosts without requiring a native
+  runtime addon.
 
 Both targets preserve the protocol's build identity, CSS/style closures, and
 hydration/Trusted Types contracts while remaining build-time targets outside
@@ -117,7 +119,7 @@ registers style definitions and compiled client modules, reports readiness and
 release, and owns its live views. Delivery does not import the WebUI element
 renderer or turn a template section into a component. Lazy regions do not use
 delivery at all: they compile into bundler-split ES modules
-(`aot/lazy/*.client.mjs`) loaded on demand through `aot/lazy.client.mjs`.
+(`aot/lazy/*.client.mjs`) loaded on demand through per-owner dynamic loaders.
 
 ## Compilation and artifact ownership
 
@@ -162,18 +164,19 @@ deliverable client sections; private sub-blocks travel together, while
 genuinely shared blocks remain reusable.
 
 At build time each lazy region compiles into a bundler-split ES module
-(`aot/lazy/<slug>.client.mjs`) indexed by `aot/lazy.client.mjs`: its compiled
-client code, its exclusive component/style closure minus what the owner already
-guarantees, and static or dynamic imports of the component modules it
-introduces. Shared blocks and components used across sibling lazy regions are
-shared through ordinary ES module imports so the application bundler splits,
-deduplicates, fingerprints, and serves them once. Nested regions compile into
-separate lazy modules. `aot/entry.client.mjs` registers the lazy module loaders
-with the client runtime; registration starts no imports, and bare lazy
-activates only when its condition holds (with explicit per-declaration triggers
-and prefetching available separately). Independently built documents have
-independent graphs. WebUI never fetches JSON template packs or evaluates
-application JavaScript strings at runtime.
+(`aot/lazy/<slug>.client.mjs`) registered directly by its owning component
+module (`aot/components/<owner>.client.mjs`): its compiled client code, its
+exclusive component/style closure minus what the owner already guarantees, and
+static or dynamic imports of the component modules it introduces. Shared blocks
+and components used across sibling lazy regions are shared through ordinary ES
+module imports so the application bundler splits, deduplicates, fingerprints,
+and serves them once. Nested regions compile into separate lazy modules. Each
+owner module registers its own lazy module loaders with the client runtime
+without adding an app-wide lazy index to `aot/entry.client.mjs`; registration
+starts no imports, and bare lazy activates only when its condition holds (with
+explicit per-declaration triggers and prefetching available separately).
+Independently built documents have independent graphs. WebUI never fetches JSON
+template packs or evaluates application JavaScript strings at runtime.
 
 Component templates may share named loop bodies without expanding them at each
 callsite. Structural recursion through component templates is invalid; finite

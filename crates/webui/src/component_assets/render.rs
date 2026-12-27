@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 use rayon::prelude::*;
+use std::collections::HashMap;
 use std::fmt::Write;
 use webui_protocol::WebUIProtocol;
 
@@ -22,10 +23,11 @@ pub(super) struct RenderedGraph {
 
 pub(super) fn render_component_asset_graph(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     plan: &AssetGraphPlan,
     emit_metafile: bool,
 ) -> Result<RenderedGraph, WebUIError> {
-    let payloads = render_component_payloads(protocol, plan)?;
+    let payloads = render_component_payloads(protocol, template_jsons, plan)?;
     let render_options = AssetRenderOptions {
         emit_metafile,
         protocol,

@@ -150,16 +150,14 @@ fn registered_stylesheets(pack: &LazyPackFile) -> Vec<String> {
 
 fn templates(result: &BuildResult) -> impl Iterator<Item = &str> {
     result
-        .protocol
-        .components
-        .values()
+        .component_templates
+        .iter()
         .map(|component| component.template_json.as_str())
         .chain(
             result
-                .protocol
-                .client_fragments
+                .client_fragment_templates
                 .values()
-                .map(|fragment| fragment.template_json.as_str()),
+                .map(String::as_str),
         )
 }
 

@@ -10,7 +10,6 @@ import { pathToFileURL } from 'node:url';
 import { build as bundle } from 'esbuild';
 import {
   build,
-  emitJsClient,
   prepareBuild,
   verifyRuntimeCapabilities,
 } from '@microsoft/webui/build.js';
@@ -33,7 +32,7 @@ async function bundleAotMetafile(entrySource: string) {
   return output.metafile!;
 }
 
-test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsClient }) emit byte-identical outputs and honor runtimeSpecifier', () => {
+test('build() and prepareBuild().finish() emit byte-identical AOT client outputs and honor runtimeSpecifier', () => {
   const dir = mkdtempSync(join(tmpdir(), 'webui-emit-js-client-'));
   try {
     writeFileSync(
@@ -74,18 +73,6 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
     assert.ok(built.jsClientFiles!['aot/entry.client.mjs']?.includes('./components/item-card.client.mjs'));
     assert.ok(built.jsClientFiles!['aot/styles/item-card.client.mjs']?.includes('kind:"link"'));
 
-    // Finalized protocol.bin strips dead interpreted template_json, so standalone emitJsClient()
-    // rejects stripped protocol.bin cleanly (including subarray & SharedArrayBuffer views).
-    const padded = new Uint8Array(built.protocol.length + 8);
-    padded.set(built.protocol, 4);
-    const subView = padded.subarray(4, 4 + built.protocol.length);
-    assert.throws(() => emitJsClient(subView), /template_json.*stripped/i);
-
-    const sab = new SharedArrayBuffer(built.protocol.length);
-    const sabView = new Uint8Array(sab);
-    sabView.set(built.protocol);
-    assert.throws(() => emitJsClient(sabView), /template_json.*stripped/i);
-
     // Custom runtimeSpecifier flows into both component code and .d.mts across build and finish.
     const customSpec = './vendor/webui-aot-runtime.js';
     const customBuilt = build({
@@ -112,10 +99,6 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
     const finished = prepared.finish();
     assert.equal(finished.jsClientEntry, customBuilt.jsClientEntry);
     assert.deepEqual(finished.jsClientFiles, customBuilt.jsClientFiles);
-
-    // Invalid protocol bytes / non-buffer input fail explicitly.
-    assert.throws(() => emitJsClient('not-a-buffer' as unknown as Uint8Array));
-    assert.throws(() => emitJsClient(new Uint8Array([0xff, 0xff, 0xff])));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

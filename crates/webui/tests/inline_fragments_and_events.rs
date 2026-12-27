@@ -165,9 +165,7 @@ fn hostless_w_inline_fragment_projects_slots_isolates_scope_and_merges_attrs() {
 
     // Zero standalone fragment or template metadata for `<ui-button>`!
     assert!(!built.protocol.fragments.contains_key("ui-button"));
-    assert!(built.protocol.components["ui-button"]
-        .template_json
-        .is_empty());
+    assert!(!built.protocol.components["ui-button"].has_client_template);
     // Paired `.css` preserved in Document style closure!
     assert_eq!(
         built.protocol.style_closure("index.html").unwrap(),
@@ -2091,8 +2089,8 @@ fn round4_regressions_mixed_braces_inline_style_missing_preds_events_and_split_d
         }])
         .unwrap();
     assert_eq!(
-        no_col_built.protocol.components["known-comp"].template_json,
-        with_col_built.protocol.components["known-comp"].template_json
+        no_col_built.component_template_json("known-comp"),
+        with_col_built.component_template_json("known-comp")
     );
     assert_eq!(
         no_col_built.protocol.components["known-comp"].hydration_keys,
@@ -2407,7 +2405,9 @@ fn inline_fragment_const_false_dce_indeterminate_and_dynamic_type_value() {
     );
 
     // Scriptless caller's metadata has zero `[7,0,false]` and zero `:indeterminate`.
-    let toolbar_meta = &built.protocol.components["my-toolbar"].template_json;
+    let toolbar_meta = built
+        .component_template_json("my-toolbar")
+        .expect("build-time template artifact");
     assert!(
         !toolbar_meta.contains("[7,0,false]") && !toolbar_meta.contains("indeterminate"),
         "scriptless caller omitting indeterminate must not emit dead bindings: {toolbar_meta}"

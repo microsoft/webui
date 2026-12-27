@@ -493,7 +493,7 @@ Hydration assumes SSR DOM, marker comments, and compiled metadata come from the 
 
 ## Compiled client modules & SSR bootstrap (`#webui-data`)
 
-For `--plugin webui`, the parser emits compact build-time component IR (`TemplateMeta` v8) inside `protocol.bin`, and `webui-codegen-js` compiles that IR at build time into split, zero-`eval` ES modules under `aot/` (`aot/entry.client.mjs`, `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`, `aot/routes/*.client.mjs`, `aot/lazy/*.client.mjs`).
+For `--plugin webui`, the parser emits compact in-memory build-time component IR (`TemplateMeta` v8), and `webui-codegen-js` compiles that IR at build time into split, zero-`eval` ES modules under `aot/` (`aot/entry.client.mjs`, `aot/components/<tag>.client.mjs`, `aot/styles/<id>.client.mjs`, `aot/routes/*.client.mjs`, `aot/lazy/*.client.mjs`). Neither `template_json` nor `Fragment::Plugin(WebUIElementData)` is serialized into `protocol.bin` (`ComponentData` tag `4` and `ClientFragmentData` tag `3` are removed and reserved in `webui.proto`); `protocol.bin` retains only the compact boolean flags (`is_template_host` and `has_client_template`) required by SSR, partial navigation, and streaming handlers.
 
 SSR does **not** embed interpreted `"templates"` JSON or template `"inventory"` bitstrings in `<script type="application/json" id="webui-data">`, partial navigation responses, or streaming checkpoints (`<script data-webui-boundary>`). Instead, `#webui-data` carries only the request-time bootstrap payload:
 
@@ -1109,20 +1109,23 @@ Build-time AOT client JS codegen is the default and sole client output for
 `<for>` (including virtualized `<for>`) blocks into a split, zero-`eval`, strict
 CSP and Trusted Types compliant ES module graph (`aot/entry.client.mjs`,
 per-component `aot/components/<tag>.client.mjs`, per-style
-`aot/styles/<id>.client.mjs`, per-lazy-region `aot/lazy/<slug>.client.mjs` +
-`aot/lazy.client.mjs`, and per-route `aot/routes/<slug>.client.mjs` +
-`aot/routes.client.mjs`, each with `.d.mts`). Each component module imports
-only its own helpers from `@microsoft/webui-framework/aot-runtime.js` and its
-CSS style closure, and `aot/entry.client.mjs` imports only entry-reachable
-components so bundlers deliver only the functions and styles actually used on
-each route (with `WebUIRouter`'s `aotRoutes` option loading per-route chunks on
-initial startup and soft navigation). The AOT runtime preserves SSR marker
-adoption, Trusted Types template policy (`'webui'` by default or configured via
-`startRuntime({ trustedTypes: trustedTypesPolicy(...) })`), `w-hydrate` /
-`w-render` deferred hydration, progressive streaming `<boundary>` activation,
-form-control preservation, CSS strategy installers, `$whenRendered()`
-observation, and keyed `<for>` reconciliation (with `Object.is` skipping, LIS,
-and `moveBefore()`).
+`aot/styles/<id>.client.mjs`, per-lazy-region `aot/lazy/<slug>.client.mjs`
+registered directly by its owning `aot/components/<owner>.client.mjs`, and
+per-route `aot/routes/<slug>.client.mjs` + `aot/routes.client.mjs`, each with
+`.d.mts`). Each component module imports
+only its own helpers from `@microsoft/webui-framework/aot-runtime.js`, its
+CSS style closure, and dynamic loaders for its own `<if lazy>` regions (so
+`aot/entry.client.mjs` imports only entry-reachable components and never pulls
+an app-wide lazy index onto startup). Bundlers deliver only the functions and
+styles actually used on each route (with `WebUIRouter`'s `aotRoutes` option
+loading per-route chunks on initial startup and soft navigation). The AOT
+runtime preserves SSR marker adoption, Trusted Types template policy (`'webui'`
+by default or configured via `startRuntime({ trustedTypes: trustedTypesPolicy(...) })`),
+`w-hydrate` / `w-render` deferred hydration, progressive streaming `<boundary>`
+activation, form-control preservation, CSS strategy installers, `$whenRendered()`
+observation (auto-enabled by `<if lazy>` and `@microsoft/webui-framework/virtual.js`,
+or explicitly via `startRuntime({ renderCompletion })`), and keyed `<for>`
+reconciliation (with `Object.is` skipping, LIS, and `moveBefore()`).
 
 In `packages/webui-framework/src`, `element.ts` owns the AOT custom-element
 base (`AotElement` / `WebUIElement`), SSR bootstrap state loader, and

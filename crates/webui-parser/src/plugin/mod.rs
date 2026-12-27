@@ -102,6 +102,8 @@ pub struct ComponentTemplateArtifact {
 pub struct LazyTemplateArtifact {
     /// Resource key, also the server body record id for public deferred roots.
     pub id: String,
+    /// Build-time compiled JSON template metadata (consumed by AOT JS codegen, never in `protocol.bin`).
+    pub template_json: String,
     /// Owning template, optional authored id, metadata, and dependency surface.
     pub data: webui_protocol::ClientFragmentData,
 }

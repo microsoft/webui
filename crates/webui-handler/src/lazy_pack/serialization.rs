@@ -4,16 +4,21 @@
 use super::Pack;
 use crate::{HandlerError, Result};
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// Serialize a pack without reparsing compiled template metadata.
-pub(super) fn write(pack: &Pack<'_>) -> Result<String> {
+pub(super) fn write(pack: &Pack<'_>, template_jsons: &HashMap<String, String>) -> Result<String> {
     let document = pack.protocol.protocol();
     let components = pack.protocol.component_index();
     let bytes: usize = pack
         .needed
         .iter()
-        .filter_map(|id| document.client_template(id))
-        .map(|data| data.metadata.len() + data.legacy_html.len())
+        .filter_map(|id| {
+            let meta_len = template_jsons.get(*id).map_or(0, String::len);
+            document
+                .client_template(id)
+                .map(|data| meta_len + data.legacy_html.len())
+        })
         .sum();
     let mut output = Vec::with_capacity(256 + bytes);
     output.extend_from_slice(b"{\"type\":\"webui-pack\",\"version\":1,\"fragment\":");
@@ -60,10 +65,11 @@ pub(super) fn write(pack: &Pack<'_>) -> Result<String> {
             let payload = document
                 .client_template(id)
                 .ok_or_else(|| HandlerError::MissingFragment((*id).into()))?;
-            if payload.metadata.is_empty() {
+            let meta = template_jsons.get(*id).map_or("", String::as_str);
+            if meta.is_empty() {
                 json(&mut output, payload.legacy_html)?;
             } else {
-                output.extend_from_slice(payload.metadata.as_bytes());
+                output.extend_from_slice(meta.as_bytes());
             }
         }
         output.push(b'}');
@@ -86,6 +92,7 @@ pub(super) fn write_shared(
     inventory: &str,
     style_inventory: &str,
     dir_prefix: &str,
+    template_jsons: &HashMap<String, String>,
 ) -> Result<(String, String)> {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
@@ -94,8 +101,12 @@ pub(super) fn write_shared(
     let components = protocol.component_index();
     let est: usize = component_ids
         .iter()
-        .filter_map(|id| document.client_template(id))
-        .map(|data| data.metadata.len() + data.legacy_html.len())
+        .filter_map(|id| {
+            let meta_len = template_jsons.get(*id).map_or(0, String::len);
+            document
+                .client_template(id)
+                .map(|data| meta_len + data.legacy_html.len())
+        })
         .sum();
     let mut body = Vec::with_capacity(256 + est);
     body.extend_from_slice(b",\"inventory\":");
@@ -132,10 +143,11 @@ pub(super) fn write_shared(
         let payload = document
             .client_template(id)
             .ok_or_else(|| HandlerError::MissingFragment((*id).into()))?;
-        if payload.metadata.is_empty() {
+        let meta = template_jsons.get(*id).map_or("", String::as_str);
+        if meta.is_empty() {
             json(&mut templates_tail, payload.legacy_html)?;
         } else {
-            templates_tail.extend_from_slice(payload.metadata.as_bytes());
+            templates_tail.extend_from_slice(meta.as_bytes());
         }
     }
 

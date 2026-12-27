@@ -553,7 +553,7 @@ fn emit_with_module_chunks_propagates_nested_lm_and_rehashes_parent_packs() {
     // gets `deep-leaf.lm` and rehashes, AND outer pack (`app-shell::lazy:@0`, carrying `outer-panel`)
     // embeds both `outer-panel.lm` and the rehashed `outer-panel.lp` URL!
     let mut raw = build_protocol_inner(&lazy_options(app.path()), false).unwrap();
-    let initial = webui_handler::lazy_packs::emit(&mut raw.protocol).unwrap();
+    let initial = webui_handler::lazy_packs::emit(&raw.protocol, &mut raw.template_jsons).unwrap();
     assert_eq!(initial.len(), 3);
     let module_chunks = std::collections::HashMap::from([
         (
@@ -569,9 +569,12 @@ fn emit_with_module_chunks_propagates_nested_lm_and_rehashes_parent_packs() {
             vec!["/dist/leaf-chunk.js".to_string()],
         ),
     ]);
-    let regenerated =
-        webui_handler::lazy_packs::emit_with_module_chunks(&mut raw.protocol, &module_chunks)
-            .unwrap();
+    let regenerated = webui_handler::lazy_packs::emit_with_module_chunks(
+        &raw.protocol,
+        &mut raw.template_jsons,
+        &module_chunks,
+    )
+    .unwrap();
     let regen_inner = regenerated
         .iter()
         .find(|p| p.region == "outer-panel::lazy:@0")

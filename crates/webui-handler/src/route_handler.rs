@@ -4470,7 +4470,7 @@ mod tests {
         document.components.insert(
             "app-shell".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<main></main>","v":8}"#.to_string(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -4479,7 +4479,6 @@ mod tests {
             webui_protocol::ClientFragmentData {
                 owner: "app-shell".to_string(),
                 entry: true,
-                template_json: r#"{"h":"<p>Body</p>","v":8}"#.to_string(),
                 ..Default::default()
             },
         );
@@ -4722,7 +4721,7 @@ mod tests {
         protocol.components.insert(
             "home-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Home</p>"}"#.to_string(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -4771,7 +4770,7 @@ mod tests {
         protocol.components.insert(
             "home-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Home</p>"}"#.to_string(),
+                has_client_template: true,
                 hydration_mode: webui_protocol::StateProjectionMode::Keys as i32,
                 hydration_keys: hydration_keys
                     .iter()
@@ -5875,7 +5874,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        component.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        component.has_client_template = true;
         component.css = ".page{color:red}".to_string();
         protocol.populate_style_closures(&["index.html"]);
 
@@ -5944,7 +5943,7 @@ mod tests {
         protocol.components.insert(
             "legacy-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Legacy</p>"}"#.to_string(),
+                has_client_template: true,
                 css: ".legacy{display:block}".to_string(),
                 ..Default::default()
             },
@@ -5983,7 +5982,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        component.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        component.has_client_template = true;
         component.css_href = "my-page.css".to_string();
         // css is empty — Link strategy stores href, not content
         protocol.populate_style_closures(&["index.html"]);
@@ -6022,7 +6021,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        component.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        component.has_client_template = true;
         component.css = ".p{color:red}".to_string();
         protocol.populate_style_closures(&["index.html"]);
 
@@ -6059,7 +6058,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        component.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        component.has_client_template = true;
         // No CSS — simulates Link or Style mode
 
         let mut index = ProtocolIndex::new(&protocol);
@@ -6099,7 +6098,7 @@ mod tests {
             .components
             .entry("my-page".to_string())
             .or_default();
-        component.template_json = r#"{"h":"<p>page</p>"}"#.to_string();
+        component.has_client_template = true;
         component.css = ".page{color:red}".to_string();
         protocol.populate_style_closures(&["index.html"]);
 
@@ -6569,7 +6568,7 @@ mod tests {
         let mut protocol = WebUIProtocol::with_tokens(fragments, Vec::new());
         for name in ["app-shell", "my-navbar", "page-about", "cart-panel"] {
             let comp = protocol.components.entry(name.to_string()).or_default();
-            comp.template_json = format!(r#"{{"h":"<div class=\"{name}\"></div>"}}"#);
+            comp.has_client_template = true;
             comp.css = format!(".{name}{{display:block}}");
         }
 
@@ -6691,7 +6690,7 @@ mod tests {
             .components
             .entry("compose-page".into())
             .or_default()
-            .template_json = r#"{"h":"<p>Compose</p>"}"#.into();
+            .has_client_template = true;
 
         let chain = collect_route_chain(
             &protocol,
@@ -6733,7 +6732,8 @@ mod tests {
         protocol.components.insert(
             "items-page".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Items</p>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 navigation_mode: Some(webui_protocol::StateProjectionMode::Keys as i32),
                 navigation_keys: vec!["items".into(), "title".into()],
                 ..Default::default()
@@ -6831,7 +6831,8 @@ mod tests {
         protocol.components.insert(
             "items-page".into(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Items</p>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 navigation_mode: Some(StateProjectionMode::Keys as i32),
                 navigation_keys: vec!["serverDerived".into(), "title".into()],
                 ..Default::default()
@@ -6949,7 +6950,8 @@ mod tests {
         protocol.components.insert(
             "items-page".into(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Items</p>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 css_href: "items-page.css".into(),
                 ..Default::default()
             },
@@ -7000,7 +7002,8 @@ mod tests {
         protocol.components.insert(
             "items-page".into(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Items</p>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 css_href: "items-page.css".into(),
                 ..Default::default()
             },
@@ -7108,7 +7111,8 @@ mod tests {
         protocol.components.insert(
             "bad-page".into(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Bad</p>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 css_href: "bad.css>; rel=evil\r\nX-Injected: 1".into(),
                 ..Default::default()
             },
@@ -7179,7 +7183,8 @@ mod tests {
         protocol.components.insert(
             "static-card".to_string(),
             webui_protocol::ComponentData {
-                template_json: r#"{"h":"<p>Static</p>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 navigation_mode: Some(webui_protocol::StateProjectionMode::None as i32),
                 ..Default::default()
             },
@@ -7257,11 +7262,9 @@ mod tests {
             "settings-loading",
             "settings-error",
         ] {
-            protocol
-                .components
-                .entry(name.to_string())
-                .or_default()
-                .template_json = format!(r#"{{"h":"<p>{name}</p>","th":1}}"#);
+            let component = protocol.components.entry(name.to_string()).or_default();
+            component.is_template_host = true;
+            component.has_client_template = true;
         }
 
         let mut index = ProtocolIndex::new(&protocol);

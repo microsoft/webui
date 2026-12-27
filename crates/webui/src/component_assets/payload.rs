@@ -3,6 +3,7 @@
 
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use webui_protocol::{CssStrategy, WebUIProtocol};
 
 use super::graph::AssetGraphPlan;
@@ -25,6 +26,7 @@ pub(super) enum RenderedStyleResource<'a> {
 
 pub(super) fn render_component_payloads<'a>(
     protocol: &'a WebUIProtocol,
+    template_jsons: &'a HashMap<String, String>,
     plan: &AssetGraphPlan,
 ) -> Result<Vec<Option<RenderedComponent<'a>>>, WebUIError> {
     let mut payloads: Vec<Option<RenderedComponent<'a>>> = std::iter::repeat_with(|| None)
@@ -34,6 +36,7 @@ pub(super) fn render_component_payloads<'a>(
         for component in &plan.emitted_components {
             payloads[*component] = Some(render_component(
                 protocol,
+                template_jsons,
                 plan.component_names[*component],
             )?);
         }
@@ -44,7 +47,7 @@ pub(super) fn render_component_payloads<'a>(
         .emitted_components
         .par_iter()
         .map(|component| {
-            render_component(protocol, plan.component_names[*component])
+            render_component(protocol, template_jsons, plan.component_names[*component])
                 .map(|payload| (*component, payload))
         })
         .collect();
@@ -57,6 +60,7 @@ pub(super) fn render_component_payloads<'a>(
 
 fn render_component<'a>(
     protocol: &'a WebUIProtocol,
+    template_jsons: &'a HashMap<String, String>,
     tag: &str,
 ) -> Result<RenderedComponent<'a>, WebUIError> {
     let component = protocol.components.get(tag).ok_or_else(|| {
@@ -65,13 +69,12 @@ fn render_component<'a>(
         ))
     })?;
     let resource = render_style_resource(protocol, tag)?;
-    let template = if component.template_json.is_empty() {
-        Cow::Owned(encode_json_string(
+    let template = match template_jsons.get(tag).map(String::as_str) {
+        Some(json) if !json.is_empty() => Cow::Borrowed(json),
+        _ => Cow::Owned(encode_json_string(
             &component.template,
             "component template",
-        )?)
-    } else {
-        Cow::Borrowed(component.template_json.as_str())
+        )?),
     };
     Ok(RenderedComponent { resource, template })
 }

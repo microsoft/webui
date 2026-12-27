@@ -274,24 +274,6 @@ export interface JsSsrOutput {
   declaration: string;
 }
 
-/** Options controlling standalone split AOT JavaScript ESM client code generation. */
-export interface JsClientOptions {
-  /** Entry HTML fragment name used to partition startup vs. per-route modules (default: `"index.html"`). */
-  entry?: string;
-  /** ESM import specifier for the thin AOT client runtime (default: `"@microsoft/webui-framework/aot-runtime.js"`). */
-  runtimeSpecifier?: string;
-}
-
-/** Split AOT JavaScript ESM client module graph emitted from `protocol.bin`. */
-export interface JsClientOutput {
-  /** Relative path of the startup entry module (`"aot/entry.client.mjs"`). */
-  entry: string;
-  /** Relative path of the dynamic route-loader module (`"aot/routes.client.mjs"`) for routed protocols. */
-  routesEntry?: string;
-  /** All emitted `.client.mjs` and `.client.d.mts` files keyed by portable relative path. */
-  files: Record<string, string>;
-}
-
 /** Native compilation statistics. */
 export interface BuildStats {
   /** Build duration in milliseconds. */
@@ -508,12 +490,6 @@ interface NativeRequiredCapabilities {
   streamingStaticHosts: boolean;
 }
 
-type NativeJsClientOutput = {
-  entry: string;
-  routesEntry?: string | null;
-  files: string[];
-};
-
 type NativeBuildResult = Omit<
   BuildResult,
   "requiredCapabilities" | "jsClientFiles" | "jsClientRoutesEntry"
@@ -550,10 +526,6 @@ interface NativeBuildAddon {
     protocol: Buffer,
     options?: { defaultEntry?: string; plugin?: string },
   ): JsSsrOutput;
-  emitJsClient(
-    protocol: Buffer,
-    options?: { entry?: string; runtimeSpecifier?: string },
-  ): NativeJsClientOutput;
 }
 
 function normalizeRequiredCapabilities(raw: NativeRequiredCapabilities): RequiredCapabilities {
@@ -1036,32 +1008,6 @@ export function emitJsSsr(protocol: Uint8Array, options?: JsSsrOptions): JsSsrOu
       }
     : undefined;
   return native.emitJsSsr(toUnsharedBuffer(protocol, "emitJsSsr"), nativeOptions);
-}
-
-/**
- * Compile serialized `protocol.bin` bytes into a split AOT JavaScript ESM
- * client module graph (`entry`, optional `routesEntry`, and per-component/style/route `files`).
- */
-export function emitJsClient(protocol: Uint8Array, options?: JsClientOptions): JsClientOutput {
-  const native = loadBinding<Partial<NativeBuildAddon>>("build-addon");
-  if (typeof native.emitJsClient !== "function") {
-    throw new Error(
-      `[webui] Native build addon is incompatible: emitJsClient() is required. ${addonInstallHelp("build-addon")}`,
-    );
-  }
-  const nativeOptions =
-    options?.entry || options?.runtimeSpecifier
-      ? {
-          ...(options.entry ? { entry: options.entry } : {}),
-          ...(options.runtimeSpecifier ? { runtimeSpecifier: options.runtimeSpecifier } : {}),
-        }
-      : undefined;
-  const raw = native.emitJsClient(toUnsharedBuffer(protocol, "emitJsClient"), nativeOptions);
-  return {
-    entry: raw.entry,
-    ...(raw.routesEntry ? { routesEntry: raw.routesEntry } : {}),
-    files: pairsToRecord(raw.files),
-  };
 }
 
 function nativeBuildOptions<T extends FinishBuildOptions>(options: T) {

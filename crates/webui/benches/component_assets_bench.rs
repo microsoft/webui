@@ -19,6 +19,7 @@ const TEMPLATE_TEXT_BYTES: usize = 512;
 
 struct Fixture {
     protocol: WebUIProtocol,
+    template_jsons: HashMap<String, String>,
     single_root: Vec<String>,
     overlapping_roots: Vec<String>,
 }
@@ -83,24 +84,31 @@ fn setup() -> Fixture {
         },
     );
     let tags: Vec<String> = protocol.fragments.keys().cloned().collect();
+    let mut template_jsons = HashMap::with_capacity(tags.len());
     for tag in tags {
         protocol
             .components
             .entry(tag.clone())
             .or_default()
-            .template_json = template_json(&tag);
+            .has_client_template = true;
+        template_jsons.insert(tag.clone(), template_json(&tag));
     }
     protocol.populate_style_closures(&["index.html"]);
 
     Fixture {
         protocol,
+        template_jsons,
         single_root: vec![roots[0].clone()],
         overlapping_roots: roots,
     }
 }
 
-fn render(protocol: &WebUIProtocol, roots: &[String]) -> Vec<webui::ComponentAssetFile> {
-    match render_component_assets(protocol, "index.html", roots, false) {
+fn render(
+    protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
+    roots: &[String],
+) -> Vec<webui::ComponentAssetFile> {
+    match render_component_assets(protocol, template_jsons, "index.html", roots, false) {
         Ok(graph) => graph.files,
         Err(error) => panic!("component asset benchmark setup failed: {error}"),
     }
@@ -122,7 +130,11 @@ fn component_assets_bench(c: &mut Criterion) {
     ] {
         group.bench_with_input(BenchmarkId::from_parameter(name), roots, |b, roots| {
             b.iter(|| {
-                let files = render(black_box(&fixture.protocol), black_box(roots));
+                let files = render(
+                    black_box(&fixture.protocol),
+                    black_box(&fixture.template_jsons),
+                    black_box(roots),
+                );
                 black_box(files);
             });
         });
@@ -134,8 +146,16 @@ criterion_group!(benches, component_assets_bench);
 
 fn main() {
     let fixture = setup();
-    let single = render(&fixture.protocol, &fixture.single_root);
-    let overlap = render(&fixture.protocol, &fixture.overlapping_roots);
+    let single = render(
+        &fixture.protocol,
+        &fixture.template_jsons,
+        &fixture.single_root,
+    );
+    let overlap = render(
+        &fixture.protocol,
+        &fixture.template_jsons,
+        &fixture.overlapping_roots,
+    );
     eprintln!(
         "component-assets baseline: single files={} bytes={}; overlap files={} bytes={} largest={}",
         single.len(),

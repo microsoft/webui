@@ -2717,7 +2717,8 @@ fn streaming_boundary_and_span_with_narrow_event_reads_dedup_shared_state() {
             artifact.tag_name,
             ComponentData {
                 uses_shadow_dom: artifact.uses_shadow_dom,
-                template_json: artifact.template_json,
+                is_template_host: artifact.template_json.contains(r#""th":1"#),
+                has_client_template: !artifact.template_json.is_empty(),
                 hydration_mode: StateProjectionMode::Keys as i32,
                 hydration_keys,
                 ..Default::default()
@@ -3530,7 +3531,7 @@ fn prepare_partial_preserves_outlet_base_for_active_lazy_region_under_absolute_r
         protocol.components.insert(
             tag.to_string(),
             ComponentData {
-                template_json: format!(r#"{{"h":"<{tag}></{tag}>","v":8}}"#),
+                has_client_template: true,
                 hydration_mode: if keys.is_empty() {
                     StateProjectionMode::None as i32
                 } else {

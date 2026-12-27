@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use webui_handler::lazy_packs::LazyPackFile;
 use webui_protocol::WebUIProtocol;
 
@@ -90,11 +90,12 @@ struct MetafileOutputImport {
 /// Collect the esbuild-compatible description of rendered component assets.
 pub(super) fn collect_asset_graph(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     rendered: &[RenderedOutput],
 ) -> AssetGraphMetafile {
     let mut graph = AssetGraphMetafile::default();
     for output in rendered {
-        add_output_inputs(protocol, output, &mut graph.inputs);
+        add_output_inputs(protocol, template_jsons, output, &mut graph.inputs);
         graph
             .outputs
             .insert(output.name.clone(), metafile_output(output));
@@ -146,6 +147,7 @@ pub(crate) fn render_metafile(
 
 fn add_output_inputs(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     output: &RenderedOutput,
     inputs: &mut BTreeMap<String, MetafileInput>,
 ) {
@@ -155,7 +157,7 @@ fn add_output_inputs(
         }
         let path = component_path(required);
         inputs.entry(path).or_insert_with(|| MetafileInput {
-            bytes: component_bytes(protocol, required),
+            bytes: component_bytes(protocol, template_jsons, required),
             imports: Vec::new(),
             format: "esm",
         });
@@ -163,7 +165,7 @@ fn add_output_inputs(
     if let Some(root) = &output.root {
         let root_path = component_path(root);
         let root_input = inputs.entry(root_path).or_insert_with(|| MetafileInput {
-            bytes: component_bytes(protocol, root),
+            bytes: component_bytes(protocol, template_jsons, root),
             imports: Vec::new(),
             format: "esm",
         });
@@ -226,11 +228,15 @@ fn component_path(component: &str) -> String {
     path
 }
 
-fn component_bytes(protocol: &WebUIProtocol, component: &str) -> usize {
+fn component_bytes(
+    protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
+    component: &str,
+) -> usize {
     protocol.components.get(component).map_or(0, |data| {
         component.len()
             + data.template.len()
-            + data.template_json.len()
+            + template_jsons.get(component).map_or(0, String::len)
             + data.css.len()
             + data.css_href.len()
     })

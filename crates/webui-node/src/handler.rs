@@ -2004,7 +2004,7 @@ mod tests {
             raw_proto.components.insert(
                 tag.into(),
                 ComponentData {
-                    template_json: r#"{"v":8,"h":"<div></div>"}"#.into(),
+                    has_client_template: true,
                     uses_shadow_dom: false,
                     hydration_mode: StateProjectionMode::Keys as i32,
                     hydration_keys: keys,

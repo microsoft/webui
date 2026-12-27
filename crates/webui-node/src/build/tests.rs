@@ -801,11 +801,9 @@ fn build_prepared_build_and_standalone_emit_js_client_match_by_default(
     assert!(entry_src.contains("export function registerAotClient()"));
     assert!(entry_decl.contains("registerAotClient"));
 
-    // protocol.bin has dead template_json stripped once AOT client JS is emitted.
+    // protocol.bin retains boolean `has_client_template` (template_json is removed from webui.proto).
     let decoded = WebUIProtocol::from_protobuf(&built.protocol)?;
     assert!(decoded.components["item-list"].has_client_template);
-    assert!(decoded.components["item-list"].template_json.is_empty());
-    assert!(emit_js_client(built.protocol, None).is_err());
 
     // PreparedBuild exposes split AOT client files before bundling and emits identical output on finish().
     let mut prepared = prepare_build(projection_build_options(dir.path()))?;

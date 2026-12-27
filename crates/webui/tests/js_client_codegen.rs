@@ -3,31 +3,18 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use std::collections::HashMap;
 use std::fs;
 use tempfile::TempDir;
 use webui::{
-    build, emit_js_client, emit_js_client_from_protobuf, BuildOptions, BuildResult, CssStrategy,
-    DomStrategy, JsClientOptions, Plugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH,
+    build, emit_js_client, BuildOptions, BuildResult, CssStrategy, DomStrategy, JsClientOptions,
+    Plugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH,
 };
-use webui_protocol::{web_ui_fragment::Fragment, WebUIProtocol};
+use webui_protocol::web_ui_fragment::Fragment;
 
-/// Verify `built.protocol` / `protocol.bin` stripped all dead `template_json` and
-/// `Fragment::Plugin` (`WebUIElementData`) ops, then return a cloned protocol
-/// rehydrated from in-memory `BuildResult.component_templates` for standalone
-/// `emit_js_client` / malformed-metadata tests.
-fn unstripped_protocol(built: &BuildResult) -> WebUIProtocol {
-    for (tag, comp) in &built.protocol.components {
-        assert!(
-            comp.template_json.is_empty(),
-            "dead template_json must be stripped from protocol.bin for <{tag}>"
-        );
-    }
-    for (id, frag) in &built.protocol.client_fragments {
-        assert!(
-            frag.template_json.is_empty(),
-            "dead client_fragment template_json must be stripped from protocol.bin for <{id}>"
-        );
-    }
+/// Verify `built.protocol` emits zero dead `Fragment::Plugin` (`WebUIElementData`)
+/// ops and collect the build-time `template_jsons` map from `BuildResult`.
+fn build_template_jsons(built: &BuildResult) -> HashMap<String, String> {
     for (fid, list) in &built.protocol.fragments {
         assert!(
             !list
@@ -37,18 +24,18 @@ fn unstripped_protocol(built: &BuildResult) -> WebUIProtocol {
             "dead Fragment::Plugin op must not be emitted for WebUI plugin fragment <{fid}>"
         );
     }
-    let mut proto = built.protocol.clone();
-    for (tag, comp) in &mut proto.components {
+    let mut jsons = HashMap::new();
+    for tag in built.protocol.components.keys() {
         if let Some(json) = built.component_template_json(tag) {
-            comp.template_json = json.to_owned();
+            jsons.insert(tag.clone(), json.to_owned());
         }
     }
-    for (id, frag) in &mut proto.client_fragments {
+    for id in built.protocol.client_fragments.keys() {
         if let Some(json) = built.component_template_json(id) {
-            frag.template_json = json.to_owned();
+            jsons.insert(id.clone(), json.to_owned());
         }
     }
-    proto
+    jsons
 }
 
 fn write_files(files: &[(&str, &str)]) -> TempDir {
@@ -119,17 +106,8 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     })
     .unwrap();
 
-    let unstripped = unstripped_protocol(&result);
-    let out = emit_js_client(&unstripped, &JsClientOptions::default()).unwrap();
-    let out_from_bytes = emit_js_client_from_protobuf(
-        &unstripped.to_protobuf().unwrap(),
-        &JsClientOptions::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        out, out_from_bytes,
-        "in-memory and protobuf codegen must be byte-identical"
-    );
+    let templates = build_template_jsons(&result);
+    let out = emit_js_client(&result.protocol, &templates, &JsClientOptions::default()).unwrap();
     assert_eq!(
         result
             .js_client_output
@@ -137,10 +115,6 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
             .expect("default AOT client"),
         &out,
         "build() js_client_output must match standalone emit_js_client"
-    );
-    assert!(
-        emit_js_client_from_protobuf(&result.protocol_bytes, &JsClientOptions::default()).is_err(),
-        "stripped protocol.bin must reject standalone emit_js_client_from_protobuf cleanly"
     );
     assert_eq!(out.entry, AOT_ENTRY_MODULE_PATH);
     assert_eq!(out.routes_entry, None);
@@ -233,7 +207,8 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
     .unwrap();
 
     let out = emit_js_client(
-        &unstripped_protocol(&result),
+        &result.protocol,
+        &build_template_jsons(&result),
         &JsClientOptions {
             runtime_specifier: "./custom-aot.js".to_owned(),
             ..JsClientOptions::default()
@@ -292,7 +267,8 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
     })
     .unwrap();
     let lazy_out = emit_js_client(
-        &unstripped_protocol(&lazy_built),
+        &lazy_built.protocol,
+        &build_template_jsons(&lazy_built),
         &JsClientOptions::default(),
     )
     .expect("lazy <if> emit");
@@ -346,7 +322,8 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
     })
     .unwrap();
     let virt_out = emit_js_client(
-        &unstripped_protocol(&virt_built),
+        &virt_built.protocol,
+        &build_template_jsons(&virt_built),
         &JsClientOptions::default(),
     )
     .expect("virtual <for> emit");
@@ -368,7 +345,12 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
         ..BuildOptions::default()
     })
     .unwrap();
-    let err = emit_js_client(&fast_built.protocol, &JsClientOptions::default()).unwrap_err();
+    let err = emit_js_client(
+        &fast_built.protocol,
+        &HashMap::new(),
+        &JsClientOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         err.to_string().contains("--plugin webui"),
         "expected actionable plugin error, got: {err}"
@@ -401,7 +383,12 @@ fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_bl
     })
     .unwrap();
 
-    let out = emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .unwrap();
     let price_code = out
         .file("aot/components/price-list.client.mjs")
         .expect("price-list module");
@@ -422,13 +409,17 @@ fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_bl
     );
 
     // Malformed protocol with out-of-bounds block_index must return Err, never panic.
-    let mut bad_proto = unstripped_protocol(&built);
-    if let Some(comp) = bad_proto.components.get_mut("price-list") {
-        comp.template_json =
-            r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],99,[1,0]]],"p":["x"]}"#
-                .to_owned();
-    }
-    let err = emit_js_client(&bad_proto, &JsClientOptions::default()).unwrap_err();
+    let mut bad_proto_jsons = build_template_jsons(&built);
+    bad_proto_jsons.insert(
+        "price-list".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],99,[1,0]]],"p":["x"]}"#.to_owned(),
+    );
+    let err = emit_js_client(
+        &built.protocol,
+        &bad_proto_jsons,
+        &JsClientOptions::default(),
+    )
+    .unwrap_err();
     assert!(
         err.to_string().contains("out of bounds"),
         "expected InvalidProtocol bounds error, got: {err}"
@@ -452,7 +443,12 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let out = emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .unwrap();
     let code = out
         .file("aot/components/cond-box.client.mjs")
         .expect("cond-box module");
@@ -464,11 +460,14 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
 
     // Explicit shared-node DAG condition plan (both branches of node 2 jump to node 0)
     // must emit syntactically balanced IIFE (`}})()`, never `}}})()`).
-    let mut dag_proto = built.protocol.clone();
-    if let Some(comp) = dag_proto.components.get_mut("cond-box") {
-        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0,2,true,-2,-1,0,1,true,0,-1,0,0,true,0,1],[0,1,2]],0,[1,0]]],"p":["a","b","c"],"b":[{"h":"<span></span>","l":[3,0]}]}"#.to_owned();
-    }
-    let dag_out = emit_js_client(&dag_proto, &JsClientOptions::default()).unwrap();
+    let mut dag_proto_jsons = build_template_jsons(&built);
+    dag_proto_jsons.insert("cond-box".to_owned(), r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0,2,true,-2,-1,0,1,true,0,-1,0,0,true,0,1],[0,1,2]],0,[1,0]]],"p":["a","b","c"],"b":[{"h":"<span></span>","l":[3,0]}]}"#.to_owned());
+    let dag_out = emit_js_client(
+        &built.protocol,
+        &dag_proto_jsons,
+        &JsClientOptions::default(),
+    )
+    .unwrap();
     let dag_code = dag_out
         .file("aot/components/cond-box.client.mjs")
         .expect("cond-box dag module");
@@ -501,7 +500,8 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
     })
     .unwrap();
     let stream_out = emit_js_client(
-        &unstripped_protocol(&stream_built),
+        &stream_built.protocol,
+        &build_template_jsons(&stream_built),
         &JsClientOptions::default(),
     )
     .expect("streaming emit");
@@ -525,8 +525,12 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let wp_out = emit_js_client(&unstripped_protocol(&wp_built), &JsClientOptions::default())
-        .expect("wp emit");
+    let wp_out = emit_js_client(
+        &wp_built.protocol,
+        &build_template_jsons(&wp_built),
+        &JsClientOptions::default(),
+    )
+    .expect("wp emit");
     let wp_mod = wp_out
         .file("aot/components/wp-box.client.mjs")
         .expect("wp-box module");
@@ -536,13 +540,14 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
     );
 
     // Malformed `dp` direct slot out of bounds must return Err, never panic.
-    let mut bad_dp = built.protocol.clone();
-    if let Some(comp) = bad_dp.components.get_mut("cond-box") {
-        comp.template_json =
-            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0],[0]]],"p":["x"],"dp":{"x":[1]}}"#
-                .to_owned();
-    }
-    let dp_err = emit_js_client(&bad_dp, &JsClientOptions::default()).unwrap_err();
+    let mut bad_dp_jsons = build_template_jsons(&built);
+    bad_dp_jsons.insert(
+        "cond-box".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0],[0]]],"p":["x"],"dp":{"x":[1]}}"#
+            .to_owned(),
+    );
+    let dp_err =
+        emit_js_client(&built.protocol, &bad_dp_jsons, &JsClientOptions::default()).unwrap_err();
     assert!(dp_err.to_string().contains("out of bounds"));
 
     // Nested auto-closing HTML elements (`<a>` inside `<a>`) must fall back to `_els(_r)`
@@ -570,8 +575,13 @@ NestedLink.define("nested-link");"#,
         ..BuildOptions::default()
     })
     .expect("nested-link build");
-    let nested_a_proto = unstripped_protocol(&nested_a_built);
-    let nested_a_out = emit_js_client(&nested_a_proto, &JsClientOptions::default()).expect("emit");
+    let nested_a_jsons = build_template_jsons(&nested_a_built);
+    let nested_a_out = emit_js_client(
+        &nested_a_built.protocol,
+        &nested_a_jsons,
+        &JsClientOptions::default(),
+    )
+    .expect("emit");
     let nested_a_code = nested_a_out
         .file("aot/components/nested-link.client.mjs")
         .expect("nested-link module");
@@ -582,7 +592,8 @@ NestedLink.define("nested-link");"#,
 
     // Custom runtime_specifier must flow into component .client.d.mts declarations.
     let custom_out = emit_js_client(
-        &nested_a_proto,
+        &nested_a_built.protocol,
+        &nested_a_jsons,
         &JsClientOptions {
             runtime_specifier: "./vendor/aot-rt.js".to_owned(),
             ..JsClientOptions::default()
@@ -598,22 +609,27 @@ NestedLink.define("nested-link");"#,
     );
 
     // Out-of-range element ordinals against supplied layout must be rejected before emission.
-    let mut bad_ord = built.protocol.clone();
-    if let Some(comp) = bad_ord.components.get_mut("cond-box") {
-        comp.template_json =
-            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[9,0],[0]]],"p":["x"]}"#.to_owned();
-    }
-    let ord_err = emit_js_client(&bad_ord, &JsClientOptions::default()).unwrap_err();
+    let mut bad_ord_jsons = build_template_jsons(&built);
+    bad_ord_jsons.insert(
+        "cond-box".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[9,0],[0]]],"p":["x"]}"#.to_owned(),
+    );
+    let ord_err =
+        emit_js_client(&built.protocol, &bad_ord_jsons, &JsClientOptions::default()).unwrap_err();
     assert!(ord_err.to_string().contains("element ordinal"));
 
     // Overflowing slot order (`usize::MAX` / `>= RAW_MARKER_BOUNDARY_BASE`) must be rejected.
-    let mut bad_order = built.protocol.clone();
-    if let Some(comp) = bad_order.components.get_mut("cond-box") {
-        comp.template_json =
-            r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0,1073741824],[0]]],"p":["x"]}"#
-                .to_owned();
-    }
-    let order_err = emit_js_client(&bad_order, &JsClientOptions::default()).unwrap_err();
+    let mut bad_order_jsons = build_template_jsons(&built);
+    bad_order_jsons.insert(
+        "cond-box".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[3,1],"tx":[[[1,0,1073741824],[0]]],"p":["x"]}"#.to_owned(),
+    );
+    let order_err = emit_js_client(
+        &built.protocol,
+        &bad_order_jsons,
+        &JsClientOptions::default(),
+    )
+    .unwrap_err();
     assert!(order_err.to_string().contains("slot order"));
 
     // Direct imports from `@microsoft/webui-framework/aot.js` must achieve exact SSR state
@@ -678,7 +694,8 @@ RefLeaf.define("ref-leaf");"#,
     })
     .expect("ref-leaf build");
     let ref_leaf_out = emit_js_client(
-        &unstripped_protocol(&ref_leaf_built),
+        &ref_leaf_built.protocol,
+        &build_template_jsons(&ref_leaf_built),
         &JsClientOptions::default(),
     )
     .expect("emit");
@@ -692,20 +709,29 @@ RefLeaf.define("ref-leaf");"#,
     assert!(ref_leaf_code.contains("_rf("));
 
     // Self-referential conditional-only block cycle must be rejected before emission.
-    let mut cyclic_cond = built.protocol.clone();
-    if let Some(comp) = cyclic_cond.components.get_mut("cond-box") {
-        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]],"p":["x"],"b":[{"h":"<span></span>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]]}]}"#.to_owned();
-    }
-    let cyc_err = emit_js_client(&cyclic_cond, &JsClientOptions::default()).unwrap_err();
+    let mut cyclic_cond_jsons = build_template_jsons(&built);
+    cyclic_cond_jsons.insert("cond-box".to_owned(), r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]],"p":["x"],"b":[{"h":"<span></span>","l":[3,1],"c":[[[[0],[0]],0,[1,0]]]}]}"#.to_owned());
+    let cyc_err = emit_js_client(
+        &built.protocol,
+        &cyclic_cond_jsons,
+        &JsClientOptions::default(),
+    )
+    .unwrap_err();
     assert!(cyc_err.to_string().contains("cyclic conditional"));
 
     // Malformed `wp` values must return InvalidProtocol instead of silently becoming None.
     for bad_wp in [r#""2""#, "1.5", "-1", "null", "300"] {
-        let mut bad_wp_proto = built.protocol.clone();
-        if let Some(comp) = bad_wp_proto.components.get_mut("cond-box") {
-            comp.template_json = format!(r#"{{"v":8,"h":"<div></div>","l":[3,1],"wp":{bad_wp}}}"#);
-        }
-        let err = emit_js_client(&bad_wp_proto, &JsClientOptions::default()).unwrap_err();
+        let mut bad_wp_proto_jsons = build_template_jsons(&built);
+        bad_wp_proto_jsons.insert(
+            "cond-box".to_owned(),
+            format!(r#"{{"v":8,"h":"<div></div>","l":[3,1],"wp":{bad_wp}}}"#),
+        );
+        let err = emit_js_client(
+            &built.protocol,
+            &bad_wp_proto_jsons,
+            &JsClientOptions::default(),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("invalid `wp`"),
             "expected invalid `wp` error for {bad_wp}, got: {err}"
@@ -740,7 +766,8 @@ RawStyle.define("raw-style");"#,
     })
     .expect("raw-style build");
     let raw_style_out = emit_js_client(
-        &unstripped_protocol(&raw_style_built),
+        &raw_style_built.protocol,
+        &build_template_jsons(&raw_style_built),
         &JsClientOptions::default(),
     )
     .expect("emit");
@@ -753,23 +780,31 @@ RawStyle.define("raw-style");"#,
     );
 
     // Recursive block entered with two conflicting repeat item variable names must terminate.
-    let mut conflict_rec = built.protocol.clone();
-    if let Some(comp) = conflict_rec.components.get_mut("cond-box") {
-        comp.template_json = r#"{"v":8,"h":"<div></div>","l":[3,1],"r":[[0,"a",0,[1,0]],[0,"b",0,[1,0]]],"p":["xs"],"b":[{"h":"<span></span>","l":[3,1],"r":[[0,"a",0,[1,0]]]}]}"#.to_owned();
-    }
-    let conflict_out =
-        emit_js_client(&conflict_rec, &JsClientOptions::default()).expect("conflict rec emit");
+    let mut conflict_rec_jsons = build_template_jsons(&built);
+    conflict_rec_jsons.insert("cond-box".to_owned(), r#"{"v":8,"h":"<div></div>","l":[3,1],"r":[[0,"a",0,[1,0]],[0,"b",0,[1,0]]],"p":["xs"],"b":[{"h":"<span></span>","l":[3,1],"r":[[0,"a",0,[1,0]]]}]}"#.to_owned());
+    let conflict_out = emit_js_client(
+        &built.protocol,
+        &conflict_rec_jsons,
+        &JsClientOptions::default(),
+    )
+    .expect("conflict rec emit");
     assert!(conflict_out
         .file("aot/components/cond-box.client.mjs")
         .is_some());
 
     // Out-of-range 32-bit layout shape and incomplete layout trees must return InvalidProtocol.
     for bad_l in ["[2147483648,0]", "[5,0]"] {
-        let mut bad_l_proto = built.protocol.clone();
-        if let Some(comp) = bad_l_proto.components.get_mut("cond-box") {
-            comp.template_json = format!(r#"{{"v":8,"h":"<div></div>","l":{bad_l}}}"#);
-        }
-        let err = emit_js_client(&bad_l_proto, &JsClientOptions::default()).unwrap_err();
+        let mut bad_l_proto_jsons = build_template_jsons(&built);
+        bad_l_proto_jsons.insert(
+            "cond-box".to_owned(),
+            format!(r#"{{"v":8,"h":"<div></div>","l":{bad_l}}}"#),
+        );
+        let err = emit_js_client(
+            &built.protocol,
+            &bad_l_proto_jsons,
+            &JsClientOptions::default(),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("SSR layout"),
             "expected invalid SSR layout error for {bad_l}, got: {err}"
@@ -1028,8 +1063,12 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     })
     .expect("routed app build");
 
-    let out = emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default())
-        .expect("split emit");
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .expect("split emit");
     assert_eq!(out.entry, AOT_ENTRY_MODULE_PATH);
     assert_eq!(out.routes_entry.as_deref(), Some(AOT_ROUTES_MODULE_PATH));
 
@@ -1115,8 +1154,12 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     })
     .expect("nested routed app build");
 
-    let out = emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default())
-        .expect("nested emit");
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .expect("nested emit");
     let routes_idx = out.file("aot/routes.client.mjs").expect("routes loader");
 
     // Server-exact path joining: `./profile` -> `/account/profile`, absolute `/settings` -> `/settings`
@@ -1138,14 +1181,18 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     assert!(!profile_route.contains("settings-view"));
 
     // Valid custom-element tag containing `.` emits a safe unique module stem while preserving tag name.
-    let mut dotted_proto = unstripped_protocol(&built);
+    let mut dotted_proto = built.protocol.clone();
+    let mut dotted_jsons = build_template_jsons(&built);
     if let Some(comp) = dotted_proto.components.get("profile-view").cloned() {
         dotted_proto
             .components
             .insert("my-card.v2".to_owned(), comp);
+        if let Some(json) = dotted_jsons.get("profile-view").cloned() {
+            dotted_jsons.insert("my-card.v2".to_owned(), json);
+        }
     }
-    let dotted_out =
-        emit_js_client(&dotted_proto, &JsClientOptions::default()).expect("dotted tag emit");
+    let dotted_out = emit_js_client(&dotted_proto, &dotted_jsons, &JsClientOptions::default())
+        .expect("dotted tag emit");
     let dotted_mod = dotted_out
         .file("aot/components/my-card-v2.client.mjs")
         .expect("sanitized stem for my-card.v2");
@@ -1183,7 +1230,7 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
             ..Default::default()
         },
     );
-    let cyc_err = emit_js_client(&cyc, &JsClientOptions::default()).unwrap_err();
+    let cyc_err = emit_js_client(&cyc, &HashMap::new(), &JsClientOptions::default()).unwrap_err();
     assert!(
         cyc_err.to_string().contains("cyclic route"),
         "expected cyclic route error, got: {cyc_err}"
@@ -1215,7 +1262,8 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     })
     .expect("reused layout build");
     let reused_out = emit_js_client(
-        &unstripped_protocol(&reused_built),
+        &reused_built.protocol,
+        &build_template_jsons(&reused_built),
         &JsClientOptions::default(),
     )
     .expect("reused emit");
@@ -1242,7 +1290,8 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     })
     .expect("entry lazy build");
     let entry_lazy_out = emit_js_client(
-        &unstripped_protocol(&entry_lazy_built),
+        &entry_lazy_built.protocol,
+        &build_template_jsons(&entry_lazy_built),
         &JsClientOptions::default(),
     )
     .expect("entry lazy emit");
@@ -1284,7 +1333,8 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     })
     .expect("multi-slot build");
     let multi_out = emit_js_client(
-        &unstripped_protocol(&multi_built),
+        &multi_built.protocol,
+        &build_template_jsons(&multi_built),
         &JsClientOptions::default(),
     )
     .expect("multi emit");
@@ -1408,8 +1458,12 @@ fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_laz
         ..BuildOptions::default()
     })
     .expect("build");
-    let out =
-        emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default()).expect("emit");
+    let out = emit_js_client(
+        &built.protocol,
+        &build_template_jsons(&built),
+        &JsClientOptions::default(),
+    )
+    .expect("emit");
 
     let home = out
         .file("aot/components/home-view.client.mjs")

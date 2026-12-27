@@ -96,33 +96,59 @@ pub fn derive_runtime_features_for_entry(
     components: &[ComponentTemplateArtifact],
     has_component_assets: bool,
 ) -> u32 {
+    let mut jsons = Vec::with_capacity(components.len());
+    for component in components {
+        if !component.template_json.is_empty() {
+            jsons.push(component.template_json.as_str());
+        }
+        for fragment in &component.lazy_templates {
+            if !fragment.template_json.is_empty() {
+                jsons.push(fragment.template_json.as_str());
+            }
+        }
+    }
+    let has_lazy_artifact = components.iter().any(|c| !c.lazy_templates.is_empty());
+    derive_runtime_features_inner(
+        protocol,
+        entry,
+        &jsons,
+        has_lazy_artifact,
+        has_component_assets,
+    )
+}
+
+pub(crate) fn derive_runtime_features_from_template_jsons(
+    protocol: &WebUIProtocol,
+    entry: Option<&str>,
+    template_jsons: &std::collections::HashMap<String, String>,
+    has_component_assets: bool,
+) -> u32 {
+    let jsons: Vec<&str> = template_jsons.values().map(String::as_str).collect();
+    derive_runtime_features_inner(protocol, entry, &jsons, false, has_component_assets)
+}
+
+fn derive_runtime_features_inner(
+    protocol: &WebUIProtocol,
+    entry: Option<&str>,
+    template_jsons: &[&str],
+    has_lazy_artifact: bool,
+    has_component_assets: bool,
+) -> u32 {
     let scan = scan_protocol(protocol);
-    let has_lazy = !protocol.client_fragments.is_empty()
-        || components.iter().any(|c| !c.lazy_templates.is_empty());
+    let has_lazy = !protocol.client_fragments.is_empty() || has_lazy_artifact;
     let has_work_policy = scan.has_work_policy_markup
         || !protocol.component_render_css.is_empty()
-        || protocol.components.values().any(|c| {
-            c.work_policy() != ComponentWorkPolicy::Eager || c.template_json.contains(r#""wp":"#)
-        })
-        || components
-            .iter()
-            .any(|c| c.template_json.contains(r#""wp":"#));
+        || protocol
+            .components
+            .values()
+            .any(|c| c.work_policy() != ComponentWorkPolicy::Eager)
+        || template_jsons.iter().any(|json| json.contains(r#""wp":"#));
     let has_assets = has_component_assets || !protocol.component_asset_style_preloads.is_empty();
     let has_preserved_client_template = protocol
         .components
         .values()
-        .any(|c| !c.template_json.is_empty() && !c.ssr_only_html);
-    let has_forms = protocol
-        .components
-        .values()
-        .any(|c| c.template_json.contains(r#""fc":1"#))
-        || protocol
-            .client_fragments
-            .values()
-            .any(|f| f.template_json.contains(r#""fc":1"#))
-        || components
-            .iter()
-            .any(|c| c.template_json.contains(r#""fc":1"#));
+        .any(|c| c.has_client_template && !c.ssr_only_html);
+    let has_forms = template_jsons.iter().any(|json| json.contains(r#""fc":1"#));
     let needs_client_mount = scan.has_for
         || scan.has_conditions
         || scan.has_routes
@@ -133,7 +159,7 @@ pub fn derive_runtime_features_for_entry(
     let needs_hydrate = scan.has_streaming
         || scan.has_routes
         || has_work_policy
-        || protocol_may_hydrate_ssr(protocol, entry, has_assets);
+        || protocol_may_hydrate_ssr(protocol, entry, template_jsons, has_assets);
 
     let mut mask = 0_u32;
     if scan.has_for {
@@ -198,15 +224,16 @@ fn raw_html_may_contain_custom_element(html: &str) -> bool {
 fn protocol_may_hydrate_ssr(
     protocol: &WebUIProtocol,
     entry: Option<&str>,
+    template_jsons: &[&str],
     has_assets: bool,
 ) -> bool {
     if protocol.fragments.is_empty() || protocol.components.is_empty() {
         return true;
     }
-    if protocol
-        .components
-        .values()
-        .any(|c| c.ssr_only_html || c.template_json.contains(r#""clonable":true"#))
+    if protocol.components.values().any(|c| c.ssr_only_html)
+        || template_jsons
+            .iter()
+            .any(|json| json.contains(r#""clonable":true"#))
     {
         return true;
     }
@@ -686,7 +713,7 @@ mod tests {
         protocol.components.insert(
             "my-widget".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<button>Go</button>"}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -698,11 +725,29 @@ mod tests {
         protocol.components.insert(
             "my-form-asset".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
-        let with_form = derive_runtime_features_for_entry(&protocol, Some("index.html"), &[], true);
+        let form_components = vec![ComponentTemplateArtifact {
+            tag_name: "my-form-asset".into(),
+            template: String::new(),
+            template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+            hydration: webui_parser::plugin::StateSurface::None,
+            navigation: webui_parser::plugin::StateSurface::None,
+            template_roots: Vec::new(),
+            hydration_reads: None,
+            reactive_read_triggers: None,
+            is_scripted: true,
+            uses_shadow_dom: false,
+            lazy_templates: Vec::new(),
+        }];
+        let with_form = derive_runtime_features_for_entry(
+            &protocol,
+            Some("index.html"),
+            &form_components,
+            true,
+        );
         assert_eq!(with_form, FEATURE_CLIENT_MOUNT | FEATURE_FORMS);
     }
 
@@ -739,7 +784,7 @@ mod tests {
         protocol.components.insert(
             "my-widget".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -767,7 +812,7 @@ mod tests {
             raw_sig.components.insert(
                 "my-widget".into(),
                 ComponentData {
-                    template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
@@ -795,7 +840,7 @@ mod tests {
             ext_ce.components.insert(
                 "my-widget".into(),
                 ComponentData {
-                    template_json: r#"{"v":8,"h":"<p></p>"}"#.into(),
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
@@ -844,19 +889,29 @@ mod tests {
         protocol.components.insert(
             "my-form".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<input>","fc":1,"wp":1}"#.into(),
+                has_client_template: true,
                 work_policy: ComponentWorkPolicy::LazyHydration as i32,
                 ..Default::default()
             },
         );
         protocol.client_fragments.insert(
             "my-form::lazy:@0".into(),
-            webui_protocol::ClientFragmentData {
-                template_json: r#"{"v":8,"h":"<div></div>"}"#.into(),
-                ..Default::default()
-            },
+            webui_protocol::ClientFragmentData::default(),
         );
-        let features = derive_runtime_features(&protocol, &[], false);
+        let components = vec![ComponentTemplateArtifact {
+            tag_name: "my-form".into(),
+            template: String::new(),
+            template_json: r#"{"v":8,"h":"<input>","fc":1,"wp":1}"#.into(),
+            hydration: webui_parser::plugin::StateSurface::None,
+            navigation: webui_parser::plugin::StateSurface::None,
+            template_roots: Vec::new(),
+            hydration_reads: None,
+            reactive_read_triggers: None,
+            is_scripted: true,
+            uses_shadow_dom: false,
+            lazy_templates: Vec::new(),
+        }];
+        let features = derive_runtime_features(&protocol, &components, false);
         assert_eq!(features, FEATURE_ALL);
     }
 
@@ -866,7 +921,7 @@ mod tests {
         protocol.components.insert(
             "my-card".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<div></div>"}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
@@ -882,12 +937,25 @@ mod tests {
             "my-form".into(),
             ComponentData {
                 ssr_only_html: true,
-                template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
+        let components = vec![ComponentTemplateArtifact {
+            tag_name: "my-form".into(),
+            template: String::new(),
+            template_json: r#"{"v":8,"h":"<input>","fc":1}"#.into(),
+            hydration: webui_parser::plugin::StateSurface::None,
+            navigation: webui_parser::plugin::StateSurface::None,
+            template_roots: Vec::new(),
+            hydration_reads: None,
+            reactive_read_triggers: None,
+            is_scripted: true,
+            uses_shadow_dom: false,
+            lazy_templates: Vec::new(),
+        }];
         assert_eq!(
-            derive_runtime_features(&protocol, &[], false),
+            derive_runtime_features(&protocol, &components, false),
             FEATURE_FORMS | FEATURE_HYDRATE
         );
     }
@@ -916,7 +984,8 @@ mod tests {
             "my-banner".into(),
             ComponentData {
                 ssr_only_html: true,
-                template_json: r#"{"v":8,"h":"<header>Banner</header>","th":1}"#.into(),
+                is_template_host: true,
+                has_client_template: true,
                 ..Default::default()
             },
         )]);
@@ -1111,8 +1180,7 @@ mod tests {
         protocol.components.insert(
             "clonable-card".into(),
             ComponentData {
-                template_json: r#"{"v":8,"h":"<p></p>","sd":{"mode":"open","clonable":true}}"#
-                    .into(),
+                has_client_template: true,
                 ..Default::default()
             },
         );

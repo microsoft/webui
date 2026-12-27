@@ -58,6 +58,16 @@ fn lazy_bench(c: &mut Criterion) {
     assert!(eager.lazy_pack_files.is_empty());
     assert_eq!(lazy.lazy_pack_files.len(), 1);
     let pack_bytes = lazy.lazy_pack_files[0].content.len();
+    let mut lazy_template_jsons: std::collections::HashMap<String, String> = lazy
+        .component_templates
+        .iter()
+        .map(|a| (a.tag_name.clone(), a.template_json.clone()))
+        .collect();
+    for id in lazy.protocol.client_fragments.keys() {
+        if let Some(json) = lazy.component_template_json(id) {
+            lazy_template_jsons.insert(id.clone(), json.to_owned());
+        }
+    }
     let eager = Protocol::new(eager.protocol);
     let lazy = Protocol::new(lazy.protocol);
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
@@ -93,7 +103,12 @@ fn lazy_bench(c: &mut Criterion) {
     }
     // Build-time only: hosts serve the rendered pack as a static file.
     c.bench_function("lazy/pack_render", |b| {
-        b.iter(|| black_box(lazy.render_lazy_pack(black_box(REGION)).unwrap()));
+        b.iter(|| {
+            black_box(
+                lazy.render_lazy_pack(black_box(REGION), black_box(&lazy_template_jsons))
+                    .unwrap(),
+            )
+        });
     });
 }
 

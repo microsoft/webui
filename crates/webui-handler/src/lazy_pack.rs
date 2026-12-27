@@ -13,7 +13,7 @@
 mod serialization;
 
 use crate::{route_handler, HandlerError, Protocol, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use webui_protocol::web_ui_fragment::Fragment;
 
 impl Protocol {
@@ -39,8 +39,12 @@ impl Protocol {
     /// Returns the same errors as [`Self::lazy_pack_templates`], plus
     /// serialization failures.
     #[must_use = "publish the rendered pack"]
-    pub fn render_lazy_pack(&self, region: &str) -> Result<String> {
-        serialization::write(&Pack::select(self, region)?)
+    pub fn render_lazy_pack(
+        &self,
+        region: &str,
+        template_jsons: &HashMap<String, String>,
+    ) -> Result<String> {
+        serialization::write(&Pack::select(self, region)?, template_jsons)
     }
 
     /// Render a region's pack omitting components and styles already carried by
@@ -52,14 +56,15 @@ impl Protocol {
         region: &str,
         excluded: &HashSet<&str>,
         shared: &[String],
+        template_jsons: &HashMap<String, String>,
     ) -> Result<(String, Vec<&str>)> {
         let full = Pack::select(self, region)?;
         let stylesheets = full.styles.link_hrefs();
         if excluded.is_empty() {
-            return Ok((serialization::write(&full)?, stylesheets));
+            return Ok((serialization::write(&full, template_jsons)?, stylesheets));
         }
         let deduped = Pack::select_deduped(self, region, excluded, shared)?;
-        Ok((serialization::write(&deduped)?, stylesheets))
+        Ok((serialization::write(&deduped, template_jsons)?, stylesheets))
     }
 
     /// Render a content-addressed shared component pack chunk under `dir_prefix`.
@@ -68,6 +73,7 @@ impl Protocol {
         &self,
         component_ids: &[&str],
         dir_prefix: &str,
+        template_jsons: &HashMap<String, String>,
     ) -> Result<(String, String, Vec<String>)> {
         self.ensure_style_metadata()?;
         let document = self.protocol();
@@ -103,6 +109,7 @@ impl Protocol {
             &inventory,
             &style_inventory,
             dir_prefix,
+            template_jsons,
         )?;
         Ok((file_name, content, link_hrefs))
     }
@@ -221,7 +228,7 @@ fn collect_resources<'a>(protocol: &'a Protocol, root: &'a str) -> Result<Vec<&'
         }
         if document
             .client_template(id)
-            .is_some_and(|data| !data.metadata.is_empty() || !data.legacy_html.is_empty())
+            .is_some_and(|data| data.has_webui_template || !data.legacy_html.is_empty())
         {
             selected.push(id);
         }
@@ -261,9 +268,10 @@ mod tests {
         WebUIFragment, WebUIProtocol,
     };
 
-    fn fixture() -> Protocol {
+    fn fixture() -> (Protocol, HashMap<String, String>) {
         let root = lazy_fragment_id("app-shell", 0);
         let nested = lazy_fragment_id("app-shell", 1);
+        let mut template_jsons = HashMap::new();
         let mut document = WebUIProtocol::new(HashMap::from([
             (
                 "app-shell".to_owned(),
@@ -294,35 +302,37 @@ mod tests {
             document.components.insert(
                 tag.to_owned(),
                 ComponentData {
-                    template_json: format!(r#"{{"h":"<p>{tag}</p>","v":8}}"#),
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
+            template_jsons.insert(tag.to_owned(), format!(r#"{{"h":"<p>{tag}</p>","v":8}}"#));
         }
         for id in [root, nested] {
             document.client_fragments.insert(
-                id,
+                id.clone(),
                 ClientFragmentData {
                     owner: "app-shell".into(),
                     entry: true,
-                    template_json: r#"{"h":"<p>Inline</p>","v":8}"#.into(),
                     ..Default::default()
                 },
             );
+            template_jsons.insert(id, r#"{"h":"<p>Inline</p>","v":8}"#.into());
         }
-        Protocol::new(document)
+        (Protocol::new(document), template_jsons)
     }
 
     #[test]
     fn packs_omit_owner_templates_and_nested_regions() {
-        let protocol = fixture();
+        let (protocol, template_jsons) = fixture();
         let region = lazy_fragment_id("app-shell", 0);
         assert_eq!(
             protocol.lazy_pack_templates(&region).unwrap(),
             [region.as_str(), "settings-form"]
         );
         let pack: Value =
-            serde_json::from_str(&protocol.render_lazy_pack(&region).unwrap()).unwrap();
+            serde_json::from_str(&protocol.render_lazy_pack(&region, &template_jsons).unwrap())
+                .unwrap();
         assert_eq!(pack["type"], "webui-pack");
         assert_eq!(pack["version"], 1);
         assert_eq!(pack["fragment"], region);
@@ -356,14 +366,14 @@ mod tests {
 
     #[test]
     fn rendering_is_deterministic_and_rejects_unknown_regions() {
-        let protocol = fixture();
+        let (protocol, template_jsons) = fixture();
         let region = lazy_fragment_id("app-shell", 0);
         assert_eq!(
-            protocol.render_lazy_pack(&region).unwrap(),
-            protocol.render_lazy_pack(&region).unwrap()
+            protocol.render_lazy_pack(&region, &template_jsons).unwrap(),
+            protocol.render_lazy_pack(&region, &template_jsons).unwrap()
         );
         assert!(matches!(
-            protocol.render_lazy_pack("app-shell::lazy:@9"),
+            protocol.render_lazy_pack("app-shell::lazy:@9", &template_jsons),
             Err(HandlerError::MissingFragment(_))
         ));
         assert!(matches!(

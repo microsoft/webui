@@ -11,7 +11,7 @@ mod render;
 mod serialize;
 mod traversal;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use webui_protocol::{ComponentAssetStylePreload, WebUIProtocol};
 
 use crate::WebUIError;
@@ -141,17 +141,19 @@ impl ComponentAssetGraph {
 #[must_use = "component asset graph files must be written or otherwise consumed"]
 pub fn render_component_assets(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     entry: &str,
     roots: &[String],
     emit_metafile: bool,
 ) -> Result<ComponentAssetGraph, WebUIError> {
-    let (mut graph, metafile) = render_graph(protocol, entry, roots, emit_metafile)?;
+    let (mut graph, metafile) =
+        render_graph(protocol, template_jsons, entry, roots, emit_metafile)?;
     graph.metafile = metafile
         .map(|metafile| {
-            let features = crate::runtime_features::derive_runtime_features_for_entry(
+            let features = crate::runtime_features::derive_runtime_features_from_template_jsons(
                 protocol,
                 Some(entry),
-                &[],
+                template_jsons,
                 true,
             );
             metafile::render_metafile(Some(&metafile), &[], &[], features)
@@ -164,6 +166,7 @@ pub fn render_component_assets(
 /// of its outputs for the build metafile. Neither exists without roots.
 pub(crate) fn render_graph(
     protocol: &WebUIProtocol,
+    template_jsons: &HashMap<String, String>,
     entry: &str,
     roots: &[String],
     emit_metafile: bool,
@@ -183,12 +186,13 @@ pub(crate) fn render_graph(
     }
 
     let plan = graph::plan_component_assets(protocol, entry, roots)?;
-    let rendered = render::render_component_asset_graph(protocol, &plan, emit_metafile)?;
+    let rendered =
+        render::render_component_asset_graph(protocol, template_jsons, &plan, emit_metafile)?;
     let style_preloads = collect_component_asset_style_preloads(protocol, &plan);
     let referenced_style_hrefs = collect_component_asset_referenced_style_hrefs(protocol, &plan);
     validate_unique_asset_file_names(&rendered.files)?;
-    let metafile =
-        emit_metafile.then(|| metafile::collect_asset_graph(protocol, &rendered.outputs));
+    let metafile = emit_metafile
+        .then(|| metafile::collect_asset_graph(protocol, template_jsons, &rendered.outputs));
 
     Ok((
         ComponentAssetGraph {
@@ -404,15 +408,24 @@ mod tests {
         protocol.components.insert(
             "legacy-card".to_string(),
             ComponentData {
-                template_json: r#"{"h":"<p>Legacy</p>"}"#.to_string(),
+                has_client_template: true,
                 css: ".legacy{display:block}".to_string(),
                 ..Default::default()
             },
         );
+        let template_jsons = HashMap::from([(
+            "legacy-card".to_string(),
+            r#"{"h":"<p>Legacy</p>"}"#.to_string(),
+        )]);
 
-        let error =
-            render_component_assets(&protocol, "index.html", &["legacy-card".to_string()], false)
-                .expect_err("current component assets require style closure metadata");
+        let error = render_component_assets(
+            &protocol,
+            &template_jsons,
+            "index.html",
+            &["legacy-card".to_string()],
+            false,
+        )
+        .expect_err("current component assets require style closure metadata");
         assert!(error
             .to_string()
             .contains("requires missing style closure metadata"));
@@ -439,15 +452,17 @@ mod tests {
                 contains_boundary: false,
             },
         );
+        let mut template_jsons = HashMap::new();
         for tag in ["entry-card", "deferred-card"] {
             protocol.components.insert(
                 tag.to_string(),
                 ComponentData {
-                    template_json: r#"{"h":"<div></div>"}"#.to_string(),
+                    has_client_template: true,
                     css: format!(".{tag}{{display:block}}"),
                     ..Default::default()
                 },
             );
+            template_jsons.insert(tag.to_string(), r#"{"h":"<div></div>"}"#.to_string());
         }
         protocol.style_closures.insert(
             "entry-card".to_string(),
@@ -466,6 +481,7 @@ mod tests {
 
         let graph = render_component_assets(
             &protocol,
+            &template_jsons,
             "index.html",
             &["deferred-card".to_string()],
             false,
@@ -495,6 +511,7 @@ mod tests {
             }
             let error = render_component_assets(
                 &invalid,
+                &template_jsons,
                 "index.html",
                 &["deferred-card".to_string()],
                 false,
@@ -508,9 +525,13 @@ mod tests {
             "outside-card".to_string(),
             ComponentData {
                 css: ".outside{}".to_string(),
-                template_json: r#"{"h":"<p>Outside</p>"}"#.to_string(),
+                has_client_template: true,
                 ..Default::default()
             },
+        );
+        template_jsons.insert(
+            "outside-card".to_string(),
+            r#"{"h":"<p>Outside</p>"}"#.to_string(),
         );
         outside
             .style_closures
@@ -520,6 +541,7 @@ mod tests {
             .push("outside-card".to_string());
         assert!(render_component_assets(
             &outside,
+            &template_jsons,
             "index.html",
             &["deferred-card".to_string()],
             false,
@@ -540,10 +562,14 @@ mod tests {
         protocol.components.insert(
             "proto-card".to_string(),
             ComponentData {
-                template_json: r#"{"h":"<p>\"__proto__\":literal</p>","l":[3,1],"tx":[[[1,0],[0]]],"dp":{"__proto__":[0]},"p":[["__proto__","label"]],"v":8}"#.to_string(),
+                has_client_template: true,
                 ..Default::default()
             },
         );
+        let template_jsons = HashMap::from([(
+            "proto-card".to_string(),
+            r#"{"h":"<p>\"__proto__\":literal</p>","l":[3,1],"tx":[[[1,0],[0]]],"dp":{"__proto__":[0]},"p":[["__proto__","label"]],"v":8}"#.to_string(),
+        )]);
         protocol.style_closures.insert(
             "proto-card".to_string(),
             ComponentStyleClosure {
@@ -552,9 +578,14 @@ mod tests {
             },
         );
 
-        let graph =
-            render_component_assets(&protocol, "index.html", &["proto-card".to_string()], false)
-                .expect("render proto component asset");
+        let graph = render_component_assets(
+            &protocol,
+            &template_jsons,
+            "index.html",
+            &["proto-card".to_string()],
+            false,
+        )
+        .expect("render proto component asset");
         let asset = graph
             .files
             .iter()

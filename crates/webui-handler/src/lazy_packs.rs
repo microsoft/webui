@@ -183,8 +183,11 @@ impl LazyPackFile {
 ///
 /// Returns [`HandlerError::Rendering`] when lazy regions reference each other
 /// in a cycle and [`HandlerError::Invariant`] for malformed compiled metadata.
-pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
-    emit_with_module_chunks(protocol, &HashMap::new())
+pub fn emit(
+    protocol: &WebUIProtocol,
+    template_jsons: &mut HashMap<String, String>,
+) -> Result<Vec<LazyPackFile>> {
+    emit_with_module_chunks(protocol, template_jsons, &HashMap::new())
 }
 
 /// Re-emit every lazy-region pack in dependency order with resolved
@@ -195,10 +198,11 @@ pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
 ///
 /// Returns the same errors as [`emit`].
 pub fn emit_with_module_chunks(
-    protocol: &mut WebUIProtocol,
+    protocol: &WebUIProtocol,
+    template_jsons: &mut HashMap<String, String>,
     module_chunks: &HashMap<String, Vec<String>>,
 ) -> Result<Vec<LazyPackFile>> {
-    strip_appended_references(protocol);
+    strip_appended_references(template_jsons);
     let mut regions: Vec<String> = protocol
         .client_fragments
         .iter()
@@ -209,14 +213,14 @@ pub fn emit_with_module_chunks(
         return Ok(Vec::new());
     }
     regions.sort_unstable();
-    let References { children, triggers } = collect_references(protocol)?;
-    let initial = Protocol::new(protocol.clone());
+    let References { children, triggers } = collect_references(template_jsons)?;
+    let view = Protocol::new(protocol.clone());
     let mut contents = HashMap::with_capacity(regions.len());
     for region in &regions {
-        contents.insert(region.as_str(), initial.lazy_pack_templates(region)?);
+        contents.insert(region.as_str(), view.lazy_pack_templates(region)?);
     }
-    let shared_extraction = shared::extract_shared_packs(protocol, &contents, &children, &initial)?;
-    drop(initial);
+    let shared_extraction =
+        shared::extract_shared_packs(protocol, template_jsons, &contents, &children, &view)?;
 
     let mut rendered = Rendered::with_capacity(regions.len());
     let mut finalized = HashSet::new();
@@ -235,8 +239,7 @@ pub fn emit_with_module_chunks(
         if ready.is_empty() {
             return Err(cyclic_packs(&blocked));
         }
-        finalize(protocol, &children, &rendered, &mut finalized)?;
-        let view = Protocol::new(protocol.clone());
+        finalize(template_jsons, &children, &rendered, &mut finalized)?;
         for region in ready {
             let plan = shared_extraction.by_region.get(region);
             let excluded_refs: HashSet<&str>;
@@ -248,7 +251,7 @@ pub fn emit_with_module_chunks(
                 None => (&empty_excluded, &[]),
             };
             let (content, stylesheets) =
-                view.render_lazy_pack_deduped(region, excluded, shared_paths)?;
+                view.render_lazy_pack_deduped(region, excluded, shared_paths, template_jsons)?;
             let owner = protocol.client_fragments[region].owner.clone();
             let file_name = file_name(&owner, &content);
             let trigger = triggers
@@ -276,7 +279,7 @@ pub fn emit_with_module_chunks(
         }
         pending = blocked;
     }
-    finalize(protocol, &children, &rendered, &mut finalized)?;
+    finalize(template_jsons, &children, &rendered, &mut finalized)?;
     let mut files = rendered.into_packs();
     files.extend(shared_extraction.shared_files);
     files.sort_unstable_by(|left, right| left.file_name.cmp(&right.file_name));
@@ -352,9 +355,10 @@ mod tests {
 
     /// `app-shell` owns an eager `shared-badge`, an intent region that adds
     /// `settings-form`, and a nested demand region inside it.
-    fn fixture() -> WebUIProtocol {
+    fn fixture() -> (WebUIProtocol, HashMap<String, String>) {
         let root = lazy_fragment_id("app-shell", 0);
         let nested = lazy_fragment_id("app-shell", 1);
+        let mut template_jsons = HashMap::new();
         let mut document = WebUIProtocol::new(HashMap::from([
             (
                 "app-shell".to_owned(),
@@ -392,10 +396,11 @@ mod tests {
             document.components.insert(
                 tag.to_owned(),
                 ComponentData {
-                    template_json: json,
+                    has_client_template: true,
                     ..Default::default()
                 },
             );
+            template_jsons.insert(tag.to_owned(), json);
         }
         for (id, json) in [
             (
@@ -405,22 +410,22 @@ mod tests {
             (nested, r#"{"h":"<p>Deep</p>","v":8}"#.to_owned()),
         ] {
             document.client_fragments.insert(
-                id,
+                id.clone(),
                 ClientFragmentData {
                     owner: "app-shell".into(),
                     entry: true,
-                    template_json: json,
                     ..Default::default()
                 },
             );
+            template_jsons.insert(id, json);
         }
-        document
+        (document, template_jsons)
     }
 
     #[test]
     fn packs_report_their_region_owner_trigger_and_components() {
-        let mut protocol = fixture();
-        let mut packs = emit(&mut protocol).unwrap();
+        let (protocol, mut template_jsons) = fixture();
+        let mut packs = emit(&protocol, &mut template_jsons).unwrap();
         packs.sort_unstable_by(|left, right| left.region.cmp(&right.region));
         let [outer, nested] = packs.as_slice() else {
             panic!("expected two packs, got {packs:?}");
@@ -446,8 +451,11 @@ mod tests {
 
     /// [`fixture`] with a nested region that adds `theme-picker`, compiled
     /// with `strategy` and a stylesheet on each of the `styled` components.
-    fn styled_fixture(strategy: CssStrategy, styled: &[&str]) -> WebUIProtocol {
-        let mut document = fixture();
+    fn styled_fixture(
+        strategy: CssStrategy,
+        styled: &[&str],
+    ) -> (WebUIProtocol, HashMap<String, String>) {
+        let (mut document, mut template_jsons) = fixture();
         document.fragments.insert(
             lazy_fragment_id("app-shell", 1),
             FragmentList {
@@ -461,9 +469,13 @@ mod tests {
         document.components.insert(
             "theme-picker".to_owned(),
             ComponentData {
-                template_json: r#"{"h":"<select></select>","v":8}"#.to_owned(),
+                has_client_template: true,
                 ..Default::default()
             },
+        );
+        template_jsons.insert(
+            "theme-picker".to_owned(),
+            r#"{"h":"<select></select>","v":8}"#.to_owned(),
         );
         document.set_css_strategy(strategy);
         for tag in styled {
@@ -489,21 +501,14 @@ mod tests {
             );
         }
         document.populate_style_closures(&["app-shell"]);
-        document
-    }
-
-    fn template_json<'a>(protocol: &'a WebUIProtocol, id: &str) -> &'a str {
-        protocol.components.get(id).map_or_else(
-            || protocol.client_fragments[id].template_json.as_str(),
-            |component| component.template_json.as_str(),
-        )
+        (document, template_jsons)
     }
 
     #[test]
     fn link_builds_list_the_stylesheets_each_pack_registers_beside_its_path() {
         let styled = ["shared-badge", "settings-form", "theme-picker"];
-        let mut protocol = styled_fixture(CssStrategy::Link, &styled);
-        let packs = emit(&mut protocol).unwrap();
+        let (protocol, mut template_jsons) = styled_fixture(CssStrategy::Link, &styled);
+        let packs = emit(&protocol, &mut template_jsons).unwrap();
         let root = lazy_fragment_id("app-shell", 0);
         let nested = lazy_fragment_id("app-shell", 1);
         let pack = |region: &str| packs.iter().find(|pack| pack.region == region).unwrap();
@@ -511,13 +516,13 @@ mod tests {
         // The owner already loads the badge, so only the form's stylesheet is
         // the outer region's own. The nested region is listed where its
         // condition lives: in the outer region's template.
-        let owner = template_json(&protocol, "app-shell");
+        let owner = template_jsons["app-shell"].as_str();
         let expected = format!(
             r#","lp":{{"{root}":"{}"}},"lc":{{"{root}":["settings-form.css"]}}}}"#,
             pack(&root).path()
         );
         assert!(owner.ends_with(&expected), "{owner}");
-        let region = template_json(&protocol, &root);
+        let region = template_jsons[&root].as_str();
         let expected = format!(
             r#","lp":{{"{nested}":"{}"}},"lc":{{"{nested}":["theme-picker.css"]}}}}"#,
             pack(&nested).path()
@@ -539,18 +544,17 @@ mod tests {
         assert_eq!(resources["settings-form"]["href"], "settings-form.css");
         assert!(resources.get("shared-badge").is_none(), "{resources}");
 
-        let mut again = styled_fixture(CssStrategy::Link, &styled);
-        assert_eq!(emit(&mut again).unwrap(), packs);
-        assert_eq!(again.components, protocol.components);
-        assert_eq!(again.client_fragments, protocol.client_fragments);
+        let (again, mut again_jsons) = styled_fixture(CssStrategy::Link, &styled);
+        assert_eq!(emit(&again, &mut again_jsons).unwrap(), packs);
+        assert_eq!(again_jsons, template_jsons);
     }
 
     #[test]
     fn regions_without_link_stylesheets_are_left_out_of_lc() {
         let root = lazy_fragment_id("app-shell", 0);
         let nested = lazy_fragment_id("app-shell", 1);
-        let mut protocol = styled_fixture(CssStrategy::Link, &["theme-picker"]);
-        let packs = emit(&mut protocol).unwrap();
+        let (protocol, mut template_jsons) = styled_fixture(CssStrategy::Link, &["theme-picker"]);
+        let packs = emit(&protocol, &mut template_jsons).unwrap();
         let reported = |region: &str| {
             packs
                 .iter()
@@ -559,21 +563,21 @@ mod tests {
         };
         assert_eq!(reported(&root), Some(Vec::new()));
         assert_eq!(reported(&nested), Some(vec!["theme-picker.css".to_owned()]));
-        let owner = template_json(&protocol, "app-shell");
+        let owner = template_jsons["app-shell"].as_str();
         assert!(
             owner.contains(r#""lp":"#) && !owner.contains(r#""lc""#),
             "{owner}"
         );
-        let region = template_json(&protocol, &root);
+        let region = template_jsons[&root].as_str();
         assert!(
             region.contains(&format!(r#""lc":{{"{nested}":["theme-picker.css"]}}"#)),
             "{region}"
         );
 
-        let mut unstyled = fixture();
-        emit(&mut unstyled).unwrap();
+        let (unstyled, mut unstyled_jsons) = fixture();
+        emit(&unstyled, &mut unstyled_jsons).unwrap();
         for id in ["app-shell", root.as_str()] {
-            let json = template_json(&unstyled, id);
+            let json = unstyled_jsons[id].as_str();
             assert!(
                 json.contains(r#""lp":"#) && !json.contains(r#""lc""#),
                 "{json}"
@@ -585,8 +589,8 @@ mod tests {
     fn style_and_module_packs_carry_css_text_and_list_no_stylesheets() {
         let styled = ["shared-badge", "settings-form", "theme-picker"];
         for strategy in [CssStrategy::Style, CssStrategy::Module] {
-            let mut protocol = styled_fixture(strategy, &styled);
-            let packs = emit(&mut protocol).unwrap();
+            let (protocol, mut template_jsons) = styled_fixture(strategy, &styled);
+            let packs = emit(&protocol, &mut template_jsons).unwrap();
             assert_eq!(packs.len(), 2);
             assert!(packs
                 .iter()
@@ -595,17 +599,7 @@ mod tests {
                 packs.iter().all(|pack| pack.stylesheets.is_empty()),
                 "{strategy:?} packs carry CSS text, so they report no stylesheets"
             );
-            let templates = protocol
-                .components
-                .values()
-                .map(|component| &component.template_json)
-                .chain(
-                    protocol
-                        .client_fragments
-                        .values()
-                        .map(|fragment| &fragment.template_json),
-                );
-            for json in templates {
+            for json in template_jsons.values() {
                 assert!(!json.contains(r#""lc""#), "{json}");
             }
         }
@@ -613,13 +607,12 @@ mod tests {
 
     #[test]
     fn regions_without_a_declaring_condition_are_invalid_metadata() {
-        let mut protocol = fixture();
-        protocol
-            .components
-            .get_mut("app-shell")
-            .unwrap()
-            .template_json = r#"{"h":"<p></p>","v":8}"#.to_owned();
-        let error = emit(&mut protocol).unwrap_err();
+        let (protocol, mut template_jsons) = fixture();
+        template_jsons.insert(
+            "app-shell".to_owned(),
+            r#"{"h":"<p></p>","v":8}"#.to_owned(),
+        );
+        let error = emit(&protocol, &mut template_jsons).unwrap_err();
         assert!(matches!(error, HandlerError::Invariant(_)), "{error}");
         assert!(error.to_string().contains("app-shell::lazy:@0"), "{error}");
     }
@@ -636,7 +629,7 @@ mod tests {
 
     #[test]
     fn re_emitting_packs_without_module_chunks_replaces_existing_references_idempotently() {
-        let mut protocol = fixture();
+        let (mut protocol, mut template_jsons) = fixture();
         protocol
             .components
             .get_mut("settings-form")
@@ -644,14 +637,15 @@ mod tests {
             .css_href = "settings-form.css".to_owned();
         protocol.populate_style_closures(&["app-shell"]);
 
-        let first = emit(&mut protocol).unwrap();
-        let owner_after_first = protocol.components["app-shell"].template_json.clone();
+        let first = emit(&protocol, &mut template_jsons).unwrap();
+        let owner_after_first = template_jsons["app-shell"].clone();
         assert_eq!(owner_after_first.matches(r#""lp":"#).count(), 1);
         assert_eq!(owner_after_first.matches(r#""lc":"#).count(), 1);
 
-        let second = emit_with_module_chunks(&mut protocol, &HashMap::new()).unwrap();
+        let second =
+            emit_with_module_chunks(&protocol, &mut template_jsons, &HashMap::new()).unwrap();
         assert_eq!(second, first);
-        let owner_after_second = &protocol.components["app-shell"].template_json;
+        let owner_after_second = &template_jsons["app-shell"];
         assert_eq!(
             owner_after_second.matches(r#""lp":"#).count(),
             1,
