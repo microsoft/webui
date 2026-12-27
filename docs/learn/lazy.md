@@ -69,14 +69,12 @@ component scripts; it never renders or requests application state.
 
 Prefetching limits competition with the page's startup work:
 
-- Eager and idle prefetches use low fetch priority. Intent and `$prefetch()` use
-  low priority until the window `load` event and high priority after it. Opening
-  a region always uses high priority.
-- Component scripts load through your bundler's `import()`, which takes no
-  priority hint, and browsers raise stylesheet preloads to high priority. So a
-  prefetch before the window `load` event fetches only the pack and starts the
-  region's stylesheets and scripts once the page has loaded. Opening a region
-  loads everything immediately.
+- Compiled lazy modules and component scripts load through your bundler's
+  `import()`, which takes no priority hint, and browsers raise stylesheet
+  preloads to high priority. So speculative prefetches (`eager`, `idle`,
+  `intent`, and `$prefetch()`) wait until the window `load` event before
+  starting the region's module, stylesheets, and scripts. Opening a region
+  bypasses the wait and loads everything immediately.
 - While the browser prerenders the page (`document.prerendering`), nothing is
   prefetched; prefetching starts when the page is shown. Opening a region never
   waits.

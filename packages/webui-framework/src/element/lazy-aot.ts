@@ -57,6 +57,7 @@ interface RegionRec {
   r: number;
   pr?: LazyPriority;
   d?: ComponentStyles[];
+  gw?: () => void;
   a?: boolean;
 }
 
@@ -515,6 +516,7 @@ function classifyFailure(r: RegionRec, error: unknown, beforeCount: number): Laz
 
 function promoteHigh(r: RegionRec): void {
   r.pr = 'high';
+  r.gw?.();
   flushDeferred(r);
   preloadStylesFor(r, 'high');
 }
@@ -591,10 +593,22 @@ function loadLazyBlock(
   let scriptWork: Promise<void> | undefined;
   if (high) ls.set(ownerKey, 0);
 
-  const pending = Promise.resolve()
+  const waitGate = !high && typeof document < 'u' && document.readyState !== 'complete'
+    ? new Promise<void>((resolve) => {
+        const wake = (): void => {
+          if (r.gw !== wake) return;
+          r.gw = undefined;
+          resolve();
+        };
+        r.gw = wake;
+        afterLoad(wake);
+      })
+    : Promise.resolve();
+
+  const pending = waitGate
     .then(() => {
       onBeforeRegister?.();
-      scriptWork = runRegionScripts(r, priority);
+      scriptWork = runRegionScripts(r, r.pr ?? priority);
       return retryUrl
         ? (import(/* @vite-ignore */ `${retryUrl}${retryUrl.includes('?') ? '&' : '?'}webui-retry=${attempt}`) as Promise<{ register(): void }>)
         : loader();

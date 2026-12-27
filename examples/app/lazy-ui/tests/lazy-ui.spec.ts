@@ -658,25 +658,19 @@ test('resource and state requests respect the demo catalog base path', async ({ 
   }
 });
 
-test('before the load event a prefetch fetches only the pack, at low priority', async ({ page }) => {
+test('before the load event a prefetch waits until load instead of competing with startup', async ({ page }) => {
   const loading = await holdLoad(page);
   try {
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await hydrated(page);
     expect(await page.evaluate(() => document.readyState)).toBe('interactive');
-    const pack = page.waitForResponse(response => isPackOf('lazy-dialog', response.url()));
     await page.getByRole('button', { name: 'View settings', exact: true }).hover();
-    expect((await pack).ok()).toBe(true);
-    // The preview's script and stylesheet wait for the load event.
+    // Dynamic import() has no low-priority hint, so speculative prefetches hold
+    // the lazy module, script, and stylesheet until the load event.
     await page.waitForTimeout(300);
-    expect(loading.requests).toEqual([
-      {
-        kind: 'pack',
-        path: expect.stringMatching(/\/lazy-dialog-lazy-0\.client-/),
-        priority: expect.stringMatching(/^(Low|High)$/),
-      },
-    ]);
+    expect(loading.requests).toEqual([]);
     const afterLoad = Promise.all([
+      page.waitForResponse(response => isPackOf('lazy-dialog', response.url())),
       page.waitForResponse(response => isPreviewScript(response.url())),
       page.waitForResponse(response => isPreviewStylesheet(response.url())),
       page.waitForResponse(response => isPackOf('lazy-popover', response.url())),
@@ -686,8 +680,8 @@ test('before the load event a prefetch fetches only the pack, at low priority', 
   } finally {
     loading.release();
   }
-  // Once the load event began, the script and stylesheet started, and the idle
-  // prefetch fetched the activity pack, also at low priority.
+  // Once the load event began, the prefetched settings module, script,
+  // stylesheet, and idle activity module all started after startup completed.
   const timing = await page.evaluate(() => {
     const [navigation] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
     const resources = performance.getEntriesByType('resource').map(({ name, startTime }) => ({ name, startTime }));
@@ -695,8 +689,12 @@ test('before the load event a prefetch fetches only the pack, at low priority', 
   });
   const startOf = (matches: (url: string) => boolean): number | undefined =>
     timing.resources.find(({ name }) => matches(name))?.startTime;
-  expect(startOf(url => isPackOf('lazy-dialog', url))).toBeLessThan(timing.loadEventStart);
-  for (const matches of [isPreviewScript, isPreviewStylesheet, (url: string) => isPackOf('lazy-popover', url)]) {
+  for (const matches of [
+    (url: string) => isPackOf('lazy-dialog', url),
+    isPreviewScript,
+    isPreviewStylesheet,
+    (url: string) => isPackOf('lazy-popover', url),
+  ]) {
     expect(startOf(matches)).toBeGreaterThanOrEqual(timing.loadEventStart);
   }
   expect(loading.requests.filter(({ kind }) => kind === 'pack').map(({ path }) => path)).toEqual([

@@ -21,8 +21,12 @@ export class MpSearchBar extends WebUIElement {
   onSubmit(event: SubmitEvent): void {
     event.preventDefault();
 
+    const form = event.currentTarget instanceof HTMLFormElement ? event.currentTarget : null;
+    const input = form?.querySelector<HTMLInputElement>('input[name="q"]');
+    const query = (input ? input.value : this.query).trim();
+    this.query = query;
+
     const url = new URL(this.action, window.location.origin);
-    const query = this.query.trim();
     if (query) {
       url.searchParams.set('q', query);
     }

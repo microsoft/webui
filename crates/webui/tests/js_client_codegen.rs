@@ -1210,3 +1210,75 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         "expected two independent fragment-local root groups, got:\n{multi_routes}"
     );
 }
+
+#[test]
+fn component_asset_roots_with_css_bundle_avoids_stale_style_chunk_indices() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><entry-shell></entry-shell></body></html>",
+        ),
+        (
+            "entry-shell/entry-shell.html",
+            "<template shadowrootmode=\"open\"><entry-leaf></entry-leaf></template>",
+        ),
+        ("entry-shell/entry-shell.css", ":host { color: navy; }"),
+        ("entry-shell/entry-shell.ts", "export class EntryShell {}"),
+        (
+            "entry-leaf/entry-leaf.html",
+            "<template><p>{{msg}}</p></template>",
+        ),
+        ("entry-leaf/entry-leaf.css", "p { color: teal; }"),
+        (
+            "asset-dialog/asset-dialog.html",
+            "<template shadowrootmode=\"open\"><asset-detail></asset-detail></template>",
+        ),
+        ("asset-dialog/asset-dialog.css", ":host { padding: 12px; }"),
+        (
+            "asset-detail/asset-detail.html",
+            "<template><span class=\"detail\">{{body}}</span></template>",
+        ),
+        (
+            "asset-detail/asset-detail.css",
+            ".detail { color: crimson; }",
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Shadow,
+        css_bundle: true,
+        prune_standalone_css: true,
+        plugin: Some(Plugin::WebUI),
+        component_asset_roots: vec!["asset-dialog".to_string()],
+        ..BuildOptions::default()
+    })
+    .expect("build with component_asset_roots and css_bundle");
+
+    let client = built.js_client_output.as_ref().expect("AOT client output");
+    let dialog_mod = client
+        .file("aot/components/asset-dialog.client.mjs")
+        .expect("asset-dialog AOT module");
+    assert!(
+        dialog_mod.contains("../styles/asset-dialog.client.mjs"),
+        "asset-dialog must reference its own per-component style module, not a stale chunk:\n{dialog_mod}"
+    );
+    assert!(
+        dialog_mod.contains("../styles/asset-detail.client.mjs"),
+        "asset-dialog must reference its child per-component style module:\n{dialog_mod}"
+    );
+    assert!(
+        !dialog_mod.contains("../styles/chunk-"),
+        "asset-dialog must not reference renumbered/pruned style chunks:\n{dialog_mod}"
+    );
+    let emitted_css: std::collections::HashSet<&str> = built
+        .css_files
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        emitted_css.contains("asset-dialog.css") && emitted_css.contains("asset-detail.css"),
+        "per-component CSS for asset-only closure must survive standalone-CSS pruning; emitted: {emitted_css:?}"
+    );
+}

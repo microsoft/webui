@@ -231,7 +231,16 @@ fn emit_default_js_client(
             merged
                 .style_closures
                 .entry(name.clone())
-                .or_insert_with(|| closure.clone());
+                .or_insert_with(|| {
+                    let mut cloned = closure.clone();
+                    // Asset-only closures were snapshotted before `retain_entry_protocol`
+                    // renumbered `protocol.style_chunks` and before standalone-CSS pruning
+                    // dropped asset-only chunk files. Clear stale chunk indices so AOT
+                    // delivery resolves per-component stylesheets kept via
+                    // `referenced_style_hrefs`.
+                    cloned.style_chunks.clear();
+                    cloned
+                });
         }
         crate::emit_js_client(&merged, &client_options)
     } else if raw.protocol.build_id.is_empty() {
