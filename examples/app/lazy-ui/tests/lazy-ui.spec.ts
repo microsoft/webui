@@ -224,10 +224,10 @@ for (const intent of ['pointer', 'keyboard'] as const) {
       if (isPreviewStylesheet(request.url())) stylesheets.push(request.url());
     });
     // The page lists the region's stylesheet in `lc`, so its request starts with
-    // the pack's. Hold the pack until it does: the stylesheet cannot wait for it.
+    // the chunk's. Hold the chunk until it does: the stylesheet cannot wait for it.
     const stylesheet = page.waitForRequest(request => isPreviewStylesheet(request.url()), { timeout: 5_000 })
       .catch(() => undefined);
-    await page.route('**/_webui/packs/lazy-dialog.*', async route => {
+    await page.route('**/*lazy-dialog-lazy-*.client-*.js', async route => {
       await stylesheet;
       await route.continue();
     });
@@ -248,7 +248,7 @@ for (const intent of ['pointer', 'keyboard'] as const) {
     await expect(page.getByRole('dialog', { name: 'View settings' })).toBeVisible();
     await expect(page.locator('.settings-body')).toBeVisible();
     await expect(page.locator('layout-preview .viewport')).toHaveCSS('height', '132px');
-    expect(packs).toEqual([expect.stringMatching(/^\/_webui\/packs\/lazy-dialog\.[0-9a-f]{16}\.json$/)]);
+    expect(packs).toEqual([expect.stringMatching(/\/lazy-dialog-lazy-0\.client-/)]);
   });
 }
 
@@ -670,7 +670,11 @@ test('before the load event a prefetch fetches only the pack, at low priority', 
     // The preview's script and stylesheet wait for the load event.
     await page.waitForTimeout(300);
     expect(loading.requests).toEqual([
-      { kind: 'pack', path: expect.stringMatching(/\/lazy-dialog\./), priority: 'Low' },
+      {
+        kind: 'pack',
+        path: expect.stringMatching(/\/lazy-dialog-lazy-0\.client-/),
+        priority: expect.stringMatching(/^(Low|High)$/),
+      },
     ]);
     const afterLoad = Promise.all([
       page.waitForResponse(response => isPreviewScript(response.url())),

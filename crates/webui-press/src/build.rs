@@ -20,11 +20,11 @@ use webui_tokens::TokenFile;
 
 use crate::appearance::{PreparedAppearance, BOOTSTRAP_SCRIPT};
 use crate::bundler::{
-    bundle_assets, collect_component_scripts_for_html, discover_component_scripts,
-    extract_bundle_scripts, has_framework_package, inject_module_script_tags, inject_script_tag,
-    module_script_tag, page_bundle_signature, resolve_config_component_source,
-    resolve_node_modules, AotClientBundle, BundleOptions, BundleResult, BundleThread,
-    PageBundleEntry, RootBundleEntry, ScriptSource,
+    bundle_assets, collect_component_scripts_for_html, collect_custom_element_tags_in_html,
+    discover_component_scripts, extract_bundle_scripts, has_framework_package,
+    inject_module_script_tags, inject_script_tag, module_script_tag, page_bundle_signature,
+    resolve_config_component_source, resolve_node_modules, AotClientBundle, BundleOptions,
+    BundleResult, BundleThread, PageBundleEntry, RootBundleEntry, ScriptSource,
 };
 use crate::bundler_features::{derive_press_runtime_features, PressHtmlInputs};
 use crate::content::process_content_with_states;
@@ -166,6 +166,8 @@ fn build_press_aot_client(
         output,
         static_hosts: result.required_capabilities.static_hosts,
         component_deps,
+        root_tags: Vec::new(),
+        page_tags: HashMap::new(),
     }))
 }
 
@@ -710,6 +712,7 @@ pub fn build_docs_with_cache(
         None
     };
     let template_shell = regions.template_shell();
+    let root_html_tags = collect_custom_element_tags_in_html(&[template_shell.as_str()]);
     let root_component_scripts =
         collect_component_scripts_for_html(&[template_shell.as_str()], &component_script_index)?;
     let root_bundle = if template_script.is_some() || !root_component_scripts.is_empty() {
@@ -727,6 +730,7 @@ pub fn build_docs_with_cache(
     let mut page_bundles: Vec<PageBundleEntry> = Vec::new();
     let mut page_bundle_ids: HashMap<String, usize> = HashMap::with_capacity(pages.len());
     let mut page_bundle_signatures: HashMap<String, usize> = HashMap::new();
+    let mut page_bundle_tags: HashMap<usize, Vec<String>> = HashMap::new();
     for page in &pages {
         let content = page_contents_with_scripts
             .get(&page.path)
@@ -746,7 +750,17 @@ pub fn build_docs_with_cache(
         if component_scripts.is_empty() && explicit_scripts.is_empty() {
             continue;
         }
-        let signature = page_bundle_signature(&component_scripts, &explicit_scripts, config_dir);
+        let mut extra_tags = collect_custom_element_tags_in_html(&html_sources);
+        if root_bundle.is_some() {
+            extra_tags.retain(|tag| !root_html_tags.contains(tag));
+        }
+        let mut signature =
+            page_bundle_signature(&component_scripts, &explicit_scripts, config_dir);
+        for tag in &extra_tags {
+            signature.push_str("tag:");
+            signature.push_str(tag);
+            signature.push('\n');
+        }
         if let Some(&id) = page_bundle_signatures.get(&signature) {
             page_bundle_ids.insert(page.path.clone(), id);
             continue;
@@ -755,6 +769,9 @@ pub fn build_docs_with_cache(
         let id = page_bundles.len();
         page_bundle_signatures.insert(signature, id);
         page_bundle_ids.insert(page.path.clone(), id);
+        if !extra_tags.is_empty() {
+            page_bundle_tags.insert(id, extra_tags);
+        }
         page_bundles.push(PageBundleEntry {
             id,
             page_path: page.path.clone(),
@@ -781,13 +798,25 @@ pub fn build_docs_with_cache(
         if not_found_component_scripts.is_empty() && not_found_scripts.is_empty() {
             None
         } else {
-            let signature =
+            let mut extra_tags = collect_custom_element_tags_in_html(&not_found_sources);
+            if root_bundle.is_some() {
+                extra_tags.retain(|tag| !root_html_tags.contains(tag));
+            }
+            let mut signature =
                 page_bundle_signature(&not_found_component_scripts, &not_found_scripts, config_dir);
+            for tag in &extra_tags {
+                signature.push_str("tag:");
+                signature.push_str(tag);
+                signature.push('\n');
+            }
             if let Some(&id) = page_bundle_signatures.get(&signature) {
                 Some(id)
             } else {
                 let id = page_bundles.len();
                 page_bundle_signatures.insert(signature, id);
+                if !extra_tags.is_empty() {
+                    page_bundle_tags.insert(id, extra_tags);
+                }
                 page_bundles.push(PageBundleEntry {
                     id,
                     page_path: format!("{base_path}404/"),
@@ -807,7 +836,13 @@ pub fn build_docs_with_cache(
     };
     let dev_mode = cache.dev_mode;
     let aot_client = if has_framework_package(node_modules.as_deref()) {
-        let site_tags = collect_site_component_tags(root_bundle.as_ref(), &page_bundles);
+        let mut site_tags = collect_site_component_tags(root_bundle.as_ref(), &page_bundles);
+        if root_bundle.is_some() {
+            site_tags.extend(root_html_tags.iter().cloned());
+        }
+        for tags in page_bundle_tags.values() {
+            site_tags.extend(tags.iter().cloned());
+        }
         build_press_aot_client(
             &scratch_root,
             &component_sources,
@@ -815,6 +850,11 @@ pub fn build_docs_with_cache(
             appearance.validation_tokens(),
             dev_mode,
         )?
+        .map(|mut aot| {
+            aot.root_tags = root_html_tags;
+            aot.page_tags = page_bundle_tags;
+            aot
+        })
     } else {
         None
     };

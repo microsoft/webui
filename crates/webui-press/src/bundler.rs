@@ -265,10 +265,28 @@ pub(crate) fn page_bundle_signature(
     signature
 }
 
+pub(crate) fn collect_custom_element_tags_in_html(html_fragments: &[&str]) -> Vec<String> {
+    let mut tags = Vec::new();
+    for html in html_fragments {
+        scan_custom_element_tags(html, &mut tags, None);
+    }
+    tags.sort_unstable();
+    tags.dedup();
+    tags
+}
+
 fn push_custom_element_tags(
     html: &str,
     component_scripts: &BTreeMap<String, ComponentScript>,
     tags: &mut Vec<String>,
+) {
+    scan_custom_element_tags(html, tags, Some(component_scripts));
+}
+
+fn scan_custom_element_tags(
+    html: &str,
+    tags: &mut Vec<String>,
+    filter: Option<&BTreeMap<String, ComponentScript>>,
 ) {
     let bytes = html.as_bytes();
     let mut cursor = 0;
@@ -328,7 +346,10 @@ fn push_custom_element_tags(
             break;
         }
 
-        if has_hyphen && component_scripts.contains_key(tag) {
+        if has_hyphen
+            && first.is_ascii_lowercase()
+            && filter.is_none_or(|scripts| scripts.contains_key(tag))
+        {
             tags.push(tag.to_string());
         }
 
@@ -424,6 +445,10 @@ pub(crate) struct AotClientBundle {
     pub(crate) static_hosts: bool,
     /// Direct child component tags referenced by each component's template fragments.
     pub(crate) component_deps: HashMap<String, Vec<String>>,
+    /// Additional custom-element tags present in the root shell HTML (e.g. npm catalog or static hosts).
+    pub(crate) root_tags: Vec<String>,
+    /// Additional custom-element tags present in each page bundle's HTML (indexed by `PageBundleEntry::id`).
+    pub(crate) page_tags: HashMap<usize, Vec<String>>,
 }
 
 /// Configuration for the [`bundle_assets`] function.
@@ -1203,19 +1228,25 @@ fn write_aot_client_modules(
 
 fn collect_bundle_aot_modules(
     scripts: &[PathBuf],
+    extra_tags: &[String],
     aot: Option<&AotClientBundle>,
     aot_map: &HashMap<String, PathBuf>,
 ) -> Vec<String> {
     let Some(aot) = aot else {
         return Vec::new();
     };
-    let mut visited: HashSet<String> = HashSet::with_capacity(scripts.len());
-    let mut stack: Vec<String> = Vec::with_capacity(scripts.len());
+    let mut visited: HashSet<String> = HashSet::with_capacity(scripts.len() + extra_tags.len());
+    let mut stack: Vec<String> = Vec::with_capacity(scripts.len() + extra_tags.len());
     for path in scripts {
         if let Some(tag) = path.file_stem().and_then(|s| s.to_str()) {
             if visited.insert(tag.to_string()) {
                 stack.push(tag.to_string());
             }
+        }
+    }
+    for tag in extra_tags {
+        if visited.insert(tag.clone()) {
+            stack.push(tag.clone());
         }
     }
     let mut resolved = Vec::new();
@@ -1603,13 +1634,21 @@ pub(crate) fn bundle_assets(opts: &BundleOptions<'_>) -> Result<BundleResult> {
 
     if let Some(root) = opts.root_bundle {
         let entry_path = bundle_tmp.path().join("index.ts");
-        let root_aot =
-            collect_bundle_aot_modules(&root.component_scripts, opts.aot_client, &aot_map);
+        let root_extra = opts
+            .aot_client
+            .map(|aot| aot.root_tags.as_slice())
+            .unwrap_or(&[]);
+        let root_aot = collect_bundle_aot_modules(
+            &root.component_scripts,
+            root_extra,
+            opts.aot_client,
+            &aot_map,
+        );
         let mut entry = String::with_capacity(32 + root.component_scripts.len() * 80);
         entry.push_str("// Root template script\n");
         append_framework_runtime(
             &mut entry,
-            !root.component_scripts.is_empty(),
+            !root.component_scripts.is_empty() || !root_aot.is_empty(),
             opts.node_modules,
             &RuntimeAotConfig {
                 modules: &root_aot,
@@ -1644,8 +1683,17 @@ pub(crate) fn bundle_assets(opts: &BundleOptions<'_>) -> Result<BundleResult> {
                 .map_err(|e| Error::Build(format!("Cannot create script entry dir: {e}")))?;
         }
 
-        let page_aot =
-            collect_bundle_aot_modules(&bundle.component_scripts, opts.aot_client, &aot_map);
+        let page_extra = opts
+            .aot_client
+            .and_then(|aot| aot.page_tags.get(&bundle.id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let page_aot = collect_bundle_aot_modules(
+            &bundle.component_scripts,
+            page_extra,
+            opts.aot_client,
+            &aot_map,
+        );
         let mut entry = String::with_capacity(
             32 + bundle.page_path.len()
                 + (bundle.component_scripts.len() + bundle.explicit_scripts.len()) * 80,
@@ -1655,7 +1703,7 @@ pub(crate) fn bundle_assets(opts: &BundleOptions<'_>) -> Result<BundleResult> {
         entry.push('\n');
         append_framework_runtime(
             &mut entry,
-            !bundle.component_scripts.is_empty(),
+            !bundle.component_scripts.is_empty() || !page_aot.is_empty(),
             opts.node_modules,
             &RuntimeAotConfig {
                 modules: &page_aot,

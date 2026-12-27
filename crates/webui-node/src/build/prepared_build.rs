@@ -5,9 +5,9 @@ use napi::Error;
 use napi_derive::napi;
 
 use super::{
-    build_options, js_build_result, js_chunk_group, js_required_capabilities, projection_sources,
-    JsBuildOptions, JsBuildResult, JsChunkGroup, JsEmitConfig, JsGeneratedModule, JsLazyPackFile,
-    JsProjectionManifest, JsRequiredCapabilities,
+    build_options, js_build_result, js_chunk_group, js_css_manifest, js_required_capabilities,
+    projection_sources, JsBuildOptions, JsBuildResult, JsChunkGroup, JsCssManifest, JsEmitConfig,
+    JsGeneratedModule, JsLazyPackFile, JsProjectionManifest, JsRequiredCapabilities,
 };
 
 /// Completed client manifests for a retained compilation.
@@ -143,6 +143,13 @@ impl JsPreparedBuild {
         Ok(js_required_capabilities(
             self.active()?.required_capabilities(),
         ))
+    }
+
+    /// Structured manifest mapping logical CSS resources, bundled chunks, and
+    /// per-root closures to emitted filenames.
+    #[napi(getter)]
+    pub fn css_manifest(&self) -> napi::Result<JsCssManifest> {
+        Ok(js_css_manifest(self.active()?.css_manifest()))
     }
 
     /// Publish generated bundler inputs using the compiler's transactional writer.

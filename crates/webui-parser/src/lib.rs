@@ -45,7 +45,11 @@ pub use diagnostic::{codes, Diagnostic, Severity};
 pub use error::{ParserError, Result};
 pub use handlebars_parser::HandlebarsParser;
 pub use virtual_repeat::VIRTUAL_BASE_CSS;
-pub use webui_css::{minify_css, minify_css_into, CommentRetention, CssMinifyOptions};
+pub use webui_css::{
+    compute_specificity, lower_cascade_layers, lower_cascade_layers_detailed, minify_css,
+    minify_css_into, CommentRetention, CssMinifyOptions, LayerLowerError, LayerLowerOptions,
+    LoweredCss, SelectorSpecificity,
+};
 pub use webui_tokens::CssFallbackChain;
 
 use crate::component_policy::{

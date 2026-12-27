@@ -229,8 +229,8 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 
 | API | Description |
 |----------|-------------|
-| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule, chunkGroups, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
-| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `requiredCapabilities`, and generated client modules |
+| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, cssManifest, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
+| `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `cssManifest`, `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, pre-projection `lazyPackFiles`, and generated client modules |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
 | `emitJsClient(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into code-splittable client ES modules `{ entry, routesEntry?, files }` for `@microsoft/webui-framework` |
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`, plus optional `{ checkRuntime, checkHydrate, checkStreaming }`; `{ checkHydrate: false }` opts out when building a client-only bundle with `{ hydrate: false }`) against `built.requiredCapabilities` without throwing |
@@ -1068,7 +1068,9 @@ Import this type from `@microsoft/webui/build.js`.
 | `entry` | `string` | `"index.html"` | Entry file |
 | `css` | `"link" \| "style" \| "module"` | `"link"` | CSS delivery strategy |
 | `dom` | `"shadow" \| "light"` | `"shadow"` | Fallback for unwrapped components; Light builds retain authored Shadow islands |
-| `cssBundle` | `boolean` | `false` | Merge component stylesheets into shared chunks. Composes with `css`; rejected with `css: "module"` |
+| `cssBundle` | `boolean \| CssBundleOptions` | `false` | Merge component stylesheets into shared chunks, or configure declarative `{ tiers, pruneStandalone }`. Superseded standalone Link CSS files are pruned by default (`pruneStandalone: true`). Composes with `css`; rejected with `css: "module"` |
+| `cssOrder` | `"pre-order" \| "post-order"` | `"pre-order"` | Light-DOM style closure cascade order (`"post-order"` emits shared leaves/primitives before enclosing components) |
+| `lowerCascadeLayers` | `string[]` | `[]` | Opt-in build-time CSS `@layer` lowering order (lowest to highest priority). Sorts layered rules by layer and specificity and lowers selectors via `:where(...)` so zero `@layer` blocks ship to the browser. See constraints below |
 | `plugin` | `string` | - | Parser plugin name (see [Plugins](/reference/plugins/) for the available identifiers) |
 | `components` | `string[]` | - | External component sources |
 | `componentAssetRoots` | `string[]` | - | Root component tags emitted as static `.webui.js` ESM assets |
@@ -1088,6 +1090,20 @@ Unwrapped components default to generated open Shadow roots. Set `dom: "light"`
 to make them global Light DOM; authored sole open Shadow roots remain Shadow.
 Light CSS uses ordinary selectors, and `:host`, `:host-context`, and
 `::slotted` fail with `unsupported-light-css`.
+
+When `lowerCascadeLayers` is non-empty, builds fail explicitly instead of
+silently altering CSS Cascade Level 5 precedence when:
+
+- Lowered `@layer` rules span more than one emitted stylesheet in the same CSS
+  tree (the Document Light-DOM tree or an isolated `ShadowRoot`), or can load
+  after an unlayered stylesheet during SSR, client route navigation, or lazy
+  activation (in practice, bundle all layered components for a tree into one
+  first-loaded `cssBundle` tier or chunk).
+- A layered selector retains residual specificity that cannot be reduced to its
+  target floor (for example `:host .title`, `:host:hover`, or `::part(x):hover`).
+- A lowered layer contains `!important`, `revert-layer`, nested style rules, an
+  anonymous `@layer { ... }`, `@import ... layer(...)`, or an undeclared or
+  conflicting `@layer` declaration.
 
 ```js
 import { build } from '@microsoft/webui/build.js';

@@ -35,6 +35,8 @@ pub struct ComponentAssetGraph {
     pub metafile: Option<String>,
     /// Compiler-resolved Link stylesheet hrefs for intent-time root preloading.
     pub style_preloads: Vec<ComponentAssetStylePreload>,
+    /// Every standalone Link stylesheet href referenced by emitted asset files.
+    pub(crate) referenced_style_hrefs: HashSet<String>,
     entry_fragments: Vec<String>,
     entry_components: Vec<String>,
 }
@@ -172,6 +174,7 @@ pub(crate) fn render_graph(
                 files: Vec::new(),
                 metafile: None,
                 style_preloads: Vec::new(),
+                referenced_style_hrefs: HashSet::new(),
                 entry_fragments: Vec::new(),
                 entry_components: Vec::new(),
             },
@@ -182,6 +185,7 @@ pub(crate) fn render_graph(
     let plan = graph::plan_component_assets(protocol, entry, roots)?;
     let rendered = render::render_component_asset_graph(protocol, &plan, emit_metafile)?;
     let style_preloads = collect_component_asset_style_preloads(protocol, &plan);
+    let referenced_style_hrefs = collect_component_asset_referenced_style_hrefs(protocol, &plan);
     validate_unique_asset_file_names(&rendered.files)?;
     let metafile =
         emit_metafile.then(|| metafile::collect_asset_graph(protocol, &rendered.outputs));
@@ -191,11 +195,32 @@ pub(crate) fn render_graph(
             files: rendered.files,
             metafile: None,
             style_preloads,
+            referenced_style_hrefs,
             entry_fragments: plan.entry_fragments,
             entry_components: plan.entry_components,
         },
         metafile,
     ))
+}
+
+fn collect_component_asset_referenced_style_hrefs(
+    protocol: &WebUIProtocol,
+    plan: &graph::AssetGraphPlan<'_>,
+) -> HashSet<String> {
+    let mut hrefs = HashSet::new();
+    for root in &plan.roots {
+        for component in &root.style_components {
+            if let Some(href) = protocol
+                .components
+                .get(plan.component_names[*component])
+                .map(|component| component.css_href.as_str())
+                .filter(|href| !href.is_empty())
+            {
+                hrefs.insert(href.to_string());
+            }
+        }
+    }
+    hrefs
 }
 
 fn collect_component_asset_style_preloads(
@@ -285,6 +310,7 @@ mod tests {
             }],
             metafile: None,
             style_preloads: Vec::new(),
+            referenced_style_hrefs: HashSet::new(),
             entry_fragments: vec!["index.html".to_string(), "kept-card".to_string()],
             entry_components: vec!["kept-card".to_string()],
         };
@@ -348,6 +374,7 @@ mod tests {
             }],
             metafile: None,
             style_preloads: Vec::new(),
+            referenced_style_hrefs: HashSet::new(),
             entry_fragments: vec!["index.html".to_string(), "kept-card".to_string()],
             entry_components: vec!["kept-card".to_string()],
         };

@@ -6,7 +6,7 @@
 //! The runtime addon consumes the owned protocol buffers returned here without
 //! loading this compiler addon or sharing opaque native handles.
 
-use napi::bindgen_prelude::Buffer;
+use napi::bindgen_prelude::{Buffer, Either};
 use napi::Error as NapiError;
 use napi_derive::napi;
 
@@ -18,7 +18,8 @@ pub use external_projection::compile_projection;
 pub use prepared_build::{prepare_build, JsFinishBuildOptions, JsPreparedBuild};
 pub use types::{
     JsBuildOptions, JsBuildResult, JsBuildStats, JsChunkGroup, JsChunkGroupComponent,
-    JsClientOptions, JsClientOutput, JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile,
+    JsClientOptions, JsClientOutput, JsCssBundleOptions, JsCssBundleTier, JsCssManifest,
+    JsCssManifestChunk, JsGeneratedDeclaration, JsGeneratedModule, JsLazyPackFile,
     JsProjectionManifest, JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
 };
 
@@ -158,12 +159,42 @@ fn build_options(options: JsBuildOptions) -> napi::Result<webui::BuildOptions> {
         options.projection_manifest_objects,
     );
 
+    let css_order = options
+        .css_order
+        .map(|s| s.parse::<webui::StyleClosureOrder>())
+        .transpose()
+        .map_err(NapiError::from_reason)?
+        .unwrap_or_default();
+
+    let (css_bundle, css_bundle_tiers, prune_standalone_css) = match options.css_bundle {
+        None => (false, Vec::new(), true),
+        Some(Either::A(enabled)) => (enabled, Vec::new(), true),
+        Some(Either::B(bundle_opts)) => {
+            let tiers = bundle_opts
+                .tiers
+                .unwrap_or_default()
+                .into_iter()
+                .map(|tier| webui::CssBundleTier {
+                    name: tier.name,
+                    roots: tier.roots.unwrap_or_default(),
+                    components: tier.components.unwrap_or_default(),
+                    exclusive_to: tier.exclusive_to.unwrap_or_default(),
+                })
+                .collect();
+            (true, tiers, bundle_opts.prune_standalone.unwrap_or(true))
+        }
+    };
+
     let build_options = webui::BuildOptions {
         app_dir,
         entry: options.entry.unwrap_or_else(|| "index.html".to_string()),
         css,
         dom,
-        css_bundle: options.css_bundle.unwrap_or(false),
+        css_bundle,
+        css_bundle_tiers,
+        prune_standalone_css,
+        css_order,
+        lower_cascade_layers: options.lower_cascade_layers.unwrap_or_default(),
         plugin,
         components: options.components.unwrap_or_default(),
         component_asset_roots: options.component_asset_roots.unwrap_or_default(),
@@ -267,11 +298,13 @@ pub(super) fn js_build_result(
         .map(js_chunk_group)
         .collect();
     let required_capabilities = js_required_capabilities(&result.required_capabilities);
+    let css_manifest = js_css_manifest(&result.css_manifest);
     let warnings: Vec<String> = result.warnings.iter().map(|d| d.to_string()).collect();
 
     Ok(JsBuildResult {
         protocol: Buffer::from(result.protocol_bytes),
         css_files,
+        css_manifest,
         component_asset_files,
         lazy_pack_files,
         lazy_scripts_module: result.lazy_scripts_module.map(js_generated_module),
@@ -294,6 +327,35 @@ pub(super) fn js_build_result(
             token_count: result.stats.token_count as u32,
         },
     })
+}
+
+pub(super) fn js_css_manifest(manifest: &webui::CssManifest) -> JsCssManifest {
+    JsCssManifest {
+        logical_to_hashed: manifest
+            .logical_to_hashed
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        chunks: manifest
+            .chunks
+            .iter()
+            .map(|(name, chunk)| {
+                (
+                    name.clone(),
+                    JsCssManifestChunk {
+                        href: chunk.href.clone(),
+                        members: chunk.members.clone(),
+                        tier: chunk.tier.clone(),
+                    },
+                )
+            })
+            .collect(),
+        route_closures: manifest
+            .route_closures
+            .iter()
+            .map(|(root, closures)| (root.clone(), closures.clone()))
+            .collect(),
+    }
 }
 
 pub(super) fn js_required_capabilities(

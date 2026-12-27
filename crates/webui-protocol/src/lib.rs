@@ -582,9 +582,54 @@ impl<'a> PredicateOperand<'a> {
 
 // ── Constructors ────────────────────────────────────────────────────────
 
+/// Cascade order used when constructing Light-DOM component style closures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StyleClosureOrder {
+    /// Emit enclosing components before their Light-DOM descendants (default,
+    /// preserving historical first-discovery order).
+    #[default]
+    PreOrder,
+    /// Emit Light-DOM dependencies (leaves/atoms) before their dependents
+    /// (organisms/pages) so higher-level components naturally override shared
+    /// primitives in Light DOM without relying on `@layer`.
+    PostOrder,
+}
+
+impl StyleClosureOrder {
+    /// Return the canonical kebab-case identifier for this order.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreOrder => "pre-order",
+            Self::PostOrder => "post-order",
+        }
+    }
+}
+
+impl std::fmt::Display for StyleClosureOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for StyleClosureOrder {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "pre-order" => Ok(Self::PreOrder),
+            "post-order" => Ok(Self::PostOrder),
+            other => Err(format!(
+                "Invalid CSS cascade order '{other}': expected \"pre-order\" or \"post-order\"."
+            )),
+        }
+    }
+}
+
 enum StyleClosureOp<'a> {
     Fragment(&'a str),
     Component(&'a str),
+    Emit(&'a str),
 }
 
 /// One delivery unit of a style closure, resolved in cascade order.
@@ -790,6 +835,32 @@ impl WebUiProtocol {
         entry_fragments: &[&str],
         inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
     ) {
+        self.populate_style_closures_with_inlined_and_order(
+            entry_fragments,
+            inlined_style_deps,
+            StyleClosureOrder::PreOrder,
+        );
+    }
+
+    /// Precompute ordered style-resource closures using an explicit
+    /// [`StyleClosureOrder`].
+    pub fn populate_style_closures_with_order(
+        &mut self,
+        entry_fragments: &[&str],
+        order: StyleClosureOrder,
+    ) {
+        let empty = HashMap::new();
+        self.populate_style_closures_with_inlined_and_order(entry_fragments, &empty, order);
+    }
+
+    /// Precompute ordered style-resource closures with interleaved inlined
+    /// Light-DOM style dependencies and an explicit [`StyleClosureOrder`].
+    pub fn populate_style_closures_with_inlined_and_order(
+        &mut self,
+        entry_fragments: &[&str],
+        inlined_style_deps: &HashMap<String, Vec<(usize, String)>>,
+        order: StyleClosureOrder,
+    ) {
         // Chunks are planned from the closures this call rebuilds, so any
         // previously planned bundle is stale the moment closures change.
         self.style_chunks.clear();
@@ -831,10 +902,63 @@ impl WebUiProtocol {
         self.style_closures = roots
             .into_iter()
             .map(|root| {
-                let closure = self.build_style_closure(&root, inlined_style_deps);
+                let closure = match order {
+                    StyleClosureOrder::PreOrder => {
+                        self.build_style_closure(&root, inlined_style_deps)
+                    }
+                    StyleClosureOrder::PostOrder => {
+                        self.build_style_closure_post_order(&root, inlined_style_deps)
+                    }
+                };
                 (root, closure)
             })
             .collect();
+    }
+
+    fn push_style_closure_children<'a>(
+        &'a self,
+        fragment_id: &'a str,
+        inlined_style_deps: &'a HashMap<String, Vec<(usize, String)>>,
+        work: &mut Vec<StyleClosureOp<'a>>,
+    ) {
+        let Some(fragment_list) = self.fragments.get(fragment_id) else {
+            return;
+        };
+        let inlined = inlined_style_deps
+            .get(fragment_id)
+            .map_or(&[][..], Vec::as_slice);
+        let mut style_cursor = inlined.len();
+        for (frag_index, fragment) in fragment_list.fragments.iter().enumerate().rev() {
+            while style_cursor > 0 && inlined[style_cursor - 1].0 > frag_index {
+                style_cursor -= 1;
+                work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
+            }
+            match fragment.fragment.as_ref() {
+                Some(web_ui_fragment::Fragment::Component(component)) => {
+                    work.push(StyleClosureOp::Component(&component.fragment_id));
+                }
+                Some(web_ui_fragment::Fragment::ForLoop(for_loop)) => {
+                    work.push(StyleClosureOp::Fragment(&for_loop.fragment_id));
+                }
+                Some(web_ui_fragment::Fragment::IfCond(if_cond)) if !if_cond.lazy => {
+                    work.push(StyleClosureOp::Fragment(&if_cond.fragment_id));
+                }
+                Some(web_ui_fragment::Fragment::Attribute(attribute))
+                    if !attribute.template.is_empty() =>
+                {
+                    work.push(StyleClosureOp::Fragment(&attribute.template));
+                }
+                _ => {}
+            }
+            while style_cursor > 0 && inlined[style_cursor - 1].0 == frag_index {
+                style_cursor -= 1;
+                work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
+            }
+        }
+        while style_cursor > 0 {
+            style_cursor -= 1;
+            work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
+        }
     }
 
     fn build_style_closure<'a>(
@@ -861,44 +985,7 @@ impl WebUiProtocol {
                     if !visited_fragments.insert(fragment_id) {
                         continue;
                     }
-                    let Some(fragment_list) = self.fragments.get(fragment_id) else {
-                        continue;
-                    };
-                    let inlined = inlined_style_deps
-                        .get(fragment_id)
-                        .map_or(&[][..], Vec::as_slice);
-                    let mut style_cursor = inlined.len();
-                    for (frag_index, fragment) in fragment_list.fragments.iter().enumerate().rev() {
-                        while style_cursor > 0 && inlined[style_cursor - 1].0 > frag_index {
-                            style_cursor -= 1;
-                            work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
-                        }
-                        match fragment.fragment.as_ref() {
-                            Some(web_ui_fragment::Fragment::Component(component)) => {
-                                work.push(StyleClosureOp::Component(&component.fragment_id));
-                            }
-                            Some(web_ui_fragment::Fragment::ForLoop(for_loop)) => {
-                                work.push(StyleClosureOp::Fragment(&for_loop.fragment_id));
-                            }
-                            Some(web_ui_fragment::Fragment::IfCond(if_cond)) if !if_cond.lazy => {
-                                work.push(StyleClosureOp::Fragment(&if_cond.fragment_id));
-                            }
-                            Some(web_ui_fragment::Fragment::Attribute(attribute))
-                                if !attribute.template.is_empty() =>
-                            {
-                                work.push(StyleClosureOp::Fragment(&attribute.template));
-                            }
-                            _ => {}
-                        }
-                        while style_cursor > 0 && inlined[style_cursor - 1].0 == frag_index {
-                            style_cursor -= 1;
-                            work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
-                        }
-                    }
-                    while style_cursor > 0 {
-                        style_cursor -= 1;
-                        work.push(StyleClosureOp::Component(inlined[style_cursor].1.as_str()));
-                    }
+                    self.push_style_closure_children(fragment_id, inlined_style_deps, &mut work);
                 }
                 StyleClosureOp::Component(tag_name) => {
                     if self.component_uses_shadow_dom(tag_name) {
@@ -910,6 +997,61 @@ impl WebUiProtocol {
                         component_tags.push(tag_name.to_string());
                     }
                     work.push(StyleClosureOp::Fragment(tag_name));
+                }
+                StyleClosureOp::Emit(_) => {}
+            }
+        }
+
+        ComponentStyleClosure {
+            component_tags,
+            style_chunks: Vec::new(),
+        }
+    }
+
+    fn build_style_closure_post_order<'a>(
+        &'a self,
+        root: &'a str,
+        inlined_style_deps: &'a HashMap<String, Vec<(usize, String)>>,
+    ) -> ComponentStyleClosure {
+        let mut component_tags = Vec::new();
+        let mut seen_styles = HashSet::new();
+        let mut visited_fragments = HashSet::new();
+        let mut visited_components = HashSet::new();
+        let mut work = Vec::new();
+
+        // A component-root closure owns its paired CSS and emits it after its
+        // Light-DOM descendants so higher-level components naturally override
+        // shared primitives.
+        visited_components.insert(root);
+        if self.component_style_resource(root).is_some() {
+            work.push(StyleClosureOp::Emit(root));
+        }
+        work.push(StyleClosureOp::Fragment(root));
+
+        while let Some(op) = work.pop() {
+            match op {
+                StyleClosureOp::Fragment(fragment_id) => {
+                    if !visited_fragments.insert(fragment_id) {
+                        continue;
+                    }
+                    self.push_style_closure_children(fragment_id, inlined_style_deps, &mut work);
+                }
+                StyleClosureOp::Component(tag_name) => {
+                    if self.component_uses_shadow_dom(tag_name) {
+                        continue;
+                    }
+                    if !visited_components.insert(tag_name) {
+                        continue;
+                    }
+                    if self.component_style_resource(tag_name).is_some() {
+                        work.push(StyleClosureOp::Emit(tag_name));
+                    }
+                    work.push(StyleClosureOp::Fragment(tag_name));
+                }
+                StyleClosureOp::Emit(tag_name) => {
+                    if seen_styles.insert(tag_name) {
+                        component_tags.push(tag_name.to_string());
+                    }
                 }
             }
         }
@@ -1982,6 +2124,184 @@ mod tests {
             decoded.style_closure("index.html").expect("entry closure"),
             ["contact-card"]
         );
+    }
+
+    #[test]
+    fn style_closure_post_order_emits_leaves_before_dependents_and_handles_diamonds() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("app-page")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "app-page".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::component("header-bar"),
+                    WebUIFragment::component("action-card"),
+                    WebUIFragment::component("shadow-box"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "header-bar".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::component("ui-button"),
+                    WebUIFragment::component("ui-icon"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "action-card".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::component("unstyled-wrap"),
+                    WebUIFragment::component("ui-badge"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "unstyled-wrap".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("ui-button")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "shadow-box".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("shadow-child")],
+                contains_boundary: false,
+            },
+        );
+        for leaf in ["ui-button", "ui-icon", "ui-badge", "shadow-child"] {
+            fragments.insert(leaf.to_string(), FragmentList::default());
+        }
+
+        let mut protocol = WebUIProtocol::new(fragments);
+        protocol.set_css_strategy(CssStrategy::Style);
+        for tag in [
+            "app-page",
+            "header-bar",
+            "action-card",
+            "ui-button",
+            "ui-icon",
+            "ui-badge",
+            "shadow-child",
+        ] {
+            add_style_component(&mut protocol, tag, false, true);
+        }
+        add_style_component(&mut protocol, "unstyled-wrap", false, false);
+        add_style_component(&mut protocol, "shadow-box", true, true);
+
+        protocol.populate_style_closures_with_order(&["index.html"], StyleClosureOrder::PostOrder);
+
+        // Leaves appear before their parents, shared diamond leaf `ui-button`
+        // appears once before both `header-bar` and `action-card`, and Shadow
+        // boundaries still cut the Light tree.
+        assert_eq!(
+            protocol.style_closure("index.html").expect("entry closure"),
+            [
+                "ui-button",
+                "ui-icon",
+                "header-bar",
+                "ui-badge",
+                "action-card",
+                "app-page"
+            ]
+        );
+        assert_eq!(
+            protocol
+                .style_closure("shadow-box")
+                .expect("shadow closure"),
+            ["shadow-child", "shadow-box"]
+        );
+    }
+
+    #[test]
+    fn style_closure_post_order_handles_cycles_and_inlined_style_deps() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("comp-a")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "comp-a".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<div>"),
+                    WebUIFragment::component("comp-b"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "comp-b".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("comp-a")],
+                contains_boundary: false,
+            },
+        );
+
+        let mut protocol = WebUIProtocol::new(fragments);
+        protocol.set_css_strategy(CssStrategy::Style);
+        add_style_component(&mut protocol, "comp-a", false, true);
+        add_style_component(&mut protocol, "comp-b", false, true);
+        // Style-only inlined component with no fragment record.
+        add_style_component(&mut protocol, "inlined-atom", false, true);
+
+        let mut inlined = HashMap::new();
+        inlined.insert(
+            "comp-a".to_string(),
+            vec![(0usize, "inlined-atom".to_string())],
+        );
+
+        protocol.populate_style_closures_with_inlined_and_order(
+            &["index.html"],
+            &inlined,
+            StyleClosureOrder::PostOrder,
+        );
+        let first = protocol.style_closures.clone();
+        protocol.populate_style_closures_with_inlined_and_order(
+            &["index.html"],
+            &inlined,
+            StyleClosureOrder::PostOrder,
+        );
+
+        assert_eq!(
+            protocol.style_closure("index.html").expect("entry closure"),
+            ["inlined-atom", "comp-b", "comp-a"]
+        );
+        assert_eq!(
+            protocol.style_closure("comp-a").expect("comp-a closure"),
+            ["inlined-atom", "comp-b", "comp-a"]
+        );
+        assert_eq!(protocol.style_closures, first);
+    }
+
+    #[test]
+    fn style_closure_order_parses_and_displays_canonical_names() {
+        assert_eq!(
+            "pre-order".parse::<StyleClosureOrder>(),
+            Ok(StyleClosureOrder::PreOrder)
+        );
+        assert_eq!(
+            "post-order".parse::<StyleClosureOrder>(),
+            Ok(StyleClosureOrder::PostOrder)
+        );
+        assert_eq!(StyleClosureOrder::PreOrder.to_string(), "pre-order");
+        assert_eq!(StyleClosureOrder::PostOrder.to_string(), "post-order");
+        assert!("invalid".parse::<StyleClosureOrder>().is_err());
     }
 
     #[cfg(feature = "serde")]

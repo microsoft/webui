@@ -9,7 +9,7 @@ use crate::{
     build_protocol_inner, chunk_groups, component_assets, invalid_asset_base_option, lazy_defeats,
     lazy_report, lazy_scripts, module_preload, projection, runtime_features, source_projection,
     validate_asset_base, BuildOptions, BuildResult, BuildStats, ChunkGroup, ComponentAssetFile,
-    GeneratedModule, LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput,
+    CssManifest, GeneratedModule, LazyPackFile, Plugin, ProjectionManifestSource, RawBuildOutput,
     RequiredCapabilities, WebUIError,
 };
 
@@ -260,6 +260,13 @@ impl PreparedBuild {
         &self.raw.required_capabilities
     }
 
+    /// Structured manifest mapping logical CSS resources, bundled chunks, and
+    /// per-root closures to their emitted content-hashed filenames.
+    #[must_use]
+    pub fn css_manifest(&self) -> &CssManifest {
+        &self.raw.css_manifest
+    }
+
     /// Whether dormant static hosts are instantiated outside `<route>`
     /// containers (used by managed MPA builds without a client-side router).
     #[doc(hidden)]
@@ -482,6 +489,7 @@ impl PreparedBuild {
             protocol: self.raw.protocol,
             protocol_bytes,
             css_files: self.raw.css_files,
+            css_manifest: self.raw.css_manifest,
             component_asset_files: self.raw.component_asset_files,
             metafile,
             lazy_pack_files: self.lazy_pack_files,

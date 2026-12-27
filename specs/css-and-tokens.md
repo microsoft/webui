@@ -32,16 +32,56 @@ and **zero regular expressions**, and MUST uphold four observable invariants:
   - Sole bare top-level `<template>` (or `<template w-inline>`) -> **Light DOM**.
   - Unwrapped component template -> inherits build default (`DomStrategy::Shadow`
     unless `--dom light` was selected).
-- **CSS tree boundaries:**
+- **CSS tree boundaries & closure ordering:**
   - A **Document** starts a CSS tree; every **ShadowRoot** starts a new isolated
     CSS tree.
-  - Light-DOM descendants contribute their CSS (in first-discovery cascade
-    order) to their containing tree's `ComponentStyleClosure`.
+  - Light-DOM descendants contribute their CSS to their containing tree's
+    `ComponentStyleClosure` in the configured `StyleClosureOrder`:
+    - `PreOrder` (default): enclosing components precede their Light-DOM
+      descendants (first-discovery order).
+    - `PostOrder` (opt-in via `cssOrder: "post-order"`): Light-DOM leaves and
+      shared primitives precede their enclosing dependents via iterative
+      cycle-guarded post-order DFS so higher-level components naturally
+      override primitives without relying on runtime `@layer`.
   - Shadow-DOM descendants own their own closure keyed by their component tag.
   - Lazy `<if lazy>` bodies own separate closures; exclusive lazy Light CSS
     must never leak into the enclosing eager closure.
   - Inlined Light-DOM leaves and `<template w-inline>` fragments retain their
     paired `.css` as style-only resources in exact cascade order.
+
+## Build-time `@layer` lowering (`lower_cascade_layers`)
+
+When `lowerCascadeLayers` supplies an explicit global layer order (lowest to
+highest priority), `webui-css::lower_cascade_layers` eliminates `@layer` rules
+at build time using an iterative, zero-regex scanner so dynamically toggled
+Light-DOM `<link>` stylesheets never trigger runtime cascade-layer invalidations:
+
+1. Validates `@layer` statements and named/nested blocks against the declared
+   layer order; strips `@layer` order statements.
+2. Sorts layered style rules by `(layer_rank, selector_specificity, source_order)`
+   (splitting comma-separated selector lists when needed) and lowers each
+   layered selector to its target's minimum specificity floor: `:where(...)`
+   (`(0,0,0)`) for ordinary elements, `:host(:where(...))` /
+   `:host-context(:where(...))` (`(0,1,0)`) for pure Shadow host rules, and
+   `[:where(prefix)]::slotted(:where(...))` (`(0,0,1)`) for slotted elements,
+   while keeping trailing pseudo-elements outside `:where(...)`.
+3. Emits unlayered rules intact after all lowered layers and coalesces adjacent
+   identical conditional wrappers (`@media`, `@supports`, `@container`, …).
+4. Enforces single-stylesheet layer scope per CSS tree: within the Document
+   Light-DOM tree and within each isolated ShadowRoot (including route and
+   `<if lazy>` closures mapped to their containing tree), lowered `@layer`
+   rules may occupy at most one emitted stylesheet guaranteed to install first
+   across initial SSR, client route navigation, and lazy activation; if layered
+   rules span multiple emitted stylesheets or can load after an unlayered
+   stylesheet, the build fails explicitly so cross-file installation order can
+   never invert layer or specificity precedence.
+5. Fails explicitly (`LayerLowerError`) on constructs that cannot be lowered
+   without altering CSS Cascade Level 5 semantics: `!important` inside a lowered
+   layer, `revert-layer`, anonymous `@layer { ... }`, `@import ... layer(...)`,
+   undeclared or conflicting layer declarations, nested style rules inside a
+   lowered layer, selectors whose residual specificity cannot be reduced to
+   their target floor (such as `:host .title`, `:host:hover`, or pseudo-classes
+   after pseudo-elements), and unbalanced braces.
 
 ## CSS delivery strategies & per-component overrides
 
@@ -59,17 +99,29 @@ and **zero regular expressions**, and MUST uphold four observable invariants:
   claim per resource per streaming response) only when escaping/normalization did
   not alter the CSS text.
 
-## CSS bundling legality
+## CSS bundling legality & declarative tiers
 
-Optional CSS bundling (`--css-bundle`) may concatenate component styles into a
-`StyleChunk` **if and only if**:
+Optional CSS bundling (`--css-bundle` / `cssBundle`) concatenates component
+styles into `StyleChunk` entries:
 
-1. Every component in the chunk shares the **same effective `CssStrategy`**.
-2. Every consuming CSS tree (`style_closures`) requires **all** components in
-   the chunk in the **same contiguous cascade order** — delivering a chunk must
-   never over-deliver unused styles or alter cascade precedence.
-3. Exclusive lazy closures remain independent consumers and cannot promote
-   lazy-only rules into an eager chunk.
+- **Automatic mode (`cssBundle: true`):** Components merge **if and only if**:
+  1. Every component in the chunk shares the **same effective `CssStrategy`**.
+  2. Every consuming CSS tree (`style_closures`) requires **all** components in
+     the chunk in the **same contiguous cascade order** — delivering a chunk
+     must never over-deliver unused styles or alter cascade precedence.
+  3. Exclusive lazy closures remain independent consumers and cannot promote
+     lazy-only rules into an eager chunk.
+- **Declarative tiers (`cssBundle: { tiers, pruneStandalone }`):** Named tiers
+  are evaluated in declaration order (first tier wins shared members) to emit
+  coarse `_tier-<name>` chunks across closures while respecting `exclusiveTo`
+  root allowlists, isolating authored Shadow DOM and `Module` stylesheets, and
+  deduplicating chunk indices per root closure. Unassigned components fall
+  through to automatic bundling.
+- **Standalone pruning & `cssManifest`:** Bundled Link builds prune superseded
+  standalone per-component `.css` files by default (`pruneStandalone: true`),
+  retaining all emitted chunks, unchunked components, and standalone files
+  referenced by `componentAssetRoots`. Every build emits a deterministic
+  `CssManifest` (`logicalToHashed`, `chunks`, `routeClosures`).
 
 ## Design tokens (`webui-tokens`)
 

@@ -120,7 +120,6 @@ struct ClientContent<'a> {
     component_render_css: &'a str,
     style_closures: SortedMap<'a, ComponentStyleClosure>,
     style_chunks: &'a [StyleChunk],
-    component_asset_style_preloads: &'a [ComponentAssetStylePreload],
     client_fragments: Vec<(&'a str, ClientFragmentMeta<'a>)>,
 }
 
@@ -166,7 +165,6 @@ impl<'a> ClientContent<'a> {
             component_render_css: &protocol.component_render_css,
             style_closures: SortedMap::new(&protocol.style_closures),
             style_chunks: &protocol.style_chunks,
-            component_asset_style_preloads: &protocol.component_asset_style_preloads,
             client_fragments,
         }
     }
