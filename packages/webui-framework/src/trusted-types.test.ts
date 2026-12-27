@@ -404,6 +404,68 @@ test('setTrustedTypesPolicy supports custom policy names and restores default we
   }
 });
 
+test('setTrustedTypesPolicy reuses cached named policies on the same window without duplicate createPolicy calls', () => {
+  const created = new Set<string>();
+  const creationOrder: string[] = [];
+  const parsed: Trusted[] = [];
+  const fakeWindow = {
+    trustedTypes: {
+      createPolicy(name: string, supplied: Rules) {
+        if (created.has(name)) {
+          throw new TypeError(`Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Policy with name "${name}" already exists.`);
+        }
+        created.add(name);
+        creationOrder.push(name);
+        return {
+          createHTML: (input: string, cap: object) => new Trusted(supplied.createHTML(input, cap), 'html'),
+          createScript: (input: string, cap: object) => new Trusted(supplied.createScript(input, cap), 'script'),
+        };
+      },
+    },
+  };
+  Object.defineProperty(globalThis, 'window', { value: fakeWindow, configurable: true });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: () => ({
+        set innerHTML(v: Trusted) { parsed.push(v); },
+      }),
+    },
+  });
+
+  try {
+    const meta = { h: '<p>Strict no-duplicates</p>' };
+    registerTrustedTemplateBlock(meta);
+
+    // 1. Default 'webui' policy is created once for fakeWindow.
+    setTemplateContent(document.createElement('template'), meta);
+    assert.deepEqual(creationOrder, ['webui']);
+
+    // 2. Switching to a custom policy name creates it once.
+    setTrustedTypesPolicy('custom-strict');
+    setTemplateContent(document.createElement('template'), meta);
+    assert.deepEqual(creationOrder, ['webui', 'custom-strict']);
+
+    // 3. Switching to a pre-created host policy and back to default reuses cached 'webui'.
+    let hostHits = 0;
+    setTrustedTypesPolicy({ createHTML: (s: string) => { hostHits++; return new Trusted(s, 'html'); } });
+    setTemplateContent(document.createElement('template'), meta);
+    assert.equal(hostHits, 1);
+
+    setTrustedTypesPolicy(undefined);
+    setTemplateContent(document.createElement('template'), meta);
+    assert.deepEqual(creationOrder, ['webui', 'custom-strict']);
+
+    // 4. Switching back to 'custom-strict' reuses its cached policy without calling createPolicy again.
+    setTrustedTypesPolicy('custom-strict');
+    setTemplateContent(document.createElement('template'), meta);
+    assert.deepEqual(creationOrder, ['webui', 'custom-strict']);
+    assert.equal(parsed.length, 5);
+  } finally {
+    setTrustedTypesPolicy(undefined);
+  }
+});
+
 test('setTrustedTypesPolicy supports a pre-created host policy object without leaking internal tokens', () => {
   const f = fixture();
   const htmlCalls: unknown[][] = [];

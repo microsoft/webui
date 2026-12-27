@@ -11,7 +11,6 @@ import { adoptPreparedSheets } from './sheet-adopt.js';
 import type { ComponentStyleResource, DocumentCatalog } from './style-catalog.js';
 import {
   hasCompactId,
-  markClosureComplete,
   markResourceInstalled,
   targetStates,
   type TargetStyleState,
@@ -24,7 +23,7 @@ export function adoptClosure(
   closure: readonly string[],
   state: TargetStyleState,
   flags: number,
-  getSheet: (id: string, resource: ComponentStyleResource, owner: Document) => CSSStyleSheet | undefined,
+  getSheet: (owner: Document, resource: ComponentStyleResource, id: string) => CSSStyleSheet | undefined,
 ): boolean {
   const owner = target.ownerDocument;
   let ids: string[] | undefined;
@@ -34,7 +33,7 @@ export function adoptClosure(
     if (hasCompactId(state.i, id) || covered?.has(id)) continue;
     const r = catalog.resources.get(id);
     if (!r) continue;
-    const sheet = getSheet(id, r, owner);
+    const sheet = getSheet(owner, r, id);
     if (!sheet) return false;
     (sheets ??= []).push(sheet);
     (ids ??= []).push(id);
@@ -56,10 +55,9 @@ export function commitFreshShadow(
   if (rootId === id && !resource.members && !force) {
     targetStates.set(target, rootId);
   } else {
-    const state: TargetStyleState = {};
+    const state: TargetStyleState = { c: rootId };
     markResourceInstalled(state, id, resource);
     targetStates.set(target, state);
-    markClosureComplete(state, rootId);
   }
   return true;
 }

@@ -145,15 +145,14 @@ export function appendStyleResource(
 export function installInlineStylesRuntime(): void {
   const runtime = enableInlineStyleEngine([
     appendStyleResource,
-    (rootId, target, flags, catalog, id) => {
-      const r = catalog.resources.get(id);
-      if (r?.kind !== 'style') return false;
+    (rootId, target, flags, catalog, r, id) => {
+      if (r.kind !== 'style') return false;
       const sheet = promoteInlineStyle(catalog, id, r, target.ownerDocument, flags);
       if (!sheet || !adoptPreparedSheets(target, [sheet], flags)) appendStyleResource(target, catalog, id, r);
       return commitFreshShadow(rootId, target, id, r);
     },
     (target, catalog, closure, state, flags) =>
-      adoptClosure(target, catalog, closure, state, flags, (id, r, owner) =>
+      adoptClosure(target, catalog, closure, state, flags, (owner, r, id) =>
         r.kind === 'style' ? promoteInlineStyle(catalog, id, r, owner, flags) : undefined),
   ]);
   runtime.cb = captureInlineStylesBeforeRemove;

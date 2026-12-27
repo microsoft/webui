@@ -644,3 +644,55 @@ describe('SegmentedRail (10M+ row scroll rail oracle)', () => {
     assert.ok(RAIL_GUARD_LOW_PX < RAIL_CENTER_PX && RAIL_CENTER_PX < RAIL_GUARD_HIGH_PX);
   });
 });
+
+describe('ensureVirtualBaseCss CSP nonce resolution', () => {
+  function makeDoc(opts: { globalNonce?: string; metaNonce?: string }) {
+    const appended: Array<{ attrs: Map<string, string>; textContent: string }> = [];
+    const doc = {
+      nodeType: 9,
+      parentNode: null,
+      defaultView: opts.globalNonce ? { __webui: { nonce: opts.globalNonce } } : {},
+      head: {
+        appendChild(el: { attrs: Map<string, string>; textContent: string }) {
+          appended.push(el);
+          return el;
+        },
+      },
+      querySelector(sel: string) {
+        if (sel === 'meta[name="webui-nonce"]' && opts.metaNonce) {
+          return { content: opts.metaNonce };
+        }
+        return null;
+      },
+      createElement(_tag: string) {
+        const attrs = new Map<string, string>();
+        return {
+          attrs,
+          textContent: '',
+          setAttribute(k: string, v: string) { attrs.set(k, v); },
+        };
+      },
+    };
+    const hostNode = { ownerDocument: doc, parentNode: doc };
+    return { doc, hostNode, appended };
+  }
+
+  test('falls back to <meta name="webui-nonce"> when window.__webui.nonce is absent', () => {
+    const { hostNode, appended } = makeDoc({ metaNonce: 'virtual-meta-nonce' });
+    dom.ensureVirtualBaseCss(hostNode as unknown as Node);
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].attrs.get('nonce'), 'virtual-meta-nonce');
+    assert.equal(appended[0].attrs.get('data-webui-resource'), 'webui-virtual-ssr');
+    assert.equal(appended[0].textContent, VIRTUAL_BASE_CSS);
+  });
+
+  test('prefers window.__webui.nonce over <meta name="webui-nonce"> when both exist', () => {
+    const { hostNode, appended } = makeDoc({
+      globalNonce: 'virtual-global-nonce',
+      metaNonce: 'virtual-meta-nonce',
+    });
+    dom.ensureVirtualBaseCss(hostNode as unknown as Node);
+    assert.equal(appended.length, 1);
+    assert.equal(appended[0].attrs.get('nonce'), 'virtual-global-nonce');
+  });
+});

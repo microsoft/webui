@@ -10,7 +10,6 @@ import {
 import {
   installMountedComponentStyles,
   registerComponentStyles,
-  setStyleGuardHook,
 } from './styles.js';
 import { componentStyleRuntime } from './style-runtime.js';
 
@@ -259,7 +258,7 @@ describe('Light-DOM link STYLE_WORK guard and CSP nonce', () => {
     }, doc);
 
     const events: Array<{ host: HTMLElement; state: number; error?: Error }> = [];
-    setStyleGuardHook((host, state, error) => { events.push({ host, state, error }); });
+    componentStyleRuntime?.og?.((host, state, error) => { events.push({ host, state, error }); });
     try {
       await withDocument(doc, view, async () => {
         const hostA = { localName: 'card-a' } as HTMLElement;
@@ -294,7 +293,7 @@ describe('Light-DOM link STYLE_WORK guard and CSP nonce', () => {
         assert.equal(events.length, 4);
       });
     } finally {
-      setStyleGuardHook(undefined);
+      componentStyleRuntime?.og?.(undefined);
     }
   });
 
@@ -308,7 +307,7 @@ describe('Light-DOM link STYLE_WORK guard and CSP nonce', () => {
     }, doc);
 
     const events: Array<{ state: number; error?: Error }> = [];
-    setStyleGuardHook((_host, state, error) => { events.push({ state, error }); });
+    componentStyleRuntime?.og?.((_host, state, error) => { events.push({ state, error }); });
     try {
       await withDocument(doc, view, async () => {
         const host = { localName: 'flaky-host' } as HTMLElement;
@@ -333,7 +332,7 @@ describe('Light-DOM link STYLE_WORK guard and CSP nonce', () => {
         assert.equal(events[3].error, undefined);
       });
     } finally {
-      setStyleGuardHook(undefined);
+      componentStyleRuntime?.og?.(undefined);
     }
   });
 
@@ -347,7 +346,7 @@ describe('Light-DOM link STYLE_WORK guard and CSP nonce', () => {
     }, doc);
 
     const events: number[] = [];
-    setStyleGuardHook((_host, state) => { events.push(state); });
+    componentStyleRuntime?.og?.((_host, state) => { events.push(state); });
     try {
       await withDocument(doc, view, async () => {
         const host = { localName: 'transient-host' } as HTMLElement;
@@ -359,7 +358,44 @@ describe('Light-DOM link STYLE_WORK guard and CSP nonce', () => {
         assert.deepEqual(events, [0], 'disconnected host receives no late settlement callback');
       });
     } finally {
-      setStyleGuardHook(undefined);
+      componentStyleRuntime?.og?.(undefined);
+    }
+  });
+
+  test('does not hang STYLE_WORK on pre-existing SSR Light-DOM links that already failed before hydration', async () => {
+    const { doc, head, view } = createLightDoc();
+    // Simulate an SSR-emitted <link> that already 404'd before hydration:
+    // present in document.head with sheet === null and no future load/error event.
+    const ssrLink = new MockLink();
+    ssrLink.rel = 'stylesheet';
+    ssrLink.href = '/assets/ssr-404.css';
+    ssrLink.setAttribute('data-webui-resource', 'ssr-404');
+    ssrLink.setAttribute('data-webui-strategy', 'link');
+    ssrLink.sheet = null;
+    head.appendChild(ssrLink);
+
+    registerComponentStyles({
+      version: 1,
+      strategy: 'link',
+      resources: { 'ssr-404': { kind: 'link', href: '/assets/ssr-404.css' } },
+      closures: { 'ssr-404': ['ssr-404'] },
+    }, doc);
+
+    const events: number[] = [];
+    componentStyleRuntime?.og?.((_host, state) => { events.push(state); });
+    try {
+      await withDocument(doc, view, async () => {
+        const host = { localName: 'ssr-host' } as HTMLElement;
+        installMountedComponentStyles('ssr-404', doc, host, 0);
+        assert.equal(head.children.length, 1, 'pre-existing SSR marker is reused, not duplicated');
+        assert.deepEqual(
+          events,
+          [],
+          'pre-existing SSR link with sheet === null must not register an unresolvable STYLE_WORK wait',
+        );
+      });
+    } finally {
+      componentStyleRuntime?.og?.(undefined);
     }
   });
 });

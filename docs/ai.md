@@ -169,11 +169,15 @@ Prefer a built-in HTML element or modern CSS feature over a hand-built one.
 
 ## Mental model
 
-**Trusted Types:** WebUI automatically uses its private `webui` policy for compiled
-templates and generated CSS import maps. No setup call or special import order is
-needed. To enforce Trusted Types, use `require-trusted-types-for 'script'; trusted-types webui`
-alongside the normal nonce CSP. Share one framework module across bundles; do not
-pre-create its policy. With `startRuntime()`, native WebUI routes support both
+**Trusted Types & CSP Nonces:** WebUI automatically uses its private `webui` policy for compiled
+templates and generated CSS import maps by default (no setup call needed). Hosts with a
+custom CSP policy allowlist can call `setTrustedTypesPolicy(name | policy | undefined)`
+before `startRuntime()` to select a custom policy name (cached per window/name), inject a
+pre-created `{ createHTML, createScript? }` policy object, or restore `'webui'`. To enforce
+Trusted Types, use `require-trusted-types-for 'script'; trusted-types webui` (or your custom
+policy name) alongside a nonce CSP. Dynamic `<link>`/`<style>` elements resolve nonces via
+`resolveCspNonce(doc?)` (`window.__webui.nonce` → `<meta name="webui-nonce">`). Share one
+framework module across bundles. With `startRuntime()`, native WebUI routes support both
 JSON and NDJSON partial navigation under enforcement, including compiled
 conditions on cold routes. Rebuild and deploy compiler output and browser
 packages together. Raw triple-brace state HTML, FAST strings, and arbitrary scripts/URLs are not promoted. See

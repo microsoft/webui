@@ -239,14 +239,15 @@ export function preloadComponentAssetStyles(
     // SSR emits equivalent document preloads before the client registry is
     // initialized. Reusing them avoids a second request when the router
     // announces the initial component catalog.
-    if (hasDocumentStylesheetPreload(href)) continue;
+    const headPreloads = document.head.querySelectorAll?.<HTMLLinkElement>('link[rel="preload"][as="style"]');
+    if (headPreloads && [...headPreloads].some(c => resolveHref(c.href) === href)) continue;
 
     const link = createStylesheetPreload(href, undefined, priority);
     const startedAt = performanceNow();
     const preload: SpeculativeStylesheetPreload = {
       c: false,
       l: link,
-      r: waitForStylesheetPreload(link, href),
+      r: awaitPreloadLink(link, r => (r ? { href, r } : undefined)),
       s: false,
       t: startedAt,
     };
@@ -658,7 +659,7 @@ export function rewriteCssUrls(
 ): string | undefined {
   // Most rules contain neither a URL function nor an escape; the scan below
   // could only return them unchanged.
-  if (!hasCssUrlCandidate(cssText)) return cssText;
+  if (!/\\|(?:url|image-set)\(/i.test(cssText)) return cssText;
   let quote = 0;
   let output = '';
   let copiedThrough = 0;
@@ -677,7 +678,8 @@ export function rewriteCssUrls(
       continue;
     }
     if (code === 47 && cssText.charCodeAt(i + 1) === 42) {
-      i = skipComment(cssText, i + 2);
+      const end = cssText.indexOf('*/', i + 2);
+      i = end < 0 ? cssText.length : end + 1;
       continue;
     }
     if (code === 92) return undefined;
@@ -769,7 +771,7 @@ function warmStylesheet(
   const href = resolveHref(descriptor.href);
   const fallbackReason = unsupportedLinkReason(descriptor);
   const speculative = speculativeStylesheetPreloads?.get(href);
-  if (!fallbackReason && speculative && hasDefaultPreloadAttributes(descriptor)) {
+  if (!fallbackReason && speculative && descriptor.co === null && !descriptor.int && !descriptor.rp) {
     speculative.c = true;
     trackStylesheetPreload(state, speculative.l, speculative.t);
     return speculative.r;
@@ -784,7 +786,7 @@ function warmStylesheet(
   const preload = createStylesheetPreload(href, descriptor, priority);
   const startedAt = performanceNow();
   trackStylesheetPreload(state, preload, startedAt);
-  return waitForStylesheetPreload(preload, href);
+  return awaitPreloadLink(preload, r => (r ? { href, r } : undefined));
 }
 
 function createStylesheetPreload(
@@ -802,13 +804,6 @@ function createStylesheetPreload(
   if (descriptor?.int) preload.integrity = descriptor.int;
   if (descriptor?.rp) preload.referrerPolicy = descriptor.rp;
   return preload;
-}
-
-function waitForStylesheetPreload(
-  preload: HTMLLinkElement,
-  href: string,
-): Promise<LinkStyleFailure | undefined> {
-  return awaitPreloadLink(preload, r => (r ? { href, r } : undefined));
 }
 
 function trackStylesheetPreload(
@@ -829,37 +824,25 @@ function releaseStylesheetPreload(preload: HTMLLinkElement): void {
   preload.remove();
 }
 
-function hasDocumentStylesheetPreload(href: string): boolean {
-  const candidates = document.head.querySelectorAll?.<HTMLLinkElement>(
-    'link[rel="preload"][as="style"]',
-  );
-  return candidates ? [...candidates].some(c => resolveHref(c.href) === href) : false;
-}
-
-function hasDefaultPreloadAttributes(
-  descriptor: TemplateStylesheetDescriptor,
-): boolean {
-  return descriptor.co === null && !descriptor.int && !descriptor.rp;
-}
-
 function unsupportedLinkReason(
   descriptor: TemplateStylesheetDescriptor,
 ): string | undefined {
   const { dis, ttl, uns, inl, typ, rp } = descriptor;
+  const badRp = !!rp && !/^(no-referrer(-when-downgrade)?|(strict-)?origin(-when-cross-origin)?|same-origin|unsafe-url)$/.test(rp);
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     const cause = inl ? 'mixed inline/external'
       : dis ? 'disabled'
       : ttl ? 'titled'
       : uns ? 'unsupported attributes'
       : typ && typ.toLowerCase() !== 'text/css' ? `type "${typ}"`
-      : rp && !isReferrerPolicy(rp) ? 'unsupported referrerPolicy'
+      : badRp ? 'unsupported referrerPolicy'
       : undefined;
     return cause && `${cause} requires native link`;
   }
   return (
     inl || dis || ttl || uns ||
     (typ && typ.toLowerCase() !== 'text/css') ||
-    (rp && !isReferrerPolicy(rp))
+    badRp
   ) ? 'native' : undefined;
 }
 
@@ -1030,30 +1013,14 @@ function promoteLink(
 
 /** Build a sheet from a native load already authorized by the caller. */
 function constructReadableSheet(link: HTMLLinkElement, media?: string): CSSStyleSheet | undefined {
-  const cssText = readStylesheetText(link);
-  if (cssText === undefined) return undefined;
-  const options: CSSStyleSheetInit = { baseURL: link.href };
-  if (media) options.media = media;
-  try {
-    const sheet = new CSSStyleSheet(options);
-    sheet.replaceSync(cssText);
-    return sheet;
-  } catch {
-    return undefined;
-  }
-}
-
-function readStylesheetText(link: HTMLLinkElement): string | undefined {
-  const sheet = link.sheet;
-  if (!sheet) return undefined;
-
+  const nativeSheet = link.sheet;
+  if (!nativeSheet) return undefined;
   let rules: CSSRuleList;
   try {
-    rules = sheet.cssRules;
+    rules = nativeSheet.cssRules;
   } catch {
     return undefined;
   }
-
   const rewritten = new Array<string>(rules.length);
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
@@ -1062,7 +1029,15 @@ function readStylesheetText(link: HTMLLinkElement): string | undefined {
     if (cssText === undefined) return undefined;
     rewritten[i] = cssText;
   }
-  return rewritten.join('\n');
+  const options: CSSStyleSheetInit = { baseURL: link.href };
+  if (media) options.media = media;
+  try {
+    const sheet = new CSSStyleSheet(options);
+    sheet.replaceSync(rewritten.join('\n'));
+    return sheet;
+  } catch {
+    return undefined;
+  }
 }
 
 function hasUnredirectedNativeTiming(
@@ -1088,11 +1063,8 @@ function hasAuthorStyle(
   stagingRoot: ParentNode,
   guard?: HTMLStyleElement,
 ): boolean {
-  const mounted = root.querySelectorAll('style');
-  for (let i = 0; i < mounted.length; i++) {
-    if (mounted[i] !== guard) return true;
-  }
-  return stagingRoot.querySelector('style') !== null;
+  for (const el of root.querySelectorAll('style')) if (el !== guard) return true;
+  return !!stagingRoot.querySelector('style');
 }
 
 function installGuard(host: HTMLElement, root: ShadowRoot): InstalledGuard {
@@ -1146,20 +1118,6 @@ function installInlineGuard(host: HTMLElement): () => void {
       host.removeAttribute('style');
     }
   };
-}
-
-/**
- * Whether `rewriteCssUrls` must scan: any escape, or any `(` preceded
- * case-insensitively by `url` or `image-set` (covering `-webkit-image-set`),
- * including false positives inside strings and comments.
- */
-function hasCssUrlCandidate(cssText: string): boolean {
-  return /\\|(?:url|image-set)\(/i.test(cssText);
-}
-
-function skipComment(cssText: string, start: number): number {
-  const end = cssText.indexOf('*/', start);
-  return end < 0 ? cssText.length : end + 1;
 }
 
 type UrlToken = readonly [valueStart: number, valueEnd: number, closeIndex: number, quote: number];
@@ -1230,10 +1188,6 @@ function isCssNameCode(code: number): boolean {
     code === 95 ||
     code >= 128
   );
-}
-
-function isReferrerPolicy(value: string): value is ReferrerPolicy {
-  return /^(no-referrer(-when-downgrade)?|(strict-)?origin(-when-cross-origin)?|same-origin|unsafe-url)$/.test(value);
 }
 
 function reportStylesheetFailure(

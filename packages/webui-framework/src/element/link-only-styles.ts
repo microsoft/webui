@@ -23,7 +23,6 @@ import {
   templateMayContainLinkStyles,
   tryAppendNativeComponentLink,
 } from './link-styles.js';
-import { performanceNow } from './sheet-adopt.js';
 import { adoptClosure, commitFreshShadow } from './shadow-adopt.js';
 import { documentLinks, enableLinkCommon } from './style-common.js';
 import { enableLinkStyleEngine } from './styles.js';
@@ -35,9 +34,8 @@ export function installLinkStylesRuntime(): void {
     enableLinkCommon(),
     prepareComponentStyleLinks,
     [
-      (rootId, target, host, flags, catalog, id) => {
-        const r = catalog.resources.get(id);
-        if (r?.kind !== 'link' || r.members) return false;
+      (rootId, target, host, flags, r, id) => {
+        if (r.kind !== 'link' || r.members) return false;
         const link = tryAppendNativeComponentLink(target, id, r);
         if (link === false) return false;
         commitFreshShadow(rootId, target, id, r, link);
@@ -45,12 +43,17 @@ export function installLinkStylesRuntime(): void {
         return true;
       },
       (target, catalog, closure, state, flags) =>
-        adoptClosure(target, catalog, closure, state, flags, (_id, r, owner) =>
-          promotedComponentLinkSheet(owner, r as { href: string; base?: string })),
+        adoptClosure(
+          target,
+          catalog,
+          closure,
+          state,
+          flags,
+          promotedComponentLinkSheet as (owner: Document, r: unknown) => CSSStyleSheet | undefined,
+        ),
       installComponentLinkStyles,
       setLinkGuardHook,
       cancelTemplateLinkStyleMount,
-      performanceNow,
     ],
     templateMayContainAuthorStyles,
   );
