@@ -359,43 +359,26 @@ fn capture_outputs(
     Ok(CapturedOutputs { membership, hashes })
 }
 
-struct PhysicalModuleResolver<'a> {
+pub(crate) struct NodeModulesBoundary<'a> {
     project: &'a Path,
     root_node_modules: Option<Option<PathBuf>>,
     ancestor_node_modules: Option<Vec<PathBuf>>,
-    seen_canonical: HashSet<PathBuf>,
 }
 
-impl<'a> PhysicalModuleResolver<'a> {
-    fn new(project: &'a Path) -> Self {
+impl<'a> NodeModulesBoundary<'a> {
+    pub(crate) fn new(project: &'a Path) -> Self {
         Self {
             project,
             root_node_modules: None,
             ancestor_node_modules: None,
-            seen_canonical: HashSet::new(),
         }
     }
 
-    fn resolve(&mut self, key: &str) -> Result<PathBuf, Error> {
-        validate_key(key)?;
-        let path = canonicalize(&self.project.join(key))?;
-        if !path.is_file() {
-            return Err(non_canonical_artifact(key));
-        }
-        let valid = matches_relative(&path, self.project, key)
-            || self.is_valid_node_modules_symlink(&path, key);
-        if !valid {
-            return Err(non_canonical_artifact(key));
-        }
-        if !self.seen_canonical.insert(path.clone()) {
-            return Err(invalid(format!(
-                "multiple module keys resolve to the same canonical file for {key:?}"
-            )));
-        }
-        Ok(path)
+    pub(crate) fn project(&self) -> &Path {
+        self.project
     }
 
-    fn is_valid_node_modules_symlink(&mut self, path: &Path, key: &str) -> bool {
+    pub(crate) fn is_valid_node_modules_symlink(&mut self, path: &Path, key: &str) -> bool {
         if let Some(rest) = key.strip_prefix("node_modules/") {
             if self.matches_root_node_modules(path, rest) {
                 return true;
@@ -439,7 +422,7 @@ impl<'a> PhysicalModuleResolver<'a> {
         let Ok(canonical_nm) = std::fs::canonicalize(&nm_dir) else {
             return false;
         };
-        if !canonical_nm.is_dir() || canonical_nm == self.project {
+        if !canonical_nm.is_dir() || self.project.starts_with(&canonical_nm) {
             return false;
         }
         if matches_relative(path, &canonical_nm, rest) {
@@ -461,7 +444,10 @@ impl<'a> PhysicalModuleResolver<'a> {
         let Ok(canonical_pkg) = std::fs::canonicalize(nm_dir.join(pkg_prefix)) else {
             return false;
         };
-        if !canonical_pkg.is_dir() || !matches_relative(path, &canonical_pkg, subpath) {
+        if !canonical_pkg.is_dir()
+            || self.project.starts_with(&canonical_pkg)
+            || !matches_relative(path, &canonical_pkg, subpath)
+        {
             return false;
         }
         self.is_allowed_package_target(&canonical_pkg, canonical_nm)
@@ -489,7 +475,7 @@ impl<'a> PhysicalModuleResolver<'a> {
         self.root_node_modules
             .get_or_insert_with(|| {
                 let canonical = std::fs::canonicalize(project.join("node_modules")).ok()?;
-                (canonical.is_dir() && canonical != project).then_some(canonical)
+                (canonical.is_dir() && !project.starts_with(&canonical)).then_some(canonical)
             })
             .as_deref()
     }
@@ -501,13 +487,47 @@ impl<'a> PhysicalModuleResolver<'a> {
             for ancestor in project.ancestors().skip(1) {
                 let candidate = ancestor.join("node_modules");
                 if let Ok(canonical) = std::fs::canonicalize(&candidate) {
-                    if canonical.is_dir() && canonical != project {
+                    if canonical.is_dir() && !project.starts_with(&canonical) {
                         dirs.push(canonical);
                     }
                 }
             }
             dirs
         })
+    }
+}
+
+struct PhysicalModuleResolver<'a> {
+    boundary: NodeModulesBoundary<'a>,
+    seen_canonical: HashSet<PathBuf>,
+}
+
+impl<'a> PhysicalModuleResolver<'a> {
+    fn new(project: &'a Path) -> Self {
+        Self {
+            boundary: NodeModulesBoundary::new(project),
+            seen_canonical: HashSet::new(),
+        }
+    }
+
+    fn resolve(&mut self, key: &str) -> Result<PathBuf, Error> {
+        validate_key(key)?;
+        let project = self.boundary.project();
+        let path = canonicalize(&project.join(key))?;
+        if !path.is_file() {
+            return Err(non_canonical_artifact(key));
+        }
+        let valid = matches_relative(&path, project, key)
+            || self.boundary.is_valid_node_modules_symlink(&path, key);
+        if !valid {
+            return Err(non_canonical_artifact(key));
+        }
+        if !self.seen_canonical.insert(path.clone()) {
+            return Err(invalid(format!(
+                "multiple module keys resolve to the same canonical file for {key:?}"
+            )));
+        }
+        Ok(path)
     }
 }
 

@@ -397,8 +397,50 @@ Card.define('acme-card');";
     assert_eq!(surface.module, "node_modules/@acme/card/dist/card.js");
     assert_eq!(surface.hydration_keys, ["title"]);
 
-    // Outputs and manifests must still stay strictly inside the canonical project root.
+    // Round-trip the produced manifest through the build consumer (inline + disk + revalidation).
+    let manifest_json = serde_json::to_string(&proof.manifest)?;
+    let inline_loaded =
+        crate::projection::load_and_merge_preloaded(&[crate::ProjectionManifestSource::Inline {
+            manifest_path: proof.manifest_path.clone(),
+            json: manifest_json.clone(),
+        }])?
+        .ok_or("expected inline loaded projection")?;
+    inline_loaded.revalidate_artifacts()?;
+    assert!(inline_loaded.snapshot.components.contains_key("acme-card"));
+
+    fs::write(&proof.manifest_path, &manifest_json)?;
+    let disk_loaded =
+        crate::projection::load_and_merge_preloaded(&[crate::ProjectionManifestSource::Path(
+            proof.manifest_path.clone(),
+        )])?
+        .ok_or("expected disk loaded projection")?;
+    disk_loaded.revalidate_artifacts()?;
+    assert_eq!(
+        disk_loaded.snapshot.components["acme-card"].hydration_keys,
+        ["title"]
+    );
+    fs::remove_file(&proof.manifest_path)?;
+
+    // Consumer must still reject symlinked node_modules outputs escaping the project root.
     fs::write(shared_nm.join("out.js"), BUNDLE_SOURCE)?;
+    let mut bad_output_manifest = proof.manifest.clone();
+    bad_output_manifest.outputs.insert(
+        "node_modules/out.js".into(),
+        sha256_bytes(BUNDLE_SOURCE.as_bytes()),
+    );
+    bad_output_manifest.build_id = bad_output_manifest.compute_build_id();
+    let bad_output_err =
+        crate::projection::load_and_merge_preloaded(&[crate::ProjectionManifestSource::Inline {
+            manifest_path: proof.manifest_path.clone(),
+            json: serde_json::to_string(&bad_output_manifest)?,
+        }])
+        .expect_err("consumer must reject out-of-project symlinked node_modules output");
+    assert!(
+        bad_output_err.to_string().contains("PROJ-S003"),
+        "expected PROJ-S003, got {bad_output_err}"
+    );
+
+    // Producer must also reject symlinked outputs and manifests.
     let mut symlinked_output = input.clone();
     symlinked_output["outputs"][0]["path"] = json!("node_modules/out.js");
     assert_err_code(&symlinked_output, "PROJ-E001");
@@ -495,6 +537,18 @@ Badge.define('acme-badge');";
 
     let proof = compile_projection(&input.to_string())?;
     assert!(proof.manifest.components.contains_key("acme-badge"));
+
+    // Round-trip workspace + ancestor + nested node_modules symlinks through the build consumer.
+    let manifest_json = serde_json::to_string(&proof.manifest)?;
+    fs::write(&proof.manifest_path, &manifest_json)?;
+    let loaded =
+        crate::projection::load_and_merge_preloaded(&[crate::ProjectionManifestSource::Path(
+            proof.manifest_path.clone(),
+        )])?
+        .ok_or("expected loaded projection")?;
+    loaded.revalidate_artifacts()?;
+    assert!(loaded.snapshot.components.contains_key("acme-badge"));
+    fs::remove_file(&proof.manifest_path)?;
 
     // Aliasing the same canonical file via both its real path and workspace symlink must fail.
     let mut aliased = input;
@@ -596,7 +650,7 @@ fn rejects_adversarial_symlink_escapes_around_node_modules(
     fs::create_dir_all(&pnpm_pkg)?;
     link_dir_or_junction(&pnpm_pkg, &project.join("node_modules/good"))?;
     link_dir_or_junction(outside.path(), &pnpm_pkg.join("sub"))?;
-    let mut inner_escape = base;
+    let mut inner_escape = base.clone();
     inner_escape["modules"] = json!([
         inner_escape["modules"][0].clone(),
         {
@@ -605,6 +659,50 @@ fn rejects_adversarial_symlink_escapes_around_node_modules(
         }
     ]);
     assert_err_code(&inner_escape, "PROJ-E001");
+
+    // 7. Consumer rejects escaped node_modules package targets with PROJ-S003.
+    let valid_proof = compile_projection(&base.to_string())?;
+    for escaped_key in [
+        "node_modules/escape-pkg/secret.js",
+        "node_modules/good/sub/secret.js",
+        "linked/secret.js",
+    ] {
+        let mut tampered = valid_proof.manifest.clone();
+        tampered
+            .inputs
+            .insert(escaped_key.into(), sha256_bytes(secret.as_bytes()));
+        tampered.build_id = tampered.compute_build_id();
+        let err = crate::projection::load_and_merge_preloaded(&[
+            crate::ProjectionManifestSource::Inline {
+                manifest_path: valid_proof.manifest_path.clone(),
+                json: serde_json::to_string(&tampered)?,
+            },
+        ])
+        .expect_err("consumer must reject escaped symlink target");
+        assert!(
+            err.to_string().contains("PROJ-S003"),
+            "expected PROJ-S003 for {escaped_key:?}, got {err}"
+        );
+    }
+
+    // 8. Root node_modules symlink pointing to an ancestor of project must be rejected.
+    let ancestor_ws = tempfile::tempdir()?;
+    let nested_project = ancestor_ws.path().join("app");
+    fs::create_dir_all(nested_project.join("dist"))?;
+    fs::write(ancestor_ws.path().join("outside.js"), secret)?;
+    fs::write(nested_project.join("counter.ts"), COUNTER_SOURCE)?;
+    fs::write(nested_project.join("dist/index.js"), BUNDLE_SOURCE)?;
+    link_dir_or_junction(ancestor_ws.path(), &nested_project.join("node_modules"))?;
+    let mut ancestor_nm = base;
+    ancestor_nm["project"] = json!(nested_project);
+    ancestor_nm["modules"] = json!([
+        ancestor_nm["modules"][0].clone(),
+        {
+            "id": "node_modules/outside.js",
+            "hash": sha256_bytes(secret.as_bytes())
+        }
+    ]);
+    assert_err_code(&ancestor_nm, "PROJ-E001");
     Ok(())
 }
 
