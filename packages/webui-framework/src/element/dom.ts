@@ -58,7 +58,9 @@ export function connectAotRegistry(
 ): void {
   onAotRegistered = onSpec;
   onAotStyles = onStyles;
-  setLazyStylesSink(onStyles);
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
+    setLazyStylesSink(onStyles);
+  }
   if (pendingAotStyles) {
     const queued = pendingAotStyles;
     pendingAotStyles = undefined;
@@ -86,7 +88,8 @@ export function registerAotTemplates(
     if (!prev) (window.__webui ??= {}).buildId = buildId;
   }
   if (componentStyles) {
-    const deferLinks = !!lazyAotEngine?.d();
+    const deferLinks = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128) !== 0)
+      && !!lazyAotEngine?.d();
     if (deferLinks) lazyAotEngine!.r(componentStyles);
     if (onAotStyles) onAotStyles(componentStyles, deferLinks);
     else (pendingAotStyles ??= []).push(componentStyles);

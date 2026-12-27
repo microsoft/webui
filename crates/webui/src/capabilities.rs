@@ -105,9 +105,18 @@ pub fn derive_required_capabilities(
     protocol: &WebUIProtocol,
     keep_client_templates: bool,
 ) -> RequiredCapabilities {
+    derive_required_capabilities_with_client_owned(protocol, keep_client_templates, &[])
+}
+
+pub(crate) fn derive_required_capabilities_with_client_owned(
+    protocol: &WebUIProtocol,
+    keep_client_templates: bool,
+    client_owned: &[String],
+) -> RequiredCapabilities {
     let style_strategies = derive_style_capabilities(protocol, keep_client_templates);
     let styles = style_strategies.first().copied();
-    let static_hosts = derive_static_hosts_inner(protocol, keep_client_templates, true);
+    let static_hosts =
+        derive_static_hosts_inner(protocol, keep_client_templates, true, client_owned);
     let streaming = derive_streaming_capabilities(protocol);
 
     RequiredCapabilities {
@@ -129,7 +138,7 @@ pub(crate) fn has_non_route_static_hosts(
     protocol: &WebUIProtocol,
     keep_client_templates: bool,
 ) -> bool {
-    derive_static_hosts_inner(protocol, keep_client_templates, false)
+    derive_static_hosts_inner(protocol, keep_client_templates, false, &[])
 }
 
 /// Verify that a set of retained client module paths retains the SSR hydration
@@ -390,12 +399,29 @@ fn component_uses_style_strategy(protocol: &WebUIProtocol, tag: &str, target: Cs
     })
 }
 
+fn is_dormant_static_host_for(
+    protocol: &WebUIProtocol,
+    tag: &str,
+    client_owned: &[String],
+) -> bool {
+    !client_owned.iter().any(|owned| owned == tag)
+        && protocol
+            .components
+            .get(tag)
+            .is_some_and(is_dormant_static_host)
+}
+
 fn derive_static_hosts_inner(
     protocol: &WebUIProtocol,
     keep_client_templates: bool,
     include_routes: bool,
+    client_owned: &[String],
 ) -> bool {
-    if !protocol.components.values().any(is_dormant_static_host) {
+    if !protocol
+        .components
+        .iter()
+        .any(|(tag, comp)| is_dormant_static_host(comp) && !client_owned.iter().any(|o| o == tag))
+    {
         return false;
     }
     if keep_client_templates {
@@ -407,37 +433,67 @@ fn derive_static_hosts_inner(
     collect_dynamic_static_host_seeds(
         protocol,
         include_routes,
+        client_owned,
         &mut component_seeds,
         &mut record_stack,
     );
 
-    if component_seeds.iter().any(|tag| {
-        protocol
-            .components
-            .get(*tag)
-            .is_some_and(is_dormant_static_host)
-    }) {
+    if component_seeds
+        .iter()
+        .any(|tag| is_dormant_static_host_for(protocol, tag, client_owned))
+    {
         return true;
     }
 
-    reaches_dormant_static_host(protocol, include_routes, record_stack)
+    reaches_dormant_static_host(protocol, include_routes, client_owned, record_stack)
 }
 
 fn collect_dynamic_static_host_seeds<'a>(
     protocol: &'a WebUIProtocol,
     include_routes: bool,
+    client_owned: &[String],
     component_seeds: &mut Vec<&'a str>,
     record_stack: &mut Vec<&'a str>,
 ) {
-    for list in protocol.fragments.values() {
+    for (owner_id, list) in &protocol.fragments {
+        let owner_has_prop_bindings = protocol
+            .components
+            .get(owner_id)
+            .is_some_and(|comp| comp.template_json.contains(r#""p":["#));
+        let mut open_tag_has_dynamic_attr = false;
         for frag in &list.fragments {
             match frag.fragment.as_ref() {
-                Some(Fragment::ForLoop(fl)) => record_stack.push(&fl.fragment_id),
-                Some(Fragment::IfCond(ic)) => record_stack.push(&ic.fragment_id),
+                Some(Fragment::Raw(raw)) => {
+                    if raw.value.contains('<') {
+                        open_tag_has_dynamic_attr = false;
+                    }
+                }
+                Some(Fragment::Attribute(_)) => {
+                    open_tag_has_dynamic_attr = true;
+                }
+                Some(Fragment::Component(comp)) => {
+                    if (open_tag_has_dynamic_attr || owner_has_prop_bindings)
+                        && is_dormant_static_host_for(protocol, &comp.fragment_id, client_owned)
+                    {
+                        component_seeds.push(&comp.fragment_id);
+                    }
+                    open_tag_has_dynamic_attr = false;
+                }
+                Some(Fragment::ForLoop(fl)) => {
+                    open_tag_has_dynamic_attr = false;
+                    record_stack.push(&fl.fragment_id);
+                }
+                Some(Fragment::IfCond(ic)) => {
+                    open_tag_has_dynamic_attr = false;
+                    record_stack.push(&ic.fragment_id);
+                }
                 Some(Fragment::Route(route)) if include_routes => {
+                    open_tag_has_dynamic_attr = false;
                     collect_route_targets(route, component_seeds, record_stack);
                 }
-                _ => {}
+                _ => {
+                    open_tag_has_dynamic_attr = false;
+                }
             }
         }
     }
@@ -452,6 +508,7 @@ fn collect_dynamic_static_host_seeds<'a>(
 fn reaches_dormant_static_host<'a>(
     protocol: &'a WebUIProtocol,
     include_routes: bool,
+    client_owned: &[String],
     mut record_stack: Vec<&'a str>,
 ) -> bool {
     let mut visited: HashSet<&'a str> = HashSet::new();
@@ -463,7 +520,13 @@ fn reaches_dormant_static_host<'a>(
         let Some(list) = protocol.fragments.get(record_id) else {
             continue;
         };
-        if visit_dynamic_fragment_list(protocol, list, include_routes, &mut record_stack) {
+        if visit_dynamic_fragment_list(
+            protocol,
+            list,
+            include_routes,
+            client_owned,
+            &mut record_stack,
+        ) {
             return true;
         }
     }
@@ -474,17 +537,14 @@ fn visit_dynamic_fragment_list<'a>(
     protocol: &'a WebUIProtocol,
     list: &'a webui_protocol::FragmentList,
     include_routes: bool,
+    client_owned: &[String],
     record_stack: &mut Vec<&'a str>,
 ) -> bool {
     let mut route_components: Vec<&'a str> = Vec::new();
     for frag in &list.fragments {
         match frag.fragment.as_ref() {
             Some(Fragment::Component(comp)) => {
-                if protocol
-                    .components
-                    .get(&comp.fragment_id)
-                    .is_some_and(is_dormant_static_host)
-                {
+                if is_dormant_static_host_for(protocol, &comp.fragment_id, client_owned) {
                     return true;
                 }
                 record_stack.push(&comp.fragment_id);
@@ -494,12 +554,10 @@ fn visit_dynamic_fragment_list<'a>(
             Some(Fragment::Route(route)) if include_routes => {
                 route_components.clear();
                 collect_route_targets(route, &mut route_components, record_stack);
-                if route_components.iter().any(|tag| {
-                    protocol
-                        .components
-                        .get(*tag)
-                        .is_some_and(is_dormant_static_host)
-                }) {
+                if route_components
+                    .iter()
+                    .any(|tag| is_dormant_static_host_for(protocol, tag, client_owned))
+                {
                     return true;
                 }
             }
@@ -1313,6 +1371,57 @@ mod tests {
         );
         assert!(derive_required_capabilities(&inside_route, false).static_hosts);
         assert!(!has_non_route_static_hosts(&inside_route, false));
+
+        // Parent dynamically binding an attribute (`?playing`) onto a dormant static-host child
+        // requires `staticHosts` so `_sa`/`_sb` pending-parent-attr work unblocks `$whenRendered()`.
+        let mut parent_attr = WebUIProtocol::default();
+        parent_attr.fragments = HashMap::from([
+            (
+                "app-shell".to_string(),
+                FragmentList {
+                    fragments: vec![
+                        WebUIFragment {
+                            fragment: Some(Fragment::Raw(WebUIFragmentRaw {
+                                value: "<qr-animation".to_string(),
+                            })),
+                        },
+                        WebUIFragment {
+                            fragment: Some(Fragment::Attribute(
+                                webui_protocol::WebUIFragmentAttribute {
+                                    name: "playing".to_string(),
+                                    ..Default::default()
+                                },
+                            )),
+                        },
+                        WebUIFragment {
+                            fragment: Some(Fragment::Raw(WebUIFragmentRaw {
+                                value: ">".to_string(),
+                            })),
+                        },
+                        comp_frag("qr-animation"),
+                    ],
+                    ..Default::default()
+                },
+            ),
+            ("qr-animation".to_string(), FragmentList::default()),
+        ]);
+        parent_attr.components.insert(
+            "app-shell".to_string(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<qr-animation></qr-animation>"}"#.to_string(),
+                ..Default::default()
+            },
+        );
+        parent_attr.components.insert(
+            "qr-animation".to_string(),
+            ComponentData {
+                template_json: r#"{"v":8,"h":"<svg></svg>","th":1}"#.to_string(),
+                inert_ssr_only: false,
+                ..Default::default()
+            },
+        );
+        assert!(derive_required_capabilities(&parent_attr, false).static_hosts);
+        assert!(has_non_route_static_hosts(&parent_attr, false));
     }
 
     #[test]

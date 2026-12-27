@@ -10,8 +10,8 @@
 
 import {
   cancelTemplateLinkStyleMount,
+  installAotTemplateLinkStyles,
   installComponentLinkStyles,
-  installTemplateLinkStyles,
   preloadComponentAssetStyles,
   prepareComponentStyleLinks,
   prepareComponentStyleRoots,
@@ -42,7 +42,7 @@ export function installLinkStylesRuntime(): void {
   runtime.pr = prepareRegisteredLinkStyles;
   runtime.ps = prepareComponentStyleLinks;
   runtime.hl = templateMayContainLinkStyles;
-  runtime.il = installTemplateLinkStyles;
+  runtime.il = installAotTemplateLinkStyles;
   runtime.cm = cancelTemplateLinkStyleMount;
   runtime.og = setLinkGuardHook;
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {

@@ -28,6 +28,8 @@ import {
 } from './marker-names.js';
 import { isComponentStyleResourceMarker } from './style-markers.js';
 
+declare const __WEBUI_FEATURES__: number | undefined;
+
 // Marker data constants matching the handler plugin output.
 export const MARKER_REPEAT_START = 'wr';
 export { MARKER_COND_START, MARKER_RAW_END_PREFIX, MARKER_RAW_START_PREFIX };
@@ -198,9 +200,9 @@ export function buildSSRIndex(
     if (flat) return { elements: flat, conds: EMPTY, repeats: EMPTY, raws: EMPTY };
   }
   const elements: Array<Node | undefined> = [ssrRoot];
-  const conds: Array<Comment | null> = needMarkers & MARKER_NEED_COND ? [] : EMPTY;
-  const repeats: SSRRepeatRange[] = needMarkers & MARKER_NEED_REPEAT ? [] : EMPTY;
-  const raws: Array<[Comment, Comment]> = needMarkers & MARKER_NEED_RAW ? [] : EMPTY;
+  const conds: Array<Comment | null> = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && (needMarkers & MARKER_NEED_COND) ? [] : EMPTY;
+  const repeats: SSRRepeatRange[] = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && (needMarkers & MARKER_NEED_REPEAT) ? [] : EMPTY;
+  const raws: Array<[Comment, Comment]> = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && (needMarkers & MARKER_NEED_RAW) ? [] : EMPTY;
   // Only the root frame is bounded.  A block range shares its parent with the
   // following item or block, so an unbounded frame would run past the range's
   // closing marker once the template ran out and adopt a following sibling
@@ -233,10 +235,10 @@ export function buildSSRIndex(
               break;
             }
             if (isRepeat) {
-              if (items) repeats.push({ start: s as Comment, items, end });
+              if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) && items) repeats.push({ start: s as Comment, items, end });
             } else if (data === MARKER_COND_START) {
-              if (needMarkers & MARKER_NEED_COND) conds.push(s as Comment, end);
-            } else if (end && (needMarkers & MARKER_NEED_RAW)) {
+              if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && (needMarkers & MARKER_NEED_COND)) conds.push(s as Comment, end);
+            } else if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 2)) && end && (needMarkers & MARKER_NEED_RAW)) {
               raws.push([s as Comment, end]);
             }
             s = end ? end.nextSibling : null;

@@ -18,17 +18,15 @@ import {
 } from './decorators.js';
 import { dotWalk } from './element/path.js';
 import {
-  installedStyleCaps,
   noteStaticHosts,
   queueCatalogStyles,
-  styleBags,
   styleCatalogBridge,
 } from './element/style-catalog-contract.js';
 import type { ComponentStyles } from './element/style-catalog.js';
 import { isComponentStyleMarker } from './element/style-markers.js';
 import {
   componentStyleRuntime,
-  requireComponentStyleRuntime,
+  requireAotStyleRuntime,
   styleTargetFor,
   type ComponentStyleRuntime,
 } from './element/style-runtime.js';
@@ -69,7 +67,6 @@ import {
   destroyRenderWork,
   finishRenderWork,
   invokeRenderCallback,
-  MOUNT_WORK,
   observingRender,
   queueRenderWork,
   renderWork,
@@ -115,7 +112,6 @@ import { aotVirtualEngine } from './virtual-contract.js';
 import type {
   AotComponentSpec,
   AotHost,
-  AotListener,
   AotScope,
   AotView,
 } from './element/aot-types.js';
@@ -128,21 +124,6 @@ declare const __WEBUI_FEATURES__: number;
 
 import { aotRuntimeReady, pendingDefinitions, setAotRuntimeReady } from './element/registry.js';
 const waitingSpecHosts = new Map<string, Set<AotElement>>();
-
-function absorbStaticOwnProps(host: AotElement, sp: AotComponentSpec): void {
-  const tr = sp.tr;
-  if (!tr || host['$sb']()) return;
-  const rec = host as unknown as Record<string, unknown>;
-  for (let i = 0; i < tr.length; i++) {
-    const k = tr[i];
-    if (Object.hasOwn(host, k)) {
-      const v = rec[k];
-      delete rec[k];
-      (host.$ts ??= Object.create(null) as Record<string, unknown>)[k] = v;
-      (host['$dr'] ??= new Set()).add(k);
-    }
-  }
-}
 let pendingStaticHosts: (() => void) | undefined;
 let webuiDataParsed = false;
 let activeLeases: Set<() => void> | undefined;
@@ -186,7 +167,11 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
   });
 }
 
-setKnownTagChecker((tag) => aotRegistry.has(tag) || pendingDefinitions.has(tag));
+setKnownTagChecker((tag) => {
+  if (pendingDefinitions.has(tag)) return true;
+  const spec = aotRegistry.get(tag);
+  return !!spec && (!spec.th || !!(typeof window < 'u' && (window.__webui as { __th?: number } | undefined)?.__th));
+});
 connectAotRegistry(
   (tag, spec) => {
     if (!aotRuntimeReady) return;
@@ -550,13 +535,10 @@ function installStyles(
   root: ShadowRoot | HTMLElement,
   isSSR: boolean,
 ): void {
-  const shim = styleMetaShim(spec);
-  const checkMeta = spec.hl && !shim.h
-    ? ({ v: 8, h: '<link>', sd: spec.sd } as TemplateMeta)
-    : shim;
   const ssrLight = isSSR && root === host;
-  const styles = requireComponentStyleRuntime(host.localName, checkMeta, host.ownerDocument, ssrLight);
+  const styles = requireAotStyleRuntime(host.localName, !!spec.hl, !!spec.sd, host.ownerDocument, ssrLight);
   if (!styles) return;
+  const shim = styleMetaShim(spec);
   if (observedStyleRuntime !== styles) {
     observedStyleRuntime = styles;
     styles.og?.(handleStyleGuard);
@@ -1140,28 +1122,35 @@ export class AotElement extends HTMLElement implements AotHost {
     if (!this[RENDER_PENDING]) return;
     const root = this.$r;
     if (!this.$ready || !root) { this.$dp = null; finishRender(this); return; }
-    if (!this.isConnected) { finishRender(this); return; }
+    let ok = this.isConnected;
+    if (!ok) { finishRender(this); return; }
     const rk = requireKnown || !!this.$gu;
     const prevRelaxed = this.$x;
     this.$x = true;
     try {
       withIsolatedStructuralQueues(() => {
-        while (this.$dp && this.$r === root && this.$ready && this.isConnected) {
+        while (this.$dp && ok) {
           const dirty = this.$dp;
           this.$dp = null;
           if (typeof dirty === 'string') {
             root.up(this, root, void 0, dirty, rk, full);
+            ok = this.$r === root && this.$ready && this.isConnected;
           } else {
             const iter = dirty.values();
             let step = iter.next();
             try {
               while (!step.done) {
-                if (!this.isConnected) {
+                if (!ok) {
                   for (let rem: IteratorResult<string> = step; !rem.done; rem = iter.next()) markDirtyKey(this, rem.value);
                   break;
                 }
                 root.up(this, root, void 0, step.value, rk, full);
-                if (this.$r !== root || !this.$ready) break;
+                ok = this.$r === root && this.$ready && this.isConnected;
+                if (!ok) {
+                  const next = iter.next();
+                  if (!next.done) for (let rem: IteratorResult<string> = next; !rem.done; rem = iter.next()) markDirtyKey(this, rem.value);
+                  break;
+                }
                 step = iter.next();
               }
             } catch (error) {
@@ -1169,9 +1158,12 @@ export class AotElement extends HTMLElement implements AotHost {
               throw error;
             }
           }
-          if (this.$r !== root || !this.$ready || !this.isConnected) break;
+          if (!ok) break;
           const wc = resolveWildcards(this);
-          if (wc) for (let i = 0; i < wc.length; i++) root.up(this, root, void 0, wc[i], rk, full);
+          if (wc) {
+            for (let i = 0; i < wc.length; i++) root.up(this, root, void 0, wc[i], rk, full);
+            ok = this.$r === root && this.$ready && this.isConnected;
+          }
         }
       });
     } catch (error) {
@@ -1180,7 +1172,7 @@ export class AotElement extends HTMLElement implements AotHost {
     } finally {
       this.$x = prevRelaxed;
       finishRender(this);
-      if (this.$dp && this.isConnected) enqueueRender(this);
+      if (this.$dp && (ok || this.isConnected)) enqueueRender(this);
     }
   }
 
@@ -1410,64 +1402,6 @@ function markDirtyKey(host: AotElement, path: string): void {
   else dirty.add(path);
 }
 
-function deferClientTemplate(
-  host: AotElement,
-  meta: TemplateMeta,
-  root: ShadowRoot | HTMLElement,
-  staging: DocumentFragment | Element,
-  view: AotView,
-): boolean {
-  const ok = (): boolean => host['$r'] === view && host['$h'];
-  let targets = view.t;
-  const ls = view.ls;
-  if (ls) {
-    if (Array.isArray(ls)) {
-      let extra: Node[] | undefined;
-      for (let i = 0; i < ls.length; i++) {
-        const l: AotListener | undefined = ls[i];
-        if (l && l.t !== host) (extra ??= []).push(l.t as Node);
-      }
-      if (extra) targets = [...targets, ...extra];
-    } else if (ls.t !== host) {
-      targets = [...targets, ls.t as Node];
-    }
-  }
-  return componentStyleRuntime!.il!(
-    host,
-    meta,
-    host.shadowRoot,
-    staging,
-    targets,
-    [
-      () => { queueRenderWork(host, MOUNT_WORK); },
-      () => { finishRenderWork(host, MOUNT_WORK); },
-      (append) => {
-        const prev = renderWork?.n(host);
-        try {
-          host.$b(append);
-        } catch (error) {
-          renderWork?.x(host, error);
-          finishRenderWork(host, MOUNT_WORK);
-          throw error;
-        } finally {
-          renderWork?.l(host, prev);
-        }
-      },
-      (error) => { renderWork?.x(host, error); },
-      host['hydratedCallback'] !== AotElement.prototype['hydratedCallback'],
-      () => { if (ok()) view.up(host, view, void 0, void 0, false, true); },
-      () => {
-        if (!ok()) return;
-        _rc(view, staging, root);
-        view.c = root;
-        host['$dm'] = false;
-        host['$ready'] = true;
-        finishHostHydration(host);
-      },
-    ],
-  );
-}
-
 function clearRawCaches(root: AotView): void {
   const stack: AotView[] = [root];
   while (stack.length) {
@@ -1567,7 +1501,9 @@ function mountHost(
     host['$lm'] = undefined;
     const primed = host['$bp'];
     host['$bp'] = false;
-    const fcHook = isSSR ? (spec.fc ?? host['$fch']()) : undefined;
+    const fcHook = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32)) && isSSR
+      ? (spec.fc ?? host['$fch']())
+      : undefined;
     const fc = fcHook ? fcHook() : undefined;
     const formState: FormHydrationState | undefined = fc ? fc[0](root, host, !reconnecting) : undefined;
     let formOk = false;
@@ -1576,7 +1512,6 @@ function mountHost(
     hydrationStart();
     hydrationActive = true;
     const preUpgrade = takePreUpgrade(host);
-    absorbStaticOwnProps(host, spec);
     const pending = takePendingParentState(host);
     let liveDelta: Record<string, unknown> | undefined;
     let staging: DocumentFragment | Element | null = null;
@@ -1693,8 +1628,8 @@ function mountHost(
 
     if (!isSSR && staging) {
       const view = host['$r']!;
-      const meta = styleMetaShim(spec);
-      const hasLinks = !!(spec.hl && componentStyleRuntime?.hl?.(meta));
+      const meta = spec.hl && componentStyleRuntime?.hl ? styleMetaShim(spec) : undefined;
+      const hasLinks = !!(meta && componentStyleRuntime!.hl!(meta));
       if (hasLinks) view.n = _cn(staging);
       try {
         withIsolatedStructuralQueues(() => view.up(host, view, void 0, void 0, false, true));
@@ -1704,7 +1639,24 @@ function mountHost(
         host['$h'] = host['$ready'] = false;
         throw error;
       }
-      if (hasLinks && deferClientTemplate(host, meta, root, staging, view)) {
+      if (
+        hasLinks
+        && componentStyleRuntime!.il!(
+          host,
+          meta!,
+          staging,
+          view,
+          host['hydratedCallback'] !== AotElement.prototype['hydratedCallback'],
+          () => {
+            if (host['$r'] !== view || !host['$h']) return;
+            _rc(view, staging!, root);
+            view.c = root;
+            host['$dm'] = false;
+            host['$ready'] = true;
+            finishHostHydration(host);
+          },
+        )
+      ) {
         host['$dm'] = true;
         host['$ready'] = false;
         deferredHydrationFinish = true;
@@ -1931,34 +1883,8 @@ function activateAotRuntime(staticHosts?: () => void): void {
       }
     }
     for (const [tag, spec] of aotRegistry) {
-      const shim = styleMetaShim(spec);
-      const checkMeta = spec.hl && !shim.h
-        ? ({ v: 8, h: '<link>', sd: spec.sd } as TemplateMeta)
-        : shim;
-      requireComponentStyleRuntime(tag, checkMeta, document, !spec.sd && !spec.r.m);
-      if (spec.hl) componentStyleRuntime?.pt?.(shim);
-    }
-    const bags = styleBags(document);
-    for (const b of bags) {
-      const def = b?.strategy, cls = b?.closures;
-      if (!def || !cls) continue;
-      for (const tag of Object.keys(cls)) {
-        const spec = aotRegistry.get(tag);
-        if (!spec) continue;
-        const sd = spec.sd;
-        for (const id of cls[tag]) {
-          let k = styleCatalogBridge?.[5](id, document);
-          if (!k) for (const x of bags) if ((k = x?.resources?.[id]?.kind)) break;
-          const i = 'l_sm'.indexOf((k || def)[0]) || (sd ? 1 : 0);
-          if (i >= 0 && (i > 2 || sd || spec.r.h.h) && !(installedStyleCaps & (1 << i))) {
-            if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-              const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][i];
-              fail(`Pass { styles } to startRuntime() before mounting styled <${tag}> (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js').`);
-            }
-            fail('Missing.');
-          }
-        }
-      }
+      requireAotStyleRuntime(tag, !!spec.hl, !!spec.sd, document, !spec.sd && !spec.r.m, !!spec.r.h.h);
+      if (spec.hl && componentStyleRuntime?.pt) componentStyleRuntime.pt(styleMetaShim(spec));
     }
   }
 
@@ -1976,7 +1902,6 @@ function activateAotRuntime(staticHosts?: () => void): void {
       prime: (h, sp) => {
         const el = h as AotElement;
         el['$s'] = sp;
-        absorbStaticOwnProps(el, sp);
         installStyles(el, sp, false, el.shadowRoot ?? el, true);
         if (el['$bp']) return;
         const boot = getSSRState<Record<string, unknown>>() ?? deferredStaticBoot;

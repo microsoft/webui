@@ -1080,7 +1080,8 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                             &mut uses_tmp,
                         );
                         if let Some(plan) = vp {
-                            let _ = write!(&mut body, ",_st,{}", plan.raw_json);
+                            self.ctx.imports.need("_vp");
+                            let _ = write!(&mut body, ",_st,_vp({})", plan.raw_json);
                             let has_sk = plan.sticky.is_some();
                             if let Some(sr) = plan.scroll_root_elem {
                                 let _ = write!(&mut body, ",_e[{sr}]");

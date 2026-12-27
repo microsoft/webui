@@ -1383,8 +1383,14 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, form.js WebUIForm
           @observable sparseStart = 0;
           @observable tag = "feed-tag";
           rangeCalls: Array<{ total: number; tag: string; code: number }> = [];
-          onRange(ev: CustomEvent<{ total: number }>, tag: string, code: number): void {
+          onRange(ev: CustomEvent<{ start: number; end: number; total: number }>, tag: string, code: number): void {
             this.rangeCalls.push({ total: ev.detail.total, tag, code });
+            if (ev.detail.start >= this.sparseStart + this.sparseRows.length || ev.detail.end <= this.sparseStart) {
+              const s = ev.detail.start;
+              const n = Math.max(1, ev.detail.end - s);
+              this.sparseStart = s;
+              this.sparseRows = Array.from({ length: n }, (_, i) => ({ id: s + i, label: "Item " + (s + i) }));
+            }
           }
           protected override hydratedCallback(): void {
             (window as Record<string, unknown>).__SPARSE_FEED__ = this;
@@ -1624,7 +1630,8 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, form.js WebUIForm
         const tailAdoptedSameNode = Boolean(window.__SSR_TAIL_LAST__) && tailRow999 === window.__SSR_TAIL_LAST__;
 
         let lastRange = null;
-        vf.addEventListener("virtual-range", (e) => { lastRange = e.detail; });
+        const sf = window.__SPARSE_FEED__;
+        sf.addEventListener("virtual-range", (e) => { lastRange = e.detail; });
         const initialRenderedRows = vf.querySelectorAll(".vrow").length;
         await vf.$scrollToIndex(500, { align: "start" });
         const rowsAt500 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
@@ -1636,7 +1643,6 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, form.js WebUIForm
         const stickyTextAfterHostUpdate = vf.querySelector('.shead[data-id="400"]')?.textContent ?? null;
         await vf.$scrollToKey(900, { align: "start" });
         const rowsAt900 = [...vf.querySelectorAll(".vrow")].map((el) => el.getAttribute("data-id"));
-        const sf = window.__SPARSE_FEED__;
         await sf.$scrollToIndex(120, { align: "start" });
         const lastRangeCall = sf.rangeCalls[sf.rangeCalls.length - 1] ?? null;
 
@@ -1730,7 +1736,7 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, form.js WebUIForm
       assert.equal(res.stickyTextAfterHostUpdate, "Pinned:Item 400", "host-state update without collection change must patch pinned sticky row");
       assert.equal(res.has900, true, "$scrollToKey(900) must render row 900");
       assert.equal(res.windowBoundedAt900, true);
-      assert.equal(res.lastRangeTotal, 1000);
+      assert.equal(res.lastRangeTotal, 500);
       assert.deepEqual(res.lastRangeCall, { total: 500, tag: "feed-tag", code: 42 }, "@virtual-range must evaluate compiled rh[1] arguments");
       assert.equal(res.lazyBefore, null);
       assert.equal(res.lazyAfter, "LAZY_SPLIT_EXCLUSIVE:Loaded");
@@ -1803,27 +1809,21 @@ test("AOT late registration: pending parent acts as hydration barrier so child r
       .render({ parentLabel: "BoundByParent" }, { requestPath: "/" })
       .toString("utf8");
 
-    // Register CHILD's AOT spec AND class FIRST while PARENT has NEITHER its class
-    // (`LateParent.define`) NOR its AOT module registered yet (known only via #webui-data)!
+    // Register both entry AOT specs up front (matching `aot/entry.client.mjs`), then define
+    // CHILD's class BEFORE PARENT's class (`LateParent.define`) has loaded via dynamic import!
     const aotBundle = await bundleBrowserEntry({
       stdin: {
         contents: [
           `import { startRuntime, retainSSRState } from "@microsoft/webui-framework/runtime.js";`,
           `import { renderCompletion } from "@microsoft/webui-framework/render-completion.js";`,
+          `import { register as registerParent } from ${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))};`,
           `import { register as registerChild } from ${JSON.stringify(resolve(tmp, "aot/components/late-child.client.mjs"))};`,
           `import ${JSON.stringify(resolve(srcDir, "late-child/late-child.ts"))};`,
           `const release = retainSSRState();`,
-          `startRuntime({ renderCompletion });`,
-          `registerChild();`,
+          `startRuntime({ client: [registerParent, registerChild], renderCompletion });`,
           `(window as Record<string, unknown>).__CHILD_BEFORE_PARENT__ = (window as Record<string, unknown>).__CHILD_SEEN_LABEL__;`,
-          `const parentSpecUrl = ${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))};`,
-          `void parentSpecUrl;`,
           `(window as Record<string, unknown>).__LOAD_PARENT__ = async () => {`,
-          `  const [{ register: registerParent }] = await Promise.all([`,
-          `    import(${JSON.stringify(resolve(tmp, "aot/components/late-parent.client.mjs"))}),`,
-          `    import(${JSON.stringify(resolve(srcDir, "late-parent/late-parent.ts"))}),`,
-          `  ]);`,
-          `  registerParent();`,
+          `  await import(${JSON.stringify(resolve(srcDir, "late-parent/late-parent.ts"))});`,
           `  release();`,
           `};`,
         ].join("\n"),

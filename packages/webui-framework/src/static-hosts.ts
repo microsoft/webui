@@ -74,6 +74,21 @@ interface StaticHostInstance extends AotHost {
   [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean;
 }
 
+function absorbStaticOwnProps(host: StaticHostInstance, sp: AotComponentSpec): void {
+  const tr = sp.tr;
+  if (!tr) return;
+  const rec = host as unknown as Record<string, unknown>;
+  for (let i = 0; i < tr.length; i++) {
+    const k = tr[i];
+    if (Object.hasOwn(host, k)) {
+      const v = rec[k];
+      delete rec[k];
+      (host.$ts ??= Object.create(null) as Record<string, unknown>)[k] = v;
+      (host.$dr ??= new Set()).add(k);
+    }
+  }
+}
+
 function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
   const bridge = aotStaticHostBridge;
   if (
@@ -106,6 +121,7 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
     protected $sb(): boolean { return false; }
     override connectedCallback(): void {
       const sp = this.$s ?? aotRegistry.get(this.localName);
+      if (sp && !this.$h) absorbStaticOwnProps(this, sp);
       if (sp && !this.$h && !this.$mp && (this.shadowRoot || (!sp.sd && this.firstChild))) {
         const pending = peekPendingParentState(this);
         let hadPendingAttr = false;

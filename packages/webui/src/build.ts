@@ -381,11 +381,11 @@ export interface BuildResult {
   jsSsr?: string;
   /** TypeScript declaration source (`*.ssr.d.mts`), when `emitJsSsr` was enabled. */
   jsSsrDeclaration?: string;
-  /** Startup entry path (`"aot/entry.client.mjs"`) for split AOT client modules, when `emitJsClient` was enabled. */
+  /** Startup entry path (`"aot/entry.client.mjs"`) for split AOT client modules. */
   jsClientEntry?: string;
-  /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules, when `emitJsClient` was enabled. */
+  /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules. */
   jsClientRoutesEntry?: string;
-  /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path, when `emitJsClient` was enabled. */
+  /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path. */
   jsClientFiles?: Record<string, string>;
   /** Nonfatal plain-text compiler advisories. */
   warnings: string[];

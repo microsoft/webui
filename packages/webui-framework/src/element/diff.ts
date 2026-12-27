@@ -49,6 +49,24 @@ declare const __WEBUI_DEV__: boolean;
 const EMPTY_ITEMS: readonly unknown[] = [];
 let warnedMissingVirtual = false;
 const noopPatch: AotPatchFn = () => {};
+let virtualFallbackHydrate:
+  | ((
+    host: AotHost,
+    rep: AotRepeat,
+    endMarker: Node | null,
+    itemMarkers: readonly Comment[],
+    parent: ParentNode & Node,
+    items: readonly unknown[],
+    hasCol: boolean,
+    stale: Node[],
+  ) => Node | null | false)
+  | undefined;
+
+/** Register the missing-virtualizer SSR fallback only in bundles that compile `<for virtual>`. */
+export function _vp(plan: VirtualPlanV1): VirtualPlanV1 {
+  virtualFallbackHydrate = hydrateVirtualFallback;
+  return plan;
+}
 
 // ── Node-Range & Disposal Utilities ─────────────────────────────────
 
@@ -712,7 +730,9 @@ function runViewPatch(
 export function _dc(host: AotHost, owner: AotView, idx: number, k: string, rk: boolean, fl?: boolean): void {
   const slot = owner.cd[idx];
   if (slot && (slot as AotView).up) runViewPatch(host, slot as AotView, (slot as AotView).s, k, rk, fl);
-  else if (slot) lazyAotEngine?.u(slot as Comment, rk, k, fl);
+  else if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) && slot) {
+    lazyAotEngine?.u(slot as Comment, rk, k, fl);
+  }
 }
 
 export function _dr(host: AotHost, owner: AotView, idx: number, k: string, rk: boolean, fl?: boolean): void {
@@ -761,37 +781,51 @@ function collectKeys(
   const newLen = items.length;
   nextKeys.length = newLen;
   const canReuse = rows && oldLen > 0 && oldLen === rows.length;
+  const leafRows = canReuse && isLeaf ? (rows as readonly AotLeafRow[]) : undefined;
+  const viewRows = canReuse && !isLeaf ? (rows as readonly AotView[]) : undefined;
   let oldEnd = oldLen;
   let newEnd = newLen;
   let readAny = false;
-  if (canReuse) {
-    while (
-      oldEnd > 0
-      && newEnd > 0
-      && Object.is(isLeaf ? (rows[oldEnd - 1] as AotLeafRow).v : (rows[oldEnd - 1] as AotView).s?.v, items[newEnd - 1])
-    ) {
+  if (leafRows) {
+    while (oldEnd > 0 && newEnd > 0 && Object.is(leafRows[oldEnd - 1].v, items[newEnd - 1])) {
+      nextKeys[--newEnd] = oldKeys[--oldEnd];
+    }
+  } else if (viewRows) {
+    while (oldEnd > 0 && newEnd > 0 && Object.is(viewRows[oldEnd - 1].s?.v, items[newEnd - 1])) {
       nextKeys[--newEnd] = oldKeys[--oldEnd];
     }
   }
   let sharedOrder = newEnd === newLen || oldLen === newLen;
   let increasing = newEnd === newLen;
   try {
-    for (let i = 0; i < newEnd; i++) {
-      let k: unknown;
-      if (
-        canReuse
-        && i < oldEnd
-        && Object.is(isLeaf ? (rows[i] as AotLeafRow).v : (rows[i] as AotView).s?.v, items[i])
-      ) {
-        k = oldKeys[i];
-      } else {
-        readAny = true;
-        k = keyFn(items[i]);
-        if (typeof k !== 'string' && !Number.isFinite(k)) return 0;
+    if (leafRows) {
+      for (let i = 0; i < newEnd; i++) {
+        let k: unknown;
+        if (i < oldEnd && Object.is(leafRows[i].v, items[i])) {
+          k = oldKeys[i];
+        } else {
+          readAny = true;
+          k = keyFn(items[i]);
+          if (typeof k !== 'string' && !Number.isFinite(k)) return 0;
+        }
+        if (i < oldLen && k !== oldKeys[i]) sharedOrder = false;
+        increasing &&= typeof k === 'number' && (!i || k > (nextKeys[i - 1] as number));
+        nextKeys[i] = k as AotKey;
       }
-      if (i < oldLen && k !== oldKeys[i]) sharedOrder = false;
-      increasing &&= typeof k === 'number' && (!i || k > (nextKeys[i - 1] as number));
-      nextKeys[i] = k as AotKey;
+    } else {
+      for (let i = 0; i < newEnd; i++) {
+        let k: unknown;
+        if (viewRows && i < oldEnd && Object.is(viewRows[i].s?.v, items[i])) {
+          k = oldKeys[i];
+        } else {
+          readAny = true;
+          k = keyFn(items[i]);
+          if (typeof k !== 'string' && !Number.isFinite(k)) return 0;
+        }
+        if (i < oldLen && k !== oldKeys[i]) sharedOrder = false;
+        increasing &&= typeof k === 'number' && (!i || k > (nextKeys[i - 1] as number));
+        nextKeys[i] = k as AotKey;
+      }
     }
   } catch {
     return 0;
@@ -838,6 +872,63 @@ export function _rg(
   return { f: 1, b: spec, iv: itemVar, k: keyFn, c: container, a: anchor, s: scope, o: owner, col, rs: [], ks: [], nk: [], mp: keyFn ? new Map() : undefined };
 }
 
+function hydrateVirtualFallback(
+  host: AotHost,
+  rep: AotRepeat,
+  endMarker: Node | null,
+  itemMarkers: readonly Comment[],
+  parent: ParentNode & Node,
+  items: readonly unknown[],
+  hasCol: boolean,
+  stale: Node[],
+): Node | null | false {
+  if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && !warnedMissingVirtual) {
+    warnedMissingVirtual = true;
+    console.warn(
+      `[WebUI] <${host.localName}> uses virtualized <for>, but ` +
+      "'@microsoft/webui-framework/virtual.js' was not imported before startRuntime(). " +
+      'Falling back to ordinary repeat rendering.',
+    );
+  }
+  const anchor = rep.a;
+  if (endMarker) stale.push(endMarker);
+  if (anchor && endMarker && anchor.nextSibling?.nodeType === 1) {
+    const direct = !hasCol && itemMarkers[0]?.parentNode === parent;
+    const stop = direct ? itemMarkers[0] : endMarker;
+    const nodes: Node[] = [];
+    for (let cur: Node | null = anchor.nextSibling; cur && cur !== stop; cur = cur.nextSibling) nodes.push(cur);
+    if (direct) {
+      const bot = endMarker.previousSibling;
+      if (bot) { stale.push(bot); endMarker = bot; }
+      stale.push(...nodes);
+    } else if (hasCol) {
+      stale.push(...nodes);
+      rep.y = true;
+      afterHydrateRoot(() => { syncRepeatCore(host, rep, items, true); });
+      return false;
+    } else {
+      const staleRows = nodes.splice(1, Math.max(0, nodes.length - 2));
+      stale.push(...nodes);
+      rep.y = false;
+      if (staleRows.length) {
+        if (rep.f === 0) {
+          for (const n of staleRows) {
+            if (n.nodeType === 1) {
+              rep.rs.push({ n: n as Element, v: _U });
+              if (rep.k) rep.ks.push(Symbol() as unknown as AotKey);
+            }
+          }
+        } else {
+          rep.rs.push({ p: rep.o, c: parent, n: staleRows, t: EMPTY, cd: EMPTY, rp: EMPTY, up: noopPatch });
+          if (rep.k) rep.ks.push(Symbol() as unknown as AotKey);
+        }
+      }
+      return false;
+    }
+  }
+  return endMarker;
+}
+
 function hydrateRepeatCommon(
   host: AotHost,
   rep: AotRepeat,
@@ -850,53 +941,10 @@ function hydrateRepeatCommon(
   if (rep.vp && aotVirtualEngine?.hydrate(host, rep, marker, items, hasCol, stale)) return;
   let endMarker: Node | null = marker?.end ?? null;
   const itemMarkers = marker?.items ?? EMPTY;
-  if (rep.vp) {
-    if ((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) && !warnedMissingVirtual) {
-      warnedMissingVirtual = true;
-      console.warn(
-        `[WebUI] <${host.localName}> uses virtualized <for>, but ` +
-        "'@microsoft/webui-framework/virtual.js' was not imported before startRuntime(). " +
-        'Falling back to ordinary repeat rendering.',
-      );
-    }
-    const anchor = rep.a;
-    if (endMarker) stale.push(endMarker);
-    if (anchor && endMarker && anchor.nextSibling?.nodeType === 1) {
-      const direct = !hasCol && itemMarkers[0]?.parentNode === parent;
-      const stop = direct ? itemMarkers[0] : endMarker;
-      const nodes: Node[] = [];
-      for (let cur: Node | null = anchor.nextSibling; cur && cur !== stop; cur = cur.nextSibling) {
-        nodes.push(cur);
-      }
-      if (direct) {
-        const bot = endMarker.previousSibling;
-        if (bot) { stale.push(bot); endMarker = bot; }
-        for (let i = 0; i < nodes.length; i++) stale.push(nodes[i]);
-      } else if (hasCol) {
-        for (let i = 0; i < nodes.length; i++) stale.push(nodes[i]);
-        rep.y = true;
-        afterHydrateRoot(() => { syncRepeatCore(host, rep, items, true); });
-        return;
-      } else {
-        const staleRows = nodes.splice(1, Math.max(0, nodes.length - 2));
-        for (let i = 0; i < nodes.length; i++) stale.push(nodes[i]);
-        rep.y = false;
-        if (staleRows.length) {
-          if (rep.f === 0) {
-            for (let i = 0; i < staleRows.length; i++) {
-              if (staleRows[i].nodeType === 1) {
-                rep.rs.push({ n: staleRows[i] as Element, v: _U });
-                if (rep.k) rep.ks.push(Symbol() as unknown as AotKey);
-              }
-            }
-          } else {
-            rep.rs.push({ p: rep.o, c: parent, n: staleRows, t: EMPTY, cd: EMPTY, rp: EMPTY, up: noopPatch });
-            if (rep.k) rep.ks.push(Symbol() as unknown as AotKey);
-          }
-        }
-        return;
-      }
-    }
+  if (rep.vp && virtualFallbackHydrate) {
+    const nextEnd = virtualFallbackHydrate(host, rep, endMarker, itemMarkers, parent, items, hasCol, stale);
+    if (nextEnd === false) return;
+    endMarker = nextEnd;
   } else if (endMarker) {
     stale.push(endMarker);
   }
@@ -981,9 +1029,12 @@ function syncLeafFastKeyed(
   const rows = rep.rs, oldKeys = rep.ks, oldLen = rows.length, len = items.length;
   const gap = oldLen - len;
   if (!len || gap < 0 || oldKeys.length !== oldLen) return false;
+  let i = 0;
+  while (i < len && Object.is(rows[i].v, items[i])) i++;
+  if (i === len && !gap) return true;
   let a = len, b = -1, count = 0, lo = len, hi = -1;
   try {
-    for (let i = 0; i < len; i++) {
+    for (; i < len; i++) {
       const item = items[i];
       let old = i < a ? i : i === b ? a : i + gap;
       if (Object.is(rows[old].v, item)) continue;

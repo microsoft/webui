@@ -1370,8 +1370,11 @@ fn build_protocol_inner_with_sources(
         derived_runtime_features |= runtime_features::FEATURE_CLIENT_MOUNT;
     }
 
-    let required_capabilities =
-        capabilities::derive_required_capabilities(&protocol, options.keep_client_templates);
+    let required_capabilities = capabilities::derive_required_capabilities_with_client_owned(
+        &protocol,
+        options.keep_client_templates,
+        extra_client_owned,
+    );
 
     let unpruned_asset_protocol =
         if !options.component_asset_roots.is_empty() && options.plugin == Some(Plugin::WebUI) {
