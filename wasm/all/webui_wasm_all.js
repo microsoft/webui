@@ -554,6 +554,10 @@ function __wbg_get_imports() {
             const ret = Object.entries(getObject(arg0));
             return addHeapObject(ret);
         },
+        __wbg_from_74f3d90e0ff11240: function(arg0) {
+            const ret = Array.from(getObject(arg0));
+            return addHeapObject(ret);
+        },
         __wbg_get_971a0c45d172643f: function() { return handleError(function (arg0, arg1) {
             const ret = Reflect.get(getObject(arg0), getObject(arg1));
             return addHeapObject(ret);
@@ -638,6 +642,10 @@ function __wbg_get_imports() {
         },
         __wbg_new_from_slice_3eea173078478cfe: function(arg0, arg1) {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
+            return addHeapObject(ret);
+        },
+        __wbg_new_with_length_2ccc5dbfb4541247: function(arg0) {
+            const ret = new Array(arg0 >>> 0);
             return addHeapObject(ret);
         },
         __wbg_next_42cf16ee0dafc9e2: function() { return handleError(function (arg0) {
