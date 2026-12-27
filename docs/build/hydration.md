@@ -639,7 +639,7 @@ require-trusted-types-for 'script'; trusted-types webui
 To use a host-allowlisted policy name or a pre-created policy object instead of the
 default `webui` name, pass `trustedTypes: trustedTypesPolicy(...)` to
 `startRuntime()` or `startStreaming()` (exported from `@microsoft/webui-framework`,
-`@microsoft/webui-framework/runtime.js`, `@microsoft/webui-framework/aot.js`, and
+`@microsoft/webui-framework/runtime.js`, and
 `@microsoft/webui-framework/streaming-runtime.js`):
 
 ```ts

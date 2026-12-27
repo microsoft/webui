@@ -100,9 +100,9 @@ function applyAotStyles(componentStyles: ComponentStyles): void {
 }
 
 function registerOneAot(tag: string, spec: AotComponentSpec): void {
+  registerTrustedBox(spec.r.h);
   const bs = spec.bs;
   if (bs) for (let j = 0; j < bs.length; j++) registerTrustedBox(bs[j]);
-  else registerTrustedBox(spec.r.h);
   aotRegistry.set(tag, spec);
   onAotRegistered?.(tag, spec);
 }

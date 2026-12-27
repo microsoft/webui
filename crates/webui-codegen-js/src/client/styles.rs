@@ -103,7 +103,7 @@ fn resolve_chunk_unit_info(
     chunk_idx: u32,
 ) -> Option<ResolvedStyleUnit<'_>> {
     let chunk = protocol.style_chunks.get(chunk_idx as usize)?;
-    let strategy = protocol.css_strategy();
+    let strategy = protocol.style_chunk_css_strategy(chunk);
     let resource = match strategy {
         CssStrategy::Link => {
             if chunk.css_href.is_empty() {

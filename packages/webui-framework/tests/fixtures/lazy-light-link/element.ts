@@ -31,13 +31,11 @@ export class ShadowLinkOwner extends WebUIElement {
 }
 ShadowLinkOwner.define('test-shadow-link-owner');
 
-if (lightOnly) {
-  const cardBox = { h: '<p class="dynamic-light-card">Styled card</p>' };
-  const brokenBox = { h: '<p class="broken-light-card">Broken card</p>' };
-  _r1('test-light-link-card', { r: _stb(cardBox), bs: [cardBox] });
-  _r1('test-light-link-broken', { r: _stb(brokenBox), bs: [brokenBox] });
-  class LightLinkCard extends WebUIElement {}
-  LightLinkCard.define('test-light-link-card');
-  class LightLinkBroken extends WebUIElement {}
-  LightLinkBroken.define('test-light-link-broken');
-}
+const cardBox = { h: '<p class="dynamic-light-card">Styled card</p>' };
+const brokenBox = { h: '<p class="broken-light-card">Broken card</p>' };
+_r1('test-light-link-card', { r: _stb(cardBox), bs: [cardBox] });
+_r1('test-light-link-broken', { r: _stb(brokenBox), bs: [brokenBox] });
+class LightLinkCard extends WebUIElement {}
+LightLinkCard.define('test-light-link-card');
+class LightLinkBroken extends WebUIElement {}
+LightLinkBroken.define('test-light-link-broken');

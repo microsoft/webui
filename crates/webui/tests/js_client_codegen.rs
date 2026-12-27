@@ -1601,3 +1601,89 @@ fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_
         "expected hoisted per-key _hs guard emitted once for multi-binding key `label`:\n{tile_mod}"
     );
 }
+
+#[test]
+fn css_bundle_mixed_strategy_chunk_uses_per_chunk_strategy_not_global_default() {
+    // Global default is Link, while two contiguous Light-DOM siblings override to `.style.css`
+    // and bundle into a Style chunk (`chunk.css` populated, `chunk.css_href` empty).
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><mixed-shell></mixed-shell></body></html>",
+        ),
+        (
+            "mixed-shell/mixed-shell.html",
+            "<section class=\"shell\"><if condition=\"show\"><inline-a></inline-a><inline-b></inline-b></if></section>",
+        ),
+        ("mixed-shell/mixed-shell.css", ".shell { display: block; }"),
+        ("mixed-shell/mixed-shell.ts", "export class MixedShell {}"),
+        (
+            "inline-a/inline-a.html",
+            "<span class=\"a\">{{a}}</span>",
+        ),
+        ("inline-a/inline-a.style.css", ".a { color: crimson; }"),
+        ("inline-a/inline-a.ts", "export class InlineA {}"),
+        (
+            "inline-b/inline-b.html",
+            "<span class=\"b\">{{b}}</span>",
+        ),
+        ("inline-b/inline-b.style.css", ".b { color: teal; }"),
+        ("inline-b/inline-b.ts", "export class InlineB {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        css_bundle: true,
+        prune_standalone_css: true,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("mixed-strategy css_bundle build");
+
+    let style_chunk = built
+        .protocol
+        .style_chunks
+        .iter()
+        .find(|chunk| {
+            chunk.component_tags.iter().any(|t| t == "inline-a")
+                && chunk.component_tags.iter().any(|t| t == "inline-b")
+        })
+        .expect("expected inline-a and inline-b to bundle into a Style chunk");
+    assert_eq!(
+        built.protocol.style_chunk_css_strategy(style_chunk),
+        webui_protocol::CssStrategy::Style
+    );
+    assert!(style_chunk.css_href.is_empty() && !style_chunk.css.is_empty());
+
+    let client = built.js_client_output.as_ref().expect("AOT client output");
+    let a_mod = client
+        .file("aot/components/inline-a.client.mjs")
+        .expect("inline-a module");
+    let b_mod = client
+        .file("aot/components/inline-b.client.mjs")
+        .expect("inline-b module");
+    assert!(
+        a_mod.contains("../styles/_chunk-") && b_mod.contains("../styles/_chunk-"),
+        "bundled .style.css members must import their merged Style chunk module:\na={a_mod}\nb={b_mod}"
+    );
+    let chunk_style_file = client
+        .files
+        .iter()
+        .find(|f| {
+            f.path.starts_with("aot/styles/_chunk-")
+                && f.path.ends_with(".client.mjs")
+                && f.content.contains("kind:\"style\"")
+                && f.content.contains("crimson")
+                && f.content.contains("teal")
+        })
+        .expect(
+            "expected AOT style chunk module with kind:\"style\" for overridden .style.css chunk",
+        );
+    assert!(
+        !chunk_style_file.content.contains("kind:\"link\""),
+        "Style chunk must not be emitted with global Link strategy:\n{}",
+        chunk_style_file.content
+    );
+}

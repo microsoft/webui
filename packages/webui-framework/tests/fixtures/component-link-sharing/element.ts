@@ -166,7 +166,7 @@ _reg({
     },
     sd: 1,
     dk: ['coldItems', 'importItems', 'sharedItems'],
-    bs: [coldBlock.h, importBlock.h, sharedBlock.h],
+    bs: [menuBox, coldBlock.h, importBlock.h, sharedBlock.h],
   },
 });
 TestSharedLinkCard.define('test-shared-link-card');

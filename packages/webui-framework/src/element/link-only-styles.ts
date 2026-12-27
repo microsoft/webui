@@ -62,8 +62,6 @@ export function installLinkStylesRuntime(): void {
   runtime.ps = prepareComponentStyleLinks;
   runtime.hl = templateMayContainLinkStyles;
   runtime.il = installAotTemplateLinkStyles;
-  runtime.cm = cancelTemplateLinkStyleMount;
-  runtime.og = setLinkGuardHook;
   if (typeof window < 'u' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
