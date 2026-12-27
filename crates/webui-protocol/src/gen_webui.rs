@@ -418,6 +418,9 @@ pub struct VirtualRepeatConfig {
     pub row_unit: String,
     /// CSS length unit for column_size (empty string means "px", 0 wire bytes).
     pub column_unit: String,
+    /// Optional explicit SSR row window cap (`virtual-ssr-count="<n>"`).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub ssr_window_rows: Option<u32>,
 }
 /// Loop directive iterating over a collection.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1301,6 +1304,7 @@ impl WireMessage for VirtualRepeatConfig {
         crate::wire::encode_bool(12, self.is_aria_grid, buf);
         crate::wire::encode_string(13, &self.row_unit, buf);
         crate::wire::encode_string(14, &self.column_unit, buf);
+        crate::wire::encode_u32_opt(15, self.ssr_window_rows, buf);
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.mode = crate::wire::read_i32(wire_type, input)?; Ok(()) }
@@ -1317,6 +1321,7 @@ impl WireMessage for VirtualRepeatConfig {
         12 => { self.is_aria_grid = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         13 => { self.row_unit = crate::wire::read_string(wire_type, input)?; Ok(()) }
         14 => { self.column_unit = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        15 => { self.ssr_window_rows = Some(crate::wire::read_u32(wire_type, input)?); Ok(()) }
         _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }

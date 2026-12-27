@@ -759,8 +759,15 @@ or pass `{ path: proof.manifestPath, manifest: proof.manifest }` inline to
 
 #### Input contract notes
 
-Physical IDs and output paths are canonical project-relative keys separated
-by `/`; use `sha256:` followed by 64 lowercase hex characters for hashes.
+Physical IDs and output paths use canonical `/`-separated project-relative keys
+(without `.` or `..` segments); use `sha256:` followed by 64 lowercase hex
+characters for hashes. Outputs and `manifestPath` must resolve strictly inside
+the canonical project root. Physical input modules under `node_modules/` (or
+`<dir>/node_modules/` where `<dir>` is canonical inside `project`) may resolve
+through a symlinked `node_modules` root (such as in a linked git worktree) or
+bounded pnpm virtual-store, workspace, or ancestor `node_modules` package
+symlinks; arbitrary outside-workspace symlink targets and multiple physical
+module IDs resolving to the same canonical file are rejected.
 Use original hashes before transforms and output hashes after all
 postprocessing. A virtual input uses a NUL-prefixed ID and can carry original
 text instead of a physical hash. Mark non-script assets as opaque, and supply

@@ -74,6 +74,7 @@ probe with zero per-scroll style readbacks.
 | `virtual-count="{{total}}"` + `virtual-start="{{offset}}"` + `@virtual-range="{onRange(e)}"` | Optional sparse / server-windowed mode for very large datasets where the page keeps only a bounded slice in memory. State and fetching remain application-owned. |
 | `virtual-column-size="<length>"` + `virtual-columns="{{cols}}"` | Optional uniform 2D grid mode (requires `virtual-row-size`; accepts `px`, `rem`, `em`, `vw`, etc.). |
 | `virtual-overscan="<n>"` | Optional explicit integer row overscan override (`0..64`). Omit to use the velocity-aware default. |
+| `virtual-ssr-count="<n>"` | Optional server-only integer cap (`0..1000`) on SSR-rendered rows (default: `40` for resident 1D lists, full supplied slice for sparse 1D lists, `12` row tracks for 2D grids). Unrendered rows fold into spacer height so Frame-0 scroll extent stays exact. Set `"0"` to emit only spacers during SSR. |
 | `virtual-sticky` | Optional on a direct-child heading inside a conditional `<if>` branch of a resident (non-sparse) 1D block or list `<for>` to pin the active section heading with native CSS `position: sticky`. Rejected at build time when combined with sparse mode (`virtual-count`), `<tbody>`, or 2D grids because off-slice preceding headings are not resident in memory. |
 
 ## Common scenarios
@@ -214,6 +215,31 @@ render flat `role="treeitem"` rows with WAI-ARIA hierarchy attributes and CSS
   </for>
 </div>
 ```
+
+### Tuning the SSR row window (`virtual-ssr-count`)
+
+By default, windowed SSR renders up to `40` rows for resident 1D lists (or `12`
+row tracks for 2D grids) and folds remaining items into inert spacer heights.
+Use `virtual-ssr-count="<n>"` (`0..=1000`) to match your above-the-fold
+viewport height and avoid emitting excess SSR DOM nodes that hydration would
+immediately trim:
+
+```html
+<div class="inbox-viewport" role="listbox" aria-label="Messages">
+  <for each="msg in messages" virtual-row-size="52" virtual-ssr-count="16">
+    <mail-row key="{{msg.id}}" role="option" subject="{{msg.subject}}"></mail-row>
+  </for>
+</div>
+```
+
+- Unrendered trailing rows fold into `bottomPx` (or leading rows into `topPx`
+  with `virtual-anchor="end"`), keeping Frame-0 scroll height exact with zero
+  layout shift on hydration.
+- Setting `virtual-ssr-count="0"` emits only the inert spacers sized to the full
+  scroll extent and lets client hydration populate the visible viewport rows on
+  mount.
+- `virtual-ssr-count` is server-only and adds zero bytes to client template
+  metadata.
 
 ## Programmatic jump and source-backed Find
 

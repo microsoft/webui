@@ -97,7 +97,6 @@ impl Write for HashWriter {
 
 #[derive(Serialize)]
 struct ClientComponent<'a> {
-    template_json: &'a str,
     css: &'a str,
     css_href: &'a str,
     uses_shadow_dom: bool,
@@ -108,7 +107,6 @@ struct ClientComponent<'a> {
 #[derive(Serialize)]
 struct ClientFragmentMeta<'a> {
     owner: &'a str,
-    template_json: &'a str,
     dependencies: &'a [String],
     entry: bool,
 }
@@ -135,7 +133,6 @@ impl<'a> ClientContent<'a> {
                 (
                     tag.as_str(),
                     ClientComponent {
-                        template_json: &c.template_json,
                         css: &c.css,
                         css_href: &c.css_href,
                         uses_shadow_dom: c.uses_shadow_dom,
@@ -154,7 +151,6 @@ impl<'a> ClientContent<'a> {
                     id.as_str(),
                     ClientFragmentMeta {
                         owner: &f.owner,
-                        template_json: &f.template_json,
                         dependencies: &f.dependencies,
                         entry: f.entry,
                     },

@@ -670,16 +670,25 @@ impl<'a> RewriteCtx<'a> {
                     let spec = native_property::resolve_native_property(el.name(), prop_name)?;
                     if spec.kind == NativePropertyKind::Boolean {
                         let cond = self.condition_parser.parse(expr).ok()?;
-                        let RewrittenCond::Expr(rewritten) = self.rewrite_condition(&cond)? else {
-                            return None;
-                        };
-                        let serialized =
-                            serialize_and_verify_condition(&rewritten, self.condition_parser)?;
-                        self.output.push(' ');
-                        self.output.push_str(name);
-                        self.output.push_str("=\"{{");
-                        self.output.push_str(&serialized);
-                        self.output.push_str("}}\"");
+                        match self.rewrite_condition(&cond)? {
+                            RewrittenCond::Const(true) => {
+                                self.output.push(' ');
+                                self.output.push_str(name);
+                                self.output.push_str("=\"{{true}}\"");
+                            }
+                            RewrittenCond::Const(false) => {}
+                            RewrittenCond::Expr(rewritten) => {
+                                let serialized = serialize_and_verify_condition(
+                                    &rewritten,
+                                    self.condition_parser,
+                                )?;
+                                self.output.push(' ');
+                                self.output.push_str(name);
+                                self.output.push_str("=\"{{");
+                                self.output.push_str(&serialized);
+                                self.output.push_str("}}\"");
+                            }
+                        }
                         continue;
                     }
                 }

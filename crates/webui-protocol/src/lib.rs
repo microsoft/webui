@@ -2951,6 +2951,16 @@ mod tests {
             count_path: "totalCount".to_string(),
             start_path: "windowStart".to_string(),
             row_unit: "px".to_string(),
+            ssr_window_rows: Some(16),
+            ..Default::default()
+        };
+        let vcfg_zero = VirtualRepeatConfig {
+            row_size: 40.0,
+            ssr_window_rows: Some(0),
+            ..Default::default()
+        };
+        let vcfg_unset = VirtualRepeatConfig {
+            row_size: 40.0,
             ..Default::default()
         };
         let mut fragments = HashMap::new();
@@ -2959,6 +2969,18 @@ mod tests {
             FragmentList {
                 fragments: vec![
                     WebUIFragment::for_loop_with_virtual("row", "rows", "for-virtual", Some(vcfg)),
+                    WebUIFragment::for_loop_with_virtual(
+                        "row",
+                        "rows",
+                        "for-virtual",
+                        Some(vcfg_zero),
+                    ),
+                    WebUIFragment::for_loop_with_virtual(
+                        "row",
+                        "rows",
+                        "for-virtual",
+                        Some(vcfg_unset),
+                    ),
                     WebUIFragment::for_loop("item", "items", "for-plain"),
                 ],
                 contains_boundary: false,
@@ -2985,12 +3007,51 @@ mod tests {
         let decoded_pb = WebUIProtocol::from_protobuf(&bytes).expect("protobuf decode failed");
         assert_eq!(protocol, decoded_pb);
 
+        // Verify `Some(0)` stays distinct from `None` and `None` costs 0 wire bytes.
+        let main_frags = &decoded_pb.fragments["main"].fragments;
+        let get_ssr_rows = |idx: usize| match main_frags[idx].fragment.as_ref() {
+            Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
+                fl.virtual_config.as_ref().and_then(|c| c.ssr_window_rows)
+            }
+            _ => None,
+        };
+        assert_eq!(get_ssr_rows(0), Some(16));
+        assert_eq!(get_ssr_rows(1), Some(0));
+        assert_eq!(get_ssr_rows(2), None);
+
+        let zero_bytes = VirtualRepeatConfig {
+            row_size: 40.0,
+            ssr_window_rows: Some(0),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let unset_bytes = VirtualRepeatConfig {
+            row_size: 40.0,
+            ssr_window_rows: None,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(
+            zero_bytes.len() > unset_bytes.len(),
+            "Some(0) must explicitly encode tag 15 while None emits zero wire bytes"
+        );
+
         #[cfg(feature = "serde")]
         {
             let json = protocol.to_json_pretty().expect("json encode failed");
             let decoded_json: WebUIProtocol =
                 serde_json::from_str(&json).expect("json decode failed");
             assert_eq!(protocol, decoded_json);
+
+            let unset_json = serde_json::to_string(&VirtualRepeatConfig {
+                row_size: 40.0,
+                ..Default::default()
+            })
+            .expect("json serialize unset");
+            assert!(
+                !unset_json.contains("ssr_window_rows"),
+                "unset ssr_window_rows must be omitted from JSON: {unset_json}"
+            );
         }
     }
 

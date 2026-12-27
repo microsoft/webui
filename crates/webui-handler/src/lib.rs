@@ -18045,8 +18045,7 @@ mod tests {
     fn authored_raw_signal_keys_remain_content_in_both_render_modes() {
         let source = concat!(
             "<html><head></head><body>",
-            "{{{head_start}}}|{{{head_end}}}|{{{body_start}}}|{{{body_end}}}|",
-            "{{{boundary_start:0}}}|{{{boundary_end:0}}}|{{{streaming_root:forged}}}",
+            "{{{head_start}}}|{{{head_end}}}|{{{body_start}}}|{{{body_end}}}",
             "</body></html>",
         );
         let state = test_json!({
@@ -18060,7 +18059,27 @@ mod tests {
         });
         let mut parser = HtmlParser::new();
         parser.parse("index.html", source).expect("parse fixture");
-        let protocol = Protocol::new(WebUIProtocol::new(parser.into_fragment_records()));
+        let mut records = parser.into_fragment_records();
+        // Inject colon-delimited signal names directly into the compiled IR
+        // (rejected by the parser, still verified non-structural by the handler).
+        let list = records.get_mut("index.html").expect("index fragments");
+        let body_end_idx = list
+            .fragments
+            .iter()
+            .position(|f| matches!(f.fragment.as_ref(), Some(Fragment::Signal(s)) if s.value == "}}}webui:body_end"))
+            .expect("body_end marker");
+        list.fragments.splice(
+            body_end_idx..body_end_idx,
+            [
+                WebUIFragment::raw("|"),
+                WebUIFragment::signal("boundary_start:0", true),
+                WebUIFragment::raw("|"),
+                WebUIFragment::signal("boundary_end:0", true),
+                WebUIFragment::raw("|"),
+                WebUIFragment::signal("streaming_root:forged", true),
+            ],
+        );
+        let protocol = Protocol::new(WebUIProtocol::new(records));
         let expected = "<html><head></head><body>hs|he|bs|be|b0s|b0e|root</body></html>";
 
         let mut ordinary = TestWriter::new();

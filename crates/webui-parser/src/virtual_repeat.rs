@@ -20,6 +20,9 @@ use crate::{Diagnostic, ParserError, Result};
 /// Maximum allowed explicit `virtual-overscan` value.
 pub(crate) const MAX_VIRTUAL_OVERSCAN: u32 = 64;
 
+/// Maximum allowed explicit `virtual-ssr-count` value.
+pub(crate) const MAX_VIRTUAL_SSR_COUNT: u32 = 1000;
+
 /// Canonical static virtualizer base stylesheet re-exported from `webui-protocol`.
 pub use webui_protocol::VIRTUAL_BASE_CSS;
 
@@ -55,6 +58,7 @@ pub(crate) struct ParsedVirtualAttrs {
     pub(crate) start_path: Option<String>,
     pub(crate) range_handler_raw: Option<String>,
     pub(crate) overscan: Option<u32>,
+    pub(crate) ssr_window_rows: Option<u32>,
 }
 
 impl ParsedVirtualAttrs {
@@ -215,6 +219,7 @@ struct RawVirtualAttrs<'a> {
     column_size: Option<Option<&'a str>>,
     columns: Option<Option<&'a str>>,
     overscan: Option<Option<&'a str>>,
+    ssr_count: Option<Option<&'a str>>,
     unknown: Option<&'a str>,
 }
 
@@ -240,6 +245,7 @@ pub(crate) fn parse_virtual_for_attrs(
     let (column_size, column_unit, columns) =
         resolve_grid(owner, base_mode, raw.column_size, raw.columns)?;
     let overscan = resolve_overscan(owner, raw.overscan)?;
+    let ssr_window_rows = resolve_ssr_count(owner, raw.ssr_count)?;
 
     let mode = if column_size.is_some() {
         if anchor == VirtualAnchor::End {
@@ -268,6 +274,7 @@ pub(crate) fn parse_virtual_for_attrs(
         start_path,
         range_handler_raw,
         overscan,
+        ssr_window_rows,
     }))
 }
 
@@ -314,6 +321,10 @@ fn collect_raw_virtual_attrs<'a>(tag: &Tag<'a>) -> RawVirtualAttrs<'a> {
             "virtual-overscan" => {
                 raw.saw_any = true;
                 raw.overscan = Some(attr.value);
+            }
+            "virtual-ssr-count" => {
+                raw.saw_any = true;
+                raw.ssr_count = Some(attr.value);
             }
             name if name.starts_with("virtual-") || name.starts_with("@virtual-") => {
                 raw.saw_any = true;
@@ -590,6 +601,20 @@ fn resolve_overscan(owner: &str, raw: Option<Option<&str>>) -> Result<Option<u32
     parsed
         .map(Some)
         .ok_or_else(|| invalid_overscan_error(owner, text).into())
+}
+
+fn resolve_ssr_count(owner: &str, raw: Option<Option<&str>>) -> Result<Option<u32>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let text = value.unwrap_or_default().trim();
+    let parsed = (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse::<u32>().ok())
+        .flatten()
+        .filter(|value| *value <= MAX_VIRTUAL_SSR_COUNT);
+    parsed
+        .map(Some)
+        .ok_or_else(|| invalid_ssr_count_error(owner, text).into())
 }
 
 pub(crate) fn parse_braced_path(raw: &str) -> Option<&str> {
@@ -1151,6 +1176,7 @@ pub(crate) fn build_virtual_proto_config(
         is_aria_grid,
         row_unit: attrs.row_unit.clone(),
         column_unit: attrs.column_unit.clone().unwrap_or_default(),
+        ssr_window_rows: attrs.ssr_window_rows,
     }
 }
 
@@ -1194,7 +1220,7 @@ fn unknown_virtual_attr_error(owner: &str, name: &str) -> Diagnostic {
         .component(owner)
         .element("for")
         .snippet(name)
-        .help("supported attributes are virtual-row-size, virtual-estimate-size, virtual-scroll-root, virtual-anchor, virtual-count, virtual-start, @virtual-range, virtual-column-size, virtual-columns, and virtual-overscan")
+        .help("supported attributes are virtual-row-size, virtual-estimate-size, virtual-scroll-root, virtual-anchor, virtual-count, virtual-start, @virtual-range, virtual-column-size, virtual-columns, virtual-overscan, and virtual-ssr-count")
 }
 
 #[cold]
@@ -1306,6 +1332,19 @@ fn invalid_overscan_error(owner: &str, value: &str) -> Diagnostic {
         .snippet(value)
         .help(format!(
             "provide an integer between 0 and {MAX_VIRTUAL_OVERSCAN}"
+        ))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_ssr_count_error(owner: &str, value: &str) -> Diagnostic {
+    Diagnostic::error("invalid virtual-ssr-count attribute on <for>")
+        .code(codes::INVALID_VIRTUAL_SSR_COUNT)
+        .component(owner)
+        .element("for")
+        .snippet(value)
+        .help(format!(
+            "provide a non-negative integer between 0 and {MAX_VIRTUAL_SSR_COUNT} (use 0 to emit only spacers during SSR)"
         ))
 }
 
@@ -1491,6 +1530,56 @@ mod tests {
     }
 
     #[test]
+    fn compiles_virtual_ssr_count_into_proto_with_zero_client_plan_cost() {
+        let base_html = r#"<div class="list"><for each="item in items" virtual-row-size="44"><div key="{{item.id}}" class="row">{{item.title}}</div></for></div>"#;
+        let base_meta = generate_compiled_template("base-list", base_html).expect("base meta");
+
+        for (attr_val, expected) in [("0", Some(0)), ("16", Some(16)), ("1000", Some(1000))] {
+            let html = format!(
+                r#"<div class="list"><for each="item in items" virtual-row-size="44" virtual-ssr-count="{attr_val}"><div key="{{{{item.id}}}}" class="row">{{{{item.title}}}}</div></for></div>"#
+            );
+            let mut parser = HtmlParser::new();
+            parser.parse("capped-list", &html).expect("server parse ok");
+            let records = parser.into_fragment_records();
+            let for_frag = records["capped-list"]
+                .fragments
+                .iter()
+                .find_map(|f| match f.fragment.as_ref() {
+                    Some(Fragment::ForLoop(fl)) => Some(fl),
+                    _ => None,
+                })
+                .expect("for fragment");
+            let vcfg = for_frag.virtual_config.as_deref().expect("virtual config");
+            assert_eq!(vcfg.ssr_window_rows, expected);
+
+            // Server-only setting adds 0 bytes to client VirtualPlanV1 metadata.
+            let capped_meta =
+                generate_compiled_template("capped-list", &html).expect("client meta ok");
+            assert_eq!(capped_meta, base_meta);
+        }
+
+        // Unset leaves ssr_window_rows as None.
+        let mut parser = HtmlParser::new();
+        parser.parse("base-list", base_html).expect("base parse ok");
+        let records = parser.into_fragment_records();
+        let for_frag = records["base-list"]
+            .fragments
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::ForLoop(fl)) => Some(fl),
+                _ => None,
+            })
+            .expect("for fragment");
+        assert_eq!(
+            for_frag
+                .virtual_config
+                .as_deref()
+                .and_then(|c| c.ssr_window_rows),
+            None
+        );
+    }
+
+    #[test]
     fn custom_element_row_is_not_marked_pure_flat() {
         let html = r#"<div class="list"><for each="item in items" virtual-row-size="44"><mail-row key="{{item.id}}" title="{{item.title}}"></mail-row></for></div>"#;
         let meta = generate_compiled_template("mail-list", html).expect("client ok");
@@ -1671,6 +1760,28 @@ mod tests {
         expect_diag_code(
             r#"<div><for each="x in xs" virtual-row-size="40" virtual-overscan="100"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
             codes::INVALID_VIRTUAL_OVERSCAN,
+        );
+        // invalid-virtual-ssr-count (non-integer, negative, signed, empty, dynamic, out-of-bounds)
+        for bad in [
+            "",
+            "   ",
+            "-1",
+            "+16",
+            "12.5",
+            "abc",
+            "{{n}}",
+            "1001",
+            "99999999999",
+        ] {
+            let tpl = format!(
+                r#"<div><for each="x in xs" virtual-row-size="40" virtual-ssr-count="{bad}"><div key="{{{{x.id}}}}">{{{{x.v}}}}</div></for></div>"#
+            );
+            expect_diag_code(&tpl, codes::INVALID_VIRTUAL_SSR_COUNT);
+        }
+        // virtual-ssr-count without sizing attribute -> missing-virtual-sizing
+        expect_diag_code(
+            r#"<div><for each="x in xs" virtual-ssr-count="16"><div key="{{x.id}}">{{x.v}}</div></for></div>"#,
+            codes::MISSING_VIRTUAL_SIZING,
         );
         // invalid-virtual-nesting (nested <for> and recursive <for id="...">)
         expect_diag_code(

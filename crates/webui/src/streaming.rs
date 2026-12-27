@@ -126,13 +126,23 @@ pub struct ChunkPool {
 }
 
 impl ChunkPool {
+    /// Maximum retained buffer capacity multiplier relative to `chunk_size`.
+    ///
+    /// Buffers that grew beyond `chunk_size × MAX_RETAINED_CAPACITY_MULTIPLIER`
+    /// (for example, after a single oversized `#webui-data` script or large raw
+    /// HTML write) are dropped on release rather than pinning oversized
+    /// allocations inside the idle pool.
+    pub const MAX_RETAINED_CAPACITY_MULTIPLIER: usize = 4;
+
     /// Create a new shared chunk pool. Wrap in `Arc` and share across
     /// all `StreamingWriter` instances that should recycle their
     /// chunk buffers.
     ///
     /// `max_pool` is the maximum number of buffers held idle at once.
-    /// Surplus buffers are dropped (returned to the allocator) — this
-    /// caps total pool memory at `max_pool × chunk_size`.
+    /// Surplus buffers and buffers whose capacity grew above
+    /// `chunk_size × MAX_RETAINED_CAPACITY_MULTIPLIER` are dropped
+    /// (returned to the allocator) — this caps total idle pool memory
+    /// at `max_pool × max_retained_capacity`.
     ///
     /// `chunk_size` is the initial capacity used when allocating a
     /// fresh buffer on a pool miss. Pre-sizing avoids a Vec-grow on
@@ -148,8 +158,9 @@ impl ChunkPool {
 
     /// Acquire a buffer from the pool, or allocate a fresh one if the
     /// pool is empty. The returned `Vec` is empty (`len == 0`); its
-    /// capacity is at least `chunk_size` (may be larger if a previous
-    /// caller grew it).
+    /// capacity is at least `chunk_size` (may be larger up to
+    /// [`max_retained_capacity`](Self::max_retained_capacity) if a
+    /// previous caller grew it).
     ///
     /// Trusts that callers (only [`PooledChunk::drop`] in this crate)
     /// have already cleared the buffer before release. In debug builds
@@ -174,12 +185,17 @@ impl ChunkPool {
     /// Release a buffer back to the pool. The buffer is `clear()`-ed
     /// here (cheap — sets `len` to 0, no deallocation), so `acquire`
     /// can trust the invariant and skip a defensive clear on the hot
-    /// path. Drops the buffer if the pool is full.
+    /// path. Drops the buffer if it has zero capacity, exceeds
+    /// [`max_retained_capacity`](Self::max_retained_capacity), or the
+    /// pool is full.
     fn release(&self, mut buf: Vec<u8>) {
-        buf.clear();
-        // ArrayQueue::push returns Err with the value if full; we
-        // simply drop in that case.
-        let _ = self.queue.push(buf);
+        let cap = buf.capacity();
+        if cap > 0 && cap <= self.max_retained_capacity() {
+            buf.clear();
+            // ArrayQueue::push returns Err with the value if full; we
+            // simply drop in that case.
+            let _ = self.queue.push(buf);
+        }
     }
 
     /// Number of buffers currently idle in the pool. Snapshot-only;
@@ -193,6 +209,18 @@ impl ChunkPool {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.queue.capacity()
+    }
+
+    /// Maximum per-buffer `Vec<u8>` capacity retained on release.
+    ///
+    /// Buffers larger than this cap are dropped back to the allocator
+    /// on release so transient oversized chunks do not pin memory in
+    /// the idle pool.
+    #[must_use]
+    #[inline]
+    pub fn max_retained_capacity(&self) -> usize {
+        self.chunk_size
+            .saturating_mul(Self::MAX_RETAINED_CAPACITY_MULTIPLIER)
     }
 }
 
@@ -972,5 +1000,108 @@ mod tests {
         h.join().unwrap();
         // Main thread sees the recycled buffer too.
         assert_eq!(pool.idle_count(), 1);
+    }
+
+    /// Buffers whose capacity exceeds `chunk_size × 4` are dropped on
+    /// release instead of permanently pinning oversized allocations in
+    /// the idle pool; buffers at or below the cap are retained.
+    #[test]
+    fn pool_drops_oversized_buffers_on_release() {
+        let chunk_size = 5 * 1024;
+        let pool = ChunkPool::new(8, chunk_size);
+        let cap = pool.max_retained_capacity();
+        assert_eq!(
+            cap,
+            chunk_size * ChunkPool::MAX_RETAINED_CAPACITY_MULTIPLIER
+        );
+
+        // Zero-capacity unallocated Vec is not queued.
+        pool.release(Vec::new());
+        assert_eq!(pool.idle_count(), 0);
+
+        // Transient 334 KiB chunk buffer is dropped immediately.
+        let mut huge = Vec::with_capacity(334 * 1024);
+        huge.extend_from_slice(&[b'a'; 1024]);
+        pool.release(huge);
+        assert_eq!(pool.idle_count(), 0, "oversized buffer must be dropped");
+
+        // One byte over the retention cap is also dropped.
+        let just_over = Vec::with_capacity(cap + 1);
+        assert!(just_over.capacity() > cap);
+        pool.release(just_over);
+        assert_eq!(pool.idle_count(), 0, "buffer above cap must be dropped");
+
+        // Exact-cap buffer is retained and reused.
+        let exact = Vec::with_capacity(cap);
+        assert_eq!(exact.capacity(), cap);
+        pool.release(exact);
+        assert_eq!(pool.idle_count(), 1, "buffer at exact cap must be retained");
+
+        let reused = pool.acquire();
+        assert_eq!(reused.capacity(), cap);
+        assert_eq!(reused.len(), 0);
+        assert_eq!(pool.idle_count(), 0);
+    }
+
+    /// Saturation guard: huge `chunk_size` does not overflow when
+    /// computing `max_retained_capacity`.
+    #[test]
+    fn pool_huge_chunk_size_saturates_retention_cap() {
+        let pool = ChunkPool::new(1, usize::MAX);
+        assert_eq!(pool.max_retained_capacity(), usize::MAX);
+    }
+
+    /// End-to-end `StreamingWriter::new_pooled` test: a transient
+    /// 334 KiB write followed by normal 4 KiB chunks never pins the
+    /// 334 KiB allocation inside `ChunkPool`, while normal chunks
+    /// remain recycled across subsequent renders.
+    #[test]
+    fn streaming_writer_oversized_chunk_does_not_pin_pool_capacity() {
+        let chunk_size = StreamingWriter::CHUNK_TARGET + 1024;
+        let pool = Arc::new(ChunkPool::new(16, chunk_size));
+        let cap = pool.max_retained_capacity();
+
+        // Render with a transient 334 KiB write plus normal 4 KiB writes.
+        {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+            let mut w = StreamingWriter::new_pooled(tx, Arc::clone(&pool));
+            ResponseWriter::write(&mut w, &"y".repeat(334 * 1024)).unwrap();
+            for _ in 0..4 {
+                ResponseWriter::write(&mut w, &"x".repeat(StreamingWriter::CHUNK_TARGET)).unwrap();
+            }
+            ResponseWriter::end(&mut w).unwrap();
+            drop(w);
+            let out = drain(rx);
+            assert_eq!(out.len(), 334 * 1024 + 4 * StreamingWriter::CHUNK_TARGET);
+        }
+
+        // Normal chunks were recycled into the pool, and NONE exceed the cap.
+        let idle = pool.idle_count();
+        assert!(
+            idle >= 4,
+            "normal chunks should remain pooled after oversized write; got idle={idle}"
+        );
+        let mut drained = Vec::with_capacity(idle);
+        let mut total_retained_bytes = 0usize;
+        for _ in 0..idle {
+            let buf = pool.acquire();
+            assert!(
+                buf.capacity() <= cap,
+                "retained buffer capacity {} exceeded cap {cap}",
+                buf.capacity()
+            );
+            total_retained_bytes += buf.capacity();
+            drained.push(buf);
+        }
+        assert!(
+            total_retained_bytes <= pool.capacity() * cap,
+            "total retained pool bytes {total_retained_bytes} exceeded bound {}",
+            pool.capacity() * cap
+        );
+        // Return the inspected normal buffers so steady-state reuse works.
+        for buf in drained {
+            pool.release(buf);
+        }
+        assert_eq!(pool.idle_count(), idle);
     }
 }

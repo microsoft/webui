@@ -63,28 +63,9 @@ impl ConditionParser {
         )))
     }
 
-    /// Check if a string is a valid identifier.
+    /// Check if a string is a valid identifier or dotted state path.
     fn is_valid_identifier(&self, input: &str) -> bool {
-        if input.is_empty() {
-            return false;
-        }
-
-        // First character must be a letter or underscore
-        let first_char = match input.chars().next() {
-            Some(c) => c,
-            // This shouldn't happen since we check isEmpty above
-            None => return false,
-        };
-
-        if !first_char.is_alphabetic() && first_char != '_' {
-            return false;
-        }
-
-        // Rest can be alphanumeric, underscore, or dot (for dot notation).
-        input
-            .chars()
-            .skip(1)
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+        crate::is_valid_binding_path(input)
     }
 
     /// Parse a negation expression (starting with !).
@@ -125,13 +106,19 @@ impl ConditionParser {
                 let right = input[pos + op_str.len()..].trim();
 
                 // Check that both sides are valid
-                if left.is_empty() || right.is_empty() {
+                if !self.is_valid_identifier(left) || right.is_empty() {
                     continue;
                 }
 
                 match PredicateOperand::classify(right) {
                     PredicateOperand::Invalid => continue,
                     PredicateOperand::Float(value) if !value.is_finite() => continue,
+                    PredicateOperand::Path(path) if !self.is_valid_identifier(path) => continue,
+                    PredicateOperand::String(inner)
+                        if has_unescaped_quote(inner, right.as_bytes()[0]) =>
+                    {
+                        continue;
+                    }
                     _ => {}
                 }
 
@@ -179,66 +166,75 @@ impl ConditionParser {
         operators: &[&str],
         op: LogicalOperator,
     ) -> Option<ConditionExpr> {
-        // Track nesting level for quotes
-        let mut quote_char: Option<char> = None;
-        let chars: Vec<char> = input.chars().collect();
+        let (op_start, op_len) = find_first_logical_op(input, operators)?;
 
-        // Find operator indices
-        let mut operator_indices = Vec::new();
-        let mut i = 0;
+        // Extract left and right parts using validated UTF-8 byte offsets.
+        let left_str = input[..op_start].trim();
+        let right_str = input[op_start + op_len..].trim();
 
-        while i < chars.len() {
-            match chars[i] {
-                '\'' | '"' => {
-                    if quote_char.is_none() {
-                        quote_char = Some(chars[i]);
-                    } else if quote_char == Some(chars[i]) {
-                        quote_char = None;
-                    }
-                }
-                _ => {
-                    // Only check for operators when not inside quotes
-                    if quote_char.is_none() {
-                        for op_str in operators {
-                            if i + op_str.len() <= chars.len() {
-                                let slice = chars[i..i + op_str.len()].iter().collect::<String>();
-
-                                if slice == *op_str {
-                                    // Check if it's an actual operator and not part of a word
-                                    let is_standalone = (i == 0 || !chars[i - 1].is_alphanumeric())
-                                        && (i + op_str.len() == chars.len()
-                                            || !chars[i + op_str.len()].is_alphanumeric());
-
-                                    if is_standalone {
-                                        operator_indices.push((i, op_str.len()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-
-        // Process the last operator (assuming right-to-left associativity)
-        if let Some((op_start, op_len)) = operator_indices.first() {
-            // Extract left and right parts
-            let left_str = input[..(*op_start)].trim();
-            let right_str = input[(*op_start + *op_len)..].trim();
-
-            if !left_str.is_empty() && !right_str.is_empty() {
-                // Parse the two sides of the operator
-                if let Ok(left) = self.parse(left_str) {
-                    if let Ok(right) = self.parse(right_str) {
-                        return Some(ConditionExpr::compound(left, op, right));
-                    }
+        if !left_str.is_empty() && !right_str.is_empty() {
+            // Parse the two sides of the operator
+            if let Ok(left) = self.parse(left_str) {
+                if let Ok(right) = self.parse(right_str) {
+                    return Some(ConditionExpr::compound(left, op, right));
                 }
             }
         }
 
         None
     }
+}
+
+fn has_unescaped_quote(inner: &str, quote: u8) -> bool {
+    let mut escaped = false;
+    for byte in inner.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if byte == b'\\' {
+            escaped = true;
+        } else if byte == quote {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the byte offset and byte length of the first standalone logical operator outside quotes.
+fn find_first_logical_op(input: &str, operators: &[&str]) -> Option<(usize, usize)> {
+    let mut quote_char: Option<char> = None;
+    let mut prev_char: Option<char> = None;
+
+    for (byte_idx, ch) in input.char_indices() {
+        match ch {
+            '\'' | '"' => {
+                if quote_char.is_none() {
+                    quote_char = Some(ch);
+                } else if quote_char == Some(ch) {
+                    quote_char = None;
+                }
+            }
+            _ if quote_char.is_none() => {
+                let rest = &input[byte_idx..];
+                for &op_str in operators {
+                    if let Some(after) = rest.strip_prefix(op_str) {
+                        // Check if it's an actual operator and not part of a word
+                        let is_standalone = prev_char.is_none_or(|c| !c.is_alphanumeric())
+                            && after.chars().next().is_none_or(|c| !c.is_alphanumeric());
+
+                        if is_standalone {
+                            return Some((byte_idx, op_str.len()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        prev_char = Some(ch);
+    }
+
+    None
 }
 
 impl Default for ConditionParser {
@@ -367,15 +363,30 @@ mod tests {
     fn test_invalid_expressions() {
         let parser = ConditionParser::new();
 
-        // Empty input
-        assert!(parser.parse("").is_err());
-
-        // Invalid operators
-        assert!(parser.parse("age << 18").is_err());
-
-        // Incomplete expressions
-        assert!(parser.parse("age >").is_err());
-        assert!(parser.parse("&& isAdmin").is_err());
+        for invalid in [
+            "",
+            "age << 18",
+            "age >",
+            "&& isAdmin",
+            "a === b",
+            "a !== b",
+            "a + b == 1",
+            "a == b + 1",
+            "a == 'x' ? 'y' : 'z'",
+            "a ? true : false",
+            "foo() == 1",
+            "a == foo()",
+            "items[0]",
+            "a..b",
+            "a.",
+            ".a",
+            "foo-bar",
+        ] {
+            assert!(
+                parser.parse(invalid).is_err(),
+                "expected condition `{invalid}` to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -458,6 +469,36 @@ mod tests {
             matches!(compound.left.as_ref().and_then(|l| l.expr.as_ref()), Some(Expr::Identifier(id)) if id.value == "a") &&
             LogicalOperator::try_from(compound.op) == Ok(LogicalOperator::And) &&
             matches!(compound.right.as_ref().and_then(|r| r.expr.as_ref()), Some(Expr::Compound(_)))
+        ));
+    }
+
+    #[test]
+    fn test_multibyte_utf8_before_logical_operator_does_not_panic() {
+        let parser = ConditionParser::new();
+
+        // Minimized fuzz_parser_html crash input: 4-byte UTF-8 scalar immediately before `||`.
+        let crash_condition = "a \0\0\0\0\0\0\0\0\0\0\r\u{ffbff}||@999909999999999999999999";
+        assert!(parser.parse(crash_condition).is_err());
+
+        // Valid compound conditions with multi-byte UTF-8 characters before logical operators.
+        let result = parser
+            .parse("café && résumé")
+            .expect("should parse compound condition with multi-byte UTF-8 identifiers");
+        assert!(matches!(&result.expr, Some(Expr::Compound(compound)) if
+            matches!(compound.left.as_ref().and_then(|l| l.expr.as_ref()), Some(Expr::Identifier(id)) if id.value == "café") &&
+            LogicalOperator::try_from(compound.op) == Ok(LogicalOperator::And) &&
+            matches!(compound.right.as_ref().and_then(|r| r.expr.as_ref()), Some(Expr::Identifier(id)) if id.value == "résumé")
+        ));
+
+        let result = parser
+            .parse("label == '日本語' or fallback")
+            .expect("should parse OR condition after multi-byte quoted literal");
+        assert!(matches!(&result.expr, Some(Expr::Compound(compound)) if
+            matches!(compound.left.as_ref().and_then(|l| l.expr.as_ref()), Some(Expr::Predicate(pred)) if
+                pred.left == "label" && pred.right == "'日本語'"
+            ) &&
+            LogicalOperator::try_from(compound.op) == Ok(LogicalOperator::Or) &&
+            matches!(compound.right.as_ref().and_then(|r| r.expr.as_ref()), Some(Expr::Identifier(id)) if id.value == "fallback")
         ));
     }
 }

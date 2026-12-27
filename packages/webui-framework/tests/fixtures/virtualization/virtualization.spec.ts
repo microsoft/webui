@@ -1862,4 +1862,124 @@ test.describe('virtualization E2E', () => {
     expect(edge.resortVisCount).toBeGreaterThanOrEqual(5);
     expect(edge.followUpVisCount).toBeGreaterThanOrEqual(5);
   });
+
+  test('virtual-ssr-count caps SSR DOM rows, preserves exact Frame-0 scrollHeight, and hydrates/scrolls cleanly', async ({ page }) => {
+    const resp = await page.request.get('/virtualization/fixture.html');
+    expect(resp.ok()).toBe(true);
+    const ssrHtml = await resp.text();
+
+    // 500 items @ 32px: default emits 40 rows, virtual-ssr-count="12" emits 12, virtual-ssr-count="0" emits 0.
+    expect((ssrHtml.match(/class="pure-row"/g) ?? []).length).toBe(40);
+    expect((ssrHtml.match(/class="capped-row"/g) ?? []).length).toBe(12);
+    expect((ssrHtml.match(/class="zero-ssr-row"/g) ?? []).length).toBe(0);
+
+    // Unrendered rows fold cleanly into bottomPx: (500 - 12) * 32 = 15616px and 500 * 32 = 16000px.
+    expect(ssrHtml).toContain('block-size:15616px');
+    expect(ssrHtml).toContain('block-size:16000px');
+    expect(ssrHtml).toContain('"start":0,"count":12,"total":500,"topPx":0.0,"bottomPx":15616.0');
+    expect(ssrHtml).toContain('"start":0,"count":0,"total":500,"topPx":0.0,"bottomPx":16000.0');
+
+    // Capture pre-hydration DOM row reference and Frame-0 scrollHeight before client hydration runs.
+    await page.addInitScript(() => {
+      const capture = () => {
+        if (document.readyState !== 'interactive') return;
+        const host = document.querySelector('test-virtual-fixed') as (Element & { $ready?: boolean }) | null;
+        const root = host?.shadowRoot;
+        const cappedVp = root?.querySelector('.capped-vp') as HTMLElement | null;
+        const zeroVp = root?.querySelector('.zero-ssr-vp') as HTMLElement | null;
+        (window as unknown as Record<string, unknown>).__ssrCappedCapture = {
+          beforeHydration: host?.$ready !== true,
+          cappedRow0: cappedVp?.querySelector('.capped-row[data-idx="0"]') ?? null,
+          cappedSsrCount: cappedVp?.querySelectorAll('.capped-row').length ?? -1,
+          cappedSsrScrollHeight: cappedVp?.scrollHeight ?? -1,
+          zeroSsrCount: zeroVp?.querySelectorAll('.zero-ssr-row').length ?? -1,
+          zeroSsrScrollHeight: zeroVp?.scrollHeight ?? -1,
+        };
+      };
+      document.addEventListener('readystatechange', capture);
+    });
+
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as any)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitFrames = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      const host = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+      const root = host.shadowRoot!;
+      const cappedVp = root.querySelector('.capped-vp') as HTMLElement;
+      const zeroVp = root.querySelector('.zero-ssr-vp') as HTMLElement;
+      const cap = (window as unknown as {
+        __ssrCappedCapture?: {
+          beforeHydration: boolean;
+          cappedRow0: Element | null;
+          cappedSsrCount: number;
+          cappedSsrScrollHeight: number;
+          zeroSsrCount: number;
+          zeroSsrScrollHeight: number;
+        };
+      }).__ssrCappedCapture;
+
+      await waitFrames();
+      const hydratedCappedRow0 = cappedVp.querySelector('.capped-row[data-idx="0"]');
+      const cappedPostScrollHeight = cappedVp.scrollHeight;
+      const zeroPostScrollHeight = zeroVp.scrollHeight;
+      const zeroHydratedCount = zeroVp.querySelectorAll('.zero-ssr-row').length;
+
+      // Scroll both containers to mid-list and verify bounded ascending rows without jump.
+      cappedVp.scrollTop = 8000;
+      zeroVp.scrollTop = 9600;
+      await waitFrames();
+
+      const cappedIdxs = Array.from(cappedVp.querySelectorAll('.capped-row')).map((el) =>
+        Number(el.getAttribute('data-idx')),
+      );
+      const zeroIdxs = Array.from(zeroVp.querySelectorAll('.zero-ssr-row')).map((el) =>
+        Number(el.getAttribute('data-idx')),
+      );
+
+      // Programmatic jump via target element works on both capped lists.
+      const jumpedCapped = await host.$scrollToKey('pure-400', { align: 'start', target: cappedVp });
+      const jumpedZero = await host.$scrollToKey('pure-350', { align: 'start', target: zeroVp });
+      await waitFrames();
+
+      return {
+        beforeHydration: cap?.beforeHydration === true,
+        sameNode: cap?.cappedRow0 !== null && hydratedCappedRow0 === cap?.cappedRow0,
+        cappedSsrCount: cap?.cappedSsrCount ?? -1,
+        cappedSsrScrollHeight: cap?.cappedSsrScrollHeight ?? -1,
+        cappedPostScrollHeight,
+        zeroSsrCount: cap?.zeroSsrCount ?? -1,
+        zeroSsrScrollHeight: cap?.zeroSsrScrollHeight ?? -1,
+        zeroPostScrollHeight,
+        zeroHydratedCount,
+        cappedScrolledMin: cappedIdxs[0] ?? -1,
+        cappedAscending: cappedIdxs.every((v, i) => i === 0 || v > cappedIdxs[i - 1]),
+        zeroScrolledMin: zeroIdxs[0] ?? -1,
+        zeroAscending: zeroIdxs.every((v, i) => i === 0 || v > zeroIdxs[i - 1]),
+        jumpedCapped,
+        hasCapped400: cappedVp.querySelector('.capped-row[data-idx="400"]') !== null,
+        jumpedZero,
+        hasZero350: zeroVp.querySelector('.zero-ssr-row[data-idx="350"]') !== null,
+      };
+    });
+
+    expect(res.beforeHydration).toBe(true);
+    expect(res.sameNode).toBe(true);
+    expect(res.cappedSsrCount).toBe(12);
+    expect(res.cappedSsrScrollHeight).toBe(16_000);
+    expect(res.cappedPostScrollHeight).toBe(16_000);
+    expect(res.zeroSsrCount).toBe(0);
+    expect(res.zeroSsrScrollHeight).toBe(16_000);
+    expect(res.zeroPostScrollHeight).toBe(16_000);
+    expect(res.zeroHydratedCount).toBeGreaterThan(0);
+    expect(res.zeroHydratedCount).toBeLessThan(35);
+    expect(res.cappedScrolledMin).toBeGreaterThanOrEqual(240);
+    expect(res.cappedAscending).toBe(true);
+    expect(res.zeroScrolledMin).toBeGreaterThanOrEqual(290);
+    expect(res.zeroAscending).toBe(true);
+    expect(res.jumpedCapped).toBe(true);
+    expect(res.hasCapped400).toBe(true);
+    expect(res.jumpedZero).toBe(true);
+    expect(res.hasZero350).toBe(true);
+  });
 });

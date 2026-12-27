@@ -521,7 +521,7 @@ impl<'a, 'out> CssMinifier<'a, 'out> {
             return false;
         }
         let after = skip_lookahead_trivia(self.source, end, self.options.allow_line_comments);
-        self.bytes.get(after) == Some(&b':') && self.bytes.get(after + 1) != Some(&b':')
+        self.bytes.get(after) == Some(&b':')
     }
 
     fn dispatch_byte(&mut self, byte: u8) {

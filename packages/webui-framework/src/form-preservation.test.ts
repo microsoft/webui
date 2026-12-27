@@ -436,3 +436,31 @@ test('TemplateElement skips activeElement inspection entirely when TemplateMeta.
     }
   }
 });
+
+test('_sp skips assigning value on <input type="file"> and writes value for non-file types', async () => {
+  const { _sp } = await import('./element/dom.js');
+  const host = { ownerDocument: { activeElement: null } } as unknown as Parameters<typeof _sp>[0];
+  let writes = 0;
+  let currentValue = '';
+  const dynamicInput = {
+    localName: 'input',
+    type: 'file',
+    get value() { return currentValue; },
+    set value(v: string) {
+      if (this.type === 'file' && v !== '') {
+        throw new Error('InvalidStateError: cannot set non-empty value on file input');
+      }
+      writes++;
+      currentValue = v;
+    },
+  };
+
+  _sp(host, dynamicInput as unknown as Node, 'value', 'C:\\fakepath\\secret.txt');
+  assert.equal(writes, 0, '_sp must never write .value while input.type === "file"');
+  assert.equal(currentValue, '');
+
+  dynamicInput.type = 'text';
+  _sp(host, dynamicInput as unknown as Node, 'value', 'hello');
+  assert.equal(writes, 1, '_sp writes .value once dynamic input switches to non-file type');
+  assert.equal(currentValue, 'hello');
+});

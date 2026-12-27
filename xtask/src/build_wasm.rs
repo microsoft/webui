@@ -168,11 +168,8 @@ fn build_variant(crate_dir: &Path, out_root: &Path, variant: &WasmVariant) -> Re
         let _ = fs::remove_file(&gitignore);
     }
 
-    // 6. Report
-    let wasm_path = variant_out_dir.join(format!("{}_bg.wasm", variant.out_name));
-    let meta = fs::metadata(&wasm_path)
-        .map_err(|e| format!("missing expected WASM output {}: {e}", wasm_path.display()))?;
-    let size_kb = meta.len() / 1024;
+    // 6. Verify and report
+    let size_kb = verify_variant_output(&variant_out_dir, variant.out_name)?;
     eprintln!(
         "  {} [{}] Output: {}",
         console::style("✔").green(),
@@ -187,6 +184,26 @@ fn build_variant(crate_dir: &Path, out_root: &Path, variant: &WasmVariant) -> Re
     );
 
     Ok(())
+}
+
+fn verify_variant_output(variant_out_dir: &Path, out_name: &str) -> Result<u64, String> {
+    let wasm_path = variant_out_dir.join(format!("{out_name}_bg.wasm"));
+    let meta = fs::metadata(&wasm_path)
+        .map_err(|e| format!("missing expected WASM output {}: {e}", wasm_path.display()))?;
+    let js_path = variant_out_dir.join(format!("{out_name}.js"));
+    let js_content = fs::read_to_string(&js_path).map_err(|e| {
+        format!(
+            "missing expected WASM JS wrapper {}: {e}",
+            js_path.display()
+        )
+    })?;
+    if js_content.contains("from 'env'") {
+        return Err(format!(
+            "unexpected ambient `from 'env'` import in {}; check wasm32 dependencies for host-only imports",
+            js_path.display()
+        ));
+    }
+    Ok(meta.len() / 1024)
 }
 
 #[cfg(test)]
@@ -209,6 +226,40 @@ mod tests {
                 file.starts_with(HANDLER_VARIANT.out_name),
                 "unexpected handler output file: {file}"
             );
+        }
+    }
+
+    #[test]
+    fn verify_variant_output_accepts_valid_bundle() {
+        let dir = tempfile::tempdir().ok();
+        assert!(dir.is_some());
+        if let Some(dir) = dir {
+            assert!(fs::write(dir.path().join("webui_wasm_all_bg.wasm"), vec![0u8; 2048]).is_ok());
+            assert!(fs::write(
+                dir.path().join("webui_wasm_all.js"),
+                "export function init() {}\n"
+            )
+            .is_ok());
+            assert_eq!(verify_variant_output(dir.path(), "webui_wasm_all"), Ok(2));
+        }
+    }
+
+    #[test]
+    fn verify_variant_output_rejects_missing_js_or_env_import() {
+        let dir = tempfile::tempdir().ok();
+        assert!(dir.is_some());
+        if let Some(dir) = dir {
+            assert!(fs::write(dir.path().join("webui_wasm_all_bg.wasm"), b"wasm").is_ok());
+            let missing_js = verify_variant_output(dir.path(), "webui_wasm_all");
+            assert!(missing_js.is_err());
+
+            assert!(fs::write(
+                dir.path().join("webui_wasm_all.js"),
+                "import * as env from 'env';\n"
+            )
+            .is_ok());
+            let env_import = verify_variant_output(dir.path(), "webui_wasm_all");
+            assert!(env_import.is_err());
         }
     }
 }

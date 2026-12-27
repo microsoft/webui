@@ -107,12 +107,15 @@ root, enclosing `<for>` scopes and keys needed by event or reactive descendants,
 and free reads of descendant components reachable inside mountable blocks
 (merged into the mounting parent's plan, gated behind every enclosing
 `<if lazy>` edge chain so inactive lazy regions select nothing until open, and
-forwarded at mount time via projection-independent `ds` metadata propagated
-across both eager and lazy descendant edges - a sorted root list for
-scriptless descendants or `1` when scripted descendants are reachable - so
-static-only routes emit zero state, ancestor-retained roots still reach nested
-lazy descendants, and explicit callsite attributes or `:prop` bindings take
-precedence). Non-selecting conflict guards (marked with
+forwarded at mount time via `ds` metadata propagated across both eager and
+lazy descendant edges - narrowed during finalization to a sorted root list for
+scriptless descendants and scripted descendants with proven exact projection
+(`Keys`/`None`), falling back to `1` only when a reachable mountable
+descendant remains in `All` mode (or for pre-projection standalone component
+assets) - so static-only routes emit zero state, unrelated host/sibling keys
+never collide across nested custom elements, ancestor-retained roots still
+reach nested lazy descendants, and explicit callsite attributes or `:prop`
+bindings take precedence). Non-selecting conflict guards (marked with
 `reaches_event = false`) preserve full values across components at any depth
 when another consumer reads `.length` on the same path or passes a prefix of a
 selected path via `:prop`, without selecting that root on routes where no
@@ -178,7 +181,7 @@ published to disk by the caller.
 | `manifestPath` | Canonical project-relative location with an existing parent directory. |
 | `adapter` | `{ name, bundler }`, with `bundler` identifying the tool and version. |
 | `entries` | Unique original entry module IDs. |
-| `modules` | Unique `id` per record. Physical IDs use canonical `/`-separated keys with `hash` captured before transforms. NUL-prefixed virtual IDs omit `hash` and may include original UTF-8 `source`. Set `opaque` for non-script input; `syntax` optionally selects `js`, `ts`, `jsx`, or `tsx`. `packageName` may record established package identity. |
+| `modules` | Unique `id` per record. Physical IDs use canonical `/`-separated project-relative keys with `hash` captured before transforms; keys under `node_modules/` (or `<canonical-dir>/node_modules/`) may resolve through a symlinked `node_modules` root or bounded pnpm/workspace/ancestor `node_modules` package symlinks, and multiple physical IDs that resolve to the same canonical file are rejected. NUL-prefixed virtual IDs omit `hash` and may include original UTF-8 `source`. Set `opaque` for non-script input; `syntax` optionally selects `js`, `ts`, `jsx`, or `tsx`. `packageName` may record established package identity. |
 | `modules[].imports` | Exact authored `specifier`, optional `dynamic` and `external` flags (default false), and `resolved` ID for internal edges. Report `packageName` when the bundler established package identity, including for framework aliases and externals. |
 | `outputs` | Unique canonical relative `path`, captured final `hash`, and `modules` (the contributing input IDs). Non-script outputs can have empty membership. |
 | `entryClosures` | Optional map from emitted entry keys to ordered static JavaScript output keys to preload. |
@@ -250,8 +253,16 @@ they never produce a partial key set or switch a manifest build to full state.
 
 - `root` is `"."` or a sequence of parent-only `..` segments relative to the
   manifest directory. Physical input, output, and module keys are relative to
-  that root, use `/`, and cannot escape it. Canonicalized file access must
-  remain within the root, including through symlinks.
+  that root, use `/`, and cannot contain traversal segments (`..`).
+- Physical outputs and manifest paths must canonicalize strictly within `root`.
+- Physical inputs must canonicalize within `root`, except that keys under
+  `node_modules/` (or `<dir>/node_modules/` where `<dir>` is canonical inside
+  `root`) may resolve through a symlinked `node_modules` directory (never to
+  `root` or an ancestor of `root`) or a package-level symlink targeting a
+  strict descendant of that `node_modules` directory, `root`, the project's
+  root `node_modules`, or an ancestor `node_modules` directory, preserving the
+  exact relative subpath inside the resolved package. Multiple physical keys in
+  one fragment that resolve to the same canonical file are rejected.
 - Virtual module and output IDs start with a NUL in the adapter graph. Manifest
   keys encode the UTF-8 bytes *after* that NUL as `virtual:` followed by
   lowercase hex; only these keys may carry the literal hash `"virtual"`.

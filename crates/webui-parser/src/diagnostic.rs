@@ -97,6 +97,8 @@ pub mod codes {
     pub const INVALID_VIRTUAL_GRID: &str = "invalid-virtual-grid";
     /// `virtual-overscan` is not an integer in `0..=64`.
     pub const INVALID_VIRTUAL_OVERSCAN: &str = "invalid-virtual-overscan";
+    /// `virtual-ssr-count` is not an integer in `0..=1000`.
+    pub const INVALID_VIRTUAL_SSR_COUNT: &str = "invalid-virtual-ssr-count";
     /// A virtualized `<for>` is nested inside another `<for>`, recursive, or contains a `<boundary>`.
     pub const INVALID_VIRTUAL_NESTING: &str = "invalid-virtual-nesting";
     /// A virtualized `<for>` sits inside a container that cannot hold host-valid inert spacers.
@@ -298,6 +300,10 @@ pub mod codes {
     pub const UNSLOTTED_LIGHT_CONTENT: &str = "unslotted-light-content";
     /// Caller passthrough attributes target a multi-root `<template w-inline>` with no `w-attrs` element (or duplicate `w-attrs`).
     pub const AMBIGUOUS_FRAGMENT_ATTR_TARGET: &str = "ambiguous-fragment-attr-target";
+    /// A `{{...}}` or `{{{...}}}` text, attribute, or `:prop` binding contains an invalid or unsupported expression.
+    pub const INVALID_BINDING_EXPRESSION: &str = "invalid-binding-expression";
+    /// A `?attr="{{...}}"` boolean attribute contains a malformed or unsupported condition expression.
+    pub const INVALID_BOOLEAN_CONDITION: &str = "invalid-boolean-condition";
 }
 
 /// A build-time template-authoring diagnostic.

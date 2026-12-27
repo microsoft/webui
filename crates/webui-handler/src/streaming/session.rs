@@ -1985,16 +1985,43 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn streamed_signal_roots_named_like_literals_match_buffered_html() -> Result<()> {
-        let protocol = event_protocol(
+        use webui_protocol::{web_ui_fragment::Fragment, WebUIFragment};
+
+        let mut document = event_protocol(
             concat!(
                 "<html><head></head><body>",
                 r#"<boundary name="a"><state-island></state-island></boundary>"#,
-                "<p>{{true.label}}/{{false.label}}/{{null.label}}/{{123.label}}</p>",
+                "<p>{{true.label}}/{{false.label}}/{{null.label}}/</p>",
                 r#"<if condition="role == 'editor'"><i>editor</i></if></body></html>"#,
             ),
             r#"<button @click="{open(true.id, false.id, null.id)}">Open</button>"#,
             &[],
-        );
+        )
+        .protocol()
+        .clone();
+        // Also test a numeric-root signal key directly in the IR (rejected by
+        // the parser, still treated as a state lookup rather than a literal by
+        // both buffered and streaming renderers).
+        let list = document
+            .fragments
+            .get_mut("index.html")
+            .expect("index fragments");
+        let close_p_idx = list
+            .fragments
+            .iter()
+            .position(|f| {
+                matches!(f.fragment.as_ref(), Some(Fragment::Raw(r)) if r.value.contains("</p>"))
+            })
+            .expect("</p> raw fragment");
+        if let Some(Fragment::Raw(r)) = list.fragments[close_p_idx].fragment.as_mut() {
+            let split_at = r.value.find("</p>").expect("</p>");
+            let tail = r.value.split_off(split_at);
+            list.fragments
+                .insert(close_p_idx + 1, WebUIFragment::signal("123.label", false));
+            list.fragments
+                .insert(close_p_idx + 2, WebUIFragment::raw(tail));
+        }
+        let protocol = Protocol::new(document);
         let input = test_json!({
             "true": {"id": 1, "label": "first"},
             "false": {"id": 2, "label": "second"},

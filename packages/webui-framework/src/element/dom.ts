@@ -416,7 +416,7 @@ export function _sb(node: Node | undefined, name: string, value: boolean): void 
 /** Patch a native live property (`:value`, `:checked`, `:selected`) with form-edit preservation. */
 export function _sp(host: AotHost, node: Node | undefined, name: string, value: unknown): void {
   const el = node as (Element & Record<string, unknown>) | undefined;
-  if (!el || el[name] === value) return;
+  if (!el || (name === 'value' && el.localName === 'input' && el.type === 'file') || el[name] === value) return;
   if (
     (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 32))
     && shouldPreserveFormEdit(host, el, name)

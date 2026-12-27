@@ -196,18 +196,19 @@ elements:
 ```
 
 On native elements, `:` supports a curated set of safe live form-control DOM
-properties on their matching HTML elements: `:value` (`<input>` with an omitted
-or static non-file `type`, `<textarea>`), `:checked` (`<input>`),
+properties on their matching HTML elements: `:value` (`<input>` with an omitted,
+non-file, or dynamic `type`, `<textarea>`), `:checked` (`<input>`),
 `:indeterminate` (`<input>`), `:selected` (`<option>`), `:disabled`,
-`:readOnly`, and `:multiple`. Pairing `:value` with a file or dynamic `<input>`
-`type` fails at build time; render separate `<input>` elements in `<if>`
-branches when switching between file and non-file controls. Boolean native
-property bindings accept the same condition
+`:readOnly`, and `:multiple`. Pairing `:value` with a static `<input type="file">`
+fails at build time, while dynamic `type="{{...}}"` inputs guard `el.type !== 'file'`
+at runtime; render separate `<input>` elements in `<if>` branches if you also need
+a file control. Boolean native property bindings accept the same condition
 expressions as `?` boolean attributes. SSR emits the corresponding HTML default
 when one exists (including escaped text content for an empty
 `<textarea :value="{{notes}}"></textarea>`), while hydration preserves
 pre-hydration user edits on SSR-emitted properties and primes client-only
-`:indeterminate` (which requires an authored `.ts`/`.js` component file). For
+`:indeterminate` (which requires a scripted enclosing component, including when
+expanded from `<template w-inline>` / `<template w-inline="host">`). For
 `<select>` selection, bind `:selected` on each `<option>` so SSR and dynamic
 option lists stay in sync. Note that client-created `:value`/`:checked`
 bindings assign live properties without setting `defaultValue`/`defaultChecked`,

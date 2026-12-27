@@ -1413,4 +1413,95 @@ mod lookup_tests {
             assert_eq!(as_i64(o2.get_hinted(&key, hint)), expected);
         }
     }
+
+    #[test]
+    fn scientific_notation_matches_serde_json_value() {
+        let cases = [
+            "121e058",
+            "121e+058",
+            "-121e058",
+            "121e-058",
+            "1e23",
+            "1e-23",
+            "1e308",
+            "1.7976931348623157e308",
+            "-1.7976931348623157e308",
+            "2.2250738585072014e-308",
+            "5e-324",
+            "1e-324",
+            "-1e-324",
+            "-0",
+            "-0.0",
+            "0e0",
+            "-0e0",
+            "1e0",
+            "9007199254740993",
+            "18446744073709551615",
+            "18446744073709551616",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "123456789012345678901234567890e058",
+            "[121e058,-0.0,1e-324,5e-324]",
+            r#"{"a":121e058,"b":1e-308,"c":-0.0}"#,
+        ];
+
+        let mut buf = JsonTapeBuf::new();
+        for input in cases {
+            let tape = buf
+                .parse(input)
+                .unwrap_or_else(|e| panic!("tape failed on {input}: {e}"));
+            let val: serde_json::Value = serde_json::from_str(input)
+                .unwrap_or_else(|e| panic!("serde failed on {input}: {e}"));
+            assert_eq!(
+                tape.as_state_ref().is_truthy(),
+                val.as_state_ref().is_truthy(),
+                "truthy mismatch on {input}"
+            );
+            assert!(
+                tape.as_state_ref().json_equals(val.as_state_ref()),
+                "json_equals mismatch on {input}: tape={:?} serde={:?}",
+                tape.as_state_ref().as_f64(),
+                val.as_state_ref().as_f64()
+            );
+            assert!(
+                val.as_state_ref().json_equals(tape.as_state_ref()),
+                "reverse json_equals mismatch on {input}"
+            );
+            let expected = serde_json::to_string(&tape.as_state_ref()).expect("tape serialize");
+            let mut canonical = Vec::new();
+            let wrote = tape
+                .root()
+                .write_tape_canonical_json(&mut canonical)
+                .expect("canonical write");
+            if wrote {
+                assert_eq!(
+                    std::str::from_utf8(&canonical).expect("utf8"),
+                    expected,
+                    "canonical json mismatch on {input}"
+                );
+            }
+            if input.contains('e') || input.contains('.') {
+                assert_eq!(
+                    tape.as_state_ref().as_f64().map(f64::to_bits),
+                    val.as_state_ref().as_f64().map(f64::to_bits),
+                    "f64 bit mismatch on {input}"
+                );
+            }
+            let mut reparse_buf = JsonTapeBuf::new();
+            let reparsed = reparse_buf.parse(&expected).expect("reparse serialized");
+            assert!(
+                reparsed.as_state_ref().json_equals(val.as_state_ref()),
+                "round-trip json_equals mismatch on {input}"
+            );
+        }
+
+        // Overflowing exponents must be rejected as finite f64 by both parsers.
+        for overflow in ["1e309", "-1e309", "1.7976931348623159e308"] {
+            assert!(buf.parse(overflow).is_err(), "tape accepted {overflow}");
+            assert!(
+                serde_json::from_str::<f64>(overflow).is_err(),
+                "serde accepted {overflow}"
+            );
+        }
+    }
 }

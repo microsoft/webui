@@ -1,5 +1,5 @@
 name: 'Setup and Build WASM'
-description: 'Install WASM toolchain, build webui-wasm, and verify output'
+description: 'Standalone Rust/WASM toolchain setup and build for jobs that do not invoke ./.github/actions/build (calling both runs Swatinem/rust-cache twice and can wipe workspace binaries in target/).'
 
 inputs:
   save-cache:

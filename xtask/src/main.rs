@@ -822,25 +822,7 @@ impl Step {
     };
     const DOCS: Self = Self {
         name: "docs",
-        run: || {
-            run_command_quiet(
-                "cargo",
-                &[
-                    "build",
-                    "-p",
-                    "microsoft-webui-cli",
-                    "-p",
-                    "microsoft-webui-press",
-                ],
-                None,
-            )?;
-            // `@webui/docs...` builds the docs package AND all of its workspace
-            // dependencies (e.g. `@microsoft/webui-framework`'s tsc compile)
-            // so that esbuild can resolve their `exports` to real .js files.
-            // Without this, a fresh checkout would fail with
-            // "Could not resolve @microsoft/webui-framework".
-            run_command_quiet("pnpm", &["--filter", "@webui/docs...", "build"], None)
-        },
+        run: build_docs,
     };
     const BENCH_VALIDATE: Self = Self {
         name: "bench (validate)",
@@ -869,6 +851,45 @@ impl Step {
             )
         },
     };
+}
+
+fn build_docs() -> Result<(), String> {
+    let mut cargo_cmd = build_command(
+        "cargo",
+        &[
+            "build",
+            "--locked",
+            "-p",
+            "microsoft-webui-cli",
+            "-p",
+            "microsoft-webui-press",
+            "--message-format=json-render-diagnostics",
+        ],
+    );
+    let output = node_addons::run_checked(&mut cargo_cmd, "docs CLI and Press build")?;
+    let cli = cargo_artifacts::find(&output.stdout, "webui", cargo_artifacts::Kind::Executable)?;
+    let press = cargo_artifacts::find(
+        &output.stdout,
+        "webui-press",
+        cargo_artifacts::Kind::Executable,
+    )?;
+
+    // `@webui/docs...` builds the docs package AND all of its workspace
+    // dependencies (e.g. `@microsoft/webui-framework`'s tsc compile)
+    // so that esbuild can resolve their `exports` to real .js files.
+    // Pass the exact Cargo-built executables so `postbuild` stages the fresh
+    // CLI and `webui press build` bypasses any stale global `webui-press` on PATH.
+    let mut pnpm_cmd = docs_pnpm_command(&cli, &press);
+    node_addons::run_checked(&mut pnpm_cmd, "docs build")?;
+    Ok(())
+}
+
+fn docs_pnpm_command(cli: &std::path::Path, press: &std::path::Path) -> std::process::Command {
+    let mut pnpm_cmd = build_command("pnpm", &["--filter", "@webui/docs...", "build"]);
+    pnpm_cmd
+        .env("WEBUI_BINARY_PATH", cli)
+        .env("WEBUI_PRESS_BINARY_PATH", press);
+    pnpm_cmd
 }
 
 fn run_steps(steps: &[Step]) -> ExitCode {
@@ -994,7 +1015,22 @@ fn write_failure_lines(mut writer: impl std::io::Write, output: &str) -> std::io
 
 #[cfg(test)]
 mod tests {
-    use super::{criterion_bench_args, write_failure_lines, CRITERION_BENCHES};
+    use super::{criterion_bench_args, docs_pnpm_command, write_failure_lines, CRITERION_BENCHES};
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn docs_pnpm_command_pins_cli_and_press_binaries() {
+        let cli = Path::new("/tmp/target/debug/webui");
+        let press = Path::new("/tmp/target/debug/webui-press");
+        let command = docs_pnpm_command(cli, press);
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("WEBUI_BINARY_PATH"), Some(cli.as_os_str()))));
+        assert!(envs.contains(&(
+            OsStr::new("WEBUI_PRESS_BINARY_PATH"),
+            Some(press.as_os_str())
+        )));
+    }
 
     #[test]
     fn command_failure_output_preserves_errors_after_successful_test_lines() {

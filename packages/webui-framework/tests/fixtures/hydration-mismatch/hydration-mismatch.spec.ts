@@ -71,6 +71,9 @@ test.describe('hydration-mismatch (#379)', () => {
 
     const response = await request.get('/hydration-mismatch/fixture.html');
     const raw = await response.text();
+    // Clear the page loaded by beforeEach so the locator below cannot match the
+    // previous document before the new navigation commits.
+    await page.goto('about:blank');
     let releaseScript!: () => void;
     const scriptReady = new Promise<void>((resolve) => { releaseScript = resolve; });
     await page.route('**/dist/hydration-mismatch/element.js', async (route) => {
@@ -260,6 +263,7 @@ test.describe('hydration-mismatch (#379)', () => {
 
   test('super.connectedCallback hydrates synchronously while the document is loading', async ({ page }) => {
     const parser = Promise.withResolvers<void>();
+    await page.goto('about:blank');
     await page.route('**/hydration-mismatch/parser-barrier.js', async route => {
       await parser.promise;
       await route.fulfill({ contentType: 'text/javascript', body: '' });
@@ -267,17 +271,32 @@ test.describe('hydration-mismatch (#379)', () => {
     await page.route('**/hydration-mismatch/fixture.html', async route => {
       const response = await route.fetch();
       const html = await response.text();
-      const body = html.replace('type="module"', 'type="module" async').replace(
-        '</body>', '<script src="/hydration-mismatch/parser-barrier.js"></script></body>',
-      );
-      expect(body).toContain('type="module" async');
+      // WebKit defers `<script type="module" async>` until `readyState === 'interactive'`
+      // when a parser-blocking script follows; kick off a dynamic `import()` from an
+      // inline classic script so the module executes while `document.readyState === 'loading'`
+      // across Chromium, Firefox, and WebKit.
+      const body = html
+        .replace(
+          /<script\s+type="module"\s+src="([^"]+)"><\/script>/,
+          '<script>import("$1");</script>',
+        )
+        .replace(
+          '</body>',
+          '<script src="/hydration-mismatch/parser-barrier.js"></script></body>',
+        );
+      expect(body).toContain('<script>import(');
       expect(body).toContain('src="/hydration-mismatch/parser-barrier.js"');
       await route.fulfill({ response, body });
     });
     try {
       await page.goto('/hydration-mismatch/fixture.html', { waitUntil: 'commit' });
-      await page.waitForFunction(() =>
-        (document.querySelector('mismatch-after-super'))?.matches(':defined') === true);
+      // WebKit suspends requestAnimationFrame while the HTML parser is blocked on
+      // parser-barrier.js, so use timer polling instead of Playwright's default 'raf'.
+      await page.waitForFunction(
+        () => (document.querySelector('mismatch-after-super'))?.matches(':defined') === true,
+        undefined,
+        { polling: 50 },
+      );
       const lifecycle = await page.evaluate(() => {
         const el = document.querySelector('mismatch-after-super') as {
           readyStateAtConnect?: string;

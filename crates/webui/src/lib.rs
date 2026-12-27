@@ -4196,20 +4196,28 @@ mod tests {
             .collect();
         let built = prepared.finish(Vec::new()).unwrap();
 
-        // Projection-independent ds:1 propagates through every wrapper to scripted-leaf
-        // and matches between prepared component assets and finalized protocol.
-        for tag in ["host-shell", "wrapper-a", "wrapper-b"] {
+        // Proven exact projection narrows host-shell, wrapper-a, and wrapper-b
+        // from wildcard ds:1 to exact scoped descendant key lists, while
+        // pre-projection standalone component assets stay conservatively ds:1.
+        assert!(
+            built.protocol.components["host-shell"]
+                .template_json
+                .contains(r#""ds":["jsOnlySecret","leafStrings","strings"]"#),
+            "expected scoped ds on host-shell: {}",
+            built.protocol.components["host-shell"].template_json
+        );
+        for tag in ["wrapper-a", "wrapper-b"] {
             assert!(
                 built.protocol.components[tag]
                     .template_json
-                    .contains(r#""ds":1"#),
-                "expected ds:1 on {tag}: {}",
+                    .contains(r#""ds":["jsOnlySecret","leafStrings"]"#),
+                "expected scoped ds on {tag}: {}",
                 built.protocol.components[tag].template_json
             );
         }
         assert!(
             asset_text.contains(r#""ds":1"#),
-            "prepared component asset modules must carry identical ds metadata: {asset_text}"
+            "prepared component asset modules must keep conservative ds:1 before projection: {asset_text}"
         );
         // Binding :strings on panel-x must NOT suppress grand-leaf's free global `strings` root.
         assert!(
@@ -4254,6 +4262,142 @@ mod tests {
                 "leafStrings": { "label": "Leaf Label" },
                 "strings": { "ok": "Global OK" },
             })
+        );
+    }
+
+    #[test]
+    fn scoped_ds_isolates_unrelated_keys_and_falls_back_only_for_all_mode_descendants() {
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><shell-host></shell-host><fallback-host></fallback-host></body></html>",
+            ),
+            (
+                "shell-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<h1>{{view.title}}</h1>"#,
+                    r#"<if condition="showScoped"><scoped-child></scoped-child></if>"#,
+                    r#"<if lazy condition="showLazy"><lazy-scripted></lazy-scripted></if>"#,
+                    r#"<if condition="showEmpty"><empty-scripted></empty-scripted></if>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            (
+                "shell-host.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ShellHost extends WebUIElement {\n",
+                    "  @observable view = { title: 'Shell' };\n",
+                    "  @observable showScoped = false;\n",
+                    "  @observable showLazy = false;\n",
+                    "  @observable showEmpty = false;\n",
+                    "}\n",
+                    "ShellHost.define('shell-host');\n",
+                ),
+            ),
+            (
+                "scoped-child.html",
+                r#"<template shadowrootmode="open"><span>{{childLabel}}</span></template>"#,
+            ),
+            (
+                "scoped-child.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class ScopedChild extends WebUIElement {\n",
+                    "  @observable childSecret = '';\n",
+                    "}\n",
+                    "ScopedChild.define('scoped-child');\n",
+                ),
+            ),
+            (
+                "lazy-scripted.html",
+                r#"<template shadowrootmode="open"><span>{{lazyTitle}}</span></template>"#,
+            ),
+            (
+                "lazy-scripted.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class LazyScripted extends WebUIElement {\n",
+                    "  @observable lazyToken = '';\n",
+                    "}\n",
+                    "LazyScripted.define('lazy-scripted');\n",
+                ),
+            ),
+            (
+                "empty-scripted.html",
+                r#"<template shadowrootmode="open"><button @click="{ping()}">Ping</button></template>"#,
+            ),
+            (
+                "empty-scripted.ts",
+                concat!(
+                    "import { WebUIElement } from '@microsoft/webui-framework';\n",
+                    "export class EmptyScripted extends WebUIElement {\n",
+                    "  ping() {}\n",
+                    "}\n",
+                    "EmptyScripted.define('empty-scripted');\n",
+                ),
+            ),
+            (
+                "fallback-host.html",
+                r#"<template shadowrootmode="open"><if condition="showUnproven"><unproven-child></unproven-child></if></template>"#,
+            ),
+            (
+                "fallback-host.ts",
+                concat!(
+                    "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                    "export class FallbackHost extends WebUIElement {\n",
+                    "  @observable showUnproven = false;\n",
+                    "}\n",
+                    "FallbackHost.define('fallback-host');\n",
+                ),
+            ),
+            (
+                "unproven-child.html",
+                r#"<template shadowrootmode="open"><span>{{msg}}</span></template>"#,
+            ),
+            (
+                "unproven-child.ts",
+                concat!(
+                    "import { Base } from '@app/unresolved';\n",
+                    "import { observable } from '@microsoft/webui-framework';\n",
+                    "class UnprovenChild extends Base {\n",
+                    "  @observable msg = '';\n",
+                    "}\n",
+                    "UnprovenChild.define('unproven-child');\n",
+                ),
+            ),
+        ]);
+        let mut options = default_options(app.path());
+        options.plugin = Some(Plugin::WebUI);
+        let built = build(options).unwrap();
+
+        let shell_json = &built.protocol.components["shell-host"].template_json;
+        assert!(
+            shell_json.contains(r#""ds":["childLabel","childSecret","lazyTitle","lazyToken"]"#),
+            "shell-host must receive scoped ds without unrelated `view` or wildcard ds:1: {shell_json}"
+        );
+        assert!(
+            !shell_json.contains(r#""ds":1"#),
+            "shell-host must not emit wildcard ds:1: {shell_json}"
+        );
+        assert_eq!(
+            shell_json.matches(r#""lp":"#).count(),
+            1,
+            "rewriting ds and re-emitting lazy packs must keep exactly one lp entry: {shell_json}"
+        );
+        assert!(
+            !built.protocol.components["empty-scripted"]
+                .template_json
+                .contains(r#""ds""#),
+            "leaf without mountable children must not emit ds"
+        );
+        assert!(
+            built.protocol.components["fallback-host"]
+                .template_json
+                .contains(r#""ds":1"#),
+            "host with All-mode unproven descendant must fall back to ds:1: {}",
+            built.protocol.components["fallback-host"].template_json
         );
     }
 

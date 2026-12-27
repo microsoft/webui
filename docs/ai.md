@@ -507,6 +507,8 @@ when needed).
   wrapping `<table><tbody>`) or `virtual-scroll-root="window"` for full-page
   scroll.
 - Use `virtual-anchor="end"` for chat transcripts and live logs; use
+  `virtual-ssr-count="<n>"` (`0..=1000`, server-only) to cap initial SSR rows
+  and fold remaining rows into spacer height; use
   `virtual-count` + `virtual-start` + `@virtual-range` for application-owned
   sparse windowing; use `virtual-column-size` + `virtual-columns` for uniform
   2D grids; use `virtual-sticky` for sticky section headings; use
@@ -545,15 +547,16 @@ Native form attributes update HTML defaults. The browser owns live
 selection, edits, and form reset. Use `value="{{...}}"`, `?checked`,
 `?selected`, and `<textarea>{{note}}</textarea>` for HTML defaults, or explicit
 `:prop` bindings on supported native form controls (`:value` on `<input>` with
-an omitted or static non-file `type` and `<textarea>`, `:checked` on `<input>`,
+an omitted, non-file, or dynamic `type` and `<textarea>`, `:checked` on `<input>`,
 `:indeterminate` on `<input>`, `:selected` on `<option>`, `:disabled`,
 `:readOnly`, and `:multiple`) to assign live DOM properties directly. Boolean
 native property bindings accept condition expressions such as
 `:checked="{{selectedGroup == g}}"` and
 `:selected="{{item.id == selectedId}}"`. SSR emits matching HTML defaults
 (including escaped content inside an empty `<textarea :value="{{note}}"></textarea>`),
-while client-only `:indeterminate` primes on hydration and requires an authored
-`.ts`/`.js` component file. For `<select>` selection, bind `:selected` on each
+while client-only `:indeterminate` primes on hydration and requires a scripted
+enclosing component (including when expanded from `<template w-inline>` /
+`<template w-inline="host">`). For `<select>` selection, bind `:selected` on each
 `<option>`.
 
 Builds emit a non-fatal `native-control-attribute` warning when a native form

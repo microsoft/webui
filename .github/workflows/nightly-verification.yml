@@ -144,7 +144,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: pnpm/setup@703c52620218391530e48b9e8870d5c0082e1b9b # v2.1.0
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3.2.0
         with:
           version: 12.26.0
           runtime: node@26
@@ -177,11 +177,15 @@ jobs:
         run: cargo install --locked cargo-mutants
 
       - name: Run mutation audit on webui-expressions
-        run: cargo mutants -p microsoft-webui-expressions --timeout 60 --output target/mutants-expressions
+        run: |
+          mkdir -p target
+          cargo mutants -p microsoft-webui-expressions --jobs 4 --timeout 60 --output target/mutants-expressions
 
       - name: Run mutation audit on webui-handler kernels
         if: ${{ !cancelled() }}
-        run: cargo mutants -p microsoft-webui-handler --file crates/webui-handler/src/html_encode.rs --file crates/webui-handler/src/route_matcher.rs --timeout 60 --output target/mutants-handler
+        run: |
+          mkdir -p target
+          cargo mutants -p microsoft-webui-handler --file crates/webui-handler/src/html_encode.rs --file crates/webui-handler/src/route_matcher.rs --jobs 4 --timeout 60 --output target/mutants-handler
 
       - name: Upload mutation reports
         if: always()

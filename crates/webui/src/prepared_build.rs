@@ -50,7 +50,8 @@ pub(crate) fn prepare_build_for_build(options: BuildOptions) -> Result<PreparedB
         .projection_manifests
         .iter()
         .any(|source| matches!(source, ProjectionManifestSource::Pending(_)));
-    prepare_build_inner(options, has_pending, false)
+    let has_manifests = !options.projection_manifests.is_empty();
+    prepare_build_inner(options, has_pending, has_manifests)
 }
 
 struct PreparedArtifacts {
@@ -401,13 +402,21 @@ impl PreparedBuild {
         self.dematerialize_late_manifest_leaves_if_needed()?;
         let attr_properties =
             apply_projection(&mut self.raw, &self.options, &mut self.lazy_pack_files)?;
+        let ds_changed = webui_parser::plugin::webui::finalize_descendant_state(
+            &mut self.raw.protocol,
+            &mut self.raw.component_templates,
+        )
+        .map_err(|source| WebUIError::Parse {
+            context: "Failed to finalize descendant state metadata".to_string(),
+            source,
+        })?;
         let module_chunks: std::collections::HashMap<String, Vec<String>> = self
             .lazy_pack_files
             .iter()
             .filter(|pack| !pack.is_shared_chunk() && !pack.module_chunks.is_empty())
             .map(|pack| (pack.region.clone(), pack.module_chunks.clone()))
             .collect();
-        if !module_chunks.is_empty() {
+        if !module_chunks.is_empty() || (ds_changed && !self.lazy_pack_files.is_empty()) {
             let mut scripts_by_region: std::collections::HashMap<
                 String,
                 Vec<webui_handler::lazy_packs::LazyScript>,
@@ -440,8 +449,11 @@ impl PreparedBuild {
         inherit_fragment_state(&mut self.raw);
         self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
-        let js_client_output =
-            emit_default_js_client(&self.options, &self.raw, &self.lazy_pack_files)?;
+        let js_client_output = if let Some(prepared) = self.js_client_output.take() {
+            Some(prepared)
+        } else {
+            emit_default_js_client(&self.options, &self.raw, &self.lazy_pack_files)?
+        };
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
         let metafile = if self.options.metafile
             && (self.raw.asset_metafile.is_some()
@@ -559,6 +571,7 @@ impl PreparedBuild {
                 &late_owned,
                 retained,
             )?;
+            self.js_client_output = None;
             let widened = self.raw.runtime_features & !prev_runtime_features;
             if widened != 0 {
                 return Err(WebUIError::InvalidBuildOptions(format!(

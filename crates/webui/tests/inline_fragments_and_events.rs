@@ -2251,3 +2251,176 @@ fn w_inline_scans_resolved_npm_package_components_and_preserves_soundness() {
         Some(webui_parser::codes::INLINE_FRAGMENT_WITH_SCRIPT)
     );
 }
+
+#[test]
+fn inline_fragment_const_false_dce_indeterminate_and_dynamic_type_value() {
+    let dir = TempDir::new().unwrap();
+    let app_dir = dir.path();
+    fs::create_dir_all(app_dir.join("dead-badge")).unwrap();
+    fs::create_dir_all(app_dir.join("live-badge")).unwrap();
+    fs::create_dir_all(app_dir.join("ui-button")).unwrap();
+    fs::create_dir_all(app_dir.join("ui-check")).unwrap();
+    fs::create_dir_all(app_dir.join("ui-input")).unwrap();
+    fs::create_dir_all(app_dir.join("my-form")).unwrap();
+    fs::create_dir_all(app_dir.join("my-toolbar")).unwrap();
+
+    fs::write(
+        app_dir.join("index.html"),
+        "<!doctype html><html><head></head><body><my-form></my-form><my-toolbar></my-toolbar></body></html>",
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("dead-badge/dead-badge.html"),
+        "<template w-inline><span class=\"dead\">Dead</span></template>",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("dead-badge/dead-badge.css"),
+        ".dead { color: red; }",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("live-badge/live-badge.html"),
+        "<template w-inline><span class=\"live\">Live</span></template>",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("live-badge/live-badge.css"),
+        ".live { color: green; }",
+    )
+    .unwrap();
+
+    // `ui-button` has optional branches that fold to Const(false) / Const(true) at callsites.
+    fs::write(
+        app_dir.join("ui-button/ui-button.html"),
+        concat!(
+            "<template w-inline=\"host\">",
+            "<button>",
+            "<if condition=\"hasDead\"><dead-badge></dead-badge></if>",
+            "<if condition=\"variant == 'danger'\"><dead-badge></dead-badge></if>",
+            "<if condition=\"hasLive\"><live-badge></live-badge></if>",
+            "<slot></slot>",
+            "</button>",
+            "</template>",
+        ),
+    )
+    .unwrap();
+
+    // Scriptless `w-inline="host"` checkbox supporting `:indeterminate`.
+    fs::write(
+        app_dir.join("ui-check/ui-check.html"),
+        concat!(
+            "<template w-inline=\"host\">",
+            "<input type=\"checkbox\" :checked=\"{{checked}}\" :indeterminate=\"{{indeterminate}}\" />",
+            "</template>",
+        ),
+    )
+    .unwrap();
+
+    // Scriptless `w-inline="host"` input supporting dynamic `type` with `:value`.
+    fs::write(
+        app_dir.join("ui-input/ui-input.html"),
+        "<template w-inline=\"host\"><input type=\"{{kind}}\" :value=\"{{val}}\" /></template>",
+    )
+    .unwrap();
+
+    // Scripted caller exercising DCE, `:indeterminate` (path, condition, bare, omitted), and dynamic-type `:value`.
+    fs::write(
+        app_dir.join("my-form/my-form.html"),
+        concat!(
+            "<template>",
+            "<ui-button variant=\"primary\" has-live>Save</ui-button>",
+            "<ui-check :checked=\"{{done}}\" :indeterminate=\"{{mixed}}\"></ui-check>",
+            "<ui-check :checked=\"{{done}}\" :indeterminate=\"{{selectedCount > 0}}\"></ui-check>",
+            "<ui-check indeterminate></ui-check>",
+            "<ui-check :checked=\"{{done}}\"></ui-check>",
+            "<ui-input kind=\"{{inputKind}}\" :val=\"{{query}}\"></ui-input>",
+            "</template>",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("my-form/my-form.ts"),
+        concat!(
+            "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+            "export class MyForm extends WebUIElement {\n",
+            "  @observable done = false;\n",
+            "  @observable mixed = false;\n",
+            "  @observable selectedCount = 0;\n",
+            "  @observable inputKind = 'text';\n",
+            "  @observable query = '';\n",
+            "}\n",
+            "MyForm.define('my-form');\n",
+        ),
+    )
+    .unwrap();
+
+    // Scriptless caller omitting `indeterminate` must compile with zero `scriptless-client-property` error.
+    fs::write(
+        app_dir.join("my-toolbar/my-toolbar.html"),
+        concat!(
+            "<template>",
+            "<ui-button variant=\"primary\">Action</ui-button>",
+            "<ui-check :checked=\"{{done}}\"></ui-check>",
+            "</template>",
+        ),
+    )
+    .unwrap();
+
+    let built = build(light_options(app_dir)).unwrap();
+    let form_meta = &built.protocol.components["my-form"].template_json;
+    assert!(
+        !form_meta.contains("[7,0,false]"),
+        "constant-false branches and omitted native boolean props must be DCE'd: {form_meta}"
+    );
+    assert!(
+        !form_meta.contains(r#""c":"#),
+        "no conditional blocks should remain when all <if> branches fold statically: {form_meta}"
+    );
+    assert!(
+        form_meta.contains(r#"["indeterminate",6,"#),
+        "scripted caller of w-inline=\"host\" must emit primed :indeterminate binding: {form_meta}"
+    );
+    assert!(
+        form_meta.contains(r#"["value",4,"#),
+        "dynamic-type :value must emit live native string property binding: {form_meta}"
+    );
+
+    // Dead branch's nested `<dead-badge>` CSS must NOT enter the entry style closure,
+    // while surviving `<live-badge>` CSS MUST be present.
+    let closure = &built.protocol.style_closures["index.html"].component_tags;
+    assert!(
+        closure.iter().any(|t| t == "live-badge"),
+        "surviving live-badge CSS must be in closure: {closure:?}"
+    );
+    assert!(
+        !closure.iter().any(|t| t == "dead-badge"),
+        "dead-badge CSS inside Const(false) branch must not leak into closure: {closure:?}"
+    );
+
+    // Scriptless caller's metadata has zero `[7,0,false]` and zero `:indeterminate`.
+    let toolbar_meta = &built.protocol.components["my-toolbar"].template_json;
+    assert!(
+        !toolbar_meta.contains("[7,0,false]") && !toolbar_meta.contains("indeterminate"),
+        "scriptless caller omitting indeterminate must not emit dead bindings: {toolbar_meta}"
+    );
+
+    // SSR renders live branch, omits dead branch, and emits dynamic type + value attributes.
+    let html = render_rust_ssr(
+        &built.protocol_bytes,
+        &serde_json::json!({
+            "done": true,
+            "mixed": true,
+            "selectedCount": 2,
+            "inputKind": "password",
+            "query": "hunter2"
+        }),
+    );
+    assert!(html.contains("<span class=\"live\">Live</span>"), "{html}");
+    assert!(!html.contains("class=\"dead\""), "{html}");
+    assert!(
+        html.contains(r#"<input type="password" value="hunter2""#),
+        "SSR must render dynamic type and :value default attribute: {html}"
+    );
+}
