@@ -530,6 +530,8 @@ when needed).
   wrapping `<table><tbody>`) or `virtual-scroll-root="window"` for full-page
   scroll.
 - Use `virtual-anchor="end"` for chat transcripts and live logs; use
+  `virtual-ssr-count="<n>"` (`0..=1000`, server-only) to cap initial SSR rows
+  and fold remaining rows into spacer height; use
   `virtual-count` + `virtual-start` + `@virtual-range` for application-owned
   sparse windowing; use `virtual-column-size` + `virtual-columns` for uniform
   2D grids; use `virtual-sticky` for sticky section headings; use

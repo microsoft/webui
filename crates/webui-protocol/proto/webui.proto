@@ -430,6 +430,10 @@ message VirtualRepeatConfig {
   string row_unit = 13;
   // CSS length unit for column_size (empty string means "px", 0 wire bytes).
   string column_unit = 14;
+  // Optional explicit SSR row window cap (`virtual-ssr-count="<n>"`).
+  // Unset (0 wire bytes) uses the runtime default (40 rows for resident 1D,
+  // full slice for sparse 1D, 12 row tracks for 2D grids).
+  optional uint32 ssr_window_rows = 15;
 }
 
 // Loop directive iterating over a collection.
