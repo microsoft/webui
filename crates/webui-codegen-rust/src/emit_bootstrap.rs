@@ -837,7 +837,7 @@ fn build_static_hosts_json(tags: &[String], analyzed: &AnalyzedProtocol) -> Stri
         let Some(comp) = analyzed.components.get(idx) else {
             continue;
         };
-        if !comp.ssr_template_json.contains(r#""th":1"#) {
+        if comp.inert_ssr_only || !comp.is_template_host {
             continue;
         }
         if out.is_empty() {
@@ -2074,7 +2074,7 @@ fn emit_dynamic_body_end_fn(
     );
     let _ = writeln!(
         out,
-        "            if __comp.ssr_template_json.contains(\"\\\"th\\\":1\") {{"
+        "            if !__comp.inert_ssr_only && __comp.is_template_host {{"
     );
     let _ = writeln!(out, "                if !__wrote_sh {{ out.write(\",\\\"staticHosts\\\":[\")?; __wrote_sh = true; }} else {{ out.write(\",\")?; }}");
     let _ = writeln!(

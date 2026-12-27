@@ -64,6 +64,12 @@ pub struct ComponentData {
     /// Absent when the component inherits WebUIProtocol.css_strategy.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
     pub css_strategy: Option<i32>,
+    /// True when this component is a scriptless static template host (`"th":1`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub is_template_host: bool,
+    /// True when this component was compiled by the WebUI plugin.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub has_client_template: bool,
 }
 /// A graph over one lexical value at a time. Scope edges keep that value;
 /// repeat edges descend to collection items. Only scope edges can be gated.
@@ -983,6 +989,8 @@ impl WireMessage for ComponentData {
         crate::wire::encode_bool(12, self.ssr_only_html, buf);
         crate::wire::encode_bool(13, self.inert_ssr_only, buf);
         crate::wire::encode_i32_opt(14, self.css_strategy, buf);
+        crate::wire::encode_bool(15, self.is_template_host, buf);
+        crate::wire::encode_bool(16, self.has_client_template, buf);
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { self.template = crate::wire::read_string(wire_type, input)?; Ok(()) }
@@ -998,6 +1006,8 @@ impl WireMessage for ComponentData {
         12 => { self.ssr_only_html = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         13 => { self.inert_ssr_only = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         14 => { self.css_strategy = Some(crate::wire::read_i32(wire_type, input)?); Ok(()) }
+        15 => { self.is_template_host = crate::wire::read_bool(wire_type, input)?; Ok(()) }
+        16 => { self.has_client_template = crate::wire::read_bool(wire_type, input)?; Ok(()) }
         _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }

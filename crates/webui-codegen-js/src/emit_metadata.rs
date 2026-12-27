@@ -11,7 +11,7 @@ use webui_protocol::{
 };
 
 use crate::analyze::AnalyzedProtocol;
-use crate::js_str::{escape_script_json, push_js_string};
+use crate::js_str::push_js_string;
 use crate::CodegenError;
 
 /// Emit all build-time constant metadata tables consumed by render, streaming,
@@ -208,10 +208,18 @@ fn emit_component_table(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
             Some(uri) => push_js_string(out, uri),
             None => out.push_str("null"),
         }
-        out.push_str(",tj:");
-        push_js_string(out, &comp.template_json);
-        out.push_str(",btj:");
-        push_js_string(out, &comp.bootstrap_template_json);
+        out.push_str(",ht:");
+        out.push_str(if comp.has_client_template {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",th:");
+        out.push_str(if comp.is_template_host {
+            "true"
+        } else {
+            "false"
+        });
         out.push_str(",lt:");
         push_js_string(out, comp.legacy_template);
         let _ = write!(out, ",hm:{hm},hk:[");
@@ -259,11 +267,6 @@ fn emit_client_fragment_table(out: &mut String, analyzed: &AnalyzedProtocol<'_>)
         push_js_string(out, id);
         out.push_str(":{o:");
         push_js_string(out, &cf.owner);
-        out.push_str(",tj:");
-        push_js_string(out, &cf.template_json);
-        out.push_str(",btj:");
-        let btj = escape_script_json(&cf.template_json);
-        push_js_string(out, &btj);
         out.push_str(",d:[");
         for (j, dep) in cf.dependencies.iter().enumerate() {
             if j > 0 {
@@ -935,13 +938,13 @@ fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
   const staticHosts = [];
   for (let i = 0; i < sortedNeeded.length; i++) {
     const tag = sortedNeeded[i];
-    const c = _COMP[tag], cf = c ? null : _CFRAG[tag];
-    const tj = c ? c.tj : (cf ? cf.tj : "");
-    const lt = c ? c.lt : "";
-    if (tj) {
-      if (tj.includes('"th":1')) staticHosts.push(tag);
+    const c = _COMP[tag];
+    if (c && c.ht) {
+      if (c.th) staticHosts.push(tag);
       continue;
     }
+    if (!c && _CFRAG[tag]) continue;
+    const lt = c ? c.lt : "";
     if (!lt) continue;
     if (tw) tmplJson += ",";
     tw = true;

@@ -464,12 +464,46 @@ impl PreparedBuild {
         );
         inherit_fragment_state(&mut self.raw);
         self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
+        if self.options.plugin == Some(Plugin::WebUI) {
+            for comp in self.raw.protocol.components.values_mut() {
+                comp.is_template_host = comp.is_static_template_host();
+                comp.has_client_template = comp.has_webui_template();
+            }
+        }
         self.raw.protocol.assign_build_id()?;
         let js_client_output = if let Some(prepared) = self.js_client_output.take() {
             Some(prepared)
         } else {
             emit_default_js_client(&self.options, &self.raw, &self.lazy_pack_files)?
         };
+        let mut client_fragment_templates = std::collections::BTreeMap::new();
+        if self.options.plugin == Some(Plugin::WebUI) {
+            // Sync in-memory build artifacts (`component_templates` / `client_fragment_templates`)
+            // with finalized post-projection metadata (e.g. `ds`, `lc`) before stripping
+            // `template_json` out of `protocol` / `protocol.bin`. Neither field is
+            // serialized into `protocol.bin`.
+            for artifact in &mut self.raw.component_templates {
+                if let Some(comp) = self.raw.protocol.components.get(&artifact.tag_name) {
+                    if !comp.template_json.is_empty() {
+                        artifact.template_json.clone_from(&comp.template_json);
+                    }
+                }
+            }
+            for (id, frag) in &mut self.raw.protocol.client_fragments {
+                if !frag.template_json.is_empty() {
+                    client_fragment_templates
+                        .insert(id.clone(), std::mem::take(&mut frag.template_json));
+                }
+            }
+            // Strip build-time interpreted `template_json` now that AOT client JS
+            // (`js_client_output`) and `is_template_host` / `has_client_template`
+            // flags are finalized. `ClientContent` omits `template_json`, so the
+            // 23-char client `build_id` prefix stays identical to `aot/_shared.client.mjs`.
+            for comp in self.raw.protocol.components.values_mut() {
+                comp.template_json.clear();
+            }
+            self.raw.protocol.assign_build_id()?;
+        }
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
         let metafile = if self.options.metafile
             && (self.raw.asset_metafile.is_some()
@@ -508,6 +542,7 @@ impl PreparedBuild {
             required_capabilities: self.raw.required_capabilities,
             js_client_output,
             component_templates: self.raw.component_templates,
+            client_fragment_templates,
             warnings: self.raw.warnings,
             stats,
         })
@@ -860,10 +895,14 @@ mod tests {
             "v2 manifest declaring shared-leaf must prevent inlining"
         );
         assert!(
-            !v2_result.protocol.components["shared-leaf"]
+            v2_result.protocol.components["shared-leaf"].has_client_template,
+            "v2 manifest declaring shared-leaf must retain compiled WebUI client template flag"
+        );
+        assert!(
+            v2_result.protocol.components["shared-leaf"]
                 .template_json
                 .is_empty(),
-            "v2 manifest declaring shared-leaf must retain TemplateMeta"
+            "dead template_json must be stripped from protocol.bin"
         );
         assert_eq!(
             v2_result.protocol.components["host-shell"].hydration_keys,

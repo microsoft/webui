@@ -553,6 +553,10 @@ pub struct BuildResult {
     /// Includes templates for all components encountered during parsing,
     /// including route-referenced components.
     pub component_templates: Vec<ComponentTemplateArtifact>,
+    /// Finalized build-time template metadata JSON for lazy `<if lazy>` client
+    /// fragments, kept in memory for build-time inspection after `template_json`
+    /// is stripped from `protocol` / `protocol.bin`. Never serialized.
+    pub(crate) client_fragment_templates: BTreeMap<String, String>,
     /// Non-fatal build advisories as warning-severity [`Diagnostic`]s.
     ///
     /// Includes parser advisories and CSS token warnings. Carries the same
@@ -561,6 +565,23 @@ pub struct BuildResult {
     pub warnings: Vec<Diagnostic>,
     /// Build statistics.
     pub stats: BuildStats,
+}
+
+impl BuildResult {
+    /// Look up the finalized build-time client template metadata JSON for `id`
+    /// (component tag or lazy fragment ID).
+    ///
+    /// For `--plugin webui`, `template_json` is stripped out of `protocol` /
+    /// `protocol.bin` once AOT client JS is emitted; this accessor reads the
+    /// in-memory `component_templates` build artifact.
+    #[must_use]
+    pub fn component_template_json(&self, id: &str) -> Option<&str> {
+        self.component_templates
+            .iter()
+            .find(|artifact| artifact.tag_name == id && !artifact.template_json.is_empty())
+            .map(|artifact| artifact.template_json.as_str())
+            .or_else(|| self.client_fragment_templates.get(id).map(String::as_str))
+    }
 }
 
 /// Reject an invalid build-default asset base before any build work.
@@ -1816,10 +1837,9 @@ mod tests {
                 .iter()
                 .any(|id| id == nested));
             let owner: serde_json::Value =
-                serde_json::from_str(&built.protocol.components["app-shell"].template_json)
-                    .unwrap();
+                serde_json::from_str(built.component_template_json("app-shell").unwrap()).unwrap();
             let region: serde_json::Value =
-                serde_json::from_str(&built.protocol.client_fragments[root].template_json).unwrap();
+                serde_json::from_str(built.component_template_json(root).unwrap()).unwrap();
             assert_eq!(owner["c"][0][3], 4, "bare lazy loads only on activation");
             let nested_entry = region["c"]
                 .as_array()
@@ -1842,11 +1862,13 @@ mod tests {
                     .iter()
                     .any(|pack| pack.file_name == name));
             }
-            assert!(!built.protocol.components["app-shell"]
-                .template_json
+            assert!(!built
+                .component_template_json("app-shell")
+                .unwrap()
                 .contains("Inline lazy settings"));
-            assert!(!built.protocol.components["app-shell"]
-                .template_json
+            assert!(!built
+                .component_template_json("app-shell")
+                .unwrap()
                 .contains("pick"));
             assert!(built.protocol.fragments["app-shell"].fragments.iter().any(|fragment| {
                 matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy && condition.fragment_id == root)
@@ -1898,11 +1920,10 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
         let owner: serde_json::Value =
-            serde_json::from_str(&built.protocol.components["app-shell"].template_json).unwrap();
-        let region: serde_json::Value = serde_json::from_str(
-            &built.protocol.client_fragments["app-shell::lazy:@0"].template_json,
-        )
-        .unwrap();
+            serde_json::from_str(built.component_template_json("app-shell").unwrap()).unwrap();
+        let region: serde_json::Value =
+            serde_json::from_str(built.component_template_json("app-shell::lazy:@0").unwrap())
+                .unwrap();
         assert_eq!(owner["b"].as_array().unwrap().len(), 1);
         assert_eq!(region["r"][0][2], 0);
         assert_eq!(region["o"], "app-shell");
@@ -2018,7 +2039,7 @@ mod tests {
             assert_eq!(pack.file_name, format!("app-shell.{hex}.json"));
         }
         let owner: serde_json::Value =
-            serde_json::from_str(&built.protocol.components["app-shell"].template_json).unwrap();
+            serde_json::from_str(built.component_template_json("app-shell").unwrap()).unwrap();
         let url = owner["lp"][root].as_str().unwrap();
         let outer = built
             .lazy_pack_files
@@ -2082,7 +2103,7 @@ mod tests {
         assert_eq!(built.css_files, without.css_files);
         assert_ne!(built.protocol.build_id, without.protocol.build_id);
         let owner: serde_json::Value =
-            serde_json::from_str(&built.protocol.components["app-owner"].template_json).unwrap();
+            serde_json::from_str(built.component_template_json("app-owner").unwrap()).unwrap();
         assert_eq!(
             owner["lp"]["app-owner::lazy:@0"],
             format!("_webui/packs/{}", built.lazy_pack_files[0].file_name)
@@ -2191,18 +2212,15 @@ mod tests {
             options.plugin = Some(Plugin::WebUI);
             let built = build(options).unwrap();
             let metadata: serde_json::Value =
-                serde_json::from_str(&built.protocol.components["app-owner"].template_json)
-                    .unwrap();
+                serde_json::from_str(built.component_template_json("app-owner").unwrap()).unwrap();
             assert_eq!(metadata["v"], 8);
             assert_eq!(metadata["rf"], serde_json::json!([["rootInput", 1]]));
             assert_eq!(metadata["l"], serde_json::json!([3, 1]));
             let block = if lazy.is_empty() {
                 metadata["b"][0].clone()
             } else {
-                serde_json::from_str(
-                    &built.protocol.client_fragments["app-owner::lazy:@0"].template_json,
-                )
-                .unwrap()
+                serde_json::from_str(built.component_template_json("app-owner::lazy:@0").unwrap())
+                    .unwrap()
             };
             assert_eq!(block["rf"], serde_json::json!([["action", 1]]));
             assert_eq!(block["l"], serde_json::json!([3, 1]));
@@ -2638,7 +2656,8 @@ mod tests {
             .expect("scriptless component metadata should be retained");
         assert!(component.hydration_keys.is_empty());
         assert_eq!(component.navigation_keys, ["name", "serverTitle"]);
-        assert!(component.template_json.contains(r#""th":1"#));
+        assert!(component.is_template_host);
+        assert!(component.template_json.is_empty());
 
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let state = serde_json::json!({ "name": "Server rendered" });
@@ -3761,8 +3780,8 @@ mod tests {
         let built = build(options).unwrap();
         let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
 
-        let modal_meta = &built.protocol.components["modal-host"].template_json;
-        let wrapper_meta = &built.protocol.components["wrapper-box"].template_json;
+        let modal_meta = built.component_template_json("modal-host").unwrap();
+        let wrapper_meta = built.component_template_json("wrapper-box").unwrap();
         assert!(
             modal_meta.contains(r#""ds":["lazyStrings","strings"]"#)
                 || modal_meta.contains(r#""ds":["strings","lazyStrings"]"#),
@@ -4166,8 +4185,8 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
 
-        let outer_meta = &built.protocol.components["outer-host"].template_json;
-        let middle_meta = &built.protocol.components["middle-box"].template_json;
+        let outer_meta = built.component_template_json("outer-host").unwrap();
+        let middle_meta = built.component_template_json("middle-box").unwrap();
         assert!(
             outer_meta.contains(r#""ds":["lazyOnly","shared","showInner"]"#),
             "outer-host must forward nested lazy descendant roots: {outer_meta}"
@@ -4315,19 +4334,21 @@ mod tests {
         // from wildcard ds:1 to exact scoped descendant key lists, while
         // pre-projection standalone component assets stay conservatively ds:1.
         assert!(
-            built.protocol.components["host-shell"]
-                .template_json
+            built
+                .component_template_json("host-shell")
+                .unwrap()
                 .contains(r#""ds":["jsOnlySecret","leafStrings","strings"]"#),
             "expected scoped ds on host-shell: {}",
-            built.protocol.components["host-shell"].template_json
+            built.component_template_json("host-shell").unwrap()
         );
         for tag in ["wrapper-a", "wrapper-b"] {
             assert!(
-                built.protocol.components[tag]
-                    .template_json
+                built
+                    .component_template_json(tag)
+                    .unwrap()
                     .contains(r#""ds":["jsOnlySecret","leafStrings"]"#),
                 "expected scoped ds on {tag}: {}",
-                built.protocol.components[tag].template_json
+                built.component_template_json(tag).unwrap()
             );
         }
         assert!(
@@ -4336,11 +4357,12 @@ mod tests {
         );
         // Binding :strings on panel-x must NOT suppress grand-leaf's free global `strings` root.
         assert!(
-            built.protocol.components["panel-x"]
-                .template_json
+            built
+                .component_template_json("panel-x")
+                .unwrap()
                 .contains(r#""ds":["strings"]"#),
             "panel-x must forward global strings to grand-leaf: {}",
-            built.protocol.components["panel-x"].template_json
+            built.component_template_json("panel-x").unwrap()
         );
 
         let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
@@ -4487,7 +4509,7 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
 
-        let shell_json = &built.protocol.components["shell-host"].template_json;
+        let shell_json = built.component_template_json("shell-host").unwrap();
         assert!(
             shell_json.contains(r#""ds":["childLabel","childSecret","lazyTitle","lazyToken"]"#),
             "shell-host must receive scoped ds without unrelated `view` or wildcard ds:1: {shell_json}"
@@ -4502,17 +4524,19 @@ mod tests {
             "rewriting ds and re-emitting lazy packs must keep exactly one lp entry: {shell_json}"
         );
         assert!(
-            !built.protocol.components["empty-scripted"]
-                .template_json
+            !built
+                .component_template_json("empty-scripted")
+                .unwrap()
                 .contains(r#""ds""#),
             "leaf without mountable children must not emit ds"
         );
         assert!(
-            built.protocol.components["fallback-host"]
-                .template_json
+            built
+                .component_template_json("fallback-host")
+                .unwrap()
                 .contains(r#""ds":1"#),
             "host with All-mode unproven descendant must fall back to ds:1: {}",
-            built.protocol.components["fallback-host"].template_json
+            built.component_template_json("fallback-host").unwrap()
         );
     }
 
@@ -4689,8 +4713,7 @@ mod tests {
                 ["tree-view", "token-leaf"]
             );
             let meta: serde_json::Value =
-                serde_json::from_str(&result.protocol.components["tree-view"].template_json)
-                    .unwrap();
+                serde_json::from_str(result.component_template_json("tree-view").unwrap()).unwrap();
             let blocks = meta["b"].as_array().unwrap();
             assert_eq!(
                 blocks.len(),
@@ -6614,8 +6637,9 @@ mod tests {
         let result = build(options).unwrap();
 
         assert!(result.protocol.component_uses_shadow_dom("shadow-card"));
-        assert!(result.protocol.components["shadow-card"]
-            .template_json
+        assert!(result
+            .component_template_json("shadow-card")
+            .unwrap()
             .contains("\"sd\":1"));
 
         let component_html: String = result.protocol.fragments["shadow-card"]
@@ -6791,7 +6815,8 @@ mod tests {
             .expect("external scriptless component metadata should be retained");
         assert!(component.hydration_keys.is_empty());
         assert_eq!(component.navigation_keys, ["title"]);
-        assert!(component.template_json.contains(r#""th":1"#));
+        assert!(component.is_template_host);
+        assert!(component.template_json.is_empty());
     }
 
     #[test]
@@ -7141,7 +7166,10 @@ mod tests {
                 webui_protocol::ComponentWorkPolicy::Interaction as i32
             );
             if is_webui {
-                assert!(component.template_json.contains(r#""wp":3"#));
+                assert!(result
+                    .component_template_json("interaction-shell")
+                    .unwrap()
+                    .contains(r#""wp":3"#));
             }
         }
     }
@@ -7177,7 +7205,10 @@ mod tests {
                 .component_render_css
                 .contains("interaction-panel"));
             if is_webui {
-                assert!(component.template_json.contains(r#""wp":4"#));
+                assert!(result
+                    .component_template_json("interaction-panel")
+                    .unwrap()
+                    .contains(r#""wp":4"#));
             }
         }
     }
@@ -7962,7 +7993,7 @@ mod tests {
         );
         let href = &style_result.protocol.components["lazy-linked"].css_href;
         assert!(!href.is_empty(), "lazy-linked must have css_href");
-        let owner_template = &style_result.protocol.components["lazy-host"].template_json;
+        let owner_template = style_result.component_template_json("lazy-host").unwrap();
         let all_style_packs: String = style_result
             .lazy_pack_files
             .iter()

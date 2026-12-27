@@ -221,6 +221,11 @@ fn collect_emittable_components(
                     "component <{tag}> uses non-WebUI template metadata; AOT client codegen requires `--plugin webui`"
                 )));
             }
+            if data.has_client_template {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "component <{tag}> has build-time `template_json` stripped from `protocol.bin`; use `BuildResult.js_client_output` / `jsClientFiles` from `build()` or `prepareBuild()` directly"
+                )));
+            }
             continue;
         }
         components.insert(tag.as_str(), data);

@@ -211,7 +211,7 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
         let comp_strategy_lit = static_css_strategy_lit(comp.css_strategy);
         let _ = writeln!(
             out,
-            "    aot::routes::StaticComponentMeta {{ name: {}, component_bit: {}u32, is_client_fragment: {}, client_fragment_entry: {}, uses_shadow_dom: {}, inert_ssr_only: {}, has_template_payload: {}, ssr_template_json: {}, full_template_json: {}, legacy_template: {}, css_href: {}, css: {}, css_strategy: {comp_strategy_lit}, hydration_mode: {hyd_mode_lit}, hydration_keys: &[{}], navigation_mode: {nav_mode_lit}, navigation_keys: &[{}], style_closure_units: &[{}], style_closure_component_tags: &[{}], has_style_closure: {}, style_closure_uses_chunks: {} }},",
+            "    aot::routes::StaticComponentMeta {{ name: {}, component_bit: {}u32, is_client_fragment: {}, client_fragment_entry: {}, uses_shadow_dom: {}, inert_ssr_only: {}, has_template_payload: {}, has_client_template: {}, is_template_host: {}, legacy_template: {}, css_href: {}, css: {}, css_strategy: {comp_strategy_lit}, hydration_mode: {hyd_mode_lit}, hydration_keys: &[{}], navigation_mode: {nav_mode_lit}, navigation_keys: &[{}], style_closure_units: &[{}], style_closure_component_tags: &[{}], has_style_closure: {}, style_closure_uses_chunks: {} }},",
             rust_str_lit(&comp.name),
             comp.component_bit,
             comp.is_client_fragment,
@@ -219,8 +219,8 @@ fn emit_static_tables(out: &mut String, protocol: &WebUIProtocol, analyzed: &Ana
             comp.uses_shadow_dom,
             comp.inert_ssr_only,
             comp.has_template_payload,
-            rust_str_lit(&comp.ssr_template_json),
-            rust_str_lit(&comp.full_template_json),
+            comp.has_client_template,
+            comp.is_template_host,
             rust_str_lit(&comp.legacy_template),
             rust_str_lit(&comp.css_href),
             rust_str_lit(&comp.css),

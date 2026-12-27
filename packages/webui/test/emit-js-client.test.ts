@@ -74,21 +74,19 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
     assert.ok(built.jsClientFiles!['aot/entry.client.mjs']?.includes('./components/item-card.client.mjs'));
     assert.ok(built.jsClientFiles!['aot/styles/item-card.client.mjs']?.includes('kind:"link"'));
 
-    // Subarray Uint8Array and SharedArrayBuffer views work with standalone emitJsClient().
+    // Finalized protocol.bin strips dead interpreted template_json, so standalone emitJsClient()
+    // rejects stripped protocol.bin cleanly (including subarray & SharedArrayBuffer views).
     const padded = new Uint8Array(built.protocol.length + 8);
     padded.set(built.protocol, 4);
     const subView = padded.subarray(4, 4 + built.protocol.length);
-    const fromSub = emitJsClient(subView);
-    assert.equal(fromSub.entry, built.jsClientEntry);
-    assert.deepEqual(fromSub.files, built.jsClientFiles);
+    assert.throws(() => emitJsClient(subView), /template_json.*stripped/i);
 
     const sab = new SharedArrayBuffer(built.protocol.length);
     const sabView = new Uint8Array(sab);
     sabView.set(built.protocol);
-    const fromSab = emitJsClient(sabView);
-    assert.deepEqual(fromSab.files, built.jsClientFiles);
+    assert.throws(() => emitJsClient(sabView), /template_json.*stripped/i);
 
-    // Custom runtimeSpecifier flows into both component code and .d.mts across build, finish, and standalone.
+    // Custom runtimeSpecifier flows into both component code and .d.mts across build and finish.
     const customSpec = './vendor/webui-aot-runtime.js';
     const customBuilt = build({
       appDir: dir,
@@ -100,9 +98,6 @@ test('emitJsClient, build({ emitJsClient }), and prepareBuild().finish({ emitJsC
     });
     assert.ok(customBuilt.jsClientFiles!['aot/components/item-card.client.mjs'].includes(`from "${customSpec}";`));
     assert.ok(customBuilt.jsClientFiles!['aot/components/item-card.client.d.mts'].includes(`from "${customSpec}";`));
-
-    const customStandalone = emitJsClient(built.protocol, { runtimeSpecifier: customSpec });
-    assert.deepEqual(customStandalone.files, customBuilt.jsClientFiles);
 
     const prepared = prepareBuild({
       appDir: dir,

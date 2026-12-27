@@ -2718,7 +2718,7 @@ fn filter_components_with_inventory(
 }
 
 fn has_template_payload(component: &webui_protocol::ComponentData) -> bool {
-    !component.template_json.is_empty() || !component.template.is_empty()
+    component.has_webui_template() || !component.template.is_empty()
 }
 
 #[derive(Debug)]
@@ -4076,8 +4076,8 @@ fn collect_component_assets(
         let Some(payload) = protocol.client_template(tag) else {
             continue;
         };
-        if !payload.metadata.is_empty() {
-            if payload.metadata.contains(r#""th":1"#) {
+        if payload.has_webui_template {
+            if payload.is_template_host {
                 static_hosts.push(tag.to_string());
             }
             continue;

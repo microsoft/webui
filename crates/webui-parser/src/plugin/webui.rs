@@ -79,7 +79,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt::Write;
 use std::ops::Range;
-use webui_protocol::{ConditionExpr, WebUIElementData};
+use webui_protocol::ConditionExpr;
 
 mod blueprint_plan;
 mod condition_plan;
@@ -487,29 +487,15 @@ impl ParserPlugin for WebUIParserPlugin {
         Ok(())
     }
 
-    fn finish_opening_tag(&mut self, context: ElementStartContext<'_>) -> Option<Vec<u8>> {
-        let binding_attribute_count = context.binding_count;
+    fn finish_opening_tag(&mut self, _context: ElementStartContext<'_>) -> Option<Vec<u8>> {
+        // Reset per-element event counter; WebUIHydrationPlugin::on_element_data
+        // is a no-op so emitting `Fragment::Plugin(WebUIElementData)` would only
+        // serialize dead ops into `protocol.bin`.
         let ev_count = self.element_events.get();
-        let ev_start = self.next_event_idx.get();
-
-        // Advance the global event index
-        self.next_event_idx.set(ev_start + ev_count);
-        // Reset per-element event counter
+        self.next_event_idx
+            .set(self.next_event_idx.get() + ev_count);
         self.element_events.set(0);
-
-        if binding_attribute_count == 0 && ev_count == 0 {
-            return None;
-        }
-
-        Some(
-            WebUIElementData {
-                binding_count: binding_attribute_count,
-                event_start: ev_start,
-                event_count: ev_count,
-            }
-            .encode()
-            .to_vec(),
-        )
+        None
     }
 
     fn finish(self: Box<Self>) -> Result<ParserPluginArtifacts> {
@@ -7827,22 +7813,22 @@ mod tests {
     }
 
     #[test]
-    fn test_on_element_parsed_encodes_12_bytes() {
+    fn test_on_element_parsed_returns_none_and_advances_event_counter() {
         let mut plugin = WebUIParserPlugin::new();
-        // Simulate 2 event attributes skipped
         let _ = plugin.classify_attribute("@click");
         let _ = plugin.classify_attribute("@keydown");
-        // Call on_element_parsed with 3 binding attributes
-        let data = plugin.finish_element(3);
-        assert!(data.is_some());
-        let bytes = data.unwrap();
-        assert_eq!(bytes.len(), 12, "plugin data should be 12 bytes");
-        let binding_count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let event_start = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let event_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        assert_eq!(binding_count, 3);
-        assert_eq!(event_start, 0);
-        assert_eq!(event_count, 2);
+        assert!(
+            plugin.finish_element(3).is_none(),
+            "WebUIParserPlugin must not emit dead Fragment::Plugin(WebUIElementData) ops"
+        );
+        assert_eq!(plugin.element_events.get(), 0);
+        assert_eq!(plugin.next_event_idx.get(), 2);
+
+        // Second element with 1 event advances global event counter without emitting plugin data.
+        let _ = plugin.classify_attribute("@blur");
+        assert!(plugin.finish_element(0).is_none());
+        assert_eq!(plugin.element_events.get(), 0);
+        assert_eq!(plugin.next_event_idx.get(), 3);
     }
 
     #[test]
@@ -7852,42 +7838,6 @@ mod tests {
         assert!(
             data.is_none(),
             "no plugin data when no bindings and no events"
-        );
-    }
-
-    #[test]
-    fn test_on_element_parsed_events_only() {
-        let mut plugin = WebUIParserPlugin::new();
-        let _ = plugin.classify_attribute("@click");
-        let data = plugin.finish_element(0);
-        assert!(
-            data.is_some(),
-            "should emit data for events even with 0 bindings"
-        );
-        let bytes = data.unwrap();
-        let binding_count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let event_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        assert_eq!(binding_count, 0);
-        assert_eq!(event_count, 1);
-    }
-
-    #[test]
-    fn test_event_index_increments_across_elements() {
-        let mut plugin = WebUIParserPlugin::new();
-        // First element: 2 events
-        let _ = plugin.classify_attribute("@click");
-        let _ = plugin.classify_attribute("@focus");
-        let data1 = plugin.finish_element(0).unwrap();
-        let ev_start_1 = u32::from_le_bytes([data1[4], data1[5], data1[6], data1[7]]);
-        assert_eq!(ev_start_1, 0, "first element starts at event 0");
-
-        // Second element: 1 event
-        let _ = plugin.classify_attribute("@blur");
-        let data2 = plugin.finish_element(0).unwrap();
-        let ev_start_2 = u32::from_le_bytes([data2[4], data2[5], data2[6], data2[7]]);
-        assert_eq!(
-            ev_start_2, 2,
-            "second element starts at event 2 (after first element's 2 events)"
         );
     }
 

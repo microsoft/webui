@@ -61,6 +61,13 @@ message ComponentData {
   // Optional per-component CSS delivery strategy override.
   // Absent when the component inherits WebUIProtocol.css_strategy.
   optional CssStrategy css_strategy = 14;
+  // True when this component is a scriptless static template host (`"th":1` in
+  // build-time client metadata) whose tag must be advertised in `#webui-data.staticHosts`
+  // so `staticHosts` defines its dormant custom element on the client.
+  bool is_template_host = 15;
+  // True when this component was compiled by the WebUI plugin (preserved after
+  // build-time `template_json` is stripped from `protocol.bin`).
+  bool has_client_template = 16;
 }
 
 // A graph over one lexical value at a time. Scope edges keep that value;

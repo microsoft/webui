@@ -112,10 +112,9 @@ fn options(app: &Path, css: CssStrategy) -> BuildOptions {
 }
 
 fn metadata(result: &BuildResult, id: &str) -> Value {
-    let json = result.protocol.components.get(id).map_or_else(
-        || &result.protocol.client_fragments[id].template_json,
-        |component| &component.template_json,
-    );
+    let json = result
+        .component_template_json(id)
+        .expect("build-time template artifact");
     serde_json::from_str(json).unwrap()
 }
 

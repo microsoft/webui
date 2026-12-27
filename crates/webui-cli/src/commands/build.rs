@@ -660,9 +660,12 @@ mod tests {
         assert_eq!(protocol.asset_base, "https://cdn.example.com/b123/");
         assert_eq!(protocol.components["my-card"].css_href, "my-card.css");
         assert!(out_dir.path().join("my-card.css").exists());
-        let template = &protocol.components["my-card"].template_json;
-        assert!(template.contains(r#""lp":{"my-card::lazy:@0":"_webui/packs/my-card."#));
-        assert!(!template.contains("cdn.example.com"));
+        assert!(protocol.components["my-card"].template_json.is_empty());
+        assert!(protocol.components["my-card"].has_client_template);
+        let aot_card =
+            fs::read_to_string(out_dir.path().join("aot/components/my-card.client.mjs")).unwrap();
+        assert!(aot_card.contains("../lazy/my-card-lazy-0.client.mjs"));
+        assert!(!aot_card.contains("cdn.example.com"));
 
         let error = run(&asset_base_build_args(
             app_dir.path(),

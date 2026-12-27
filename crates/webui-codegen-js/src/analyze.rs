@@ -12,9 +12,8 @@ use webui_protocol::{
 };
 
 use crate::js_str::{
-    build_css_module_data_uri, canonicalize_json_sorted, elide_template_root_html,
-    escape_script_json, escape_style_text, html_escape, push_escaped_link_href,
-    style_text_needs_escape,
+    build_css_module_data_uri, escape_script_json, escape_style_text, html_escape,
+    push_escaped_link_href, style_text_needs_escape,
 };
 use crate::{CodegenError, JsSsrOptions, JsSsrPlugin};
 
@@ -129,11 +128,10 @@ pub(crate) struct PreparedComponent<'a> {
     pub(crate) css_needs_escape: bool,
     pub(crate) inline_source_ineligible: bool,
     pub(crate) module_data_uri: Option<String>,
-    /// Canonicalized sorted-key template JSON (for `renderPartial` / `renderComponentTemplates`, never elided).
-    pub(crate) template_json: String,
-    /// Pre-escaped script-safe template JSON for initial `#webui-data` / checkpoints
-    /// (with top-level `"h":""` + `,"se":1` applied when `ssr_only_html` is true).
-    pub(crate) bootstrap_template_json: String,
+    /// True when this component was compiled by the WebUI plugin (AOT client JS).
+    pub(crate) has_client_template: bool,
+    /// True when this component is a scriptless static template host (`"th":1`).
+    pub(crate) is_template_host: bool,
     pub(crate) legacy_template: &'a str,
     pub(crate) hydration_mode: StateProjectionMode,
     pub(crate) hydration_keys: &'a [String],
@@ -717,19 +715,8 @@ fn build_prepared_components<'a>(
         };
         let module_data_uri = (comp_strategy == CssStrategy::Module && !comp.css.is_empty())
             .then(|| build_css_module_data_uri(&comp.css));
-        let bootstrap_template_json = if comp.template_json.is_empty() {
-            String::new()
-        } else if comp.ssr_only_html {
-            escape_script_json(&elide_template_root_html(&comp.template_json))
-        } else {
-            escape_script_json(&comp.template_json)
-        };
-        let template_json = if comp.template_json.is_empty() {
-            String::new()
-        } else {
-            canonicalize_json_sorted(&comp.template_json)
-                .unwrap_or_else(|_| comp.template_json.clone())
-        };
+        let has_client_template = comp.has_webui_template();
+        let is_template_host = comp.is_static_template_host();
         let is_interaction = matches!(
             ComponentWorkPolicy::try_from(comp.work_policy).ok(),
             Some(ComponentWorkPolicy::Interaction | ComponentWorkPolicy::LazyRenderInteraction)
@@ -752,8 +739,8 @@ fn build_prepared_components<'a>(
                 css_needs_escape,
                 inline_source_ineligible,
                 module_data_uri,
-                template_json,
-                bootstrap_template_json,
+                has_client_template,
+                is_template_host,
                 legacy_template: comp.template.as_str(),
                 hydration_mode,
                 hydration_keys: comp.hydration_keys.as_slice(),

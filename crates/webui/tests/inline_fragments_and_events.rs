@@ -97,7 +97,12 @@ fn extract_webui_data_json(html: &str) -> Value {
 }
 
 fn component_meta(built: &webui::BuildResult, tag: &str) -> Value {
-    serde_json::from_str(&built.protocol.components[tag].template_json).unwrap()
+    serde_json::from_str(
+        built
+            .component_template_json(tag)
+            .expect("build-time template artifact"),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -303,9 +308,9 @@ fn w_inline_multi_root_explicit_w_attrs_and_host_mode_slots() {
 
     let data = extract_webui_data_json(&html);
     assert!(data.get("templates").is_none());
-    let meta_str = built.protocol.components["form-shell"]
-        .template_json
-        .as_str();
+    let meta_str = built
+        .component_template_json("form-shell")
+        .expect("build-time template artifact");
     // `@input.passive` emitted flag `2` on `eg`!
     assert!(
         meta_str.contains(r#""eg":[["input",[["onInput",[["e"]],"#) && meta_str.contains("]],2]]"),
@@ -2369,7 +2374,9 @@ fn inline_fragment_const_false_dce_indeterminate_and_dynamic_type_value() {
     .unwrap();
 
     let built = build(light_options(app_dir)).unwrap();
-    let form_meta = &built.protocol.components["my-form"].template_json;
+    let form_meta = built
+        .component_template_json("my-form")
+        .expect("build-time template artifact");
     assert!(
         !form_meta.contains("[7,0,false]"),
         "constant-false branches and omitted native boolean props must be DCE'd: {form_meta}"

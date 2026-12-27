@@ -747,10 +747,10 @@ pub struct StaticComponentMeta {
     pub uses_shadow_dom: bool,
     pub inert_ssr_only: bool,
     pub has_template_payload: bool,
-    /// Pre-elided & script-safe JSON for buffered SSR `#webui-data` (`"se":1` when `ssr_only_html`).
-    pub ssr_template_json: &'static str,
-    /// Full (non-elided) template JSON for `render_partial`, or empty when legacy/absent.
-    pub full_template_json: &'static str,
+    /// True when this component was compiled by the WebUI plugin (AOT client JS).
+    pub has_client_template: bool,
+    /// True when this component is a scriptless static template host (`"th":1`).
+    pub is_template_host: bool,
     /// Legacy non-JSON template string (if any).
     pub legacy_template: &'static str,
     pub css_href: &'static str,
@@ -802,7 +802,7 @@ impl StaticTemplateCache {
         let cached = self.0.get_or_init(|| {
             let mut entries = Vec::with_capacity(components.len());
             for comp in components {
-                if comp.full_template_json.is_empty() && !comp.legacy_template.is_empty() {
+                if !comp.has_client_template && !comp.legacy_template.is_empty() {
                     let serialized =
                         serde_json::to_string(comp.legacy_template).map_err(|error| {
                             format!(
@@ -1239,7 +1239,7 @@ pub fn render_static_partial(
     needed.sort_unstable_by_key(|(_, c)| c.name);
     let has_legacy = needed
         .iter()
-        .any(|(_, c)| c.full_template_json.is_empty() && !c.legacy_template.is_empty());
+        .any(|(_, c)| !c.has_client_template && !c.legacy_template.is_empty());
     let cached_templates = if has_legacy {
         template_cache.get_or_init(meta.components)?
     } else {
@@ -1379,10 +1379,7 @@ fn emit_partial_static_hosts_field(
     first: &mut bool,
     needed: &[(usize, &'static StaticComponentMeta)],
 ) -> Result<()> {
-    if !needed
-        .iter()
-        .any(|(_, c)| c.full_template_json.contains(r#""th":1"#))
-    {
+    if !needed.iter().any(|(_, c)| c.is_template_host) {
         return Ok(());
     }
     if !*first {
@@ -1392,7 +1389,7 @@ fn emit_partial_static_hosts_field(
     sink.write("\"staticHosts\":[")?;
     let mut first_tag = true;
     for &(_, comp) in needed {
-        if !comp.full_template_json.contains(r#""th":1"#) {
+        if !comp.is_template_host {
             continue;
         }
         if !first_tag {

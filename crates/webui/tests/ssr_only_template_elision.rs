@@ -115,14 +115,23 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
         "component inside <route> is client-instantiable"
     );
 
-    // Protocol.bin still retains full `h` for partial navigation / tooling.
-    let proto_hero: serde_json::Value =
-        serde_json::from_str(&built.protocol.components["hero-header"].template_json)?;
+    // protocol.bin strips dead interpreted template_json; build-time AOT client JS elides hero-header's root h.
     assert!(
-        proto_hero["h"]
-            .as_str()
-            .is_some_and(|h| h.contains("Static marketing copy")),
-        "protocol.bin must keep full template HTML"
+        built.protocol.components["hero-header"]
+            .template_json
+            .is_empty(),
+        "protocol.bin must strip dead template_json"
+    );
+    assert!(built.protocol.components["hero-header"].has_client_template);
+    let hero_client = built
+        .js_client_output
+        .as_ref()
+        .expect("AOT client output")
+        .file("aot/components/hero-header.client.mjs")
+        .expect("hero-header AOT module");
+    assert!(
+        hero_client.contains("const _h0_r={h:\"\"};") && hero_client.contains(",se:1"),
+        "SSR-only hero-header AOT module must elide root HTML:\n{hero_client}"
     );
 
     // Initial buffered SSR `#webui-data` elides `hero-header.h`, keeps structural owner `page-shell.h`
@@ -268,12 +277,13 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
     // Styleless inert static scriptless host + SSR-only <live-counter> island need only FEATURE_HYDRATE.
     assert_eq!(built.runtime_features, webui::FEATURE_HYDRATE);
 
-    // protocol.bin retains full template_json for static-banner.
+    // protocol.bin strips dead template_json while preserving inert_ssr_only classification.
+    assert!(built.protocol.components["static-banner"].inert_ssr_only);
     assert!(
         built.protocol.components["static-banner"]
             .template_json
-            .contains("Welcome"),
-        "protocol.bin must retain static-banner metadata"
+            .is_empty(),
+        "protocol.bin must strip dead template_json for static-banner"
     );
 
     // Initial buffered SSR HTML keeps semantic <static-banner>, omits it from

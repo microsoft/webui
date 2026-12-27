@@ -6,9 +6,50 @@
 use std::fs;
 use tempfile::TempDir;
 use webui::{
-    build, emit_js_client, emit_js_client_from_protobuf, BuildOptions, CssStrategy, DomStrategy,
-    JsClientOptions, Plugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH,
+    build, emit_js_client, emit_js_client_from_protobuf, BuildOptions, BuildResult, CssStrategy,
+    DomStrategy, JsClientOptions, Plugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH,
 };
+use webui_protocol::{web_ui_fragment::Fragment, WebUIProtocol};
+
+/// Verify `built.protocol` / `protocol.bin` stripped all dead `template_json` and
+/// `Fragment::Plugin` (`WebUIElementData`) ops, then return a cloned protocol
+/// rehydrated from in-memory `BuildResult.component_templates` for standalone
+/// `emit_js_client` / malformed-metadata tests.
+fn unstripped_protocol(built: &BuildResult) -> WebUIProtocol {
+    for (tag, comp) in &built.protocol.components {
+        assert!(
+            comp.template_json.is_empty(),
+            "dead template_json must be stripped from protocol.bin for <{tag}>"
+        );
+    }
+    for (id, frag) in &built.protocol.client_fragments {
+        assert!(
+            frag.template_json.is_empty(),
+            "dead client_fragment template_json must be stripped from protocol.bin for <{id}>"
+        );
+    }
+    for (fid, list) in &built.protocol.fragments {
+        assert!(
+            !list
+                .fragments
+                .iter()
+                .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::Plugin(_)))),
+            "dead Fragment::Plugin op must not be emitted for WebUI plugin fragment <{fid}>"
+        );
+    }
+    let mut proto = built.protocol.clone();
+    for (tag, comp) in &mut proto.components {
+        if let Some(json) = built.component_template_json(tag) {
+            comp.template_json = json.to_owned();
+        }
+    }
+    for (id, frag) in &mut proto.client_fragments {
+        if let Some(json) = built.component_template_json(id) {
+            frag.template_json = json.to_owned();
+        }
+    }
+    proto
+}
 
 fn write_files(files: &[(&str, &str)]) -> TempDir {
     let dir = TempDir::new().unwrap();
@@ -78,12 +119,28 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     })
     .unwrap();
 
-    let out = emit_js_client(&result.protocol, &JsClientOptions::default()).unwrap();
-    let out_from_bytes =
-        emit_js_client_from_protobuf(&result.protocol_bytes, &JsClientOptions::default()).unwrap();
+    let unstripped = unstripped_protocol(&result);
+    let out = emit_js_client(&unstripped, &JsClientOptions::default()).unwrap();
+    let out_from_bytes = emit_js_client_from_protobuf(
+        &unstripped.to_protobuf().unwrap(),
+        &JsClientOptions::default(),
+    )
+    .unwrap();
     assert_eq!(
         out, out_from_bytes,
         "in-memory and protobuf codegen must be byte-identical"
+    );
+    assert_eq!(
+        result
+            .js_client_output
+            .as_ref()
+            .expect("default AOT client"),
+        &out,
+        "build() js_client_output must match standalone emit_js_client"
+    );
+    assert!(
+        emit_js_client_from_protobuf(&result.protocol_bytes, &JsClientOptions::default()).is_err(),
+        "stripped protocol.bin must reject standalone emit_js_client_from_protobuf cleanly"
     );
     assert_eq!(out.entry, AOT_ENTRY_MODULE_PATH);
     assert_eq!(out.routes_entry, None);
@@ -176,7 +233,7 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
     .unwrap();
 
     let out = emit_js_client(
-        &result.protocol,
+        &unstripped_protocol(&result),
         &JsClientOptions {
             runtime_specifier: "./custom-aot.js".to_owned(),
             ..JsClientOptions::default()
@@ -234,8 +291,11 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
         ..BuildOptions::default()
     })
     .unwrap();
-    let lazy_out =
-        emit_js_client(&lazy_built.protocol, &JsClientOptions::default()).expect("lazy <if> emit");
+    let lazy_out = emit_js_client(
+        &unstripped_protocol(&lazy_built),
+        &JsClientOptions::default(),
+    )
+    .expect("lazy <if> emit");
     let lazy_index = lazy_out
         .file("aot/lazy.client.mjs")
         .expect("expected split aot/lazy.client.mjs loader index");
@@ -285,8 +345,11 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
         ..BuildOptions::default()
     })
     .unwrap();
-    let virt_out = emit_js_client(&virt_built.protocol, &JsClientOptions::default())
-        .expect("virtual <for> emit");
+    let virt_out = emit_js_client(
+        &unstripped_protocol(&virt_built),
+        &JsClientOptions::default(),
+    )
+    .expect("virtual <for> emit");
     let virt_mod = virt_out
         .file("aot/components/virt-list.client.mjs")
         .expect("virt-list module");
@@ -338,7 +401,7 @@ fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_bl
     })
     .unwrap();
 
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default()).unwrap();
     let price_code = out
         .file("aot/components/price-list.client.mjs")
         .expect("price-list module");
@@ -359,7 +422,7 @@ fn preserves_multibyte_utf8_in_leaf_rows_and_handles_css_bundle_and_malformed_bl
     );
 
     // Malformed protocol with out-of-bounds block_index must return Err, never panic.
-    let mut bad_proto = built.protocol.clone();
+    let mut bad_proto = unstripped_protocol(&built);
     if let Some(comp) = bad_proto.components.get_mut("price-list") {
         comp.template_json =
             r#"{"v":8,"h":"<div></div>","l":[3,1],"c":[[[[0],[0]],99,[1,0]]],"p":["x"]}"#
@@ -389,7 +452,7 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default()).unwrap();
     let code = out
         .file("aot/components/cond-box.client.mjs")
         .expect("cond-box module");
@@ -437,8 +500,11 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let stream_out = emit_js_client(&stream_built.protocol, &JsClientOptions::default())
-        .expect("streaming emit");
+    let stream_out = emit_js_client(
+        &unstripped_protocol(&stream_built),
+        &JsClientOptions::default(),
+    )
+    .expect("streaming emit");
     let stream_entry = stream_out
         .file("aot/entry.client.mjs")
         .expect("streaming entry");
@@ -459,7 +525,8 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         ..BuildOptions::default()
     })
     .unwrap();
-    let wp_out = emit_js_client(&wp_built.protocol, &JsClientOptions::default()).expect("wp emit");
+    let wp_out = emit_js_client(&unstripped_protocol(&wp_built), &JsClientOptions::default())
+        .expect("wp emit");
     let wp_mod = wp_out
         .file("aot/components/wp-box.client.mjs")
         .expect("wp-box module");
@@ -503,8 +570,8 @@ NestedLink.define("nested-link");"#,
         ..BuildOptions::default()
     })
     .expect("nested-link build");
-    let nested_a_out =
-        emit_js_client(&nested_a_built.protocol, &JsClientOptions::default()).expect("emit");
+    let nested_a_proto = unstripped_protocol(&nested_a_built);
+    let nested_a_out = emit_js_client(&nested_a_proto, &JsClientOptions::default()).expect("emit");
     let nested_a_code = nested_a_out
         .file("aot/components/nested-link.client.mjs")
         .expect("nested-link module");
@@ -515,7 +582,7 @@ NestedLink.define("nested-link");"#,
 
     // Custom runtime_specifier must flow into component .client.d.mts declarations.
     let custom_out = emit_js_client(
-        &nested_a_built.protocol,
+        &nested_a_proto,
         &JsClientOptions {
             runtime_specifier: "./vendor/aot-rt.js".to_owned(),
             ..JsClientOptions::default()
@@ -610,8 +677,11 @@ RefLeaf.define("ref-leaf");"#,
         ..BuildOptions::default()
     })
     .expect("ref-leaf build");
-    let ref_leaf_out =
-        emit_js_client(&ref_leaf_built.protocol, &JsClientOptions::default()).expect("emit");
+    let ref_leaf_out = emit_js_client(
+        &unstripped_protocol(&ref_leaf_built),
+        &JsClientOptions::default(),
+    )
+    .expect("emit");
     let ref_leaf_code = ref_leaf_out
         .file("aot/components/ref-leaf.client.mjs")
         .expect("ref-leaf module");
@@ -669,8 +739,11 @@ RawStyle.define("raw-style");"#,
         ..BuildOptions::default()
     })
     .expect("raw-style build");
-    let raw_style_out =
-        emit_js_client(&raw_style_built.protocol, &JsClientOptions::default()).expect("emit");
+    let raw_style_out = emit_js_client(
+        &unstripped_protocol(&raw_style_built),
+        &JsClientOptions::default(),
+    )
+    .expect("emit");
     let raw_style_code = raw_style_out
         .file("aot/components/raw-style.client.mjs")
         .expect("raw-style module");
@@ -955,7 +1028,8 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     })
     .expect("routed app build");
 
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).expect("split emit");
+    let out = emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default())
+        .expect("split emit");
     assert_eq!(out.entry, AOT_ENTRY_MODULE_PATH);
     assert_eq!(out.routes_entry.as_deref(), Some(AOT_ROUTES_MODULE_PATH));
 
@@ -1041,7 +1115,8 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     })
     .expect("nested routed app build");
 
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).expect("nested emit");
+    let out = emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default())
+        .expect("nested emit");
     let routes_idx = out.file("aot/routes.client.mjs").expect("routes loader");
 
     // Server-exact path joining: `./profile` -> `/account/profile`, absolute `/settings` -> `/settings`
@@ -1063,7 +1138,7 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     assert!(!profile_route.contains("settings-view"));
 
     // Valid custom-element tag containing `.` emits a safe unique module stem while preserving tag name.
-    let mut dotted_proto = built.protocol.clone();
+    let mut dotted_proto = unstripped_protocol(&built);
     if let Some(comp) = dotted_proto.components.get("profile-view").cloned() {
         dotted_proto
             .components
@@ -1139,8 +1214,11 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         ..BuildOptions::default()
     })
     .expect("reused layout build");
-    let reused_out =
-        emit_js_client(&reused_built.protocol, &JsClientOptions::default()).expect("reused emit");
+    let reused_out = emit_js_client(
+        &unstripped_protocol(&reused_built),
+        &JsClientOptions::default(),
+    )
+    .expect("reused emit");
     let reused_routes = reused_out
         .file("aot/routes.client.mjs")
         .expect("reused routes.client.mjs");
@@ -1163,8 +1241,11 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         ..BuildOptions::default()
     })
     .expect("entry lazy build");
-    let entry_lazy_out = emit_js_client(&entry_lazy_built.protocol, &JsClientOptions::default())
-        .expect("entry lazy emit");
+    let entry_lazy_out = emit_js_client(
+        &unstripped_protocol(&entry_lazy_built),
+        &JsClientOptions::default(),
+    )
+    .expect("entry lazy emit");
     let entry_lazy_js = entry_lazy_out
         .file("aot/entry.client.mjs")
         .expect("entry lazy module");
@@ -1202,8 +1283,11 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         ..BuildOptions::default()
     })
     .expect("multi-slot build");
-    let multi_out =
-        emit_js_client(&multi_built.protocol, &JsClientOptions::default()).expect("multi emit");
+    let multi_out = emit_js_client(
+        &unstripped_protocol(&multi_built),
+        &JsClientOptions::default(),
+    )
+    .expect("multi emit");
     let multi_routes = multi_out
         .file("aot/routes.client.mjs")
         .expect("multi routes.client.mjs");
@@ -1324,7 +1408,8 @@ fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_laz
         ..BuildOptions::default()
     })
     .expect("build");
-    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).expect("emit");
+    let out =
+        emit_js_client(&unstripped_protocol(&built), &JsClientOptions::default()).expect("emit");
 
     let home = out
         .file("aot/components/home-view.client.mjs")

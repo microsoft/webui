@@ -87,8 +87,8 @@ pub(crate) struct AnalyzedComponent {
     pub(crate) uses_shadow_dom: bool,
     pub(crate) inert_ssr_only: bool,
     pub(crate) has_template_payload: bool,
-    pub(crate) ssr_template_json: String,
-    pub(crate) full_template_json: String,
+    pub(crate) has_client_template: bool,
+    pub(crate) is_template_host: bool,
     pub(crate) legacy_template: String,
     pub(crate) css_href: String,
     pub(crate) css: String,
@@ -591,8 +591,8 @@ fn build_components(
             uses_shadow_dom,
             inert_ssr_only,
             has_template_payload,
-            ssr_template_json,
-            full_template_json,
+            has_client_template,
+            is_template_host,
             legacy_template,
             css_href,
             css,
@@ -601,26 +601,20 @@ fn build_components(
             navigation_mode,
             navigation_keys,
         ) = if let Some(comp) = protocol.components.get(name) {
-            let ssr_json = if comp.template_json.is_empty() || comp.inert_ssr_only {
-                String::new()
-            } else if comp.ssr_only_html {
-                codegen::elide_and_escape_template_json(&comp.template_json)
-            } else {
-                codegen::escape_script_safe_json(&comp.template_json)
-            };
             let nav_mode = match comp.navigation_mode {
                 Some(m) => clamp_nav_mode(m),
                 None if !comp.navigation_keys.is_empty() => StaticNavigationMode::Keys,
                 None => StaticNavigationMode::Absent,
             };
+            let has_webui = comp.has_webui_template();
             (
                 false,
                 false,
                 comp.uses_shadow_dom,
                 comp.inert_ssr_only,
-                !comp.template_json.is_empty() || !comp.template.is_empty(),
-                ssr_json,
-                comp.template_json.clone(),
+                has_webui || !comp.template.is_empty(),
+                has_webui,
+                comp.is_static_template_host(),
                 comp.template.clone(),
                 comp.css_href.clone(),
                 comp.css.clone(),
@@ -631,11 +625,6 @@ fn build_components(
             )
         } else if let Some(frag) = protocol.client_fragments.get(name) {
             let owner = protocol.components.get(&frag.owner);
-            let ssr_json = if frag.template_json.is_empty() {
-                String::new()
-            } else {
-                codegen::escape_script_safe_json(&frag.template_json)
-            };
             let (hyd_mode, hyd_keys) = match owner {
                 Some(c) => (clamp_proj_mode(c.hydration_mode), c.hydration_keys.clone()),
                 None => (StaticProjectionMode::All, Vec::new()),
@@ -648,9 +637,9 @@ fn build_components(
                 frag.entry,
                 false,
                 false,
-                !frag.template_json.is_empty(),
-                ssr_json,
-                frag.template_json.clone(),
+                true,
+                true,
+                false,
                 String::new(),
                 String::new(),
                 String::new(),
@@ -666,8 +655,8 @@ fn build_components(
                 false,
                 false,
                 false,
-                String::new(),
-                String::new(),
+                false,
+                false,
                 String::new(),
                 String::new(),
                 String::new(),
@@ -712,8 +701,8 @@ fn build_components(
             uses_shadow_dom,
             inert_ssr_only,
             has_template_payload,
-            ssr_template_json,
-            full_template_json,
+            has_client_template,
+            is_template_host,
             legacy_template,
             css_href,
             css,
