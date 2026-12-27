@@ -11,10 +11,12 @@
  */
 
 import {
+  adoptPreparedSheets,
   COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_EAGER,
   supportsConstructableStylesheets,
 } from './sheet-adopt.js';
+import { adoptClosure, commitFreshShadow } from './shadow-adopt.js';
 import {
   existingCatalogFor,
   fail,
@@ -141,7 +143,19 @@ export function appendStyleResource(
 
 /** Install only the inline `<style>` component stylesheet engine. */
 export function installInlineStylesRuntime(): void {
-  const runtime = enableInlineStyleEngine([appendStyleResource, promoteInlineStyle]);
+  const runtime = enableInlineStyleEngine([
+    appendStyleResource,
+    (rootId, target, flags, catalog, id) => {
+      const r = catalog.resources.get(id);
+      if (r?.kind !== 'style') return false;
+      const sheet = promoteInlineStyle(catalog, id, r, target.ownerDocument, flags);
+      if (!sheet || !adoptPreparedSheets(target, [sheet], flags)) appendStyleResource(target, catalog, id, r);
+      return commitFreshShadow(rootId, target, id, r);
+    },
+    (target, catalog, closure, state, flags) =>
+      adoptClosure(target, catalog, closure, state, flags, (id, r, owner) =>
+        r.kind === 'style' ? promoteInlineStyle(catalog, id, r, owner, flags) : undefined),
+  ]);
   runtime.cb = captureInlineStylesBeforeRemove;
   if (typeof window < 'u' && typeof window.addEventListener === 'function') {
     window.__webuiCaptureStyles = captureInlineStylesBeforeRemove;

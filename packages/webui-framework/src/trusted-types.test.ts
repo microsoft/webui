@@ -5,9 +5,11 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import {
   registerTrustedTemplateBlock,
+  resolveCspNonce,
   setImportMapContent,
   setImportMapJson,
   setTemplateContent,
+  setTrustedTypesPolicy,
 } from './trusted-types-policy.js';
 import { cloneTemplateContent, createTemplateContainer, getTemplateFragment } from './template-content.js';
 import { getTemplateSSRLayout } from './template-layout.js';
@@ -345,4 +347,135 @@ test('template HTML and CSS import maps retain the string path without browser s
   setImportMapContent(script, 'component-css', 'p{color:red}', window);
   assert.equal(script.textContent, '{"imports":{"component-css":"data:text/css,p%7Bcolor%3Ared%7D"}}');
   assert.equal(f.creations, 0);
+});
+
+test('setTrustedTypesPolicy supports custom policy names and restores default webui policy', () => {
+  const created: string[] = [];
+  let rules: Rules | undefined;
+  const parsed: Trusted[] = [];
+  const fakeWindow = {
+    trustedTypes: {
+      createPolicy(name: string, supplied: Rules) {
+        created.push(name);
+        if (name === 'denied-policy') throw new TypeError('CSP denied');
+        rules = supplied;
+        return {
+          createHTML: (input: string, cap: object) => new Trusted(supplied.createHTML(input, cap), 'html'),
+          createScript: (input: string, cap: object) => new Trusted(supplied.createScript(input, cap), 'script'),
+        };
+      },
+    },
+  };
+  Object.defineProperty(globalThis, 'window', { value: fakeWindow, configurable: true });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: () => ({
+        set innerHTML(v: Trusted) { parsed.push(v); },
+      }),
+    },
+  });
+
+  try {
+    setTrustedTypesPolicy('host-custom-policy');
+    const meta = { h: '<p>Custom policy</p>' };
+    registerTrustedTemplateBlock(meta);
+    setTemplateContent(document.createElement('template'), meta);
+    assert.deepEqual(created, ['host-custom-policy']);
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].value, '<p>Custom policy</p>');
+    assert.throws(() => rules!.createHTML('<img>', {}), /Only the compiled-template runtime/);
+
+    setTrustedTypesPolicy('denied-policy');
+    assert.throws(
+      () => setTemplateContent(document.createElement('template'), meta),
+      /Allow "denied-policy" in CSP/,
+    );
+
+    assert.throws(() => setTrustedTypesPolicy(''), /non-empty name/);
+    assert.throws(() => setTrustedTypesPolicy({} as unknown as { createHTML: (s: string) => unknown }), /createHTML/);
+
+    // Resetting to undefined restores default 'webui' policy creation.
+    setTrustedTypesPolicy(undefined);
+    setTemplateContent(document.createElement('template'), meta);
+    assert.equal(created.at(-1), 'webui');
+  } finally {
+    setTrustedTypesPolicy(undefined);
+  }
+});
+
+test('setTrustedTypesPolicy supports a pre-created host policy object without leaking internal tokens', () => {
+  const f = fixture();
+  const htmlCalls: unknown[][] = [];
+  const scriptCalls: unknown[][] = [];
+  const hostPolicy = {
+    createHTML(...args: unknown[]) {
+      htmlCalls.push(args);
+      return new Trusted(String(args[0]), 'html');
+    },
+    createScript(...args: unknown[]) {
+      scriptCalls.push(args);
+      return new Trusted(String(args[0]), 'script');
+    },
+  };
+
+  try {
+    setTrustedTypesPolicy(hostPolicy);
+    const meta = { h: '<div>Injected</div>' };
+    registerTrustedTemplateBlock(meta);
+    setTemplateContent(document.createElement('template'), meta);
+    assert.equal(f.creations, 0, 'pre-created policy never invokes trustedTypes.createPolicy');
+    assert.deepEqual(htmlCalls, [['<div>Injected</div>']]);
+    assert.deepEqual(f.parsed.map(String), ['<div>Injected</div>']);
+
+    // Unregistered / modified HTML is still rejected before calling hostPolicy.
+    const modified = { h: '<span>Safe</span>' };
+    registerTrustedTemplateBlock(modified);
+    modified.h = '<span>Tampered</span>';
+    assert.throws(() => setTemplateContent(document.createElement('template'), modified), /Unregistered or modified/);
+    assert.equal(htmlCalls.length, 1);
+
+    const script = document.createElement('script');
+    script.type = 'importmap';
+    setImportMapJson(script, '{"imports":{"x":"data:text/css,a{}"}}', window);
+    assert.deepEqual(scriptCalls, [['{"imports":{"x":"data:text/css,a{}"}}']]);
+
+    // A host policy without createScript fails explicitly on importmap sinks.
+    setTrustedTypesPolicy({ createHTML: (s: string) => new Trusted(s, 'html') });
+    assert.throws(
+      () => setImportMapJson(script, '{"imports":{"y":"data:text/css,b{}"}}', window),
+      /must implement createScript/,
+    );
+  } finally {
+    setTrustedTypesPolicy(undefined);
+  }
+});
+
+test('resolveCspNonce checks window.__webui.nonce first and falls back to meta[name="webui-nonce"]', () => {
+  const withGlobal = {
+    defaultView: { __webui: { nonce: 'global-nonce' } },
+    querySelector: () => ({ content: 'meta-nonce' }),
+  } as unknown as Document;
+  assert.equal(resolveCspNonce(withGlobal), 'global-nonce');
+
+  const withMetaContent = {
+    defaultView: { __webui: {} },
+    querySelector: (sel: string) => sel === 'meta[name="webui-nonce"]' ? { content: 'meta-content-nonce' } : null,
+  } as unknown as Document;
+  assert.equal(resolveCspNonce(withMetaContent), 'meta-content-nonce');
+
+  const withMetaAttr = {
+    defaultView: null,
+    querySelector: (sel: string) => sel === 'meta[name="webui-nonce"]'
+      ? { content: '', getAttribute: (name: string) => name === 'content' ? 'meta-attr-nonce' : null }
+      : null,
+  } as unknown as Document;
+  assert.equal(resolveCspNonce(withMetaAttr), 'meta-attr-nonce');
+
+  const empty = {
+    defaultView: null,
+    querySelector: () => null,
+  } as unknown as Document;
+  assert.equal(resolveCspNonce(empty), '');
+  assert.equal(resolveCspNonce(null), '');
 });

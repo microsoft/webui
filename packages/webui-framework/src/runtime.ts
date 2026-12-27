@@ -24,6 +24,11 @@ import {
 import type { ComponentStyles } from './element/style-catalog.js';
 import { installHydrationLifecycle } from './lifecycle.js';
 import { runHydrationBatch } from './hydration-batch.js';
+export {
+  resolveCspNonce,
+  setTrustedTypesPolicy,
+  type WebUITrustedTypesPolicy,
+} from './trusted-types-policy.js';
 
 declare const __WEBUI_DEV__: boolean;
 declare const __WEBUI_FEATURES__: number | undefined;

@@ -792,7 +792,7 @@ function createStylesheetPreload(
   descriptor?: TemplateStylesheetDescriptor,
   priority?: RequestPriority,
 ): HTMLLinkElement {
-  const preload = document.createElement('link');
+  const preload = createNonced(document, 'link');
   preload.rel = 'preload';
   preload.as = 'style';
   preload.href = href;

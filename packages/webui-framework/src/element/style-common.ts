@@ -229,7 +229,7 @@ export function readNonce(owner: Document): string {
     '';
 }
 
-export function createNonced<K extends 'style' | 'script'>(
+export function createNonced<K extends 'style' | 'script' | 'link'>(
   owner: Document,
   tag: K,
 ): HTMLElementTagNameMap[K] {
@@ -273,6 +273,24 @@ export function markResourceInstalled(
     state.i = addCompactId(state.i, m);
     if (index) index.set(m, element as HTMLLinkElement);
   }
+}
+
+export function evictLinkResource(
+  link: HTMLLinkElement,
+  state: TargetStyleState,
+  catalog: DocumentCatalog,
+): void {
+  link.remove();
+  state.m = state.c = undefined;
+  const id = link.getAttribute('data-webui-resource')!;
+  const byId = state.dl?.byId;
+  const drop = (k: string): void => {
+    if (byId?.get(k) === link) byId.delete(k);
+    if (typeof state.i === 'string') state.i = undefined;
+    else state.i?.delete(k);
+  };
+  drop(id);
+  catalog.resources.get(id)?.members?.forEach(drop);
 }
 
 export function scanSsrMarkerElements(
@@ -399,7 +417,7 @@ export function appendLinkResource(
   before: Element | null,
   staged = false,
 ): HTMLLinkElement {
-  const link = owner.createElement('link');
+  const link = createNonced(owner, 'link');
   link.rel = 'stylesheet';
   link.href = href;
   if (staged) link.media = 'not all';

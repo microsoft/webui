@@ -29,3 +29,8 @@ export { flush } from './render-scheduler.js';
 export { getSSRState, getTemplate, registerTemplateData, retainSSRState } from './template-registry.js';
 export type { TemplateMeta } from './template-types.js';
 export { hydrationStart, hydrationEnd } from './lifecycle.js';
+export {
+  resolveCspNonce,
+  setTrustedTypesPolicy,
+  type WebUITrustedTypesPolicy,
+} from './trusted-types-policy.js';

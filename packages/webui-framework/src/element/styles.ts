@@ -10,14 +10,12 @@
  */
 
 import {
-  adoptPreparedSheets,
   COMPONENT_LAZY_OWNER,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
   COMPONENT_LINKS_NO_SHARE,
   COMPONENT_ROOT_FRESH,
   listenLink,
-  performanceNow,
 } from './sheet-adopt.js';
 import type {
   installComponentLinkStyles,
@@ -36,6 +34,7 @@ import { installedStyleCaps, noteStyleCap } from './style-catalog-contract.js';
 import {
   claimSsrComponentStyles,
   directResourceMarkers,
+  evictLinkResource,
   hasCompactId,
   installOrderedElements,
   isDocument,
@@ -85,20 +84,42 @@ export { documentLinks, enableLazyComponentStyles } from './style-common.js';
 
 /** Internal compact tuple handlers so bundlers mangle all references without string keys. */
 export type ShadowLinkOps = readonly [
-  tryAppendNative: (
+  tryFresh: (
+    rootId: string,
     target: ShadowRoot,
+    host: HTMLElement,
+    flags: number,
+    catalog: DocumentCatalog,
     id: string,
-    resource: { href: string; base?: string },
-  ) => HTMLLinkElement | null | false,
-  promotedSheet: (
-    owner: Document,
-    resource: { href: string; base?: string },
-  ) => CSSStyleSheet | undefined,
+  ) => boolean,
+  adoptClosure: (
+    target: ShadowRoot,
+    catalog: DocumentCatalog,
+    closure: readonly string[],
+    state: TargetStyleState,
+    flags: number,
+  ) => boolean,
   install: typeof installComponentLinkStyles,
+  onGuard: (hook?: StyleGuardHook) => void,
+  cancelMount: (root: ShadowRoot | null, host?: HTMLElement) => boolean,
+  now: () => number,
 ];
 export type InlineStyleOps = readonly [
   append: typeof appendStyleResource,
-  promote: typeof promoteInlineStyle,
+  tryFresh: (
+    rootId: string,
+    target: ShadowRoot,
+    flags: number,
+    catalog: DocumentCatalog,
+    id: string,
+  ) => boolean,
+  adoptClosure: (
+    target: ShadowRoot,
+    catalog: DocumentCatalog,
+    closure: readonly string[],
+    state: TargetStyleState,
+    flags: number,
+  ) => boolean,
 ];
 export type ModuleStyleOps = readonly [
   install: typeof installModuleClosure,
@@ -112,6 +133,9 @@ export type ModuleStyleOps = readonly [
   ) => Element | undefined,
 ];
 
+/** `state`: 0 = started, 1 = ended (other guards remain), 2 = ended (last guard). */
+export type StyleGuardHook = (host: HTMLElement, state: number, error?: Error) => void;
+
 let opLink: ReturnType<typeof enableLinkCommon> | undefined;
 let opShadow: ShadowLinkOps | undefined;
 let opStyle: InlineStyleOps | undefined;
@@ -121,17 +145,57 @@ let prepareLinkStyles: ((
   styles: ComponentStyles,
   resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
 ) => Promise<void> | undefined) | undefined;
+let onStyleGuard: StyleGuardHook | undefined;
+
+const lightGuards = new WeakMap<HTMLElement, Promise<unknown>>();
+
+/** Wire Light-DOM link load notifications into render completion (`STYLE_WORK`). */
+export function setStyleGuardHook(hook?: StyleGuardHook): void {
+  onStyleGuard = hook;
+}
+
+function awaitClosureLinks(
+  closure: readonly string[],
+  target: StyleTarget,
+  state: TargetStyleState,
+  catalog: DocumentCatalog,
+): Promise<void> | undefined {
+  const markers = directResourceMarkers(target, state, catalog);
+  if (!markers) return undefined;
+  let waits: Promise<void>[] | undefined;
+  for (const id of closure) {
+    const link = (markers.get(id) ?? state.dl?.byId.get(id)) as HTMLLinkElement | undefined;
+    if (!link?.rel || link.disabled || link.sheet) continue;
+    (waits ??= []).push(new Promise<void>((resolve, reject) => {
+      const settled: EventListener = event => {
+        listenLink(link, settled, true);
+        if (event.type === 'load') return resolve();
+        evictLinkResource(link, state, catalog);
+        reject(new Error(
+          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? `[WebUI] Stylesheet failed to load: ${link.href}`
+            : link.href,
+        ));
+      };
+      listenLink(link, settled);
+    }));
+  }
+  return waits && Promise.all(waits).then(() => {});
+}
 
 const sharedStyleRuntime: ComponentStyleRuntime = {
-  install: (tag, target, host, freshShadow, meta) => installMountedComponentStyles(
+  install: (tag, target, host, freshShadow, meta) => installStyles(
     tag,
     target,
     host,
     (meta.lp ? COMPONENT_LAZY_OWNER : 0)
       | (freshShadow ? COMPONENT_ROOT_FRESH : 0)
       | ((opShadow || opStyle) && (!freshShadow || checkAuthorStyles?.(meta)) ? COMPONENT_LINKS_EAGER : 0),
+    true,
   ),
-  lz: installLazyComponentStyles,
+  lz: (rootId, target, host) => installStyles(rootId, target, host, 0, false, true),
+  og: hook => { onStyleGuard = hook; opShadow?.[3](hook); },
+  cm: (root, host) => (lightGuards.delete(host!), opShadow?.[4](root, host) ?? false),
 };
 
 function registerStyleBridge(
@@ -206,59 +270,6 @@ function appendResource(
         : undefined;
 }
 
-function finalizeLazyStyles(
-  rootId: string,
-  target: StyleTarget,
-  catalog: DocumentCatalog,
-  closure: readonly string[],
-  state: TargetStyleState,
-  host: HTMLElement,
-  linkElements: HTMLLinkElement[] | undefined,
-  lazyFlags: number,
-  ready?: Promise<void>,
-): Promise<void> | undefined {
-  let markers: Map<string, Element> | undefined;
-  let links: HTMLLinkElement[] | undefined;
-  for (const id of closure) {
-    if (catalog.resources.get(id)?.kind !== 'link') continue;
-    const link = (markers ??= directResourceMarkers(target, state, catalog))
-      ?.get(id) as HTMLLinkElement | undefined;
-    if (link && !link.disabled && !link.sheet) (links ??= []).push(link);
-  }
-  const done = (): void => {
-    if (!isDocument(target) && linkElements?.length) {
-      opShadow?.[2](host, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND | lazyFlags);
-    }
-    if (!ready) markClosureComplete(state, rootId);
-  };
-  const p = links
-    ? Promise.all(links.map(link => new Promise<void>((resolve, reject) => {
-      const settled: EventListener = event => {
-        listenLink(link, settled, true);
-        if (event.type === 'load') return resolve();
-        link.remove();
-        const index = state.dl?.byId;
-        if (index) for (const [key, element] of index) if (element === link) index.delete(key);
-        state.m = state.c = undefined;
-        const id = link.getAttribute('data-webui-resource')!;
-        const installed = state.i;
-        if (typeof installed === 'string') state.i = undefined;
-        else if (installed) {
-          installed.delete(id);
-          catalog.resources.get(id)?.members?.forEach(m => installed.delete(m));
-        }
-        reject(new Error(
-          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-            ? `[WebUI] Stylesheet failed to load: ${link.href}`
-            : link.href,
-        ));
-      };
-      listenLink(link, settled);
-    }))).then(done)
-    : (done(), undefined);
-  return ready ? Promise.all([ready, p]).then(() => { markClosureComplete(state, rootId); }) : p;
-}
-
 /** Install one root's ordered style closure into a Document or ShadowRoot. */
 export function installComponentStyles(
   rootId: string,
@@ -292,67 +303,6 @@ export function installLazyComponentStyles(
 
 const multi = (n: number): boolean => (n & (n - 1)) !== 0;
 
-function adoptPromotedClosure(
-  target: ShadowRoot,
-  catalog: DocumentCatalog,
-  closure: readonly string[],
-  state: TargetStyleState,
-  flags: number,
-): boolean {
-  const owner = target.ownerDocument;
-  let ids: string[] | undefined;
-  let sheets: CSSStyleSheet[] | undefined;
-  let covered: Set<string> | undefined;
-  for (const id of closure) {
-    if (hasCompactId(state.i, id) || covered?.has(id)) continue;
-    const r = catalog.resources.get(id);
-    if (!r || r.kind === 'module') continue;
-    const sheet = r.kind === 'link'
-      ? opShadow?.[1](owner, r)
-      : opStyle?.[1](catalog, id, r, owner, flags);
-    if (!sheet) return false;
-    (sheets ??= []).push(sheet);
-    (ids ??= []).push(id);
-    r.members?.forEach(m => (covered ??= new Set()).add(m));
-  }
-  if (!ids || !adoptPreparedSheets(target, sheets!, flags)) return false;
-  for (const id of ids) markResourceInstalled(state, id, catalog.resources.get(id));
-  return true;
-}
-
-function tryInstallFreshStyle(
-  rootId: string,
-  target: ShadowRoot,
-  host: HTMLElement,
-  flags: number,
-  catalog: DocumentCatalog,
-  id: string,
-): boolean {
-  const r = catalog.resources.get(id);
-  if (!r) return false;
-  let unsettled: HTMLLinkElement | undefined;
-  if (opStyle && r.kind === 'style') {
-    const sheet = opStyle[1](catalog, id, r, target.ownerDocument, flags);
-    if (!sheet || !adoptPreparedSheets(target, [sheet], flags)) opStyle[0](target, catalog, id, r);
-  } else if (opShadow && r.kind === 'link' && !r.members) {
-    const link = opShadow[0](target, id, r);
-    if (link === false) return false;
-    if (link) unsettled = link;
-  } else {
-    return false;
-  }
-  if (rootId === id && !r.members && !unsettled) {
-    targetStates.set(target, rootId);
-  } else {
-    const state: TargetStyleState = {};
-    markResourceInstalled(state, id, r);
-    targetStates.set(target, state);
-    if (unsettled) opShadow?.[2](host, target, [unsettled], flags);
-    markClosureComplete(state, rootId);
-  }
-  return true;
-}
-
 function installStyles(
   rootId: string,
   target: StyleTarget,
@@ -366,6 +316,7 @@ function installStyles(
   const isShadow = !isDocument(target);
   const mixedEngines = installedStyleCaps > 3 && multi(installedStyleCaps);
   if (
+    (opStyle || opShadow) &&
     mounting &&
     host &&
     (flags & COMPONENT_ROOT_FRESH) !== 0 &&
@@ -375,7 +326,8 @@ function installStyles(
     host.parentElement?.localName !== 'webui-route' &&
     !targetStates.has(target) &&
     !(mixedEngines && (flags & COMPONENT_LAZY_OWNER)) &&
-    tryInstallFreshStyle(rootId, target, host, flags, catalog, closure[0])
+    (opStyle?.[1](rootId, target, flags, catalog, closure[0]) ||
+      opShadow?.[0](rootId, target, host, flags, catalog, closure[0]))
   ) {
     return undefined;
   }
@@ -451,10 +403,12 @@ function installStyles(
       isShadowMount &&
       !domOnly &&
       markers === undefined &&
-      adoptPromotedClosure(target, catalog, closure, state, flags);
+      ((cMask & 1)
+        ? opShadow?.[1](target, catalog, closure, state, flags)
+        : opStyle?.[2](target, catalog, closure, state, flags));
     if (!adopted) {
       linkElements = [];
-      const linkStartedAt = isShadowMount && opShadow ? performanceNow() : 0;
+      const linkStartedAt = isShadowMount && opShadow ? opShadow[5]() : 0;
       installOrderedElements(
         target,
         catalog,
@@ -475,10 +429,31 @@ function installStyles(
     ? opMod[0](target, catalog, closure, lazy ? undefined : rootId, state)
     : undefined;
   if (lazy) {
-    return finalizeLazyStyles(
-      rootId, target, catalog, closure, state, host!, linkElements, noShare, ready,
-    );
+    const done = (): void => {
+      if (isShadow && linkElements?.length) {
+        opShadow?.[2](host!, target, linkElements, COMPONENT_LINKS_EAGER | COMPONENT_LINKS_APPEND | noShare);
+      }
+      if (!ready) markClosureComplete(state, rootId);
+    };
+    const p = awaitClosureLinks(closure, target, state, catalog)?.then(done) ?? (done(), undefined);
+    return ready ? Promise.all([ready, p]).then(() => { markClosureComplete(state, rootId); }) : p;
   }
-  if (!ready) markClosureComplete(state, rootId);
+  const pending = !isShadow && host && onStyleGuard && (cMask & 1)
+    ? awaitClosureLinks(closure, target, state, catalog)
+    : undefined;
+  if (pending) {
+    if (!lightGuards.get(host!)) onStyleGuard!(host!, 0);
+    lightGuards.set(host!, pending);
+    const stop = (e?: Error | void) => {
+      if (!e && !ready) markClosureComplete(state, rootId);
+      if (lightGuards.get(host!) === pending) {
+        lightGuards.delete(host!);
+        onStyleGuard?.(host!, 2, e as Error | undefined);
+      }
+    };
+    pending.then(stop, stop);
+  } else if (!ready) {
+    markClosureComplete(state, rootId);
+  }
   return ready;
 }

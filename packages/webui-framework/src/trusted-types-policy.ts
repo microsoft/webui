@@ -23,6 +23,18 @@ interface BrowserTrustedTypes {
 
 interface BrowserWindow extends Window {
   readonly trustedTypes?: BrowserTrustedTypes;
+  readonly __webui?: { nonce?: string };
+}
+
+/**
+ * Host-supplied Trusted Types policy accepted by {@link setTrustedTypesPolicy}.
+ *
+ * WebUI still enforces immutable compiler-template registration and
+ * `script.type === 'importmap'` validation before invoking the policy.
+ */
+export interface WebUITrustedTypesPolicy {
+  createHTML(input: string, ...args: unknown[]): unknown;
+  createScript?(input: string, ...args: unknown[]): unknown;
 }
 
 declare const __WEBUI_DEV__: boolean;
@@ -30,6 +42,74 @@ declare const __WEBUI_DEV__: boolean;
 const compilerCapability = {};
 let documentPolicies: WeakMap<Window, BrowserPolicy> | undefined;
 let templateHTML: WeakMap<TemplateBlockMeta, string> | undefined;
+let customPolicy: BrowserPolicy | undefined;
+let policyName = 'webui';
+
+/**
+ * Configure the Trusted Types policy name or inject a pre-created policy object.
+ *
+ * Pass a non-empty policy name string to have WebUI lazily call
+ * `trustedTypes.createPolicy(name, ...)`, a pre-created policy object implementing
+ * `createHTML()` (and `createScript()` for CSS Module import maps), or `undefined`
+ * to restore the default `'webui'` policy behavior.
+ */
+export function setTrustedTypesPolicy(
+  policyOrName: string | WebUITrustedTypesPolicy | undefined,
+): void {
+  if (policyOrName === undefined) {
+    customPolicy = documentPolicies = undefined;
+    policyName = 'webui';
+    return;
+  }
+  if (typeof policyOrName === 'string' && policyOrName) {
+    customPolicy = undefined;
+    if (policyName !== policyOrName) {
+      policyName = policyOrName;
+      documentPolicies = undefined;
+    }
+    return;
+  }
+  if (typeof policyOrName === 'object' && policyOrName !== null && typeof policyOrName.createHTML === 'function') {
+    const hostPolicy = policyOrName;
+    customPolicy = {
+      createHTML: (input, token) => hostPolicy.createHTML(authorize(input, token)) as TrustedValue,
+      createScript(input, token) {
+        authorize(input, token);
+        if (typeof hostPolicy.createScript !== 'function') {
+          throw new Error(
+            typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+              ? '[WebUI] Configured Trusted Types policy must implement createScript() for CSS Module import maps.'
+              : '[WebUI] Missing createScript.',
+          );
+        }
+        return hostPolicy.createScript(input) as TrustedValue;
+      },
+    };
+    policyName = 'webui';
+    documentPolicies = undefined;
+    return;
+  }
+  throw new TypeError(
+    typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? '[WebUI] Trusted Types policy must be a non-empty name or an object with createHTML().'
+      : '[WebUI] Invalid.',
+  );
+}
+
+/**
+ * Resolve the document's CSP nonce from `window.__webui.nonce` or a
+ * `<meta name="webui-nonce" content="...">` fallback.
+ */
+export function resolveCspNonce(
+  owner: Document | null | undefined = typeof document < 'u' ? document : undefined,
+): string {
+  if (!owner) return '';
+  const view = (owner.defaultView ?? (owner === globalThis.document ? globalThis.window : undefined)) as BrowserWindow | undefined;
+  const n = view?.__webui?.nonce;
+  if (n) return n;
+  const m = owner.querySelector?.<HTMLMetaElement>('meta[name="webui-nonce"]');
+  return m?.content || m?.getAttribute?.('content') || '';
+}
 
 function authorize(input: string, token: object): string {
   if (token !== compilerCapability) {
@@ -44,20 +124,21 @@ function authorize(input: string, token: object): string {
 
 function getDocumentPolicy(view: BrowserWindow | null): BrowserPolicy | undefined {
   if (!view?.trustedTypes) return undefined;
+  if (customPolicy) return customPolicy;
   const existing = documentPolicies?.get(view);
   if (existing) return existing;
 
   let policy: BrowserPolicy;
   try {
-    policy = view.trustedTypes.createPolicy('webui', {
+    policy = view.trustedTypes.createPolicy(policyName, {
       createHTML: authorize,
       createScript: authorize,
     });
   } catch (cause) {
     throw new Error(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-        ? '[WebUI] Could not create Trusted Types policy "webui". Allow "webui" in CSP and share one framework module.'
-        : '[WebUI] Policy "webui" CSP/module error.',
+        ? `[WebUI] Could not create Trusted Types policy "${policyName}". Allow "${policyName}" in CSP and share one framework module.`
+        : '[WebUI] Policy CSP/module error.',
       { cause },
     );
   }
