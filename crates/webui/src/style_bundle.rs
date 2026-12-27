@@ -327,6 +327,7 @@ fn validate_single_tree_layered_scope(
 }
 
 struct TreeWalkState<'a> {
+    entry: &'a str,
     trees: BTreeMap<&'a str, Vec<&'a str>>,
     assigned: HashSet<&'a str>,
     work: Vec<(&'a str, &'a str)>,
@@ -351,6 +352,7 @@ fn collect_css_tree_closures<'a>(
     }
 
     let mut state = TreeWalkState {
+        entry,
         trees: BTreeMap::new(),
         assigned: owners.iter().copied().collect(),
         work: Vec::new(),
@@ -387,6 +389,7 @@ fn collect_tree_descendant_closures<'a>(
     owner: &'a str,
     state: &mut TreeWalkState<'a>,
 ) {
+    let owner_targets_document = owner == state.entry && !protocol.component_uses_shadow_dom(owner);
     state.work.clear();
     state.work.push((owner, owner));
     let mut visited: HashSet<(&'a str, &'a str)> = HashSet::new();
@@ -421,7 +424,12 @@ fn collect_tree_descendant_closures<'a>(
                     state.work.push((tree, attr.template.as_str()));
                 }
                 Some(web_ui_fragment::Fragment::Route(route)) => {
-                    enqueue_route_tree_closures(protocol, tree, route, state);
+                    enqueue_route_tree_closures(
+                        protocol,
+                        (tree, owner_targets_document && tree == state.entry),
+                        route,
+                        state,
+                    );
                 }
                 _ => {}
             }
@@ -431,16 +439,21 @@ fn collect_tree_descendant_closures<'a>(
 
 fn enqueue_route_tree_closures<'a>(
     protocol: &'a WebUIProtocol,
-    initial_tree: &'a str,
+    initial: (&'a str, bool),
     root_route: &'a webui_protocol::WebUIFragmentRoute,
     state: &mut TreeWalkState<'a>,
 ) {
-    let mut routes = vec![(initial_tree, root_route)];
-    while let Some((tree, route)) = routes.pop() {
-        for candidate in [
-            route.fragment_id.as_str(),
-            route.pending_component.as_str(),
-            route.error_component.as_str(),
+    let mut routes = vec![(initial.0, initial.1, root_route)];
+    while let Some((tree, parent_targets_document, route)) = routes.pop() {
+        if !route.content_fragment_id.is_empty() {
+            state.work.push((tree, route.content_fragment_id.as_str()));
+        }
+        let route_targets_document = parent_targets_document
+            && !protocol.component_uses_shadow_dom(route.fragment_id.as_str());
+        for (is_body, candidate) in [
+            (true, route.fragment_id.as_str()),
+            (false, route.pending_component.as_str()),
+            (false, route.error_component.as_str()),
         ] {
             if candidate.is_empty()
                 || !protocol.style_closures.contains_key(candidate)
@@ -449,6 +462,14 @@ fn enqueue_route_tree_closures<'a>(
                 continue;
             }
             state.trees.entry(tree).or_default().push(candidate);
+            if is_body && route_targets_document && tree != state.entry {
+                // `webui-handler`'s `collect_chain_from_children` keeps
+                // `targets_document` true across Light -> Light nested routes
+                // even when the parent renders `<outlet>` inside a Shadow child,
+                // so SSR `emit_active_route_styles` also emits this route's
+                // stylesheet into the Document `<head>`.
+                state.trees.entry(state.entry).or_default().push(candidate);
+            }
             state.assigned.insert(candidate);
             state.work.push((tree, candidate));
         }
@@ -459,7 +480,7 @@ fn enqueue_route_tree_closures<'a>(
                 find_outlet_tree(protocol, route.fragment_id.as_str(), tree)
             };
             for child in &route.children {
-                routes.push((child_tree, child));
+                routes.push((child_tree, route_targets_document, child));
             }
         }
     }

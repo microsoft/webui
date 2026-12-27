@@ -4964,6 +4964,99 @@ mod tests {
     }
 
     #[test]
+    fn lower_cascade_layers_rejects_nested_light_route_through_shadow_outlet_child() {
+        // Entry has unlayered `entry-bar`. An unstyled Light layout route
+        // renders `<outlet>` inside an unstyled Shadow child, and the nested
+        // Light route has lowered `@layer` rules. Because SSR
+        // `emit_active_route_styles` emits the nested Light route into Document
+        // `<head>` after `entry-bar`, the build must reject this setup.
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                concat!(
+                    "<html><head></head><body>",
+                    "<entry-bar></entry-bar>",
+                    r#"<route path="/app" component="light-layout">"#,
+                    r#"<route path="/child" component="nested-page"></route>"#,
+                    r#"</route>"#,
+                    "</body></html>",
+                ),
+            ),
+            ("entry-bar.html", "<header>bar</header>"),
+            ("entry-bar.css", "* { box-sizing: border-box; }"),
+            ("light-layout.html", "<shadow-frame></shadow-frame>"),
+            (
+                "shadow-frame.html",
+                "<template shadowrootmode=\"open\"><outlet></outlet></template>",
+            ),
+            ("nested-page.html", "<section>child</section>"),
+            (
+                "nested-page.css",
+                "@layer reset { * { box-sizing: content-box; } }",
+            ),
+        ]);
+
+        let mut opts = light_options(app.path());
+        opts.css = CssStrategy::Link;
+        opts.lower_cascade_layers = vec!["reset".to_string()];
+        let err = build(opts).expect_err(
+            "nested Light route emitting into Document head after unlayered entry must fail",
+        );
+        assert!(
+            err.to_string().contains("Document Light-DOM CSS tree")
+                && err.to_string().contains("nested-page")
+                && err.to_string().contains("entry-bar"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn lower_cascade_layers_rejects_layered_lazy_in_route_boundary_content_inside_shadow() {
+        // Shadow component has unlayered owner CSS `[shadow-host]` and a
+        // `<route>` whose `<boundary>` content (`route.content_fragment_id`)
+        // contains `<if lazy>` with lowered `@layer` rules. That lazy body
+        // installs into `ShadowRoot <shadow-host>` after `shadow-host`, so
+        // the build must reject it.
+        let app = create_app_dir(&[
+            (
+                "index.html",
+                "<html><head></head><body><shadow-host></shadow-host></body></html>",
+            ),
+            (
+                "shadow-host.html",
+                concat!(
+                    r#"<template shadowrootmode="open">"#,
+                    r#"<route path="/" component="route-body">"#,
+                    r#"<boundary name="route-slot"><if condition="open" lazy><lazy-layered></lazy-layered></if></boundary>"#,
+                    r#"</route>"#,
+                    r#"</template>"#,
+                ),
+            ),
+            ("shadow-host.css", "* { box-sizing: border-box; }"),
+            ("route-body.html", "<div>body</div>"),
+            ("lazy-layered.html", "<span>lazy</span>"),
+            (
+                "lazy-layered.css",
+                "@layer reset { * { box-sizing: content-box; } }",
+            ),
+        ]);
+
+        let mut opts = light_options(app.path());
+        opts.plugin = Some(Plugin::WebUI);
+        opts.css = CssStrategy::Link;
+        opts.lower_cascade_layers = vec!["reset".to_string()];
+        let err = build(opts).expect_err(
+            "layered <if lazy> in route <boundary> content inside unlayered ShadowRoot must fail",
+        );
+        assert!(
+            err.to_string().contains("ShadowRoot <shadow-host>")
+                && err.to_string().contains("lazy-layered")
+                && err.to_string().contains("shadow-host"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn declarative_tiers_prune_standalone_emit_manifest_and_dedup_partial_inventory() {
         let app = create_app_dir(&[
             (
