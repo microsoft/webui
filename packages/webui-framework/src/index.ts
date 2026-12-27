@@ -14,3 +14,9 @@ export { observable, attr, type AttrOptions } from './decorators.js';
 export { flush } from './render-scheduler.js';
 export { hydrationStart, hydrationEnd } from './lifecycle.js';
 export type { ComponentStyles } from './element/aot-types.js';
+export {
+  resolveCspNonce,
+  trustedTypesPolicy,
+  type TrustedTypesInstaller,
+  type WebUITrustedTypesPolicy,
+} from './trusted-types-policy.js';

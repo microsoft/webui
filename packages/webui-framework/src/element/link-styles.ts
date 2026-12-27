@@ -197,11 +197,11 @@ export function prepareRegisteredLinkStyles(
   templates: Record<string, TemplateMeta>,
 ): Promise<void> | undefined {
   let pending: Promise<void>[] | undefined;
-  for (const name of Object.keys(templates)) {
-    const ready = prepareTemplateLinkStyles(templates[name]);
+  for (const meta of Object.values(templates)) {
+    const ready = prepareTemplateLinkStyles(meta);
     if (ready) (pending ??= []).push(ready);
   }
-  return pending ? Promise.all(pending).then(() => {}) : undefined;
+  return pending && Promise.all(pending).then(() => {});
 }
 
 /** Prepare every Link-mode component stylesheet in a registered catalog. */
@@ -246,16 +246,16 @@ export function preloadComponentAssetStyles(
     // SSR emits equivalent document preloads before the client registry is
     // initialized. Reusing them avoids a second request when the router
     // announces the initial component catalog.
-    if (hasDocumentStylesheetPreload(href)) continue;
+    const headPreloads = document.head.querySelectorAll?.<HTMLLinkElement>('link[rel="preload"][as="style"]');
+    if (headPreloads && [...headPreloads].some(c => resolveHref(c.href) === href)) continue;
 
     const link = createStylesheetPreload(href, undefined, priority);
-    const startedAt = performanceNow();
     const preload: SpeculativeStylesheetPreload = {
       c: false,
       l: link,
-      r: waitForStylesheetPreload(link, href),
+      t: performanceNow(),
+      r: awaitPreloadLink(link, r => (r ? { href, r } : undefined)),
       s: false,
-      t: startedAt,
     };
     // Registered first, so every awaiting caller observes the settled state.
     void preload.r.then(failure => {
@@ -268,7 +268,7 @@ export function preloadComponentAssetStyles(
       releaseStylesheetPreload(link);
     }, SPECULATIVE_PRELOAD_TTL_MS);
   }
-  return pending ? Promise.all(pending).then(() => {}) : undefined;
+  return pending && Promise.all(pending).then(() => {});
 }
 
 /** Return an already-promoted or promotable shared sheet for one component link resource or URL. */
@@ -278,7 +278,7 @@ export function promotedComponentLinkSheet(
 ): CSSStyleSheet | undefined {
   const href = typeof resource === 'string' ? resource : resolveAsset(resource.href, owner, resource);
   const record = componentLinkRecords.get(owner)?.get(href);
-  return record && (record.sh ?? promoteSource(record));
+  return record && (record.sh ?? promoteLink(record));
 }
 
 /**
@@ -530,7 +530,7 @@ export function installTemplateLinkStyles(
   if (!shadowRoot) return false;
   const root = shadowRoot;
 
-  const links = collectStylesheetLinks(stagingRoot);
+  const links = [...stagingRoot.querySelectorAll<HTMLLinkElement>('link[rel]')].filter(isStylesheetLink);
   if (links.length === 0) return false;
   activeStyleMounts.get(root)?.();
   const state = getTemplateLinkStyleState(meta);
@@ -558,11 +558,8 @@ export function installTemplateLinkStyles(
     : Math.min(state.t, mountStartedAt);
   let remaining = 0;
   for (let i = 0; i < links.length; i++) {
-    if (requiresNativeLoad(links[i])) {
-      remaining += 1;
-    } else {
-      settled[i] = 1;
-    }
+    if (requiresNativeLoad(links[i])) remaining += 1;
+    else settled[i] = 1;
   }
   if (remaining === 0) return false;
   let failed = false;
@@ -594,47 +591,41 @@ export function installTemplateLinkStyles(
     finishMount(false, reportStylesheetFailure(host, result?.href || links[index].href, result?.r));
   };
 
-  function rearmChangedLinks(previousKeys: readonly string[]): boolean {
-    let rearmed = false;
-    for (let i = 0; i < links.length; i++) {
-      if (previousKeys[i] === nativeLoadKey(links[i])) continue;
-      listenLink(links[i], listeners[i], true);
-      if (!requiresNativeLoad(links[i])) {
-        settled[i] = 1;
-        continue;
-      }
-      settled[i] = 0;
-      remaining += 1;
-      listeners[i] = addLinkListener(links[i], i, settle, fail);
-      rearmed = true;
-    }
-    return rearmed;
-  }
-
   function finishMount(reconcileLinks: boolean, failure?: Error): void {
     const finish = (): void => {
       if (failure) deferredCallbacks?.[3]?.(failure);
-      commitMount(reconcileLinks);
+      if (deferContent && !contentAppended) {
+        const loadKeys = reconcileLinks ? links.map(nativeLoadKey) : undefined;
+        deferredCallbacks?.[5]?.();
+        if (loadKeys) {
+          let rearmed = false;
+          for (let i = 0; i < links.length; i++) {
+            if (loadKeys[i] === nativeLoadKey(links[i])) continue;
+            listenLink(links[i], listeners[i], true);
+            if (!requiresNativeLoad(links[i])) {
+              settled[i] = 1;
+              continue;
+            }
+            settled[i] = 0;
+            remaining += 1;
+            listeners[i] = addLinkListener(links[i], i, settle, fail);
+            rearmed = true;
+          }
+          if (rearmed) return;
+        }
+        contentAppended = true;
+        while (stagingRoot.firstChild) root.appendChild(stagingRoot.firstChild);
+        try {
+          deferredCallbacks?.[6]?.();
+        } finally {
+          finishStyleMount();
+        }
+        return;
+      }
+      finishStyleMount();
     };
     if (deferredCallbacks?.[2]) deferredCallbacks[2](finish);
     else finish();
-  }
-
-  function commitMount(reconcileLinks: boolean): void {
-    if (deferContent && !contentAppended) {
-      const loadKeys = reconcileLinks ? links.map(nativeLoadKey) : undefined;
-      deferredCallbacks?.[5]?.();
-      if (loadKeys && rearmChangedLinks(loadKeys)) return;
-      contentAppended = true;
-      while (stagingRoot.firstChild) root.appendChild(stagingRoot.firstChild);
-      try {
-        deferredCallbacks?.[6]?.();
-      } finally {
-        finishStyleMount();
-      }
-      return;
-    }
-    finishStyleMount();
   }
 
   function finishStyleMount(): void {
@@ -711,7 +702,7 @@ export function rewriteCssUrls(
 ): string | undefined {
   // Most rules contain neither a URL function nor an escape; the scan below
   // could only return them unchanged.
-  if (!hasCssUrlCandidate(cssText)) return cssText;
+  if (!/\\|(?:url|image-set)\(/i.test(cssText)) return cssText;
   let quote = 0;
   let output = '';
   let copiedThrough = 0;
@@ -730,7 +721,8 @@ export function rewriteCssUrls(
       continue;
     }
     if (code === 47 && cssText.charCodeAt(i + 1) === 42) {
-      i = skipComment(cssText, i + 2);
+      const end = cssText.indexOf('*/', i + 2);
+      i = end < 0 ? cssText.length : end + 1;
       continue;
     }
     if (code === 92) return undefined;
@@ -754,9 +746,8 @@ export function rewriteCssUrls(
         return undefined;
       }
       output += cssText.slice(copiedThrough, valueStart);
-      output += tokenQuote
-        ? escapeCssString(resolved, tokenQuote)
-        : `"${escapeCssString(resolved, 34)}"`;
+      const escaped = resolved.replace(tokenQuote === 39 ? /[\\']/g : /[\\"]/g, '\\$&');
+      output += tokenQuote ? escaped : `"${escaped}"`;
       copiedThrough = valueEnd;
     }
     i = closeIndex;
@@ -822,7 +813,7 @@ function warmStylesheet(
   const href = resolveHref(descriptor.href);
   const fallbackReason = unsupportedLinkReason(descriptor);
   const speculative = speculativeStylesheetPreloads?.get(href);
-  if (!fallbackReason && speculative && hasDefaultPreloadAttributes(descriptor)) {
+  if (!fallbackReason && speculative && descriptor.co === null && !descriptor.int && !descriptor.rp) {
     speculative.c = true;
     trackStylesheetPreload(state, speculative.l, speculative.t);
     return speculative.r;
@@ -837,7 +828,7 @@ function warmStylesheet(
   const preload = createStylesheetPreload(href, descriptor, priority);
   const startedAt = performanceNow();
   trackStylesheetPreload(state, preload, startedAt);
-  return waitForStylesheetPreload(preload, href);
+  return awaitPreloadLink(preload, r => (r ? { href, r } : undefined));
 }
 
 function createStylesheetPreload(
@@ -845,7 +836,7 @@ function createStylesheetPreload(
   descriptor?: TemplateStylesheetDescriptor,
   priority?: RequestPriority,
 ): HTMLLinkElement {
-  const preload = document.createElement('link');
+  const preload = createNonced(document, 'link');
   preload.rel = 'preload';
   preload.as = 'style';
   preload.href = href;
@@ -855,13 +846,6 @@ function createStylesheetPreload(
   if (descriptor?.int) preload.integrity = descriptor.int;
   if (descriptor?.rp) preload.referrerPolicy = descriptor.rp;
   return preload;
-}
-
-function waitForStylesheetPreload(
-  preload: HTMLLinkElement,
-  href: string,
-): Promise<LinkStyleFailure | undefined> {
-  return awaitPreloadLink(preload, r => (r ? { href, r } : undefined));
 }
 
 function trackStylesheetPreload(
@@ -882,37 +866,25 @@ function releaseStylesheetPreload(preload: HTMLLinkElement): void {
   preload.remove();
 }
 
-function hasDocumentStylesheetPreload(href: string): boolean {
-  const candidates = document.head.querySelectorAll?.<HTMLLinkElement>(
-    'link[rel="preload"][as="style"]',
-  );
-  return candidates ? [...candidates].some(c => resolveHref(c.href) === href) : false;
-}
-
-function hasDefaultPreloadAttributes(
-  descriptor: TemplateStylesheetDescriptor,
-): boolean {
-  return descriptor.co === null && !descriptor.int && !descriptor.rp;
-}
-
 function unsupportedLinkReason(
   descriptor: TemplateStylesheetDescriptor,
 ): string | undefined {
   const { dis, ttl, uns, inl, typ, rp } = descriptor;
+  const badRp = !!rp && !/^(no-referrer(-when-downgrade)?|(strict-)?origin(-when-cross-origin)?|same-origin|unsafe-url)$/.test(rp);
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
     const cause = inl ? 'mixed inline/external'
       : dis ? 'disabled'
       : ttl ? 'titled'
       : uns ? 'unsupported attributes'
       : typ && typ.toLowerCase() !== 'text/css' ? `type "${typ}"`
-      : rp && !isReferrerPolicy(rp) ? 'unsupported referrerPolicy'
+      : badRp ? 'unsupported referrerPolicy'
       : undefined;
     return cause && `${cause} requires native link`;
   }
   return (
     inl || dis || ttl || uns ||
     (typ && typ.toLowerCase() !== 'text/css') ||
-    (rp && !isReferrerPolicy(rp))
+    badRp
   ) ? 'native' : undefined;
 }
 
@@ -922,10 +894,6 @@ function resolveHref(href: string, base: string = document.baseURI): string {
   } catch {
     return href;
   }
-}
-
-function collectStylesheetLinks(root: ParentNode): HTMLLinkElement[] {
-  return [...root.querySelectorAll<HTMLLinkElement>('link[rel]')].filter(isStylesheetLink);
 }
 
 function addLinkListener(
@@ -1044,9 +1012,7 @@ function shareLoadedLinks(
     const p = links[i].parentNode;
     if (p !== undefined && p !== root) return false;
     const record = records[i];
-    const sheet =
-      record.sh ??
-      (links[i].sheet ? promoteLink(record, links[i]) : promoteSource(record));
+    const sheet = record.sh ?? promoteLink(record, links[i].sheet ? links[i] : undefined);
     if (!sheet) return false;
     sheets[i] = sheet;
   }
@@ -1055,21 +1021,16 @@ function shareLoadedLinks(
   return true;
 }
 
-function promoteSource(record: ComponentLinkRecord): CSSStyleSheet | undefined {
-  const source = record.src?.deref();
-  if (!source?.sheet) {
-    record.src = undefined;
-    return undefined;
-  }
-  return promoteLink(record, source);
-}
-
 /** Construct the shared sheet from an authorized link's native CSSOM. */
 function promoteLink(
   record: ComponentLinkRecord,
-  link: HTMLLinkElement,
+  link: HTMLLinkElement | undefined = record.src?.deref(),
 ): CSSStyleSheet | undefined {
   if (record.sh) return record.sh;
+  if (!link?.sheet) {
+    record.src = undefined;
+    return undefined;
+  }
   if (!record.a || record.u) return undefined;
   const sheet = constructReadableSheet(link);
   record.src = undefined;
@@ -1077,36 +1038,19 @@ function promoteLink(
     record.u = true;
     return undefined;
   }
-  record.sh = sheet;
-  return sheet;
+  return (record.sh = sheet);
 }
 
 /** Build a sheet from a native load already authorized by the caller. */
 function constructReadableSheet(link: HTMLLinkElement, media?: string): CSSStyleSheet | undefined {
-  const cssText = readStylesheetText(link);
-  if (cssText === undefined) return undefined;
-  const options: CSSStyleSheetInit = { baseURL: link.href };
-  if (media) options.media = media;
-  try {
-    const sheet = new CSSStyleSheet(options);
-    sheet.replaceSync(cssText);
-    return sheet;
-  } catch {
-    return undefined;
-  }
-}
-
-function readStylesheetText(link: HTMLLinkElement): string | undefined {
-  const sheet = link.sheet;
-  if (!sheet) return undefined;
-
+  const nativeSheet = link.sheet;
+  if (!nativeSheet) return undefined;
   let rules: CSSRuleList;
   try {
-    rules = sheet.cssRules;
+    rules = nativeSheet.cssRules;
   } catch {
     return undefined;
   }
-
   const rewritten = new Array<string>(rules.length);
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
@@ -1115,23 +1059,31 @@ function readStylesheetText(link: HTMLLinkElement): string | undefined {
     if (cssText === undefined) return undefined;
     rewritten[i] = cssText;
   }
-  return rewritten.join('\n');
+  const options: CSSStyleSheetInit = { baseURL: link.href };
+  if (media) options.media = media;
+  try {
+    const sheet = new CSSStyleSheet(options);
+    sheet.replaceSync(rewritten.join('\n'));
+    return sheet;
+  } catch {
+    return undefined;
+  }
 }
 
 function hasUnredirectedNativeTiming(
   link: HTMLLinkElement,
   mountStartedAt: number,
 ): boolean {
-  if (typeof performance?.getEntriesByName !== 'function') return false;
-
-  const entries = performance.getEntriesByName(link.href, 'resource');
+  const entries = performance?.getEntriesByName?.(link.href, 'resource');
+  if (!entries) return false;
   for (let i = entries.length - 1; i >= 0; i--) {
     const entry = entries[i] as PerformanceResourceTiming & { readonly responseStatus?: number };
     if (entry.initiatorType !== 'link' || entry.startTime + 1 < mountStartedAt) continue;
     if (entry.redirectStart || entry.redirectEnd || entry.workerStart) return false;
     const status = entry.responseStatus;
-    if (typeof status === 'number' && status !== 0) return status >= 200 && status < 300;
-    return !!(entry.transferSize || entry.encodedBodySize || entry.decodedBodySize);
+    return typeof status === 'number' && status !== 0
+      ? status >= 200 && status < 300
+      : !!(entry.transferSize || entry.encodedBodySize || entry.decodedBodySize);
   }
   return false;
 }
@@ -1141,11 +1093,8 @@ function hasAuthorStyle(
   stagingRoot: ParentNode,
   guard?: HTMLStyleElement,
 ): boolean {
-  const mounted = root.querySelectorAll('style');
-  for (let i = 0; i < mounted.length; i++) {
-    if (mounted[i] !== guard) return true;
-  }
-  return stagingRoot.querySelector('style') !== null;
+  for (const el of root.querySelectorAll('style')) if (el !== guard) return true;
+  return !!stagingRoot.querySelector('style');
 }
 
 function installGuard(host: HTMLElement, root: ShadowRoot): InstalledGuard {
@@ -1160,104 +1109,67 @@ function installGuard(host: HTMLElement, root: ShadowRoot): InstalledGuard {
   }
   // Keep framework-owned declarations out of author-facing host markup when
   // the stronger first-layer shadow rule is available.
-  const releaseInlineGuard = effective
-    ? undefined
-    : installInlineGuard(host);
+  let releaseInline: (() => void) | undefined;
+  if (!effective) {
+    const hs = host.style;
+    const had = host.hasAttribute('style');
+    const guard = (p: string, g: string) => {
+      const v = hs.getPropertyValue(p);
+      const pri = hs.getPropertyPriority(p);
+      hs.setProperty(p, g, 'important');
+      return () => {
+        if (hs.getPropertyValue(p) === g && hs.getPropertyPriority(p) === 'important') {
+          if (v) hs.setProperty(p, v, pri);
+          else hs.removeProperty(p);
+        }
+      };
+    };
+    const rT = guard('transition-property', 'none');
+    const rV = guard('visibility', 'hidden');
+    releaseInline = () => {
+      rV();
+      rT();
+      if (!had && host.getAttribute('style') === '') host.removeAttribute('style');
+    };
+  }
   return {
     e: effective,
     r: () => {
       style.remove();
-      releaseInlineGuard?.();
+      releaseInline?.();
     },
     s: style,
   };
 }
 
-function guardProperty(
-  style: CSSStyleDeclaration,
-  property: string,
-  guarded: string,
-): () => void {
-  const value = style.getPropertyValue(property);
-  const priority = style.getPropertyPriority(property);
-  style.setProperty(property, guarded, 'important');
-  return () => {
-    if (style.getPropertyValue(property) !== guarded || style.getPropertyPriority(property) !== 'important') return;
-    if (value) style.setProperty(property, value, priority);
-    else style.removeProperty(property);
-  };
-}
-
-function installInlineGuard(host: HTMLElement): () => void {
-  const hadStyleAttribute = host.hasAttribute('style');
-  const restoreTransition = guardProperty(host.style, 'transition-property', 'none');
-  const restoreVisibility = guardProperty(host.style, 'visibility', 'hidden');
-  return () => {
-    restoreVisibility();
-    restoreTransition();
-    if (!hadStyleAttribute && host.getAttribute('style') === '') {
-      host.removeAttribute('style');
-    }
-  };
-}
-
-/**
- * Whether `rewriteCssUrls` must scan: any escape, or any `(` preceded
- * case-insensitively by `url` or `image-set` (covering `-webkit-image-set`),
- * including false positives inside strings and comments.
- */
-function hasCssUrlCandidate(cssText: string): boolean {
-  return /\\|(?:url|image-set)\(/i.test(cssText);
-}
-
-function skipComment(cssText: string, start: number): number {
-  const end = cssText.indexOf('*/', start);
-  return end < 0 ? cssText.length : end + 1;
-}
-
 type UrlToken = readonly [valueStart: number, valueEnd: number, closeIndex: number, quote: number];
 
 function readUrlToken(cssText: string, openIndex: number): UrlToken | undefined {
+  const len = cssText.length;
   let cursor = openIndex + 1;
   while (isAsciiWhitespace(cssText.charCodeAt(cursor))) cursor += 1;
   const quote = cssText.charCodeAt(cursor);
-  if (quote === 34 || quote === 39) {
-    const valueStart = cursor + 1;
-    cursor = valueStart;
-    while (cursor < cssText.length) {
-      const code = cssText.charCodeAt(cursor);
-      if (code === 92) return undefined;
-      if (code === quote) break;
-      cursor += 1;
-    }
-    if (cursor >= cssText.length) return undefined;
-    const valueEnd = cursor;
-    cursor += 1;
-    while (isAsciiWhitespace(cssText.charCodeAt(cursor))) cursor += 1;
-    if (cssText.charCodeAt(cursor) !== 41) return undefined;
-    return [valueStart, valueEnd, cursor, quote];
-  }
-
-  const valueStart = cursor;
-  while (cursor < cssText.length && cssText.charCodeAt(cursor) !== 41) {
+  const quoted = quote === 34 || quote === 39;
+  const valueStart = quoted ? ++cursor : cursor;
+  while (cursor < len) {
     const code = cssText.charCodeAt(cursor);
-    if (
-      code === 34 ||
-      code === 39 ||
-      code === 40 ||
-      code === 92 ||
-      (code === 47 && cssText.charCodeAt(cursor + 1) === 42)
-    ) {
+    if (code === 92) return undefined;
+    if (quoted ? code === quote : code === 41) break;
+    if (!quoted && (code === 34 || code === 39 || code === 40 || (code === 47 && cssText.charCodeAt(cursor + 1) === 42))) {
       return undefined;
     }
     cursor += 1;
   }
-  if (cursor >= cssText.length) return undefined;
+  if (cursor >= len) return undefined;
   let valueEnd = cursor;
-  while (valueEnd > valueStart && isAsciiWhitespace(cssText.charCodeAt(valueEnd - 1))) {
-    valueEnd -= 1;
+  if (quoted) {
+    cursor += 1;
+    while (isAsciiWhitespace(cssText.charCodeAt(cursor))) cursor += 1;
+    if (cssText.charCodeAt(cursor) !== 41) return undefined;
+  } else {
+    while (valueEnd > valueStart && isAsciiWhitespace(cssText.charCodeAt(valueEnd - 1))) valueEnd -= 1;
   }
-  return [valueStart, valueEnd, cursor, 0];
+  return [valueStart, valueEnd, cursor, quoted ? quote : 0];
 }
 
 function matchesCssFunction(
@@ -1265,28 +1177,19 @@ function matchesCssFunction(
   start: number,
   name: string,
 ): boolean {
-  return (start === 0 || !isCssNameCode(cssText.charCodeAt(start - 1)))
-    && cssText.charCodeAt(start + name.length) === 40
-    && matchesAsciiLower(cssText, start, name);
-}
-
-function escapeCssString(value: string, quote: number): string {
-  return value.replace(quote === 34 ? /[\\"]/g : /[\\']/g, '\\$&');
-}
-
-function isCssNameCode(code: number): boolean {
+  const prev = start ? cssText.charCodeAt(start - 1) : 0;
   return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 45 ||
-    code === 95 ||
-    code >= 128
+    !(
+      (prev >= 48 && prev <= 57) ||
+      (prev >= 65 && prev <= 90) ||
+      (prev >= 97 && prev <= 122) ||
+      prev === 45 ||
+      prev === 95 ||
+      prev >= 128
+    ) &&
+    cssText.charCodeAt(start + name.length) === 40 &&
+    matchesAsciiLower(cssText, start, name)
   );
-}
-
-function isReferrerPolicy(value: string): value is ReferrerPolicy {
-  return /^(no-referrer(-when-downgrade)?|(strict-)?origin(-when-cross-origin)?|same-origin|unsafe-url)$/.test(value);
 }
 
 function reportStylesheetFailure(

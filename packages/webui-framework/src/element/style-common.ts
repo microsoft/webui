@@ -109,7 +109,7 @@ function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCat
       else uses.set(owner, new Set(ids));
     },
     install(ids) {
-      installOrderedElements(doc, catalog, ids, state, directResourceMarkers(doc, state, catalog), (_t, _c, id, r, b, s) =>
+      installOrderedElements(doc, catalog, ids, state, directResourceMarkers(doc, state, catalog), (id, r, b, s) =>
         r.kind === 'link' ? appendStyleLink(doc, id, r, b, s) : undefined,
       );
     },
@@ -229,7 +229,7 @@ export function readNonce(owner: Document): string {
     '';
 }
 
-export function createNonced<K extends 'style' | 'script'>(
+export function createNonced<K extends 'style' | 'script' | 'link'>(
   owner: Document,
   tag: K,
 ): HTMLElementTagNameMap[K] {
@@ -264,14 +264,30 @@ export function markResourceInstalled(
   resource: ComponentStyleResource | undefined,
   element?: Element,
 ): void {
-  state.i = addCompactId(state.i, id);
   const index = element && resource?.kind === 'link' ? state.dl?.byId : undefined;
-  if (index) index.set(id, element as HTMLLinkElement);
   const members = resource?.members;
-  if (!members) return;
-  for (const m of members) {
-    state.i = addCompactId(state.i, m);
-    if (index) index.set(m, element as HTMLLinkElement);
+  for (let i = -1; i < (members?.length ?? 0); i++) {
+    const k = i < 0 ? id : members![i];
+    state.i = addCompactId(state.i, k);
+    if (index) index.set(k, element as HTMLLinkElement);
+  }
+}
+
+export function evictLinkResource(
+  link: HTMLLinkElement,
+  state: TargetStyleState,
+  catalog: DocumentCatalog,
+): void {
+  link.remove();
+  state.m = state.c = undefined;
+  const id = link.getAttribute('data-webui-resource')!;
+  const byId = state.dl?.byId;
+  const members = catalog.resources.get(id)?.members;
+  for (let i = -1; i < (members?.length ?? 0); i++) {
+    const k = i < 0 ? id : members![i];
+    if (byId?.get(k) === link) byId.delete(k);
+    if (state.i === k) state.i = undefined;
+    else if (typeof state.i === 'object') state.i.delete(k);
   }
 }
 
@@ -399,7 +415,7 @@ export function appendLinkResource(
   before: Element | null,
   staged = false,
 ): HTMLLinkElement {
-  const link = owner.createElement('link');
+  const link = createNonced(owner, 'link');
   link.rel = 'stylesheet';
   link.href = href;
   if (staged) link.media = 'not all';
@@ -433,8 +449,6 @@ export function warnOnContradictoryOrder(
 }
 
 export type ResourceAppender = (
-  target: StyleTarget,
-  catalog: DocumentCatalog,
   id: string,
   resource: ComponentStyleResource,
   before: Element | null,
@@ -470,7 +484,7 @@ export function installOrderedElements(
       if (hasCompactId(state.i, id)) continue;
       const resource = catalog.resources.get(id);
       if (!resource) continue;
-      const element = append(target, catalog, id, resource, anchor ?? null, !linkElements);
+      const element = append(id, resource, anchor ?? null, !linkElements);
       if (!element) continue;
       if (cached) {
         cached.c++;

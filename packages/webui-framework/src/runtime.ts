@@ -10,3 +10,9 @@ export {
   type RuntimeOptions,
   type StyleInstaller,
 } from './element.js';
+export {
+  resolveCspNonce,
+  trustedTypesPolicy,
+  type TrustedTypesInstaller,
+  type WebUITrustedTypesPolicy,
+} from './trusted-types-policy.js';

@@ -10,7 +10,11 @@ export const viewTransitions: RouteTransitions = {
     if (!viewTransitions.supported()) return () => {};
     const style = document.createElement('style');
     style.textContent = '@view-transition { navigation: none; }';
-    const nonce = window.__webui?.nonce;
+    let nonce = window.__webui?.nonce;
+    if (!nonce) {
+      const meta = document.querySelector?.<HTMLMetaElement>('meta[name="webui-nonce"]');
+      nonce = meta?.content || meta?.getAttribute?.('content') || '';
+    }
     if (nonce) style.nonce = nonce;
     document.head.appendChild(style);
     return () => style.remove();

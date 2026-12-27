@@ -626,8 +626,9 @@ WebUI queues one shallow patch and applies it after successful activation.
 ## Trusted Types
 
 WebUI automatically uses Trusted Types for native compiled templates and generated
-CSS import maps when the browser supports them. There is no setup call or special
-import order. WebUI creates its private policy, named **`webui`**, on first use.
+CSS import maps when the browser supports them. By default, there is no setup call
+or special import order: WebUI creates its private policy, named **`webui`**, lazily
+on first use and caches created policies per `(window, name)`.
 
 The application decides whether to enforce Trusted Types through its response CSP:
 
@@ -635,15 +636,50 @@ The application decides whether to enforce Trusted Types through its response CS
 require-trusted-types-for 'script'; trusted-types webui
 ```
 
+To use a host-allowlisted policy name or a pre-created policy object instead of the
+default `webui` name, pass `trustedTypes: trustedTypesPolicy(...)` to
+`startRuntime()` or `startStreaming()` (exported from `@microsoft/webui-framework`,
+`@microsoft/webui-framework/runtime.js`, `@microsoft/webui-framework/aot.js`, and
+`@microsoft/webui-framework/streaming-runtime.js`):
+
+```ts
+import { startRuntime, trustedTypesPolicy } from '@microsoft/webui-framework/runtime.js';
+
+// Custom allowlisted policy name (created lazily and cached per window/name)
+startRuntime({
+  trustedTypes: trustedTypesPolicy('app-trusted-types'),
+});
+
+// Or inject a pre-created policy object ({ createHTML, createScript? })
+startRuntime({
+  trustedTypes: trustedTypesPolicy(hostPolicy),
+});
+
+// Restore the default 'webui' policy (reuses any previously created 'webui' policy)
+startRuntime({
+  trustedTypes: trustedTypesPolicy(undefined),
+});
+```
+
+Omitting `trustedTypes` keeps `trustedTypesPolicy` completely tree-shaken out of
+default bundles (zero extra bytes). When a pre-created policy object is supplied,
+WebUI still validates immutable compiler-template registration and
+`script.type === 'importmap'` before invoking `createHTML()` or `createScript()`.
+
 These directives supplement, not replace, your nonce-based `script-src` and
-`style-src` policy. Pass the fresh response nonce to WebUI's renderer.
+`style-src` policy. Pass the fresh response nonce to WebUI's renderer. Dynamic
+`<link>` and `<style>` elements created by the framework and router (Light-DOM and
+Shadow-DOM stylesheet links, stylesheet preloads, virtualizer base styles, and view
+transitions) resolve the active CSP nonce via `resolveCspNonce(doc?)` in order:
+`window.__webui.nonce`, falling back to `<meta name="webui-nonce" content="...">`.
 Nonces and Trusted Types solve different problems. WebUI does not create a
 `default` policy or require `'unsafe-eval'`.
 
-If CSP restricts policy names, it must allow `webui`, even when sink enforcement is
-not enabled. Let WebUI create that policy and share one framework module across
-bundles to avoid duplicate-policy rejection. Policy creation errors are reported,
-not bypassed with strings. Browsers without Trusted Types keep normal rendering.
+If CSP restricts policy names, it must allow `webui` (or the policy name passed to
+`trustedTypesPolicy()`), even when sink enforcement is not enabled. Let WebUI
+create its named policy (or pass a pre-created policy object) and share one framework
+module across bundles to avoid duplicate-policy rejection. Policy creation errors are
+reported, not bypassed with strings. Browsers without Trusted Types keep normal rendering.
 With `startRuntime()`, native WebUI routes support JSON and NDJSON partial
 navigation under enforcement, including compiled conditions on routes that
 were not part of the initial render. Conditions arrive as data, not scripts

@@ -12,6 +12,7 @@ import { navigationCache } from './cache.js';
 import { readJsonPartial } from './partial-json.js';
 import { routeBoundaries } from './boundaries.js';
 import { viewTransitions } from './view-transitions.js';
+import { injectCssLinks } from './templates.js';
 import { validateRoutes } from './diagnostics.js';
 import { PendingState } from './pending.js';
 import { routeActions } from './actions.js';
@@ -273,8 +274,42 @@ test('the transition capability guards unsupported browsers and removes its own 
     assert.equal(committed, true);
     dispose();
     assert.equal(removed, true);
+
+    // Falls back to <meta name="webui-nonce"> when window.__webui.nonce is absent.
+    style.nonce = '';
+    window.__webui = {};
+    t.mock.method(document, 'querySelector', (sel: string) =>
+      sel === 'meta[name="webui-nonce"]' ? { content: 'meta-vt-nonce' } as unknown as HTMLMetaElement : null);
+    const disposeMeta = viewTransitions.install();
+    assert.equal(style.nonce, 'meta-vt-nonce');
+    disposeMeta();
   } finally {
     document.startViewTransition = original;
+  }
+});
+
+test('injectCssLinks propagates CSP nonce from window.__webui.nonce or meta[name="webui-nonce"]', t => {
+  const appended: Array<{ rel: string; href: string; nonce: string }> = [];
+  t.mock.method(document, 'createElement', () => ({ rel: '', href: '', nonce: '' }) as unknown as HTMLLinkElement);
+  t.mock.method(document.head, 'appendChild', <T extends Node>(node: T): T => {
+    appended.push(node as unknown as { rel: string; href: string; nonce: string });
+    return node;
+  });
+  t.mock.method(document, 'querySelector', (sel: string) =>
+    sel === 'meta[name="webui-nonce"]' ? { content: 'meta-css-nonce' } as unknown as HTMLMetaElement : null);
+
+  const prev = window.__webui;
+  try {
+    const seen = new Set<string>();
+    window.__webui = {};
+    injectCssLinks({ css: ['/meta.css'] }, seen);
+    assert.equal(appended[0].nonce, 'meta-css-nonce');
+
+    window.__webui = { nonce: 'global-css-nonce' };
+    injectCssLinks({ css: ['/global.css'] }, seen);
+    assert.equal(appended[1].nonce, 'global-css-nonce');
+  } finally {
+    window.__webui = prev;
   }
 });
 

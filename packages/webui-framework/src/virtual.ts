@@ -37,6 +37,7 @@ import {
   removeEntry,
 } from './element/diff.js';
 import { _mv } from './element/dom.js';
+import { resolveCspNonce } from './trusted-types-policy.js';
 import { setAotVirtualEngine } from './virtual-contract.js';
 import type {
   AotGeneralRepeat,
@@ -150,7 +151,7 @@ function ensureCss(node: Node): void {
   const st = doc.createElement('style');
   st.setAttribute('data-webui-resource', 'webui-virtual-ssr');
   st.setAttribute('data-webui-strategy', 'style');
-  const nonce = (doc.defaultView as (Window & { __webui?: { nonce?: string } }) | null)?.__webui?.nonce;
+  const nonce = resolveCspNonce(doc);
   if (nonce) st.setAttribute('nonce', nonce);
   st.textContent = VIRTUAL_BASE_CSS;
   t.appendChild(st);

@@ -3,6 +3,12 @@
 
 import { installHydrationLifecycle } from './lifecycle.js';
 import { installStreamingCoordinator } from './streaming-install.js';
+import type { TrustedTypesInstaller } from './trusted-types-policy.js';
+export {
+  trustedTypesPolicy,
+  type TrustedTypesInstaller,
+  type WebUITrustedTypesPolicy,
+} from './trusted-types-policy.js';
 
 /** A single optional streaming subsystem installer. */
 export type StreamingFeatureInstaller = () => void;
@@ -34,6 +40,12 @@ export interface StreamingOptions {
    * Omit when every streamed interactive element is an authored component.
    */
   staticHosts?: StreamingFeatureInstaller;
+  /**
+   * Custom Trusted Types policy installer (`trustedTypesPolicy('name')` or
+   * `trustedTypesPolicy(hostPolicy)`). Omit to use WebUI's default private
+   * `'webui'` policy with zero extra bundle cost.
+   */
+  trustedTypes?: TrustedTypesInstaller;
 }
 
 /**
@@ -41,13 +53,14 @@ export interface StreamingOptions {
  * application uses.
  *
  * Mirrors {@link startRuntime}: omitted capabilities (`spans`, `styles`,
- * `staticHosts`) are tree-shaken by standard ES module bundlers with zero
- * extra configuration. Out-of-order Declarative Partial Updates work natively
- * in Chrome/Edge 150+ with zero fallback JS downloaded, and automatically
- * lazy-load the non-DPU fallback on Firefox/Safari only when a deferred
- * `<template for="wb...">` patch arrives.
+ * `staticHosts`, `trustedTypes`) are tree-shaken by standard ES module
+ * bundlers with zero extra configuration. Out-of-order Declarative Partial
+ * Updates work natively in Chrome/Edge 150+ with zero fallback JS downloaded,
+ * and automatically lazy-load the non-DPU fallback on Firefox/Safari only when
+ * a deferred `<template for="wb...">` patch arrives.
  */
 export function startStreaming(options?: StreamingOptions): void {
+  options?.trustedTypes?.();
   options?.spans?.();
   options?.styles?.();
   options?.staticHosts?.();
