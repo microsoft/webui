@@ -222,7 +222,7 @@ fn starts_custom_prop(source: &str, start: usize, allow_line_comments: bool) -> 
         return false;
     }
     let after = skip_lookahead_trivia(source, end, allow_line_comments);
-    bytes.get(after) == Some(&b':') && bytes.get(after + 1) != Some(&b':')
+    bytes.get(after) == Some(&b':')
 }
 
 fn parse_at_rule<'a>(

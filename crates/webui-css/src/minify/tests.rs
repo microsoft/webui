@@ -784,3 +784,38 @@ fn minify_css_into_reuses_buffer_and_never_panics_on_malformed_input() {
         let _ = minify(malformed);
     }
 }
+
+#[test]
+fn converges_for_custom_property_values_starting_with_colon() {
+    // Exact fuzz_css_minify crash input: repeated `{ --lor: :...` nested inside unclosed braces.
+    let crash_bytes: &[u8] = &[
+        58, 104, 111, 115, 116, 116, 43, 111, 91, 112, 119, 1, 0, 0, 14, 32, 46, 97, 92, 56, 106,
+        0, 0, 16, 0, 32, 123, 32, 45, 45, 108, 111, 114, 58, 32, 58, 104, 111, 119, 112, 41, 0, 0,
+        16, 0, 32, 123, 32, 45, 45, 108, 111, 114, 58, 32, 58, 104, 0, 0, 58, 32, 118, 111, 116,
+        13, 40, 91, 111, 112, 101, 110, 77, 41, 96, 123, 32, 99, 111, 58, 32, 118, 97, 114, 40, 45,
+        45, 98, 0, 96, 110, 100, 116, 43, 111, 91,
+    ];
+    let crash_input = std::str::from_utf8(crash_bytes).expect("valid utf8 fuzz crash");
+    let once = minify(crash_input);
+    let twice = minify(&once);
+    let thrice = minify(&twice);
+    assert_eq!(once, twice, "minifier must be idempotent on pass 2");
+    assert_eq!(twice, thrice, "minifier must converge by pass 3");
+
+    // Comment-separated colon in a custom property value must also converge immediately.
+    let comment_colon = "a{--x:/*c*/:y{--z:/*c*/:w{co: var(--b";
+    let once_c = minify(comment_colon);
+    let twice_c = minify(&once_c);
+    assert_eq!(once_c, twice_c);
+
+    // Valid custom property and standard declaration values starting with `:` remain intact,
+    // while nested `::before` pseudo-element selectors still optimize cleanly.
+    assert_minifies_and_idempotent(
+        ".a { --x: :hover; color: #aabbcc; }",
+        ".a{--x::hover;color:#abc}",
+    );
+    assert_minifies_and_idempotent(
+        ".a { div::before { color: #aabbcc; } }",
+        ".a{div:before{color:#abc}}",
+    );
+}

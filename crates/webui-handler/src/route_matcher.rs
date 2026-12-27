@@ -216,7 +216,7 @@ fn percent_decode(input: &str) -> Option<String> {
             }
             let hi = hex_val(bytes[i + 1])?;
             let lo = hex_val(bytes[i + 2])?;
-            out.push(hi << 4 | lo);
+            out.push((hi << 4) + lo);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -250,7 +250,7 @@ fn decode_next_param_byte(bytes: &[u8], i: &mut usize) -> Option<u8> {
     let hi = hex_val(*bytes.get(*i + 1)?)?;
     let lo = hex_val(*bytes.get(*i + 2)?)?;
     *i += 3;
-    Some((hi << 4) | lo)
+    Some((hi << 4) + lo)
 }
 
 /// Allocation-free validation counterpart to [`validate_param`] used during
@@ -309,10 +309,9 @@ fn try_match_shape(
 ) -> Option<RouteMatchShape> {
     let mut specificity: usize = 0;
     let mut req_idx = 0;
-    let mut pat_idx = 0;
 
-    while pat_idx < patterns.len() {
-        match &patterns[pat_idx] {
+    for pattern in patterns {
+        match pattern {
             SegmentPattern::Literal(expected) => {
                 if req_idx >= request_segments.len()
                     || request_segments[req_idx] != expected.as_str()
@@ -345,19 +344,10 @@ fn try_match_shape(
                 req_idx = request_segments.len();
             }
         }
-        pat_idx += 1;
     }
 
     if exact && req_idx < request_segments.len() {
         return None;
-    }
-
-    while pat_idx < patterns.len() {
-        match &patterns[pat_idx] {
-            SegmentPattern::OptionalParam(_) | SegmentPattern::Splat(_) => {}
-            _ => return None,
-        }
-        pat_idx += 1;
     }
 
     Some(RouteMatchShape {
@@ -377,10 +367,9 @@ fn try_match(
     let mut params = HashMap::new();
     let mut specificity: usize = 0;
     let mut req_idx = 0;
-    let mut pat_idx = 0;
 
-    while pat_idx < patterns.len() {
-        match &patterns[pat_idx] {
+    for pattern in patterns {
+        match pattern {
             SegmentPattern::Literal(expected) => {
                 if req_idx >= request_segments.len() {
                     return None;
@@ -416,22 +405,11 @@ fn try_match(
                 req_idx = request_segments.len();
             }
         }
-        pat_idx += 1;
     }
 
     // If exact matching required, all request segments must be consumed
     if exact && req_idx < request_segments.len() {
         return None;
-    }
-
-    // All pattern segments must be consumed (non-optional ones already checked)
-    // But remaining patterns must all be optional
-    while pat_idx < patterns.len() {
-        match &patterns[pat_idx] {
-            SegmentPattern::OptionalParam(_) | SegmentPattern::Splat(_) => {}
-            _ => return None,
-        }
-        pat_idx += 1;
     }
 
     Some(RouteMatch {
@@ -867,6 +845,9 @@ mod tests {
             "/items/42",
             "/items/42/extra",
             "/items/caf%C3%A9",
+            "/items/%E2%82%AC",
+            "/items/%C3%A9..",
+            "/items/a%62",
             "/items/%F0%9F%A6%80",
             "/items/a%2Fb",
             "/items/.",

@@ -434,6 +434,9 @@ test('past a measured list, fractional row heights remain exact across tail edit
     // 40 rows: 38 at 33.375px + 2 tail rows (338, 339) at 40px with scaleY(0.99) -> 1348.25px total.
     host.measured = Array.from({ length: 40 }, (_, i) => i + 300);
     await settle();
+    // Read the engine's actual quantized fractional row height (Blink uses 1/64px so 33.375px is
+    // exact; Gecko uses 1/60px so 33.375px quantizes to 2003/60 = 33.3833...px).
+    const rowHeight = root.querySelector<HTMLElement>('[data-key="300"]')!.getBoundingClientRect().height;
     // Scroll to cover the tail rows so ResizeObserver measures their exact 33.375px and 40px heights.
     root.scrollTop = 800;
     await settle();
@@ -452,10 +455,14 @@ test('past a measured list, fractional row heights remain exact across tail edit
     return {
       deltaTop: afterAppendTop - beforeTop,
       listHeight,
+      rowHeight,
     };
   });
-  expect(Math.abs(result.deltaTop - 132.375)).toBeLessThanOrEqual(1);
-  expect(Math.abs(result.listHeight - (38 * 33.375 + 2 * 40 + 132.375))).toBeLessThan(0.25);
+  expect(Math.abs(result.rowHeight - 33.375)).toBeLessThanOrEqual(1 / 60);
+  // Gecko quantizes both 33.375px and 132.375px identically (both end in .375 = 22.5/60).
+  const tailHeight = 132 + (result.rowHeight - 33);
+  expect(Math.abs(result.deltaTop - tailHeight)).toBeLessThanOrEqual(1);
+  expect(Math.abs(result.listHeight - (38 * result.rowHeight + 2 * 40 + tailHeight))).toBeLessThan(0.25);
 });
 
 test('recovers outer scrollport origin regardless of IntersectionObserver percentage margin basis', async ({ page }) => {

@@ -63,6 +63,13 @@ if (definitionOrder === 'parent-first') {
   defineTestItemList();
   defineTestCondChild();
 } else if (definitionOrder === 'detached-defined-child') {
+  // WebKit skips upgrading Declarative Shadow DOM descendants after
+  // remove()/append() when no custom element has been defined in the document
+  // yet. Prime the registry with an unrelated tag so test-item-host and its
+  // children still exercise the defined-but-detached unupgraded path on WebKit.
+  if (!customElements.get('test-registry-primer')) {
+    customElements.define('test-registry-primer', class extends HTMLElement {});
+  }
   hydratedHost.remove();
   defineTestItemList();
   defineTestCondChild();

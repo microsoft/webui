@@ -15,6 +15,6 @@ microsoft-webui-parser = { path = "../../crates/webui-parser" }
 microsoft-webui-protocol = { path = "../../crates/webui-protocol", features = ["projection-manifest"] }
 microsoft-webui-state = { path = "../../crates/webui-state" }
 proptest = { version = "1.6.0", default-features = false, features = ["std"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 stateright = "0.31.0"
 tempfile = "3.27.0"

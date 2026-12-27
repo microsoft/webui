@@ -177,11 +177,15 @@ jobs:
         run: cargo install --locked cargo-mutants
 
       - name: Run mutation audit on webui-expressions
-        run: cargo mutants -p microsoft-webui-expressions --timeout 60 --output target/mutants-expressions
+        run: |
+          mkdir -p target
+          cargo mutants -p microsoft-webui-expressions --jobs 4 --timeout 60 --output target/mutants-expressions
 
       - name: Run mutation audit on webui-handler kernels
         if: ${{ !cancelled() }}
-        run: cargo mutants -p microsoft-webui-handler --file crates/webui-handler/src/html_encode.rs --file crates/webui-handler/src/route_matcher.rs --timeout 60 --output target/mutants-handler
+        run: |
+          mkdir -p target
+          cargo mutants -p microsoft-webui-handler --file crates/webui-handler/src/html_encode.rs --file crates/webui-handler/src/route_matcher.rs --jobs 4 --timeout 60 --output target/mutants-handler
 
       - name: Upload mutation reports
         if: always()
