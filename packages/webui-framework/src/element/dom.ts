@@ -7,7 +7,7 @@
  */
 
 import {
-  buildSSRIndex,
+  buildSSRIndexAot,
   findByOrdinal,
   rangeChildAt,
 } from './markers.js';
@@ -83,17 +83,50 @@ export function sameBuildId(a: string, b: string): boolean {
   );
 }
 
+function checkBuildId(buildId?: string): void {
+  if (typeof buildId === 'string' && buildId && typeof window < 'u') {
+    const prev = window.__webui?.buildId;
+    if (prev && !sameBuildId(prev, buildId)) buildMismatch();
+    if (!prev) (window.__webui ??= {}).buildId = buildId;
+  }
+}
+
+function applyAotStyles(componentStyles: ComponentStyles): void {
+  const deferLinks = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128) !== 0)
+    && !!lazyAotEngine?.d();
+  if (deferLinks) lazyAotEngine!.r(componentStyles);
+  if (onAotStyles) onAotStyles(componentStyles, deferLinks);
+  else (pendingAotStyles ??= []).push(componentStyles);
+}
+
+function registerOneAot(tag: string, spec: AotComponentSpec): void {
+  const bs = spec.bs;
+  if (bs) for (let j = 0; j < bs.length; j++) registerTrustedBox(bs[j]);
+  else registerTrustedBox(spec.r.h);
+  aotRegistry.set(tag, spec);
+  onAotRegistered?.(tag, spec);
+}
+
+/** Zero-wrapper single-component registration emitted by `aot/components/*.client.mjs`. */
+export function _r1(
+  tag: string,
+  spec: AotComponentSpec,
+  componentStyles?: ComponentStyles,
+  buildId?: string,
+): void {
+  checkBuildId(buildId);
+  if (aotRegistry.get(tag) === spec) return;
+  if (componentStyles) applyAotStyles(componentStyles);
+  registerOneAot(tag, spec);
+}
+
 /** Register compiled AOT component specs, optional stylesheet catalog, and optional buildId. */
 export function registerAotTemplates(
   templates: Readonly<Record<string, AotComponentSpec>>,
   componentStyles?: ComponentStyles,
   buildId?: string,
 ): void {
-  if (typeof buildId === 'string' && buildId && typeof window < 'u') {
-    const prev = window.__webui?.buildId;
-    if (prev && !sameBuildId(prev, buildId)) buildMismatch();
-    if (!prev) (window.__webui ??= {}).buildId = buildId;
-  }
+  checkBuildId(buildId);
   const keys = Object.keys(templates);
   let hasNew = keys.length === 0;
   for (let i = 0; i < keys.length; i++) {
@@ -103,20 +136,9 @@ export function registerAotTemplates(
     }
   }
   if (!hasNew) return;
-  if (componentStyles) {
-    const deferLinks = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128) !== 0)
-      && !!lazyAotEngine?.d();
-    if (deferLinks) lazyAotEngine!.r(componentStyles);
-    if (onAotStyles) onAotStyles(componentStyles, deferLinks);
-    else (pendingAotStyles ??= []).push(componentStyles);
-  }
+  if (componentStyles) applyAotStyles(componentStyles);
   for (let i = 0; i < keys.length; i++) {
-    const tag = keys[i];
-    const spec = templates[tag];
-    registerTrustedBox(spec.r.h);
-    if (spec.bs) for (let j = 0; j < spec.bs.length; j++) registerTrustedBox(spec.bs[j]);
-    aotRegistry.set(tag, spec);
-    onAotRegistered?.(tag, spec);
+    registerOneAot(keys[i], templates[keys[i]]);
   }
 }
 
@@ -655,16 +677,8 @@ export function _mv(container: ParentNode & Node, node: Node, ref: Node | null):
 
 export const _els = collectTemplateElements;
 
-export function _ssi(
-  shape: readonly number[],
-  root: Node,
-  need: number,
-  first: ChildNode | null,
-  end: Node | null,
-) {
-  const idx = buildSSRIndex(shape, root, need, first, end);
-  return { e: idx.elements, c: idx.conds, r: idx.repeats, w: idx.raws };
-}
+/** Build SSR element + marker index without allocating an intermediate wrapper object. */
+export const _ssi = buildSSRIndexAot;
 
 /** First non-style-resource element child starting from `rs?.nextSibling ?? root.firstChild`. */
 export function _fc(root: Node | null | undefined, rangeStart?: Node): Element | null {

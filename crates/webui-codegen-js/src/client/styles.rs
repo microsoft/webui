@@ -91,6 +91,68 @@ pub(crate) fn append_component_styles_export(
     out.push_str("]}};\n");
 }
 
+struct ResolvedStyleUnit<'a> {
+    name: &'a str,
+    strategy: CssStrategy,
+    resource: &'a str,
+    members: Option<&'a [String]>,
+}
+
+fn resolve_chunk_unit_info(
+    protocol: &WebUIProtocol,
+    chunk_idx: u32,
+) -> Option<ResolvedStyleUnit<'_>> {
+    let chunk = protocol.style_chunks.get(chunk_idx as usize)?;
+    let strategy = protocol.css_strategy();
+    let resource = match strategy {
+        CssStrategy::Link => {
+            if chunk.css_href.is_empty() {
+                return None;
+            }
+            chunk.css_href.as_str()
+        }
+        CssStrategy::Style | CssStrategy::Module => {
+            if chunk.css.is_empty() {
+                return None;
+            }
+            chunk.css.as_str()
+        }
+    };
+    Some(ResolvedStyleUnit {
+        name: chunk.name.as_str(),
+        strategy,
+        resource,
+        members: Some(chunk.component_tags.as_slice()),
+    })
+}
+
+fn ensure_style_unit(
+    unit: ResolvedStyleUnit<'_>,
+    units: &mut BTreeMap<String, StyleUnitInfo>,
+    used_stems: &mut HashSet<String>,
+) -> bool {
+    if !units.contains_key(unit.name) {
+        if let Some(entry) =
+            format_style_resource(unit.name, unit.strategy, unit.resource, unit.members)
+        {
+            let base = graph::sanitize_file_stem(unit.name, "style");
+            let file_stem = graph::unique_slug(&base, used_stems);
+            let link_href = (unit.strategy == CssStrategy::Link && !unit.resource.is_empty())
+                .then(|| unit.resource.to_owned());
+            units.insert(
+                unit.name.to_owned(),
+                StyleUnitInfo {
+                    id: unit.name.to_owned(),
+                    file_stem,
+                    js_literal: entry,
+                    link_href,
+                },
+            );
+        }
+    }
+    units.contains_key(unit.name)
+}
+
 fn collect_closure_units(
     protocol: &WebUIProtocol,
     owner: &str,
@@ -108,33 +170,39 @@ fn collect_closure_units(
         let Some(unit) = protocol.style_closure_unit(closure, chunk_index, position) else {
             continue;
         };
-        if ids.iter().any(|existing| existing == unit.name) {
+        // When CSS bundling absorbed `unit.name` into a `StyleChunk`, its standalone
+        // per-component `.css` file is pruned by `prune_superseded_standalone_css`.
+        // Resolve the AOT style module directly to the owning chunk so SPA mounts
+        // never request a pruned standalone `.css` href.
+        let resolved = if unit.chunk.is_none() {
+            if let Some(&chunk_idx) = chunk_index.get(unit.name) {
+                resolve_chunk_unit_info(protocol, chunk_idx)
+            } else {
+                unit.resource.map(|resource| ResolvedStyleUnit {
+                    name: unit.name,
+                    strategy: unit.strategy,
+                    resource,
+                    members: None,
+                })
+            }
+        } else {
+            let members = unit.chunk.and_then(|idx| protocol.style_chunk_members(idx));
+            unit.resource.map(|resource| ResolvedStyleUnit {
+                name: unit.name,
+                strategy: unit.strategy,
+                resource,
+                members,
+            })
+        };
+        let Some(resolved) = resolved else {
+            continue;
+        };
+        if ids.iter().any(|existing| existing == resolved.name) {
             continue;
         }
-        if !units.contains_key(unit.name) {
-            let members = unit.chunk.and_then(|idx| protocol.style_chunk_members(idx));
-            if let Some(entry) = unit
-                .resource
-                .and_then(|res| format_style_resource(unit.name, unit.strategy, res, members))
-            {
-                let base = graph::sanitize_file_stem(unit.name, "style");
-                let file_stem = graph::unique_slug(&base, used_stems);
-                let link_href = (unit.strategy == CssStrategy::Link)
-                    .then(|| unit.resource.unwrap_or_default().to_owned())
-                    .filter(|h| !h.is_empty());
-                units.insert(
-                    unit.name.to_owned(),
-                    StyleUnitInfo {
-                        id: unit.name.to_owned(),
-                        file_stem,
-                        js_literal: entry,
-                        link_href,
-                    },
-                );
-            }
-        }
-        if units.contains_key(unit.name) {
-            ids.push(unit.name.to_owned());
+        let name = resolved.name;
+        if ensure_style_unit(resolved, units, used_stems) {
+            ids.push(name.to_owned());
         }
     }
     ids
@@ -157,29 +225,23 @@ pub(crate) fn build_split_style_plans(
     for (&owner, &comp) in emitted_components {
         let mut ids =
             collect_closure_units(protocol, owner, &chunk_index, &mut units, &mut used_stems);
-        if ids.is_empty()
-            && !protocol.style_closures.contains_key(owner)
-            && !chunk_index.contains_key(owner)
-        {
-            if let (Some(resource), strategy) = protocol.component_data_style_resource(comp) {
-                if !units.contains_key(owner) {
-                    if let Some(entry) = format_style_resource(owner, strategy, resource, None) {
-                        let base = graph::sanitize_file_stem(owner, "style");
-                        let file_stem = graph::unique_slug(&base, &mut used_stems);
-                        let link_href = (strategy == CssStrategy::Link && !resource.is_empty())
-                            .then(|| resource.to_owned());
-                        units.insert(
-                            owner.to_owned(),
-                            StyleUnitInfo {
-                                id: owner.to_owned(),
-                                file_stem,
-                                js_literal: entry,
-                                link_href,
-                            },
-                        );
+        if ids.is_empty() && !protocol.style_closures.contains_key(owner) {
+            if let Some(&chunk_idx) = chunk_index.get(owner) {
+                if let Some(resolved) = resolve_chunk_unit_info(protocol, chunk_idx) {
+                    let name = resolved.name;
+                    if ensure_style_unit(resolved, &mut units, &mut used_stems) {
+                        ids.push(name.to_owned());
                     }
                 }
-                if units.contains_key(owner) {
+            } else if let (Some(resource), strategy) = protocol.component_data_style_resource(comp)
+            {
+                let resolved = ResolvedStyleUnit {
+                    name: owner,
+                    strategy,
+                    resource,
+                    members: None,
+                };
+                if ensure_style_unit(resolved, &mut units, &mut used_stems) {
                     ids.push(owner.to_owned());
                 }
             }

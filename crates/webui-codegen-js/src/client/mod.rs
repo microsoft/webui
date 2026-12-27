@@ -269,7 +269,7 @@ fn emit_component_files(
             }
         }
         let mut imports = RuntimeImports::default();
-        imports.need("_reg");
+        imports.need("_r1");
         let mut body = String::with_capacity(1024);
         emit_block::emit_component(&mut body, &meta, data.ssr_only_html, exported, &mut imports)?;
 
@@ -310,9 +310,9 @@ fn emit_component_files(
 
         comp_js.push_str("let _done;\nexport function register(){if(_done)return;_done=1;");
         comp_js.push_str(&owner_lazy_js);
-        comp_js.push_str("_reg({");
+        comp_js.push_str("_r1(");
         push_js_string(&mut comp_js, tag);
-        comp_js.push_str(":_c0},componentStyles,buildId);}\n");
+        comp_js.push_str(",_c0,componentStyles,buildId);}\n");
         if !exported.is_empty() {
             comp_js.push_str("export const _ob={");
             for (ei, &bi) in exported.iter().enumerate() {

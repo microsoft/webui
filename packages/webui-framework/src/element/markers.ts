@@ -188,16 +188,28 @@ function indexFlatWrapper(
  * whole chain - so `test-hydration-nested` in the hydration benchmark tracks it
  * rather than paying for a cross-section marker-pairing cache.
  */
-export function buildSSRIndex(
+/** Compact zero-wrapper SSR index consumed directly by AOT `_ssi`. */
+export interface AotSSRIndex {
+  e: Array<Node | undefined>;
+  c: Array<Comment | null>;
+  r: SSRRepeatRange[];
+  w: Array<[Comment, Comment]>;
+}
+
+/**
+ * Walk a server-rendered section once against its static layout shape, building
+ * an element lookup table and collecting structural block markers in document order.
+ */
+export function buildSSRIndexAot(
   shape: readonly number[],
   ssrRoot: Node,
   needMarkers: number,
   first: ChildNode | null = ssrRoot.firstChild,
   rangeEnd: Node | null = null,
-): SSRIndex {
+): AotSSRIndex {
   if (!needMarkers) {
     const flat = shape.length === 1 ? [ssrRoot] : indexFlatWrapper(shape, ssrRoot, first, rangeEnd);
-    if (flat) return { elements: flat, conds: EMPTY, repeats: EMPTY, raws: EMPTY };
+    if (flat) return { e: flat, c: EMPTY, r: EMPTY, w: EMPTY };
   }
   const elements: Array<Node | undefined> = [ssrRoot];
   const conds: Array<Comment | null> = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) && (needMarkers & MARKER_NEED_COND) ? [] : EMPTY;
@@ -294,7 +306,18 @@ export function buildSSRIndex(
     while (ssrStackTop > base) ssrStackCur[--ssrStackTop] = null;
   }
 
-  return { elements, conds, repeats, raws };
+  return { e: elements, c: conds, r: repeats, w: raws };
+}
+
+export function buildSSRIndex(
+  shape: readonly number[],
+  ssrRoot: Node,
+  needMarkers: number,
+  first: ChildNode | null = ssrRoot.firstChild,
+  rangeEnd: Node | null = null,
+): SSRIndex {
+  const idx = buildSSRIndexAot(shape, ssrRoot, needMarkers, first, rangeEnd);
+  return { elements: idx.e, conds: idx.c, repeats: idx.r, raws: idx.w };
 }
 
 

@@ -60,7 +60,7 @@ export {
   _stb,
   _vp,
 } from './element/diff.js';
-export { aotRegistry, registerAotTemplates as _reg } from './element/dom.js';
+export { aotRegistry, _r1, registerAotTemplates as _reg } from './element/dom.js';
 export type {
   AotBlockSpec,
   AotComponentSpec,

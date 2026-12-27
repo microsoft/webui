@@ -397,7 +397,7 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
         !code.contains("}}})()"),
         "shared-node condition IIFE must not have an extra closing brace:\n{code}"
     );
-    assert!(code.contains("_reg({\"cond-box\":_c0},componentStyles,buildId)"));
+    assert!(code.contains("_r1(\"cond-box\",_c0,componentStyles,buildId)"));
 
     // Explicit shared-node DAG condition plan (both branches of node 2 jump to node 0)
     // must emit syntactically balanced IIFE (`}})()`, never `}}})()`).
@@ -1075,7 +1075,7 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         .file("aot/components/my-card-v2.client.mjs")
         .expect("sanitized stem for my-card.v2");
     assert!(dotted_mod.contains("export const tag=\"my-card.v2\";"));
-    assert!(dotted_mod.contains("_reg({\"my-card.v2\":_c0}"));
+    assert!(dotted_mod.contains("_r1(\"my-card.v2\",_c0"));
 
     // Self-referential relative route cycle must return Err(InvalidProtocol), never hang.
     use webui_protocol::{
@@ -1374,4 +1374,91 @@ fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_laz
     assert!(!entry.contains("lazy.client.mjs"));
     assert!(home.contains("_rll(") && !home.contains("task-view::lazy:"));
     assert!(task.contains("_rll(") && task.contains("task-view::lazy:"));
+    assert!(home.contains("_r1(\"home-view\",_c0,componentStyles,buildId)"));
+}
+
+#[test]
+fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_standalone_css() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><home-page></home-page></body></html>",
+        ),
+        (
+            "home-page/home-page.html",
+            "<section class=\"home\"><if condition=\"showGrid\"><tile-grid></tile-grid></if><suggestion-card></suggestion-card></section>",
+        ),
+        ("home-page/home-page.css", ".home { display: grid; }"),
+        ("home-page/home-page.ts", "export class HomePage {}"),
+        (
+            "tile-grid/tile-grid.html",
+            "<div class=\"tiles\"><button @click=\"{onA()}\">A</button><button @click=\"{onB()}\">B</button><button @click=\"{onC()}\">C</button><span data-a=\"{{label}}\">{{label}}</span></div>",
+        ),
+        ("tile-grid/tile-grid.css", ".tiles { gap: 8px; }"),
+        ("tile-grid/tile-grid.ts", "export class TileGrid {}"),
+        (
+            "suggestion-card/suggestion-card.html",
+            "<article class=\"card\">{{title}}</article>",
+        ),
+        ("suggestion-card/suggestion-card.css", ".card { padding: 8px; }"),
+        (
+            "suggestion-card/suggestion-card.ts",
+            "export class SuggestionCard {}",
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        css_bundle: true,
+        prune_standalone_css: true,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("bundled light-dom build");
+
+    let emitted_css: std::collections::HashSet<&str> = built
+        .css_files
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert!(
+        !emitted_css.contains("tile-grid.css") && !emitted_css.contains("suggestion-card.css"),
+        "bundled member standalone CSS files must be pruned: {emitted_css:?}"
+    );
+
+    let client = built.js_client_output.as_ref().expect("AOT client output");
+    for file in &client.files {
+        if file.path.starts_with("aot/styles/") && file.path.ends_with(".client.mjs") {
+            assert!(
+                !file.content.contains("\"tile-grid.css\"")
+                    && !file.content.contains("\"suggestion-card.css\""),
+                "style module {} must never reference a pruned standalone .css href:\n{}",
+                file.path,
+                file.content
+            );
+        }
+    }
+
+    let tile_mod = client
+        .file("aot/components/tile-grid.client.mjs")
+        .expect("tile-grid module");
+    let card_mod = client
+        .file("aot/components/suggestion-card.client.mjs")
+        .expect("suggestion-card module");
+    assert!(
+        tile_mod.contains("../styles/_chunk-") && card_mod.contains("../styles/_chunk-"),
+        "bundled member components must import their merged chunk style module:\ntile={tile_mod}\ncard={card_mod}"
+    );
+    // Also verify shared `_w0_r` event wiring and hoisted `rk&&!_hs` guard on `tile-grid`.
+    assert!(
+        tile_mod.contains("function _w0_r(") && tile_mod.matches("_ev(").count() == 3,
+        "expected shared _w0_r wiring emitted once instead of duplicated in _m and _y:\n{tile_mod}"
+    );
+    assert!(
+        tile_mod.contains("if(rk&&!_hs(h,s,\"label\"))break;")
+            && tile_mod.matches("_hs(h,s,\"label\")").count() == 1,
+        "expected hoisted per-key _hs guard emitted once for multi-binding key `label`:\n{tile_mod}"
+    );
 }

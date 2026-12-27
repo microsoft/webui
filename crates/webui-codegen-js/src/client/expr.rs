@@ -487,26 +487,37 @@ fn resolve_path(paths: &[PathSpec], idx: usize) -> Result<&PathSpec, CodegenErro
         .ok_or_else(|| CodegenError::InvalidProtocol(format!("path index {idx} out of bounds")))
 }
 
-/// Emit a runtime `hasStateRoot` guard expression for a list of path refs when `rk` is true.
-pub(crate) fn emit_paths_known_guard(
+/// Emit a runtime `hasStateRoot` guard expression for `path_refs` when `rk` is true,
+/// omitting any `PathSpec::Single(k)` already guaranteed by an enclosing hoisted guard.
+/// Returns `true` if a guard condition was written to `out`.
+pub(crate) fn emit_paths_known_guard_skip(
     out: &mut String,
     path_refs: &[usize],
     paths: &[PathSpec],
     imports: &mut RuntimeImports,
-) -> Result<(), CodegenError> {
+    skip_single_root: Option<&str>,
+) -> Result<bool, CodegenError> {
     if path_refs.is_empty() {
-        out.push_str("true");
-        return Ok(());
+        return Ok(false);
     }
-    imports.need("_hs");
-    out.push_str("!rk||");
     let mut seen: BTreeSet<usize> = BTreeSet::new();
     let mut unique: Vec<usize> = Vec::with_capacity(path_refs.len());
     for &idx in path_refs {
+        let path = resolve_path(paths, idx)?;
+        if let (Some(skip), PathSpec::Single(s)) = (skip_single_root, path) {
+            if s == skip {
+                continue;
+            }
+        }
         if seen.insert(idx) {
             unique.push(idx);
         }
     }
+    if unique.is_empty() {
+        return Ok(false);
+    }
+    imports.need("_hs");
+    out.push_str("!rk||");
     if unique.len() > 1 {
         out.push('(');
     }
@@ -522,7 +533,7 @@ pub(crate) fn emit_paths_known_guard(
     if unique.len() > 1 {
         out.push(')');
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Emit a compact `PathSpec` literal: dot-joined string `"a.b"` when segments contain no `.`

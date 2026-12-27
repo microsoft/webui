@@ -263,6 +263,7 @@ test('loadRouteAotClient matches SSR priority: literal-only specificity, declara
     writeFileSync(
       join(dir, 'mock-rt.mjs'),
       `export const registered = [];
+       export function _r1(tag) { registered.push(tag); }
        export function _reg(map) { registered.push(...Object.keys(map)); }
        export function _clf() { return {}; }
        export function _els() { return []; }
@@ -351,6 +352,7 @@ test('loadRouteAotClient loads all matched routes across independent fragment-lo
     writeFileSync(
       join(dir, 'mock-rt.mjs'),
       `export const registered = [];
+       export function _r1(tag) { registered.push(tag); }
        export function _reg(map) { registered.push(...Object.keys(map)); }
        export function _clf() { return {}; }
        export function _els() { return []; }
