@@ -99,6 +99,7 @@ use virtual_plan::{
 
 pub use hydration_reads::ReactiveReadTriggers;
 pub use reactive_reads::finalize_hydration_reads;
+pub use template_dependencies::finalize_descendant_state;
 
 /// A component whose plugin-facing template HTML has been captured for compilation.
 /// Repeated tracking for the same tag updates the stored template so the plugin
@@ -2355,11 +2356,13 @@ fn compile_to_metadata_with_dom(
 ) -> Result<TemplateMeta> {
     let mut blocks = CompileBlocks::default();
     let source = input.source;
-    let mut root = compile_section(
+    let mut root = TemplateSectionMeta::default();
+    compile_section(
         component,
         input,
         &mut blocks,
         SectionCompileContext::default(),
+        &mut root,
     )?;
     blocks.resolve(component, source, &mut root)?;
     propagate_form_controls(&mut root, &mut blocks.blocks);
@@ -2439,37 +2442,17 @@ fn compile_section<'a>(
     source: TemplateSource<'a>,
     blocks: &mut CompileBlocks<'a>,
     context: SectionCompileContext,
-) -> Result<TemplateSectionMeta> {
+    meta: &mut TemplateSectionMeta,
+) -> Result<()> {
     let source = if source.trim_boundary_formatting && !context.preserve_whitespace {
         source.with_trimmed_leading_boundary()
     } else {
         source
     };
     let input = source.html();
-    let mut meta = TemplateSectionMeta {
-        html: String::with_capacity(input.len()),
-        initial_namespace: context.initial_namespace,
-        initial_preserve_whitespace: context.preserve_whitespace,
-        text_bindings: Vec::new(),
-        text_marker_offsets: Vec::new(),
-        text_runs: Vec::new(),
-        attr_bindings: Vec::new(),
-        attr_groups: Vec::new(),
-        conditionals: Vec::new(),
-        condition_slots: Vec::new(),
-        lazy_conditions: Vec::new(),
-        repeats: Vec::new(),
-        repeat_slots: Vec::new(),
-        virtual_plans: Vec::new(),
-        events: Vec::new(),
-        event_targets: Vec::new(),
-        refs: Vec::new(),
-        child_uses: Vec::new(),
-        ssr_layout: SsrLayout::default(),
-        has_form_controls: false,
-        inert_conditionals: Vec::new(),
-        blueprint_dom: None,
-    };
+    meta.html.reserve(input.len());
+    meta.initial_namespace = context.initial_namespace;
+    meta.initial_preserve_whitespace = context.preserve_whitespace;
 
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -2486,9 +2469,13 @@ fn compile_section<'a>(
             continue;
         }
 
-        if let Some(next) = compile_text_binding_at(input, i, &mut meta) {
-            i = next;
-            continue;
+        match compile_text_binding_at(component, input, i, meta) {
+            Ok(Some(next)) => {
+                i = next;
+                continue;
+            }
+            Ok(None) => {}
+            Err(diag) => return Err(crate::ParserError::Template(diag)),
         }
 
         // <if condition="...">...</if> → marker + conditional
@@ -2519,7 +2506,11 @@ fn compile_section<'a>(
                         .slice(i..len)
                         .locate_error(error.component(component).into()));
                 }
-                if let Some((cond, body, consumed)) = parse_if_block(source.slice(i..len)) {
+                let parsed_if = match parse_if_block(component, source.slice(i..len)) {
+                    Ok(v) => v,
+                    Err(diag) => return Err(crate::ParserError::Template(diag)),
+                };
+                if let Some((cond, body, consumed)) = parsed_if {
                     strip_pending_formatting(
                         input,
                         last_markup_end,
@@ -2538,7 +2529,8 @@ fn compile_section<'a>(
                             id: crate::lazy::fragment_id(component, blocks.lazy.len()),
                         });
                     }
-                    let block = compile_section(
+                    let mut block = TemplateSectionMeta::default();
+                    compile_section(
                         component,
                         body,
                         blocks,
@@ -2547,6 +2539,7 @@ fn compile_section<'a>(
                             in_inert_template: is_inert,
                             preserve_whitespace: preserve_ws.active(),
                         },
+                        &mut block,
                     )?;
                     blocks.blocks[block_index] = block;
                     let idx = meta.conditionals.len();
@@ -2593,7 +2586,8 @@ fn compile_section<'a>(
                         } else {
                             is_inert
                         };
-                        let block = compile_section(
+                        let mut block = TemplateSectionMeta::default();
+                        compile_section(
                             component,
                             repeat.body,
                             blocks,
@@ -2601,6 +2595,7 @@ fn compile_section<'a>(
                                 in_inert_template: body_inert,
                                 ..callsite_context
                             },
+                            &mut block,
                         )?;
                         blocks.blocks[site.block_index] = block;
                     }
@@ -2635,7 +2630,11 @@ fn compile_section<'a>(
                     &mut meta.html,
                 );
                 meta.html.push_str(&input[i..open_end]);
-                compile_style_content(&input[open_end..close_start], &mut meta);
+                if let Err(diag) =
+                    compile_style_content(component, &input[open_end..close_start], meta)
+                {
+                    return Err(crate::ParserError::Template(diag));
+                }
                 meta.html.push_str(&input[close_start..close_end]);
                 i = close_end;
                 last_markup_end = i;
@@ -2689,7 +2688,7 @@ fn compile_section<'a>(
             let tag_abs_start = source.range.start + i;
             let binding_start = meta.attr_bindings.len();
             if let Some((tag_html, consumed)) =
-                parse_regular_tag(component, remaining, &mut meta, &source, tag_abs_start)?
+                parse_regular_tag(component, remaining, meta, &source, tag_abs_start)?
             {
                 strip_pending_formatting(
                     input,
@@ -2699,7 +2698,7 @@ fn compile_section<'a>(
                     &mut meta.html,
                 );
                 record_live_form_control(
-                    &mut meta,
+                    meta,
                     opening_tag,
                     !is_inert && namespaces.is_html_context(),
                     !is_inert,
@@ -2754,7 +2753,7 @@ fn compile_section<'a>(
         let trailing = len - last_markup_end;
         meta.html.truncate(meta.html.len() - trailing);
     }
-    Ok(meta)
+    Ok(())
 }
 
 #[inline]
@@ -2967,10 +2966,11 @@ fn advance_compiled_tag<'a>(
 }
 
 fn compile_text_binding_at(
+    component: &str,
     input: &str,
     index: usize,
     meta: &mut TemplateSectionMeta,
-) -> Option<usize> {
+) -> std::result::Result<Option<usize>, Box<Diagnostic>> {
     let bytes = input.as_bytes();
 
     if index + 4 < bytes.len()
@@ -2980,24 +2980,34 @@ fn compile_text_binding_at(
     {
         if let Some(end) = find_brace_end(input, index + 3, 3) {
             let expr = input[index + 3..end].trim();
+            if !crate::is_valid_binding_path(expr) {
+                return Err(Box::new(invalid_compiled_binding_error(
+                    component, None, None, expr, true,
+                )));
+            }
             let idx = meta.text_bindings.len();
             meta.text_bindings.push((expr.to_string(), true));
             emit_text_marker(meta, idx);
-            return Some(end + 3);
+            return Ok(Some(end + 3));
         }
     }
 
     if index + 3 < bytes.len() && bytes[index] == b'{' && bytes[index + 1] == b'{' {
         if let Some(end) = find_brace_end(input, index + 2, 2) {
             let expr = input[index + 2..end].trim();
+            if !crate::is_valid_binding_path(expr) {
+                return Err(Box::new(invalid_compiled_binding_error(
+                    component, None, None, expr, false,
+                )));
+            }
             let idx = meta.text_bindings.len();
             meta.text_bindings.push((expr.to_string(), false));
             emit_text_marker(meta, idx);
-            return Some(end + 2);
+            return Ok(Some(end + 2));
         }
     }
 
-    None
+    Ok(None)
 }
 
 fn emit_text_marker(meta: &mut TemplateSectionMeta, index: usize) {
@@ -3007,7 +3017,11 @@ fn emit_text_marker(meta: &mut TemplateSectionMeta, index: usize) {
     meta.html.push_str(TEXT_MARKER_SUFFIX);
 }
 
-fn compile_style_content(input: &str, meta: &mut TemplateSectionMeta) {
+fn compile_style_content(
+    component: &str,
+    input: &str,
+    meta: &mut TemplateSectionMeta,
+) -> std::result::Result<(), Box<Diagnostic>> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut index = 0usize;
@@ -3039,7 +3053,7 @@ fn compile_style_content(input: &str, meta: &mut TemplateSectionMeta) {
             continue;
         }
 
-        if let Some(next) = compile_text_binding_at(input, index, meta) {
+        if let Some(next) = compile_text_binding_at(component, input, index, meta)? {
             index = next;
             continue;
         }
@@ -3050,6 +3064,7 @@ fn compile_style_content(input: &str, meta: &mut TemplateSectionMeta) {
         meta.html.push(ch);
         index += ch.len_utf8();
     }
+    Ok(())
 }
 
 fn compile_css_signal_comment(comment: &str, meta: &mut TemplateSectionMeta) -> bool {
@@ -4195,33 +4210,127 @@ fn parse_light_root_template_wrapper(html: &str) -> Option<Range<usize>> {
 /// Parse `<if condition="EXPR">BODY</if>` → `(condition, body, bytes_consumed)`.
 ///
 /// Nested blocks are compiled separately into their owning metadata sections.
-fn parse_if_block(
-    source: TemplateSource<'_>,
-) -> Option<(ConditionExpr, TemplateSource<'_>, usize)> {
+fn parse_if_block<'a>(
+    component: &str,
+    source: TemplateSource<'a>,
+) -> std::result::Result<Option<(ConditionExpr, TemplateSource<'a>, usize)>, Box<Diagnostic>> {
     let input = source.html();
-    let tag = parse_tag(input)?;
-    let condition = compile_condition_expr(tag.attr("condition")?);
+    let Some(tag) = parse_tag(input) else {
+        return Ok(None);
+    };
+    let Some(raw_cond) = tag.attr("condition") else {
+        return Ok(None);
+    };
+    let condition = compile_condition_expr_diag(component, Some("if"), "condition", raw_cond)?;
     let body_start = tag.close + 1;
-    let (body_end, close_end) = find_matching_end(input, tag.name, body_start)?;
-    Some((
+    let Some((body_end, close_end)) = find_matching_end(input, tag.name, body_start) else {
+        return Ok(None);
+    };
+    Ok(Some((
         condition,
         source
             .slice(body_start..body_end)
             .trim_boundary_formatting(),
         close_end,
-    ))
+    )))
 }
 
-fn compile_condition_expr(input: &str) -> ConditionExpr {
-    let input = crate::strip_condition_braces(input);
+fn compile_condition_expr_diag(
+    component: &str,
+    element: Option<&str>,
+    attr_name: &str,
+    input: &str,
+) -> std::result::Result<ConditionExpr, Box<Diagnostic>> {
+    let stripped = crate::strip_condition_braces(input);
     let parser = ConditionParser::new();
-    match parser.parse(input) {
-        Ok(condition) => condition,
-        // Component HTML is compiled after the main parser has already validated
-        // condition syntax. Keep the emitted metadata structurally valid if that
-        // earlier guarantee regresses.
-        Err(_) => ConditionExpr::identifier(input),
+    parser.parse(stripped).map_err(|err| {
+        Box::new(invalid_compiled_condition_error(
+            component, element, attr_name, input, &err,
+        ))
+    })
+}
+
+fn compile_condition_expr(
+    component: &str,
+    element: Option<&str>,
+    attr_name: &str,
+    input: &str,
+) -> Result<ConditionExpr> {
+    compile_condition_expr_diag(component, element, attr_name, input)
+        .map_err(crate::ParserError::Template)
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_compiled_condition_error(
+    component: &str,
+    element: Option<&str>,
+    attr_name: &str,
+    raw_input: &str,
+    err: &crate::ParserError,
+) -> Diagnostic {
+    let (code, title) = if attr_name == "condition" && element == Some("if") {
+        (
+            codes::INVALID_IF_CONDITION,
+            "invalid <if> condition expression".to_string(),
+        )
+    } else if attr_name.starts_with(':') {
+        (
+            codes::INVALID_NATIVE_PROPERTY,
+            format!("invalid condition expression in {attr_name} binding"),
+        )
+    } else {
+        (
+            codes::INVALID_BOOLEAN_CONDITION,
+            format!("invalid condition expression in `{attr_name}` attribute"),
+        )
+    };
+    let mut diag = Diagnostic::error(title)
+        .code(code)
+        .component(component)
+        .snippet(format!("{attr_name}=\"{raw_input}\""))
+        .help(format!(
+            "{err}; use a valid WebUI condition such as `isActive`, `!hidden`, or `status == 'ready'`"
+        ));
+    if let Some(tag) = element {
+        diag = diag.element(tag);
     }
+    diag
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_compiled_binding_error(
+    component: &str,
+    element: Option<&str>,
+    attr_name: Option<&str>,
+    expr: &str,
+    raw: bool,
+) -> Diagnostic {
+    let snippet = if let Some(name) = attr_name {
+        if raw {
+            format!("{name}=\"{{{{{{{expr}}}}}}}\"")
+        } else {
+            format!("{name}=\"{{{{{expr}}}}}\"")
+        }
+    } else if raw {
+        format!("{{{{{{{expr}}}}}}}")
+    } else {
+        format!("{{{{{expr}}}}}")
+    };
+    let title = match attr_name {
+        Some(name) => format!("invalid binding expression in `{name}` attribute"),
+        None => "invalid binding expression".to_string(),
+    };
+    let mut diag = Diagnostic::error(title)
+        .code(codes::INVALID_BINDING_EXPRESSION)
+        .component(component)
+        .snippet(snippet)
+        .help(crate::binding_expression_help(expr));
+    if let Some(tag) = element {
+        diag = diag.element(tag);
+    }
+    diag
 }
 
 /// Parse a `<for>` block and the optional key on its first child.
@@ -4871,9 +4980,11 @@ fn parse_regular_tag(
         if let Some(bool_name) = name.strip_prefix('?') {
             if let Some(raw_value) = value.and_then(extract_single_handlebars) {
                 let attr_index = meta.attr_bindings.len();
+                let condition =
+                    compile_condition_expr(component, Some(tag_name), name, &raw_value)?;
                 meta.attr_bindings.push(CompiledAttrBinding::Boolean {
                     name: bool_name.to_string(),
-                    condition: compile_condition_expr(&raw_value),
+                    condition,
                 });
                 binding_count += 1;
                 if let Some(child) = &mut child_use {
@@ -4888,6 +4999,16 @@ fn parse_regular_tag(
         if let Some(prop) = name.strip_prefix(':') {
             if let Some(raw_value) = value.and_then(extract_single_handlebars) {
                 if is_custom {
+                    if !crate::is_valid_binding_path(&raw_value) {
+                        return Err(invalid_compiled_binding_error(
+                            component,
+                            Some(tag_name),
+                            Some(name),
+                            &raw_value,
+                            false,
+                        )
+                        .into());
+                    }
                     // Strip the ':' prefix and convert to camelCase for the JS property name.
                     // The runtime uses el[name] = value directly — no conversion needed.
                     let attr_index = meta.attr_bindings.len();
@@ -4906,6 +5027,16 @@ fn parse_regular_tag(
                     let prime = matches!(spec.ssr, crate::native_property::NativePropertySsr::None);
                     let binding = match spec.kind {
                         crate::native_property::NativePropertyKind::String => {
+                            if !crate::is_valid_binding_path(&raw_value) {
+                                return Err(invalid_compiled_binding_error(
+                                    component,
+                                    Some(tag_name),
+                                    Some(name),
+                                    &raw_value,
+                                    false,
+                                )
+                                .into());
+                            }
                             CompiledAttrBinding::NativeStringProp {
                                 name: spec.js_name,
                                 value: raw_value,
@@ -4914,7 +5045,12 @@ fn parse_regular_tag(
                         crate::native_property::NativePropertyKind::Boolean => {
                             CompiledAttrBinding::NativeBoolProp {
                                 name: spec.js_name,
-                                condition: compile_condition_expr(&raw_value),
+                                condition: compile_condition_expr(
+                                    component,
+                                    Some(tag_name),
+                                    name,
+                                    &raw_value,
+                                )?,
                                 prime,
                             }
                         }
@@ -4927,7 +5063,7 @@ fn parse_regular_tag(
         }
 
         if let Some(raw_value) = value {
-            if let Some(parts) = parse_attr_parts(raw_value) {
+            if let Some(parts) = parse_attr_parts(component, tag_name, name, raw_value)? {
                 let attr_index = meta.attr_bindings.len();
                 let is_simple =
                     parts.len() == 1 && matches!(parts.first(), Some(CompiledAttrPart::Dynamic(_)));
@@ -5215,7 +5351,12 @@ fn extract_single_handlebars(value: &str) -> Option<String> {
     None
 }
 
-fn parse_attr_parts(value: &str) -> Option<Vec<CompiledAttrPart>> {
+fn parse_attr_parts(
+    component: &str,
+    element: &str,
+    attr_name: &str,
+    value: &str,
+) -> Result<Option<Vec<CompiledAttrPart>>> {
     let bytes = value.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -5232,12 +5373,21 @@ fn parse_attr_parts(value: &str) -> Option<Vec<CompiledAttrPart>> {
             };
 
             if let Some(end) = find_brace_end(value, i + brace_count, brace_count) {
+                let expr = value[i + brace_count..end].trim();
+                if !crate::is_valid_binding_path(expr) {
+                    return Err(invalid_compiled_binding_error(
+                        component,
+                        Some(element),
+                        Some(attr_name),
+                        expr,
+                        brace_count == 3,
+                    )
+                    .into());
+                }
                 if last < i {
                     parts.push(CompiledAttrPart::Static(value[last..i].to_string()));
                 }
-                parts.push(CompiledAttrPart::Dynamic(
-                    value[i + brace_count..end].trim().to_string(),
-                ));
+                parts.push(CompiledAttrPart::Dynamic(expr.to_string()));
                 dynamic_found = true;
                 i = end + brace_count;
                 last = i;
@@ -5249,14 +5399,14 @@ fn parse_attr_parts(value: &str) -> Option<Vec<CompiledAttrPart>> {
     }
 
     if !dynamic_found {
-        return None;
+        return Ok(None);
     }
 
     if last < len {
         parts.push(CompiledAttrPart::Static(value[last..].to_string()));
     }
 
-    Some(parts)
+    Ok(Some(parts))
 }
 
 /// Extract `@event` bindings from the opening `<template>` tag.
@@ -6436,7 +6586,9 @@ mod tests {
     #[test]
     fn test_parse_if_block_ignores_close_marker_inside_attr_value() {
         let input = r#"<if condition="count > 0"><div data-note="</if>">yes</div></if>"#;
-        let (_, body, consumed) = parse_if_block(input.into()).expect("if block should parse");
+        let (_, body, consumed) = parse_if_block("test-comp", input.into())
+            .expect("if block should compile")
+            .expect("if block should parse");
 
         assert_eq!(body.html(), r#"<div data-note="</if>">yes</div>"#);
         assert_eq!(consumed, input.len());
@@ -7623,19 +7775,17 @@ mod tests {
     fn test_js_string_escaping() {
         let payload = generate_compiled_template_payload(
             "my-comp",
-            r#"<if condition="name == &quot;test&quot;"><span>ok</span></if>"#,
+            r#"<if condition="name == 'a&quot;b'"><span>ok</span></if>"#,
         );
         assert!(
             payload.template_json.contains(r#","c":["#),
             "conditional array present"
         );
-        // The right-side literal should remain properly escaped in the AST payload.
+        // The right-side string literal should remain properly escaped in the AST payload.
         assert!(
-            payload.template_json.contains(r#"[[11,0,1],[0,1]]"#)
-                && payload
-                    .template_json
-                    .contains(r#""p":["name","&quot;test&quot;"]"#),
-            "condition plan preserves the escaped operand: {}",
+            payload.template_json.contains(r#"[[3,0,"a&quot;b"],[0]]"#)
+                && payload.template_json.contains(r#""p":["name"]"#),
+            "condition plan preserves the escaped string literal: {}",
             payload.template_json
         );
         assert!(
@@ -8013,5 +8163,86 @@ mod tests {
             root_part.contains(r#","fc":1"#),
             "root must receive fc:1 from deep leaf block"
         );
+    }
+
+    #[test]
+    fn test_compiled_template_rejects_bogus_expressions_explicitly() {
+        let cases: &[(&str, &str)] = &[
+            (
+                r#"<if condition="a + b == 1"><span>x</span></if>"#,
+                codes::INVALID_IF_CONDITION,
+            ),
+            (
+                r#"<if condition="name == &quot;test&quot;"><span>x</span></if>"#,
+                codes::INVALID_IF_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{a ? true : false}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<button ?disabled="{{a !== b}}">Go</button>"#,
+                codes::INVALID_BOOLEAN_CONDITION,
+            ),
+            (
+                r#"<input :checked="{{foo()}}" />"#,
+                codes::INVALID_NATIVE_PROPERTY,
+            ),
+            (
+                r#"<input :value="{{a + b}}" />"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<my-card :data="{{a ? b : c}}"></my-card>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<div title="{{a == b}}"></div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<div class="prefix {{fn()}}"></div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<span>{{a ? 'yes' : 'no'}}</span>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+            (
+                r#"<div>{{{a + b}}}</div>"#,
+                codes::INVALID_BINDING_EXPRESSION,
+            ),
+        ];
+
+        for (html, expected_code) in cases {
+            let Err(err) = super::generate_compiled_template_with_root_source(
+                html,
+                html,
+                super::TemplatePayloadOptions {
+                    owner: "bad-expr",
+                    shadow_dom: true,
+                    emit_static_host: false,
+                    compile_hydration_reads: false,
+                },
+            ) else {
+                panic!("expected `{html}` to fail explicitly");
+            };
+            let crate::ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic for `{html}`, got: {err:?}");
+            };
+            assert_eq!(
+                diag.error_code(),
+                Some(*expected_code),
+                "unexpected code for `{html}`: {diag}"
+            );
+            assert!(
+                !diag.to_string().contains('\x1b'),
+                "diagnostic must be plain color-free text: {diag}"
+            );
+            assert!(
+                diag.help_text().is_some(),
+                "diagnostic must include actionable help for `{html}`: {diag}"
+            );
+        }
     }
 }

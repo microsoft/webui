@@ -296,13 +296,21 @@ impl PreparedBuild {
         self.dematerialize_late_manifest_leaves_if_needed()?;
         let attr_properties =
             apply_projection(&mut self.raw, &self.options, &mut self.lazy_pack_files)?;
+        let ds_changed = webui_parser::plugin::webui::finalize_descendant_state(
+            &mut self.raw.protocol,
+            &mut self.raw.component_templates,
+        )
+        .map_err(|source| WebUIError::Parse {
+            context: "Failed to finalize descendant state metadata".to_string(),
+            source,
+        })?;
         let module_chunks: std::collections::HashMap<String, Vec<String>> = self
             .lazy_pack_files
             .iter()
             .filter(|pack| !pack.is_shared_chunk() && !pack.module_chunks.is_empty())
             .map(|pack| (pack.region.clone(), pack.module_chunks.clone()))
             .collect();
-        if !module_chunks.is_empty() {
+        if !module_chunks.is_empty() || (ds_changed && !self.lazy_pack_files.is_empty()) {
             let mut scripts_by_region: std::collections::HashMap<
                 String,
                 Vec<webui_handler::lazy_packs::LazyScript>,

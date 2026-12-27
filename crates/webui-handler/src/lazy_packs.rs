@@ -189,7 +189,7 @@ pub fn emit(protocol: &mut WebUIProtocol) -> Result<Vec<LazyPackFile>> {
 
 /// Re-emit every lazy-region pack in dependency order with resolved
 /// `module_chunks` (`TemplateMeta.lm`) so nested owner templates inside parent
-/// packs carry updated `lm`, pack hashes, and `lp` references.
+/// packs carry updated `ds`/`lm`, pack hashes, and `lp` references.
 ///
 /// # Errors
 ///
@@ -198,9 +198,7 @@ pub fn emit_with_module_chunks(
     protocol: &mut WebUIProtocol,
     module_chunks: &HashMap<String, Vec<String>>,
 ) -> Result<Vec<LazyPackFile>> {
-    if !module_chunks.is_empty() {
-        strip_appended_references(protocol);
-    }
+    strip_appended_references(protocol);
     let mut regions: Vec<String> = protocol
         .client_fragments
         .iter()
@@ -634,5 +632,36 @@ mod tests {
         assert!(first.starts_with("app-shell.") && first.ends_with(".json"));
         assert_eq!(first.len(), "app-shell.".len() + 16 + ".json".len());
         assert!(file_name("päge:x", "{}").starts_with("p_ge_x."));
+    }
+
+    #[test]
+    fn re_emitting_packs_without_module_chunks_replaces_existing_references_idempotently() {
+        let mut protocol = fixture();
+        protocol
+            .components
+            .get_mut("settings-form")
+            .unwrap()
+            .css_href = "settings-form.css".to_owned();
+        protocol.populate_style_closures(&["app-shell"]);
+
+        let first = emit(&mut protocol).unwrap();
+        let owner_after_first = protocol.components["app-shell"].template_json.clone();
+        assert_eq!(owner_after_first.matches(r#""lp":"#).count(), 1);
+        assert_eq!(owner_after_first.matches(r#""lc":"#).count(), 1);
+
+        let second = emit_with_module_chunks(&mut protocol, &HashMap::new()).unwrap();
+        assert_eq!(second, first);
+        let owner_after_second = &protocol.components["app-shell"].template_json;
+        assert_eq!(
+            owner_after_second.matches(r#""lp":"#).count(),
+            1,
+            "re-emitting with empty module_chunks must not duplicate lp: {owner_after_second}"
+        );
+        assert_eq!(
+            owner_after_second.matches(r#""lc":"#).count(),
+            1,
+            "re-emitting with empty module_chunks must not duplicate lc: {owner_after_second}"
+        );
+        assert_eq!(owner_after_second, &owner_after_first);
     }
 }

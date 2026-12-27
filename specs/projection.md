@@ -107,12 +107,15 @@ root, enclosing `<for>` scopes and keys needed by event or reactive descendants,
 and free reads of descendant components reachable inside mountable blocks
 (merged into the mounting parent's plan, gated behind every enclosing
 `<if lazy>` edge chain so inactive lazy regions select nothing until open, and
-forwarded at mount time via projection-independent `ds` metadata propagated
-across both eager and lazy descendant edges - a sorted root list for
-scriptless descendants or `1` when scripted descendants are reachable - so
-static-only routes emit zero state, ancestor-retained roots still reach nested
-lazy descendants, and explicit callsite attributes or `:prop` bindings take
-precedence). Non-selecting conflict guards (marked with
+forwarded at mount time via `ds` metadata propagated across both eager and
+lazy descendant edges - narrowed during finalization to a sorted root list for
+scriptless descendants and scripted descendants with proven exact projection
+(`Keys`/`None`), falling back to `1` only when a reachable mountable
+descendant remains in `All` mode (or for pre-projection standalone component
+assets) - so static-only routes emit zero state, unrelated host/sibling keys
+never collide across nested custom elements, ancestor-retained roots still
+reach nested lazy descendants, and explicit callsite attributes or `:prop`
+bindings take precedence). Non-selecting conflict guards (marked with
 `reaches_event = false`) preserve full values across components at any depth
 when another consumer reads `.length` on the same path or passes a prefix of a
 selected path via `:prop`, without selecting that root on routes where no

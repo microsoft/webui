@@ -300,6 +300,10 @@ pub mod codes {
     pub const UNSLOTTED_LIGHT_CONTENT: &str = "unslotted-light-content";
     /// Caller passthrough attributes target a multi-root `<template w-inline>` with no `w-attrs` element (or duplicate `w-attrs`).
     pub const AMBIGUOUS_FRAGMENT_ATTR_TARGET: &str = "ambiguous-fragment-attr-target";
+    /// A `{{...}}` or `{{{...}}}` text, attribute, or `:prop` binding contains an invalid or unsupported expression.
+    pub const INVALID_BINDING_EXPRESSION: &str = "invalid-binding-expression";
+    /// A `?attr="{{...}}"` boolean attribute contains a malformed or unsupported condition expression.
+    pub const INVALID_BOOLEAN_CONDITION: &str = "invalid-boolean-condition";
 }
 
 /// A build-time template-authoring diagnostic.

@@ -570,15 +570,16 @@ Native form attributes update HTML defaults. The browser owns live
 selection, edits, and form reset. Use `value="{{...}}"`, `?checked`,
 `?selected`, and `<textarea>{{note}}</textarea>` for HTML defaults, or explicit
 `:prop` bindings on supported native form controls (`:value` on `<input>` with
-an omitted or static non-file `type` and `<textarea>`, `:checked` on `<input>`,
+an omitted, non-file, or dynamic `type` and `<textarea>`, `:checked` on `<input>`,
 `:indeterminate` on `<input>`, `:selected` on `<option>`, `:disabled`,
 `:readOnly`, and `:multiple`) to assign live DOM properties directly. Boolean
 native property bindings accept condition expressions such as
 `:checked="{{selectedGroup == g}}"` and
 `:selected="{{item.id == selectedId}}"`. SSR emits matching HTML defaults
 (including escaped content inside an empty `<textarea :value="{{note}}"></textarea>`),
-while client-only `:indeterminate` primes on hydration and requires an authored
-`.ts`/`.js` component file. For `<select>` selection, bind `:selected` on each
+while client-only `:indeterminate` primes on hydration and requires a scripted
+enclosing component (including when expanded from `<template w-inline>` /
+`<template w-inline="host">`). For `<select>` selection, bind `:selected` on each
 `<option>`.
 
 Builds emit a non-fatal `native-control-attribute` warning when a native form

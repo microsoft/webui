@@ -44,7 +44,6 @@ struct CompiledInlineFragment {
     body_html: String,
     has_css: bool,
     style_sites: Vec<(usize, String)>,
-    style_tags: Vec<String>,
     slots: SlotCatalog,
     free_roots: BTreeSet<String>,
     attr_target: FragmentAttrTarget,
@@ -156,19 +155,11 @@ impl FragmentPlan {
             let authored_ref = authored
                 .as_deref()
                 .or_else(|| registry.get(&tag).map(|c| c.html_content.as_str()));
-            let (body_html, _nested_hosts, style_sites, mut style_tags) =
+            let (body_html, _nested_hosts, style_sites) =
                 match plan.expand_caller(&tag, &raw_body, authored_ref, &condition_parser)? {
-                    Some(exp) => (
-                        exp.html,
-                        exp.host_offsets,
-                        exp.style_sites,
-                        exp.inlined_tags,
-                    ),
-                    None => (raw_body, Vec::new(), Vec::new(), Vec::new()),
+                    Some(exp) => (exp.html, exp.host_offsets, exp.style_sites),
+                    None => (raw_body, Vec::new(), Vec::new()),
                 };
-            if has_css && !style_tags.contains(&tag) {
-                style_tags.insert(0, tag.clone());
-            }
             let slots = scan_slots(&tag, &body_html, authored_ref)?;
             let free_roots = collect_fragment_free_roots(&body_html, &condition_parser)
                 .ok_or_else(|| {
@@ -185,7 +176,6 @@ impl FragmentPlan {
                     body_html,
                     has_css,
                     style_sites,
-                    style_tags,
                     slots,
                     free_roots,
                     attr_target,
@@ -700,14 +690,6 @@ impl<'a> ExpandCallerCtx<'a> {
             expanded_slots,
             ..
         } = pending;
-        for t in &frag.style_tags {
-            if self.seen_tags.insert(t.clone()) {
-                self.inlined_tags.push(t.clone());
-            }
-        }
-        if self.seen_tags.insert(callee_tag.clone()) {
-            self.inlined_tags.push(callee_tag.clone());
-        }
 
         let slotted_bytes = expanded_slots
             .default_html
@@ -739,6 +721,15 @@ impl<'a> ExpandCallerCtx<'a> {
             condition_parser: self.condition_parser,
             max_output_bytes,
         })?;
+
+        if self.seen_tags.insert(callee_tag.clone()) {
+            self.inlined_tags.push(callee_tag.clone());
+        }
+        for (_, st_tag) in &rewritten.style_sites {
+            if self.seen_tags.insert(st_tag.clone()) {
+                self.inlined_tags.push(st_tag.clone());
+            }
+        }
 
         // Prevent a literal `{` before this call site from merging with a
         // leading `{` or `{{...}}` emitted by the fragment into `{{` / `{{{`.

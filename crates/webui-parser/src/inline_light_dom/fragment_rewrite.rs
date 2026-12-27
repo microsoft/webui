@@ -193,19 +193,30 @@ fn parse_fragment_prop_binding(
     condition_parser: &ConditionParser,
 ) -> Result<PropBinding> {
     if attr_name.starts_with(':') {
-        let expr = attr_val
+        let raw_expr = attr_val
             .and_then(HtmlParser::extract_single_handlebars)
-            .filter(|e| is_valid_state_path(e))
             .ok_or_else(|| {
                 fragment_call_error(
                     caller_tag,
                     callee_tag,
                     format!(
-                        "`{attr_name}` on <{callee_tag}> requires a single `{{{{path}}}}` binding"
+                        "`{attr_name}` on <{callee_tag}> requires a single `{{{{expr}}}}` binding"
                     ),
                 )
             })?;
-        return Ok(PropBinding::Path(expr.to_string()));
+        if is_valid_state_path(raw_expr) {
+            return Ok(PropBinding::Path(raw_expr.to_string()));
+        }
+        if let Ok(cond) = condition_parser.parse(raw_expr) {
+            return Ok(PropBinding::BooleanCond(cond));
+        }
+        return Err(fragment_call_error(
+            caller_tag,
+            callee_tag,
+            format!(
+                "`{attr_name}` on <{callee_tag}> requires a valid `{{{{path}}}}` or boolean condition expression"
+            ),
+        ));
     }
     if attr_name.starts_with('?') {
         let expr = attr_val
@@ -624,13 +635,12 @@ impl<'a> FragCtx<'a> {
             .parse(strip_condition_braces(cond_str))?;
         match self.rewrite_condition(&cond)? {
             RewrittenCond::Const(false) => {
-                self.output.push_str("<if condition=\"false\"");
-                if el.self_closing() {
-                    self.output.push_str("/>");
-                } else {
-                    self.output.push('>');
-                    ops.push(Op::EmitClose("if"));
-                    ops.push(Op::Range(el.inner()));
+                // Dead branch: drop completely so callsites emit no `[7,0,false]`
+                // block, dead markup, or unreachable nested style sites.
+                while self.next_style_idx < self.input.body_style_sites.len()
+                    && self.input.body_style_sites[self.next_style_idx].0 < el.close_end()
+                {
+                    self.next_style_idx += 1;
                 }
             }
             RewrittenCond::Const(true) => {
@@ -896,14 +906,15 @@ impl<'a> FragCtx<'a> {
                     if spec.kind == NativePropertyKind::Boolean {
                         let cond = self.input.condition_parser.parse(expr)?;
                         match self.rewrite_condition(&cond)? {
-                            RewrittenCond::Const(b) => {
+                            RewrittenCond::Const(true) => {
                                 self.output.push(' ');
                                 self.output.push_str(name);
-                                self.output.push_str(if b {
-                                    "=\"{{true}}\""
-                                } else {
-                                    "=\"{{false}}\""
-                                });
+                                self.output.push_str("=\"{{true}}\"");
+                            }
+                            RewrittenCond::Const(false) => {
+                                // Native boolean DOM properties (`checked`, `indeterminate`,
+                                // `disabled`, `readOnly`, `selected`, `multiple`) default
+                                // to `false`; omit dead constant-false bindings.
                             }
                             RewrittenCond::Expr(rewritten) => {
                                 let s = serialize_and_verify_condition(

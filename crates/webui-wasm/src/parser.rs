@@ -503,6 +503,8 @@ fn compile(
             protocol.client_fragments.insert(fragment.id, data);
         }
     }
+    let _ = webui_parser::plugin::webui::finalize_descendant_state(&mut protocol, &mut templates)
+        .map_err(WasmError::Parse)?;
     webui_parser::plugin::webui::finalize_hydration_reads(&mut protocol, &mut templates);
     apply_component_delivery(&mut protocol, component_delivery, entry);
     protocol.asset_base = asset_base;
