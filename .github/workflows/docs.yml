@@ -8,14 +8,25 @@ on:
     branches: [ "main" ]
     paths:
       - 'docs/**'
-      - 'packages/webui-press/**'
-      - 'crates/webui-parser/**'
-      - 'crates/webui-handler/**'
-      - 'crates/webui-protocol/**'
-      - 'crates/webui-node/**'
-      - 'crates/webui-press/**'
-      - 'crates/webui-wasm/**'
       - 'packages/webui/**'
+      - 'packages/webui-framework/**'
+      - 'packages/webui-press/**'
+      - 'crates/webui/**'
+      - 'crates/webui-cli/**'
+      - 'crates/webui-css/**'
+      - 'crates/webui-dev-server/**'
+      - 'crates/webui-discovery/**'
+      - 'crates/webui-expressions/**'
+      - 'crates/webui-handler/**'
+      - 'crates/webui-node/**'
+      - 'crates/webui-parser/**'
+      - 'crates/webui-press/**'
+      - 'crates/webui-projection/**'
+      - 'crates/webui-protocol/**'
+      - 'crates/webui-state/**'
+      - 'crates/webui-tokens/**'
+      - 'crates/webui-wasm/**'
+      - 'xtask/src/build_wasm.rs'
       - '.github/workflows/docs.yml'
       - '.github/actions/build/**'
   workflow_dispatch:
@@ -29,17 +40,23 @@ jobs:
       - uses: ./.github/actions/build
         with:
           skip-build: 'true'
-
-      - name: Build CLI and Press
-        run: cargo build -p microsoft-webui-cli -p microsoft-webui-press
+          rust-targets: wasm32-unknown-unknown
+          install-wasm-pack: 'true'
 
       - name: Build WASM playground
-        uses: ./.github/actions/setup-wasm
-        with:
-          save-cache: 'false'
+        run: cargo xtask build-wasm
 
       - name: Build docs
-        run: pnpm --filter @webui/docs... build
+        run: cargo xtask docs
+
+      - name: Verify published docs output
+        run: |
+          test -f "docs/dist/index.html"
+          for variant in all handler parser; do
+            test -f "docs/dist/wasm/${variant}/webui_wasm_${variant}_bg.wasm"
+            test -f "docs/dist/wasm/${variant}/webui_wasm_${variant}.js"
+            ! grep -q "from 'env'" "docs/dist/wasm/${variant}/webui_wasm_${variant}.js"
+          done
 
       - name: Deploy to GitHub Pages
         uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
