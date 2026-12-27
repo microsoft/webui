@@ -90,8 +90,8 @@ bundler defines:
 - **Scriptless dormant hosts / `$whenRendered()`:** opt in via `staticHosts`
   (`@microsoft/webui-framework/static-hosts.js`) and `renderCompletion`
   (`@microsoft/webui-framework/render-completion.js`). Importing
-  `@microsoft/webui-framework/virtual.js` enables `renderCompletion`
-  automatically.
+  `@microsoft/webui-framework/virtual.js` or registering `<if lazy>` regions
+  enables `renderCompletion` automatically.
 
 ```typescript
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';

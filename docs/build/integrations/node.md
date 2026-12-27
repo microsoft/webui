@@ -492,7 +492,7 @@ Omit unused options to tree-shake bytes:
 - `styles: moduleStyles` (`@microsoft/webui-framework/styles/module.js`) for `--css module`.
 - Omit `styles` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>`.
-- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when calling `$whenRendered()` directly (auto-enabled by `@microsoft/webui-framework/virtual.js`).
+- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when calling `$whenRendered()` directly (auto-enabled by `@microsoft/webui-framework/virtual.js` or when the app registers `<if lazy>` regions).
 - `renderCompletion: hydrationCompletion` (`@microsoft/webui-framework/hydration.js`) when calling `$whenHydrated()` or standalone `whenHydrated()`.
 
 `startRuntime()` also validates required runtime and style capabilities

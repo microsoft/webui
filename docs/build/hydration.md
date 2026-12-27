@@ -126,7 +126,7 @@ Choose or omit each option to tree-shake unused subsystems:
 - `styles: moduleStyles` (`@microsoft/webui-framework/styles/module.js`) for `--css module` builds.
 - Omit `styles` for styleless apps or Light DOM SSR-only Link/Style pages where `<head>` owns CSS.
 - `staticHosts` (`@microsoft/webui-framework/static-hosts.js`) only when scriptless components mount dynamically in routes, `<if>`, or `<for>` (or via imperative client creation or browser-applied state updates).
-- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/virtual.js` is imported). Pass `renderCompletion: hydrationCompletion` from `@microsoft/webui-framework/hydration.js` instead when you also need `$whenHydrated()` / `whenHydrated()`.
+- `renderCompletion` (`@microsoft/webui-framework/render-completion.js`) only when application code calls `$whenRendered()` directly (auto-enabled when `@microsoft/webui-framework/virtual.js` is imported or when the app registers `<if lazy>` regions). Pass `renderCompletion: hydrationCompletion` from `@microsoft/webui-framework/hydration.js` instead when you also need `$whenHydrated()` / `whenHydrated()`.
 
 Full-featured startup entry (pass only the CSS strategy matching your build's
 `--css` flag, or an array of the matching installers listed in

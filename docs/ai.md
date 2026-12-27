@@ -1273,7 +1273,8 @@ entry, opting into only the capabilities your app uses:
   (or imperatively on the client).
 - **`renderCompletion`** (`@microsoft/webui-framework/render-completion.js`) -
   opt in only when app code calls `$whenRendered()` directly (auto-enabled by
-  `@microsoft/webui-framework/virtual.js`). Pass `renderCompletion: hydrationCompletion`
+  `@microsoft/webui-framework/virtual.js` or when the app registers `<if lazy>`
+  regions). Pass `renderCompletion: hydrationCompletion`
   from `@microsoft/webui-framework/hydration.js` (or call standalone
   `whenHydrated(el)`) when code needs to passively await custom-element upgrade
   or deferred/pre-mount hydration via `$whenHydrated()` without forcing activation.

@@ -61,7 +61,7 @@ for it to arrive. Repeated startup calls do not repeat installation.
 | `styles/style.js` | `inlineStyles` - inline `<style>` harvesting and shared-sheet promotion (`--css style`) |
 | `styles/module.js` | `moduleStyles` - CSS Modules import-map and `with { type: 'css' }` loader (`--css module`) |
 | `static-hosts.js` | `staticHosts` - dormant custom-element host runtime for scriptless components |
-| `render-completion.js` | `renderCompletion` - opt-in `$whenRendered()` observer (auto-enabled by `virtual.js`) |
+| `render-completion.js` | `renderCompletion` - opt-in `$whenRendered()` observer (auto-enabled by `virtual.js` or `<if lazy>` regions) |
 | `hydration.js` | `hydrationCompletion` and `whenHydrated()` - opt-in `$whenHydrated()` / pre-upgrade hydration completion |
 | `streaming-runtime.js` | `startStreaming(options?)` - progressive HTML streaming hydration with pure-ESM opt-in `{ spans, styles, staticHosts }` |
 | `lazy-hydration.js` | Visibility-based hydration coordination (`w-hydrate="lazy"` / `w-render="lazy"`) |
