@@ -720,6 +720,88 @@ describe('Link visibility guard completion contract', () => {
       for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
     }
   });
+
+  test('preloadComponentAssetStyles samples start time before head insertion so slow appendChild preserves sheet sharing', async (context) => {
+    const href = 'https://example.test/slow-preload-insert.css';
+    let now = 100;
+    const timingEntries: Array<{
+      initiatorType: string;
+      startTime: number;
+      redirectStart: number;
+      redirectEnd: number;
+      workerStart: number;
+      responseStatus: number;
+    }> = [];
+    context.mock.method(performance, 'now', () => now);
+    context.mock.method(performance, 'getEntriesByName', (name: string, type?: string) => (
+      name === href && type === 'resource' ? timingEntries : []
+    ) as unknown as PerformanceEntryList);
+
+    const appended: Array<{ onload?: (() => void) | null; remove: () => void }> = [];
+    const owner = { baseURI: 'https://example.test/' } as unknown as Document;
+    const host = { localName: 'slow-preload-card' } as unknown as HTMLElement;
+    const root1 = { ownerDocument: owner, adoptedStyleSheets: [] as CSSStyleSheet[] } as unknown as ShadowRoot;
+    const root2 = { ownerDocument: owner, adoptedStyleSheets: [] as CSSStyleSheet[] } as unknown as ShadowRoot;
+
+    const previous = [
+      ['CSSStyleSheet', setGlobal('CSSStyleSheet', MockCssStyleSheet)],
+      ['ShadowRoot', setGlobal('ShadowRoot', MockShadowRoot)],
+      ['window', setGlobal('window', {})],
+      ['document', setGlobal('document', {
+        baseURI: 'https://example.test/',
+        readyState: 'complete',
+        head: {
+          querySelectorAll: () => [],
+          appendChild(link: { onload?: (() => void) | null; remove: () => void }) {
+            // Browser starts the preload fetch at t=101, then appendChild stalls >1ms before returning at t=108.
+            timingEntries.push({
+              initiatorType: 'link',
+              startTime: 101,
+              redirectStart: 0,
+              redirectEnd: 0,
+              workerStart: 0,
+              responseStatus: 200,
+            });
+            now = 108;
+            appended.push(link);
+            return link;
+          },
+        },
+        createElement() {
+          return {
+            rel: '',
+            as: '',
+            href: '',
+            nonce: '',
+            onload: null as (() => void) | null,
+            onerror: null as (() => void) | null,
+            remove() {},
+          };
+        },
+      })],
+    ] as const;
+
+    try {
+      const preloadReady = preloadComponentAssetStyles(['/slow-preload-insert.css']);
+      assert.equal(appended.length, 1);
+      appended[0].onload?.();
+      await preloadReady;
+
+      // Mount happens later (t=120) using the memory-cached response (no second ResourceTiming entry).
+      now = 120;
+      const mountedLink = createMockLink(href, true);
+      (mountedLink as unknown as { sheet: { cssRules: Array<{ type: number; cssText: string }> } }).sheet = {
+        cssRules: [{ type: 1, cssText: ':host { color: blue; }' }],
+      };
+      installComponentLinkStyles(host, root1, [mountedLink as unknown as HTMLLinkElement]);
+
+      // Second ShadowRoot must be able to adopt the promoted shared sheet.
+      assert.equal(adoptPromotedComponentLinks(root2, [href]), true);
+      assert.equal(root2.adoptedStyleSheets.length, 1);
+    } finally {
+      for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
+    }
+  });
 });
 
 describe('adoptPreparedSheets no-op guard', () => {

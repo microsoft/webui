@@ -133,3 +133,168 @@ test('a prefetched open region in a new Shadow host installs Light CSS in that r
   expect(await page.locator('#client-open').evaluate(host =>
     host.shadowRoot?.querySelectorAll('link[data-webui-resource]').length)).toBeGreaterThan(0);
 });
+
+test('lightLinkStyles propagates meta[name="webui-nonce"] under strict CSP, deduplicates head links, and warms low-priority without unused-preload warnings', async ({ page }) => {
+  const cspViolations: string[] = [];
+  const consoleWarnings: string[] = [];
+  page.on('console', msg => {
+    if (msg.type() === 'warning') consoleWarnings.push(msg.text());
+  });
+  await page.route('**/lazy-light-link/fixture.html*', async route => {
+    const response = await route.fetch();
+    const html = (await response.text()).replace(
+      '<head>',
+      '<head><meta name="webui-nonce" content="light-csp-nonce"><link rel="stylesheet" nonce="light-csp-nonce" href="/lazy-light-link/already-loaded.css">',
+    );
+    await route.fulfill({
+      response,
+      body: html,
+      headers: {
+        ...response.headers(),
+        'content-security-policy': "style-src 'nonce-light-csp-nonce'",
+      },
+    });
+  });
+  await page.route('**/lazy-light-link/already-loaded.css', route =>
+    route.fulfill({ contentType: 'text/css', body: '.already-loaded { opacity: 1; }' }),
+  );
+  await page.route('**/lazy-light-link/low-warm.css', route =>
+    route.fulfill({ contentType: 'text/css', body: '.low-warm { color: rgb(34, 85, 136); }' }),
+  );
+  await page.route('**/lazy-light-link/dynamic-card.css', route =>
+    route.fulfill({ contentType: 'text/css', body: '.dynamic-light-card { color: rgb(17, 47, 83); }' }),
+  );
+
+  await page.goto('/lazy-light-link/fixture.html?mode=light-link');
+  await page.waitForFunction(() => (document.querySelector('test-light-link-owner') as { $ready?: boolean })?.$ready);
+
+  await page.evaluate(() => {
+    if (window.__webui) delete window.__webui.nonce;
+    (window as unknown as { __cspViolations: string[] }).__cspViolations = [];
+    document.addEventListener('securitypolicyviolation', ev => {
+      (window as unknown as { __cspViolations: string[] }).__cspViolations.push(
+        `${ev.violatedDirective}:${ev.blockedURI}`,
+      );
+    });
+  });
+
+  // 1. Deduplication against existing <head> stylesheet (no duplicate <link> created).
+  const headCountBefore = await page.locator('head link[href*="already-loaded.css"]').count();
+  expect(headCountBefore).toBe(1);
+  await page.evaluate(async () => {
+    await window.__webuiPreloadStyles?.(['/lazy-light-link/already-loaded.css'], 'high');
+  });
+  expect(await page.locator('head link[href*="already-loaded.css"]').count()).toBe(1);
+
+  // 2. Low-priority same-origin warming uses non-matching stylesheet (never rel="preload")
+  //    and emits zero Blink unused-preload console warnings after >3s.
+  const lowRel = await page.evaluate(async () => {
+    let observed: { rel: string; media: string; nonce: string } | undefined;
+    const origAppend = document.head.appendChild.bind(document.head);
+    document.head.appendChild = ((node: Node) => {
+      if (node instanceof HTMLLinkElement && node.href.includes('low-warm.css')) {
+        observed = { rel: node.rel, media: node.media, nonce: node.nonce };
+      }
+      return origAppend(node);
+    }) as typeof document.head.appendChild;
+    try {
+      await window.__webuiPreloadStyles?.(['/lazy-light-link/low-warm.css'], 'low');
+    } finally {
+      document.head.appendChild = origAppend;
+    }
+    return observed;
+  });
+  expect(lowRel).toEqual({ rel: 'stylesheet', media: 'not all', nonce: 'light-csp-nonce' });
+
+  // 3. Dynamic Light-DOM stylesheet link receives meta[name="webui-nonce"] and applies under strict CSP.
+  await page.evaluate(async () => {
+    window.__webuiRegisterComponentStyles?.({
+      version: 1,
+      strategy: 'link',
+      resources: { 'test-light-link-card': { kind: 'link', href: '/lazy-light-link/dynamic-card.css' } },
+      closures: { 'test-light-link-card': ['test-light-link-card'] },
+    });
+    const card = document.createElement('test-light-link-card') as HTMLElement & { $whenRendered(): Promise<void> };
+    document.body.append(card);
+    await card.$whenRendered();
+  });
+  await expect(page.locator('.dynamic-light-card')).toHaveCSS('color', 'rgb(17, 47, 83)');
+  const installedNonce = await page.locator('head link[data-webui-resource="test-light-link-card"]').evaluate(
+    el => (el as HTMLLinkElement).nonce,
+  );
+  expect(installedNonce).toBe('light-csp-nonce');
+
+  // Wait past Blink's 3-second unused-preload warning threshold and verify zero warnings/CSP violations.
+  await page.waitForTimeout(3_200);
+  cspViolations.push(...await page.evaluate(() => (window as unknown as { __cspViolations: string[] }).__cspViolations));
+  expect(cspViolations).toEqual([]);
+  expect(consoleWarnings.filter(w => w.includes('preloaded using link preload'))).toEqual([]);
+});
+
+test('$whenRendered() waits for pending Light-DOM link loads and settles cleanly on stylesheet error', async ({ page }) => {
+  const gate = Promise.withResolvers<void>();
+  await page.route('**/lazy-light-link/dynamic-card.css', async route => {
+    await gate.promise;
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/css',
+      body: '.dynamic-light-card { color: rgb(17, 47, 83); }',
+    });
+  });
+
+  await page.goto('/lazy-light-link/fixture.html?mode=light-link');
+  await page.waitForFunction(() => (document.querySelector('test-light-link-owner') as { $ready?: boolean })?.$ready);
+
+  // Mount a Light-DOM component while its stylesheet request is gated.
+  await page.evaluate(() => {
+    window.__webuiRegisterComponentStyles?.({
+      version: 1,
+      strategy: 'link',
+      resources: { 'test-light-link-card': { kind: 'link', href: '/lazy-light-link/dynamic-card.css' } },
+      closures: { 'test-light-link-card': ['test-light-link-card'] },
+    });
+    const w = window as unknown as { __cardState: string };
+    w.__cardState = 'pending';
+    const card = document.createElement('test-light-link-card') as HTMLElement & { $whenRendered(): Promise<void> };
+    card.id = 'gated-card';
+    document.body.append(card);
+    void card.$whenRendered().then(
+      () => { w.__cardState = `resolved:${getComputedStyle(card.querySelector('.dynamic-light-card')!).color}`; },
+      err => { w.__cardState = `rejected:${String(err)}`; },
+    );
+  });
+
+  await expect(page.locator('head link[data-webui-resource="test-light-link-card"]')).toHaveCount(1);
+  await page.waitForTimeout(80);
+  // $whenRendered() must still be waiting on STYLE_WORK while the stylesheet is in-flight.
+  expect(await page.evaluate(() => (window as unknown as { __cardState: string }).__cardState)).toBe('pending');
+
+  // Release the stylesheet: $whenRendered() resolves with styled DOM.
+  gate.resolve();
+  await expect.poll(() =>
+    page.evaluate(() => (window as unknown as { __cardState: string }).__cardState),
+  ).toBe('resolved:rgb(17, 47, 83)');
+
+  // Now test 404 error settlement: $whenRendered() rejects cleanly without hanging and evicts the failed link.
+  await page.route('**/lazy-light-link/broken-card.css', route =>
+    route.fulfill({ status: 404, contentType: 'text/css', body: '' }),
+  );
+  const errorResult = await page.evaluate(async () => {
+    window.__webuiRegisterComponentStyles?.({
+      version: 1,
+      strategy: 'link',
+      resources: { 'test-light-link-broken': { kind: 'link', href: '/lazy-light-link/broken-card.css' } },
+      closures: { 'test-light-link-broken': ['test-light-link-broken'] },
+    });
+    const card = document.createElement('test-light-link-broken') as HTMLElement & { $whenRendered(): Promise<void> };
+    document.body.append(card);
+    try {
+      await card.$whenRendered();
+      return 'resolved';
+    } catch (err) {
+      return `rejected:${err instanceof Error ? err.message : String(err)}`;
+    }
+  });
+  expect(errorResult).toContain('rejected:');
+  await expect(page.locator('head link[data-webui-resource="test-light-link-broken"]')).toHaveCount(0);
+});

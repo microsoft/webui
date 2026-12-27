@@ -580,7 +580,13 @@ document so cache population never constructs live custom elements inside
 foreign HTML integration points. Clones are imported into their destination
 document before live wiring and upgrades.
 Registration, immutable compiler HTML, and CSP policy-name checks remain in
-force during SSR adoption. Missing or malformed topology fails explicitly;
+force during SSR adoption. By default the compiler policy is created lazily under
+the name `'webui'` and cached per `(window, name)`; hosts may reconfigure it via
+`startRuntime({ trustedTypes: trustedTypesPolicy(name | policy | undefined) })`
+(or `startStreaming({ trustedTypes })`) without re-creating already
+created policy names in the same window. Dynamic `<link>` and `<style>` elements
+resolve CSP nonces via `resolveCspNonce(doc?)` (`window.__webui.nonce`, then
+`<meta name="webui-nonce">`). Missing or malformed topology fails explicitly;
 there is no template-parsing compatibility path. Rebuild the protocol and
 browser bundle together with matching compiler and framework versions.
 Stylesheet preparation can still materialize a template containing authored
@@ -1121,7 +1127,8 @@ and CSS style closure, and `aot/entry.client.mjs` imports only entry-reachable
 components so bundlers deliver only the functions and styles actually used on
 each route (with `WebUIRouter`'s `aotRoutes` option loading per-route chunks on
 initial startup and soft navigation). The AOT path preserves identical SSR
-marker adoption, Trusted Types `'webui'` template policy, `w-hydrate` /
+marker adoption, Trusted Types template policy (`'webui'` by default or
+configured via `startRuntime({ trustedTypes: trustedTypesPolicy(...) })`), `w-hydrate` /
 `w-render` deferred hydration, progressive streaming `<boundary>` activation,
 form-control preservation, CSS strategy installers, `$whenRendered()`
 observation, and keyed `<for>` reconciliation (with `Object.is` skipping, LIS,

@@ -24,6 +24,13 @@ import {
 import type { ComponentStyles } from './element/style-catalog.js';
 import { installHydrationLifecycle } from './lifecycle.js';
 import { runHydrationBatch } from './hydration-batch.js';
+export {
+  resolveCspNonce,
+  trustedTypesPolicy,
+  type TrustedTypesInstaller,
+  type WebUITrustedTypesPolicy,
+} from './trusted-types-policy.js';
+import type { TrustedTypesInstaller } from './trusted-types-policy.js';
 
 declare const __WEBUI_DEV__: boolean;
 declare const __WEBUI_FEATURES__: number | undefined;
@@ -55,6 +62,12 @@ export interface RuntimeOptions {
    * when `@microsoft/webui-framework/lazy.js` or `virtual/*` is imported.
    */
   renderCompletion?: () => void;
+  /**
+   * Custom Trusted Types policy installer (`trustedTypesPolicy('name')` or
+   * `trustedTypesPolicy(hostPolicy)`). Omit to use WebUI's default private
+   * `'webui'` policy with zero extra bundle cost.
+   */
+  trustedTypes?: TrustedTypesInstaller;
 }
 
 /**
@@ -67,9 +80,12 @@ export interface RuntimeOptions {
  */
 export function startRuntime(options?: RuntimeOptions): void {
   const pending = pendingCatalogStyles;
-  const s = options?.styles;
-  if (s) for (const f of typeof s === 'function' ? [s] : s) f();
-  options?.renderCompletion?.();
+  if (options) {
+    options.trustedTypes?.();
+    const s = options.styles;
+    if (s) for (const f of typeof s === 'function' ? [s] : s) f();
+    options.renderCompletion?.();
+  }
   installTemplateRegistry();
   installHydrationLifecycle();
   if (templateRuntimeReady) return;

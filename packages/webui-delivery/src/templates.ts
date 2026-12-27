@@ -238,11 +238,20 @@ export function injectCssLinks(
   injectedCss: Set<string>,
 ): void {
   if (data.css) {
+    let nonce: string | undefined;
     for (const href of data.css) {
       if (!injectedCss.has(href)) {
+        if (nonce === undefined) {
+          nonce = window.__webui?.nonce;
+          if (!nonce) {
+            const meta = document.querySelector?.<HTMLMetaElement>('meta[name="webui-nonce"]');
+            nonce = meta?.content || meta?.getAttribute?.('content') || '';
+          }
+        }
         const link = document.createElement('link');
         link.rel = 'stylesheet';
         link.href = resolveAssetHref(href);
+        if (nonce) link.nonce = nonce;
         document.head.appendChild(link);
         injectedCss.add(href);
       }

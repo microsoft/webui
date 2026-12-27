@@ -51,6 +51,7 @@ import {
   removeEntry,
 } from './diff.js';
 import { _mv } from './dom.js';
+import { resolveCspNonce } from '../trusted-types-policy.js';
 import { setAotVirtualEngine } from './virtual-contract.js';
 import type {
   AotGeneralRepeat,
@@ -186,6 +187,8 @@ function ensureBaseCss(el: Element): void {
     return;
   }
   const style = doc.createElement('style');
+  const nonce = resolveCspNonce(doc);
+  if (nonce) style.nonce = nonce;
   style.textContent = VIRTUAL_BASE_CSS;
   if (root === doc) (doc.head ?? doc.documentElement).appendChild(style);
   else (root as ShadowRoot).appendChild(style);

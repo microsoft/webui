@@ -23,6 +23,7 @@ import {
   templateMayContainLinkStyles,
   tryAppendNativeComponentLink,
 } from './link-styles.js';
+import { adoptClosure, commitFreshShadow } from './shadow-adopt.js';
 import { documentLinks, enableLinkCommon } from './style-common.js';
 import { enableLinkStyleEngine } from './styles.js';
 import { installTemplateResourcePreparation } from '../template-registry.js';
@@ -33,9 +34,26 @@ export function installLinkStylesRuntime(): void {
     enableLinkCommon(),
     prepareComponentStyleLinks,
     [
-      tryAppendNativeComponentLink,
-      promotedComponentLinkSheet,
+      (rootId, target, host, flags, r, id) => {
+        if (r.kind !== 'link' || r.members) return false;
+        const link = tryAppendNativeComponentLink(target, id, r);
+        if (link === false) return false;
+        commitFreshShadow(rootId, target, id, r, link);
+        if (link) installComponentLinkStyles(host, target, [link], flags);
+        return true;
+      },
+      (target, catalog, closure, state, flags) =>
+        adoptClosure(
+          target,
+          catalog,
+          closure,
+          state,
+          flags,
+          promotedComponentLinkSheet as (owner: Document, r: unknown) => CSSStyleSheet | undefined,
+        ),
       installComponentLinkStyles,
+      setLinkGuardHook,
+      cancelTemplateLinkStyleMount,
     ],
     templateMayContainAuthorStyles,
   );
@@ -44,9 +62,7 @@ export function installLinkStylesRuntime(): void {
   runtime.ps = prepareComponentStyleLinks;
   runtime.hl = templateMayContainLinkStyles;
   runtime.il = installTemplateLinkStyles;
-  runtime.cm = cancelTemplateLinkStyleMount;
-  runtime.og = setLinkGuardHook;
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  if (typeof window < 'u' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
     window.__webuiDocumentLinks = documentLinks;

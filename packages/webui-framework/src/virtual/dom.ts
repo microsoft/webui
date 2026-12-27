@@ -71,7 +71,8 @@ export function ensureVirtualBaseCss(node: Node): void {
   const style = doc.createElement('style');
   style.setAttribute('data-webui-resource', 'webui-virtual-ssr');
   style.setAttribute('data-webui-strategy', 'style');
-  const nonce = (doc.defaultView as (Window & { __webui?: { nonce?: string } }) | null)?.__webui?.nonce;
+  const nonce = (doc.defaultView as (Window & { __webui?: { nonce?: string } }) | null)?.__webui?.nonce
+    || doc.querySelector<HTMLMetaElement>('meta[name="webui-nonce"]')?.content;
   if (nonce) style.setAttribute('nonce', nonce);
   style.textContent = VIRTUAL_BASE_CSS;
   target.appendChild(style);
@@ -162,12 +163,9 @@ export function detectAuthoredAriaPosMask(
   let m = 0;
   if (hasDoc && h) {
     const l = h.toLowerCase();
-    for (let i = 0; i < 4; i++) {
-      if (l.includes(ARIA_ATTRS[i])) {
-        const root = getTemplateFragment(meta).firstElementChild;
-        if (root) for (let j = i; j < 4; j++) if (root.hasAttribute(ARIA_ATTRS[j])) m |= 1 << j;
-        break;
-      }
+    if (ARIA_ATTRS.some(k => l.includes(k))) {
+      const root = getTemplateFragment(meta).firstElementChild;
+      if (root) for (let i = 0; i < 4; i++) if (root.hasAttribute(ARIA_ATTRS[i])) m |= 1 << i;
     }
   }
   const { a, ag } = meta;
@@ -227,7 +225,6 @@ export function setRowAriaPosition(
     }
     return;
   }
-  if ((authoredMask & 3) === 3) return;
   if (!isListContainer && (!role || !SEMANTIC_POS_ROLES.has(role))) return;
   if ((authoredMask & 1) === 0) setAttrIfDiff(el, ARIA_ATTRS[0], String(total));
   if ((authoredMask & 2) === 0) setAttrIfDiff(el, ARIA_ATTRS[1], String(globalIndex + 1));
@@ -263,9 +260,8 @@ export function snapshotSeeds(root: ParentNode | null | undefined, doc?: Documen
 export function consumeRepeatSeed(anchor: Comment | null, endMarker: Comment | null): VirtualSeedV1 | undefined {
   for (let c = anchor?.nextSibling ?? null; c && c !== endMarker; c = c.nextSibling) {
     if (c.nodeType !== 1) continue;
-    const el = c as Element;
-    const seed = savedSeeds.get(el) ?? parseSeed(el);
-    if (seed) { savedSeeds.delete(el); return seed; }
+    const seed = savedSeeds.get(c as Element) ?? parseSeed(c as Element);
+    if (seed) { savedSeeds.delete(c as Element); return seed; }
   }
   return undefined;
 }
