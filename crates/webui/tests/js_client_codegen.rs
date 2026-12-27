@@ -123,10 +123,10 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     );
     assert!(bench_code.contains("_o.label"));
     assert!(bench_code.contains("_o.selected"));
-    assert!(bench_code.contains("h.headerText"));
-    assert!(leaf_code.contains("h.value"));
+    assert!(bench_code.contains("_r(h,\"headerText\")"));
+    assert!(leaf_code.contains("_r(h,\"value\")"));
     assert!(
-        !leaf_code.contains("h.headerText"),
+        !leaf_code.contains("\"headerText\""),
         "deep-leaf module must not contain bench-app code"
     );
 
@@ -245,15 +245,17 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
     );
     let lazy_entry = lazy_out.file("aot/entry.client.mjs").expect("entry");
     assert!(
-        lazy_entry.contains("./lazy.client.mjs"),
-        "entry must auto-register lazy loaders:\n{lazy_entry}"
+        !lazy_entry.contains("./lazy.client.mjs"),
+        "entry must not eagerly pull app-wide lazy.client.mjs when owner components self-register:\n{lazy_entry}"
     );
     let lazy_host = lazy_out
         .file("aot/components/lazy-host.client.mjs")
         .expect("lazy-host module");
     assert!(
-        lazy_host.contains("lazy-host::lazy:"),
-        "lazy-host should reference lazy region ID:\n{lazy_host}"
+        lazy_host.contains("lazy-host::lazy:")
+            && lazy_host.contains("_rll(")
+            && lazy_host.contains("../lazy/"),
+        "lazy-host should self-register its own lazy region loaders:\n{lazy_host}"
     );
     let lazy_chunk = lazy_out
         .files
@@ -1281,4 +1283,95 @@ fn component_asset_roots_with_css_bundle_avoids_stale_style_chunk_indices() {
         emitted_css.contains("asset-dialog.css") && emitted_css.contains("asset-detail.css"),
         "per-component CSS for asset-only closure must survive standalone-CSS pruning; emitted: {emitted_css:?}"
     );
+}
+
+#[test]
+fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_lazy_per_owner() {
+    let app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body>
+  <route path="/" component="home-view"></route>
+  <route path="/tasks" component="task-view"></route>
+</body></html>"#,
+        ),
+        (
+            "home-view/home-view.html",
+            r#"<template>
+  <if condition="a || b || c || d" lazy>
+    <if condition="b"><dialog w-ref={dlg}>ok</dialog></if>
+  </if>
+  <if condition="showStatic"><div class="empty">Nothing yet</div></if>
+  <for each="item in items" key="{{item.id}}">
+    <div data-id="{{item.id}}" data-name="{{item.name}}" data-role="{{item.role}}" title="{{item.title}}">
+      <span>{{item.name}}</span>
+      <if condition="item.active"><em>active</em></if>
+    </div>
+  </for>
+</template>"#,
+        ),
+        ("home-view/home-view.ts", "export class HomeView {}"),
+        (
+            "task-view/task-view.html",
+            r#"<template><if condition="taskOpen" lazy><section>Task modal</section></if></template>"#,
+        ),
+        ("task-view/task-view.ts", "export class TaskView {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("build");
+    let out = emit_js_client(&built.protocol, &JsClientOptions::default()).expect("emit");
+
+    let home = out
+        .file("aot/components/home-view.client.mjs")
+        .expect("home-view module");
+    let task = out
+        .file("aot/components/task-view.client.mjs")
+        .expect("task-view module");
+    let entry = out.file("aot/entry.client.mjs").expect("entry module");
+
+    // 1. 4-key `<if condition="a || b || c || d">` emits `_cond` ONCE in unified `_p`, not 5×.
+    assert_eq!(
+        home.matches("\"home-view::lazy:@0\"").count(),
+        // 1 in _y0_r (_hc), 1 in _p0_r (_cond), 1 in _b0_r.lz, 2 in _rll (loader + meta)
+        5,
+        "expected unified single-copy _cond for 4-key <if>:\n{home}"
+    );
+    assert_eq!(
+        home.matches("_cond(h,v,0,").count(),
+        2,
+        "expected 1 _cond for root 4-key <if> and 1 _cond for nested item.active <if>:\n{home}"
+    );
+
+    // 2. Static `<if>` branch uses shared `_stb(...)` descriptor instead of 3 closures.
+    assert!(
+        home.contains("_stb(_h0_"),
+        "expected shared _stb static-block descriptor:\n{home}"
+    );
+
+    // 3. `<for>` block deduplicates 4 attributes on the same `<div>` into 1 `v.t[]` element slot
+    //    and hoists `_sv` + emits dotted `_hs(h,s,"item.name")` (no `["item","name"]` array literal).
+    assert!(
+        home.contains("const _sv=s&&s.v!=null&&typeof s.v===\"object\"?s.v:void 0;"),
+        "expected hoisted _sv object guard:\n{home}"
+    );
+    assert!(
+        home.contains("_sv?.name") && !home.contains("[\"item\",\"name\"]"),
+        "expected _sv?.name and dotted _hs path literal:\n{home}"
+    );
+    // 1 text slot + 1 deduplicated attr target slot = tc == 2 (not 1 + 4 = 5).
+    assert!(
+        home.contains("_vw(_r,s,pr,2,1,0,"),
+        "expected deduplicated tc=2 (1 text + 1 unique attr element):\n{home}"
+    );
+
+    // 4. Per-owner lazy scoping: entry does not import app-wide lazy.client.mjs, and home-view
+    //    only registers home-view's lazy region (never task-view's).
+    assert!(!entry.contains("lazy.client.mjs"));
+    assert!(home.contains("_rll(") && !home.contains("task-view::lazy:"));
+    assert!(task.contains("_rll(") && task.contains("task-view::lazy:"));
 }

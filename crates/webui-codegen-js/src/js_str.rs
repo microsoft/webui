@@ -432,3 +432,16 @@ pub(crate) fn push_prop_access(out: &mut String, obj: &str, key: &str) {
         out.push(']');
     }
 }
+
+/// Emit an optional JavaScript property access on `obj` for `key` (`?.key` if safe ident, else `?.["key"]`).
+pub(crate) fn push_opt_prop_access(out: &mut String, obj: &str, key: &str) {
+    out.push_str(obj);
+    out.push_str("?.");
+    if is_js_ident(key) {
+        out.push_str(key);
+    } else {
+        out.push('[');
+        push_js_string(out, key);
+        out.push(']');
+    }
+}

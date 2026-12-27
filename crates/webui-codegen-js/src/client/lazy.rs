@@ -26,9 +26,131 @@ pub(crate) struct LazyEmitCtx<'a> {
     pub(crate) runtime_spec: &'a str,
 }
 
+pub(crate) struct OwnerLazyEntry {
+    pub(crate) region_id: String,
+    pub(crate) slug: String,
+    pub(crate) owner_tag: String,
+    pub(crate) trigger: u8,
+    pub(crate) paths: Vec<String>,
+    pub(crate) hrefs: Vec<String>,
+    pub(crate) scripts: Vec<(String, String)>,
+}
+
 pub(crate) struct LazyEmitOutput {
-    pub(crate) entry: Option<String>,
+    pub(crate) has_orphan_lazy: bool,
     pub(crate) owner_exported_blocks: HashMap<String, BTreeSet<usize>>,
+    pub(crate) owner_lazy: HashMap<String, Vec<OwnerLazyEntry>>,
+}
+
+/// Adjust a module specifier emitted relative to `aot/` so it resolves identically
+/// from `aot/components/<stem>.client.mjs` (one directory deeper).
+fn adjust_specifier_for_components_subdir(spec: &str) -> String {
+    if let Some(rest) = spec.strip_prefix("./") {
+        format!("../{rest}")
+    } else if spec.starts_with("../") {
+        format!("../{spec}")
+    } else {
+        spec.to_owned()
+    }
+}
+
+/// Emit per-component `_rll(...)` (and optional `_rls(...)`) statements inside
+/// `aot/components/<owner>.client.mjs` so startup/route chunks never eagerly load
+/// unrelated routes' lazy manifests.
+pub(crate) fn emit_owner_lazy_statements(
+    out: &mut String,
+    entries: &[OwnerLazyEntry],
+    imports: &mut RuntimeImports,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    imports.need("_rll");
+    out.push_str("_rll({");
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_js_string(out, &e.region_id);
+        let _ = write!(out, ":()=>import(\"../lazy/{}.client.mjs\")", e.slug);
+    }
+    out.push_str("},{");
+    for (i, e) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_js_string(out, &e.region_id);
+        let _ = write!(out, ":{{t:{},o:", e.trigger);
+        push_js_string(out, &e.owner_tag);
+        if !e.paths.is_empty() {
+            out.push_str(",p:[");
+            for (pi, p) in e.paths.iter().enumerate() {
+                if pi > 0 {
+                    out.push(',');
+                }
+                push_js_string(out, p);
+            }
+            out.push(']');
+        }
+        if !e.hrefs.is_empty() {
+            out.push_str(",s:[");
+            for (hi, h) in e.hrefs.iter().enumerate() {
+                if hi > 0 {
+                    out.push(',');
+                }
+                push_js_string(out, h);
+            }
+            out.push(']');
+        }
+        out.push('}');
+    }
+    out.push_str("});");
+
+    let has_scripts = entries.iter().any(|e| !e.scripts.is_empty());
+    if has_scripts {
+        imports.need("_rls");
+        let mut unique_scripts: BTreeMap<&str, String> = BTreeMap::new();
+        for e in entries {
+            for (tag, spec) in &e.scripts {
+                unique_scripts
+                    .entry(tag.as_str())
+                    .or_insert_with(|| adjust_specifier_for_components_subdir(spec));
+            }
+        }
+        out.push_str("const _ls={");
+        for (i, (tag, spec)) in unique_scripts.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(out, tag);
+            out.push_str(":()=>import(");
+            push_js_string(out, spec);
+            out.push(')');
+        }
+        out.push_str("};_rls({");
+        let mut first = true;
+        for e in entries {
+            if e.scripts.is_empty() {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            push_js_string(out, &e.region_id);
+            out.push_str(":[");
+            for (si, (tag, _)) in e.scripts.iter().enumerate() {
+                if si > 0 {
+                    out.push(',');
+                }
+                out.push_str("_ls[");
+                push_js_string(out, tag);
+                out.push(']');
+            }
+            out.push(']');
+        }
+        out.push_str("});");
+    }
 }
 
 struct LazyTriggerInfo {
@@ -133,10 +255,12 @@ pub(crate) fn emit_lazy_files(
     files: &mut Vec<JsClientFile>,
 ) -> Result<LazyEmitOutput, CodegenError> {
     let mut owner_exported_blocks: HashMap<String, BTreeSet<usize>> = HashMap::new();
+    let mut owner_lazy: HashMap<String, Vec<OwnerLazyEntry>> = HashMap::new();
     if protocol.client_fragments.is_empty() {
         return Ok(LazyEmitOutput {
-            entry: None,
+            has_orphan_lazy: false,
             owner_exported_blocks,
+            owner_lazy,
         });
     }
 
@@ -148,8 +272,9 @@ pub(crate) fn emit_lazy_files(
         .collect();
     if ordered.is_empty() {
         return Ok(LazyEmitOutput {
-            entry: None,
+            has_orphan_lazy: false,
             owner_exported_blocks,
+            owner_lazy,
         });
     }
 
@@ -335,14 +460,31 @@ pub(crate) fn emit_lazy_files(
         }
     }
 
+    let mut has_orphan_lazy = false;
     for (region_id, owner_tag, hrefs) in &entry_meta_records {
-        emit_lazy_meta_entry(
-            &mut meta_js,
-            region_id,
-            owner_tag,
-            trigger_map.get(*region_id),
-            hrefs,
-        );
+        let info = trigger_map.get(*region_id);
+        emit_lazy_meta_entry(&mut meta_js, region_id, owner_tag, info, hrefs);
+        if ctx.known_components.contains(owner_tag.as_str()) {
+            let scripts = ctx
+                .lazy_scripts
+                .get(*region_id)
+                .cloned()
+                .unwrap_or_default();
+            owner_lazy
+                .entry(owner_tag.clone())
+                .or_default()
+                .push(OwnerLazyEntry {
+                    region_id: (*region_id).to_owned(),
+                    slug: slug_by_id[region_id].clone(),
+                    owner_tag: owner_tag.clone(),
+                    trigger: info.map_or(4, |t| t.trigger),
+                    paths: info.map_or_else(Vec::new, |t| t.paths.clone()),
+                    hrefs: hrefs.clone(),
+                    scripts,
+                });
+        } else {
+            has_orphan_lazy = true;
+        }
     }
 
     meta_js.push_str("};\n");
@@ -400,8 +542,9 @@ pub(crate) fn emit_lazy_files(
     });
 
     Ok(LazyEmitOutput {
-        entry: Some(AOT_LAZY_MODULE_PATH.to_owned()),
+        has_orphan_lazy,
         owner_exported_blocks,
+        owner_lazy,
     })
 }
 

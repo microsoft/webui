@@ -15,8 +15,11 @@ import { pathString } from './path.js';
 import { renderWork } from '../render-completion-contract.js';
 import { lazyAotEngine } from './lazy-contract.js';
 import {
+  _clf,
+  _cn,
   _mv,
   _U,
+  _vw,
   EMPTY,
   hydrateFallbackAnchor,
   removeNodes,
@@ -29,6 +32,7 @@ import type {
   AotBlockSpec,
   AotGeneralRepeat,
   AotHost,
+  AotHtmlBox,
   AotKey,
   AotKeyFn,
   AotLeafRepeat,
@@ -1499,3 +1503,36 @@ export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved
     drainingRepeats = false;
   }
 }
+
+const _noop = (): void => {};
+
+function _stY(
+  _h: AotHost,
+  rt: Node,
+  s: AotScope | undefined,
+  rs?: Node,
+  re?: Node | null,
+): AotView {
+  const v = _vw(rt as ParentNode & Node, s, void 0, 0, 0, 0, _noop);
+  if (rs) v.n = _rn(rs, re ?? null, v);
+  return v;
+}
+
+/** Shared descriptor factory for 100%-static `<if>` / `<for>` branches. */
+export function _stb(box: AotHtmlBox, hasCe?: 1): AotBlockSpec {
+  const ce = hasCe ? 1 : 0;
+  const m = (
+    h: AotHost,
+    s: AotScope | undefined,
+    pr: AotView | undefined,
+    ct: (ParentNode & Node) | null,
+  ): AotView => {
+    const r = _clf(box, h.ownerDocument, ct, ce);
+    const v = _vw(r, s, pr, 0, 0, 0, _noop);
+    v.n = _cn(r);
+    if (ct) v.c = ct;
+    return v;
+  };
+  return box.h ? { h: box, m, y: _stY, p: _noop } : { h: box, m, y: _stY, p: _noop, e: 1 };
+}
+

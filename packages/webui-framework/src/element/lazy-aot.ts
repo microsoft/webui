@@ -10,6 +10,7 @@
  */
 
 import { componentStyleRuntime, requestLazyComponentStyles, styleTargetFor } from './style-runtime.js';
+import { installRenderCompletionRuntime } from '../render-completion.js';
 import {
   associateRenderTask,
   cancelRenderTask,
@@ -377,6 +378,7 @@ function ensureLazyEngine(): void {
   getLazyScriptState();
   if (installed) return;
   installed = true;
+  installRenderCompletionRuntime();
   setLazyAotEngine({
     g: _glz,
     a: armBlockLazyTriggers,

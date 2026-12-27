@@ -57,6 +57,7 @@ export {
   _rf,
   _rg,
   _rn,
+  _stb,
   _vp,
 } from './element/diff.js';
 export { aotRegistry, registerAotTemplates as _reg } from './element/dom.js';
