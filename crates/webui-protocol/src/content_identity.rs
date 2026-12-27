@@ -95,14 +95,114 @@ impl Write for HashWriter {
     }
 }
 
+#[derive(Serialize)]
+struct ClientComponent<'a> {
+    template_json: &'a str,
+    css: &'a str,
+    css_href: &'a str,
+    uses_shadow_dom: bool,
+    ssr_only_html: bool,
+    inert_ssr_only: bool,
+}
+
+#[derive(Serialize)]
+struct ClientFragmentMeta<'a> {
+    owner: &'a str,
+    template_json: &'a str,
+    dependencies: &'a [String],
+    entry: bool,
+}
+
+#[derive(Serialize)]
+struct ClientContent<'a> {
+    fragments: SortedMap<'a, FragmentList>,
+    tokens: &'a [String],
+    components: Vec<(&'a str, ClientComponent<'a>)>,
+    css_strategy: i32,
+    component_render_css: &'a str,
+    style_closures: SortedMap<'a, ComponentStyleClosure>,
+    style_chunks: &'a [StyleChunk],
+    component_asset_style_preloads: &'a [ComponentAssetStylePreload],
+    client_fragments: Vec<(&'a str, ClientFragmentMeta<'a>)>,
+}
+
+impl<'a> ClientContent<'a> {
+    fn new(protocol: &'a WebUIProtocol) -> Self {
+        let mut components: Vec<_> = protocol
+            .components
+            .iter()
+            .map(|(tag, c)| {
+                (
+                    tag.as_str(),
+                    ClientComponent {
+                        template_json: &c.template_json,
+                        css: &c.css,
+                        css_href: &c.css_href,
+                        uses_shadow_dom: c.uses_shadow_dom,
+                        ssr_only_html: c.ssr_only_html,
+                        inert_ssr_only: c.inert_ssr_only,
+                    },
+                )
+            })
+            .collect();
+        components.sort_unstable_by_key(|(tag, _)| *tag);
+        let mut client_fragments: Vec<_> = protocol
+            .client_fragments
+            .iter()
+            .map(|(id, f)| {
+                (
+                    id.as_str(),
+                    ClientFragmentMeta {
+                        owner: &f.owner,
+                        template_json: &f.template_json,
+                        dependencies: &f.dependencies,
+                        entry: f.entry,
+                    },
+                )
+            })
+            .collect();
+        client_fragments.sort_unstable_by_key(|(id, _)| *id);
+        Self {
+            fragments: SortedMap::new(&protocol.fragments),
+            tokens: &protocol.tokens,
+            components,
+            css_strategy: protocol.css_strategy,
+            component_render_css: &protocol.component_render_css,
+            style_closures: SortedMap::new(&protocol.style_closures),
+            style_chunks: &protocol.style_chunks,
+            component_asset_style_preloads: &protocol.component_asset_style_preloads,
+            client_fragments,
+        }
+    }
+}
+
+/// Deterministic 23-char (`"sha256:"` + 16 lowercase hex) fingerprint covering
+/// only pre-projection client-visible protocol fields, so `prepare_build()` and
+/// `finish()` emit identical `aot/_shared.client.mjs` `buildId` prefixes while
+/// detecting template/CSS/route/style skew across deploys.
+pub(crate) fn compute_client(protocol: &WebUIProtocol) -> Result<String, ProtocolError> {
+    let mut writer = HashWriter(Sha256::new());
+    writer.0.update(b"webui.client-content/v1\0");
+    serde_json::to_writer(&mut writer, &ClientContent::new(protocol))
+        .map_err(|error| ProtocolError::Validation(error.to_string()))?;
+    let full = crate::build_hash::format_sha256(writer.0.finalize().as_slice());
+    Ok(full[..23].to_owned())
+}
+
 pub(crate) fn compute(protocol: &WebUIProtocol) -> Result<String, ProtocolError> {
+    let client_prefix = compute_client(protocol)?;
     let mut writer = HashWriter(Sha256::new());
     writer.0.update(b"webui.protocol-content/v1\0");
     serde_json::to_writer(&mut writer, &Content::new(protocol))
         .map_err(|error| ProtocolError::Validation(error.to_string()))?;
-    Ok(crate::build_hash::format_sha256(
-        writer.0.finalize().as_slice(),
-    ))
+    let full = crate::build_hash::format_sha256(writer.0.finalize().as_slice());
+    // Embed the 16-hex pre-projection client prefix ahead of 48-hex full hash so
+    // `protocol.build_id` remains a 71-char `"sha256:<64-hex>"` sensitive to every
+    // protocol field while prefix-matching split-build `aot/_shared.client.mjs`.
+    let mut out = String::with_capacity(71);
+    out.push_str(&client_prefix);
+    out.push_str(&full[7..55]);
+    Ok(out)
 }
 
 #[cfg(test)]

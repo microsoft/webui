@@ -23,7 +23,7 @@ async function idlePrefetched(page: Page): Promise<void> {
     window.__lazyFixture.registered('test-lazy-shadow', 2) && window.__lazyFixture.registered('test-lazy-light', 2));
 }
 
-test('SSR-open regions hydrate in place without pack or state requests', async ({ page }) => {
+test('SSR-open regions hydrate in place without state requests', async ({ page }) => {
   await page.addInitScript(() => {
     const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML')!;
     const captures: string[] = [];
@@ -39,7 +39,7 @@ test('SSR-open regions hydrate in place without pack or state requests', async (
   const errors: string[] = [];
   page.on('pageerror', error => errors.push(error.message));
   const requested: string[] = [];
-  page.on('request', request => { if (isPack(request) || isState(request)) requested.push(request.url()); });
+  page.on('request', request => { if (isState(request)) requested.push(request.url()); });
   const release = Promise.withResolvers<void>();
   await page.route('**/dist/lazy-ui/element.js', async route => {
     await release.promise;
@@ -59,7 +59,7 @@ test('SSR-open regions hydrate in place without pack or state requests', async (
     const runtime = window as typeof window & { initialLazyNode?: Element | null };
     return runtime.initialLazyNode === document.querySelector('test-lazy-shadow')?.shadowRoot?.querySelector('.lazy-body');
   })).toBe(true);
-  expect(requested.filter(url => url.includes('/lazy-ui/_webui/packs/') || url.includes('/lazy-ui/state'))).toEqual([]);
+  expect(requested).toEqual([]);
   for (const tag of ['test-lazy-shadow', 'test-lazy-light']) {
     await expect(page.locator(`${tag} .message`)).toHaveText('Server state');
     await expect(page.locator(`${tag} .second-root`)).toHaveText('Second inline root');
@@ -487,4 +487,53 @@ test('transient 503 failure does not retry on ancestor $whenRendered but recover
   expect(errors).toHaveLength(1);
   await expect(page.locator('test-lazy-search .suggestions')).toHaveCount(1);
   finishLoading();
+});
+
+test('whenHydrated uses AOT lazy-aot _ls publication for lazy upgrades and terminal script failures', async ({ page }) => {
+  await page.goto('/lazy-ui/fixture.html?initial=0&search=1');
+  await ready(page, ['test-lazy-search']);
+
+  const upgradeResult = await page.evaluate(async () => {
+    const webui = window.__webui as { _ls?: unknown } | undefined;
+    const lsPublished = Array.isArray(webui?._ls);
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    const pendingChip = document.createElement('test-lazy-search-chip');
+    search.appendChild(pendingChip);
+    const chipWait = window.__lazyFixture.whenHydrated(pendingChip, () => pendingChip.matches(':defined'));
+    search.suggesting = true;
+    await search.$whenRendered();
+    const chipDefined = await chipWait;
+    pendingChip.remove();
+    return { lsPublished, chipDefined };
+  });
+
+  expect(upgradeResult.lsPublished).toBe(true);
+  expect(upgradeResult.chipDefined).toBe(true);
+
+  await page.goto('/lazy-ui/fixture.html?initial=0&search=1');
+  await ready(page, ['test-lazy-search']);
+  const failureResult = await page.evaluate(async () => {
+    const search = document.querySelector('test-lazy-search') as LazySearch;
+    search.addEventListener('lazyerror', event => event.preventDefault());
+    const failErr = new SyntaxError('broken lazy script module');
+    window.__lazyFixture.registerLazyScripts({
+      'test-lazy-search::lazy:@0': [() => Promise.reject(failErr)],
+    });
+    const brokenChip = document.createElement('test-broken-lazy-chip');
+    search.appendChild(brokenChip);
+    const existingWait = window.__lazyFixture.whenHydrated(brokenChip);
+    search.suggesting = true;
+    let ownerErr = '';
+    try { await search.$whenRendered(); } catch (e) { ownerErr = String(e); }
+    let existingMsg = '';
+    try { await existingWait; } catch (e) { existingMsg = String(e); }
+    let lateMsg = '';
+    try { await window.__lazyFixture.whenHydrated(brokenChip); } catch (e) { lateMsg = String(e); }
+    brokenChip.remove();
+    return { ownerErr, existingMsg, lateMsg };
+  });
+
+  expect(failureResult.ownerErr).toContain('broken lazy script module');
+  expect(failureResult.existingMsg).toContain('broken lazy script module');
+  expect(failureResult.lateMsg).toContain('broken lazy script module');
 });

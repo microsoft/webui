@@ -31,12 +31,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, relative, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { brotliCompressSync, gzipSync } from 'node:zlib';
+import { loadWorkspaceWebui } from './lib/index.mjs';
 
 const pkgDir = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = resolve(pkgDir, '..', '..');
@@ -103,71 +105,46 @@ const isAbba = baselineRef !== null;
 // ABBA executes symmetric [A, B, B, A] blocks (2 samples per version per block).
 const sampleCount = isAbba && rawSamples % 2 !== 0 ? rawSamples + 1 : rawSamples;
 
-// Exact compiler v8 TemplateMeta for a keyed 12-<if>-per-row component (`bench-grid`)
-// and a lightweight card component (`bench-card`) for bulk unmount teardown.
 const COND_COUNT = 12;
 
-function buildTemplatesMeta() {
-  const condEntries = [];
-  const condBlocks = [];
-  const paths = ['rows', 'id', ['row', 'title'], ['row', 'id']];
-  for (let i = 0; i < COND_COUNT; i++) paths.push(['row', `c${i}`]);
-  for (let i = 0; i < COND_COUNT; i++) paths.push(['row', `v${i}`]);
-
+async function compileMicrobenchAot() {
+  const { buildWebuiProtocol, createRuntimeDefines } = await loadWorkspaceWebui();
+  const dir = mkdtempSync(join(tmpdir(), 'webui-runtime-microbench-'));
+  const write = (rel, text) => {
+    const full = join(dir, rel);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, text, 'utf8');
+  };
+  let conds = '';
   for (let i = 0; i < COND_COUNT; i++) {
-    const condPathRef = 4 + i;
-    const valPathRef = 4 + COND_COUNT + i;
-    const blockIdx = 1 + i;
-    const slot = i === 0 ? [1, 1] : [1, 1, i];
-    condEntries.push([[[0], [condPathRef]], blockIdx, slot]);
-    condBlocks.push({
-      h: `<i class="b${i}"></i>`,
-      l: [3, 1],
-      tx: [[[1, 0], [valPathRef]]],
-    });
+    conds += `<if condition="row.c${i}"><i class="b${i}">{{row.v${i}}}</i></if>`;
   }
-
-  const rowBlock = {
-    h: '<div class="row"><span class="title"></span><button class="act">Go</button></div>',
-    l: [3, 5, 1, 1],
-    tx: [[[2, 0], [2]]],
-    a: [['data-id', 0, 3]],
-    ag: [[1, 0, 1]],
-    c: condEntries,
-    eg: [['click', [['onSelect', [['p', 'row.id']], 3]]]],
-  };
-
-  return {
-    'bench-grid': {
-      h: '<div class="list"></div>',
-      l: [3, 1],
-      r: [[0, 'row', 0, [1, 0], 1]],
-      dp: { rows: [0] },
-      sd: 1,
-      tr: ['rows'],
-      b: [rowBlock, ...condBlocks],
-      p: paths,
-      v: 8,
-    },
-    'bench-card': {
-      h: '<article class="card"><span class="name"></span><button class="pick">Pick</button></article>',
-      l: [3, 5, 1, 1],
-      tx: [[[2, 0], [0]]],
-      a: [['data-selected', 2, [[0], [1]]]],
-      ag: [[1, 0, 1]],
-      c: [[[[0], [2]], 0, [1, 1]]],
-      eg: [['click', [['onPick', [], 3]]]],
-      dp: { name: [0], selected: [1], badge: [3] },
-      sd: 1,
-      tr: ['name', 'selected', 'badge'],
-      b: [{ h: '<em class="badge"></em>', l: [3, 1], tx: [[[1, 0], [2]]], dp: { badge: [0] } }],
-      p: ['name', 'selected', 'badge'],
-      v: 8,
-    },
-  };
+  write('index.html', '<!doctype html><html><body><bench-grid></bench-grid><bench-card></bench-card></body></html>');
+  write(
+    'bench-grid/bench-grid.html',
+    `<div class="list"><for each="row in rows" key="{{row.id}}"><div class="row" data-id="{{row.id}}"><span class="title">{{row.title}}</span>${conds}<button class="act" @click="{onSelect(row.id)}">Go</button></div></for></div>`,
+  );
+  write('bench-grid/bench-grid.ts', 'export {};\n');
+  write(
+    'bench-card/bench-card.html',
+    '<article class="card" ?data-selected="{{selected}}"><span class="name">{{name}}</span><if condition="badge"><em class="badge">{{badge}}</em></if><button class="pick" @click="{onPick()}">Pick</button></article>',
+  );
+  write('bench-card/bench-card.ts', 'export {};\n');
+  const built = buildWebuiProtocol({
+    appDir: dir,
+    entry: 'index.html',
+    css: 'style',
+    dom: 'shadow',
+    plugin: 'webui',
+    minify: true,
+    keepClientTemplates: true,
+  });
+  for (const [rel, content] of Object.entries(built.jsClientFiles)) write(rel, content);
+  return { dir, entry: join(dir, built.jsClientEntry), defines: createRuntimeDefines(built) };
 }
 
-const TEMPLATES_META = buildTemplatesMeta();
+const aotBench = await compileMicrobenchAot();
+process.on('exit', () => { rmSync(aotBench.dir, { recursive: true, force: true }); });
 
 function makeRowData(id, prefix = 'Row') {
   const row = { id, title: `${prefix} ${id}` };
@@ -199,7 +176,6 @@ function buildSsrHtml(rowCount) {
   }
   const payload = JSON.stringify({
     state: { rows, name: 'seed', selected: false, badge: 'ok' },
-    templates: TEMPLATES_META,
   }).replace(/</g, '\\u003c');
   parts[rowCount + 1] = '<!--/wr--></div></template></bench-grid><div id="route-outlet"></div>';
   parts[rowCount + 2] = `<script type="application/json" id="webui-data">${payload}</script>`;
@@ -211,6 +187,7 @@ const BENCH_CLIENT_SOURCE = `
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { WebUIElement, observable } from '@microsoft/webui-framework';
 import { FLUSH_UPDATES } from './src/render-scheduler.ts';
+import { registerAotClient } from ${JSON.stringify(aotBench.entry)};
 
 let selectedId = -1;
 let pickCount = 0;
@@ -236,7 +213,7 @@ class BenchCard extends WebUIElement {
 const hydrateStart = performance.now();
 BenchGrid.define('bench-grid');
 BenchCard.define('bench-card');
-startRuntime();
+startRuntime({ client: registerAotClient });
 const hydrateEnd = performance.now();
 
 const grid = document.querySelector('bench-grid');
@@ -414,7 +391,12 @@ async function bundleVersion(reference) {
     platform: 'browser',
     target: 'es2022',
     supported: { 'import-attributes': true },
-    define: { __WEBUI_DEV__: 'false' },
+    define: { __WEBUI_DEV__: 'false', ...aotBench.defines },
+    alias: {
+      '@microsoft/webui-framework/aot-runtime.js': resolve(pkgDir, 'src', 'aot-runtime.ts'),
+      '@microsoft/webui-framework/runtime.js': resolve(pkgDir, 'src', 'runtime.ts'),
+      '@microsoft/webui-framework': resolve(pkgDir, 'src', 'index.ts'),
+    },
     plugins: reference
       ? [{
           name: 'git-snapshot-loader',

@@ -78,7 +78,7 @@ unselected coordinators are excluded.
 bundler defines:
 
 - **Styleless or Light DOM SSR-only Link/Style apps:** omit the `styles` option
-  — SSR already emits every stylesheet into `<head>`, so no client CSS engine
+  - SSR already emits every stylesheet into `<head>`, so no client CSS engine
   is bundled.
 - **Styled Shadow DOM or client-mounted components:** pass the installer
   matching your build's `--css` flag - `lightLinkStyles` (`styles/light-link.js`),
@@ -191,7 +191,7 @@ webui build ./src --out ./dist --plugin webui
 ```
 
 For proven components, WebUI narrows initial browser state to the `@observable`
-and `@attr` properties your component scripts actually read — and omits
+and `@attr` properties your component scripts actually read - and omits
 redundant non-boolean `@attr` values from initial hydration state whenever every
 call site already serializes that attribute directly in the rendered HTML. Read
 the [source requirements](/build/hydration#build-time-state-projection) if a

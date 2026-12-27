@@ -2,8 +2,8 @@
 // Licensed under the MIT license.
 
 /**
- * Zero-import leaf contract linking the core AOT runtime (`aot/diff.ts`,
- * `aot/element.ts`) to the opt-in `@microsoft/webui-framework/aot-virtual.js`
+ * Zero-import leaf contract linking the core runtime (`element/diff.ts`,
+ * `element.ts`) to the opt-in `@microsoft/webui-framework/virtual.js`
  * virtualizer without pulling virtualization code into non-virtual bundles.
  */
 

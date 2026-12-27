@@ -206,10 +206,14 @@ fn emit_default_js_client(
     };
     let output = if let Some(asset_proto) = raw.unpruned_asset_protocol.as_ref() {
         // Merge asset-only roots (and their transitive deps/styles) onto a clone
-        // of the finalized entry protocol so emitted `aot/components/<tag>.client.mjs`
-        // modules carry the main build's `build_id`, lazy `client_fragments`, and
-        // `asset_base` while `protocol.bin` remains pruned to the SSR entry closure.
+        // of the entry protocol so emitted `aot/components/<tag>.client.mjs`
+        // modules carry the main build's client identity prefix, lazy
+        // `client_fragments`, and `asset_base` while `protocol.bin` remains
+        // pruned to the SSR entry closure.
         let mut merged = raw.protocol.clone();
+        if merged.build_id.is_empty() {
+            merged.build_id = raw.protocol.client_build_id()?;
+        }
         for (tag, comp) in &asset_proto.components {
             merged
                 .components
@@ -229,6 +233,10 @@ fn emit_default_js_client(
                 .or_insert_with(|| closure.clone());
         }
         crate::emit_js_client(&merged, &client_options)
+    } else if raw.protocol.build_id.is_empty() {
+        let mut with_id = raw.protocol.clone();
+        with_id.build_id = raw.protocol.client_build_id()?;
+        crate::emit_js_client(&with_id, &client_options)
     } else {
         crate::emit_js_client(&raw.protocol, &client_options)
     }

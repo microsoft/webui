@@ -344,6 +344,12 @@ this.settingsDialog.showModal();
   `startRuntime()`). Without lazy regions, lazy-loading hooks are automatically
   tree-shaken out when using `webui app build`, `webui-press`, or
   `createRuntimeDefines()`.
+- When passing `styleInventory` (`"<buildId>:<hex>"` or `"<hex>"`) on
+  `RenderOptions` / `StreamOptions`, pass it only when those `componentStyles`
+  definitions are already registered in the current `Document` (never across a
+  fresh full-page navigation), and serve the resulting per-client HTML with
+  `Cache-Control: private` / `no-store` (or `Vary` on the header/cookie carrying
+  it) so shared caches never serve warm HTML to cold clients.
 - Bare `lazy` is demand-loaded. Use `$prefetch(path?)` for selective warming.
   `lazy="intent"` warms on interactions anywhere in the owner.
 - Sibling lazy regions share common components and sub-blocks via standard ES

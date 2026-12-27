@@ -137,6 +137,7 @@ declare global {
       imports(): DocumentReadyState[];
       whenRendered(element: Element): Promise<void>;
       whenHydrated<T = void>(element: Element, cb?: () => T): Promise<Awaited<T> | undefined | void>;
+      registerLazyScripts(map: Readonly<Record<string, readonly (() => Promise<unknown>)[]>>): void;
     };
   }
 }
@@ -156,4 +157,5 @@ window.__lazyFixture = {
   imports: () => [...imports],
   whenRendered: element => whenRendered(element),
   whenHydrated: (element, cb) => whenHydrated(element, cb),
+  registerLazyScripts: map => { aotRuntime._rls(map); },
 };

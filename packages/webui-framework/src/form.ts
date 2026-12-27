@@ -2,10 +2,7 @@
 // Licensed under the MIT license.
 
 /**
- * AOT Form-Associated Custom Element (FACE) base class (`@microsoft/webui-framework/aot-form.js`).
- *
- * Mirrors `@microsoft/webui-framework/form.js` on top of the thin AOT
- * `WebUIElement` runtime without bundling the interpreted `TemplateElement`.
+ * Form-Associated Custom Element (FACE) base class (`@microsoft/webui-framework/form.js`).
  */
 
 import { attr } from './decorators.js';

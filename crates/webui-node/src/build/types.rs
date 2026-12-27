@@ -81,14 +81,12 @@ pub struct JsBuildResult {
     /// Static TypeScript declaration source (`*.ssr.d.mts`) accompanying
     /// `js_ssr` when `emitJsSsr: true` was requested.
     pub js_ssr_declaration: Option<String>,
-    /// Startup entry module path (`"aot/entry.client.mjs"`) when
-    /// `emitJsClient: true` was requested.
+    /// Startup entry module path (`"aot/entry.client.mjs"`) for `--plugin webui` builds.
     pub js_client_entry: Option<String>,
-    /// Dynamic route-loader module path (`"aot/routes.client.mjs"`) when
-    /// `emitJsClient: true` was requested for a routed protocol.
+    /// Dynamic route-loader module path (`"aot/routes.client.mjs"`) for routed `--plugin webui` builds.
     pub js_client_routes_entry: Option<String>,
     /// Split AOT client ESM files and declarations as alternating
-    /// `[path, content, path, content, ...]` when `emitJsClient: true` was requested.
+    /// `[path, content, path, content, ...]` for `--plugin webui` builds.
     pub js_client_files: Option<Vec<String>>,
     /// Non-fatal build advisories (plain text), e.g. CSS tokens used only with a
     /// literal `var()` fallback and absent from every theme.

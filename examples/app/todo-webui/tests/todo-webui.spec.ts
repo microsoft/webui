@@ -25,53 +25,40 @@ test.describe('SSR rendering', () => {
     await expect(doneItem).toContainText('Buy groceries');
   });
 
-  test('compiled template is a metadata object', { tag: '@level2' }, async ({ page }) => {
-    await page.goto('/');
-    const meta = await page.evaluate(() => {
-      const template = window.__webui?.templates?.['todo-app'];
-      const resolvePath = (ref: number | undefined) => {
-        const entry = ref !== undefined ? template?.p?.[ref] : undefined;
-        return Array.isArray(entry) ? entry.join('.') : entry;
-      };
-      const textPaths = Array.isArray(template?.tx)
-        ? template.tx
-          .flatMap(([, parts]) => parts)
-          .filter((part): part is number => typeof part === 'number')
-          .map(resolvePath)
-        : [];
-      const firstRepeat = template?.r?.[0];
+  test('compiled AOT template strips authoring directives and wires refs', { tag: '@level2' }, async ({ page }) => {
+    const response = await page.goto('/');
+    const html = await response!.text();
+    expect(html).not.toContain('w-ref');
+    expect(html).not.toContain('data-w-');
+    expect(html).not.toContain('data-ev');
+    expect(html).not.toContain('{{');
+    expect(html).not.toContain('<for');
+    expect(html).not.toContain('<if');
 
+    const runtime = await page.evaluate(() => {
+      const app = document.querySelector('todo-app') as (HTMLElement & {
+        $ready?: boolean;
+        addInput?: HTMLInputElement;
+        title?: string;
+        remainingCount?: number;
+        items?: unknown[];
+      }) | null;
       return {
-        h: template?.h ?? '',
-        textPaths,
-        repeatCollection: firstRepeat ? resolvePath(firstRepeat[0]) : null,
-        repeatItemVar: firstRepeat?.[1] ?? null,
-        hasRepeatSlot: Array.isArray(firstRepeat) && firstRepeat.length >= 4,
-        hasDepMap: Boolean(template?.dp && Object.keys(template.dp).length > 0),
-        eventCount: template?.eg?.reduce((count, [, bindings]) => count + bindings.length, 0) ?? 0,
-        hasEvents: Array.isArray(template?.eg),
-        refs: template?.rf?.map(([name]) => name) ?? [],
+        hasLegacyTemplates: Boolean(window.__webui?.templates),
+        ready: app?.$ready === true,
+        hasAddInputRef: app?.addInput instanceof HTMLInputElement,
+        hasTitle: typeof app?.title === 'string' && app.title.length > 0,
+        hasRemainingCount: typeof app?.remainingCount === 'number',
+        itemCount: Array.isArray(app?.items) ? app.items.length : 0,
       };
     });
 
-    expect(meta.h).not.toContain('w-ref');
-    expect(meta.refs).toContain('addInput');
-    expect(meta.h).not.toContain('data-w-');
-    expect(meta.h).not.toContain('data-ev');
-    expect(meta.h).not.toContain('{{');
-    expect(meta.h).not.toContain('<for');
-    expect(meta.h).not.toContain('<if');
-
-    expect(meta.textPaths).toContain('title');
-    expect(meta.textPaths).toContain('remainingCount');
-
-    expect(meta.repeatCollection).toBe('items');
-    expect(meta.repeatItemVar).toBe('item');
-    expect(meta.hasRepeatSlot).toBe(true);
-    expect(meta.hasDepMap).toBe(true);
-
-    expect(meta.eventCount).toBeGreaterThan(0);
-    expect(meta.hasEvents).toBe(true);
+    expect(runtime.hasLegacyTemplates).toBe(false);
+    expect(runtime.ready).toBe(true);
+    expect(runtime.hasAddInputRef).toBe(true);
+    expect(runtime.hasTitle).toBe(true);
+    expect(runtime.hasRemainingCount).toBe(true);
+    expect(runtime.itemCount).toBeGreaterThan(0);
   });
 
 });

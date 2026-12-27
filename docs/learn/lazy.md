@@ -399,8 +399,8 @@ Build with `--plugin webui` and matching compiler and runtime versions.
 Use a lazy region for on-demand UI that a template owns: its body keeps the
 owner's state, bindings, events, and refs. Use
 [component assets](./interactivity#loading-static-component-assets) for UI that
-application code creates outside templates with `create()`. Component assets
-cannot contain lazy regions.
+application code imports and registers outside templates with `register()` and
+`document.createElement()`. Component assets cannot contain lazy regions.
 
 ## Designing lazy boundaries
 

@@ -19,7 +19,7 @@ import { router } from './router.js';
 // Shell component — eagerly loaded.
 import './cb-app/cb-app.js';
 
-startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts, renderCompletion });
+startRuntime({ client: registerAotClient, aotRoutes: loadRouteAotClient, styles: linkStyles, staticHosts, renderCompletion });
 
 // Listen for the framework's global hydration-complete event.
 window.addEventListener('webui:hydration-complete', onHydrationComplete);

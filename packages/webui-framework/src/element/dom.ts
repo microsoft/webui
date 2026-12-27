@@ -76,6 +76,13 @@ export function buildMismatch(): never {
   );
 }
 
+export function sameBuildId(a: string, b: string): boolean {
+  return a === b || (
+    (a.length === 23 ? b.startsWith(a) : b.length === 23 && a.startsWith(b))
+    && a.startsWith('sha256:')
+  );
+}
+
 /** Register compiled AOT component specs, optional stylesheet catalog, and optional buildId. */
 export function registerAotTemplates(
   templates: Readonly<Record<string, AotComponentSpec>>,
@@ -84,9 +91,18 @@ export function registerAotTemplates(
 ): void {
   if (typeof buildId === 'string' && buildId && typeof window < 'u') {
     const prev = window.__webui?.buildId;
-    if (prev && prev !== buildId) buildMismatch();
+    if (prev && !sameBuildId(prev, buildId)) buildMismatch();
     if (!prev) (window.__webui ??= {}).buildId = buildId;
   }
+  const keys = Object.keys(templates);
+  let hasNew = keys.length === 0;
+  for (let i = 0; i < keys.length; i++) {
+    if (aotRegistry.get(keys[i]) !== templates[keys[i]]) {
+      hasNew = true;
+      break;
+    }
+  }
+  if (!hasNew) return;
   if (componentStyles) {
     const deferLinks = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128) !== 0)
       && !!lazyAotEngine?.d();
@@ -94,10 +110,11 @@ export function registerAotTemplates(
     if (onAotStyles) onAotStyles(componentStyles, deferLinks);
     else (pendingAotStyles ??= []).push(componentStyles);
   }
-  for (const tag of Object.keys(templates)) {
+  for (let i = 0; i < keys.length; i++) {
+    const tag = keys[i];
     const spec = templates[tag];
     registerTrustedBox(spec.r.h);
-    if (spec.bs) for (let i = 0; i < spec.bs.length; i++) registerTrustedBox(spec.bs[i]);
+    if (spec.bs) for (let j = 0; j < spec.bs.length; j++) registerTrustedBox(spec.bs[j]);
     aotRegistry.set(tag, spec);
     onAotRegistered?.(tag, spec);
   }

@@ -221,7 +221,7 @@ for (const mode of ['hydrated', 'client-created'] as const) {
       await host.$whenRendered();
       return calls;
     });
-    expect(evaluations).toBeGreaterThanOrEqual(3);
+    expect(evaluations).toBe(9);
     expect(await assigned(panel.locator('#item-conditions'))).toEqual(['A', 'B', 'C']);
   });
 }

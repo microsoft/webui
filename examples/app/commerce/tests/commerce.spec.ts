@@ -59,10 +59,10 @@ test.describe('SSR pages', () => {
         };
       });
 
-    await expect(componentState('mp-page-search')).resolves.toEqual({ ready: true, setState: true });
-    await expect(componentState('mp-product-grid')).resolves.toEqual({ ready: true, setState: true });
-    await expect(componentState('mp-product-card')).resolves.toEqual({ ready: true, setState: true });
-    await expect(componentState('mp-price')).resolves.toEqual({ ready: true, setState: true });
+    await expect.poll(() => componentState('mp-page-search')).toEqual({ ready: true, setState: true });
+    await expect.poll(() => componentState('mp-product-grid')).toEqual({ ready: true, setState: true });
+    await expect.poll(() => componentState('mp-product-card')).toEqual({ ready: true, setState: true });
+    await expect.poll(() => componentState('mp-price')).toEqual({ ready: true, setState: true });
 
     const price = page.locator('mp-price').first();
     await price.evaluate((el) => {

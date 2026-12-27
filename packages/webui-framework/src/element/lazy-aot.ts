@@ -84,8 +84,24 @@ function flushDeferred(rec: RegionRec): void {
 
 const intentByOwner = new Map<string, Set<string>>();
 const watchedHosts = new WeakSet<Element>();
+let lazyScriptState: Map<string, [unknown, boolean] | 0> | undefined;
 let docIntent = false;
 let installed = false;
+
+function getLazyScriptState(): Map<string, [unknown, boolean] | 0> {
+  if (!lazyScriptState) lazyScriptState = new Map();
+  if (typeof window < 'u') {
+    const bag = (window.__webui ??= {}) as { _ls?: [Map<string, [unknown, boolean] | 0>] };
+    bag._ls ??= [lazyScriptState];
+    lazyScriptState = bag._ls[0];
+  }
+  return lazyScriptState;
+}
+
+function lazyOwnerKey(id: string, r: RegionRec): string {
+  const sep = id.indexOf('::');
+  return 'lazy:' + (r.m?.o || (sep > 0 ? id.slice(0, sep) : id));
+}
 
 function registerBox(box: AotHtmlBox): void {
   registerTrustedTemplateBlock(Object.freeze(box) as unknown as TemplateBlockMeta);
@@ -357,6 +373,7 @@ function toggleLazySlotEntry(
 }
 
 function ensureLazyEngine(): void {
+  getLazyScriptState();
   if (installed) return;
   installed = true;
   setLazyAotEngine({
@@ -409,7 +426,11 @@ export function _rls(
   map: Readonly<Record<string, readonly (() => Promise<unknown>)[]>>,
 ): void {
   ensureLazyEngine();
-  for (const id in map) reg(id).s = map[id];
+  for (const id in map) {
+    const r = reg(id);
+    r.s = map[id];
+    r.sr = undefined;
+  }
 }
 
 /** Synchronously look up an already-registered `<if lazy>` block descriptor. */
@@ -498,6 +519,25 @@ function promoteHigh(r: RegionRec): void {
   preloadStylesFor(r, 'high');
 }
 
+function failScript(
+  r: RegionRec,
+  ownerKey: string,
+  ls: Map<string, [unknown, boolean] | 0>,
+  err: unknown,
+  beforeCount: number,
+  recordRec?: boolean,
+): never {
+  const rec = (err && typeof err === 'object' && 'transient' in err && 'error' in err)
+    ? (err as LazyErrorRecord)
+    : classifyFailure(r, err, beforeCount);
+  if (recordRec) {
+    if (!rec.transient) r.e = rec;
+    else r.r++;
+  }
+  if (r.pr === 'high' || !rec.transient) ls.set(ownerKey, [rec.error, !rec.transient]);
+  throw rec;
+}
+
 function loadLazyBlock(
   id: string,
   priority: LazyPriority = 'high',
@@ -505,13 +545,20 @@ function loadLazyBlock(
 ): Promise<AotBlockSpec | undefined> {
   const r = regions.get(id);
   if (!r) return Promise.resolve(undefined);
+  const ownerKey = lazyOwnerKey(id, r);
+  const ls = getLazyScriptState();
   const high = priority === 'high';
   if (r.b) {
     if (!high) return Promise.resolve(r.b);
     promoteHigh(r);
+    if (r.s?.length) ls.set(ownerKey, 0);
     return Promise.resolve().then(() => {
       onBeforeRegister?.();
-      return runRegionScripts(r, 'high').then(() => r.b);
+      const before = resEntries().length;
+      return runRegionScripts(r, 'high').then(
+        () => (ls.delete(ownerKey), r.b),
+        (err) => failScript(r, ownerKey, ls, err, before),
+      );
     });
   }
   if (r.e) return Promise.reject(r.e);
@@ -526,7 +573,11 @@ function loadLazyBlock(
     return high
       ? Promise.resolve().then(() => {
           onBeforeRegister?.();
-          return Promise.all([r.p, runRegionScripts(r, 'high')]).then(([b]) => b);
+          const before = resEntries().length;
+          return Promise.all([r.p, runRegionScripts(r, 'high')]).then(
+            ([b]) => (ls.delete(ownerKey), b),
+            (err) => failScript(r, ownerKey, ls, err, before),
+          );
         })
       : r.p;
   }
@@ -538,6 +589,7 @@ function loadLazyBlock(
   const attempt = r.r;
   const retryUrl = attempt > 0 ? r.u : undefined;
   let scriptWork: Promise<void> | undefined;
+  if (high) ls.set(ownerKey, 0);
 
   const pending = Promise.resolve()
     .then(() => {
@@ -555,14 +607,11 @@ function loadLazyBlock(
       try { mod?.register(); } finally { activeRec = prevRec; deferLinks = prevDefer; }
       const isHigh = r.pr === 'high';
       if (isHigh) flushDeferred(r);
-      return isHigh ? (scriptWork ?? Promise.resolve()).then(() => r.b) : r.b;
+      return isHigh
+        ? (scriptWork ?? Promise.resolve()).then(() => (ls.delete(ownerKey), r.b))
+        : r.b;
     })
-    .catch((err) => {
-      const rec = classifyFailure(r, err, beforeCount);
-      if (!rec.transient) r.e = rec;
-      else r.r = attempt + 1;
-      throw rec;
-    })
+    .catch((err) => failScript(r, ownerKey, ls, err, beforeCount, true))
     .finally(() => { r.p = undefined; });
 
   r.p = pending;

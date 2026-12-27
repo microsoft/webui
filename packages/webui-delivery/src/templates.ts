@@ -42,7 +42,15 @@ export function registerTemplatesAndStyles(
       throw new Error('[WebUI] Invalid resource build identity.');
     }
     const expected = window.__webui?.buildId;
-    if (expected && expected !== data.buildId) {
+    if (
+      expected
+      && expected !== data.buildId
+      && !(
+        ((expected.length === 23 && data.buildId.startsWith(expected))
+          || (data.buildId.length === 23 && expected.startsWith(data.buildId)))
+        && expected.startsWith('sha256:')
+      )
+    ) {
       throw new Error('[WebUI] Resources belong to a different document build. Reload the document.');
     }
     (window.__webui ??= {}).buildId = data.buildId;

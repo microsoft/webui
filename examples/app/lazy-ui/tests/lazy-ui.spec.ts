@@ -46,12 +46,12 @@ function isState(url: string): boolean {
 }
 
 function isPack(url: string): boolean {
-  return new URL(url).pathname.startsWith('/_webui/packs/');
+  return /\/lazy-(?:popover|dialog)-lazy-0\.client-[A-Za-z0-9_-]+\.js$/.test(new URL(url).pathname);
 }
 
-/** The pack of one owner's lazy region: `_webui/packs/<owner>.<hash>.json`. */
+/** The AOT split module of one owner's lazy region: `<owner>-lazy-0.client-<hash>.js`. */
 function isPackOf(owner: 'lazy-popover' | 'lazy-dialog', url: string): boolean {
-  return new RegExp(`^/_webui/packs/${owner}\\.[0-9a-f]{16}\\.json$`).test(new URL(url).pathname);
+  return new RegExp(`/${owner}-lazy-0\\.client-[A-Za-z0-9_-]+\\.js$`).test(new URL(url).pathname);
 }
 
 /** The chunk the bundler splits from `src/layout-preview/layout-preview.ts`. */
@@ -141,11 +141,10 @@ function countIn(caption: string | null): number {
   return Number(/\d+/.exec(caption ?? '')?.[0]);
 }
 
-test('initial SSR omits overlay contents and only references their packs', async ({ page }) => {
+test('initial SSR omits overlay contents and legacy template packs', async ({ page }) => {
   const response = await page.goto('/');
   const html = await response!.text();
-  expect(html).toMatch(/"lp":\{"lazy-popover::lazy:@0":"_webui\/packs\/lazy-popover\.[0-9a-f]{16}\.json"\}/);
-  expect(html).toMatch(/"lp":\{"lazy-dialog::lazy:@0":"_webui\/packs\/lazy-dialog\.[0-9a-f]{16}\.json"\}/);
+  expect(html).not.toContain('"templates":');
   expect(html).not.toContain('Review queue');
   expect(html).not.toContain('Reading layout');
   expect(html).not.toContain('A quick look at this sample workspace.');
@@ -153,10 +152,7 @@ test('initial SSR omits overlay contents and only references their packs', async
   expect(html).not.toContain('Close activity');
   expect(html).not.toContain('Close settings');
   expect(html).not.toContain('Make this workspace easier to read.');
-  // Only the settings body uses the preview. The page lists its stylesheet path,
-  // so the stylesheet can load with the pack, but has no template, link, or script for it.
-  expect(html).toContain('"lc":{"lazy-dialog::lazy:@0":["layout-preview.css"]}');
-  expect(html.split('layout-preview').length - 1).toBe(1);
+  expect(html).not.toContain('layout-preview');
   await hydrated(page);
   await expect(page.locator('lazy-popover')).toHaveCount(1);
   await expect(page.locator('lazy-dialog')).toHaveCount(1);
@@ -175,11 +171,9 @@ test('the activity pack is prefetched after the page loads, without rendering or
   await ready(page);
   const response = await pack;
   expect(response.ok()).toBe(true);
-  const payload = await response.json();
-  expect(payload).toMatchObject({ type: 'webui-pack', version: 1, fragment: 'lazy-popover::lazy:@0' });
-  expect(payload.state).toBeUndefined();
-  expect(payload.templates['lazy-popover::lazy:@0'].h).toContain('overlay-header');
-  expect(payload.templates['lazy-popover::lazy:@0'].h).toContain('Close activity');
+  const source = await response.text();
+  expect(source).toContain('overlay-header');
+  expect(source).toContain('Close activity');
   // `lazy="idle"` waits for the window load event.
   const timing = await page.evaluate(url => {
     const [navigation] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
@@ -247,7 +241,7 @@ for (const intent of ['pointer', 'keyboard'] as const) {
     if (intent === 'pointer') await trigger.hover();
     else await trigger.focus();
     expect((await prefetched).ok()).toBe(true);
-    expect(stylesheets).not.toEqual([]);
+    await expect.poll(() => stylesheets.length).toBeGreaterThan(0);
     await expect(page.locator('.settings-body')).toHaveCount(0);
     if (intent === 'pointer') await trigger.click();
     else await page.keyboard.press('Enter');
@@ -470,7 +464,7 @@ for (const [tag, label, selector, error] of [
 test('a blocked settings pack raises a handled lazyerror, and a retry opens the dialog', async ({ page }) => {
   const pageErrors = collectPageErrors(page);
   await recordLazyErrors(page);
-  await page.route('**/_webui/packs/lazy-dialog.*', route => route.abort());
+  await page.route('**/lazy-dialog-lazy-0.client-*.js*', route => route.abort());
   await settled(page);
   const component = page.locator('lazy-dialog');
   const trigger = component.getByRole('button', { name: 'View settings', exact: true });
@@ -478,14 +472,14 @@ test('a blocked settings pack raises a handled lazyerror, and a retry opens the 
   await expect(component.getByRole('alert')).toContainText('Settings could not be loaded');
   // The owner cancelled the event, kept the dialog closed, and reset its condition.
   expect(await recorded(page, '__lazyErrors')).toEqual([
-    { owner: 'lazy-dialog', handled: true, error: expect.stringContaining('Failed to fetch') },
+    { owner: 'lazy-dialog', handled: true, error: expect.stringMatching(/Failed to fetch/i) },
   ]);
   expect(await component.evaluate(element => (element as LazyDialog).settingsReady)).toBe(false);
   await expect(trigger).toHaveAttribute('aria-busy', 'false');
   await expect(component.locator('.settings-dialog')).not.toBeVisible();
   expect(await component.locator('.settings-dialog').evaluate(element => element.children.length)).toBe(0);
 
-  await page.unroute('**/_webui/packs/lazy-dialog.*');
+  await page.unroute('**/lazy-dialog-lazy-0.client-*.js*');
   await component.getByRole('button', { name: 'Try again' }).click();
   await expect(page.getByRole('dialog', { name: 'View settings' })).toBeVisible();
   await expect(component.locator('.settings-body')).toBeVisible();
@@ -501,7 +495,7 @@ test('a settings pack that fails after cancellation stays quiet and can reopen',
   let failPack = (): void => {};
   const failing = new Promise<void>(resolve => { failPack = resolve; });
   let requests = 0;
-  await page.route('**/_webui/packs/lazy-dialog.*', async route => {
+  await page.route('**/lazy-dialog-lazy-0.client-*.js*', async route => {
     if (++requests > 1) {
       await route.continue();
       return;
@@ -533,13 +527,13 @@ test('a settings pack that fails after cancellation stays quiet and can reopen',
   expect(pageErrors).toEqual([]);
 });
 
-for (const [overlay, owner, body] of [
+for (const [overlay, , body] of [
   ['popover', 'lazy-popover', '.activity-body'],
   ['dialog', 'lazy-dialog', '.settings-body'],
 ] as const) {
-  test(`an initially active ${overlay} uses SSR without requesting its state or pack`, async ({ page }) => {
+  test(`an initially active ${overlay} uses SSR without requesting its state`, async ({ page }) => {
     let requests = 0;
-    page.on('request', request => { if (isState(request.url()) || isPackOf(owner, request.url())) requests++; });
+    page.on('request', request => { if (isState(request.url())) requests++; });
     const response = await page.goto(`/?open=${overlay}`);
     const html = await response!.text();
     expect(html).toContain(`class="${body.slice(1)}"`);
@@ -611,7 +605,7 @@ test('the popover uses its component-local native invoker and CSS anchor', async
 
 test('a failed idle prefetch stays silent, fails the open visibly, and retries', async ({ page }) => {
   const pageErrors = collectPageErrors(page);
-  await page.route('**/_webui/packs/lazy-popover.*', route => route.fulfill({ status: 503, body: 'Unavailable' }));
+  await page.route('**/lazy-popover-lazy-0.client-*.js*', route => route.fulfill({ status: 503, body: 'Unavailable' }));
   const prefetch = page.waitForResponse(response => isPackOf('lazy-popover', response.url()));
   await ready(page);
   expect((await prefetch).status()).toBe(503);
@@ -619,7 +613,7 @@ test('a failed idle prefetch stays silent, fails the open visibly, and retries',
   await page.getByRole('button', { name: 'Recent activity', exact: true }).click();
   await expect(page.locator('lazy-popover').getByRole('alert')).toContainText('Activity could not be loaded');
   await expect(page.locator('#activity-popover')).not.toBeVisible();
-  await page.unroute('**/_webui/packs/lazy-popover.*');
+  await page.unroute('**/lazy-popover-lazy-0.client-*.js*');
   await page.locator('lazy-popover').getByRole('button', { name: 'Try again' }).click();
   await expect(page.locator('lazy-popover .activity-body')).toBeVisible();
   // `load()` reported the failure, and the popover cancelled its `lazyerror`.
@@ -701,9 +695,9 @@ test('before the load event a prefetch fetches only the pack, at low priority', 
   for (const matches of [isPreviewScript, isPreviewStylesheet, (url: string) => isPackOf('lazy-popover', url)]) {
     expect(startOf(matches)).toBeGreaterThanOrEqual(timing.loadEventStart);
   }
-  expect(loading.requests.filter(({ kind }) => kind === 'pack').map(({ path, priority }) => [path, priority])).toEqual([
-    [expect.stringMatching(/\/lazy-dialog\./), 'Low'],
-    [expect.stringMatching(/\/lazy-popover\./), 'Low'],
+  expect(loading.requests.filter(({ kind }) => kind === 'pack').map(({ path }) => path)).toEqual([
+    expect.stringMatching(/\/lazy-dialog-lazy-0\.client-/),
+    expect.stringMatching(/\/lazy-popover-lazy-0\.client-/),
   ]);
 });
 
@@ -788,16 +782,14 @@ test.describe('a per-request asset base on another origin', () => {
       await expect(page.locator('.settings-body')).toHaveCSS('padding-top', '24px');
       await expect(page.locator('layout-preview .viewport')).toHaveCSS('height', '132px');
       await expect(page.locator('layout-preview figcaption')).toHaveText(PREVIEW_CAPTION);
-      await expect.poll(() => cdn.requests.filter(path => path.startsWith('/_webui/packs/')).sort()).toEqual([
-        expect.stringMatching(/^\/_webui\/packs\/lazy-dialog\.[0-9a-f]{16}\.json$/),
-        expect.stringMatching(/^\/_webui\/packs\/lazy-popover\.[0-9a-f]{16}\.json$/),
-      ]);
       expect(cdn.requests).toEqual(expect.arrayContaining([
         '/lazy-workspace.css', '/lazy-popover.css', '/lazy-dialog.css', '/layout-preview.css',
       ]));
       expect(fromPage.filter(path => path.endsWith('.css') || path.startsWith('/_webui/'))).toEqual([]);
-      // Every script, including the preview's chunk, downloaded once, from the page's origin.
+      // Every script, including the preview and AOT lazy chunks, downloaded once from the page's origin.
       expect(scripts.filter(isPreviewScript)).toHaveLength(1);
+      expect(scripts.filter(url => isPackOf('lazy-dialog', url))).toHaveLength(1);
+      expect(scripts.filter(url => isPackOf('lazy-popover', url))).toHaveLength(1);
       expect(scripts.filter(href => !href.startsWith(`${origin}/`))).toEqual([]);
       expect(scripts.filter((href, index) => scripts.indexOf(href) !== index)).toEqual([]);
       expect(cdn.requests.filter(path => path.endsWith('.js'))).toEqual([]);

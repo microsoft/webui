@@ -34,10 +34,13 @@ export function applyBoundaryBootstrap(
 ): void {
   const buildId = bootstrap.buildId;
   const expected = window.__webui?.buildId;
-  if (buildId !== undefined && (
-    typeof buildId !== 'string' || !buildId ||
-    (expected !== undefined && expected !== buildId)
-  )) {
+  const same = expected === undefined || expected === buildId || (
+    typeof buildId === 'string'
+    && ((expected.length === 23 && buildId.startsWith(expected))
+      || (buildId.length === 23 && expected.startsWith(buildId)))
+    && expected.startsWith('sha256:')
+  );
+  if (buildId !== undefined && (typeof buildId !== 'string' || !buildId || !same)) {
     fail(
       typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
         ? 'Resources use a different document build. Reload the document.'

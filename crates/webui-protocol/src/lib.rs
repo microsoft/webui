@@ -655,6 +655,17 @@ impl WebUiProtocol {
         Ok(())
     }
 
+    /// Compute the deterministic 23-char (`"sha256:<16-hex>"`) pre-projection
+    /// client build identity prefix shared by `prepare_build()` and `finish()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a validation error if the protocol cannot be serialized.
+    #[cfg(feature = "content-identity")]
+    pub fn client_build_id(&self) -> Result<String> {
+        content_identity::compute_client(self)
+    }
+
     /// Return whether a component authored a declarative Shadow DOM root.
     #[must_use]
     pub fn component_uses_shadow_dom(&self, tag_name: &str) -> bool {

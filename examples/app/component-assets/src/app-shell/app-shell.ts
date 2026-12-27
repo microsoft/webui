@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 import { WebUIElement, attr, observable } from '@microsoft/webui-framework';
+import { preloadComponentAssetStyles } from '../../.webui/aot/component-assets.client.mjs';
 
 async function fetchPanelData() {
   const response = await fetch('./lazy-panel-data.json');
@@ -19,12 +20,14 @@ export class AppShell extends WebUIElement {
   async loadPanel(name: 'lazy-panel' | 'secondary-panel', open = false): Promise<void> {
     const primary = name === 'lazy-panel';
     try {
+      const styles = preloadComponentAssetStyles(name, open ? undefined : 'low');
       const [panelMod, sharedMod, state] = await Promise.all([
         primary
           ? import('../../.webui/aot/components/lazy-panel.client.mjs')
           : import('../../.webui/aot/components/secondary-panel.client.mjs'),
         import('../../.webui/aot/components/shared-detail.client.mjs'),
         open && primary ? fetchPanelData() : undefined,
+        open ? styles : undefined,
       ]);
       sharedMod.register();
       panelMod.register();

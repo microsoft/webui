@@ -29,7 +29,7 @@ import '#organisms/mp-category-nav/mp-category-nav.js';
 import '#organisms/mp-filter-list/mp-filter-list.js';
 import '#organisms/mp-product-card/mp-product-card.js';
 
-startRuntime({ client: registerAotClient, styles: linkStyles, staticHosts });
+startRuntime({ client: registerAotClient, aotRoutes: loadRouteAotClient, styles: linkStyles, staticHosts });
 
 // Listen for the framework's global hydration-complete event.
 // NOTE: ES module imports are hoisted, so hydration may complete before

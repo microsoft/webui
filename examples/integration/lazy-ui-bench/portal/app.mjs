@@ -395,12 +395,12 @@ function uiMethods(id, variant) {
     ].join('\n');
     lines.push(`
   preload${C}(): void {
-    void load${C}().catch(() => undefined);
+    void load${C}(false).catch(() => undefined);
   }
 
   async open${C}(): Promise<void> {
     ${flag} = true;
-    await load${C}();
+    await load${C}(true);
     if (!${flag}) return;
     const element = document.createElement('${ui.component}');
 ${wire}
@@ -470,9 +470,12 @@ function ownerScript(tag, variant) {
 import { bench } from './bench-client.js';
 import { track } from './portal-telemetry.js';
 `;
+  if (assetDialogs.length > 0) {
+    text += `import { preloadComponentAssetStyles } from './.webui/aot/component-assets.client.mjs';\n`;
+  }
   text += '\n';
   for (const id of assetDialogs) {
-    text += `const load${cap(id)} = () => import('./${UIS[id].component}.asset.js').then(module => module.register());\n`;
+    text += `const load${cap(id)} = (open = false) => { const s = preloadComponentAssetStyles('${UIS[id].component}', open ? undefined : 'low'); return Promise.all([import('./${UIS[id].component}.asset.js').then(module => module.register()), open ? s : undefined]); };\n`;
   }
   text += spec.prelude ?? '';
   text += `\nexport class ${spec.className} extends WebUIElement {\n`;

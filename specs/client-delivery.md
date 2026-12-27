@@ -188,9 +188,11 @@ Each lazy region compiles into `aot/lazy/<slug>.client.mjs` containing:
 
 `aot/lazy.client.mjs` maps each region identity to its dynamic
 `() => import('./lazy/<slug>.client.mjs')` loader and is wired automatically by
-`aot/entry.client.mjs`. JSON lazy packs (`_webui/packs/*.json`) and
-`lazy.webui.js` are removed; the application bundler splits, deduplicates,
-fingerprints, and serves every lazy region chunk directly.
+`aot/entry.client.mjs`. The browser runtime consumes split AOT lazy chunks
+directly rather than JSON lazy packs (`_webui/packs/*.json`) or `lazy.webui.js`
+(which the compiler still retains only as build-report / legacy metadata artifacts
+during transition); the application bundler splits, deduplicates, fingerprints,
+and serves every lazy region chunk directly.
 
 CSS closures cut lazy edges just as client module closures do. Each region has
 an ordered style root for the Light descendants in its containing tree; Shadow

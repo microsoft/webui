@@ -70,8 +70,9 @@ const html = render({ title: 'Home', items }, { requestPath: '/items' });
 ```
 
 The generated module uses no `eval` or `new Function()`, has zero external
-runtime dependencies, and matches the Rust handler on buffered renders,
-partials, and progressive streaming. Protocols using `<if lazy>` or virtualized `<for>`
+runtime dependencies, and matches the Rust handler on buffered renders and
+partials (and progressive streaming except for `stateRef`/`stateDelta` checkpoint
+modes, which are native-only). Protocols using `<if lazy>` or virtualized `<for>`
 repeats are rejected by `--emit-js-ssr` before outputs are written; omit the
 flag and use native `Protocol` SSR for those templates. Custom Node build
 scripts can also emit `.ssr.mjs` and `.ssr.d.mts` programmatically via
@@ -228,7 +229,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 
 | API | Description |
 |----------|-------------|
-| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, componentAssetFiles, chunkGroups, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
+| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, componentAssetFiles, lazyPackFiles, lazyScriptsModule, chunkGroups, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
 | `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `chunkGroups`, `requiredCapabilities`, and generated client modules |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
 | `emitJsClient(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into code-splittable client ES modules `{ entry, routesEntry?, files }` for `@microsoft/webui-framework` |
@@ -251,6 +252,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | `nonce` | `string` | - | CSP nonce written onto framework `<script>` and `<style>` elements |
 | `headInject` | `string` | - | Raw HTML injected immediately before `</head>` |
 | `bodyInject` | `string` | - | Raw HTML injected immediately before `</body>` |
+| `styleInventory` | `string` | - | Client style resource inventory (`"<buildId>:<hex>"` or `"<hex>"`) omitting `componentStyles` resources already registered in the current document. Responses rendered with `styleInventory` depend on per-client state and must use `Cache-Control: private` / `no-store` (or `Vary` on the header/cookie carrying it) so shared caches never serve warm HTML to cold clients; never pass `styleInventory` across a fresh full-page navigation from HTTP-cached `.css` files alone, because `link`, `style`, and `module` strategies still need `componentStyles` resource entries registered in the new `Document` |
 `state` accepts a JavaScript object (auto-serialized), a pre-stringified JSON
 string, or a UTF-8 `Buffer` / `Uint8Array` (borrowed zero-copy across N-API into
 a flat JSON tape).

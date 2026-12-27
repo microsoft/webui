@@ -90,11 +90,12 @@ export async function prepareStreamingFixture({
   writeFileSync(
     streamingHostsEntryPath,
     [
-      LICENSE_HEADER + `import { registerAotClient } from './static/aot/entry.client.mjs';`,
+      LICENSE_HEADER + `import { tag, template, componentStyles } from './static/aot/components/test-stream-static.client.mjs';`,
+      `import { _reg } from '@microsoft/webui-framework/aot-runtime.js';`,
       `import { startRuntime } from '@microsoft/webui-framework/runtime.js';`,
       `import { inlineStyles } from '@microsoft/webui-framework/styles/style.js';`,
       `import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';`,
-      'startRuntime({ client: registerAotClient, styles: inlineStyles, staticHosts });',
+      'startRuntime({ client: () => _reg({ [tag]: template }, componentStyles), styles: inlineStyles, staticHosts });',
       '',
     ].join('\n'),
     'utf-8',

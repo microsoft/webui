@@ -4,10 +4,6 @@
 /**
  * Thin AOT custom-element base (`AotElement` & `WebUIElement`), template
  * registry, SSR bootstrap state loader, and `startRuntime` entry point.
- *
- * Completely decoupled from the interpreted `TemplateElement` runtime so
- * AOT-compiled client bundles ship zero JSON `TemplateMeta` interpreter code
- * while preserving full WebUI component semantics and 0 B impact on default builds.
  */
 
 import { kebabCase } from './attribute-name.js';
@@ -94,6 +90,7 @@ import {
   EMPTY,
   registerAotTemplates,
   registerTrustedBox,
+  sameBuildId,
   setKnownTagChecker,
   takePendingParentState,
   WEBUI_SET_STATE_KEY,
@@ -221,7 +218,7 @@ function loadBootstrapData(): void {
   let incomingStyles: ComponentStyles | undefined;
   if (data) {
     const prev = window.__webui;
-    if (typeof data.buildId === 'string' && prev?.buildId && prev.buildId !== data.buildId) {
+    if (typeof data.buildId === 'string' && prev?.buildId && !sameBuildId(prev.buildId, data.buildId)) {
       buildMismatch();
     }
     if (prev) {
@@ -265,10 +262,11 @@ function registerStyles(styles: unknown, deferLinks?: boolean): void {
   if (styleCatalogBridge) {
     const prepared = styleCatalogBridge[3](styles as ComponentStyles);
     if (prepared) {
+      const initialRoute = typeof window < 'u' && !!(window.__webui as { _sl?: number } | undefined)?._sl;
       if (deferLinks && typeof document < 'u' && document.readyState !== 'complete') {
         const run = (): void => { componentStyleRuntime?.ps?.(prepared); };
         if (typeof window < 'u') window.addEventListener('load', run, { once: true });
-      } else {
+      } else if (!initialRoute) {
         componentStyleRuntime?.ps?.(prepared);
       }
     }
@@ -1844,7 +1842,7 @@ export interface RuntimeOptions {
   aotRoutes?: (pathname: string) => Promise<boolean | void>;
   /** CSS strategy installer(s): `linkStyles`, `lightLinkStyles`, `inlineStyles`, `moduleStyles`. */
   styles?: StyleInstaller | readonly StyleInstaller[];
-  /** Dormant scriptless host installer (`staticHosts` from `@microsoft/webui-framework/aot.js`). */
+  /** Dormant scriptless host installer (`staticHosts` from `@microsoft/webui-framework/static-hosts.js`). */
   staticHosts?: () => void;
   /** `$whenRendered()` render-completion observer (`renderCompletion`). */
   renderCompletion?: () => void;
@@ -1902,7 +1900,7 @@ function activateAotRuntime(staticHosts?: () => void): void {
       prime: (h, sp) => {
         const el = h as AotElement;
         el['$s'] = sp;
-        installStyles(el, sp, false, el.shadowRoot ?? el, true);
+        if (!sp.sd || el.shadowRoot) installStyles(el, sp, false, el.shadowRoot ?? el, true);
         if (el['$bp']) return;
         const boot = getSSRState<Record<string, unknown>>() ?? deferredStaticBoot;
         if (boot) {

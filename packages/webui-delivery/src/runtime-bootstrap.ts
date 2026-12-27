@@ -18,7 +18,16 @@ export function loadRuntimeBootstrap(): void {
   const text = element.textContent;
   if (text) {
     const parsed = JSON.parse(text) as RuntimeBootstrap;
-    if (runtime?.buildId && parsed.buildId && runtime.buildId !== parsed.buildId) {
+    if (
+      runtime?.buildId
+      && parsed.buildId
+      && runtime.buildId !== parsed.buildId
+      && !(
+        ((runtime.buildId.length === 23 && parsed.buildId.startsWith(runtime.buildId))
+          || (parsed.buildId.length === 23 && runtime.buildId.startsWith(parsed.buildId)))
+        && runtime.buildId.startsWith('sha256:')
+      )
+    ) {
       throw new Error('[WebUI] Resources use different builds. Reload the document.');
     }
     if (runtime) {

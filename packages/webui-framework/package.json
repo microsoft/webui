@@ -162,7 +162,6 @@
     "prepack": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc --incremental false",
     "typecheck": "tsc --noEmit",
     "typecheck:e2e": "tsc -p tsconfig.test.json --noEmit",
-    "bench:conditions": "node benchmarks/conditions.mjs",
     "bench:dom-ops": "node benchmarks/dom-ops/cli.mjs",
     "bench:dom-ops:fast": "node benchmarks/dom-ops/cli.mjs --fast --no-write",
     "bench:dom-ops:quick": "node benchmarks/dom-ops/cli.mjs --quick",

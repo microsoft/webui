@@ -8,6 +8,7 @@ const { client } = await runWebUIBuild({
   plugin: 'webui',
   theme: '@microsoft/webui-examples-theme',
   minify: true,
+  componentAssetRoots: ['lazy-panel', 'secondary-panel'],
   metafilePath: 'dist/component-assets.meta.json',
   clientOptions: { defines: { __WEBUI_DEV__: 'false' } },
 });

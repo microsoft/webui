@@ -4,7 +4,7 @@ This internal reference defines the complete, single-phase contract for
 build-time-planned, strictly tree-shakeable virtualized lists and uniform 2D
 grids across `webui-parser`, `webui-protocol`, `webui-projection`,
 `webui-handler`, native host bindings (Rust, C FFI, Go, .NET, Dart, Node,
-WASM), and `@microsoft/webui-framework/virtual/*`.
+WASM), and `@microsoft/webui-framework/virtual.js`.
 
 [DESIGN.md](../DESIGN.md) owns the overarching system boundaries;
 [hydration.md](hydration.md), [projection.md](projection.md),
@@ -37,10 +37,10 @@ mode, or deferred memory/accessibility gate.
    compact plan lowering are computed once in `webui-parser`, never discovered
    by scanning the live DOM at runtime.
 5. **Explicit opt-in browser activation (mirroring `streaming-runtime.js` and
-   `lazy-hydration.js`).** Applications that use virtualization import only
-   the exact `@microsoft/webui-framework/virtual/*` subpath(s) they need before
-   `startRuntime()`. Applications that do not import them bundle zero
-   virtualization bytes and degrade safely without crashing.
+   `lazy-hydration.js`).** Applications that use virtualization import
+   `@microsoft/webui-framework/virtual.js` before `startRuntime()`. Applications
+   that do not import it bundle zero virtualization bytes and degrade safely
+   without crashing.
 6. **State, fetching, and caching remain application-owned.** Virtualization
    never bakes a network client, cursor engine, or LRU cache into the compiler,
    `webui-handler`, or host bindings.
@@ -1101,9 +1101,9 @@ virtualization into `main`:
 ### 1. Tree-shaking and 0 B ordinary-bundle gate
 
 - `packages/webui-framework/src/index-decoupling.test.ts` walks emitted
-  `dist/index.js`, `dist/runtime.js`, and `dist/templates-entry.js` and asserts
-  zero static or dynamic reachability to any `virtual/*` module and zero
-  virtualization tokens in the default graph.
+  `dist/index.js` and `dist/runtime.js` and asserts zero static or dynamic
+  reachability to `virtual.js` and zero virtualization tokens in the default
+  graph.
 - `packages/webui-delivery/src/bundle-boundaries.test.ts` enforces:
   - **0 B raw, minified, and gzip delta** on the `buffered` profile.
   - Dedicated bundle profiles (`virtualFixed`, `virtualMeasured`, `virtualGrid`,
@@ -1209,7 +1209,7 @@ Measured and gated separately (never combined into one opaque memory number):
 | Binary protocol | `crates/webui-protocol/proto/webui.proto` (`WebUIFragmentFor.virtual_config`) |
 | Field & range projection | `crates/webui-projection/src/lib.rs`, [specs/projection.md](projection.md) |
 | Windowed SSR, nonce spacer styles, `VirtualSeedV1` | `crates/webui-handler/src/plugin/webui.rs`, [specs/hydration.md](hydration.md) |
-| Tree-shakeable 4-subpath browser runtime | `packages/webui-framework/src/template-types.ts`, `packages/webui-framework/src/element/diff.ts`, `packages/webui-framework/src/virtual/{fixed,measured,grid,rail}.ts` |
+| Tree-shakeable browser virtualizer runtime | `packages/webui-framework/src/template-types.ts`, `packages/webui-framework/src/element/diff.ts`, `packages/webui-framework/src/virtual.ts` |
 | Decoupling & bundle-budget gates | `packages/webui-framework/src/index-decoupling.test.ts`, `packages/webui-delivery/src/bundle-boundaries.test.ts` |
 | Cross-host bindings | Rust (`crates/webui/`), C FFI (`crates/webui-ffi/`), Go, Dart, .NET, Node (`crates/webui-node/`) |
 | Public docs & AI reference | `docs/ai.md`, planned `docs/learn/directives/virtual.md` |

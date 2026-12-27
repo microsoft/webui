@@ -107,8 +107,23 @@ export async function prepareLazyPages(
     defines: { __WEBUI_DEV__: 'false' },
     manifestPath: manifest,
   });
+  const preparedClientFiles = prepared.jsClientFiles;
+  const preparedRoutedClientFiles = preparedRouted.jsClientFiles;
   const built = prepared.finish({ projectionManifests: [manifest] });
   const routed = preparedRouted.finish({ projectionManifests: [manifest] });
+  const assertMatchingClientFiles = (
+    label: string,
+    before: Record<string, string> | undefined,
+    after: Record<string, string> | undefined,
+  ): void => {
+    const beforeKeys = Object.keys(before ?? {}).sort();
+    const afterKeys = Object.keys(after ?? {}).sort();
+    if (beforeKeys.length !== afterKeys.length || beforeKeys.some((k, i) => k !== afterKeys[i] || before![k] !== after![k])) {
+      throw new Error(`${label} prepareBuild() AOT client modules diverged from finish() output.`);
+    }
+  };
+  assertMatchingClientFiles('lazy-pages', preparedClientFiles, built.jsClientFiles);
+  assertMatchingClientFiles('lazy-pages routed', preparedRoutedClientFiles, routed.jsClientFiles);
   const independent = prepareBuild({ ...options, entry: 'other-document.html' }).finish();
   const registration = built.jsClientFiles?.['aot/lazy.client.mjs'] ?? built.lazyScriptsModule?.content ?? '';
   const independentRegistration = independent.jsClientFiles?.['aot/lazy.client.mjs'] ?? independent.lazyScriptsModule?.content ?? '';

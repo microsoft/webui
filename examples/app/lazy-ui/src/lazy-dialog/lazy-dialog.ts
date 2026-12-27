@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 import { attr, observable, WebUIElement } from '@microsoft/webui-framework';
-import { loadLazyAotRegion } from '../../.webui/aot/lazy.client.mjs';
 import { fetchState } from '../state-api.js';
 
 export interface ViewPreferences {
@@ -33,8 +32,7 @@ export class LazyDialog extends WebUIElement {
   }
 
   prefetch(): void {
-    void loadLazyAotRegion('lazy-dialog::lazy:@0').catch(() => undefined);
-    void this.loadPreview().catch(() => undefined);
+    void this.$prefetch('settingsReady');
   }
 
   private loadPreview(): Promise<unknown> {

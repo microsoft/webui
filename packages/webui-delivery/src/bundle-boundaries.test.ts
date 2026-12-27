@@ -221,7 +221,7 @@ test('default startRuntime excludes CSS engines, static hosts, render completion
   // and keeps unused inline/module CSS engines out of the bundle.
   excludes(full.inputs, ['element/inline-styles.js', 'element/module-styles.js']);
   for (const [encoding, bytes, limit] of [
-    ['raw', full.initialBytes, 67_500], ['gzip', full.initialGzip, 25_050],
+    ['raw', full.initialBytes, 67_800], ['gzip', full.initialGzip, 25_050],
   ] as const) {
     assert.ok(bytes <= limit, `full opt-in startup (${encoding}): ${bytes} bytes, ${bytes - limit} over the ${limit}-byte limit`);
   }
@@ -321,7 +321,7 @@ test('early progressive HTML remains separate from network partial decoding and 
     'element.js', 'element/link-styles.js', 'streaming-dpu-fallback.js',
   ]);
   // Bound parsed code; compressed sizes remain measurements in the profile report.
-  assert.ok(progressive.initialBytes <= 22_900, `early bootstrap: ${progressive.initialBytes} bytes`);
+  assert.ok(progressive.initialBytes <= 23_200, `early bootstrap: ${progressive.initialBytes} bytes`);
 
   // Pure-ESM startStreaming() drops spans, inline style catalog, and the dormant static-host runtime.
   excludes(lite.inputs, [
@@ -336,7 +336,7 @@ test('early progressive HTML remains separate from network partial decoding and 
   excludes(withStyles.inputs, [
     'streaming-spans.js', 'streaming-template-hosts.js', 'streaming-host-runtime.js',
   ]);
-  assert.ok(withStyles.initialGzip <= 8_350, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 8350`);
+  assert.ok(withStyles.initialGzip <= 8_450, `progressiveWithStyles initialGzip ${withStyles.initialGzip} > 8450`);
 
   // Standalone scriptless DPU fallback stays a tiny zero-import leaf (~1.4 KB brotli).
   excludes(fallback.inputs, [

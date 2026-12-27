@@ -23,6 +23,7 @@ import {
   templateMayContainLinkStyles,
   tryAppendNativeComponentLink,
 } from './link-styles.js';
+import { aotRegistry } from './dom.js';
 import { documentLinks, enableLinkCommon } from './style-common.js';
 import { enableLinkStyleEngine } from './styles.js';
 
@@ -49,5 +50,6 @@ export function installLinkStylesRuntime(): void {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
     window.__webuiDocumentLinks = documentLinks;
+    (window as { __webuiHasShadow?: (tag: string) => boolean }).__webuiHasShadow = (tag: string) => Boolean(aotRegistry.get(tag)?.sd);
   }
 }

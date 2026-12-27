@@ -880,9 +880,10 @@ SettingsDialog.define("settings-dialog");"#,
     let shared_js = mixed_client
         .file("aot/_shared.client.mjs")
         .expect("aot/_shared.client.mjs");
+    let client_prefix = &mixed_built.protocol.build_id[..23];
     assert!(
-        shared_js.contains(&mixed_built.protocol.build_id),
-        "AOT _shared must carry the exact main protocol buildId:\n{shared_js}"
+        shared_js.contains(client_prefix),
+        "AOT _shared must carry the main protocol client buildId prefix ({client_prefix}):\n{shared_js}"
     );
     let entry_js = mixed_client
         .file("aot/entry.client.mjs")

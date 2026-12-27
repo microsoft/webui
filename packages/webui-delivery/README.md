@@ -13,8 +13,9 @@ npm install @microsoft/webui-delivery
 | `router/preload.js` | Prepare link intent before dynamically importing `router.js` |
 | `resources.js` | Shared JSON/NDJSON transport and resource registration |
 
-Lazy `<if lazy>` regions do not use this package: the build emits their
-templates as static packs and `@microsoft/webui-framework/lazy.js` loads them.
+Lazy `<if lazy>` regions do not use this package: the build compiles them into
+code-split `aot/lazy/*.client.mjs` ES modules wired through `aot/lazy.client.mjs`
+and loaded automatically by `@microsoft/webui-framework`.
 
 ## Routing
 

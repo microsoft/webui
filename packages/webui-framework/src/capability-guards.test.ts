@@ -705,8 +705,10 @@ test('AotElement fails loudly when hydrating SSR DOM or empty SSR-only host with
         if (!dev || !('se' in spec)) {
           (mod.startRuntime as () => void)();
         } else {
-          // Dev startup throws on se:1 when FEATURE_HYDRATE=0; verify mountHost directly too
-          try { (mod.startRuntime as () => void)(); } catch { /* expected in dev */ }
+          assert.throws(
+            () => (mod.startRuntime as () => void)(),
+            /ssr-empty.*FEATURE_HYDRATE/,
+          );
         }
         const Ctor = mod.TemplateElement as new () => {
           localName: string;

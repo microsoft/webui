@@ -96,8 +96,12 @@ window.bench = {
   open: () => document.querySelector('bench-owner').open(),
   close: () => document.querySelector('bench-owner').close(),
   collect: () => 0,
-  track() { this.observed = undefined; },
-  retained() { return false; },
+  track() {
+    const host = document.querySelector('bench-owner');
+    const body = (host?.shadowRoot ?? host)?.querySelector('section');
+    this.observed = body ? new WeakRef(body) : undefined;
+  },
+  retained() { return Boolean(this.observed?.deref()); },
 };
 `;
 }
