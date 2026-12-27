@@ -698,6 +698,11 @@ pub(crate) struct PreparedComponentSource {
 /// Internal intermediate build output before stats are computed.
 struct RawBuildOutput {
     protocol: WebUIProtocol,
+    /// Unpruned protocol snapshot retained only when `--emit-component-assets`
+    /// roots are configured so AOT client codegen emits `aot/components/<tag>.client.mjs`
+    /// for asset-only roots with the main protocol's `buildId` while keeping
+    /// `protocol.bin` pruned to the SSR entry closure.
+    unpruned_asset_protocol: Option<WebUIProtocol>,
     css_files: Vec<(String, String)>,
     component_asset_files: Vec<ComponentAssetFile>,
     /// Component asset half of the metafile, when requested and assets exist.
@@ -1368,6 +1373,13 @@ fn build_protocol_inner_with_sources(
     let required_capabilities =
         capabilities::derive_required_capabilities(&protocol, options.keep_client_templates);
 
+    let unpruned_asset_protocol =
+        if !options.component_asset_roots.is_empty() && options.plugin == Some(Plugin::WebUI) {
+            Some(protocol.clone())
+        } else {
+            None
+        };
+
     component_asset_graph.retain_entry_protocol(&mut protocol)?;
     let fragment_count = protocol
         .fragments
@@ -1379,6 +1391,7 @@ fn build_protocol_inner_with_sources(
 
     Ok(RawBuildOutput {
         protocol,
+        unpruned_asset_protocol,
         css_files,
         component_asset_files,
         asset_metafile,

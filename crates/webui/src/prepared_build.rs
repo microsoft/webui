@@ -143,7 +143,7 @@ fn prepare_build_inner(
         chunk_groups,
     } = derive_prepared_artifacts(&options, &mut raw)?;
     let js_client_output = if emit_client_now {
-        emit_default_js_client(&options, &raw.protocol, &lazy_pack_files)?
+        emit_default_js_client(&options, &raw, &lazy_pack_files)?
     } else {
         None
     };
@@ -172,7 +172,7 @@ fn adjust_specifier_for_aot_subdir(specifier: &str) -> String {
 
 fn emit_default_js_client(
     options: &BuildOptions,
-    protocol: &webui_protocol::WebUIProtocol,
+    raw: &RawBuildOutput,
     lazy_pack_files: &[LazyPackFile],
 ) -> Result<Option<crate::JsClientOutput>, WebUIError> {
     if options.plugin != Some(Plugin::WebUI) {
@@ -199,14 +199,39 @@ fn emit_default_js_client(
             lazy_scripts.insert(pack.region.clone(), entries);
         }
     }
-    let output = crate::emit_js_client(
-        protocol,
-        &crate::JsClientOptions {
-            entry: options.entry.clone(),
-            runtime_specifier,
-            lazy_scripts,
-        },
-    )
+    let client_options = crate::JsClientOptions {
+        entry: options.entry.clone(),
+        runtime_specifier,
+        lazy_scripts,
+    };
+    let output = if let Some(asset_proto) = raw.unpruned_asset_protocol.as_ref() {
+        // Merge asset-only roots (and their transitive deps/styles) onto a clone
+        // of the finalized entry protocol so emitted `aot/components/<tag>.client.mjs`
+        // modules carry the main build's `build_id`, lazy `client_fragments`, and
+        // `asset_base` while `protocol.bin` remains pruned to the SSR entry closure.
+        let mut merged = raw.protocol.clone();
+        for (tag, comp) in &asset_proto.components {
+            merged
+                .components
+                .entry(tag.clone())
+                .or_insert_with(|| comp.clone());
+        }
+        for (name, frags) in &asset_proto.fragments {
+            merged
+                .fragments
+                .entry(name.clone())
+                .or_insert_with(|| frags.clone());
+        }
+        for (name, closure) in &asset_proto.style_closures {
+            merged
+                .style_closures
+                .entry(name.clone())
+                .or_insert_with(|| closure.clone());
+        }
+        crate::emit_js_client(&merged, &client_options)
+    } else {
+        crate::emit_js_client(&raw.protocol, &client_options)
+    }
     .map_err(|err| WebUIError::JsClientCodegen(Box::new(err)))?;
     Ok(Some(output))
 }
@@ -408,7 +433,7 @@ impl PreparedBuild {
         self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
         let js_client_output =
-            emit_default_js_client(&self.options, &self.raw.protocol, &self.lazy_pack_files)?;
+            emit_default_js_client(&self.options, &self.raw, &self.lazy_pack_files)?;
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
         let metafile = if self.options.metafile
             && (self.raw.asset_metafile.is_some()

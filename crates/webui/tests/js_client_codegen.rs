@@ -808,6 +808,103 @@ LazyChild.define("lazy-child");"#,
         "lazy fragment SSR hydration must not guard child :prop forwarding with if(!h.$mp):\n{}",
         lazy_frag.content
     );
+
+    // 3. Same-build programmatic `component_asset_roots` alongside entry `<if lazy>`:
+    //    `aot/components/settings-dialog.client.mjs` (and its deps) must be emitted with the
+    //    main protocol's `buildId`, stay absent from `protocol.bin` and `aot/entry.client.mjs`,
+    //    and coexist with entry `<if lazy>` `_rll` + `_rls` loaders.
+    let mixed_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><ntp-shell></ntp-shell></body></html>"#,
+        ),
+        (
+            "ntp-shell/ntp-shell.html",
+            r#"<template><if condition="feedOn" lazy><feed-panel></feed-panel></if></template>"#,
+        ),
+        (
+            "ntp-shell/ntp-shell.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class NtpShell extends WebUIElement { @observable feedOn = false; }
+NtpShell.define("ntp-shell");"#,
+        ),
+        (
+            "feed-panel/feed-panel.html",
+            r#"<template><section>Feed</section></template>"#,
+        ),
+        (
+            "feed-panel/feed-panel.ts",
+            r#"import { WebUIElement } from "@microsoft/webui-framework";
+export class FeedPanel extends WebUIElement {}
+FeedPanel.define("feed-panel");"#,
+        ),
+        (
+            "settings-dialog/settings-dialog.html",
+            r#"<template><dialog><dialog-badge></dialog-badge>{{heading}}</dialog></template>"#,
+        ),
+        (
+            "settings-dialog/settings-dialog.css",
+            "dialog { padding: 8px; }",
+        ),
+        (
+            "settings-dialog/settings-dialog.ts",
+            r#"import { WebUIElement, observable } from "@microsoft/webui-framework";
+export class SettingsDialog extends WebUIElement { @observable heading = "Settings"; }
+SettingsDialog.define("settings-dialog");"#,
+        ),
+        (
+            "dialog-badge/dialog-badge.html",
+            r#"<template><span>Badge</span></template>"#,
+        ),
+    ]);
+    let mixed_built = build(BuildOptions {
+        app_dir: mixed_app.path().to_path_buf(),
+        modules_out: Some(mixed_app.path().join(".webui")),
+        plugin: Some(Plugin::WebUI),
+        component_asset_roots: vec!["settings-dialog".into()],
+        ..BuildOptions::default()
+    })
+    .expect("build with both entry <if lazy> and component_asset_roots");
+    assert!(
+        !mixed_built
+            .protocol
+            .components
+            .contains_key("settings-dialog"),
+        "componentAssetRoots must stay pruned from SSR protocol.bin"
+    );
+    assert!(
+        !mixed_built.protocol.build_id.is_empty(),
+        "main protocol must have a non-empty build_id"
+    );
+    let mixed_client = mixed_built.js_client_output.as_ref().expect("js client");
+    let shared_js = mixed_client
+        .file("aot/_shared.client.mjs")
+        .expect("aot/_shared.client.mjs");
+    assert!(
+        shared_js.contains(&mixed_built.protocol.build_id),
+        "AOT _shared must carry the exact main protocol buildId:\n{shared_js}"
+    );
+    let entry_js = mixed_client
+        .file("aot/entry.client.mjs")
+        .expect("aot/entry.client.mjs");
+    assert!(
+        !entry_js.contains("settings-dialog"),
+        "aot/entry.client.mjs must not eagerly import componentAssetRoots:\n{entry_js}"
+    );
+    assert!(
+        mixed_client
+            .file("aot/components/settings-dialog.client.mjs")
+            .is_some(),
+        "aot/components/settings-dialog.client.mjs must be emitted for componentAssetRoots"
+    );
+    let mixed_lazy = mixed_client
+        .file("aot/lazy.client.mjs")
+        .expect("aot/lazy.client.mjs");
+    assert!(
+        mixed_lazy.contains("_rls(lazyRegionScripts)")
+            && mixed_lazy.contains("feed-panel/feed-panel.ts"),
+        "entry <if lazy> scripts must still be emitted alongside componentAssetRoots:\n{mixed_lazy}"
+    );
 }
 
 #[test]

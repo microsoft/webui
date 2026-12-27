@@ -34,7 +34,9 @@ pub(super) fn plan_component_assets<'a>(
     canonical_roots.sort_unstable();
 
     let mut scratch = TraversalScratch::new(index.fragment_names.len());
-    let entry_closure = scratch.collect(protocol, &index, entry)?;
+    // Allow `<if lazy>` inside the entry graph (e.g. feed/shell lazy regions)
+    // while continuing to reject `<if lazy>` inside static component asset roots.
+    let entry_closure = scratch.collect(protocol, &index, entry, true)?;
     let mut entry_mask = vec![false; index.component_names.len()];
     for component in &entry_closure.components {
         entry_mask[*component] = true;
@@ -42,7 +44,7 @@ pub(super) fn plan_component_assets<'a>(
 
     let mut root_closures = Vec::with_capacity(canonical_roots.len());
     for root in &canonical_roots {
-        root_closures.push(scratch.collect(protocol, &index, root)?);
+        root_closures.push(scratch.collect(protocol, &index, root, false)?);
     }
     let mut root_plans = Vec::with_capacity(canonical_roots.len());
     for (root_id, root) in canonical_roots.into_iter().enumerate() {
