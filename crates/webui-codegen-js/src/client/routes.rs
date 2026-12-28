@@ -28,7 +28,7 @@ pub(crate) struct RouteLoadersPlan {
 
 pub(crate) struct RouteEmitOutput {
     pub(crate) routes_entry: Option<String>,
-    pub(crate) route_modules: BTreeMap<String, String>,
+    pub(crate) route_modules: BTreeMap<String, Vec<String>>,
 }
 
 pub(crate) fn plan_route_loaders(
@@ -132,14 +132,17 @@ pub(crate) fn emit_route_files(
     }
 
     let mut table_entries = String::with_capacity(routes.len() * 72);
-    let mut route_modules: BTreeMap<String, String> = BTreeMap::new();
+    let mut route_modules: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (idx, route) in routes.iter().enumerate() {
         let loader_idx = plan.route_loader_idx[idx];
         let chain = collect_route_chain_loaders(routes, &plan.route_loader_idx, idx);
-        if let Some(&target_li) = chain.last() {
-            route_modules
-                .entry(route.path.clone())
-                .or_insert_with(|| plan.unique_modules[target_li].rel_path.clone());
+        if !chain.is_empty() {
+            route_modules.entry(route.path.clone()).or_insert_with(|| {
+                chain
+                    .iter()
+                    .map(|&li| plan.unique_modules[li].rel_path.clone())
+                    .collect()
+            });
         }
         table_entries.push_str("  [");
         push_js_string(&mut table_entries, &route.raw_path);

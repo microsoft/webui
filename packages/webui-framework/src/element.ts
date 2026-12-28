@@ -160,10 +160,15 @@ interface RuntimeGlobalBag {
 const wbag = (create?: 1): RuntimeGlobalBag | undefined =>
   typeof window < 'u' ? ((create ? (window.__webui ??= {}) : window.__webui) as RuntimeGlobalBag | undefined) : undefined;
 
-const addLease = (): RuntimeGlobalBag | undefined => {
+const takeLease = (): RuntimeGlobalBag | undefined => {
   const b = wbag(1);
-  if (b) b._sl = (b._sl || 0) + 1;
+  if (b) { beginHydrationBatch(); b._sl = (b._sl || 0) + 1; }
   return b;
+};
+
+const releaseLease = (bag = wbag()): void => {
+  dropStateLease(bag);
+  hydrationEnd();
 };
 
 function dropStateLease(bag?: RuntimeGlobalBag, clearSc?: boolean): boolean {
@@ -171,7 +176,7 @@ function dropStateLease(bag?: RuntimeGlobalBag, clearSc?: boolean): boolean {
   delete bag._sl;
   if (clearSc) delete bag._sc;
   if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
-    for (const set of [...waitingSpecHosts.values()]) {
+    for (const set of waitingSpecHosts.values()) {
       for (const h of set) if (h.$deferredSSR) { untrackWaitingHost(h); if (h.isConnected) resumeStreamingRoot?.(h); }
     }
   }
@@ -189,11 +194,7 @@ let deferLease = 0;
 let deferredRegistrations: Map<string, AotComponentSpec> | undefined;
 function adjustUpgradeDefer(delta: number): void {
   if ((upgradeDefer += delta) > 0) {
-    if (!deferLease) {
-      beginHydrationBatch();
-      addLease();
-      deferLease = 1;
-    }
+    if (!deferLease) { takeLease(); deferLease = 1; }
     return;
   }
   upgradeDefer = 0;
@@ -207,10 +208,7 @@ function adjustUpgradeDefer(delta: number): void {
       for (const [tag, spec] of queued) staticHostHook?.(tag, spec);
     }
   } finally {
-    if (lease) {
-      dropStateLease(wbag());
-      hydrationEnd();
-    }
+    if (lease) releaseLease();
   }
 }
 setAotUpgradeDeferHook(adjustUpgradeDefer);
@@ -280,12 +278,7 @@ function loadBootstrapData(): void {
         }
       }
       if (Array.isArray(psh)) {
-        const incomingHosts = data.staticHosts;
-        if (Array.isArray(incomingHosts)) {
-          for (let i = 0; i < incomingHosts.length; i++) {
-            if (!psh.includes(incomingHosts[i])) psh.push(incomingHosts[i]);
-          }
-        }
+        if (Array.isArray(data.staticHosts)) for (const h of data.staticHosts) if (!psh.includes(h)) psh.push(h);
         data.staticHosts = psh;
       }
       if (psi) data.styleInventory = mergeHexBits(psi, data.styleInventory);
@@ -306,8 +299,7 @@ function registerStyles(styles: unknown, deferLinks?: boolean): void {
     const prepared = styleCatalogBridge[3](styles as ComponentStyles);
     if (prepared) {
       if (deferLinks && typeof document < 'u' && document.readyState !== 'complete') {
-        const run = (): void => { componentStyleRuntime?.ps?.(prepared); };
-        if (typeof window < 'u') window.addEventListener('load', run, { once: true });
+        if (typeof window < 'u') window.addEventListener('load', () => componentStyleRuntime?.ps?.(prepared), { once: true });
       } else if (!wbag()?._sl) {
         componentStyleRuntime?.ps?.(prepared);
       }
@@ -345,7 +337,7 @@ export function retainSSRState(
   const bag = wbag(loading ? 1 : undefined);
   if (!bag || (bag.state === undefined && !loading)) return noopRelease;
   const leases = activeLeases ??= new Set();
-  addLease();
+  bag._sl = (bag._sl || 0) + 1;
   bag._sc ??= () => leases.forEach((fn) => fn());
   const release = (timedOut?: unknown): void => {
     if (!leases.delete(release)) return;
@@ -384,7 +376,7 @@ export function releaseSSRBootstrapState(): void {
   bag._sc?.();
   delete bag._sc;
   delete bag._sl;
-  if ('state' in bag) delete bag.state;
+  delete bag.state;
 }
 
 /** Look up a registered compiled AOT component spec by tag name. */
@@ -395,24 +387,15 @@ export function getAotTemplate(tagName: string): AotComponentSpec | undefined {
 const specAttrsCache = new WeakMap<AotComponentSpec, readonly string[]>();
 
 function specAttributes(spec: AotComponentSpec): readonly string[] | undefined {
-  const tr = spec.tr;
-  if (!tr?.length) return undefined;
-  if (spec.ta) return spec.ta;
-  let cached = specAttrsCache.get(spec);
-  if (!cached) {
-    cached = tr.map((k) => kebabCase(k, 1));
-    specAttrsCache.set(spec, cached);
-  }
+  if (!spec.tr?.length) return undefined;
+  let cached = spec.ta ?? specAttrsCache.get(spec);
+  if (!cached) specAttrsCache.set(spec, cached = spec.tr.map((k) => kebabCase(k, 1)));
   return cached;
 }
 
 function specRootForAttribute(spec: AotComponentSpec, attrName: string): string | undefined {
-  const tr = spec.tr;
-  if (!tr?.length) return undefined;
-  const attrs = specAttributes(spec);
-  if (!attrs) return undefined;
-  const idx = attrs.indexOf(attrName);
-  return idx >= 0 ? tr[idx] : undefined;
+  const idx = specAttributes(spec)?.indexOf(attrName) ?? -1;
+  return idx >= 0 ? spec.tr![idx] : undefined;
 }
 
 function defineAotConstructor(
@@ -1916,7 +1899,7 @@ function activateAotRuntime(): void {
     }
     for (const [tag, spec] of aotRegistry) {
       requireAotStyleRuntime(tag, !!spec.hl, !!spec.sd, document, !spec.sd && !spec.r.m, !!spec.r.h.h);
-      if (spec.hl && componentStyleRuntime?.pt) componentStyleRuntime.pt(styleMetaShim(spec));
+      if (spec.hl) componentStyleRuntime?.pt?.(styleMetaShim(spec));
     }
   }
 
@@ -1936,12 +1919,8 @@ function activateAotRuntime(): void {
         const el = h as AotElement;
         el['$s'] = sp;
         if (!sp.sd || el.shadowRoot) installStyles(el, sp, false, el.shadowRoot ?? el, true);
-        if (el['$bp']) return;
-        const boot = getSSRState<Record<string, unknown>>() ?? deferredStaticBoot;
-        if (boot) {
-          seedState(el, boot, false);
-          el['$bp'] = true;
-        }
+        const boot = !el['$bp'] && (wbag()?.state ?? deferredStaticBoot);
+        if (boot) { seedState(el, boot, false); el['$bp'] = true; }
       },
       attrRoot: specRootForAttribute,
       hasPending: (tag) => pendingDefinitions.has(tag),
@@ -1954,14 +1933,11 @@ function activateAotRuntime(): void {
     started = runHydrationBatch(() => {
       if (aotRuntimeReady) return false;
       setAotRuntimeReady(true);
-      for (const [tag, ctor] of [...pendingDefinitions]) {
+      for (const [tag] of pendingDefinitions) {
         const spec = aotRegistry.get(tag);
-        if (spec) {
-          pendingDefinitions.delete(tag);
-          defineAotConstructor(ctor, tag, spec);
-        }
+        if (spec) completeDefinition(tag, spec);
       }
-      for (const tag of [...waitingSpecHosts.keys()]) {
+      for (const tag of waitingSpecHosts.keys()) {
         const spec = aotRegistry.get(tag);
         if (spec) flushWaitingHosts(tag, spec);
       }
@@ -1972,17 +1948,8 @@ function activateAotRuntime(): void {
     });
   } finally {
     if (staticHosts) {
-      if (started) {
-        setTimeout(() => {
-          try {
-            staticHosts();
-          } finally {
-            deferredStaticBoot = undefined;
-          }
-        }, 0);
-      } else {
-        deferredStaticBoot = undefined;
-      }
+      if (started) setTimeout(() => { try { staticHosts(); } finally { deferredStaticBoot = undefined; } }, 0);
+      else deferredStaticBoot = undefined;
     }
   }
 }
@@ -2037,16 +2004,16 @@ export function startRuntime(o?: RuntimeOptions): void {
   o?.renderCompletion?.();
   if (o?.staticHosts) pendingStaticHosts = o.staticHosts;
   installHydrationLifecycle(flush);
-  const bag = o?.aotRoutes && addLease();
+  const bag = o?.aotRoutes && takeLease();
   if (bag) {
+    let t: ReturnType<typeof setTimeout> | 0;
+    const done = (end?: 1): void => {
+      if (t) { clearTimeout(t); t = 0; routeWait--; activateAotRuntime(); }
+      if (end) releaseLease(bag);
+    };
+    t = setTimeout(done, 3_000);
     routeWait++;
-    hydrationStart();
-    void Promise.resolve(o.aotRoutes!(location.pathname)).finally(() => {
-      if (routeWait) routeWait--;
-      activateAotRuntime();
-      dropStateLease(bag);
-      hydrationEnd();
-    });
+    void Promise.resolve(o.aotRoutes!(location.pathname)).finally(() => done(1));
   }
   invokeCallbacks(o?.client);
   activateAotRuntime();

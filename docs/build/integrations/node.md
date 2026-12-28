@@ -351,7 +351,7 @@ import { build } from '@microsoft/webui/build.js';
 const built = build({ appDir: './src', plugin: 'webui' });
 // built.jsClientEntry        -> "aot/entry.client.mjs"
 // built.jsClientRoutesEntry  -> "aot/routes.client.mjs" (present when <route> is used)
-// built.jsClientRouteModules -> { "/mail/:folderId": "aot/routes/...", ... } (deduplicated route modules for modulepreload wiring)
+// built.jsClientRouteModules -> { "/mail/:folderId": ["aot/routes/..."], ... } (ordered, deduplicated route modules for modulepreload wiring)
 // built.jsClientFiles        -> Record<relativePath, content>
 ```
 

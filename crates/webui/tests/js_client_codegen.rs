@@ -2005,12 +2005,26 @@ fn js_client_parent_first_order_delta_routes_and_single_owner_inlining() {
         "mail-app must register before child o-header:\n{entry}"
     );
 
-    // 2. Per-level delta routes: thread route owns ONLY mail-thread-page + email-message (not mail-view!),
-    //    inlines both single-owner components, and registers mail-thread-page BEFORE email-message!
-    let thread_path = out
+    // 2. Per-level delta routes: `route_modules["/email/:threadId"]` lists BOTH the parent
+    //    layout module and the child delta module in parent-first order; the child module owns
+    //    ONLY mail-thread-page + email-message (not mail-view!) and registers parent before child.
+    let mail_mods = out
+        .route_modules
+        .get("/")
+        .expect("mail layout route module list");
+    assert_eq!(mail_mods.len(), 1, "root mail layout has 1 route module: {mail_mods:?}");
+    let mail_path = &mail_mods[0];
+    let thread_mods = out
         .route_modules
         .get("/email/:threadId")
-        .expect("thread route module");
+        .expect("thread route module list");
+    assert_eq!(
+        thread_mods.len(),
+        2,
+        "nested thread route must list [parent, leaf] modules for complete preloading: {thread_mods:?}"
+    );
+    assert_eq!(&thread_mods[0], mail_path);
+    let thread_path = &thread_mods[1];
     let thread_mod = out.file(thread_path).expect("thread module content");
     assert!(
         !thread_mod.contains("mail-view"),
@@ -2033,10 +2047,6 @@ fn js_client_parent_first_order_delta_routes_and_single_owner_inlining() {
     );
 
     // 3. Parent mail-view route module is the sole owner of mail-view + o-ribbon and inlines both.
-    let mail_path = out
-        .route_modules
-        .get("/")
-        .expect("mail layout route module");
     let mail_mod = out.file(mail_path).expect("mail layout module");
     assert!(
         mail_mod.contains("_r1(\"mail-view\"") && mail_mod.contains("_r1(\"o-ribbon\""),

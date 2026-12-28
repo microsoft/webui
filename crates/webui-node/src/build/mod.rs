@@ -236,7 +236,12 @@ pub(super) fn js_build_result(
                 output
                     .route_modules
                     .into_iter()
-                    .flat_map(|(k, v)| [k, v])
+                    .map(|(k, mut mods)| {
+                        let mut entry = Vec::with_capacity(1 + mods.len());
+                        entry.push(k);
+                        entry.append(&mut mods);
+                        entry
+                    })
                     .collect()
             });
             let files: Vec<String> = output

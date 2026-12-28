@@ -166,7 +166,7 @@ export function collectStyleLinkHrefs(
   resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
 ): string[] | undefined {
   const installed = resident?.();
-  const cat = typeof document < 'u' && document.head && existingCatalogFor(document);
+  const cat = typeof document < 'u' && existingCatalogFor(document);
   const seen = cat ? targetStyleState(document, cat).i : undefined;
   let hrefs: Set<string> | undefined;
   for (const id of Object.keys(styles.resources)) {

@@ -81,7 +81,7 @@ export const VIRTUAL_BASE_CSS =
 export type { VirtualFocusRecoveredDetail, VirtualRangeDetail, VirtualScrollToOptions };
 
 const EMPTY: readonly unknown[] = [];
-const { abs, ceil, floor, max, min } = Math;
+const { abs, ceil, floor, max, min, round } = Math;
 const PASSIVE = { passive: true } as const;
 const ROOT_EVS = ['scroll', 'scrollend', 'wheel', 'keydown', 'pointerdown', 'touchstart'] as const;
 const EL_EVS = ['focusin', 'focusout', 'compositionstart', 'compositionend'] as const;
@@ -109,7 +109,6 @@ const cAF: (id: number) => void = globalThis.cancelAnimationFrame ?? clearTimeou
 
 // ── Cross-Shadow DOM, CSS, Spacer & ARIA Helpers ────────────────────
 
-function rootOf(n: Node): Node { for (; n.parentNode; n = n.parentNode); return n; }
 function parentOf(n: Node | null): Node | null {
   return !n ? null : n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host : null);
 }
@@ -130,7 +129,7 @@ function findById(el: HTMLElement, id: string): HTMLElement | null {
 function ensureCss(node: Node): void {
   const doc = node.ownerDocument;
   if (!doc) return;
-  const root = rootOf(node);
+  const root = node.getRootNode();
   const isDoc = root.nodeType === 9;
   if (!isDoc && !(root.nodeType === 11 && (root as ShadowRoot).host)) return;
   if (styledRoots.has(root)) return;
@@ -173,8 +172,7 @@ function mkSpacer(doc: Document, p: VirtualPlanV1, tok: string): HTMLElement {
 function setSpacer(sp: Element, p: VirtualPlanV1, px: number): void {
   const t = (p.ck === CK_TBODY ? sp.firstElementChild : sp) as HTMLElement | null;
   if (!t) return;
-  const v = `${px > 0 ? Math.round(px * 100) / 100 : 0}px`;
-  if (t.style.blockSize !== v) t.style.blockSize = v;
+  setCss(t, 'blockSize', `${px > 0 ? round(px * 100) / 100 : 0}px`);
   sp.removeAttribute('data-wv-s');
 }
 
@@ -359,7 +357,7 @@ function hasPop(el: Element): boolean {
     const cur = st.pop()!;
     if (pop(cur) || (cur.localName === 'dialog' && (cur as HTMLDialogElement).open)) return true;
     const id = cur.getAttribute('popovertarget');
-    if (id) { const p = (rootOf(cur) as Document).getElementById?.(id); if (p && pop(p)) return true; }
+    if (id) { const p = (cur.getRootNode() as Document).getElementById?.(id); if (p && pop(p)) return true; }
     for (let c = cur.shadowRoot?.firstElementChild; c; c = c.nextElementSibling) st.push(c);
     for (let c = cur.firstElementChild; c; c = c.nextElementSibling) st.push(c);
   }

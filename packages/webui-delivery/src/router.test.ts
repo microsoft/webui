@@ -482,6 +482,55 @@ describe('WebUIRouter', () => {
         router.destroy();
       }
     });
+
+    test('aborts pre-commit lazyReady wait promptly when navigation signal aborts', async () => {
+      const router = new WebUIRouter();
+      const prevCe = (globalThis as { customElements?: unknown }).customElements;
+      const prevWebui = window.__webui;
+      Object.defineProperty(globalThis, 'customElements', {
+        configurable: true,
+        value: {
+          get: (tag: string) => (tag === 'search-page' ? class {} : undefined),
+        },
+      });
+      // Stalled lazy loader that never settles:
+      window.__webui = {
+        _lp: () => new Promise<void>(() => {}),
+      } as unknown as typeof window.__webui;
+      try {
+        Reflect.set(router, 'started', true);
+        Reflect.set(router, 'isInitialNavigation', false);
+        Reflect.set(router, 'navGeneration', 1);
+        Reflect.set(router, 'activeChain', []);
+        Reflect.set(router, 'config', {});
+        const ac = new AbortController();
+        const commitPromise = (router as any).commitWithData(
+          {
+            path: '/search?q=stalled',
+            chain: [{ path: '/search', component: 'search-page' }],
+            state: {},
+            componentStyles: {
+              version: 1,
+              strategy: 'link',
+              resources: {},
+              closures: { 'layout-view::lazy:@0': ['search-toolbar'] },
+            },
+          },
+          '/search?q=stalled',
+          { q: 'stalled' },
+          1,
+          0,
+          ac.signal,
+        );
+        ac.abort();
+        const committed = await commitPromise;
+        assert.equal(committed, false, 'aborted navigation must exit promptly instead of hanging on stalled _lp');
+      } finally {
+        Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+        window.__webui = prevWebui;
+        router.destroy();
+      }
+    });
   });
 
   describe('boundary UI lifecycle', () => {

@@ -229,6 +229,12 @@ function hasHtmlEncoding(ctx: Element): boolean {
   return e === HTML_ENC || e === XHTML_ENC;
 }
 
+const capSet = <K, V>(m: Map<K, V>, k: K, v: V, max: number): V => {
+  if (m.size > max) m.delete(m.keys().next().value!);
+  m.set(k, v);
+  return v;
+};
+
 function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
   const ns = ctx && !(ctx instanceof HTMLElement) ? ctx.namespaceURI : null;
   if (!ns || ns === HTML_NS) {
@@ -236,8 +242,7 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
     if (!frag) {
       const tpl = document.createElement('template');
       setTemplateContent(tpl, box);
-      if (tplCache.size > 63) tplCache.delete(tplCache.keys().next().value!);
-      tplCache.set(box, frag = tpl.content);
+      frag = capSet(tplCache, box, tpl.content, 63);
     }
     return frag;
   }
@@ -254,11 +259,7 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
   while (wrap.firstChild) frag.appendChild(wrap.firstChild);
   const entry: [string, string, boolean, DocumentFragment] = [ns, tag, htmlEnc, frag];
   if (list) list.push(entry);
-  else {
-    const fc = foreignCache ??= new Map();
-    if (fc.size > 15) fc.delete(fc.keys().next().value!);
-    fc.set(box, [entry]);
-  }
+  else capSet(foreignCache ??= new Map(), box, [entry], 15);
   return frag;
 }
 
@@ -403,10 +404,12 @@ export function _r(host: AotHost, key: string): unknown {
     : (host as unknown as Record<string, unknown>)[key];
 }
 
+const asObj = (v: unknown): Record<string, unknown> | undefined =>
+  v != null && typeof v === 'object' ? (v as Record<string, unknown>) : void 0;
+
 /** Resolve a root key on host as an object (or `undefined` if primitive/nullish). */
 export function _ro(host: AotHost, key: string): Record<string, unknown> | undefined {
-  const v = _r(host, key);
-  return v != null && typeof v === 'object' ? (v as Record<string, unknown>) : void 0;
+  return asObj(_r(host, key));
 }
 
 /** Resolve a dynamic scope root across linked `AotScope` frames, falling back to host. */
@@ -419,8 +422,7 @@ export function _rs(host: AotHost, scope: AotScope | undefined, key: string): un
 
 /** Resolve a dynamic scope root as an object (or `undefined` if primitive/nullish). */
 export function _rso(host: AotHost, scope: AotScope | undefined, key: string): Record<string, unknown> | undefined {
-  const v = _rs(host, scope, key);
-  return v != null && typeof v === 'object' ? (v as Record<string, unknown>) : void 0;
+  return asObj(_rs(host, scope, key));
 }
 
 /** Check whether all frames in `scope` have known state. */

@@ -1075,7 +1075,7 @@ export class WebUIRouter {
       : undefined;
     const loaderStates = await resolveLoaders(newChain, query, signal);
     if (styleReady) await styleReady;
-    if (lazyReady) await lazyReady;
+    if (lazyReady && !await waitForTemplateReadiness(lazyReady, signal)) return false;
     if (signal?.aborted || navigationGeneration !== this.navGeneration) {
       return false;
     }

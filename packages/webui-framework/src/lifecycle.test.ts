@@ -410,4 +410,65 @@ describe('hydration lifecycle — late activation gate', () => {
       );
     });
   });
+
+  test('propagates a throwing pre-completion render and still dispatches webui:hydration-complete after remaining queue drains', async () => {
+    const lifecycle = await freshLifecycle();
+    const sched = await import('./render-scheduler.js');
+    lifecycle.installHydrationLifecycle(sched.flush);
+    const order: string[] = [];
+    const prevPerf = Object.getOwnPropertyDescriptor(globalThis, 'performance');
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const prevEv = Object.getOwnPropertyDescriptor(globalThis, 'Event');
+    const marks = new Set<string>();
+    const dispatched: Event[] = [];
+    Object.defineProperty(globalThis, 'Event', { value: class { constructor(public type: string) {} }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'performance', {
+      value: { mark(n: string) { marks.add(n); }, measure(_n: string, s: string, e: string) { if (!marks.has(s) || !marks.has(e)) throw new Error('missing mark'); } },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { dispatchEvent(ev: Event) { dispatched.push(ev); return true; } },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const boom = new Error('render boom');
+      const bad = {
+        [sched.RENDER_PENDING]: 0,
+        [sched.RENDER]() {
+          order.push('bad');
+          sched.finishRender(bad as unknown as Element);
+          throw boom;
+        },
+      } as unknown as Parameters<typeof sched.enqueueRender>[0];
+      const good = {
+        [sched.RENDER_PENDING]: 0,
+        [sched.RENDER]() {
+          order.push('good');
+          sched.finishRender(good as unknown as Element);
+        },
+      } as unknown as Parameters<typeof sched.enqueueRender>[0];
+
+      lifecycle.hydrationStart();
+      sched.enqueueRender(bad);
+      sched.enqueueRender(good);
+      assert.throws(() => lifecycle.hydrationEnd(), (err) => err === boom);
+      assert.equal(dispatched.length, 0, 'must not dispatch before remaining queued render drains');
+
+      await Promise.resolve();
+      await Promise.resolve();
+      if (dispatched.length) order.push(dispatched[0].type);
+      assert.deepEqual(
+        order,
+        ['bad', 'good', 'webui:hydration-complete'],
+        `remaining queue must drain before webui:hydration-complete (got: ${JSON.stringify(order)})`,
+      );
+    } finally {
+      for (const [k, d] of [['performance', prevPerf], ['window', prevWin], ['Event', prevEv]] as const) {
+        if (d) Object.defineProperty(globalThis, k, d);
+        else Reflect.deleteProperty(globalThis, k);
+      }
+    }
+  });
 });

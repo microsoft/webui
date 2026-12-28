@@ -1082,5 +1082,102 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
     }
   });
+
+  test('startRuntime activates shell after bounded deadline when initial aotRoutes stalls without double-releasing', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const events: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = {
+      state: { hero: 'kept' },
+    };
+    regMod.setAotRuntimeReady(false);
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/slow' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (tag: string) => defs.get(tag),
+        define: (tag: string, c: CustomElementConstructor) => {
+          events.push(`define:${tag}`);
+          defs.set(tag, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: bag,
+        location: { pathname: '/slow' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      class SlowShell extends mod.WebUIElement {}
+      class SlowPage extends mod.WebUIElement {}
+      SlowShell.define('dl-shell');
+      SlowPage.define('dl-page');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      let resolveStalled!: () => void;
+      const stalledGate = new Promise<void>((r) => { resolveStalled = r; });
+
+      mod.startRuntime({
+        client: () => domMod._r1('dl-shell', mkSpec(), undefined, 'b1'),
+        aotRoutes: async () => {
+          await stalledGate;
+          domMod._r1('dl-page', mkSpec(), undefined, 'b1');
+          return true;
+        },
+      });
+      assert.deepEqual(events, [], 'shell waits briefly for fast route load');
+
+      // Advance past the 3s deadline: shell activates while SSR state lease stays held for late route:
+      t.mock.timers.tick(3_000);
+      assert.deepEqual(events, ['define:dl-shell']);
+      assert.equal(bag._sl, 1, 'SSR state lease must remain held until late route resolves');
+
+      // Late route finally resolves: defines cleanly and releases the lease once:
+      resolveStalled();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.deepEqual(events, ['define:dl-shell', 'define:dl-page']);
+      assert.equal(bag._sl, undefined, 'lease must be cleanly released when late route settles');
+    } finally {
+      regMod.aotRegistry.delete('dl-shell');
+      regMod.aotRegistry.delete('dl-page');
+      regMod.pendingDefinitions.delete('dl-shell');
+      regMod.pendingDefinitions.delete('dl-page');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
 });
 

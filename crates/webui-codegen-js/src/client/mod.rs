@@ -93,8 +93,9 @@ pub struct JsClientOutput {
     /// when the protocol declares `<route>` targets.
     pub routes_entry: Option<String>,
     /// Map from normalized declared route pattern (e.g. `"/"`, `"/mail/:folderId"`)
-    /// to its emitted deduplicated `aot/routes/<slug>.client.mjs` relative path.
-    pub route_modules: BTreeMap<String, String>,
+    /// to the ordered, deduplicated list of `aot/routes/<slug>.client.mjs` relative
+    /// paths loaded for that route.
+    pub route_modules: BTreeMap<String, Vec<String>>,
     /// All emitted `.client.mjs` and `.client.d.mts` files in deterministic sorted order.
     pub files: Vec<JsClientFile>,
 }
