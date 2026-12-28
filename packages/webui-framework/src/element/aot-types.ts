@@ -253,6 +253,8 @@ export interface AotComponentSpec {
   readonly dk?: readonly string[];
   /** Optional parallel slot-equivalence group IDs for `dk` (emitted only when two roots share identical slots). */
   readonly dg?: readonly number[];
+  /** Present (`1`) when root `r.p` accepts a 31-bit dirty-key bitmask (key `dk[i]` -> `1 << i`). */
+  readonly bm?: 1;
   /** Static HTML boxes owned by this component, frozen and registered at `registerAotTemplates` time. */
   readonly bs?: readonly AotHtmlBox[];
 }

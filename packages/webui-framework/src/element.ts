@@ -430,11 +430,8 @@ function trackWaitingHost(host: AotElement): void {
 }
 
 function untrackWaitingHost(host: AotElement): void {
-  const tag = host.localName;
-  const set = waitingSpecHosts.get(tag);
-  if (!set) return;
-  set.delete(host);
-  if (!set.size) waitingSpecHosts.delete(tag);
+  const tag = host.localName, set = waitingSpecHosts.get(tag);
+  if (set?.delete(host) && !set.size) waitingSpecHosts.delete(tag);
 }
 
 function flushWaitingHosts(tag: string, spec: AotComponentSpec): void {
@@ -669,18 +666,22 @@ function throwHydrationErrors(errors: unknown[]): never {
   );
 }
 
-function releaseBarriers(ancestor: AotElement): void {
+function drainDeferred(ancestor: AotElement, visit: (child: AotElement) => void): boolean {
   const list = deferredByAncestor.get(ancestor);
-  if (!list) return;
+  if (!list) return false;
   deferredByAncestor.delete(ancestor);
   for (let i = 0; i < list.length; i++) {
     const child = list[i];
     if (deferredAncestorOf.get(child) === ancestor) {
       deferredAncestorOf.delete(child);
-      barrierQueue.push(child);
+      visit(child);
     }
   }
-  if (drainingBarriers) return;
+  return true;
+}
+
+function releaseBarriers(ancestor: AotElement): void {
+  if (!drainDeferred(ancestor, (c) => { barrierQueue.push(c); }) || drainingBarriers) return;
   drainingBarriers = true;
   let errors: unknown[] | undefined;
   try {
@@ -810,12 +811,12 @@ export class AotElement extends HTMLElement implements AotHost {
   declare $pr: Set<string> | undefined;
   declare $ds: Record<string, unknown> | undefined;
   declare $x: boolean | undefined;
-  declare private $dp: string | string[] | null | undefined;
+  declare private $dp: number | string | string[] | null | undefined;
   declare [RENDER_PENDING]?: number;
   declare private $dq: number | undefined;
   declare $pu: Record<string, unknown> | undefined;
   declare $pk: boolean | undefined;
-  declare private $wc: readonly string[] | null | undefined;
+  declare private $wc: number | readonly string[] | null | undefined;
   declare private $lm: LazyHydrationMode | undefined;
   declare private $pw: Set<string> | undefined;
   declare private $gu: boolean | undefined;
@@ -998,17 +999,7 @@ export class AotElement extends HTMLElement implements AotHost {
     untrackWaitingHost(this);
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
       detachBarrier(this);
-      const waitingChildren = deferredByAncestor.get(this);
-      if (waitingChildren) {
-        deferredByAncestor.delete(this);
-        for (let i = 0; i < waitingChildren.length; i++) {
-          const ch = waitingChildren[i];
-          if (deferredAncestorOf.get(ch) === this) {
-            deferredAncestorOf.delete(ch);
-            if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch);
-          }
-        }
-      }
+      drainDeferred(this, (ch) => { if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch); });
     }
     if (!this.$r) return;
     disposeView(this, this.$r, false);
@@ -1045,11 +1036,7 @@ export class AotElement extends HTMLElement implements AotHost {
       return;
     }
     if (path) {
-      const dk = this.$s?.dk;
-      if ((dk && dk.includes(path)) || resolveWildcards(this)) {
-        markDirtyKey(this, path);
-        enqueueRender(this);
-      }
+      if (markDirtyKey(this, path)) enqueueRender(this);
       return;
     }
     this.$dp = null;
@@ -1095,7 +1082,7 @@ export class AotElement extends HTMLElement implements AotHost {
     const unavailable = this.$deferredSSR
       ? DEFERRED_REASON
       : !this.$h || !this.$r
-        ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'the component has not mounted' : 'blocked')
+        ? (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'the component has not mounted' : DEFERRED_REASON)
         : undefined;
     return requestWhenRendered(this, unavailable, callback);
   }
@@ -1134,6 +1121,20 @@ export class AotElement extends HTMLElement implements AotHost {
   protected $nh(): void { invokeRenderCallback(this, deliverHydration); }
 }
 
+function tryStreamedLazy(
+  host: AotElement,
+  spec: AotComponentSpec,
+  state: Record<string, unknown> | undefined,
+  prime?: 1,
+): boolean {
+  const mode = host['$lm'] ?? resolveAotLazyHydrationMode(host, spec);
+  if (!mode) return false;
+  host['$lm'] = mode;
+  if (prime) primeBoot(host, state, 1);
+  observeStreamedLazyHydration(host as unknown as Parameters<typeof observeStreamedLazyHydration>[0], state, mode);
+  return true;
+}
+
 if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256))) {
   (AotElement.prototype as unknown as Record<symbol, unknown>)[LAZY_HYDRATION_ACTIVATE] =
     function (this: AotElement, state?: Record<string, unknown>): void {
@@ -1144,18 +1145,8 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (
         && !isStreamedLazyActivation(this as unknown as Parameters<typeof isStreamedLazyActivation>[0])
         && isStreamingHydrationMode()
         && this.hasAttribute(STREAMED_HOST_ATTR)
-      ) {
-        const mode = this['$lm'] ?? resolveAotLazyHydrationMode(this, spec);
-        if (mode) {
-          this['$lm'] = mode;
-          observeStreamedLazyHydration(
-            this as unknown as Parameters<typeof observeStreamedLazyHydration>[0],
-            state,
-            mode,
-          );
-          return;
-        }
-      }
+        && tryStreamedLazy(this, spec, state)
+      ) return;
       this['$lm'] = undefined;
       this['$s'] = spec;
       mountHost(this, spec, true, false, state, true);
@@ -1208,40 +1199,34 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
           return ACTIVATION_ANCESTOR_BARRIER;
         }
       }
-      if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256))) {
-        const mode = this['$lm'] ?? resolveAotLazyHydrationMode(this, spec);
-        if (mode) {
-          this['$lm'] = mode;
-          primeBoot(this, state, 1);
-          observeStreamedLazyHydration(this, state, mode);
-          return ACTIVATION_ACTIVATED;
-        }
-      }
+      if (
+        (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
+        && tryStreamedLazy(this, spec, state, 1)
+      ) return ACTIVATION_ACTIVATED;
       mountHost(this, spec, true, false, state, true);
       return ACTIVATION_ACTIVATED;
     };
 }
 
-function resolveWildcards(host: AotElement): readonly string[] | null {
+function resolveWildcards(host: AotElement): number | readonly string[] | null {
   if (host['$wc'] !== undefined) return host['$wc'];
-  const dk = host['$s']?.dk;
-  if (!dk) return (host['$wc'] = null);
-  const dg = host['$s']?.dg;
-  const obs = host['$on']();
-  let list: string[] | undefined;
-  let seenGroups: Set<number> | undefined;
-  for (let i = 0; i < dk.length; i++) {
-    const k = dk[i];
-    if (!obs.has(k) && hasAuthoredMember(host, k)) {
-      if (dg) {
-        const g = dg[i];
-        if (seenGroups?.has(g)) continue;
-        (seenGroups ??= new Set()).add(g);
+  const spec = host['$s'], dk = spec?.dk, bm = spec?.bm, dg = spec?.dg, obs = host['$on']();
+  let list: string[] | undefined, mask = 0, seenGroups: Set<number> | undefined;
+  if (dk) {
+    for (let i = 0; i < dk.length; i++) {
+      const k = dk[i];
+      if (!obs.has(k) && hasAuthoredMember(host, k)) {
+        if (dg) {
+          const g = dg[i];
+          if (seenGroups?.has(g)) continue;
+          (seenGroups ??= new Set()).add(g);
+        }
+        if (bm) mask |= 1 << i;
+        else (list ??= []).push(k);
       }
-      (list ??= []).push(k);
     }
   }
-  return (host['$wc'] = list ?? null);
+  return (host['$wc'] = bm ? mask : (list ?? null));
 }
 
 function writeTplState(host: AotElement, key: string, value: unknown): void {
@@ -1351,48 +1336,57 @@ function runRenderLoop(host: AotElement, rk: boolean, full: boolean): void {
   while (host['$dp'] && ok) {
     const dirty = host['$dp'];
     host['$dp'] = null;
-    if (typeof dirty === 'string') {
-      root.up(host, root, void 0, dirty, rk, full);
+    if (typeof dirty === 'number') {
+      root.up(host, root, void 0, (dirty | (resolveWildcards(host) as number)) as unknown as string, rk, full);
     } else {
-      let i = 0;
-      try {
-        for (; i < dirty.length; i++) {
-          root.up(host, root, void 0, dirty[i], rk, full);
-          if (!(ok = isHostAlive(host, root))) break;
+      if (typeof dirty === 'string') {
+        root.up(host, root, void 0, dirty, rk, full);
+      } else {
+        let i = 0;
+        try {
+          for (; i < dirty.length; i++) {
+            root.up(host, root, void 0, dirty[i], rk, full);
+            if (!(ok = isHostAlive(host, root))) break;
+          }
+        } finally {
+          while (++i < dirty.length) markDirtyKey(host, dirty[i], 1);
         }
-      } finally {
-        while (++i < dirty.length) markDirtyKey(host, dirty[i]);
       }
-    }
-    const wc = ok && resolveWildcards(host);
-    if (wc && (ok = isHostAlive(host, root))) {
-      for (let i = 0; i < wc.length; i++) root.up(host, root, void 0, wc[i], rk, full);
+      const wc = ok && (resolveWildcards(host) as readonly string[] | null);
+      if (wc && (ok = isHostAlive(host, root))) {
+        for (let i = 0; i < wc.length; i++) root.up(host, root, void 0, wc[i], rk, full);
+      }
     }
     if (ok && host['$dp']) ok = isHostAlive(host, root);
   }
 }
 
-function markDirtyKey(host: AotElement, path: string): void {
+function markDirtyKey(host: AotElement, path: string, force?: 1): boolean {
+  const spec = host['$s'], dk = spec?.dk, idx = dk ? dk.indexOf(path) : -1;
+  if (spec?.bm) {
+    const bit = idx >= 0 ? 1 << idx : (resolveWildcards(host) as number);
+    return !!bit && ((host['$dp'] = ((host['$dp'] as number) | 0) | bit), true);
+  }
+  if (!force && idx < 0 && !resolveWildcards(host)) return false;
   const dirty = host['$dp'];
-  if (!dirty || dirty === path) host['$dp'] = path;
-  else if (typeof dirty === 'string') host['$dp'] = [dirty, path];
-  else if (!dirty.includes(path)) dirty.push(path);
+  host['$dp'] = !dirty || dirty === path
+    ? path
+    : typeof dirty === 'string'
+      ? [dirty, path]
+      : ((dirty as string[]).includes(path) || (dirty as string[]).push(path), dirty);
+  return true;
 }
 
 function clearRawCaches(root: AotView): void {
   const stack: AotView[] = [root];
   while (stack.length) {
     const cur = stack.pop()!;
-    if (cur.rw) for (let i = 0; i < cur.rw.length; i++) if (cur.rw[i]) cur.rw[i]!.v = undefined;
-    for (let i = 0; i < cur.cd.length; i++) {
-      const slot = cur.cd[i];
-      if (slot && (slot as AotView).up) stack.push(slot as AotView);
-    }
-    for (let i = 0; i < cur.rp.length; i++) {
-      const rep = cur.rp[i];
+    if (cur.rw) for (const r of cur.rw) if (r) r.v = undefined;
+    for (const slot of cur.cd) if (slot && (slot as AotView).up) stack.push(slot as AotView);
+    for (const rep of cur.rp) {
       if (rep.f === 1) {
         if (rep.vst) stack.push(rep.vst);
-        for (let j = 0; j < rep.rs.length; j++) stack.push(rep.rs[j]);
+        for (const child of rep.rs) stack.push(child);
       }
     }
   }
@@ -1419,7 +1413,7 @@ function mountHost(
     const renderShadow = shadow ?? (shadowInit ? host.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit) : null);
     let root: ShadowRoot | HTMLElement = host, isSSR = false, freshShadow = false;
     const resetRoot = (reconnecting && (!!spec.st || (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 64)))) || !!host['$mr'];
-    if (host['$mr']) host['$mr'] = false;
+    host['$mr'] = false;
 
     if (resetRoot) {
       root = renderShadow ?? host;
@@ -1428,7 +1422,7 @@ function mountHost(
       root.replaceChildren(...retained);
     } else if (shadow) { root = shadow; isSSR = true; }
     else if (!shadowInit && host.firstChild) isSSR = true;
-    else if (renderShadow) { freshShadow = shadow === null; root = renderShadow; }
+    else if (renderShadow) { freshShadow = !shadow; root = renderShadow; }
 
     if ((isSSR || forceSSR) && !reconnecting) host['$sr'] = true;
     installStyles(host, spec, freshShadow, root, isSSR);
@@ -1574,7 +1568,7 @@ function mountHost(
         if (writes || host.$us || boundaryState || !host['$sb']()) host['$gu'] = true;
         if (writes) {
           host['$dr'] = undefined;
-          for (const key of writes) markDirtyKey(host, key);
+          for (const key of writes) markDirtyKey(host, key, 1);
           enqueueRender(host);
         }
         if (host[RENDER_PENDING]) flushRender(host, () => host[RENDER](true, !!writes));
@@ -1817,7 +1811,7 @@ export interface RuntimeOptions {
 const MISSING_META_REASON =
   typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
     ? 'template metadata is unavailable'
-    : 'blocked';
+    : DEFERRED_REASON;
 
 /**
  * Start the thin AOT WebUI client runtime.

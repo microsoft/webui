@@ -100,13 +100,15 @@ test.describe('text-only repeat fixture', () => {
       };
     });
 
+    // Sole-child `<span class="label"><for>` is anchorless; the two adjacent `<for>` blocks
+    // inside `<div class="adjacent-repeats">` retain their repeat comment anchors.
     expect(result).toEqual({
       visibleLabels: 128,
-      visibleRepeats: 3,
+      visibleRepeats: 2,
       visibleConditions: 0,
       hiddenConditions: 384,
       retainedConditions: 0,
-      clearedRepeats: 3,
+      clearedRepeats: 2,
       clearedConditions: 0,
     });
   });
