@@ -1139,9 +1139,9 @@ function attach(s: VState): void {
       const { vh, vw, oy, ox } = s;
       if (res) {
         refreshVp(s); refreshOrig(s);
-        if (s.sr === s.el && s.sv > 0 && relTop(s) === 0) {
-          writeTop(s, s.sv);
-          if (relTop(s) > 0) { s.sv = 0; reconcileVp(s, true); }
+        if (s.sr === s.el && s.sv > 0) {
+          if (relTop(s) > 0) s.sv = 0;
+          else { writeTop(s, s.sv); if (relTop(s) > 0) { s.sv = 0; reconcileVp(s, true); } }
         }
       }
       if (inv) { if (s.me) mReset(s.me, s.tt, s.sp, s.rs); reconcileVp(s, true); }
@@ -1198,6 +1198,7 @@ function schedScroll(s: VState): void {
     s.rf = 0;
     if (s.di || s.su) return;
     const cur = relTop(s);
+    if (s.sv > 0 && (cur > 0 || s.el.clientHeight > 0)) s.sv = 0;
     if (s.gr) s.lx = relLeft(s);
     const dt = max(1, now - s.ts);
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
