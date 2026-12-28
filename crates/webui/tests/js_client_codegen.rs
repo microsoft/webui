@@ -2171,7 +2171,7 @@ fn patch_tables_preserve_template_order_around_order_sensitive_bindings() {
     let app = write_files(&[
         (
             "index.html",
-            "<!DOCTYPE html><html><body><order-po></order-po><order-pb></order-pb><order-mix></order-mix></body></html>",
+            "<!DOCTYPE html><html><body><order-po></order-po><order-pb></order-pb><order-mix></order-mix><order-radio></order-radio></body></html>",
         ),
         (
             "order-po/order-po.html",
@@ -2184,6 +2184,10 @@ fn patch_tables_preserve_template_order_around_order_sensitive_bindings() {
         (
             "order-mix/order-mix.html",
             r#"<input data-x="{{kind}}" type="{{kind}}{{suffix}}" :value="{{kind}}" data-a="{{a}}" data-b="{{b}}" />"#,
+        ),
+        (
+            "order-radio/order-radio.html",
+            r#"<div><span>{{model.x}}</span><input type="radio" name="{{group}}" checked /><input type="radio" name="shared" :checked="{{model.b}}" /></div>"#,
         ),
     ]);
 
@@ -2233,5 +2237,18 @@ fn patch_tables_preserve_template_order_around_order_sensitive_bindings() {
     assert!(
         mix_data_x_pos < mix_type_pos && mix_type_pos < mix_pb_pos,
         "exact template order data-x < type < _pb(:value) must be preserved:\n{mix_fn}"
+    );
+
+    // 4. Cross-element radio ordering: earlier `{{model.x}}` must not pull radio B's `:checked="{{model.b}}"`
+    //    ahead of radio A's `name="{{group}}"`.
+    let radio_mod = out
+        .file("aot/components/order-radio.client.mjs")
+        .expect("order-radio");
+    let radio_fn = &radio_mod[radio_mod.find("function _p0_r").expect("_p0_r")..];
+    let radio_name_pos = radio_fn.find("\"name\"").expect("name attr in _p0_r");
+    let radio_checked_pos = radio_fn.find("\"checked\"").expect("checked prop in _p0_r");
+    assert!(
+        radio_name_pos < radio_checked_pos,
+        "radio A `name` must patch before radio B `:checked`:\n{radio_fn}"
     );
 }

@@ -902,6 +902,8 @@ fn is_order_sensitive_attr(name: &str) -> bool {
     matches!(
         name,
         "type"
+            | "name"
+            | "form"
             | "min"
             | "max"
             | "step"
@@ -926,20 +928,8 @@ fn is_order_sensitive_slot(block: &BlockMeta, canonical: usize) -> bool {
     true
 }
 
-fn target_slot_of(block: &BlockMeta, attr_slots: &[usize], canonical: usize) -> Option<usize> {
-    let tx_len = block.texts.len();
-    if canonical < tx_len {
-        Some(canonical)
-    } else if canonical < tx_len + block.attrs.len() {
-        Some(tx_len + attr_slots[canonical - tx_len])
-    } else {
-        None
-    }
-}
-
 fn can_coalesce_slot(
     block: &BlockMeta,
-    attr_slots: &[usize],
     chunks: &[UnifiedChunk],
     target_group_idx: usize,
     canonical: usize,
@@ -948,7 +938,6 @@ fn can_coalesce_slot(
     let attr_end = tx_len + block.attrs.len();
     let is_structural = canonical >= attr_end;
     let sensitive = is_order_sensitive_slot(block, canonical);
-    let my_target = target_slot_of(block, attr_slots, canonical);
 
     for chunk in &chunks[target_group_idx + 1..] {
         let intervening: &[usize] = match chunk {
@@ -960,8 +949,7 @@ fn can_coalesce_slot(
                 return false;
             }
             if !is_structural
-                && my_target.is_some()
-                && my_target == target_slot_of(block, attr_slots, other)
+                && other >= tx_len
                 && (sensitive || is_order_sensitive_slot(block, other))
             {
                 return false;
@@ -2379,7 +2367,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 |ch| matches!(ch, UnifiedChunk::KeyGroup { keys: gk, .. } if gk.as_slice() == keys),
             );
             if let Some(gi) = target_idx {
-                if can_coalesce_slot(self.block, &self.attr_slots, &chunks, gi, i) {
+                if can_coalesce_slot(self.block, &chunks, gi, i) {
                     if let UnifiedChunk::KeyGroup { members, .. } = &mut chunks[gi] {
                         members.push(i);
                     }

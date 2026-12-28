@@ -3594,17 +3594,30 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       const router = new WebUIRouter();
       const priv = router as unknown as {
         activeChain: Array<{ component: string; path: string }>;
-        config: { boundaries?: { error: () => { component: string; container: Element } | null; create: () => unknown } };
+        isInitialNavigation: boolean;
+        clearSsrPreloads: () => void;
+        config: {
+          boundaries?: {
+            pending: () => null;
+            error: () => { component: string; container: Element } | null;
+            create: () => unknown;
+          };
+        };
         fetchPartial: () => Promise<null>;
         handleNavigation: (req: { requestPath: string }) => Promise<void>;
       };
       const prevWebui = window.__webui;
       const prevCe = (globalThis as { customElements?: unknown }).customElements;
       let mountErrorCalled = 0;
+      const lbTags: string[] = [];
+      let ceDefined = false;
+      priv.isInitialNavigation = false;
+      priv.clearSsrPreloads = () => {};
       priv.activeChain = [{ component: 'app-shell', path: '/' }];
       priv.fetchPartial = async () => null;
       priv.config = {
         boundaries: {
+          pending: () => null,
           error: () => ({ component: 'offline-error-display', container: {} as Element }),
           create: () => ({
             clearElements() {},
@@ -3616,15 +3629,24 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       };
       Object.defineProperty(globalThis, 'customElements', {
         configurable: true,
-        value: { get: () => undefined },
+        value: { get: () => (ceDefined ? class {} : undefined) },
       });
       window.__webui = {
-        _lb: () => Promise.reject(new TypeError('Failed to fetch dynamically imported module')),
+        _lb: (tag: string) => {
+          lbTags.push(tag);
+          return Promise.reject(new TypeError('Failed to fetch dynamically imported module'));
+        },
       } as unknown as Window['__webui'];
 
       try {
         await priv.handleNavigation({ requestPath: '/offline-dest' });
+        assert.deepEqual(lbTags, ['offline-error-display']);
         assert.equal(mountErrorCalled, 0, 'must not hide active route to mount an undefined offline error boundary');
+
+        ceDefined = true;
+        await priv.handleNavigation({ requestPath: '/offline-dest-defined' });
+        assert.deepEqual(lbTags, ['offline-error-display', 'offline-error-display']);
+        assert.equal(mountErrorCalled, 1, 'must mount error boundary when already defined even if _lb rejects');
       } finally {
         window.__webui = prevWebui;
         Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
