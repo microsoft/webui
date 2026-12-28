@@ -245,6 +245,8 @@ test('loadRouteAotClient matches SSR priority: literal-only specificity, declara
        export function _r1(tag) { registered.push(tag); }
        export function _rb(fn) { fn(); }
        export function _reg(map) { registered.push(...Object.keys(map)); }
+       export function _db(h, p, d) { return { h, m() {}, y() {}, p, d }; }
+       export function _ob(v) { return v != null && typeof v === "object" ? v : void 0; }
        export function _clf() { return {}; }
        export function _els() { return []; }
        export function _fc() {}
@@ -335,6 +337,8 @@ test('loadRouteAotClient loads all matched routes across independent fragment-lo
        export function _r1(tag) { registered.push(tag); }
        export function _rb(fn) { fn(); }
        export function _reg(map) { registered.push(...Object.keys(map)); }
+       export function _db(h, p, d) { return { h, m() {}, y() {}, p, d }; }
+       export function _ob(v) { return v != null && typeof v === "object" ? v : void 0; }
        export function _clf() { return {}; }
        export function _els() { return []; }
        export function _fc() {}

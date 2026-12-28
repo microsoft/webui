@@ -100,6 +100,7 @@ function applyAotStyles(componentStyles: ComponentStyles): void {
 }
 
 function registerOneAot(tag: string, spec: AotComponentSpec): void {
+  if ((spec.dk as unknown) === 1) (spec as { dk?: readonly string[] }).dk = spec.tr;
   registerTrustedBox(spec.r.h);
   const bs = spec.bs;
   if (bs) for (let j = 0; j < bs.length; j++) registerTrustedBox(bs[j]);
@@ -212,6 +213,29 @@ const HTML_ENC = 'text/html';
 const XHTML_ENC = 'application/xhtml+xml';
 const tplCache = new Map<AotHtmlBox, DocumentFragment>();
 let foreignCache: Map<AotHtmlBox, [string, string, boolean, DocumentFragment][]> | undefined;
+let tplVisDoc: Document | undefined;
+
+const onTplVis = (): void => {
+  if (tplVisDoc?.visibilityState === 'hidden') clearTplCache();
+};
+
+function armTplVis(): void {
+  if (typeof document > 'u' || tplVisDoc === document) return;
+  tplVisDoc?.removeEventListener?.('visibilitychange', onTplVis);
+  tplVisDoc = document;
+  document.addEventListener?.('visibilitychange', onTplVis);
+}
+
+function disarmTplVis(): void {
+  if (!tplVisDoc) return;
+  tplVisDoc.removeEventListener?.('visibilitychange', onTplVis);
+  tplVisDoc = undefined;
+}
+
+/** Return the current number of cached parsed `<template>` `DocumentFragment` entries. */
+export function getTplCacheSize(): number {
+  return tplCache.size + (foreignCache?.size ?? 0);
+}
 
 /** Evict all cached parsed `<template>` `DocumentFragment`s (re-parsed on demand if mounted again). */
 export function clearTplCache(): number {
@@ -219,6 +243,7 @@ export function clearTplCache(): number {
   tplCache.clear();
   foreignCache?.clear();
   foreignCache = undefined;
+  disarmTplVis();
   return count;
 }
 
@@ -251,6 +276,7 @@ export function collectAotTemplates(liveTags?: ReadonlySet<string>): number {
     }
     if (!foreignCache.size) foreignCache = undefined;
   }
+  if (!tplCache.size && !foreignCache) disarmTplVis();
   return evicted;
 }
 
@@ -284,6 +310,7 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
       const tpl = document.createElement('template');
       setTemplateContent(tpl, box);
       frag = capSet(tplCache, box, tpl.content, 63);
+      armTplVis();
     }
     return frag;
   }
@@ -301,6 +328,7 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
   const entry: [string, string, boolean, DocumentFragment] = [ns, tag, htmlEnc, frag];
   if (list) list.push(entry);
   else capSet(foreignCache ??= new Map(), box, [entry], 15);
+  armTplVis();
   return frag;
 }
 
@@ -448,12 +476,13 @@ export function _r(host: AotHost, key: string): unknown {
     : (host as unknown as Record<string, unknown>)[key];
 }
 
-const asObj = (v: unknown): Record<string, unknown> | undefined =>
+/** Guard an arbitrary value to a non-null object (returns `undefined` for primitives/nullish). */
+export const _ob = (v: unknown): Record<string, unknown> | undefined =>
   v != null && typeof v === 'object' ? (v as Record<string, unknown>) : void 0;
 
 /** Resolve a root key on host as an object (or `undefined` if primitive/nullish). */
 export function _ro(host: AotHost, key: string): Record<string, unknown> | undefined {
-  return asObj(_r(host, key));
+  return _ob(_r(host, key));
 }
 
 /** Resolve a dynamic scope root across linked `AotScope` frames, falling back to host. */
@@ -466,7 +495,7 @@ export function _rs(host: AotHost, scope: AotScope | undefined, key: string): un
 
 /** Resolve a dynamic scope root as an object (or `undefined` if primitive/nullish). */
 export function _rso(host: AotHost, scope: AotScope | undefined, key: string): Record<string, unknown> | undefined {
-  return asObj(_rs(host, scope, key));
+  return _ob(_rs(host, scope, key));
 }
 
 /** Check whether all frames in `scope` have known state. */
@@ -769,13 +798,14 @@ export function _po(
   }
 }
 
-/** Batch insert text (`0`) and conditional (`1`) placeholder nodes in `_m` (groups ordered descending by `before`). */
+/** Batch insert text (`0`), conditional (`1`), and repeat-anchor (`2`) placeholders in `_m`. */
 export function _ms(
   v: AotView,
   doc: Document,
   els: readonly (Node | undefined)[] | null,
   root: Node,
   spec: readonly number[],
+  ra?: Comment[],
 ): void {
   for (let i = 0; i < spec.length; ) {
     const pIdx = spec[i++];
@@ -788,7 +818,8 @@ export function _ms(
       const kind = spec[i++];
       const idx = spec[i++];
       const n = kind ? doc.createComment('') : doc.createTextNode('');
-      if (kind) v.cd[idx] = n as Comment;
+      if (kind === 1) v.cd[idx] = n as Comment;
+      else if (kind === 2) ra![idx] = n as Comment;
       else v.t[idx] = n;
       p.insertBefore(n, ref);
     }

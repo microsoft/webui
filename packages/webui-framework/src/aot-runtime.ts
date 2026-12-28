@@ -29,6 +29,7 @@ export {
   _mv,
   _ne,
   _ns,
+  _ob,
   _pb,
   _po,
   _pr,
@@ -55,10 +56,12 @@ export {
   _wl,
   clearTplCache,
   collectAotTemplates,
+  getTplCacheSize,
 } from './element/dom.js';
 export { _glz, _rll, _rls, _rlz } from './element/lazy-aot.js';
 export {
   _cond,
+  _db,
   _dc,
   _dr,
   _forF,

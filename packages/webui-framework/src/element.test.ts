@@ -1695,12 +1695,17 @@ describe('downstream Step 3 regressions', () => {
     handlers.get('reset')!.handleEvent(fakeEv);
     assert.deepEqual(calls, [['pin'], ['tab-nav', fakeEv], [false], [null]]);
 
-    // 4. clearTplCache / collectAotTemplates evict cached DocumentFragments without dropping aotRegistry specs.
+    // 4. clearTplCache / collectAotTemplates / getTplCacheSize and automatic visibilitychange->hidden eviction.
     const prevDoc = (globalThis as { document?: unknown }).document;
     let createCount = 0;
+    let visState: DocumentVisibilityState = 'visible';
+    const visListeners = new Set<EventListener>();
     Object.defineProperty(globalThis, 'document', {
       configurable: true,
       value: {
+        get visibilityState() { return visState; },
+        addEventListener: (ev: string, fn: EventListener) => { if (ev === 'visibilitychange') visListeners.add(fn); },
+        removeEventListener: (ev: string, fn: EventListener) => { if (ev === 'visibilitychange') visListeners.delete(fn); },
         createElement: () => {
           createCount++;
           const content = { nodeType: 11, firstChild: null };
@@ -1712,31 +1717,52 @@ describe('downstream Step 3 regressions', () => {
     const boxA = { h: '<div>A</div>' };
     const boxB = { h: '<div>B</div>' };
     const noop = () => {};
-    const mkSpec = (box: { h: string }) => ({
+    const mkSpec = (box: { h: string }, tr?: readonly string[], dk?: unknown) => ({
       r: { h: box, m: () => ({} as never), y: () => ({} as never), p: noop },
+      ...(tr ? { tr } : {}),
+      ...(dk !== undefined ? { dk: dk as readonly string[] } : {}),
       bs: [box],
     });
     try {
-      domMod._r1('gc-live', mkSpec(boxA));
+      domMod.clearTplCache();
+      assert.equal(domMod.getTplCacheSize(), 0);
+      assert.equal(visListeners.size, 0, 'must not attach visibilitychange listener while tplCache is empty');
+
+      domMod._r1('gc-live', mkSpec(boxA, ['a', 'b'], 1));
+      assert.strictEqual(regMod.aotRegistry.get('gc-live')?.dk, regMod.aotRegistry.get('gc-live')?.tr, 'dk: 1 must normalize to spec.tr');
       domMod._r1('gc-stale', mkSpec(boxB));
       domMod._clf(boxA, document, null, 0);
       domMod._clf(boxB, document, null, 0);
       assert.equal(createCount, 2);
+      assert.equal(domMod.getTplCacheSize(), 2);
+      assert.equal(visListeners.size, 1, 'must arm one visibilitychange listener once tplCache is populated');
       // Re-cloning hits tplCache (no new <template> parse):
       domMod._clf(boxA, document, null, 0);
       assert.equal(createCount, 2);
       // Selective collectAotTemplates keeps gc-live warm and evicts gc-stale:
       const evicted = domMod.collectAotTemplates(new Set(['gc-live']));
       assert.ok(evicted >= 1);
+      assert.equal(domMod.getTplCacheSize(), 1);
+      assert.equal(visListeners.size, 1);
       assert.ok(regMod.aotRegistry.has('gc-stale'), 'aotRegistry must remain intact for SPA revisits');
       domMod._clf(boxA, document, null, 0);
       assert.equal(createCount, 2, 'live tag fragment must remain cached');
       domMod._clf(boxB, document, null, 0);
       assert.equal(createCount, 3, 'evicted stale tag re-parses on demand');
-      // clearTplCache evicts everything:
-      assert.ok(domMod.clearTplCache() >= 2);
+      // Automatic visibilitychange -> hidden evicts all cached fragments and disarms listener:
+      visState = 'hidden';
+      for (const fn of [...visListeners]) fn({ type: 'visibilitychange' } as Event);
+      assert.equal(domMod.getTplCacheSize(), 0, 'hidden tab must auto-evict tplCache');
+      assert.equal(visListeners.size, 0, 'must disarm visibilitychange listener once tplCache empties');
+      // Re-populating arms again and clearTplCache evicts cleanly:
+      visState = 'visible';
       domMod._clf(boxA, document, null, 0);
       assert.equal(createCount, 4);
+      assert.equal(domMod.getTplCacheSize(), 1);
+      assert.equal(visListeners.size, 1);
+      assert.equal(domMod.clearTplCache(), 1);
+      assert.equal(domMod.getTplCacheSize(), 0);
+      assert.equal(visListeners.size, 0);
     } finally {
       regMod.aotRegistry.delete('gc-live');
       regMod.aotRegistry.delete('gc-stale');

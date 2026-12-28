@@ -265,13 +265,12 @@ fn emit_path_segs(
 
     // 2-segment path on a cheap base (`v` or `s.v`) without `_a` temp when non-`length`.
     if rest.len() == 1 && simple_base && rest[0] != "length" {
-        out.push('(');
-        out.push_str(&base);
-        out.push_str("!=null&&typeof ");
-        out.push_str(&base);
-        out.push_str("===\"object\"?");
-        push_prop_access(out, &base, rest[0]);
-        out.push_str(":void 0)");
+        imports.need("_ob");
+        let mut ob_expr = String::with_capacity(base.len() + 5);
+        ob_expr.push_str("_ob(");
+        ob_expr.push_str(&base);
+        ob_expr.push(')');
+        push_opt_prop_access(out, &ob_expr, rest[0]);
         return;
     }
 

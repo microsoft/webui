@@ -63,6 +63,28 @@ export type AotPatchFn = (
   full?: boolean,
 ) => void;
 
+/** Compact data-driven descriptor for shared `_bm`/`_by` mount & hydrate functions. */
+export type AotBlockDef = readonly [
+  /** bit 0: hasCE, bit 1: isRoot, bit 2: needsEls */
+  flags: number,
+  /** total target slots (`txLen + attrEls.length`) */
+  tc: number,
+  /** SSR layout array (`0` if `!has_inner_bindings`) */
+  layout?: readonly number[] | 0,
+  /** mount placeholder slots in `_ms` format (`0` if none) */
+  mountSlots?: readonly number[] | 0,
+  /** element indices for `v.t[txLen + j] = el` (`0` = root, `>0` = `_e[k]`; `0` if none) */
+  attrEls?: readonly number[] | 0,
+  /** SSR text hydrate tuples `[parentIdx, staticSuccessor, markerBoundary, ...]` (`0` if none) */
+  txHydrate?: readonly number[] | 0,
+  /** conditional entries `[spec, parentIdx, beforeIdx, ...]` or lazy getter for rare cycle (`0` if none) */
+  conds?: readonly (AotBlockSpec | string | number)[] | (() => readonly (AotBlockSpec | string | number)[]) | 0,
+  /** event table for `_evs` OR shared `_w` wire function (`0` if none) */
+  wire?: readonly unknown[] | ((h: AotHost, v: AotView, s: AotScope | undefined, rt: Node, e: readonly (Node | undefined)[] | null) => void) | 0,
+  /** non-virtual repeat entries `[kind, spec, itemVar, keyFn, parentIdx, beforeIdx, colPath, colRead, ...]` (`0` if none) */
+  reps?: readonly unknown[] | (() => readonly unknown[]) | 0,
+];
+
 /** Compiled general section descriptor (component root, `<if>`, or non-leaf `<for>`). */
 export interface AotBlockSpec {
   readonly h: AotHtmlBox;
@@ -87,6 +109,8 @@ export interface AotBlockSpec {
   readonly fs?: 3;
   /** Direct `<if lazy>` region IDs owned by this block (for trigger arming). */
   readonly lz?: readonly string[];
+  /** Compact payload consumed by shared zero-closure `_bm`/`_by`/`_stM` functions. */
+  readonly d?: AotBlockDef | number;
 }
 
 /** Compiler-emitted metadata for one `<if lazy>` region. */

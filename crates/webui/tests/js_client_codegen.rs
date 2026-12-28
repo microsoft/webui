@@ -583,8 +583,9 @@ NestedLink.define("nested-link");"#,
         .file("aot/components/nested-link.client.mjs")
         .expect("nested-link module");
     assert!(
-        nested_a_code.contains("_els(_r)"),
-        "nested <a> must fall back to document-order _els(_r) walk, got:\n{nested_a_code}"
+        nested_a_code.contains("_db(_h0_r,_p0_r,[6,1,")
+            && !nested_a_code.contains("firstElementChild"),
+        "nested <a> must use document-order _els walk via _db (flags & 4) rather than unrolled firstElementChild, got:\n{nested_a_code}"
     );
 
     // Custom runtime_specifier must flow into component .client.d.mts declarations.
@@ -703,7 +704,10 @@ RefLeaf.define("ref-leaf");"#,
         !ref_leaf_code.contains("const _rf="),
         "ref-tracking array must not shadow imported `_rf` leaf repeat constructor:\n{ref_leaf_code}"
     );
-    assert!(ref_leaf_code.contains("_rf("));
+    assert!(
+        ref_leaf_code.contains("_rf(") || ref_leaf_code.contains("_db("),
+        "expected leaf repeat wired via _rf or _db:\n{ref_leaf_code}"
+    );
 
     // Self-referential conditional-only block cycle must be rejected before emission.
     let mut cyclic_cond_jsons = build_template_jsons(&built);
@@ -1495,8 +1499,8 @@ fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_laz
     );
     // 1 text slot + 1 deduplicated attr target slot = tc == 2 (not 1 + 4 = 5).
     assert!(
-        home.contains("_vw(_r,s,pr,2,1,0,"),
-        "expected deduplicated tc=2 (1 text + 1 unique attr element):\n{home}"
+        home.contains("_db(_h0_1,_p0_1,[4,2,") && !home.contains("function _m0_1("),
+        "expected data-driven _db block with deduplicated tc=2 (1 text + 1 unique attr element):\n{home}"
     );
 
     // 4. Per-owner lazy scoping: entry does not import app-wide lazy.client.mjs, and home-view
@@ -1582,10 +1586,16 @@ fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_
             && card_mod.contains("_cl(\"suggestion-card\",[\"_chunk-"),
         "bundled member components must inline their merged chunk Link resource via _cl:\ntile={tile_mod}\ncard={card_mod}"
     );
-    // Also verify shared `_w0_r` event wiring and hoisted `rk&&!_hs` guard on `tile-grid`.
+    // Also verify zero-closure _db event table (no _m/_y/_w duplication) and hoisted `rk&&!_hs` guard on `tile-grid`.
     assert!(
-        tile_mod.contains("function _w0_r(") && tile_mod.matches("_ev(").count() == 3,
-        "expected shared _w0_r wiring emitted once instead of duplicated in _m and _y:\n{tile_mod}"
+        tile_mod.contains("_db(_h0_r,_p0_r,[6,2,")
+            && tile_mod.contains(
+                "[2,\"click\",\"onA\",0,0,3,\"click\",\"onB\",0,0,4,\"click\",\"onC\",0,0]"
+            )
+            && !tile_mod.contains("function _m0_r(")
+            && !tile_mod.contains("function _y0_r(")
+            && tile_mod.contains(",dk:1,"),
+        "expected data-driven _db wiring and dk:1 reuse on tile-grid:\n{tile_mod}"
     );
     assert!(
         tile_mod.contains("if(!rk||_hs(h,s,\"label\")){")
@@ -1898,10 +1908,11 @@ fn compacts_object_roots_hoists_partial_guards_nested_sv_and_batches_hcs_and_tie
         "expected depth-0 _sv and _hk/_po hoisting inside nested <if> within <for>:\n{pane}"
     );
 
-    // 3. >= 3 conditionals in root `_y0_r` batch into `_hcs(...)`.
+    // 3. >= 3 conditionals in root compile via zero-closure `_db` conds table (hydrated via `_hcs` in `_by`).
     assert!(
-        pane.contains("_hcs(h,v,_cm,_e,rt,s,rs,re,_st,["),
-        "expected batched _hcs for >= 3 conditionals:\n{pane}"
+        pane.contains("[_b0_0,1,0,_b0_1,1,0,_b0_2,1,0,\"pane-view::lazy:@0\",1,0]")
+            && !pane.contains("function _y0_r("),
+        "expected zero-closure _db conds table for root conditionals:\n{pane}"
     );
 
     // 4. Tiered cssBundle resolves cleanly in `_cl(...)` and lazy `s:[...]` without referencing pruned sheets.
@@ -2143,10 +2154,13 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
         "expected _pb root table and compact _ul() length helper:\n{entry}"
     );
     assert!(
-        entry.contains("_evs(h,v,s,")
+        entry.contains("_db(_h0_r,_p0_r,[6,1,")
             && entry.contains("[\"nav\",_U]")
-            && !entry.contains("const _ea"),
-        "expected _evs batch wiring and zero _ea closures for literal/event args:\n{entry}"
+            && !entry.contains("const _ea")
+            && !entry.contains("function _m0_r(")
+            && !entry.contains("function _y0_r(")
+            && entry.contains(",dk:1,"),
+        "expected _db batch event table, dk:1 reuse, and zero _ea/_m/_y closures:\n{entry}"
     );
     assert!(
         entry.contains("const _lh=[") && entry.contains("},_lh);"),
@@ -2250,5 +2264,68 @@ fn patch_tables_preserve_template_order_around_order_sensitive_bindings() {
     assert!(
         radio_name_pos < radio_checked_pos,
         "radio A `name` must patch before radio B `:checked`:\n{radio_fn}"
+    );
+}
+
+#[test]
+fn data_blocks_repeat_keys_and_wc_descent_cases_compact_and_deduplicate() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><compact-panel></compact-panel></body></html>",
+        ),
+        (
+            "compact-panel/compact-panel.html",
+            r#"<section>
+  <if condition="mode == 'a' || mode == 'b'">
+    <if condition="a1">{{d1}}</if>
+    <if condition="a2">{{d2}}</if>
+    <for each="row in rows" key="{{row.id}}">
+      <span>{{row.label}}</span>
+    </for>
+  </if>
+  <for each="item in extra" key="{{item.id}}">
+    <b>{{item.name}}</b>
+  </for>
+</section>"#,
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("compact-panel build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+    let panel = out
+        .file("aot/components/compact-panel.client.mjs")
+        .expect("compact-panel");
+
+    // 1. All non-virtual blocks (including those with `<for>` repeats) emit via zero-closure `_db(...)`
+    //    with children emitted before parents (post-order, zero TDZ).
+    assert!(
+        panel.contains("_db(")
+            && !panel.contains("function _m0_")
+            && !panel.contains("function _y0_"),
+        "expected all non-virtual blocks to compile to zero-closure _db:\n{panel}"
+    );
+    // 2. Identical repeat key functions (`row.id` & `item.id`) deduplicate to one `_k0_0=v=>_ob(v)?.id`.
+    assert!(
+        panel.contains("const _k0_0=v=>_ob(v)?.id;")
+            && panel.matches("const _k0_").count() == 1
+            && !panel.contains("!=null&&typeof v===\"object\""),
+        "expected deduplicated _k0_0 key function using _ob(v)?.id:\n{panel}"
+    );
+    // 3. Identical descent keys (`a1`, `a2`, `d1`, `d2`, `rows`) collapse into a single guard in `_p0_r`
+    //    so the empty-body `wc` conditional check is emitted once instead of 5 times.
+    let p0_r = &panel[panel.find("function _p0_r").expect("_p0_r")..];
+    assert!(
+        p0_r.matches("data===\"wc\"").count() == 1
+            && p0_r.contains("k===\"a1\"||k===\"a2\"||k===\"d1\"||k===\"d2\"||k===\"rows\""),
+        "expected empty-body wc descent guard to be deduplicated across shared descent keys in _p0_r:\n{p0_r}"
     );
 }

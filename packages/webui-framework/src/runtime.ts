@@ -15,6 +15,7 @@ export {
 export {
   clearTplCache,
   collectAotTemplates,
+  getTplCacheSize,
 } from './element/dom.js';
 export {
   resolveCspNonce,

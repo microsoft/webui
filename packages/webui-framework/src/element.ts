@@ -109,6 +109,7 @@ import {
 import { bindAotStaticHostBridge } from './static-hosts-contract.js';
 import { aotVirtualEngine } from './virtual-contract.js';
 import type {
+  AotBlockSpec,
   AotComponentSpec,
   AotHost,
   AotScope,
@@ -1527,8 +1528,7 @@ function mountHost(
         && !spec.se
         && spec.r.m
       ) {
-        const mountFn = spec.r.m;
-        rootView = withIsolatedStructuralQueues(() => mountFn(host, void 0, void 0, null));
+        rootView = withIsolatedStructuralQueues(() => (spec.r as AotBlockSpec).m(host, void 0, void 0, null));
         staging = rootView.c as DocumentFragment | Element;
       } else if (spec.se && typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 64)) {
         fail(

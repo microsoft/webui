@@ -17,7 +17,14 @@ import { lazyAotEngine } from './lazy-contract.js';
 import {
   _clf,
   _cn,
+  _els,
+  _evs,
+  _ft,
+  _ms,
   _mv,
+  _r,
+  _rm,
+  _ssi,
   _U,
   _vw,
   EMPTY,
@@ -29,6 +36,7 @@ import {
 } from './dom.js';
 import { aotVirtualEngine } from '../virtual-contract.js';
 import type {
+  AotBlockDef,
   AotBlockSpec,
   AotGeneralRepeat,
   AotHost,
@@ -1547,24 +1555,211 @@ function _stY(
   return v;
 }
 
-/** Shared descriptor factory for 100%-static `<if>` / `<for>` branches. */
+function _stM(
+  this: AotBlockSpec,
+  h: AotHost,
+  s: AotScope | undefined,
+  pr: AotView | undefined,
+  ct: (ParentNode & Node) | null,
+): AotView {
+  const f = (this.d as number) | 0;
+  const r = _clf(this.h, h.ownerDocument, ct, f & 1);
+  const v = _vw(r, s, pr, 0, 0, 0, _noop);
+  if (!(f & 2)) {
+    v.n = _cn(r);
+    if (ct) v.c = ct;
+  }
+  return v;
+}
+
+/** Shared zero-closure descriptor factory for 100%-static `<if>` / `<for>` / root blocks. */
 export function _stb(box: AotHtmlBox, flags?: number): AotBlockSpec {
-  const ce = (flags ?? 0) & 1;
-  const isRoot = (flags ?? 0) & 2;
-  const m = (
-    h: AotHost,
-    s: AotScope | undefined,
-    pr: AotView | undefined,
-    ct: (ParentNode & Node) | null,
-  ): AotView => {
-    const r = _clf(box, h.ownerDocument, ct, ce);
-    const v = _vw(r, s, pr, 0, 0, 0, _noop);
-    if (!isRoot) {
-      v.n = _cn(r);
-      if (ct) v.c = ct;
+  const d = flags ?? 0;
+  return box.h
+    ? { h: box, m: _stM, y: _stY, p: _noop, d }
+    : { h: box, m: _stM, y: _stY, p: _noop, e: 1, d };
+}
+
+function _bm(
+  this: AotBlockSpec,
+  h: AotHost,
+  s: AotScope | undefined,
+  pr: AotView | undefined,
+  ct: (ParentNode & Node) | null,
+): AotView {
+  const d = this.d as AotBlockDef;
+  const f = d[0], tc = d[1], ms = d[3], ae = d[4], cd = d[6], w = d[7], rp = d[8];
+  const conds = typeof cd === 'function' ? cd() : cd;
+  const reps = typeof rp === 'function' ? rp() : rp;
+  const cLen = conds ? conds.length / 3 : 0;
+  const rLen = reps ? reps.length >> 3 : 0;
+  const doc = h.ownerDocument;
+  const r = _clf(this.h, doc, ct, f & 1);
+  const v = _vw(r, s, pr, tc, cLen, rLen, this.p);
+  const e = f & 4 ? _els(r) : null;
+  const ra = rLen ? new Array<Comment>(rLen) : undefined;
+  if (ms) _ms(v, doc, e, r, ms, ra);
+  if (reps) {
+    for (let i = 0, ri = 0; i < reps.length; i += 8, ri++) {
+      const a = ra![ri];
+      if (!a) continue;
+      const pIdx = reps[i + 4] as number;
+      const c = (pIdx ? e![pIdx] : r) as ParentNode & Node;
+      v.rp[ri] = reps[i]
+        ? _rg(
+          reps[i + 1] as AotBlockSpec,
+          reps[i + 2] as string,
+          reps[i + 3] as AotKeyFn,
+          c,
+          a,
+          s,
+          v,
+          reps[i + 6] as PathSpec,
+        )
+        : _rf(
+          reps[i + 1] as AotLeafSpec,
+          reps[i + 3] as AotKeyFn,
+          c,
+          a,
+          reps[i + 6] as PathSpec,
+          s,
+        );
     }
-    return v;
-  };
-  return box.h ? { h: box, m, y: _stY, p: _noop } : { h: box, m, y: _stY, p: _noop, e: 1 };
+  }
+  if (ae) {
+    const base = tc - ae.length;
+    for (let i = 0; i < ae.length; i++) {
+      const idx = ae[i];
+      if (idx) v.t[base + i] = e![idx];
+      else if (r.nodeType === 1) v.t[base + i] = r;
+    }
+  }
+  if (w) {
+    if (typeof w === 'function') w(h, v, s, r, e);
+    else _evs(h, v, s, r, e, w);
+  }
+  if (!(f & 2)) {
+    v.n = _cn(r);
+    this.p(h, v, s, void 0, false);
+    if (cLen || rLen) { if (ct && ct !== r) _rc(v, r, ct); }
+    else if (ct) v.c = ct;
+  }
+  return v;
+}
+
+function _by(
+  this: AotBlockSpec,
+  h: AotHost,
+  rt: Node,
+  s: AotScope | undefined,
+  rs?: Node,
+  re: Node | null = null,
+): AotView {
+  const d = this.d as AotBlockDef;
+  const tc = d[1], ly = d[2], ae = d[4], tx = d[5], cd = d[6], w = d[7], rp = d[8];
+  const conds = typeof cd === 'function' ? cd() : cd;
+  const reps = typeof rp === 'function' ? rp() : rp;
+  const cLen = conds ? conds.length / 3 : 0;
+  const rLen = reps ? reps.length >> 3 : 0;
+  const v = _vw(rt as ParentNode & Node, s, void 0, tc, cLen, rLen, this.p);
+  if (ly) {
+    const si = _ssi(ly, rt, (cLen ? 1 : 0) | (rLen ? 2 : 0), rs ? rs.nextSibling : rt.firstChild, re);
+    const e = si.e;
+    const cm = cLen && si.c.length === cLen * 2 ? si.c : null;
+    const rmk = rLen && si.r.length === rLen ? si.r : null;
+    if (tx) {
+      for (let i = 0, ti = 0; i < tx.length; i += 3, ti++) {
+        const pIdx = tx[i];
+        const p = pIdx ? e[pIdx] : rt;
+        if (!p) continue;
+        const succ = tx[i + 1];
+        const mb = tx[i + 2];
+        const mk = mb > 0
+          ? (cm ? cm[(mb - 1) * 2] : null)
+          : mb < 0
+            ? (rmk ? rmk[-mb - 1].start : null)
+            : null;
+        v.t[ti] = pIdx ? _ft(p, succ, void 0, null, mk) : _ft(p, succ, rs, re, mk);
+      }
+    }
+    if (ae) {
+      const base = tc - ae.length;
+      for (let i = 0; i < ae.length; i++) {
+        const idx = ae[i];
+        if (idx) v.t[base + i] = e[idx];
+        else if (rt.nodeType === 1) v.t[base + i] = rt;
+      }
+    }
+    if (w) {
+      if (typeof w === 'function') w(h, v, s, rt, e);
+      else _evs(h, v, s, rt, e, w);
+    }
+    if (conds || reps) {
+      const st: Node[] = [];
+      if (conds) _hcs(h, v, cm, e, rt, s, rs, re, st, conds);
+      if (reps) {
+        for (let i = 0, ri = 0; i < reps.length; i += 8, ri++) {
+          const col = reps[i + 6] as PathSpec;
+          const rd = reps[i + 7] as 0 | ((h: AotHost, s?: AotScope) => unknown);
+          const val = rd ? rd(h, s) : _r(h, col as string);
+          if (reps[i]) {
+            _hrg(
+              h, v, ri,
+              reps[i + 1] as AotBlockSpec,
+              reps[i + 2] as string,
+              reps[i + 3] as AotKeyFn,
+              rmk?.[ri],
+              e, rt, s, rs, re,
+              reps[i + 4] as number,
+              reps[i + 5] as number,
+              col, val, st,
+            );
+          } else {
+            _hrf(
+              h, v, ri,
+              reps[i + 1] as AotLeafSpec,
+              reps[i + 3] as AotKeyFn,
+              rmk?.[ri],
+              e, rt, s, rs, re,
+              reps[i + 4] as number,
+              reps[i + 5] as number,
+              col, val, st,
+            );
+          }
+        }
+      }
+      _rm(st);
+    }
+  } else if (w) {
+    if (typeof w === 'function') w(h, v, s, rt, null);
+    else _evs(h, v, s, rt, null, w);
+  }
+  if (rs) v.n = _rn(rs, re, v);
+  return v;
+}
+
+/** Shared zero-closure descriptor factory for data-driven general blocks (zero per-block `_m`/`_y` functions). */
+export function _db(
+  h: AotHtmlBox,
+  p: AotPatchFn,
+  d: AotBlockDef,
+  extra?: number,
+  lz?: readonly string[],
+): AotBlockSpec {
+  const x = extra ?? 0;
+  const spec: {
+    h: AotHtmlBox;
+    m: AotBlockSpec['m'] | 0;
+    y: AotBlockSpec['y'];
+    p: AotPatchFn;
+    d: AotBlockDef;
+    e?: 1;
+    fs?: 3;
+    lz?: readonly string[];
+  } = { h, m: x & 4 ? 0 : _bm, y: _by, p, d };
+  if (x & 1) spec.e = 1;
+  if (x & 2) spec.fs = 3;
+  if (lz) spec.lz = lz;
+  return spec as AotBlockSpec;
 }
 
