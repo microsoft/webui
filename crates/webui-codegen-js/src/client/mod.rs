@@ -569,7 +569,7 @@ fn emit_component_files(
         push_js_string(&mut comp_js, tag);
         comp_js.push_str(",_c0,componentStyles,buildId);}\n");
         if !exported.is_empty() {
-            comp_js.push_str("export const _ob={");
+            comp_js.push_str("export const _eb={");
             for (ei, &bi) in exported.iter().enumerate() {
                 if ei > 0 {
                     comp_js.push(',');

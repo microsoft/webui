@@ -703,7 +703,7 @@ fn emit_one_lazy_region(
             .map_or(r.owner_tag.as_str(), String::as_str);
         let _ = writeln!(
             mod_js,
-            "import {{_ob as _ownerBlocks}} from \"../components/{owner_stem}.client.mjs\";"
+            "import {{_eb as _ownerBlocks}} from \"../components/{owner_stem}.client.mjs\";"
         );
     }
     for (di, tag) in &imported_deps {

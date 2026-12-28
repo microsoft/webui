@@ -2329,3 +2329,59 @@ fn data_blocks_repeat_keys_and_wc_descent_cases_compact_and_deduplicate() {
         "expected empty-body wc descent guard to be deduplicated across shared descent keys in _p0_r:\n{p0_r}"
     );
 }
+
+#[test]
+fn owner_block_lazy_export_does_not_collide_with_runtime_ob_import() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><lazy-owner></lazy-owner></body></html>",
+        ),
+        (
+            "lazy-owner/lazy-owner.html",
+            r#"<div>
+  <for each="row in rows" key="{{row.id}}"><span>{{row.label}}</span></for>
+  <if condition="innerOk"><em>{{msg}}</em></if>
+  <if condition="showPanel" lazy><section>{{panelTitle}}</section></if>
+</div>"#,
+        ),
+        ("lazy-owner/lazy-owner.ts", "export class LazyOwner {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy-owner build");
+
+    // Point the lazy region at owner block `1` (`<if condition="innerOk">`, non-negative index = BlockRef::Owner(1))
+    // so the owner module emits BOTH `import { ..., _ob, ... }` and `export const _eb={1:_b0_1};`.
+    let mut jsons = build_template_jsons(&built);
+    jsons.insert(
+        "lazy-owner::lazy:@0".to_owned(),
+        r#"{"v":8,"h":"<section></section>","l":[3,1],"c":[[[[0],[0]],1,[1,0]]],"p":["innerOk"],"f":"lazy-owner::lazy:@0","o":"lazy-owner","e":1}"#
+            .to_owned(),
+    );
+    let out = emit_js_client(&built.protocol, &jsons, &JsClientOptions::default()).expect("emit");
+    let owner = out
+        .file("aot/components/lazy-owner.client.mjs")
+        .expect("lazy-owner component module");
+    let lazy_mod = out
+        .file("aot/lazy/lazy-owner-lazy-0.client.mjs")
+        .expect("lazy-owner lazy module");
+
+    assert!(
+        owner.contains("_ob") && !owner.contains("export const _ob"),
+        "owner component importing _ob must not redeclare export const _ob:\n{owner}"
+    );
+    assert!(
+        owner.contains("export const _eb={1:_b0_1};")
+            && lazy_mod.contains(
+                "import {_eb as _ownerBlocks} from \"../components/lazy-owner.client.mjs\";"
+            ),
+        "owner-block lazy exports must use _eb:\nowner={owner}\nlazy={lazy_mod}"
+    );
+}
