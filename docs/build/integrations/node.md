@@ -392,9 +392,11 @@ Optional WebUI features compose via tree-shakeable subpaths:
   loaders automatically so each `<if lazy>` region and its child components
   split into separate on-demand ES chunks.
 - **Soft navigation (`@microsoft/webui-delivery`):** pass
-  `aotRoutes: loadRouteAotClient` to `router.start({ aotRoutes: loadRouteAotClient })`
-  so `WebUIRouter` loads per-route client modules on startup and before every
-  soft navigation (and warms them during speculative preloading).
+  `aotRoutes: loadRouteAotClient` (or `withRouteLoaders(loadRouteAotClient, loaders)`
+  from `@microsoft/webui-framework/runtime.js` when route component classes are
+  code-split) to `startRuntime(...)` and `router.start(...)` so shell and
+  initial route hydrate in a single batch and subsequent soft navigations load
+  per-route modules on demand.
 
 ## Build-time capability verification
 

@@ -6,7 +6,9 @@ export {
   releaseSSRBootstrapState,
   retainSSRState,
   startRuntime,
+  withRouteLoaders,
   type ClientRegistrar,
+  type RouteLoaders,
   type RuntimeOptions,
   type StyleInstaller,
 } from './element.js';

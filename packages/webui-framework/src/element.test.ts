@@ -942,5 +942,145 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
     }
   });
+
+  test('startRuntime waits for matching routeLoaders even when preloaded aotRoutes resolves first (single-batch, zero-deadlock)', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const events: string[] = [];
+    const loaded: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    regMod.setAotRuntimeReady(false);
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { pathname: '/items/42' },
+    });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => {
+          events.push(`define:${t}`);
+          defs.set(t, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: {
+          chain: [{ component: 'sb-shell' }, { component: 'sb-detail' }],
+        },
+        location: { pathname: '/items/42' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        // `sb-list` is in the Light DOM, `sb-detail` is matched via `chain` (e.g. Shadow DOM),
+        // `sb-broken` is present but rejects, and `sb-other` is absent and must NOT be loaded.
+        querySelector: (sel: string) => (sel === 'sb-list' || sel === 'sb-broken' ? ({} as Element) : null),
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      class SbShell extends mod.WebUIElement {}
+      SbShell.define('sb-shell');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      let resolveList!: () => void;
+      let resolveDetail!: () => void;
+      const listGate = new Promise<void>((r) => { resolveList = r; });
+      const detailGate = new Promise<void>((r) => { resolveDetail = r; });
+
+      const composed = mod.withRouteLoaders(
+        async () => {
+          domMod._r1('sb-list', mkSpec(), undefined, 'b1');
+          domMod._r1('sb-detail', mkSpec(), undefined, 'b1');
+          events.push('aotRoutes:done');
+          return true;
+        },
+        {
+          'sb-list': async () => {
+            loaded.push('sb-list');
+            await listGate;
+            class SbList extends mod.WebUIElement {}
+            SbList.define('sb-list');
+          },
+          'sb-detail': async () => {
+            loaded.push('sb-detail');
+            await detailGate;
+            class SbDetail extends mod.WebUIElement {}
+            SbDetail.define('sb-detail');
+          },
+          'sb-broken': async () => {
+            loaded.push('sb-broken');
+            throw new Error('simulated network error');
+          },
+          'sb-other': async () => {
+            loaded.push('sb-other');
+          },
+        },
+      );
+
+      mod.startRuntime({
+        client: () => {
+          domMod._r1('sb-shell', mkSpec(), undefined, 'b1');
+        },
+        // Preloaded aotRoutes resolves immediately BEFORE authored routeLoaders finish:
+        aotRoutes: composed,
+      });
+
+      // Let preloaded aotRoutes settle while routeLoaders are still in flight:
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(
+        loaded.sort(),
+        ['sb-broken', 'sb-detail', 'sb-list'],
+        `only active DOM/chain routeLoaders must start (got: ${JSON.stringify(loaded)})`,
+      );
+      assert.deepEqual(
+        events,
+        ['aotRoutes:done'],
+        `shell must NOT hydrate ahead of in-flight routeLoaders (got: ${JSON.stringify(events)})`,
+      );
+
+      // Once both route loaders settle (and despite sb-broken rejecting), all 3 hydrate in one batch:
+      resolveList();
+      resolveDetail();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['aotRoutes:done', 'define:sb-shell', 'define:sb-list', 'define:sb-detail']);
+
+      // Subsequent soft-navigation calls delegate directly to aotRoutes without re-running loaders:
+      const prevCount = loaded.length;
+      assert.equal(await composed('/items/43'), true);
+      assert.equal(loaded.length, prevCount, 'post-startup calls must skip initial loader scan');
+    } finally {
+      for (const tag of ['sb-shell', 'sb-list', 'sb-detail']) {
+        regMod.aotRegistry.delete(tag);
+        regMod.pendingDefinitions.delete(tag);
+      }
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
 });
 

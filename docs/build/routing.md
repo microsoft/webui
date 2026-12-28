@@ -714,17 +714,28 @@ router.start({
 
 For routed `--plugin webui` builds, WebUI emits a generated route loader
 (`loadRouteAotClient` in `aot/routes.client.mjs`). Pass it to
-`router.start({ aotRoutes })` so each route's compiled client code loads on
-demand during navigation and warms automatically during speculative preloading:
+`startRuntime({ aotRoutes })` and `router.start({ aotRoutes })` so each route's
+compiled client code loads on demand during navigation and warms automatically
+during speculative preloading. When you also code-split authored route component
+modules via `loaders`, wrap `loadRouteAotClient` with `withRouteLoaders` so
+initial shell and route components hydrate together in one batch even when
+per-route AOT modules are preloaded:
 
 ```typescript
+import { startRuntime, withRouteLoaders } from '@microsoft/webui-framework/runtime.js';
 import { WebUIRouter } from '@microsoft/webui-delivery/router.js';
+import { registerAotClient } from './aot/entry.client.mjs';
 import { loadRouteAotClient } from './aot/routes.client.mjs';
 
+const loaders = {
+  'detail-page': () => import('./detail-page.js'),
+};
+const aotRoutes = withRouteLoaders(loadRouteAotClient, loaders);
+
+startRuntime({ client: registerAotClient, aotRoutes });
+
 const router = new WebUIRouter();
-router.start({
-  aotRoutes: loadRouteAotClient,
-});
+router.start({ aotRoutes, loaders });
 ```
 
 For non-route secondary UI such as dialogs or overlays, wrap the branch in

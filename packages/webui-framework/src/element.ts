@@ -1848,7 +1848,8 @@ export interface RuntimeOptions {
    */
   client?: ClientRegistrar | readonly ClientRegistrar[];
   /**
-   * Optional dynamic route loader (`loadRouteAotClient` from `aot/routes.client.mjs`).
+   * Optional dynamic route loader (`loadRouteAotClient` from `aot/routes.client.mjs`,
+   * optionally wrapped with {@link withRouteLoaders}).
    * Automatically loads the initial pathname's AOT route chunk while retaining SSR
    * bootstrap state so `<route path="/">` shells hydrate without deadlock.
    */
@@ -1988,6 +1989,46 @@ function activateAotRuntime(): void {
 
 function invokeCallbacks(cb?: (() => void) | readonly (() => void)[]): void {
   if (cb) for (const f of typeof cb === 'function' ? [cb] : cb) f();
+}
+
+/** Map of custom-element tag names to dynamic module loaders (matches `WebUIRouter` `loaders`). */
+export type RouteLoaders = Readonly<Record<string, () => Promise<unknown>>>;
+
+/**
+ * Compose `loadRouteAotClient` with the app's route component `loaders` for
+ * `startRuntime({ aotRoutes })`.
+ *
+ * At startup (`!aotRuntimeReady`), kicks off `aotRoutes(pathname)` and every
+ * loader whose custom-element tag is present in the initial SSR route chain or
+ * document in parallel, waiting for all to settle (`Promise.allSettled`) so
+ * shell and initial route components hydrate together in a single batch even
+ * when `jsClientRouteModules` is preloaded. After startup, delegates straight
+ * to `aotRoutes(pathname)` with zero overhead.
+ */
+export function withRouteLoaders(
+  aotRoutes: (pathname: string) => Promise<boolean | void>,
+  loaders: RouteLoaders,
+): (pathname: string) => Promise<boolean | void> {
+  return (pathname: string) => {
+    if (aotRuntimeReady) return aotRoutes(pathname);
+    const tasks: Promise<unknown>[] = [new Promise((r) => r(aotRoutes(pathname)))];
+    if (typeof document < 'u') {
+      loadBootstrapData();
+      const ch = wbag()?.chain as readonly { component?: string }[] | undefined;
+      for (const tag of Object.keys(loaders)) {
+        if (
+          !(typeof customElements < 'u' && customElements.get(tag))
+          && !pendingDefinitions.has(tag)
+          && (ch?.some((e) => e.component === tag) || document.querySelector(tag))
+        ) {
+          tasks.push(new Promise((r) => r(loaders[tag]())));
+        }
+      }
+    }
+    return Promise.allSettled(tasks).then((res) =>
+      res[0]?.status === 'fulfilled' ? (res[0].value as boolean | void) : false,
+    );
+  };
 }
 
 export function startRuntime(o?: RuntimeOptions): void {

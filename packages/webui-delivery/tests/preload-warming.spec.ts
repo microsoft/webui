@@ -529,3 +529,91 @@ test('$hydratedFromSSR distinguishes SSR islands from client-created mounts and 
   expect(afterClientAndReconnect.clientFetches.every(id => id === 'csr-island')).toBe(true);
   expect(afterClientAndReconnect.clientFetches.length).toBeGreaterThanOrEqual(1);
 });
+
+test('withRouteLoaders keeps shell and async route modules in one hydration batch when preloaded aotRoutes resolves first', async ({ page }) => {
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import { WebUIElement } from '@microsoft/webui-framework';
+        import { startRuntime, withRouteLoaders } from '@microsoft/webui-framework/runtime.js';
+        import { _r1, _vw } from '@microsoft/webui-framework/aot-runtime.js';
+
+        const events = [];
+        window.__batchEvents = events;
+        window.addEventListener('webui:hydration-complete', () => events.push('hydration-complete'));
+
+        const noop = () => {};
+        const mkSpec = () => ({
+          r: { h: { h: '' }, m: (_h, s) => _vw(document.createDocumentFragment(), s, void 0, 0, 0, 0, noop), y: (_h, rt, s) => _vw(rt, s, void 0, 0, 0, 0, noop), p: noop },
+          bs: [{ h: '' }],
+        });
+
+        class BatchShell extends WebUIElement {
+          protected override hydratedCallback() { events.push('hydrated:batch-shell'); }
+        }
+        BatchShell.define('batch-shell');
+
+        const aotRoutes = withRouteLoaders(
+          async () => {
+            // Simulate preloaded aot/routes/<slug>.client.mjs resolving immediately on microtask 1:
+            _r1('batch-route', mkSpec());
+            events.push('aot-routes:ready');
+            return true;
+          },
+          {
+            'batch-route': async () => {
+              // Simulate authored route module finishing 30ms later than preloaded aotRoutes:
+              await new Promise((r) => setTimeout(r, 30));
+              class BatchRoute extends WebUIElement {
+                protected override hydratedCallback() { events.push('hydrated:batch-route'); }
+              }
+              BatchRoute.define('batch-route');
+            },
+            'unused-route': async () => {
+              events.push('loaded:unused-route');
+            },
+          },
+        );
+
+        startRuntime({
+          client: () => _r1('batch-shell', mkSpec()),
+          aotRoutes,
+        });
+      `,
+      resolveDir: process.cwd(),
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'browser',
+  });
+
+  await page.route('**/batch-test/**', async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/batch-test/app.js') {
+      return route.fulfill({ contentType: 'text/javascript', body: bundle.outputFiles[0].text });
+    }
+    return route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><html><body>
+        <batch-shell><batch-route><span>SSR</span></batch-route></batch-shell>
+        <script type="application/json" id="webui-data">${JSON.stringify({
+          chain: [{ component: 'batch-shell', path: '/' }, { component: 'batch-route', path: '/batch-test/' }],
+          state: {},
+        })}</script>
+        <script type="module" src="/batch-test/app.js"></script>
+      </body></html>`,
+    });
+  });
+
+  await page.goto('http://localhost:39102/batch-test/');
+  await page.waitForFunction(() => (Reflect.get(window, '__batchEvents') as string[] | undefined)?.includes('hydration-complete'));
+  const events = await page.evaluate(() => Reflect.get(window, '__batchEvents') as string[]);
+  expect(events).toEqual([
+    'aot-routes:ready',
+    'hydrated:batch-shell',
+    'hydrated:batch-route',
+    'hydration-complete',
+  ]);
+});
