@@ -91,13 +91,18 @@ export interface ShardedProtocolOptions<TProtocol extends ShardedWasmProtocol> {
   readonly assetBase?: string;
   /** Cache Storage bucket name (defaults to `webui-shards-<shellHashPrefix>`). */
   readonly cacheName?: string;
-  /** Optional resident non-shell shard cap for automatic LRU eviction (e.g. `2`). */
+  /**
+   * Optional resident non-shell shard cap for automatic LRU eviction.
+   * When combining `sharedStrategy: 'common'` with `splitLazyOverlays: true`,
+   * `maxShards >= 3` (`common` + active route + `overlays`) avoids evicting an
+   * active overlay on subsequent navigations.
+   */
   readonly maxShards?: number;
   /** Handler plugin passed to `Protocol.fromShell` (default: `"webui"`). */
   readonly plugin?: string;
   /** Default entry fragment ID (default: `manifest.entry || "index.html"`). */
   readonly entry?: string;
-  /** Maximum concurrent network shard fetches (default: `2`). */
+  /** Maximum concurrent network shard fetches (default: `4` for 1-RTT shell + shards boot). */
   readonly maxConcurrentFetches?: number;
   /** Maximum concurrent WASM shard decodes (default: `1`). */
   readonly maxConcurrentDecodes?: number;
@@ -269,7 +274,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   const warmMode = options.warmMode ?? 'protocol';
   const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const cachesApi = options.cachesImpl ?? (typeof caches !== 'undefined' ? caches : undefined);
-  const fetchGate = new Semaphore(Math.max(1, options.maxConcurrentFetches ?? 2));
+  const fetchGate = new Semaphore(Math.max(1, options.maxConcurrentFetches ?? 4));
   const decodeGate = new Semaphore(Math.max(1, options.maxConcurrentDecodes ?? 1));
 
   const descriptorsById = new Map<number, ProtocolShardDescriptor>();
@@ -327,13 +332,16 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     }
   };
 
-  const openCache = async (): Promise<Cache | null> => {
-    if (!cachesApi) return null;
-    try {
-      return await cachesApi.open(cacheName);
-    } catch {
-      return null;
+  let cachePromise: Promise<Cache | null> | null = null;
+  const openCache = (): Promise<Cache | null> => {
+    if (!cachesApi) return Promise.resolve(null);
+    if (!cachePromise) {
+      cachePromise = cachesApi.open(cacheName).catch(() => {
+        cachePromise = null;
+        return null;
+      });
     }
+    return cachePromise;
   };
 
   const resolveCtor = async (): Promise<ShardedProtocolConstructor<TProtocol>> => {
@@ -554,9 +562,22 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     mode: 'buffered' | 'streaming',
     fn: (route: PreparedShardRouteHandle, protocol: TProtocol) => Promise<T> | T,
   ): Promise<T> => {
-    // 1-RTT cold boot: kick off hinted route shard fetches in parallel with `ensureShell()`.
-    startHintedShardPrefetch(requestPath);
-    const proto = await ensureShell();
+    // 1-RTT cold boot: start `ensureShell()` first so `shell.bin` is never queued
+    // behind hinted shards, then immediately kick off hinted shard fetches in parallel.
+    const hintedIds = protocol === null ? matchRouteHintShardIds(requestPath) : [];
+    const shellPromise = ensureShell();
+    if (hintedIds.length > 0) {
+      startHintedShardPrefetch(requestPath);
+    }
+    let proto: TProtocol;
+    try {
+      proto = await shellPromise;
+    } catch (error) {
+      for (let i = 0; i < hintedIds.length; i++) {
+        prefetchedShardBytes.delete(hintedIds[i]);
+      }
+      throw error;
+    }
     const myGen = generation;
     acquireLease();
     const route = proto.prepareShardRoute(entry, requestPath, mode);
@@ -569,8 +590,14 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
         }
         route.refresh();
       }
+      for (let i = 0; i < hintedIds.length; i++) {
+        prefetchedShardBytes.delete(hintedIds[i]);
+      }
       return await fn(route, proto);
     } finally {
+      for (let i = 0; i < hintedIds.length; i++) {
+        prefetchedShardBytes.delete(hintedIds[i]);
+      }
       try {
         route.free();
       } catch {
@@ -580,24 +607,53 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     }
   };
 
-  const runTypedBufferedWithRetry = async (
+  let capBoostUsers = 0;
+  const runTypedBufferedWithRetry = (
     requestPath: string,
     run: (route: PreparedShardRouteHandle) => string,
-  ): Promise<string> => {
-    const retriedShards = new Set<number>();
-    while (true) {
+  ): Promise<string> =>
+    withPreparedRoute(requestPath, 'buffered', async (route, proto) => {
+      // Keep the single `PreparedShardRoute` open across bounded `WEBUI_MISSING_SHARD`
+      // retries so Rust reservations keep `requiredShardIds` pinned (preventing LRU
+      // eviction livelock when e.g. `maxShards: 2` and a route needs `common + route + overlays`).
+      const myGen = generation;
+      const retriedShards = new Set<number>();
+      let boostedCap = false;
       try {
-        return await withPreparedRoute(requestPath, 'buffered', (route) => run(route));
-      } catch (error) {
-        if (!isMissingShardError(error) || retriedShards.has(error.shardId)) {
-          throw error;
+        while (true) {
+          try {
+            return run(route);
+          } catch (error) {
+            if (!isMissingShardError(error) || retriedShards.has(error.shardId)) {
+              throw error;
+            }
+            retriedShards.add(error.shardId);
+            if (options.maxShards !== undefined && retriedShards.size > 1) {
+              const needed = route.requiredShardIds().length + retriedShards.size;
+              if (needed > options.maxShards) {
+                if (!boostedCap) {
+                  boostedCap = true;
+                  capBoostUsers += 1;
+                }
+                proto.setMaxLoadedShards(needed);
+              }
+            }
+            await loadOneShard(proto, error.shardId, myGen);
+            if (myGen !== generation || protocol !== proto) {
+              throw new Error('[webui-sw] Protocol released while loading dynamic shard');
+            }
+            route.refresh();
+          }
         }
-        retriedShards.add(error.shardId);
-        const proto = await ensureShell();
-        await loadOneShard(proto, error.shardId, generation);
+      } finally {
+        if (boostedCap) {
+          capBoostUsers = Math.max(0, capBoostUsers - 1);
+          if (capBoostUsers === 0 && options.maxShards !== undefined && protocol === proto) {
+            proto.setMaxLoadedShards(options.maxShards);
+          }
+        }
       }
-    }
-  };
+    });
 
   const renderPartial = (
     requestPath: string,

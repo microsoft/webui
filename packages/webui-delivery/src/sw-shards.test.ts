@@ -376,11 +376,171 @@ test('routeHints fetches shell and initial route shard in parallel (1 RTT) and r
   // Yield a tick while shell is still blocked: shard 1 MUST already have started fetching!
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(requestedUrls.length, 2, 'shell and hinted shard must start in parallel (1 RTT)');
-  assert.ok(requestedUrls.some((u) => u.includes('shell')));
+  assert.ok(requestedUrls[0].includes('shell'), 'shell.bin must be requested first');
   assert.ok(requestedUrls.some((u) => u.includes('shard.mail')));
 
   releaseShell();
   const html = await renderPromise;
   assert.equal(html, '<html>/mail:{"overlay":false}:nonce=csp-abc</html>');
   assert.equal(requestedUrls.length, 2, 'hinted shard must not be fetched twice');
+});
+
+test('maxShards: 2 does not livelock when buffered render retries a dynamic overlay shard', async () => {
+  const bytesByPath = new Map<string, Uint8Array>([
+    ['/protocol-shards/shell.aaa.bin', new TextEncoder().encode('shell-bytes')],
+    ['/protocol-shards/shard.common.111.bin', new TextEncoder().encode('common-bytes')],
+    ['/protocol-shards/shard.mail.222.bin', new TextEncoder().encode('mail-bytes')],
+    ['/protocol-shards/shard.overlays.333.bin', new TextEncoder().encode('overlays-bytes')],
+  ]);
+  const manifest: ProtocolShardManifest = {
+    schema: 'webui.protocol-shards/v1',
+    buildId: 'sha256:livelock-test',
+    entry: 'index.html',
+    shell: {
+      href: 'protocol-shards/shell.aaa.bin',
+      contentHash: 'sha256:d9d51d21990da94f17a7f7ce8b441c6a142e998bef5e1a7bc5b22f4935e29143',
+      byteLength: bytesByPath.get('/protocol-shards/shell.aaa.bin')!.byteLength,
+    },
+    shards: [
+      {
+        id: 1,
+        name: 'common',
+        href: 'protocol-shards/shard.common.111.bin',
+        contentHash: 'sha256:111',
+        byteLength: bytesByPath.get('/protocol-shards/shard.common.111.bin')!.byteLength,
+        dependsOn: [],
+        recordCount: 2,
+      },
+      {
+        id: 2,
+        name: 'mail',
+        href: 'protocol-shards/shard.mail.222.bin',
+        contentHash: 'sha256:222',
+        byteLength: bytesByPath.get('/protocol-shards/shard.mail.222.bin')!.byteLength,
+        dependsOn: [1],
+        recordCount: 4,
+      },
+      {
+        id: 3,
+        name: 'overlays',
+        href: 'protocol-shards/shard.overlays.333.bin',
+        contentHash: 'sha256:333',
+        byteLength: bytesByPath.get('/protocol-shards/shard.overlays.333.bin')!.byteLength,
+        dependsOn: [1],
+        recordCount: 2,
+      },
+    ],
+    routeHints: [{ prefix: '/mail', shardIds: [1, 2] }],
+  };
+
+  const startedUrls: string[] = [];
+  let releaseShell!: () => void;
+  const shellGate = new Promise<void>((r) => {
+    releaseShell = r;
+  });
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    startedUrls.push(url);
+    if (url.includes('shell')) await shellGate;
+    const path = new URL(url, 'https://example.test').pathname;
+    const body = bytesByPath.get(path);
+    if (!body) return new Response(null, { status: 404 });
+    return new Response(body.slice().buffer, { status: 200 });
+  };
+
+  let prepareCount = 0;
+  let maxCap: number | undefined;
+  class ReservationAwareProtocol implements ShardedWasmProtocol {
+    readonly loaded = new Set<number>();
+    readonly lru: number[] = [];
+    readonly reservations = new Map<number, number>();
+    static fromShell(): ReservationAwareProtocol {
+      return new ReservationAwareProtocol();
+    }
+    buildId(): string {
+      return manifest.buildId;
+    }
+    loadShard(id: number): void {
+      if (!this.loaded.has(id)) {
+        // Mirror Rust `evict_lru_to_fit`: evict ONLY unreserved shards while at/over cap.
+        while (maxCap !== undefined && this.loaded.size >= maxCap) {
+          const idx = this.lru.findIndex((cand) => (this.reservations.get(cand) ?? 0) === 0);
+          if (idx === -1) break;
+          const [evicted] = this.lru.splice(idx, 1);
+          this.loaded.delete(evicted);
+        }
+        this.loaded.add(id);
+      }
+      const existing = this.lru.indexOf(id);
+      if (existing !== -1) this.lru.splice(existing, 1);
+      this.lru.push(id);
+    }
+    evictShard(id: number): boolean {
+      return this.loaded.delete(id);
+    }
+    loadedShards(): Uint32Array {
+      return new Uint32Array([...this.loaded]);
+    }
+    setMaxLoadedShards(cap?: number): void {
+      maxCap = cap;
+    }
+    prepareShardRoute(): PreparedShardRouteHandle {
+      prepareCount += 1;
+      const req = [1, 2];
+      for (const id of req) {
+        this.reservations.set(id, (this.reservations.get(id) ?? 0) + 1);
+      }
+      let missing = req.filter((id) => !this.loaded.has(id));
+      let freed = false;
+      const self = this;
+      return {
+        requiredShardIds: () => new Uint32Array(req),
+        missingShardIds: () => new Uint32Array(missing),
+        isReady: () => missing.length === 0,
+        refresh: () => {
+          missing = req.filter((id) => !self.loaded.has(id));
+          return missing.length === 0;
+        },
+        render: () => {
+          if (!self.loaded.has(1) || !self.loaded.has(2)) {
+            throw new Error('required shard was evicted during retry!');
+          }
+          if (!self.loaded.has(3)) {
+            throw Object.assign(new Error('missing overlays'), {
+              code: 'WEBUI_MISSING_SHARD' as const,
+              shardId: 3,
+              shardName: 'overlays',
+            });
+          }
+          return '<html>ok-with-overlay</html>';
+        },
+        free: () => {
+          if (freed) return;
+          freed = true;
+          for (const id of req) {
+            self.reservations.set(id, Math.max(0, (self.reservations.get(id) ?? 1) - 1));
+          }
+        },
+      };
+    }
+    free(): void {}
+  }
+
+  const manager = createShardedProtocol({
+    Protocol: ReservationAwareProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl: makeMemoryCaches(),
+    maxShards: 2,
+  });
+
+  const htmlPromise = manager.renderBuffered('/mail/inbox', '{}');
+  // Under default maxConcurrentFetches=4, shell + common + mail ALL start in parallel (1 RTT)!
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(startedUrls.length, 3, 'shell + common + mail must all overlap in 1 RTT by default');
+  assert.ok(startedUrls[0].includes('shell'), 'shell.bin must start first');
+
+  releaseShell();
+  assert.equal(await htmlPromise, '<html>ok-with-overlay</html>');
+  assert.equal(prepareCount, 1, 'retry must hold the single PreparedShardRoute reservation open');
 });

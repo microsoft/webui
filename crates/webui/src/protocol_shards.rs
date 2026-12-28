@@ -597,8 +597,10 @@ pub fn write_protocol_shards(
     // 2. Write immutable shell binary (referencing the already-written shards).
     write_immutable_binary(&dir.join(&output.shell.file_name), &output.shell.bytes)?;
     // 3. Atomically write mutable bootstrap manifest `shards.json` last.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let manifest_path = dir.join("shards.json");
-    let tmp_path = dir.join(format!("shards.json.tmp.{}", std::process::id()));
+    let tmp_path = dir.join(format!("shards.json.tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp_path, output.manifest_json.as_bytes()).map_err(|source| WebUIError::Io {
         context: format!("Failed to write {}", tmp_path.display()),
         source,

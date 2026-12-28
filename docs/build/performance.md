@@ -384,16 +384,24 @@ import { createShardedProtocol, isPrefetchRequest } from '@microsoft/webui-deliv
 import { Protocol } from './webui_wasm_handler.js';
 import manifest from './protocol-shards/shards.json' with { type: 'json' };
 
-const shards = createShardedProtocol({ Protocol, manifest, maxShards: 2 });
+const shards = createShardedProtocol({ Protocol, manifest, maxShards: 3 });
 
 // Idle offline-fallback precaching writes verified shards to Cache Storage
 // with 0 B WASM RAM; WASM boots lazily only on an offline miss.
 await shards.precacheToDisk({ mode: 'offline-routes' });
 
+// Cold document render uses `manifest.routeHints` to fetch shell + initial route
+// shards in 1 RTT and accepts optional `{ nonce, headInject, bodyInject }`.
+const html = await shards.renderBuffered('/mail', stateJson, { nonce });
+
 // Speculative hover/focus partial requests (`X-WebUI-Prefetch: 1`) warm
 // destination shards and produce navigation-ready cached partials before click.
 const partialJson = await shards.renderPartial('/calendar', stateJson, styleInventory);
 ```
+
+When combining `sharedStrategy: 'common'` with `splitLazyOverlays: true`, set
+`maxShards >= 3` (`common` + active route + `overlays`) so active overlay shards
+stay resident across consecutive navigations without evicting shared components.
 
 Compare Rust/Actix against Bun and Node running the same Light DOM protocol on
 the live JSON-driven [benchmark page](/reference/benchmarks/): keeping
