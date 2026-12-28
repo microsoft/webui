@@ -219,6 +219,12 @@ function tryComplete(): void {
   window.dispatchEvent(new Event('webui:hydration-complete'));
 }
 
+/** Mark and announce that synchronously registered entry components finished hydrating. */
+export function emitEntryHydrated(): void {
+  if (typeof performance < 'u') performance.mark?.('webui:hydrate:entry');
+  if (typeof window < 'u' && window.dispatchEvent) window.dispatchEvent(new Event('webui:entry-hydrated'));
+}
+
 // ── Test-only surface ─────────────────────────────────────────────────
 // The lifecycle counters are module singletons shared with `streaming.ts`.
 // Pipeline tests drive that shared instance, so they need a deterministic

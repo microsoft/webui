@@ -716,10 +716,14 @@ For routed `--plugin webui` builds, WebUI emits a generated route loader
 (`loadRouteAotClient` in `aot/routes.client.mjs`). Pass it to
 `startRuntime({ aotRoutes })` and `router.start({ aotRoutes })` so each route's
 compiled client code loads on demand during navigation and warms automatically
-during speculative preloading. When you also code-split authored route component
+during speculative preloading. `startRuntime()` activates synchronously
+registered entry shell components immediately (emitting `webui:entry-hydrated`
+and the `webui:hydrate:entry` performance mark) while holding
+`webui:hydration-complete`, SSR bootstrap state, and `staticHosts` until
+initial route specs settle. When you also code-split authored route component
 modules via `loaders`, wrap `loadRouteAotClient` with `withRouteLoaders` so
-initial shell and route components hydrate together in one batch even when
-per-route AOT modules are preloaded:
+all initial route components hydrate together in one atomic Phase 2 batch even
+when per-route AOT modules are preloaded:
 
 ```typescript
 import { startRuntime, withRouteLoaders } from '@microsoft/webui-framework/runtime.js';

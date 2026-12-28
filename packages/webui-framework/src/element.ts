@@ -43,6 +43,7 @@ import {
 } from './lazy-hydration-contract.js';
 import {
   beginHydrationBatch,
+  emitEntryHydrated,
   hydrationEnd,
   hydrationStart,
   installHydrationLifecycle,
@@ -136,8 +137,7 @@ const DEFERRED_REASON = typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
   : 'blocked';
 const OPEN_SHADOW: ShadowRootInit = { mode: 'open' };
 const EMPTY_SET: ReadonlySet<string> = Object.freeze(new Set<string>());
-const noopRelease = (): void => {};
-const noopPatch = (): void => {};
+const noop = (): void => {};
 const MOUNTED = 1;
 const HYDRATION_NOTIFIED = 2;
 const AUTHORED_LIVE = 1;
@@ -160,9 +160,9 @@ interface RuntimeGlobalBag {
 const wbag = (create?: 1): RuntimeGlobalBag | undefined =>
   typeof window < 'u' ? ((create ? (window.__webui ??= {}) : window.__webui) as RuntimeGlobalBag | undefined) : undefined;
 
-const takeLease = (): RuntimeGlobalBag | undefined => {
+const takeLease = (start?: 1): RuntimeGlobalBag | undefined => {
   const b = wbag(1);
-  if (b) { beginHydrationBatch(); b._sl = (b._sl || 0) + 1; }
+  if (b) { start ? hydrationStart() : beginHydrationBatch(); b._sl = (b._sl || 0) + 1; }
   return b;
 };
 
@@ -203,7 +203,7 @@ function adjustUpgradeDefer(delta: number): void {
   const lease = deferLease;
   deferLease = 0;
   try {
-    if (queued?.size && aotRuntimeReady) {
+    if (queued?.size && aotRuntimeReady && !routeWait) {
       for (const [tag, spec] of queued) finishSpec(tag, spec);
       for (const [tag, spec] of queued) staticHostHook?.(tag, spec);
     }
@@ -220,7 +220,7 @@ setKnownTagChecker((tag) => {
 });
 connectAotRegistry(
   (tag, spec) => {
-    if (!aotRuntimeReady) return;
+    if (!aotRuntimeReady || routeWait) return;
     if (spec.hl) componentStyleRuntime?.pt?.(styleMetaShim(spec));
     if (upgradeDefer > 0) { (deferredRegistrations ??= new Map()).set(tag, spec); return; }
     runHydrationBatch(() => finishSpec(tag, spec));
@@ -331,11 +331,11 @@ export function retainSSRState(
   work?: PromiseLike<unknown>,
   timeoutMs = 15_000,
 ): () => void {
-  if (typeof window > 'u') return noopRelease;
+  if (typeof window > 'u') return noop;
   loadBootstrapData();
   const loading = typeof document < 'u' && document.readyState === 'loading' && !webuiDataParsed;
   const bag = wbag(loading ? 1 : undefined);
-  if (!bag || (bag.state === undefined && !loading)) return noopRelease;
+  if (!bag || (bag.state === undefined && !loading)) return noop;
   const leases = activeLeases ??= new Set();
   bag._sl = (bag._sl || 0) + 1;
   bag._sc ??= () => leases.forEach((fn) => fn());
@@ -345,7 +345,7 @@ export function retainSSRState(
     if (
       dropStateLease(bag, true)
       && !bag._rb
-      && timedOut === noopRelease
+      && timedOut === noop
       && !aotRuntimeReady
       && bag.chain === undefined
       && !bag.templateHostExclusions
@@ -358,7 +358,7 @@ export function retainSSRState(
   const timer = setTimeout(
     release,
     Math.min(timeoutMs > 0 && Number.isFinite(timeoutMs) ? timeoutMs : 15_000, 2_147_483_647),
-    noopRelease,
+    noop,
   );
   (timer as { unref?: () => void }).unref?.();
   work?.then(release, release);
@@ -413,6 +413,8 @@ function defineAotConstructor(
   }
   customElements.define(tagName, ctor);
 }
+
+const specOf = (h: AotElement): AotComponentSpec | undefined => h['$s'] ?? aotRegistry.get(h.localName);
 
 function completeDefinition(tag: string, spec: AotComponentSpec): void {
   const ctor = pendingDefinitions.get(tag);
@@ -606,16 +608,11 @@ function nearestBarrier(start: Element, bypassAncestor?: Element): Element | und
     if (!parent) return undefined;
     cur = parent;
     if (parent === bypassAncestor) continue;
-    if (parent instanceof AotElement) {
-      const sp = aotRegistry.get(parent.localName);
-      if (!sp?.th && (parent.$deferredSSR || !parent['$h'])) return parent;
-    } else {
-      const sp = aotRegistry.get(parent.localName);
-      if (
-        (sp && !sp.th)
-        || pendingDefinitions.has(parent.localName)
-      ) return parent;
-    }
+    const sp = aotRegistry.get(parent.localName);
+    if (parent instanceof AotElement
+      ? !sp?.th && (parent.$deferredSSR || !parent['$h'])
+      : (sp && !sp.th) || pendingDefinitions.has(parent.localName)
+    ) return parent;
   }
 }
 
@@ -692,7 +689,7 @@ function releaseBarriers(ancestor: AotElement): void {
       const child = barrierQueue[barrierCursor]!;
       barrierQueue[barrierCursor++] = undefined;
       if (child.isConnected && !child['$h']) {
-        const sp = child['$s'] ?? aotRegistry.get(child.localName);
+        const sp = specOf(child);
         if (sp) {
           try {
             mountHost(child, sp, true, false);
@@ -848,7 +845,7 @@ export class AotElement extends HTMLElement implements AotHost {
 
   static define(tagName: string): void {
     const ctor = this as CustomElementConstructor;
-    const spec = aotRuntimeReady ? aotRegistry.get(tagName) : undefined;
+    const spec = aotRuntimeReady && !routeWait ? aotRegistry.get(tagName) : undefined;
     if (!spec || upgradeDefer > 0) {
       pendingDefinitions.set(tagName, ctor);
       if (spec) (deferredRegistrations ??= new Map()).set(tagName, spec);
@@ -936,19 +933,14 @@ export class AotElement extends HTMLElement implements AotHost {
     ) {
       takePreUpgrade(this);
       this.$deferredSSR = this.$ready = true;
-      if (resumeStreamingRoot?.(this)) return;
+      resumeStreamingRoot?.(this);
       return;
     }
-    const spec = this.$s ?? aotRegistry.get(this.localName);
+    const spec = specOf(this);
     if (!spec || !aotRuntimeReady) {
       trackWaitingHost(this);
-      if (aotRuntimeReady && !spec) {
-        blockRenderWork(
-          this,
-          typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-            ? 'template metadata is unavailable'
-            : 'missing',
-        );
+      if (aotRuntimeReady && !spec && !routeWait) {
+        blockRenderWork(this, MISSING_META_REASON);
       }
       return;
     }
@@ -1028,7 +1020,7 @@ export class AotElement extends HTMLElement implements AotHost {
 
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
     if (Object.is(oldVal, newVal)) return;
-    const spec = this.$s ?? aotRegistry.get(this.localName);
+    const spec = specOf(this);
     const prop = spec && specRootForAttribute(spec, name);
     if (prop && !hasAuthoredMember(this, prop)) writeTplState(this, prop, newVal);
   }
@@ -1056,10 +1048,7 @@ export class AotElement extends HTMLElement implements AotHost {
     if (path) {
       const dk = this.$s?.dk;
       if ((dk && dk.includes(path)) || resolveWildcards(this)) {
-        const dirty = this.$dp;
-        if (!dirty || dirty === path) this.$dp = path;
-        else if (typeof dirty === 'string') this.$dp = new Set<string>().add(dirty).add(path);
-        else dirty.add(path);
+        markDirtyKey(this, path);
         enqueueRender(this);
       }
       return;
@@ -1131,21 +1120,13 @@ export class AotElement extends HTMLElement implements AotHost {
             ok = this.$r === root && this.$ready && this.isConnected;
           } else {
             const iter = dirty.values();
-            let step = iter.next();
             try {
-              while (!step.done) {
-                if (!ok) {
-                  for (let rem: IteratorResult<string> = step; !rem.done; rem = iter.next()) markDirtyKey(this, rem.value);
+              for (let s = iter.next(); !s.done; s = iter.next()) {
+                root.up(this, root, void 0, s.value, rk, full);
+                if (!(ok = this.$r === root && this.$ready && this.isConnected)) {
+                  for (const rem of iter) markDirtyKey(this, rem);
                   break;
                 }
-                root.up(this, root, void 0, step.value, rk, full);
-                ok = this.$r === root && this.$ready && this.isConnected;
-                if (!ok) {
-                  const next = iter.next();
-                  if (!next.done) for (let rem: IteratorResult<string> = next; !rem.done; rem = iter.next()) markDirtyKey(this, rem.value);
-                  break;
-                }
-                step = iter.next();
               }
             } catch (error) {
               for (const rem of iter) markDirtyKey(this, rem);
@@ -1187,7 +1168,7 @@ export class AotElement extends HTMLElement implements AotHost {
 if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256))) {
   (AotElement.prototype as unknown as Record<symbol, unknown>)[LAZY_HYDRATION_ACTIVATE] =
     function (this: AotElement, state?: Record<string, unknown>): void {
-      const spec = this['$s'] ?? aotRegistry.get(this.localName);
+      const spec = specOf(this);
       if (!spec || this['$h']) return;
       if (
         (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
@@ -1235,9 +1216,9 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
         if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
         this.$deferredSSR = this['$ready'] = true;
       }
-      const spec = this['$s'] ?? aotRegistry.get(this.localName);
+      const spec = specOf(this);
       if (!spec) {
-        if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && typeof window < 'u' && (window.__webui as { _sl?: number } | undefined)?._sl) {
+        if (wbag()?._sl) {
           trackWaitingHost(this);
           return ACTIVATION_ANCESTOR_BARRIER;
         }
@@ -1247,19 +1228,13 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       this['$s'] = spec;
       if (!this['$sb']()) {
         installStyles(this, spec, false, this.shadowRoot ?? this, true);
-        if (state && !this['$bp']) {
-          seedState(this, state, false);
-          this['$bp'] = true;
-        }
+        primeBoot(this, state);
         return ACTIVATION_STATIC_HOST_OPT_OUT;
       }
       if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
         const barrier = nearestBarrier(this, bypassAncestor);
         if (barrier) {
-          if (state) {
-            seedState(this, state, false);
-            this['$bp'] = true;
-          }
+          primeBoot(this, state, 1);
           registerBarrier(this, barrier);
           return ACTIVATION_ANCESTOR_BARRIER;
         }
@@ -1268,10 +1243,7 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
         const mode = this['$lm'] ?? resolveAotLazyHydrationMode(this, spec);
         if (mode) {
           this['$lm'] = mode;
-          if (state) {
-            seedState(this, state, false);
-            this['$bp'] = true;
-          }
+          primeBoot(this, state, 1);
           observeStreamedLazyHydration(this, state, mode);
           return ACTIVATION_ACTIVATED;
         }
@@ -1303,12 +1275,11 @@ function resolveWildcards(host: AotElement): readonly string[] | null {
   return (host['$wc'] = list ?? null);
 }
 
-function writeTplState(host: AotElement, key: string, value: unknown): boolean {
+function writeTplState(host: AotElement, key: string, value: unknown): void {
   const ts = host.$ts ?? (host.$ts = Object.create(null) as Record<string, unknown>);
   const changed = !Object.hasOwn(ts, key) || !Object.is(ts[key], value);
   ts[key] = value;
-  if (host.$pr?.delete(key) || changed || host.$deferredSSR) { host[REQUEST_UPDATE](key); return true; }
-  return false;
+  if (host.$pr?.delete(key) || changed || host.$deferredSSR) host[REQUEST_UPDATE](key);
 }
 
 function setHostKey(host: AotElement, key: string, value: unknown, own?: boolean): boolean {
@@ -1316,8 +1287,7 @@ function setHostKey(host: AotElement, key: string, value: unknown, own?: boolean
   const isObs = host['$on']().has(key);
   if (isObs && key in host) return (rec[key] = value, true);
   if (isObs || own) { rec[isObs ? `_${key}` : key] = value; host[REQUEST_UPDATE](key); return true; }
-  const spec = host['$s'] ?? aotRegistry.get(host.localName);
-  const tr = spec?.tr;
+  const tr = specOf(host)?.tr;
   if (tr?.includes(key) && !hasAuthoredMember(host, key)) {
     if (Object.hasOwn(host, key)) delete rec[key];
     writeTplState(host, key, value);
@@ -1332,45 +1302,59 @@ function recheckDeferredBarrier(host: AotElement): void {
   if (barrier) {
     registerBarrier(host, barrier);
   } else {
-    const sp = host['$s'] ?? aotRegistry.get(host.localName);
+    const sp = specOf(host);
     if (sp) mountHost(host, sp, true, false);
   }
 }
 
 function captureDescendant(host: AotElement, state: Record<string, unknown>, explicit = false): void {
-  const spec = host['$s'] ?? aotRegistry.get(host.localName);
-  const ds = spec?.ds;
+  const ds = specOf(host)?.ds;
   if (!ds) return;
   const keys = ds === 1 ? Object.keys(state) : ds;
   const skip = explicit ? undefined : host['$dw'];
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
-    if (!Object.hasOwn(state, key)) continue;
-    if (skip?.has(key)) continue;
+    if (!Object.hasOwn(state, key) || skip?.has(key)) continue;
     (host.$ds ??= {})[key] = state[key];
     if (explicit && host.$deferredSSR) (host['$dw'] ??= new Set()).add(key);
+  }
+}
+
+function primeBoot(host: AotElement, boot: Record<string, unknown> | undefined, force?: 1): void {
+  if (boot && (force || !host['$bp'])) {
+    seedState(host, boot, false);
+    host['$bp'] = true;
   }
 }
 
 function seedState(host: AotElement, state: Record<string, unknown> | undefined, fromParent = false): void {
   if (!state || typeof state !== 'object') return;
   const obs = host['$on'](), spec = host['$s'], tr = spec?.tr, deferred = host['$dr'];
+  const rec = host as unknown as Record<string, unknown>;
+  let idx: number;
   for (const key of Object.keys(state)) {
     if (deferred?.has(key)) continue;
     const val = state[key];
     if (obs.has(key)) {
-      if (fromParent || host['$sas'](key)) (host as unknown as Record<string, unknown>)[`_${key}`] = val;
-    } else if (tr?.includes(key) && !hasAuthoredMember(host, key)) {
-      if (Object.hasOwn(host, key)) delete (host as unknown as Record<string, unknown>)[key];
-      const attr = spec && specAttributes(spec)?.[tr.indexOf(key)];
-      if (fromParent || !attr || !host.hasAttribute(attr)) {
-        const ts = host.$ts ?? (host.$ts = Object.create(null) as Record<string, unknown>);
-        ts[key] = val;
-        if (fromParent) host.$pr?.delete(key);
-        else if (val && typeof val === 'object') (host.$pr ??= new Set()).add(key);
+      if (fromParent || host['$sas'](key)) rec[`_${key}`] = val;
+    } else if (tr && (idx = tr.indexOf(key)) >= 0) {
+      const attr = specAttributes(spec!)?.[idx];
+      const ok = fromParent || !attr || !host.hasAttribute(attr);
+      if (!hasAuthoredMember(host, key)) {
+        if (Object.hasOwn(host, key)) delete rec[key];
+        if (ok) {
+          (host.$ts ??= Object.create(null) as Record<string, unknown>)[key] = val;
+          if (fromParent) host.$pr?.delete(key);
+          else if (val && typeof val === 'object') (host.$pr ??= new Set()).add(key);
+        }
+      } else if (fromParent) {
+        rec[key] = val;
+      } else if (ok) {
+        const d = Object.getOwnPropertyDescriptor(host, key);
+        if (d?.writable && typeof d.value !== 'function') rec[key] = val;
       }
     } else if (fromParent) {
-      (host as unknown as Record<string, unknown>)[key] = val;
+      rec[key] = val;
     }
   }
   if (!fromParent) captureDescendant(host, state);
@@ -1452,36 +1436,24 @@ function mountHost(
 
     const isStreamedHost = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
       && !!host.hasAttribute?.(STREAMED_HOST_ATTR);
-    const allowGlobalSSR = !isStreamedHost && host['$su']();
+    const ssrBoot = isSSR
+      ? (boundaryState ?? (!isStreamedHost && host['$su']() ? getSSRState<Record<string, unknown>>() : undefined))
+      : (boundaryState ?? activeBootstrapState);
     if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) && isSSR && !reconnecting) {
       if (!forceSSR) {
         const barrier = nearestBarrier(host);
         if (barrier) {
-          host.$deferredSSR = true;
-          host['$ready'] = true;
-          if (!host['$bp']) {
-            const boot = boundaryState ?? (allowGlobalSSR ? getSSRState<Record<string, unknown>>() : undefined);
-            if (boot) {
-              seedState(host, boot, false);
-              host['$bp'] = true;
-            }
-          }
+          host.$deferredSSR = host['$ready'] = true;
+          primeBoot(host, ssrBoot);
           return registerBarrier(host, barrier);
         }
       }
       if (!fromLazyWake && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 256))) {
         const lazyMode = resolveAotLazyHydrationMode(host, spec);
         if (lazyMode) {
-          host.$deferredSSR = true;
-          host['$ready'] = true;
+          host.$deferredSSR = host['$ready'] = true;
           host['$lm'] = lazyMode;
-          if (!host['$bp']) {
-            const boot = boundaryState ?? (allowGlobalSSR ? getSSRState<Record<string, unknown>>() : undefined);
-            if (boot) {
-              seedState(host, boot, false);
-              host['$bp'] = true;
-            }
-          }
+          primeBoot(host, ssrBoot);
           observeLazyHydration(
             host as unknown as Parameters<typeof observeLazyHydration>[0],
             lazyMode,
@@ -1511,10 +1483,7 @@ function mountHost(
     let staging: DocumentFragment | Element | null = null;
     try {
       if (!reconnecting) {
-        if (!primed) {
-          const boot = boundaryState ?? (isSSR ? (allowGlobalSSR ? getSSRState<Record<string, unknown>>() : undefined) : activeBootstrapState);
-          if (boot) seedState(host, boot, false);
-        }
+        if (!primed && ssrBoot) seedState(host, ssrBoot, false);
         host['$dw'] = undefined;
         if (pending?.s) seedState(host, pending.s, true);
         if (pending?.d) isSSR ? (liveDelta = pending.d) : seedState(host, pending.d, true);
@@ -1575,7 +1544,7 @@ function mountHost(
             `[WebUI] <${host.localName}> was compiled as SSR-only so its client HTML was elided. Pass --keep-client-templates if you instantiate <${host.localName}> imperatively on the client.`,
           );
         }
-        rootView = _vw(root, void 0, void 0, 0, 0, 0, noopPatch);
+        rootView = _vw(root, void 0, void 0, 0, 0, 0, noop);
       }
       host['$r'] = rootView;
 
@@ -1847,17 +1816,25 @@ export interface RuntimeOptions {
   trustedTypes?: () => void;
 }
 
+const MISSING_META_REASON =
+  typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+    ? 'template metadata is unavailable'
+    : 'blocked';
+
 /**
  * Start the thin AOT WebUI client runtime.
  *
  * Installs selected capabilities, loads SSR bootstrap state from `#webui-data`
- * (without parsing JSON `TemplateMeta`), and activates all deferred component
- * definitions in one hydration batch.
+ * (without parsing JSON `TemplateMeta`), activates ready `entry` component
+ * definitions synchronously (emitting `webui:entry-hydrated`), and when
+ * `aotRoutes` is supplied, activates newly loaded route components together in
+ * a single Phase 2 batch before firing `webui:hydration-complete`.
  */
 let routeWait = 0;
 
-function activateAotRuntime(): void {
-  if (aotRuntimeReady || routeWait) return;
+function activateAotRuntime(phase2?: 1): void {
+  const phase1 = !aotRuntimeReady;
+  if (!phase1 && !phase2) return;
   if (
     (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
     && isStreamingHydrationMode()
@@ -1873,12 +1850,14 @@ function activateAotRuntime(): void {
     }
     return;
   }
-  loadBootstrapData();
-  if (typeof window < 'u' && window.addEventListener) {
-    window.addEventListener(HYDRATION_COMPLETE_EVENT, releaseSSRBootstrapState, { once: true });
+  if (phase1) {
+    loadBootstrapData();
+    if (typeof window < 'u' && window.addEventListener) {
+      window.addEventListener(HYDRATION_COMPLETE_EVENT, releaseSSRBootstrapState, { once: true });
+    }
   }
-  const staticHosts = pendingStaticHosts;
-  pendingStaticHosts = undefined;
+  const staticHosts = routeWait ? undefined : pendingStaticHosts;
+  if (!routeWait) pendingStaticHosts = undefined;
 
   // Validate compiled stylesheet requirements (including per-resource strategy bits)
   // before activating any definitions so a missing/mismatched `{ styles }` installer
@@ -1914,44 +1893,44 @@ function activateAotRuntime(): void {
     bindAotStaticHostBridge({
       Base: AotElement,
       define: defineAotConstructor,
-      mount: (h, sp, f, r) => mountHost(h as AotElement, sp, f, r),
+      mount: mountHost as (h: HTMLElement, sp: AotComponentSpec, f: boolean, r: boolean) => void,
       prime: (h, sp) => {
         const el = h as AotElement;
         el['$s'] = sp;
         if (!sp.sd || el.shadowRoot) installStyles(el, sp, false, el.shadowRoot ?? el, true);
-        const boot = !el['$bp'] && (wbag()?.state ?? deferredStaticBoot);
-        if (boot) { seedState(el, boot, false); el['$bp'] = true; }
+        primeBoot(el, wbag()?.state ?? deferredStaticBoot);
       },
       attrRoot: specRootForAttribute,
-      hasPending: (tag) => pendingDefinitions.has(tag),
+      hasPending: hasPendingDefinition,
       setHook: (fn) => { staticHostHook = fn; },
     });
   }
 
-  let started = false;
   try {
-    started = runHydrationBatch(() => {
-      if (aotRuntimeReady) return false;
-      setAotRuntimeReady(true);
+    runHydrationBatch(() => {
+      if (phase1) setAotRuntimeReady(true);
       for (const [tag] of pendingDefinitions) {
         const spec = aotRegistry.get(tag);
         if (spec) completeDefinition(tag, spec);
       }
-      for (const tag of waitingSpecHosts.keys()) {
+      for (const [tag, set] of waitingSpecHosts) {
         const spec = aotRegistry.get(tag);
         if (spec) flushWaitingHosts(tag, spec);
+        else if (!routeWait) for (const h of set) if (!h.$deferredSSR) blockRenderWork(h, MISSING_META_REASON);
       }
-      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
+      if (!routeWait && (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))) {
         wbag()?.__sh?.();
       }
-      return true;
+      if (phase1) {
+        flush();
+        emitEntryHydrated();
+      }
     });
-  } finally {
-    if (staticHosts) {
-      if (started) setTimeout(() => { try { staticHosts(); } finally { deferredStaticBoot = undefined; } }, 0);
-      else deferredStaticBoot = undefined;
-    }
+  } catch (error) {
+    deferredStaticBoot = undefined;
+    throw error;
   }
+  if (staticHosts) setTimeout(() => { try { staticHosts(); } finally { deferredStaticBoot = undefined; } }, 0);
 }
 
 function invokeCallbacks(cb?: (() => void) | readonly (() => void)[]): void {
@@ -2004,16 +1983,16 @@ export function startRuntime(o?: RuntimeOptions): void {
   o?.renderCompletion?.();
   if (o?.staticHosts) pendingStaticHosts = o.staticHosts;
   installHydrationLifecycle(flush);
-  const bag = o?.aotRoutes && takeLease();
+  const bag = o?.aotRoutes && takeLease(1);
   if (bag) {
     let t: ReturnType<typeof setTimeout> | 0;
     const done = (end?: 1): void => {
-      if (t) { clearTimeout(t); t = 0; routeWait--; activateAotRuntime(); }
+      if (t) { clearTimeout(t); t = 0; if (!--routeWait) activateAotRuntime(1); }
       if (end) releaseLease(bag);
     };
     t = setTimeout(done, 3_000);
     routeWait++;
-    void Promise.resolve(o.aotRoutes!(location.pathname)).finally(() => done(1));
+    void new Promise((r) => r(o.aotRoutes!(location.pathname))).finally(() => done(1));
   }
   invokeCallbacks(o?.client);
   activateAotRuntime();

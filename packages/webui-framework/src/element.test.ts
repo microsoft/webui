@@ -771,23 +771,36 @@ describe('downstream Step 3 regressions', () => {
     }
   });
 
-  test('startRuntime defers activation until initial aotRoutes resolves so entry and route hydrate in one batch', async () => {
-    // Hydrating entry shell components before aotRoutes settles paints intermediate frames
-    // before webui:hydration-complete listeners (e.g., layout binders) run.
+  test('startRuntime runs two-phase activation: synchronous entry + webui:entry-hydrated, then atomic route batch + staticHosts + webui:hydration-complete', async () => {
     const mod = await import('./element.js');
     const domMod = await import('./element/dom.js');
     const regMod = await import('./element/registry.js');
+    const lifeMod = await import('./lifecycle.js');
     const prevReady = regMod.aotRuntimeReady;
     const events: string[] = [];
+    const marks: string[] = [];
     const defs = new Map<string, CustomElementConstructor>();
     const prevCe = (globalThis as { customElements?: unknown }).customElements;
     const prevWin = (globalThis as { window?: unknown }).window;
     const prevDoc = (globalThis as { document?: unknown }).document;
     const prevLoc = (globalThis as { location?: unknown }).location;
+    const prevPerf = (globalThis as { performance?: unknown }).performance;
+    const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = {
+      state: { hero: 'ssr' },
+    };
     regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
     Object.defineProperty(globalThis, 'location', {
       configurable: true,
       value: { pathname: '/search' },
+    });
+    Object.defineProperty(globalThis, 'performance', {
+      configurable: true,
+      value: {
+        mark: (name: string) => { marks.push(name); },
+        measure() {},
+        getEntriesByType: () => [],
+      },
     });
     Object.defineProperty(globalThis, 'customElements', {
       configurable: true,
@@ -802,10 +815,11 @@ describe('downstream Step 3 regressions', () => {
     Object.defineProperty(globalThis, 'window', {
       configurable: true,
       value: {
+        __webui: bag,
         location: { pathname: '/search' },
         addEventListener() {},
         removeEventListener() {},
-        dispatchEvent() { return true; },
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
       },
     });
     Object.defineProperty(globalThis, 'document', {
@@ -820,6 +834,8 @@ describe('downstream Step 3 regressions', () => {
         removeEventListener() {},
       },
     });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
     try {
       class AppShell extends mod.WebUIElement {}
       class SearchPage extends mod.WebUIElement {}
@@ -830,11 +846,12 @@ describe('downstream Step 3 regressions', () => {
         r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
         bs: [{ h: '' }],
       });
-      let resolveRoute!: () => void;
-      const routeGate = new Promise<void>((r) => { resolveRoute = r; });
       mod.startRuntime({
         client: () => {
           domMod._r1('ab-shell', mkSpec(), undefined, 'b1');
+        },
+        staticHosts: () => {
+          events.push('static-hosts');
         },
         aotRoutes: async () => {
           await routeGate;
@@ -842,21 +859,47 @@ describe('downstream Step 3 regressions', () => {
           return true;
         },
       });
-      // Entry shell must NOT define/hydrate while initial aotRoutes is still pending:
-      assert.deepEqual(events, [], `entry shell hydrated before aotRoutes settled: ${JSON.stringify(events)}`);
+      // Phase 1: entry shell defines synchronously and emits webui:entry-hydrated + mark
+      // while route components, staticHosts, SSR lease, and webui:hydration-complete stay open.
+      assert.deepEqual(events, ['define:ab-shell', 'event:webui:entry-hydrated']);
+      assert.ok(marks.includes('webui:hydrate:entry'), `expected webui:hydrate:entry mark (got: ${JSON.stringify(marks)})`);
+      assert.equal(bag._sl, 1, 'SSR state lease must remain held while initial aotRoutes is pending');
+
+      // Phase 2: once aotRoutes resolves, route defines atomically, then hydration-complete fires,
+      // and staticHosts runs afterward on its deferred timer.
+      resolveRoute();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.deepEqual(events, [
+        'define:ab-shell',
+        'event:webui:entry-hydrated',
+        'define:ab-page',
+        'event:webui:hydration-complete',
+      ]);
+      assert.equal(bag._sl, undefined, 'SSR state lease must release after Phase 2 settles');
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, [
+        'define:ab-shell',
+        'event:webui:entry-hydrated',
+        'define:ab-page',
+        'event:webui:hydration-complete',
+        'static-hosts',
+      ]);
+    } finally {
       resolveRoute();
       await new Promise((r) => setTimeout(r, 0));
-      assert.deepEqual(events, ['define:ab-shell', 'define:ab-page']);
-    } finally {
       regMod.aotRegistry.delete('ab-shell');
       regMod.aotRegistry.delete('ab-page');
       regMod.pendingDefinitions.delete('ab-shell');
       regMod.pendingDefinitions.delete('ab-page');
       regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
       Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
       Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
       Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
       Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+      Object.defineProperty(globalThis, 'performance', { configurable: true, value: prevPerf });
     }
   });
 
@@ -996,6 +1039,10 @@ describe('downstream Step 3 regressions', () => {
         removeEventListener() {},
       },
     });
+    let resolveList!: () => void;
+    let resolveDetail!: () => void;
+    const listGate = new Promise<void>((r) => { resolveList = r; });
+    const detailGate = new Promise<void>((r) => { resolveDetail = r; });
     try {
       class SbShell extends mod.WebUIElement {}
       SbShell.define('sb-shell');
@@ -1004,10 +1051,6 @@ describe('downstream Step 3 regressions', () => {
         r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
         bs: [{ h: '' }],
       });
-      let resolveList!: () => void;
-      let resolveDetail!: () => void;
-      const listGate = new Promise<void>((r) => { resolveList = r; });
-      const detailGate = new Promise<void>((r) => { resolveDetail = r; });
 
       const composed = mod.withRouteLoaders(
         async () => {
@@ -1054,13 +1097,15 @@ describe('downstream Step 3 regressions', () => {
         ['sb-broken', 'sb-detail', 'sb-list'],
         `only active DOM/chain routeLoaders must start (got: ${JSON.stringify(loaded)})`,
       );
+      // Phase 1 hydrated entry shell immediately, while BOTH route components stay parked
+      // until all matching routeLoaders settle (no piecemeal Phase 2 hydration).
       assert.deepEqual(
         events,
-        ['aotRoutes:done'],
-        `shell must NOT hydrate ahead of in-flight routeLoaders (got: ${JSON.stringify(events)})`,
+        ['aotRoutes:done', 'define:sb-shell'],
+        `route components must NOT define piecemeal while sibling routeLoaders are in flight (got: ${JSON.stringify(events)})`,
       );
 
-      // Once both route loaders settle (and despite sb-broken rejecting), all 3 hydrate in one batch:
+      // Once both route loaders settle (and despite sb-broken rejecting), route components hydrate together:
       resolveList();
       resolveDetail();
       await new Promise((r) => setTimeout(r, 0));
@@ -1071,6 +1116,9 @@ describe('downstream Step 3 regressions', () => {
       assert.equal(await composed('/items/43'), true);
       assert.equal(loaded.length, prevCount, 'post-startup calls must skip initial loader scan');
     } finally {
+      resolveList();
+      resolveDetail();
+      await new Promise((r) => setTimeout(r, 0));
       for (const tag of ['sb-shell', 'sb-list', 'sb-detail']) {
         regMod.aotRegistry.delete(tag);
         regMod.pendingDefinitions.delete(tag);
@@ -1132,6 +1180,8 @@ describe('downstream Step 3 regressions', () => {
         removeEventListener() {},
       },
     });
+    let resolveStalled!: () => void;
+    const stalledGate = new Promise<void>((r) => { resolveStalled = r; });
     try {
       class SlowShell extends mod.WebUIElement {}
       class SlowPage extends mod.WebUIElement {}
@@ -1142,22 +1192,24 @@ describe('downstream Step 3 regressions', () => {
         r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
         bs: [{ h: '' }],
       });
-      let resolveStalled!: () => void;
-      const stalledGate = new Promise<void>((r) => { resolveStalled = r; });
 
       mod.startRuntime({
         client: () => domMod._r1('dl-shell', mkSpec(), undefined, 'b1'),
+        staticHosts: () => { events.push('static-hosts'); },
         aotRoutes: async () => {
           await stalledGate;
           domMod._r1('dl-page', mkSpec(), undefined, 'b1');
           return true;
         },
       });
-      assert.deepEqual(events, [], 'shell waits briefly for fast route load');
-
-      // Advance past the 3s deadline: shell activates while SSR state lease stays held for late route:
-      t.mock.timers.tick(3_000);
+      // Phase 1 activates shell synchronously; staticHosts and route definitions wait on routeWait:
       assert.deepEqual(events, ['define:dl-shell']);
+      assert.equal(bag._sl, 1, 'SSR state lease must remain held while route is pending');
+
+      // Advance past the 3s deadline: Phase 2 unlocks routeWait and runs staticHosts,
+      // while SSR state lease stays held for late route arrival:
+      t.mock.timers.tick(3_000);
+      assert.deepEqual(events, ['define:dl-shell', 'static-hosts']);
       assert.equal(bag._sl, 1, 'SSR state lease must remain held until late route resolves');
 
       // Late route finally resolves: defines cleanly and releases the lease once:
@@ -1165,9 +1217,12 @@ describe('downstream Step 3 regressions', () => {
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
-      assert.deepEqual(events, ['define:dl-shell', 'define:dl-page']);
+      assert.deepEqual(events, ['define:dl-shell', 'static-hosts', 'define:dl-page']);
       assert.equal(bag._sl, undefined, 'lease must be cleanly released when late route settles');
     } finally {
+      resolveStalled();
+      t.mock.timers.tick(3_000);
+      await Promise.resolve();
       regMod.aotRegistry.delete('dl-shell');
       regMod.aotRegistry.delete('dl-page');
       regMod.pendingDefinitions.delete('dl-shell');
@@ -1177,6 +1232,332 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
       Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
       Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('route host connecting while routeWait > 0 parks without blockRenderWork until Phase 2 settles', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const rcMod = await import('./render-completion-entry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const defs = new Map<string, CustomElementConstructor>();
+    const mounted: string[] = [];
+    regMod.setAotRuntimeReady(false);
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/park' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (tag: string) => defs.get(tag),
+        define: (tag: string, c: CustomElementConstructor) => { defs.set(tag, c); },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: { state: {} },
+        location: { pathname: '/park' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      const noop = () => {};
+      const mkSpec = (tag: string) => ({
+        r: {
+          h: { h: '' },
+          m: () => ({ c: null, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never),
+          y: (_h: unknown, rt: unknown) => {
+            mounted.push(tag);
+            return { c: rt, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never;
+          },
+          p: noop,
+        },
+        bs: [{ h: '' }],
+      });
+      mod.startRuntime({
+        client: () => domMod._r1('pk-shell', mkSpec('pk-shell'), undefined, 'b1'),
+        renderCompletion: rcMod.renderCompletion,
+        aotRoutes: async () => {
+          await routeGate;
+          domMod._r1('pk-route', mkSpec('pk-route'), undefined, 'b1');
+          return true;
+        },
+      });
+      // Connect a route host while routeWait > 0 and its spec has not arrived yet:
+      const fakeHost = Object.create(mod.WebUIElement.prototype) as InstanceType<typeof mod.WebUIElement>;
+      Object.assign(fakeHost, {
+        localName: 'pk-route',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        hasAttribute: () => false,
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+        contains: () => false,
+      });
+      fakeHost.connectedCallback();
+      assert.equal(mounted.length, 0, 'host must stay parked while route spec is pending');
+
+      // Also connect a host whose spec will STILL be missing after Phase 2:
+      const missingHost = Object.create(mod.WebUIElement.prototype) as InstanceType<typeof mod.WebUIElement>;
+      Object.assign(missingHost, {
+        localName: 'pk-missing',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        hasAttribute: () => false,
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+        contains: () => false,
+      });
+      missingHost.connectedCallback();
+
+      // Phase 2 resolves: pk-route mounts cleanly without having been blocked; pk-missing is blocked once routeWait === 0.
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(mounted, ['pk-route']);
+      await assert.rejects(() => missingHost.$whenRendered(), /template metadata is unavailable|has not mounted/);
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('pk-shell');
+      regMod.aotRegistry.delete('pk-route');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('startRuntime keeps streaming SSR readyState === loading gate before Phase 1 and webui:entry-hydrated', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const smMod = await import('./streaming-mode.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const defs = new Map<string, CustomElementConstructor>();
+    const events: string[] = [];
+    const docListeners = new Map<string, (() => void)[]>();
+    let readyState = 'loading';
+    regMod.setAotRuntimeReady(false);
+    smMod.resetStreamingModeForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/stream' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (tag: string) => defs.get(tag),
+        define: (tag: string, c: CustomElementConstructor) => {
+          events.push(`define:${tag}`);
+          defs.set(tag, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: {},
+        location: { pathname: '/stream' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        get readyState() { return readyState; },
+        head: null,
+        getElementById: () => null,
+        querySelector: (sel: string) => (sel.includes('webui-streaming') ? ({} as Element) : null),
+        querySelectorAll: () => [],
+        addEventListener: (type: string, fn: () => void) => {
+          const list = docListeners.get(type) ?? [];
+          list.push(fn);
+          docListeners.set(type, list);
+        },
+        removeEventListener() {},
+      },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      class StreamShell extends mod.WebUIElement {}
+      class StreamPage extends mod.WebUIElement {}
+      StreamShell.define('st-shell');
+      StreamPage.define('st-page');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      mod.startRuntime({
+        client: () => domMod._r1('st-shell', mkSpec(), undefined, 'b1'),
+        aotRoutes: async () => {
+          await routeGate;
+          domMod._r1('st-page', mkSpec(), undefined, 'b1');
+          return true;
+        },
+      });
+      // Streaming SSR while document is still loading: neither Phase 1 nor entry-hydrated runs yet.
+      assert.deepEqual(events, []);
+      assert.equal(mod.isAotRuntimeReady(), false);
+
+      // DOMContentLoaded fires while aotRoutes is still pending -> Phase 1 runs, Phase 2 waits.
+      readyState = 'interactive';
+      for (const fn of docListeners.get('DOMContentLoaded') ?? []) fn();
+      assert.deepEqual(events, ['define:st-shell', 'event:webui:entry-hydrated']);
+
+      // Now aotRoutes settles -> Phase 2 hydrates st-page.
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['define:st-shell', 'event:webui:entry-hydrated', 'define:st-page']);
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('st-shell');
+      regMod.aotRegistry.delete('st-page');
+      regMod.pendingDefinitions.delete('st-shell');
+      regMod.pendingDefinitions.delete('st-page');
+      regMod.setAotRuntimeReady(prevReady);
+      smMod.resetStreamingModeForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('SSR seedState seeds writable template-bound plain own fields while preserving getters, functions, and attributes', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    let setterCalled = 0;
+    const patched: Record<string, unknown> = {};
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: {
+          state: {
+            showNavPane: false,
+            extra: 'from-ssr',
+            onClick: 'not-a-fn',
+            forced: 'from-ssr',
+            unrelated: 'ignored',
+          },
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      const noop = () => {};
+      const spec = {
+        tr: ['showNavPane', 'extra', 'onClick', 'forced'],
+        dk: ['showNavPane'],
+        r: {
+          h: { h: '' },
+          m: () => ({ c: null, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never),
+          y: (_h: unknown, rt: unknown) => ({
+            c: rt,
+            e: [],
+            t: [],
+            cd: [],
+            rp: [],
+            cl: [],
+            ev: [],
+            up: (host: Record<string, unknown>, _v: unknown, _s: unknown, key?: string) => {
+              if (key) patched[key] = host[key];
+            },
+          } as never),
+          p: noop,
+        },
+        bs: [{ h: '' }],
+      };
+      domMod._r1('seed-plain-host', spec, undefined, 'b1');
+      class SeedPlainHost extends mod.WebUIElement {
+        showNavPane = true;
+        onClick = () => 'ok';
+        forced = 'default';
+        unrelated = 'local';
+        get extra(): string { return 'getter'; }
+        set extra(_v: string) { setterCalled++; }
+      }
+      const host = Object.create(SeedPlainHost.prototype) as SeedPlainHost;
+      Object.assign(host, {
+        localName: 'seed-plain-host',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        showNavPane: true,
+        onClick: () => 'ok',
+        forced: 'default',
+        unrelated: 'local',
+        hasAttribute: (name: string) => name === 'forced',
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+      });
+      host.connectedCallback();
+      assert.equal(host.showNavPane, false, 'writable own data field in spec.tr must match SSR state');
+      assert.equal(setterCalled, 0, 'prototype setter must not be invoked by global SSR state');
+      assert.equal(typeof host.onClick, 'function', 'own function field must not be overwritten');
+      assert.equal(host.forced, 'default', 'attribute-backed field must not be overwritten by SSR state');
+      assert.equal(host.unrelated, 'local', 'field absent from spec.tr must not be overwritten');
+    } finally {
+      regMod.aotRegistry.delete('seed-plain-host');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
     }
   });
 });
