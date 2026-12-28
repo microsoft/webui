@@ -153,6 +153,16 @@ impl StreamingSession {
         protocol: Arc<Protocol>,
         options: SessionOptions,
     ) -> Result<Self> {
+        #[cfg(feature = "shards")]
+        let protocol = if let Some(view) = protocol.resolve_sharded_view_for_render(
+            &options.entry_id,
+            &options.request_path,
+            crate::shards::ShardPlanMode::Streaming,
+        )? {
+            Arc::clone(&view.working_protocol)
+        } else {
+            protocol
+        };
         let client_inventory_bits = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory.as_deref(),

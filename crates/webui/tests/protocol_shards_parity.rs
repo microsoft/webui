@@ -1,0 +1,342 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Byte-for-byte differential parity tests proving sharded `Protocol` matches
+//! monolithic `Protocol` across full SSR, partial navigation, monolithic-Page-1
+//! -> sharded-SW-Page-2 inventory handoff, cross-shard `<if lazy>`, streaming
+//! DPU under concurrent eviction, and LRU reservation pinning.
+
+use std::fs;
+use std::sync::Arc;
+
+use serde_json::json;
+use tempfile::TempDir;
+use webui::{
+    build, BuildOptions, CssStrategy, DomStrategy, HandlerError, Plugin, Protocol,
+    ProtocolShardOptions, RenderOptions, ResponseWriter, SessionOptions, StreamingSession,
+    WebUIHandler,
+};
+use webui_handler::plugin::webui::WebUIHydrationPlugin;
+use webui_handler::shards::ShardPlanMode;
+
+struct StringWriter(String);
+
+impl ResponseWriter for StringWriter {
+    fn write(&mut self, content: &str) -> webui_handler::Result<()> {
+        self.0.push_str(content);
+        Ok(())
+    }
+
+    fn end(&mut self) -> webui_handler::Result<()> {
+        Ok(())
+    }
+}
+
+fn create_multi_workspace_fixture() -> TempDir {
+    let dir = TempDir::new().expect("tempdir");
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>App</title></head><body><route path="/" component="app-shell"><route path="/mail" component="mail-page" pending="app-skeleton"></route><route path="/calendar" component="calendar-page"></route><route path="/settings" component="settings-page"></route></route></body></html>"#,
+        ),
+        (
+            "app-shell.html",
+            r#"<template><header>Nav</header><if condition="showSettings" lazy><settings-page></settings-page></if><if condition="showOverlay" lazy><quick-overlay></quick-overlay></if><outlet></outlet></template>"#,
+        ),
+        ("app-shell.css", "app-shell { display: block; }"),
+        (
+            "app-skeleton.html",
+            "<template><div class=\"skel\">Loading...</div></template>",
+        ),
+        (
+            "mail-page.html",
+            r#"<template><shared-badge text="{{badge}}"></shared-badge><boundary name="inbox" defer><fallback><p>Loading mail...</p></fallback><p class="inbox">Mail {{inbox}}</p></boundary></template>"#,
+        ),
+        ("mail-page.css", ".inbox { color: navy; }"),
+        (
+            "calendar-page.html",
+            r#"<template><shared-badge text="{{badge}}"></shared-badge><p class="cal">Calendar {{events}}</p></template>"#,
+        ),
+        ("calendar-page.css", ".cal { color: teal; }"),
+        (
+            "settings-page.html",
+            r#"<template><p class="prefs">Settings {{theme}}</p></template>"#,
+        ),
+        ("settings-page.css", ".prefs { color: gray; }"),
+        (
+            "quick-overlay.html",
+            "<template><aside class=\"ov\">Quick Overlay {{note}}</aside></template>",
+        ),
+        ("quick-overlay.css", ".ov { position: fixed; }"),
+        (
+            "shared-badge.html",
+            "<template><span class=\"badge\">{{text}}</span></template>",
+        ),
+        ("shared-badge.css", ".badge { font-weight: bold; }"),
+    ];
+    for (name, content) in files {
+        fs::write(dir.path().join(name), content).expect("write fixture");
+    }
+    dir
+}
+
+fn render_doc(
+    handler: &WebUIHandler,
+    protocol: &Protocol,
+    state: &serde_json::Value,
+    path: &str,
+) -> Result<String, HandlerError> {
+    let mut out = StringWriter(String::new());
+    handler.render(
+        protocol,
+        state,
+        &RenderOptions::new("index.html", path),
+        &mut out,
+    )?;
+    Ok(out.0)
+}
+
+fn extract_webui_data_json(html: &str) -> serde_json::Value {
+    let id_pos = html.find("id=\"webui-data\"").expect("webui-data id");
+    let start = html[id_pos..].find('>').expect("script open close") + id_pos + 1;
+    let end = html[start..].find("</script>").expect("script close") + start;
+    serde_json::from_str(&html[start..end]).expect("parse webui-data json")
+}
+
+#[test]
+fn full_ssr_partial_nav_hybrid_handoff_lazy_and_streaming_match_monolith_byte_for_byte() {
+    let app = create_multi_workspace_fixture();
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        protocol_shards: Some(ProtocolShardOptions {
+            offline_routes: vec![
+                "/mail".to_string(),
+                "/calendar".to_string(),
+                "/settings".to_string(),
+            ],
+            ..ProtocolShardOptions::default()
+        }),
+        ..BuildOptions::default()
+    })
+    .expect("build fixture");
+
+    let shards_out = built.protocol_shards.as_ref().expect("shards output");
+    let shard_bytes_by_id = |id: u32| -> &[u8] {
+        &shards_out
+            .shards
+            .iter()
+            .find(|s| s.id == id)
+            .expect("shard artifact")
+            .bytes
+    };
+
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(WebUIHydrationPlugin::new())
+    }));
+    let mono = Arc::new(Protocol::from_protobuf(&built.protocol_bytes).expect("monolithic"));
+    let sharded = Arc::new(Protocol::from_shell_protobuf(&shards_out.shell.bytes).expect("shell"));
+    assert!(sharded.is_sharded());
+    assert_eq!(sharded.build_id(), mono.build_id());
+
+    let state = json!({
+        "badge": "3",
+        "inbox": "Welcome",
+        "events": "Standup",
+        "theme": "dark",
+        "note": "Pinned",
+        "showSettings": false,
+        "showOverlay": false
+    });
+    let state_json = serde_json::to_string(&state).expect("json");
+
+    // 1. Missing shard fails explicitly before rendering (never silent partial output).
+    let missing_err =
+        render_doc(&handler, &sharded, &state, "/mail").expect_err("must fail unloaded");
+    assert!(
+        matches!(missing_err, HandlerError::MissingShard(ref e) if e.shard_id > 0),
+        "expected MissingShard, got: {missing_err:?}"
+    );
+
+    // 2. Prepare `/mail` in one call, load ONLY its required shards (`common` + `mail`),
+    //    leaving `calendar`, `settings`, and `overlays` completely unloaded!
+    let mut mail_route = sharded
+        .prepare_shard_route("index.html", "/mail", ShardPlanMode::Buffered)
+        .expect("prepare /mail");
+    assert!(!mail_route.is_ready());
+    assert!(!mail_route.missing_shard_ids().is_empty());
+    for &id in mail_route.missing_shard_ids() {
+        sharded
+            .load_shard(id, shard_bytes_by_id(id))
+            .expect("load mail dep");
+    }
+    assert!(mail_route.refresh().expect("refresh /mail"));
+    assert!(mail_route.is_ready());
+
+    // Byte-for-byte identical full document SSR on `/mail`!
+    let mono_mail_html = render_doc(&handler, &mono, &state, "/mail").expect("mono /mail");
+    let mut sharded_mail_out = StringWriter(String::new());
+    mail_route
+        .render_with(
+            &handler,
+            &state,
+            &RenderOptions::new("index.html", "/mail"),
+            &mut sharded_mail_out,
+        )
+        .expect("sharded /mail");
+    assert_eq!(sharded_mail_out.0, mono_mail_html);
+    drop(mail_route);
+
+    // 3. Hybrid Server-SSR Page 1 (monolithic) -> Sharded SW Page 2 (`renderPartial`) handoff!
+    //    Extract `styleInventory` stamped into Page 1 `#webui-data` by the monolithic server.
+    let page1_meta = extract_webui_data_json(&mono_mail_html);
+    let page1_build_id = page1_meta["buildId"].as_str().expect("buildId");
+    let page1_style_inv = page1_meta["styleInventory"].as_str().unwrap_or("");
+    assert_eq!(page1_build_id, sharded.build_id());
+    let qualified_style_inv = format!("{page1_build_id}:{page1_style_inv}");
+
+    // Navigate to `/calendar`: load ONLY `calendar` (reusing `common`).
+    let mut cal_route = sharded
+        .prepare_shard_route("index.html", "/calendar", ShardPlanMode::Buffered)
+        .expect("prepare /calendar");
+    for &id in cal_route.missing_shard_ids() {
+        sharded
+            .load_shard(id, shard_bytes_by_id(id))
+            .expect("load calendar");
+    }
+    assert!(cal_route.refresh().expect("refresh /calendar"));
+
+    // Cold inventory (`""`) AND warm Page-1 server inventory (`qualified_style_inv`)
+    // MUST match monolithic `render_partial_json` byte-for-byte!
+    for inv in ["", qualified_style_inv.as_str()] {
+        let mono_partial = mono
+            .render_partial_json(&state_json, "index.html", "/calendar", inv)
+            .expect("mono partial");
+        let sharded_partial = cal_route
+            .render_partial_json(&state_json, inv)
+            .expect("sharded partial");
+        assert_eq!(
+            sharded_partial, mono_partial,
+            "partial mismatch for inv={inv}"
+        );
+    }
+    drop(cal_route);
+
+    // 4. Cross-shard `<if lazy>` (`showOverlay: true`):
+    //    Fails explicitly with `MissingShard` naming `overlays` when unloaded, then matches
+    //    monolithic byte-for-byte once `overlays` is loaded!
+    let mut overlay_state = state.clone();
+    overlay_state["showOverlay"] = json!(true);
+    let overlay_err = render_doc(&handler, &sharded, &overlay_state, "/mail")
+        .expect_err("active unloaded lazy overlay must fail with MissingShard");
+    let overlay_shard_id = match overlay_err {
+        HandlerError::MissingShard(e) => {
+            assert_eq!(e.shard_name, "overlays");
+            e.shard_id
+        }
+        other => panic!("expected MissingShard for overlays, got {other:?}"),
+    };
+    sharded
+        .load_shard(overlay_shard_id, shard_bytes_by_id(overlay_shard_id))
+        .expect("load overlays");
+    // Ensure overlays shard is present for direct render: prepare/load via Streaming mode
+    // or render_doc directly (Buffered route plan does not include inactive lazy overlays,
+    // so verify Streaming mode preflights overlays and matches monolith byte-for-byte!).
+    let mut stream_route = sharded
+        .prepare_shard_route("index.html", "/mail", ShardPlanMode::Streaming)
+        .expect("prepare streaming /mail");
+    for &id in stream_route.missing_shard_ids() {
+        sharded
+            .load_shard(id, shard_bytes_by_id(id))
+            .expect("load streaming dep");
+    }
+    assert!(stream_route.refresh().expect("refresh streaming"));
+    let mono_overlay_html =
+        render_doc(&handler, &mono, &overlay_state, "/mail").expect("mono overlay");
+    let mut sharded_overlay_out = StringWriter(String::new());
+    stream_route
+        .render_with(
+            &handler,
+            &overlay_state,
+            &RenderOptions::new("index.html", "/mail"),
+            &mut sharded_overlay_out,
+        )
+        .expect("sharded overlay");
+    assert_eq!(sharded_overlay_out.0, mono_overlay_html);
+
+    // 5. Progressive StreamingSession (DPU out-of-order deferral) + mid-stream `evict_shard`:
+    let mail_shard_id = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "mail")
+        .expect("mail shard")
+        .id;
+    let mut mono_stream = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&mono),
+        SessionOptions::new("index.html", "/mail"),
+    )
+    .expect("mono stream");
+    let mut sharded_stream = stream_route
+        .stream_response(
+            Arc::clone(&handler),
+            SessionOptions::new("index.html", "/mail"),
+        )
+        .expect("sharded stream");
+    drop(stream_route);
+
+    let m1 = mono_stream.start(&state).expect("mono start");
+    let s1 = sharded_stream.start(&state).expect("sharded start");
+    assert_eq!(s1.bytes, m1.bytes);
+    let m_bid = m1.boundary.as_ref().expect("mono boundary").instance_id;
+    let s_bid = s1.boundary.as_ref().expect("sharded boundary").instance_id;
+    assert_eq!(s_bid, m_bid);
+
+    // Evict `mail` shard MID-STREAM! Active `sharded_stream` holds its pinned immutable view!
+    assert!(sharded.evict_shard(mail_shard_id));
+
+    // Defer boundary (DPU `<fallback>` + tail `</body>`), then resume out-of-order.
+    let m2 = mono_stream.advance().expect("mono defer");
+    let s2 = sharded_stream.advance().expect("sharded defer");
+    assert_eq!(s2.bytes, m2.bytes);
+
+    let m3 = mono_stream
+        .resume(m_bid, &state, webui::BoundaryMode::Final)
+        .expect("mono resume");
+    let s3 = sharded_stream
+        .resume(s_bid, &state, webui::BoundaryMode::Final)
+        .expect("sharded resume");
+    assert_eq!(s3.bytes, m3.bytes);
+
+    let m4 = mono_stream.advance().expect("mono finish");
+    let s4 = sharded_stream.advance().expect("sharded finish");
+    assert_eq!(s4.bytes, m4.bytes);
+    assert!(m4.done && s4.done);
+
+    // 6. LRU residency cap + reservation pinning:
+    sharded.set_max_loaded_shards(Some(1));
+    let settings_shard_id = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "settings")
+        .expect("settings shard")
+        .id;
+    sharded
+        .load_shard(settings_shard_id, shard_bytes_by_id(settings_shard_id))
+        .expect("load settings");
+    let pinned_settings = sharded
+        .prepare_shard_route("index.html", "/settings", ShardPlanMode::Buffered)
+        .expect("pin settings");
+    assert!(pinned_settings.is_ready());
+    // Loading `mail` while `settings` is pinned must NOT evict pinned `settings`.
+    sharded
+        .load_shard(mail_shard_id, shard_bytes_by_id(mail_shard_id))
+        .expect("load mail while settings pinned");
+    assert!(sharded.loaded_shards().contains(&settings_shard_id));
+    drop(pinned_settings);
+    // Once unpinned, enforcing cap evicts the oldest unreserved shard cleanly.
+    sharded.set_max_loaded_shards(Some(1));
+    assert_eq!(sharded.loaded_shards().len(), 1);
+}

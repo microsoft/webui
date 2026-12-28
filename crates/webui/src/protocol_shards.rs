@@ -1,0 +1,1423 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+//! Deterministic build-time route-group sharding for finalized [`WebUIProtocol`]
+//! artifacts.
+//!
+//! Emits a versioned [`ProtocolShell`] (`shell.<64-hex>.bin`), independently
+//! loadable [`ProtocolShard`] binaries (`shard.<name>.<64-hex>.bin`), and a
+//! bootstrap JSON manifest (`shards.json`) alongside the unchanged monolithic
+//! `protocol.bin`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use webui_handler::shards::{
+    extract_global_shell_facts, plan_route_shards, ShardDirectory, ShardPlanMode,
+};
+use webui_protocol::shards::{
+    encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, sha256_hex,
+    sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+};
+use webui_protocol::{
+    web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
+    ShardEdgeKind, ShardFragmentBody, ShardFragmentInfo, ShardRouteRecord, WebUIFragmentRoute,
+    WebUIProtocol,
+};
+
+use crate::WebUIError;
+
+/// Default output-relative subdirectory for emitted shard artifacts.
+pub const DEFAULT_PROTOCOL_SHARDS_DIR: &str = "protocol-shards";
+
+/// Strategy for placing fragments shared by two or more non-shell route groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProtocolShardSharedStrategy {
+    /// Place multi-group shared fragments into a single `common` shard so
+    /// unrelated route groups (that do not reference them) pay 0 bytes.
+    #[default]
+    #[serde(rename = "common")]
+    CommonShard,
+    /// Promote any fragment used by two or more route groups into the shell.
+    Shell,
+}
+
+/// Explicit route-group assignment rule for [`ProtocolShardOptions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProtocolShardGroup {
+    /// Unique lowercase ASCII slug (`[a-z0-9-]`; `shell`, `common`, `overlays` reserved).
+    pub name: String,
+    /// Route path prefixes matched by longest segment boundary (e.g. `["/mail"]`).
+    pub prefixes: Vec<String>,
+    /// Optional explicit `<if lazy>` fragment IDs assigned to this group.
+    #[serde(default)]
+    pub lazy_regions: Vec<String>,
+}
+
+/// Opt-in configuration for emitting route-split protocol shards alongside
+/// monolithic `protocol.bin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProtocolShardOptions {
+    /// Explicit route-group rules. When empty, auto-partitions by the first
+    /// unambiguous literal path segment below the root layout.
+    #[serde(default)]
+    pub route_groups: Vec<ProtocolShardGroup>,
+    /// Placement strategy for components shared across multiple route groups.
+    #[serde(default)]
+    pub shared_strategy: ProtocolShardSharedStrategy,
+    /// Split non-route shell `<if lazy>` overlays into an on-demand `overlays`
+    /// shard when they do not uniquely target a single route group (default: `true`).
+    #[serde(default = "default_true")]
+    pub split_lazy_overlays: bool,
+    /// Exact URL paths precompiled via the Rust route matcher into
+    /// `shards.json`'s `offlineRoutes` disk-precache recipes.
+    #[serde(default)]
+    pub offline_routes: Vec<String>,
+    /// Output-relative POSIX directory for emitted shard files (default: `"protocol-shards"`).
+    #[serde(default = "default_out_dir")]
+    pub out_dir: String,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn default_out_dir() -> String {
+    DEFAULT_PROTOCOL_SHARDS_DIR.to_string()
+}
+
+impl Default for ProtocolShardOptions {
+    fn default() -> Self {
+        Self {
+            route_groups: Vec::new(),
+            shared_strategy: ProtocolShardSharedStrategy::CommonShard,
+            split_lazy_overlays: true,
+            offline_routes: Vec::new(),
+            out_dir: default_out_dir(),
+        }
+    }
+}
+
+/// One emitted binary protocol artifact (shell or monolithic metadata).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolArtifact {
+    /// Basename inside [`ProtocolShardsOutput::out_dir`] (e.g. `"shell.<64-hex>.bin"`).
+    pub file_name: String,
+    /// Output-root-relative POSIX path (e.g. `"protocol-shards/shell.<64-hex>.bin"`).
+    pub href: String,
+    /// Full `"sha256:<64-hex>"` digest of [`Self::bytes`].
+    pub content_hash: String,
+    /// Byte length of [`Self::bytes`].
+    pub byte_length: usize,
+    /// Complete binary payload including magic prefix.
+    pub bytes: Vec<u8>,
+}
+
+/// One independently loadable protocol shard artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolShardArtifact {
+    /// Dense 1-based shard ID (`0` is shell).
+    pub id: u32,
+    /// Stable shard slug (e.g. `"common"`, `"mail"`, `"overlays"`).
+    pub name: String,
+    /// Basename inside [`ProtocolShardsOutput::out_dir`].
+    pub file_name: String,
+    /// Output-root-relative POSIX path.
+    pub href: String,
+    /// Full `"sha256:<64-hex>"` digest of [`Self::bytes`].
+    pub content_hash: String,
+    /// Byte length of [`Self::bytes`].
+    pub byte_length: usize,
+    /// Prerequisite shard IDs in topological order (excluding shell `0`).
+    pub depends_on: Vec<u32>,
+    /// Number of fragment records owned by this shard.
+    pub record_count: u32,
+    /// Complete binary payload including magic prefix.
+    pub bytes: Vec<u8>,
+}
+
+/// Precomputed build-time offline precache recipe for one exact route path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineRouteRecipe {
+    /// Exact authored path requested in [`ProtocolShardOptions::offline_routes`].
+    pub path: String,
+    /// Required non-shell shard IDs in topological dependency order.
+    pub shard_ids: Vec<u32>,
+}
+
+/// Byte-level shell and shard breakdown report for budget verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolShardsReport {
+    /// Finalized monolithic `protocol.bin` byte length.
+    pub monolithic_bytes: usize,
+    /// Emitted `shell.<64-hex>.bin` byte length.
+    pub shell_bytes: usize,
+    /// Serialized byte length of `ProtocolShell.catalog` (global metadata).
+    pub shell_catalog_bytes: usize,
+    /// Serialized byte length of `ProtocolShell.directory` + `routes` + `boundaries`.
+    pub shell_directory_bytes: usize,
+    /// Serialized byte length of `ProtocolShell.shell_bodies`.
+    pub shell_bodies_bytes: usize,
+    /// Sum of emitted non-shell shard binary lengths.
+    pub total_shard_bytes: usize,
+    /// Per-shard binary byte lengths keyed by shard name.
+    pub shard_sizes: BTreeMap<String, usize>,
+}
+
+/// Complete output produced when [`crate::BuildOptions::protocol_shards`] is enabled.
+#[derive(Debug, Clone)]
+pub struct ProtocolShardsOutput {
+    /// Validated output-root-relative POSIX subdirectory (e.g. `"protocol-shards"`).
+    pub out_dir: String,
+    /// Emitted global shell envelope.
+    pub shell: ProtocolArtifact,
+    /// Emitted non-shell shards ordered by dense `id` (`1..=N`).
+    pub shards: Vec<ProtocolShardArtifact>,
+    /// Precomputed offline route recipes for disk-only SW precaching.
+    pub offline_routes: Vec<OfflineRouteRecipe>,
+    /// Deterministic JSON content for `<out_dir>/shards.json`.
+    pub manifest_json: String,
+    /// Byte-level shell/shard size breakdown.
+    pub report: ProtocolShardsReport,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestJson<'a> {
+    schema: &'static str,
+    build_id: &'a str,
+    entry: &'a str,
+    shell: ManifestArtifactJson<'a>,
+    shards: Vec<ManifestShardJson<'a>>,
+    offline_routes: &'a [OfflineRouteRecipe],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestArtifactJson<'a> {
+    href: &'a str,
+    content_hash: &'a str,
+    byte_length: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestShardJson<'a> {
+    id: u32,
+    name: &'a str,
+    href: &'a str,
+    content_hash: &'a str,
+    byte_length: usize,
+    depends_on: &'a [u32],
+    record_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Bucket {
+    Shell,
+    Common,
+    Group(String),
+    Overlays,
+}
+
+impl Bucket {
+    fn shard_name(&self) -> &str {
+        match self {
+            Self::Shell => "shell",
+            Self::Common => "common",
+            Self::Group(name) => name.as_str(),
+            Self::Overlays => "overlays",
+        }
+    }
+}
+
+/// Partition a finalized monolithic [`WebUIProtocol`] into a validated
+/// [`ProtocolShell`], content-addressed [`ProtocolShard`]s, and `shards.json`.
+///
+/// Must be called strictly **after** projection, leaf dematerialization,
+/// hydration-read finalization, asset-base assignment, and `assign_build_id()`.
+pub fn partition_protocol(
+    protocol: &WebUIProtocol,
+    entry_id: &str,
+    monolithic_bytes: usize,
+    options: &ProtocolShardOptions,
+) -> Result<ProtocolShardsOutput, WebUIError> {
+    let out_dir = normalize_and_validate_options(protocol, entry_id, options)?;
+    let facts = extract_global_shell_facts(protocol);
+    let slot_count = facts.sorted_ids.len();
+
+    let mut slot_by_id: HashMap<&str, u32> = HashMap::with_capacity(slot_count);
+    for (idx, id) in facts.sorted_ids.iter().enumerate() {
+        let slot = u32::try_from(idx).map_err(|_| {
+            WebUIError::InvalidBuildOptions("protocol fragment count exceeds u32".to_string())
+        })?;
+        slot_by_id.insert(id.as_str(), slot);
+    }
+    let entry_slot = *slot_by_id.get(entry_id).ok_or_else(|| {
+        WebUIError::InvalidBuildOptions(format!(
+            "protocol entry `{entry_id}` is missing from finalized protocol"
+        ))
+    })?;
+
+    let (slot_edges, routes, eager_adj, lazy_edges) =
+        extract_graph(protocol, &facts.sorted_ids, &slot_by_id)?;
+
+    let assignment = compute_ownership(
+        protocol,
+        entry_slot,
+        &facts.sorted_ids,
+        &slot_by_id,
+        &routes,
+        &eager_adj,
+        &lazy_edges,
+        options,
+    )?;
+
+    let (bucket_to_id, ordered_buckets) = assign_shard_ids(&assignment.owners);
+    let shard_count = ordered_buckets.len();
+
+    let mut owner_shard_id = vec![0u32; slot_count];
+    for (slot, bucket) in assignment.owners.iter().enumerate() {
+        owner_shard_id[slot] = *bucket_to_id.get(bucket).unwrap_or(&0);
+    }
+
+    // Compute per-shard dense local slots (ordered by ascending global_slot).
+    let mut next_local = vec![0u32; shard_count + 1];
+    let mut local_slot = vec![0u32; slot_count];
+    for (slot, &owner) in owner_shard_id.iter().enumerate() {
+        let idx = owner as usize;
+        local_slot[slot] = next_local[idx];
+        next_local[idx] = next_local[idx].saturating_add(1);
+    }
+
+    // Compute topological `depends_on` for each non-shell shard from eager edges.
+    let depends_on_map = compute_shard_dependencies(shard_count, &owner_shard_id, &eager_adj);
+
+    // Serialize each non-shell shard deterministically and compute full SHA-256 digests.
+    let mut shard_artifacts = Vec::with_capacity(shard_count);
+    let mut descriptors = Vec::with_capacity(shard_count);
+    let mut shard_sizes = BTreeMap::new();
+    let mut total_shard_bytes = 0usize;
+
+    for (idx, bucket) in ordered_buckets.iter().enumerate() {
+        let shard_id = u32::try_from(idx + 1)
+            .map_err(|_| WebUIError::InvalidBuildOptions("shard count exceeds u32".to_string()))?;
+        let name = bucket.shard_name().to_string();
+        let depends_on = depends_on_map[shard_id as usize].clone();
+
+        let mut bodies = Vec::new();
+        for (slot, &owner) in owner_shard_id.iter().enumerate() {
+            if owner == shard_id {
+                let id = &facts.sorted_ids[slot];
+                let body = protocol.fragments.get(id).cloned().ok_or_else(|| {
+                    WebUIError::InvalidBuildOptions(format!("missing body for fragment `{id}`"))
+                })?;
+                bodies.push(ShardFragmentBody {
+                    global_slot: u32::try_from(slot).unwrap_or(u32::MAX),
+                    body: Some(body),
+                });
+            }
+        }
+        let record_count = u32::try_from(bodies.len()).unwrap_or(u32::MAX);
+        let shard_msg = ProtocolShard {
+            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+            build_id: protocol.build_id.clone(),
+            shard_id,
+            name: name.clone(),
+            depends_on: depends_on.clone(),
+            bodies,
+        };
+        let bytes = encode_protocol_shard_deterministic(&shard_msg)?;
+        let digest_hex = sha256_hex(&bytes);
+        let content_hash = sha256_prefixed(&bytes);
+        let byte_length = bytes.len();
+        let file_name = format!("shard.{name}.{digest_hex}.bin");
+        let href = format!("{out_dir}/{file_name}");
+
+        descriptors.push(ProtocolShardDescriptor {
+            shard_id,
+            name: name.clone(),
+            href: href.clone(),
+            content_hash: content_hash.clone(),
+            byte_length: u32::try_from(byte_length).map_err(|_| {
+                WebUIError::InvalidBuildOptions(format!("shard `{name}` exceeds 4 GiB"))
+            })?,
+            depends_on: depends_on.clone(),
+            record_count,
+        });
+        total_shard_bytes = total_shard_bytes.saturating_add(byte_length);
+        shard_sizes.insert(name.clone(), byte_length);
+        shard_artifacts.push(ProtocolShardArtifact {
+            id: shard_id,
+            name,
+            file_name,
+            href,
+            content_hash,
+            byte_length,
+            depends_on,
+            record_count,
+            bytes,
+        });
+    }
+
+    // Build global directory and shell-owned bodies (shard 0).
+    let mut directory = Vec::with_capacity(slot_count);
+    let mut shell_bodies = Vec::new();
+    for (slot, id) in facts.sorted_ids.iter().enumerate() {
+        let frag_list = protocol
+            .fragments
+            .get(id)
+            .ok_or_else(|| WebUIError::InvalidBuildOptions(format!("missing fragment `{id}`")))?;
+        directory.push(ShardFragmentInfo {
+            fragment_id: id.clone(),
+            owner_shard: owner_shard_id[slot],
+            local_slot: local_slot[slot],
+            edge_words: slot_edges[slot].clone(),
+            flags: facts.slot_flags[slot],
+            fragment_count: u32::try_from(frag_list.fragments.len()).unwrap_or(u32::MAX),
+        });
+        if owner_shard_id[slot] == 0 {
+            shell_bodies.push(ShardFragmentBody {
+                global_slot: u32::try_from(slot).unwrap_or(u32::MAX),
+                body: Some(frag_list.clone()),
+            });
+        }
+    }
+
+    // Clone catalog with empty `fragments`, preserving exact monolithic `build_id`.
+    let mut catalog = protocol.clone();
+    catalog.fragments.clear();
+    let shell_catalog_bytes = catalog.to_protobuf_deterministic()?.len();
+
+    let shell_msg = ProtocolShell {
+        schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+        catalog: Some(catalog),
+        entry_id: entry_id.to_string(),
+        directory,
+        shell_bodies,
+        shards: descriptors,
+        boundaries: facts.boundaries,
+        has_virtual_repeats: facts.has_virtual_repeats,
+        misplaced_streaming_root_openings: facts.misplaced_streaming_root_openings,
+        routes,
+    };
+
+    // Measure shell sub-section sizes for the shell-metadata budget report.
+    let shell_bodies_bytes: usize = shell_msg
+        .shell_bodies
+        .iter()
+        .map(|b| webui_protocol::ProtobufMessage::encode_to_vec(b).len())
+        .sum();
+    let shell_bytes_vec = encode_protocol_shell_deterministic(&shell_msg)?;
+    let shell_bytes_len = shell_bytes_vec.len();
+    let shell_directory_bytes = shell_bytes_len
+        .saturating_sub(shell_catalog_bytes)
+        .saturating_sub(shell_bodies_bytes);
+
+    let shell_digest_hex = sha256_hex(&shell_bytes_vec);
+    let shell_content_hash = sha256_prefixed(&shell_bytes_vec);
+    let shell_file_name = format!("shell.{shell_digest_hex}.bin");
+    let shell_href = format!("{out_dir}/{shell_file_name}");
+
+    // Precompute exact offline route recipes using the real Rust route matcher.
+    let offline_routes = if options.offline_routes.is_empty() {
+        Vec::new()
+    } else {
+        let dir = ShardDirectory::from_shell(&shell_msg);
+        options
+            .offline_routes
+            .iter()
+            .map(|path| {
+                let plan = plan_route_shards(&dir, entry_slot, path, ShardPlanMode::Streaming);
+                OfflineRouteRecipe {
+                    path: path.clone(),
+                    shard_ids: plan.required_shards.to_vec(),
+                }
+            })
+            .collect()
+    };
+
+    let manifest = ManifestJson {
+        schema: "webui.protocol-shards/v1",
+        build_id: &protocol.build_id,
+        entry: entry_id,
+        shell: ManifestArtifactJson {
+            href: &shell_href,
+            content_hash: &shell_content_hash,
+            byte_length: shell_bytes_len,
+        },
+        shards: shard_artifacts
+            .iter()
+            .map(|s| ManifestShardJson {
+                id: s.id,
+                name: &s.name,
+                href: &s.href,
+                content_hash: &s.content_hash,
+                byte_length: s.byte_length,
+                depends_on: &s.depends_on,
+                record_count: s.record_count,
+            })
+            .collect(),
+        offline_routes: &offline_routes,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|err| {
+        WebUIError::InvalidBuildOptions(format!("failed to serialize shards.json: {err}"))
+    })?;
+
+    let report = ProtocolShardsReport {
+        monolithic_bytes,
+        shell_bytes: shell_bytes_len,
+        shell_catalog_bytes,
+        shell_directory_bytes,
+        shell_bodies_bytes,
+        total_shard_bytes,
+        shard_sizes,
+    };
+
+    Ok(ProtocolShardsOutput {
+        out_dir,
+        shell: ProtocolArtifact {
+            file_name: shell_file_name,
+            href: shell_href,
+            content_hash: shell_content_hash,
+            byte_length: shell_bytes_len,
+            bytes: shell_bytes_vec,
+        },
+        shards: shard_artifacts,
+        offline_routes,
+        manifest_json,
+        report,
+    })
+}
+
+/// Write immutable content-addressed shard and shell binaries to `out_dir`
+/// first, then atomically replace `shards.json`.
+///
+/// Existing immutable binaries are preserved untouched if already present so
+/// active deployments overlapping a rollout never lose older shards.
+pub fn write_protocol_shards(
+    out_dir: &Path,
+    output: &ProtocolShardsOutput,
+) -> Result<(), WebUIError> {
+    let dir = out_dir.join(&output.out_dir);
+    fs::create_dir_all(&dir).map_err(|source| WebUIError::Io {
+        context: format!("Failed to create {}", dir.display()),
+        source,
+    })?;
+
+    // 1. Write immutable shard binaries first.
+    for shard in &output.shards {
+        write_immutable_binary(&dir.join(&shard.file_name), &shard.bytes)?;
+    }
+    // 2. Write immutable shell binary (referencing the already-written shards).
+    write_immutable_binary(&dir.join(&output.shell.file_name), &output.shell.bytes)?;
+    // 3. Atomically write mutable bootstrap manifest `shards.json` last.
+    let manifest_path = dir.join("shards.json");
+    let tmp_path = dir.join(format!("shards.json.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, output.manifest_json.as_bytes()).map_err(|source| WebUIError::Io {
+        context: format!("Failed to write {}", tmp_path.display()),
+        source,
+    })?;
+    fs::rename(&tmp_path, &manifest_path).map_err(|source| WebUIError::Io {
+        context: format!("Failed to atomically publish {}", manifest_path.display()),
+        source,
+    })?;
+    Ok(())
+}
+
+fn write_immutable_binary(path: &Path, bytes: &[u8]) -> Result<(), WebUIError> {
+    if fs::read(path).is_ok_and(|existing| existing == bytes) {
+        return Ok(());
+    }
+    fs::write(path, bytes).map_err(|source| WebUIError::Io {
+        context: format!("Failed to write {}", path.display()),
+        source,
+    })
+}
+
+fn normalize_and_validate_options(
+    protocol: &WebUIProtocol,
+    entry_id: &str,
+    options: &ProtocolShardOptions,
+) -> Result<String, WebUIError> {
+    if protocol.build_id.is_empty() {
+        return Err(WebUIError::InvalidBuildOptions(
+            "protocol sharding requires a finalized protocol with build_id".to_string(),
+        ));
+    }
+    if !protocol.fragments.contains_key(entry_id) {
+        return Err(WebUIError::InvalidBuildOptions(format!(
+            "entry fragment `{entry_id}` not found in protocol"
+        )));
+    }
+    let out_dir = options.out_dir.trim().trim_matches('/').to_string();
+    if out_dir.is_empty()
+        || out_dir.contains('\\')
+        || out_dir.contains('\0')
+        || out_dir
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(WebUIError::InvalidBuildOptions(format!(
+            "invalid protocol shard output directory `{}`",
+            options.out_dir
+        )));
+    }
+
+    let mut seen_names = HashSet::new();
+    let mut seen_prefixes: HashMap<String, &str> = HashMap::new();
+    let mut seen_lazy: HashMap<&str, &str> = HashMap::new();
+
+    for group in &options.route_groups {
+        validate_group_slug(&group.name)?;
+        if !seen_names.insert(group.name.as_str()) {
+            return Err(WebUIError::InvalidBuildOptions(format!(
+                "duplicate protocol shard group name `{}`",
+                group.name
+            )));
+        }
+        if group.prefixes.is_empty() {
+            return Err(WebUIError::InvalidBuildOptions(format!(
+                "protocol shard group `{}` must specify at least one route prefix",
+                group.name
+            )));
+        }
+        for prefix in &group.prefixes {
+            let norm = normalize_prefix(prefix)?;
+            if let Some(prev) = seen_prefixes.insert(norm.clone(), group.name.as_str()) {
+                if prev != group.name {
+                    return Err(WebUIError::InvalidBuildOptions(format!(
+                        "conflicting route prefix `{norm}` assigned to both `{prev}` and `{}`",
+                        group.name
+                    )));
+                }
+            }
+        }
+        for region in &group.lazy_regions {
+            if !protocol.fragments.contains_key(region) {
+                return Err(WebUIError::InvalidBuildOptions(format!(
+                    "protocol shard group `{}` references unknown lazy region `{region}`",
+                    group.name
+                )));
+            }
+            if let Some(prev) = seen_lazy.insert(region.as_str(), group.name.as_str()) {
+                if prev != group.name {
+                    return Err(WebUIError::InvalidBuildOptions(format!(
+                        "lazy region `{region}` assigned to both `{prev}` and `{}`",
+                        group.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(out_dir)
+}
+
+fn validate_group_slug(name: &str) -> Result<(), WebUIError> {
+    if name.is_empty()
+        || matches!(name, "shell" | "common" | "overlays")
+        || name.starts_with('-')
+        || name.ends_with('-')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(WebUIError::InvalidBuildOptions(format!(
+            "invalid protocol shard group name `{name}` (must be lowercase [a-z0-9-] and not reserved: shell, common, overlays)"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_prefix(prefix: &str) -> Result<String, WebUIError> {
+    let trimmed = prefix.trim();
+    if !trimmed.starts_with('/') {
+        return Err(WebUIError::InvalidBuildOptions(format!(
+            "protocol shard route prefix `{prefix}` must start with `/`"
+        )));
+    }
+    let clean = trimmed.trim_end_matches('/');
+    Ok(if clean.is_empty() {
+        "/".to_string()
+    } else {
+        clean.to_string()
+    })
+}
+
+type ExtractedGraph = (
+    Vec<Vec<u32>>,
+    Vec<ShardRouteRecord>,
+    Vec<Vec<u32>>,
+    Vec<(u32, u32)>,
+);
+
+fn extract_graph(
+    protocol: &WebUIProtocol,
+    sorted_ids: &[String],
+    slot_by_id: &HashMap<&str, u32>,
+) -> Result<ExtractedGraph, WebUIError> {
+    let count = sorted_ids.len();
+    let mut slot_edges = vec![Vec::new(); count];
+    let mut routes = Vec::new();
+    let mut eager_adj = vec![Vec::new(); count];
+    let mut lazy_edges = Vec::new();
+
+    for (slot_idx, id) in sorted_ids.iter().enumerate() {
+        let Some(list) = protocol.fragments.get(id.as_str()) else {
+            continue;
+        };
+        let slot_u32 = u32::try_from(slot_idx).unwrap_or(u32::MAX);
+        let edges = &mut slot_edges[slot_idx];
+        let eager = &mut eager_adj[slot_idx];
+
+        for (pos, frag) in list.fragments.iter().enumerate() {
+            let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
+            match frag.fragment.as_ref() {
+                Some(Fragment::Component(comp)) => {
+                    let target = require_slot(slot_by_id, &comp.fragment_id)?;
+                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Component as u32, target]);
+                    eager.push(target);
+                }
+                Some(Fragment::IfCond(ic)) => {
+                    let target = require_slot(slot_by_id, &ic.fragment_id)?;
+                    if ic.lazy {
+                        edges.extend_from_slice(&[pos_u32, ShardEdgeKind::LazyIf as u32, target]);
+                        lazy_edges.push((slot_u32, target));
+                    } else {
+                        edges.extend_from_slice(&[pos_u32, ShardEdgeKind::If as u32, target]);
+                        eager.push(target);
+                    }
+                }
+                Some(Fragment::ForLoop(fl)) => {
+                    let target = require_slot(slot_by_id, &fl.fragment_id)?;
+                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::For as u32, target]);
+                    eager.push(target);
+                }
+                Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
+                    let target = require_slot(slot_by_id, &attr.template)?;
+                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Attribute as u32, target]);
+                    eager.push(target);
+                }
+                Some(Fragment::Route(route)) => {
+                    let route_idx = u32::try_from(routes.len()).map_err(|_| {
+                        WebUIError::InvalidBuildOptions("route count exceeds u32".to_string())
+                    })?;
+                    routes.push(ShardRouteRecord {
+                        route: Some(route.clone()),
+                    });
+                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, route_idx]);
+                }
+                Some(Fragment::Outlet(_)) => {
+                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Outlet as u32, 0]);
+                }
+                Some(Fragment::Boundary(boundary)) if !boundary.fallback_fragment_id.is_empty() => {
+                    let target = require_slot(slot_by_id, &boundary.fallback_fragment_id)?;
+                    edges.extend_from_slice(&[
+                        pos_u32,
+                        ShardEdgeKind::BoundaryFallback as u32,
+                        target,
+                    ]);
+                    eager.push(target);
+                }
+                _ => {}
+            }
+        }
+        eager.sort_unstable();
+        eager.dedup();
+    }
+
+    Ok((slot_edges, routes, eager_adj, lazy_edges))
+}
+
+fn require_slot(slot_by_id: &HashMap<&str, u32>, id: &str) -> Result<u32, WebUIError> {
+    slot_by_id.get(id).copied().ok_or_else(|| {
+        WebUIError::InvalidBuildOptions(format!(
+            "missing fragment reference `{id}` during sharding"
+        ))
+    })
+}
+
+struct OwnershipAssignment {
+    owners: Vec<Bucket>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_ownership(
+    protocol: &WebUIProtocol,
+    entry_slot: u32,
+    sorted_ids: &[String],
+    slot_by_id: &HashMap<&str, u32>,
+    routes: &[ShardRouteRecord],
+    eager_adj: &[Vec<u32>],
+    lazy_edges: &[(u32, u32)],
+    options: &ProtocolShardOptions,
+) -> Result<OwnershipAssignment, WebUIError> {
+    let slot_count = sorted_ids.len();
+    let mut consumers: Vec<BTreeSet<Bucket>> = vec![BTreeSet::new(); slot_count];
+
+    // 1. Shell eager seeds: entry + root layout routes + all pending/error boundaries.
+    let mut shell_seeds = vec![entry_slot];
+    let mut route_seeds: Vec<(Bucket, u32)> = Vec::new();
+    collect_route_seeds(
+        routes,
+        slot_by_id,
+        options,
+        &mut shell_seeds,
+        &mut route_seeds,
+    )?;
+
+    propagate_eager_bucket(&Bucket::Shell, &shell_seeds, eager_adj, &mut consumers);
+    for (bucket, seed_slot) in &route_seeds {
+        propagate_eager_bucket(bucket, &[*seed_slot], eager_adj, &mut consumers);
+    }
+
+    // 2. Explicit lazy region map.
+    let mut explicit_lazy: HashMap<u32, Bucket> = HashMap::new();
+    for group in &options.route_groups {
+        for region in &group.lazy_regions {
+            if let Some(&slot) = slot_by_id.get(region.as_str()) {
+                explicit_lazy.insert(slot, Bucket::Group(group.name.clone()));
+            }
+        }
+    }
+
+    // 3. Assign `<if lazy>` targets iteratively to fixed point (handles nested lazy).
+    let lazy_ctx = LazyDecisionContext {
+        explicit_lazy: &explicit_lazy,
+        eager_adj,
+        options,
+    };
+    let mut assigned_lazy: HashMap<u32, Bucket> = HashMap::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(owner_slot, target_slot) in lazy_edges {
+            if assigned_lazy.contains_key(&target_slot) || consumers[owner_slot as usize].is_empty()
+            {
+                continue;
+            }
+            let target_bucket = lazy_ctx.decide(owner_slot, target_slot, &consumers);
+            assigned_lazy.insert(target_slot, target_bucket.clone());
+            propagate_eager_bucket(&target_bucket, &[target_slot], eager_adj, &mut consumers);
+            changed = true;
+        }
+    }
+
+    // Any remaining lazy edge whose owner was unreached gets resolved now.
+    for &(owner_slot, target_slot) in lazy_edges {
+        if let std::collections::hash_map::Entry::Vacant(entry) = assigned_lazy.entry(target_slot) {
+            let target_bucket = lazy_ctx.decide(owner_slot, target_slot, &consumers);
+            entry.insert(target_bucket.clone());
+            propagate_eager_bucket(&target_bucket, &[target_slot], eager_adj, &mut consumers);
+        }
+    }
+
+    // 4. Also fold `client_fragments` non-lazy dependencies for shell/pending boundaries.
+    for cf in protocol.client_fragments.values() {
+        if let Some(&owner_slot) = slot_by_id.get(cf.owner.as_str()) {
+            if consumers[owner_slot as usize].contains(&Bucket::Shell) {
+                let dep_slots: Vec<u32> = cf
+                    .dependencies
+                    .iter()
+                    .filter_map(|dep| slot_by_id.get(dep.as_str()).copied())
+                    .collect();
+                if !dep_slots.is_empty() && !assigned_lazy.contains_key(&owner_slot) {
+                    // Preserve lazy isolation: only propagate non-lazy shell deps.
+                    for dep in dep_slots {
+                        if !assigned_lazy.contains_key(&dep) && consumers[dep as usize].is_empty() {
+                            propagate_eager_bucket(
+                                &Bucket::Shell,
+                                &[dep],
+                                eager_adj,
+                                &mut consumers,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Collapse consumer sets into exactly one physical Bucket per global slot.
+    let mut owners = vec![Bucket::Shell; slot_count];
+    for (slot, set) in consumers.iter().enumerate() {
+        owners[slot] = collapse_consumers(set, options.shared_strategy);
+    }
+
+    // 6. Enforce topological DAG invariant:
+    //    - Shell (0) MUST NEVER eagerly reference a non-shell slot (promote target to Shell).
+    //    - A non-shell bucket MUST ONLY eagerly reference Shell, itself, or Common (promote
+    //      cross-group eager targets to Common, or Shell if CommonShard is disabled).
+    let mut fixed = false;
+    while !fixed {
+        fixed = true;
+        for (src, targets) in eager_adj.iter().enumerate() {
+            let src_bucket = owners[src].clone();
+            for &dst in targets {
+                let dst_idx = dst as usize;
+                let dst_bucket = &owners[dst_idx];
+                if src_bucket == *dst_bucket || *dst_bucket == Bucket::Shell {
+                    continue;
+                }
+                if src_bucket == Bucket::Shell {
+                    owners[dst_idx] = Bucket::Shell;
+                    fixed = false;
+                } else if *dst_bucket != Bucket::Common {
+                    // Cross-group eager dependency (or Common -> non-shell): promote to Common/Shell.
+                    let promoted = match (&src_bucket, options.shared_strategy) {
+                        (Bucket::Common, _) | (_, ProtocolShardSharedStrategy::Shell) => {
+                            Bucket::Shell
+                        }
+                        (_, ProtocolShardSharedStrategy::CommonShard) => Bucket::Common,
+                    };
+                    if owners[dst_idx] != promoted {
+                        owners[dst_idx] = promoted;
+                        fixed = false;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(OwnershipAssignment { owners })
+}
+
+struct LazyDecisionContext<'a> {
+    explicit_lazy: &'a HashMap<u32, Bucket>,
+    eager_adj: &'a [Vec<u32>],
+    options: &'a ProtocolShardOptions,
+}
+
+impl LazyDecisionContext<'_> {
+    fn decide(&self, owner_slot: u32, target_slot: u32, consumers: &[BTreeSet<Bucket>]) -> Bucket {
+        if let Some(bucket) = self.explicit_lazy.get(&target_slot) {
+            return bucket.clone();
+        }
+        // Check if the lazy target's eager closure already uniquely targets one route group
+        // (e.g. `mail-app::lazy:@3` rendering `mail-settings-page` owned by `settings`).
+        let mut reached_groups: BTreeSet<String> = BTreeSet::new();
+        let mut stack = vec![target_slot];
+        let mut visited = HashSet::new();
+        while let Some(slot) = stack.pop() {
+            if !visited.insert(slot) {
+                continue;
+            }
+            for b in &consumers[slot as usize] {
+                if let Bucket::Group(name) = b {
+                    reached_groups.insert(name.clone());
+                }
+            }
+            stack.extend_from_slice(&self.eager_adj[slot as usize]);
+        }
+        if reached_groups.len() == 1 {
+            if let Some(group_name) = reached_groups.into_iter().next() {
+                return Bucket::Group(group_name);
+            }
+        }
+        let owner_consumers = &consumers[owner_slot as usize];
+        if owner_consumers.contains(&Bucket::Shell) {
+            if self.options.split_lazy_overlays {
+                return Bucket::Overlays;
+            }
+            return Bucket::Shell;
+        }
+        if owner_consumers.len() == 1 {
+            if let Some(single) = owner_consumers.iter().next() {
+                return single.clone();
+            }
+        }
+        if self.options.split_lazy_overlays {
+            Bucket::Overlays
+        } else {
+            Bucket::Shell
+        }
+    }
+}
+
+fn collapse_consumers(
+    set: &BTreeSet<Bucket>,
+    shared_strategy: ProtocolShardSharedStrategy,
+) -> Bucket {
+    if set.is_empty() || set.contains(&Bucket::Shell) {
+        return Bucket::Shell;
+    }
+    if set.len() == 1 {
+        return set.iter().next().cloned().unwrap_or(Bucket::Shell);
+    }
+    match shared_strategy {
+        ProtocolShardSharedStrategy::CommonShard => Bucket::Common,
+        ProtocolShardSharedStrategy::Shell => Bucket::Shell,
+    }
+}
+
+fn propagate_eager_bucket(
+    bucket: &Bucket,
+    seeds: &[u32],
+    eager_adj: &[Vec<u32>],
+    consumers: &mut [BTreeSet<Bucket>],
+) {
+    let mut stack: Vec<u32> = seeds.to_vec();
+    while let Some(slot) = stack.pop() {
+        if consumers[slot as usize].insert(bucket.clone()) {
+            stack.extend_from_slice(&eager_adj[slot as usize]);
+        }
+    }
+}
+
+fn collect_route_seeds(
+    routes: &[ShardRouteRecord],
+    slot_by_id: &HashMap<&str, u32>,
+    options: &ProtocolShardOptions,
+    shell_seeds: &mut Vec<u32>,
+    route_seeds: &mut Vec<(Bucket, u32)>,
+) -> Result<(), WebUIError> {
+    struct RouteFrame<'a> {
+        route: &'a WebUIFragmentRoute,
+        parent_path: String,
+        parent_bucket: Option<Bucket>,
+    }
+
+    let mut stack: Vec<RouteFrame<'_>> = routes
+        .iter()
+        .filter_map(|rec| rec.route.as_ref())
+        .map(|route| RouteFrame {
+            route,
+            parent_path: String::new(),
+            parent_bucket: None,
+        })
+        .collect();
+
+    while let Some(frame) = stack.pop() {
+        let full_path = join_route_path(&frame.parent_path, &frame.route.path);
+        // Pin pending & error boundary components to shell unconditionally.
+        for boundary_tag in [&frame.route.pending_component, &frame.route.error_component] {
+            if !boundary_tag.is_empty() {
+                if let Some(&slot) = slot_by_id.get(boundary_tag.as_str()) {
+                    shell_seeds.push(slot);
+                }
+            }
+        }
+
+        let is_root_layout = full_path == "/" && !frame.route.children.is_empty();
+        let bucket = if is_root_layout {
+            Bucket::Shell
+        } else {
+            resolve_route_bucket(&full_path, frame.parent_bucket.as_ref(), options)?
+        };
+
+        for id in [
+            frame.route.fragment_id.as_str(),
+            frame.route.content_fragment_id.as_str(),
+        ] {
+            if !id.is_empty() {
+                if let Some(&slot) = slot_by_id.get(id) {
+                    if bucket == Bucket::Shell {
+                        shell_seeds.push(slot);
+                    } else {
+                        route_seeds.push((bucket.clone(), slot));
+                    }
+                }
+            }
+        }
+
+        let next_parent_bucket = if bucket == Bucket::Shell {
+            None
+        } else {
+            Some(bucket)
+        };
+        for child in &frame.route.children {
+            stack.push(RouteFrame {
+                route: child,
+                parent_path: full_path.clone(),
+                parent_bucket: next_parent_bucket.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn join_route_path(parent: &str, child: &str) -> String {
+    let trimmed = child.trim();
+    if trimmed.is_empty() {
+        return if parent.is_empty() {
+            "/".to_string()
+        } else {
+            parent.to_string()
+        };
+    }
+    if trimmed.starts_with('/') {
+        let clean = trimmed.trim_end_matches('/');
+        return if clean.is_empty() {
+            "/".to_string()
+        } else {
+            clean.to_string()
+        };
+    }
+    let rel = trimmed.trim_start_matches("./").trim_end_matches('/');
+    let base = parent.trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{rel}")
+    } else if rel.is_empty() {
+        base.to_string()
+    } else {
+        format!("{base}/{rel}")
+    }
+}
+
+fn resolve_route_bucket(
+    full_path: &str,
+    parent_bucket: Option<&Bucket>,
+    options: &ProtocolShardOptions,
+) -> Result<Bucket, WebUIError> {
+    if !options.route_groups.is_empty() {
+        let mut best: Option<(usize, &str)> = None;
+        for group in &options.route_groups {
+            for prefix in &group.prefixes {
+                let norm = normalize_prefix(prefix)?;
+                if path_matches_prefix(full_path, &norm) {
+                    let len = norm.len();
+                    if best.is_none_or(|(best_len, _)| len > best_len) {
+                        best = Some((len, group.name.as_str()));
+                    }
+                }
+            }
+        }
+        if let Some((_, name)) = best {
+            return Ok(Bucket::Group(name.to_string()));
+        }
+        return Ok(parent_bucket.cloned().unwrap_or(Bucket::Shell));
+    }
+
+    // Auto-partition by first unambiguous literal segment below root.
+    if let Some(first_seg) = full_path.split('/').find(|s| !s.is_empty()) {
+        if !first_seg.starts_with(':') && !first_seg.starts_with('*') {
+            if let Some(slug) = sanitize_auto_slug(first_seg) {
+                return Ok(Bucket::Group(slug));
+            }
+        }
+    }
+    Ok(parent_bucket.cloned().unwrap_or(Bucket::Shell))
+}
+
+fn path_matches_prefix(full_path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return full_path.starts_with('/');
+    }
+    full_path == prefix
+        || full_path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn sanitize_auto_slug(segment: &str) -> Option<String> {
+    let mut slug = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() {
+            slug.push(char::from(b.to_ascii_lowercase()));
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        return None;
+    }
+    if matches!(slug.as_str(), "shell" | "common" | "overlays") {
+        slug.insert_str(0, "route-");
+    }
+    Some(slug)
+}
+
+fn assign_shard_ids(owners: &[Bucket]) -> (HashMap<Bucket, u32>, Vec<Bucket>) {
+    let mut has_common = false;
+    let mut has_overlays = false;
+    let mut groups: BTreeSet<String> = BTreeSet::new();
+
+    for bucket in owners {
+        match bucket {
+            Bucket::Shell => {}
+            Bucket::Common => has_common = true,
+            Bucket::Overlays => has_overlays = true,
+            Bucket::Group(name) => {
+                groups.insert(name.clone());
+            }
+        }
+    }
+
+    let mut ordered = Vec::new();
+    if has_common {
+        ordered.push(Bucket::Common);
+    }
+    for name in groups {
+        ordered.push(Bucket::Group(name));
+    }
+    if has_overlays {
+        ordered.push(Bucket::Overlays);
+    }
+
+    let mut map = HashMap::with_capacity(ordered.len() + 1);
+    map.insert(Bucket::Shell, 0);
+    for (idx, bucket) in ordered.iter().enumerate() {
+        if let Ok(id) = u32::try_from(idx + 1) {
+            map.insert(bucket.clone(), id);
+        }
+    }
+    (map, ordered)
+}
+
+fn compute_shard_dependencies(
+    shard_count: usize,
+    owner_shard_id: &[u32],
+    eager_adj: &[Vec<u32>],
+) -> Vec<Vec<u32>> {
+    let mut deps: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); shard_count + 1];
+    for (src, targets) in eager_adj.iter().enumerate() {
+        let src_owner = owner_shard_id[src];
+        if src_owner == 0 {
+            continue;
+        }
+        for &dst in targets {
+            let dst_owner = owner_shard_id[dst as usize];
+            if dst_owner != 0 && dst_owner != src_owner {
+                deps[src_owner as usize].insert(dst_owner);
+            }
+        }
+    }
+    deps.into_iter().map(|s| s.into_iter().collect()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build, build_to_disk, BuildOptions, CssStrategy, DomStrategy, Plugin};
+    use tempfile::TempDir;
+    use webui_protocol::shards::{decode_protocol_shard, decode_protocol_shell};
+    use webui_protocol::FragmentList;
+
+    fn multi_route_app() -> TempDir {
+        let dir = TempDir::new().expect("tempdir");
+        let files = [
+            (
+                "index.html",
+                r#"<!DOCTYPE html><html><head><title>App</title></head><body><route path="/" component="app-shell"><route path="/mail" component="mail-page" pending="app-skeleton"></route><route path="/calendar" component="calendar-page"></route><route path="/settings" component="settings-page"></route></route></body></html>"#,
+            ),
+            (
+                "app-shell.html",
+                r#"<template><header>Nav</header><if condition="showSettings" lazy><settings-page></settings-page></if><if condition="showOverlay" lazy><quick-overlay></quick-overlay></if><outlet></outlet></template>"#,
+            ),
+            ("app-skeleton.html", "<template><div>Loading...</div></template>"),
+            (
+                "mail-page.html",
+                "<template><shared-badge text=\"{{badge}}\"></shared-badge><p>Mail {{inbox}}</p></template>",
+            ),
+            (
+                "calendar-page.html",
+                "<template><shared-badge text=\"{{badge}}\"></shared-badge><p>Calendar {{events}}</p></template>",
+            ),
+            (
+                "settings-page.html",
+                "<template><p>Settings {{theme}}</p></template>",
+            ),
+            (
+                "quick-overlay.html",
+                "<template><aside>Quick Overlay</aside></template>",
+            ),
+            (
+                "shared-badge.html",
+                "<template><span>{{text}}</span></template>",
+            ),
+            ("shared-badge.css", "shared-badge { color: red; }"),
+        ];
+        for (name, content) in files {
+            fs::write(dir.path().join(name), content).expect("write fixture");
+        }
+        dir
+    }
+
+    #[test]
+    fn partitions_multi_route_app_with_common_settings_lazy_and_overlays() {
+        let app = multi_route_app();
+        let result = build(BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            protocol_shards: Some(ProtocolShardOptions {
+                offline_routes: vec!["/mail".to_string(), "/settings".to_string()],
+                ..ProtocolShardOptions::default()
+            }),
+            ..BuildOptions::default()
+        })
+        .expect("build with protocol shards");
+
+        let shards = result.protocol_shards.as_ref().expect("shards output");
+        let names: Vec<&str> = shards.shards.iter().map(|s| s.name.as_str()).collect();
+        // `common` owns `shared-badge` (used by mail + calendar, NOT settings);
+        // `mail-app`'s lazy `<settings-page>` attaches to `settings` (not shell/overlays);
+        // `quick-overlay` goes into `overlays`.
+        assert!(names.contains(&"calendar"), "names={names:?}");
+        assert!(names.contains(&"mail"), "names={names:?}");
+        assert!(names.contains(&"settings"), "names={names:?}");
+        assert!(names.contains(&"overlays"), "names={names:?}");
+
+        // Shell decodes & validates strictly, preserving exact monolithic build_id.
+        let decoded_shell = decode_protocol_shell(&shards.shell.bytes).expect("decode shell");
+        let catalog = decoded_shell.catalog.as_ref().expect("catalog");
+        assert_eq!(catalog.build_id, result.protocol.build_id);
+        assert!(catalog.fragments.is_empty());
+
+        // Every shard decodes & passes SHA-256 + directory-edge validation.
+        let mut reassembled: HashMap<String, FragmentList> = HashMap::new();
+        for body in &decoded_shell.shell_bodies {
+            let id = &decoded_shell.directory[body.global_slot as usize].fragment_id;
+            reassembled.insert(id.clone(), body.body.clone().expect("shell body"));
+        }
+        for (idx, artifact) in shards.shards.iter().enumerate() {
+            let decoded_shard = decode_protocol_shard(
+                &artifact.bytes,
+                &catalog.build_id,
+                &decoded_shell.shards[idx],
+                &decoded_shell.directory,
+                &decoded_shell.routes,
+            )
+            .expect("decode shard");
+            for body in decoded_shard.bodies {
+                let id = &decoded_shell.directory[body.global_slot as usize].fragment_id;
+                reassembled.insert(id.clone(), body.body.expect("shard body"));
+            }
+        }
+        // Reassembled fragment map MUST equal the finalized monolith exactly!
+        assert_eq!(reassembled, result.protocol.fragments);
+
+        // Offline route recipes use the real Rust matcher: `/settings` does NOT pull `mail` or `calendar`.
+        let settings_recipe = shards
+            .offline_routes
+            .iter()
+            .find(|r| r.path == "/settings")
+            .expect("settings recipe");
+        let mail_id = shards
+            .shards
+            .iter()
+            .find(|s| s.name == "mail")
+            .expect("mail shard")
+            .id;
+        assert!(!settings_recipe.shard_ids.contains(&mail_id));
+
+        // Shell-owned `app-skeleton` (pending component) is in shell (owner 0).
+        let skel_info = decoded_shell
+            .directory
+            .iter()
+            .find(|d| d.fragment_id == "app-skeleton")
+            .expect("app-skeleton");
+        assert_eq!(skel_info.owner_shard, 0);
+
+        // Verify shell metadata breakdown report is populated.
+        assert!(shards.report.monolithic_bytes > 0);
+        assert!(shards.report.shell_bytes > 0);
+        assert!(shards.report.total_shard_bytes > 0);
+    }
+
+    #[test]
+    fn explicit_route_groups_shell_shared_and_build_to_disk_publish_shards_json() {
+        let app = multi_route_app();
+        let out = TempDir::new().expect("out dir");
+        build_to_disk(
+            BuildOptions {
+                app_dir: app.path().to_path_buf(),
+                css: CssStrategy::Link,
+                dom: DomStrategy::Light,
+                plugin: Some(Plugin::WebUI),
+                protocol_shards: Some(ProtocolShardOptions {
+                    route_groups: vec![
+                        ProtocolShardGroup {
+                            name: "comms".to_string(),
+                            prefixes: vec!["/mail".to_string(), "/calendar".to_string()],
+                            lazy_regions: Vec::new(),
+                        },
+                        ProtocolShardGroup {
+                            name: "prefs".to_string(),
+                            prefixes: vec!["/settings".to_string()],
+                            lazy_regions: Vec::new(),
+                        },
+                    ],
+                    shared_strategy: ProtocolShardSharedStrategy::Shell,
+                    split_lazy_overlays: true,
+                    offline_routes: vec!["/mail".to_string()],
+                    out_dir: "custom-shards".to_string(),
+                }),
+                ..BuildOptions::default()
+            },
+            out.path(),
+        )
+        .expect("build_to_disk");
+
+        assert!(out.path().join("protocol.bin").is_file());
+        let manifest_text =
+            fs::read_to_string(out.path().join("custom-shards").join("shards.json"))
+                .expect("read shards.json");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest_text).expect("parse shards.json");
+        assert_eq!(manifest["schema"], "webui.protocol-shards/v1");
+        let shell_href = manifest["shell"]["href"].as_str().expect("shell href");
+        assert!(out.path().join(shell_href).is_file());
+        let shard_names: Vec<&str> = manifest["shards"]
+            .as_array()
+            .expect("shards array")
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert!(shard_names.contains(&"comms"), "{shard_names:?}");
+        assert!(shard_names.contains(&"prefs"), "{shard_names:?}");
+        assert!(!shard_names.contains(&"common"));
+    }
+
+    #[test]
+    fn rejects_reserved_group_names_and_conflicting_prefixes() {
+        let app = multi_route_app();
+        let reserved = build(BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            plugin: Some(Plugin::WebUI),
+            protocol_shards: Some(ProtocolShardOptions {
+                route_groups: vec![ProtocolShardGroup {
+                    name: "common".to_string(),
+                    prefixes: vec!["/mail".to_string()],
+                    lazy_regions: Vec::new(),
+                }],
+                ..ProtocolShardOptions::default()
+            }),
+            ..BuildOptions::default()
+        });
+        assert!(reserved.is_err());
+
+        let conflict = build(BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            plugin: Some(Plugin::WebUI),
+            protocol_shards: Some(ProtocolShardOptions {
+                route_groups: vec![
+                    ProtocolShardGroup {
+                        name: "a".to_string(),
+                        prefixes: vec!["/mail".to_string()],
+                        lazy_regions: Vec::new(),
+                    },
+                    ProtocolShardGroup {
+                        name: "b".to_string(),
+                        prefixes: vec!["/mail/".to_string()],
+                        lazy_regions: Vec::new(),
+                    },
+                ],
+                ..ProtocolShardOptions::default()
+            }),
+            ..BuildOptions::default()
+        });
+        assert!(conflict.is_err());
+    }
+}

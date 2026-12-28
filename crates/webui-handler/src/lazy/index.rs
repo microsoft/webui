@@ -6,8 +6,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use webui_protocol::{web_ui_fragment::Fragment, FragmentList, WebUIProtocol, WebUiFragmentRoute};
 
-pub(super) const HAS_LAZY: u8 = 1;
-pub(super) const HAS_OUTLET: u8 = 2;
+pub(crate) const HAS_LAZY: u8 = 1;
+pub(crate) const HAS_OUTLET: u8 = 2;
 
 pub(crate) struct LazyIndex {
     pub(super) records: Box<[RecordPlan]>,
@@ -90,6 +90,32 @@ impl LazyIndex {
             })
             .collect();
         Some(Self { records })
+    }
+
+    /// Construct a [`LazyIndex`] from precomputed global `HAS_LAZY`/`HAS_OUTLET`
+    /// flags, compiling execution steps ONLY for resident fragment bodies.
+    #[cfg(feature = "shards")]
+    pub(crate) fn from_global_flags(
+        protocol: &WebUIProtocol,
+        ids: &[Arc<str>],
+        flags: &[u8],
+    ) -> Self {
+        let records = ids
+            .iter()
+            .zip(flags.iter().copied())
+            .map(|(id, flag)| {
+                let steps = protocol
+                    .fragments
+                    .get(id.as_ref())
+                    .filter(|_| flag != 0)
+                    .map_or_else(Vec::new, compile_steps);
+                RecordPlan {
+                    flags: flag,
+                    steps: steps.into_boxed_slice(),
+                }
+            })
+            .collect();
+        Self { records }
     }
 
     pub(crate) fn relevant(&self, slot: usize, has_route_children: bool) -> bool {

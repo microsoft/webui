@@ -177,6 +177,66 @@ export interface CssManifest {
   routeClosures: Record<string, string[]>;
 }
 
+/** Explicit route-group assignment for opt-in protocol sharding. */
+export interface ProtocolShardGroup {
+  /** Unique lowercase ASCII slug (`shell`, `common`, `overlays` reserved). */
+  name: string;
+  /** Route path prefixes assigned to this group (longest segment match). */
+  prefixes: readonly string[];
+  /** Optional explicit `<if lazy>` fragment IDs routed into this shard. */
+  lazyRegions?: readonly string[];
+}
+
+/** Opt-in configuration for emitting route-split protocol shards alongside `protocol.bin`. */
+export interface ProtocolShardOptions {
+  /** Explicit route groups. When omitted, auto-partitions top-level literal route segments. */
+  routeGroups?: readonly ProtocolShardGroup[];
+  /** Multi-group shared component strategy: `"common"` (default) or `"shell"`. */
+  sharedStrategy?: "common" | "shell";
+  /** Split non-route shell `<if lazy>` overlays into an `overlays` shard (default: `true`). */
+  splitLazyOverlays?: boolean;
+  /** Exact paths precompiled into `shards.json`'s `offlineRoutes` precache recipes. */
+  offlineRoutes?: readonly string[];
+  /** Output-relative POSIX directory (default: `"protocol-shards"`). */
+  outDir?: string;
+}
+
+/** One emitted binary protocol artifact (shell). */
+export interface ProtocolArtifact {
+  /** Output-root-relative POSIX path. */
+  href: string;
+  /** Full `"sha256:<64-hex>"` content digest of `bytes`. */
+  contentHash: string;
+  /** Exact byte length of `bytes`. */
+  byteLength: number;
+  /** Complete binary payload including magic prefix. */
+  bytes: Buffer;
+}
+
+/** One independently loadable route-split protocol shard binary. */
+export interface ProtocolShardArtifact extends ProtocolArtifact {
+  /** Dense 1-based shard ID (`0` is reserved for shell). */
+  id: number;
+  /** Stable shard slug (e.g. `"common"`, `"mail"`, `"overlays"`). */
+  name: string;
+  /** Prerequisite shard IDs in topological order (excluding shell `0`). */
+  dependsOn: readonly number[];
+  /** Number of fragment records owned by this shard. */
+  recordCount: number;
+}
+
+/** Route-split protocol shell, shard binaries, and `shards.json` bootstrap manifest. */
+export interface ProtocolShardsOutput {
+  /** Validated output-relative POSIX subdirectory. */
+  outDir: string;
+  /** Global shell envelope artifact. */
+  shell: ProtocolArtifact;
+  /** Independently loadable shard binaries ordered by `id`. */
+  shards: readonly ProtocolShardArtifact[];
+  /** Deterministic JSON content for `<outDir>/shards.json`. */
+  manifestJson: string;
+}
+
 /** Options for compiling a WebUI application. */
 export interface BuildOptions {
   /** Application folder containing templates. */
@@ -253,6 +313,12 @@ export interface BuildOptions {
    * ES modules (default: `"@microsoft/webui-framework/aot-runtime.js"`).
    */
   jsClientRuntimeSpecifier?: string;
+  /**
+   * Opt-in route-split protocol sharding (`shell.<hash>.bin`,
+   * `shard.<name>.<hash>.bin`, `shards.json`) emitted alongside monolithic
+   * `protocol.bin` from the exact same finalized protocol.
+   */
+  protocolShards?: boolean | ProtocolShardOptions;
 }
 
 /** Handler plugin semantics compiled into an AOT JavaScript ESM SSR module. */
@@ -436,16 +502,19 @@ export interface BuildResult {
   jsClientFiles?: Record<string, string>;
   /** Nonfatal plain-text compiler advisories. */
   warnings: string[];
+  /** Route-split protocol shell, shards, and `shards.json` when `protocolShards` was enabled. */
+  protocolShards?: ProtocolShardsOutput;
   /** Native build statistics. */
   stats: BuildStats;
 }
 
-/** Optional v1 projection proof and AOT JS SSR settings used to finalize retained templates. */
+/** Optional v1 projection proof, AOT JS SSR, and shard settings used to finalize retained templates. */
 export type FinishBuildOptions = Pick<
   BuildOptions,
   | "projectionManifests"
   | "projectionManifestObjects"
   | "emitJsSsr"
+  | "protocolShards"
 >;
 
 /** Single-use compilation retained while its generated modules are bundled. */
@@ -516,6 +585,7 @@ interface NativePreparedBuild {
     | "projectionManifests"
     | "projectionManifestObjects"
     | "emitJsSsr"
+    | "protocolShards"
   >): NativeBuildResult;
 }
 
@@ -574,12 +644,13 @@ function normalizeCssManifest(raw?: CssManifest | null): CssManifest {
 }
 
 function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
-  const { jsClientFiles, jsClientRoutesEntry, cssManifest, ...rest } = raw;
+  const { jsClientFiles, jsClientRoutesEntry, cssManifest, protocolShards, ...rest } = raw;
   return {
     ...rest,
     cssManifest: normalizeCssManifest(cssManifest),
     ...(jsClientRoutesEntry ? { jsClientRoutesEntry } : {}),
     ...(jsClientFiles ? { jsClientFiles: pairsToRecord(jsClientFiles) } : {}),
+    ...(protocolShards ? { protocolShards } : {}),
     requiredCapabilities: normalizeRequiredCapabilities(raw.requiredCapabilities),
   };
 }

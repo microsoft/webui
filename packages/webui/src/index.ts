@@ -123,7 +123,9 @@ export interface PartialResponse {
 // ── Internal: native addon loading ───────────────────────────────────
 
 interface NativeAddon {
-  Protocol?: new (protocol: Buffer, plugin?: string) => NativeProtocol;
+  Protocol?: (new (protocol: Buffer, plugin?: string) => NativeProtocol) & {
+    fromShell?(shellData: Buffer, plugin?: string): NativeProtocol;
+  };
   PreparedState?: abstract new (...args: never[]) => PreparedState;
   inspect(protocolData: Buffer): string;
 }
@@ -201,6 +203,26 @@ interface NativeProtocol {
     inventoryHex: string,
   ): string;
   tokens(): string[];
+  isSharded?(): boolean;
+  buildId?(): string;
+  loadShard?(shardId: number, shardData: Buffer): void;
+  evictShard?(shardId: number): boolean;
+  loadedShards?(): number[];
+  setMaxLoadedShards?(cap?: number | null): void;
+  prepareShardRoute?(
+    entry: string,
+    requestPath: string,
+    mode?: "buffered" | "streaming",
+  ): NativePreparedShardRoute;
+}
+
+interface NativePreparedShardRoute {
+  requiredShardIds(): number[];
+  missingShardIds(): number[];
+  isReady(): boolean;
+  refresh(): boolean;
+  render(stateJson: NativeStateJson, options?: NativeRenderExtraOptions): Buffer;
+  renderPartial(stateJson: NativeStateJson, styleInventory: string): string;
 }
 
 declare const preparedStateBrand: unique symbol;
@@ -313,6 +335,8 @@ function extractExtraRenderOptions(
   return { nonce, headInject, bodyInject, inventory, styleInventory };
 }
 
+const NATIVE_WRAP = Symbol("webui.nativeProtocol");
+
 /**
  * A decoded protocol with reusable indices for all runtime operations.
  *
@@ -323,6 +347,14 @@ export class Protocol {
   readonly #native: NativeProtocol;
 
   constructor(protocolData: Buffer, options?: ProtocolOptions) {
+    if (
+      typeof protocolData === "object" &&
+      protocolData !== null &&
+      NATIVE_WRAP in (protocolData as unknown as Record<symbol, unknown>)
+    ) {
+      this.#native = (protocolData as unknown as Record<symbol, NativeProtocol>)[NATIVE_WRAP];
+      return;
+    }
     const NativeProtocol = loadAddon().Protocol;
     if (!NativeProtocol) {
       throw new Error(
@@ -450,6 +482,66 @@ export class Protocol {
     return this.#native.tokens();
   }
 
+  /** Load a route-split protocol shell envelope (`shell.<64-hex>.bin`). */
+  static fromShell(shellData: Buffer, options?: ProtocolOptions): Protocol {
+    const addon = loadAddon();
+    const Ctor = addon.Protocol;
+    if (!Ctor || typeof Ctor.fromShell !== "function") {
+      throw new Error(
+        `[webui] Native addon is incompatible: Protocol.fromShell() is required. ${addonInstallHelp()}`,
+      );
+    }
+    const native = Ctor.fromShell(shellData, options?.plugin);
+    return new Protocol({ [NATIVE_WRAP]: native } as unknown as Buffer);
+  }
+
+  /** Whether this protocol was loaded from a route-split shell envelope. */
+  isSharded(): boolean {
+    return this.#native.isSharded?.() ?? false;
+  }
+
+  /** Opaque build identity (`"sha256:..."`). */
+  buildId(): string {
+    return this.#native.buildId?.() ?? "";
+  }
+
+  /** Verify SHA-256 + directory integrity and load one shard binary (idempotent). */
+  loadShard(shardId: number, shardData: Buffer): void {
+    if (typeof this.#native.loadShard !== "function") {
+      throw new Error(`[webui] Native addon does not support loadShard(). ${addonInstallHelp()}`);
+    }
+    this.#native.loadShard(shardId, shardData);
+  }
+
+  /** Evict a resident non-shell shard, returning `true` if previously loaded. */
+  evictShard(shardId: number): boolean {
+    return this.#native.evictShard?.(shardId) ?? false;
+  }
+
+  /** Currently resident non-shell shard IDs. */
+  loadedShards(): number[] {
+    return this.#native.loadedShards?.() ?? [];
+  }
+
+  /** Configure an optional automatic LRU residency cap on non-shell shards. */
+  setMaxLoadedShards(cap?: number | null): void {
+    this.#native.setMaxLoadedShards?.(cap ?? null);
+  }
+
+  /** Prepare a route in one call, reserving its required shard set atomically. */
+  prepareShardRoute(
+    entry: string,
+    requestPath: string,
+    mode: "buffered" | "streaming" = "buffered",
+  ): PreparedShardRoute {
+    if (typeof this.#native.prepareShardRoute !== "function") {
+      throw new Error(
+        `[webui] Native addon does not support prepareShardRoute(). ${addonInstallHelp()}`,
+      );
+    }
+    return new PreparedShardRoute(this.#native.prepareShardRoute(entry, requestPath, mode));
+  }
+
   /**
    * Render a progressive streaming HTML response in one synchronous call,
    * committing every `<boundary>` inline as `"final"` without cloning state and
@@ -494,6 +586,46 @@ export class Protocol {
         },
       ),
     );
+  }
+}
+
+/** Prepared, reservation-holding shard route handle returned by {@link Protocol.prepareShardRoute}. */
+export class PreparedShardRoute {
+  readonly #native: NativePreparedShardRoute;
+
+  /** @internal Created by {@link Protocol.prepareShardRoute}. */
+  constructor(native: NativePreparedShardRoute) {
+    this.#native = native;
+  }
+
+  /** Required non-shell shard IDs in topological dependency order. */
+  requiredShardIds(): number[] {
+    return this.#native.requiredShardIds();
+  }
+
+  /** Non-shell shard IDs not yet resident when prepared/refreshed. */
+  missingShardIds(): number[] {
+    return this.#native.missingShardIds();
+  }
+
+  /** Whether every required shard is resident and ready to render. */
+  isReady(): boolean {
+    return this.#native.isReady();
+  }
+
+  /** Re-check residency after calling {@link Protocol.loadShard}, without rematching. */
+  refresh(): boolean {
+    return this.#native.refresh();
+  }
+
+  /** Render full HTML as a UTF-8 Node.js Buffer using the pinned view. */
+  render(state: object | string | Uint8Array, options?: RenderOptions): Buffer {
+    return this.#native.render(encodeStateInput(state), extractExtraRenderOptions(options));
+  }
+
+  /** Produce a partial-navigation JSON response using the pinned view. */
+  renderPartial(state: object | string | Uint8Array, styleInventory = ""): string {
+    return this.#native.renderPartial(encodeStateInput(state), styleInventory);
   }
 }
 

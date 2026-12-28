@@ -22,6 +22,10 @@ mod response_writer;
 pub mod route_handler;
 pub mod route_matcher;
 pub(crate) mod route_renderer;
+#[cfg(feature = "shards")]
+pub mod shards;
+#[cfg(feature = "shards")]
+pub use shards::{MissingShardError, PreparedShardRoute, ShardPlanMode, ShardRef};
 pub(crate) mod small_sort;
 pub(crate) mod streaming;
 mod template_assets;
@@ -172,6 +176,11 @@ pub enum HandlerError {
 
     /// A malformed protocol emitted streaming initialization more than once.
     DuplicateStreamingHeadStart,
+
+    /// A sharded protocol render attempted to read a declared fragment whose
+    /// owning shard is not currently resident.
+    #[cfg(feature = "shards")]
+    MissingShard(Box<shards::MissingShardError>),
 }
 
 impl fmt::Display for HandlerError {
@@ -208,6 +217,8 @@ impl fmt::Display for HandlerError {
             Self::DuplicateStreamingHeadStart => {
                 f.write_str("streaming protocol emitted duplicate `head_start` signals")
             }
+            #[cfg(feature = "shards")]
+            Self::MissingShard(err) => write!(f, "{err}"),
         }
     }
 }
@@ -1334,6 +1345,20 @@ impl RenderFragmentIndex {
         }
     }
 
+    /// Apply precomputed global route/virtual presence bitsets for a sharded
+    /// working-set protocol.
+    #[cfg(feature = "shards")]
+    pub(crate) fn apply_sharded_overrides(
+        &mut self,
+        route_presence: Box<[u64]>,
+        root_virtual_presence: Box<[u64]>,
+        has_virtual_repeats: bool,
+    ) {
+        self.route_presence = route_presence;
+        self.root_virtual_presence = root_virtual_presence;
+        self.has_virtual_repeats = has_virtual_repeats;
+    }
+
     /// Resolve a fragment ID to its stable numeric render slot.
     pub(crate) fn index(&self, id: &str) -> Option<usize> {
         self.ids
@@ -1812,7 +1837,7 @@ impl TagDepthScanner {
     }
 }
 
-fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
+pub(crate) fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
     let Some(list) = protocol.fragments.get(tag) else {
         return false;
     };
@@ -6009,6 +6034,30 @@ impl WebUIHandler {
     }
 
     fn render_state<'a>(
+        &self,
+        protocol: &'a Protocol,
+        state: (StateRef<'a>, Option<&'a Value>),
+        options: &RenderOptions<'a>,
+        writer: &'a mut dyn ResponseWriter,
+    ) -> Result<()> {
+        #[cfg(feature = "shards")]
+        if let Some(view) = protocol.resolve_sharded_view_for_render(
+            options.entry_id,
+            options.request_path,
+            shards::ShardPlanMode::Buffered,
+        )? {
+            return self
+                .render_state(&view.working_protocol, state, options, writer)
+                .map_err(|err| view.working_protocol.upgrade_missing_fragment_error(err));
+        }
+        let result = self.render_state_inner(protocol, state, options, writer);
+        #[cfg(feature = "shards")]
+        return result.map_err(|err| protocol.upgrade_missing_fragment_error(err));
+        #[cfg(not(feature = "shards"))]
+        result
+    }
+
+    fn render_state_inner<'a>(
         &self,
         protocol: &'a Protocol,
         state: (StateRef<'a>, Option<&'a Value>),

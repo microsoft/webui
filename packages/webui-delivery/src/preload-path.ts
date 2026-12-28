@@ -62,6 +62,27 @@ export function focusPreloadPath(
   return anchorPreloadPath(event, basePath, excludePaths, true);
 }
 
+/**
+ * Send a non-blocking `webui:warm-route` hint to an active Service Worker for
+ * explicit programmatic prewarming (menus, viewport predictions, cache-only
+ * offline warming). Ordinary hover/focus intents warm automatically through the
+ * speculative partial request without duplicating work.
+ */
+export function warmServiceWorkerRoute(path: string, buildId?: string): void {
+  if (!path || (document as { prerendering?: boolean }).prerendering) return;
+  const controller = typeof navigator !== 'undefined' ? navigator.serviceWorker?.controller : undefined;
+  if (!controller) return;
+  try {
+    controller.postMessage({
+      type: 'webui:warm-route',
+      path,
+      ...(buildId ? { buildId } : {}),
+    });
+  } catch {
+    // Best-effort hint — never block main-thread interactions.
+  }
+}
+
 const MAX_LINK_HINTS = 16;
 const MAX_WARM_LINKS = 32;
 const WARM_LINK_TTL_MS = 5_000;

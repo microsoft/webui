@@ -216,10 +216,66 @@ webui_protocol_t *webui_protocol_create(const uint8_t *protocol_data, uintptr_t 
  *
  * # Safety
  *
- * `protocol_ptr` must be a pointer returned by [`webui_protocol_create`], or
- * `NULL` for a no-op.
+ * `protocol_ptr` must be a pointer returned by [`webui_protocol_create`] or
+ * [`webui_protocol_create_from_shell`], or `NULL` for a no-op.
  */
 void webui_protocol_destroy(webui_protocol_t *protocol_ptr);
+
+/**
+ * Create a sharded WebUI protocol handle from a `shell.<64-hex>.bin` envelope.
+ *
+ * Destroy the returned handle with [`webui_protocol_destroy`]. Returns `NULL`
+ * on error; call [`webui_last_error`] for details.
+ *
+ * # Safety
+ *
+ * `shell_data` must point to `shell_len` readable bytes.
+ */
+webui_protocol_t *webui_protocol_create_from_shell(const uint8_t *shell_data, uintptr_t shell_len);
+
+/**
+ * Verify SHA-256 + directory integrity and load one shard binary into a
+ * sharded protocol handle (idempotent).
+ *
+ * Returns `0` on success, or `-1` on error (inspect [`webui_last_error`]).
+ *
+ * # Safety
+ *
+ * * `protocol_ptr` must be a valid pointer returned by [`webui_protocol_create_from_shell`].
+ * * `shard_data` must point to `shard_len` readable bytes.
+ */
+int32_t webui_protocol_load_shard(const webui_protocol_t *protocol_ptr,
+                                  uint32_t shard_id,
+                                  const uint8_t *shard_data,
+                                  uintptr_t shard_len);
+
+/**
+ * Evict a resident non-shell shard from a sharded protocol handle.
+ *
+ * Returns `1` if the shard was evicted, `0` if not loaded (or shell 0), or
+ * `-1` if `protocol_ptr` is null.
+ *
+ * # Safety
+ *
+ * `protocol_ptr` must be a valid pointer returned by [`webui_protocol_create_from_shell`].
+ */
+int32_t webui_protocol_evict_shard(const webui_protocol_t *protocol_ptr, uint32_t shard_id);
+
+/**
+ * Return a JSON array of missing shard descriptors for `(entry_id, request_path)`
+ * (`streaming != 0` uses conservative streaming preflight; `0` uses buffered mode).
+ *
+ * Free the returned C string with [`webui_free`]. Returns `NULL` on error.
+ *
+ * # Safety
+ *
+ * * `protocol_ptr` must be a valid pointer returned by [`webui_protocol_create_from_shell`].
+ * * `entry_id` and `request_path` must be valid null-terminated UTF-8 strings.
+ */
+char *webui_protocol_missing_shards_for_route(const webui_protocol_t *protocol_ptr,
+                                              const char *entry_id,
+                                              const char *request_path,
+                                              int32_t streaming);
 
 /**
  * Set the CSP nonce for inline `<script>` tags on a handler instance.

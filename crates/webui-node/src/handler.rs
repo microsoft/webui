@@ -43,8 +43,9 @@ use webui_handler::plugin::fast_v3::FastV3HydrationPlugin;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
     with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
-    FlushWriter, HandlerError, OwnedJsonTape, PatchedStateObject, Protocol as HandlerProtocol,
-    RenderCapacityHints, RenderOptions, ResponseWriter, SessionOptions, StateSource,
+    FlushWriter, HandlerError, OwnedJsonTape, PatchedStateObject,
+    PreparedShardRoute as HandlerPreparedShardRoute, Protocol as HandlerProtocol,
+    RenderCapacityHints, RenderOptions, ResponseWriter, SessionOptions, ShardPlanMode, StateSource,
     StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession, WebUIHandler,
     MAX_RETAINED_TAPE_BYTES,
 };
@@ -614,6 +615,89 @@ impl Protocol {
         })
     }
 
+    /// Decode a route-split protocol shell envelope (`shell.<64-hex>.bin`).
+    #[napi(factory)]
+    pub fn from_shell(shell_data: Buffer, plugin: Option<String>) -> napi::Result<Self> {
+        let inner = Arc::new(
+            HandlerProtocol::from_shell_protobuf(&shell_data)
+                .map_err(|e| NapiError::from_reason(format!("Protocol shell error: {e}")))?,
+        );
+        let handler = Arc::new(create_handler(plugin)?);
+        Ok(Self {
+            inner,
+            handler,
+            output_capacity_hints: RenderCapacityHints::new(),
+        })
+    }
+
+    /// Whether this protocol was loaded from a route-split shell envelope.
+    #[napi]
+    pub fn is_sharded(&self) -> bool {
+        self.inner.is_sharded()
+    }
+
+    /// Opaque content build identity (`"sha256:..."`).
+    #[napi]
+    pub fn build_id(&self) -> String {
+        self.inner.build_id().to_string()
+    }
+
+    /// Verify SHA-256 + directory integrity and load one shard binary (`idempotent`).
+    #[napi]
+    pub fn load_shard(&self, shard_id: u32, shard_data: Buffer) -> napi::Result<()> {
+        self.inner
+            .load_shard(shard_id, &shard_data)
+            .map_err(|e| NapiError::from_reason(e.to_string()))
+    }
+
+    /// Evict a resident non-shell shard, returning `true` if previously loaded.
+    #[napi]
+    pub fn evict_shard(&self, shard_id: u32) -> bool {
+        self.inner.evict_shard(shard_id)
+    }
+
+    /// Currently resident non-shell shard IDs.
+    #[napi]
+    pub fn loaded_shards(&self) -> Vec<u32> {
+        self.inner.loaded_shards()
+    }
+
+    /// Configure an optional automatic LRU cap on resident non-shell shards.
+    #[napi]
+    pub fn set_max_loaded_shards(&self, cap: Option<u32>) {
+        self.inner.set_max_loaded_shards(cap.map(|c| c as usize));
+    }
+
+    /// Prepare a route in one call: matches the route, atomically reserves its
+    /// required shard set, and returns a reusable `PreparedShardRoute` handle.
+    #[napi]
+    pub fn prepare_shard_route(
+        &self,
+        entry: String,
+        request_path: String,
+        mode: Option<String>,
+    ) -> napi::Result<PreparedShardRoute> {
+        let plan_mode = match mode.as_deref() {
+            None | Some("buffered") => ShardPlanMode::Buffered,
+            Some("streaming") => ShardPlanMode::Streaming,
+            Some(other) => {
+                return Err(NapiError::from_reason(format!(
+                    "Unknown shard plan mode '{other}'; expected 'buffered' or 'streaming'"
+                )));
+            }
+        };
+        let route = self
+            .inner
+            .prepare_shard_route(&entry, &request_path, plan_mode)
+            .map_err(|e| NapiError::from_reason(e.to_string()))?;
+        Ok(PreparedShardRoute {
+            inner: route,
+            handler: Arc::clone(&self.handler),
+            entry,
+            request_path,
+        })
+    }
+
     /// Render from an existing JSON string or zero-copy UTF-8 Buffer/Uint8Array into a UTF-8 Node.js buffer.
     #[napi]
     pub fn render(
@@ -824,6 +908,77 @@ impl Protocol {
         )
         .map_err(streaming_error)?;
         Ok(StreamingSession { inner })
+    }
+}
+
+/// Prepared, reservation-holding shard route handle for Node.js hosts.
+#[napi]
+pub struct PreparedShardRoute {
+    inner: HandlerPreparedShardRoute,
+    handler: Arc<WebUIHandler>,
+    entry: String,
+    request_path: String,
+}
+
+#[napi]
+impl PreparedShardRoute {
+    /// Required non-shell shard IDs in topological dependency order.
+    #[napi]
+    pub fn required_shard_ids(&self) -> Vec<u32> {
+        self.inner.required_shard_ids().to_vec()
+    }
+
+    /// Non-shell shard IDs not yet resident when prepared/refreshed.
+    #[napi]
+    pub fn missing_shard_ids(&self) -> Vec<u32> {
+        self.inner.missing_shard_ids().to_vec()
+    }
+
+    /// Whether every required shard is resident and ready to render.
+    #[napi]
+    pub fn is_ready(&self) -> bool {
+        self.inner.is_ready()
+    }
+
+    /// Re-check residency after `protocol.loadShard(...)`, without rematching.
+    #[napi]
+    pub fn refresh(&mut self) -> napi::Result<bool> {
+        self.inner
+            .refresh()
+            .map_err(|e| NapiError::from_reason(e.to_string()))
+    }
+
+    /// Render full HTML into a UTF-8 Node.js `Buffer` using the pinned view.
+    #[napi]
+    pub fn render(
+        &self,
+        state_json: StateJsonInput<'_>,
+        options: Option<JsRenderExtraOptions>,
+    ) -> napi::Result<Buffer> {
+        let state_str = state_json.as_utf8_str()?;
+        let render_opts = build_render_options(&self.entry, &self.request_path, options.as_ref());
+        with_parsed_tape(state_str, |tape| {
+            let mut writer = BufferedWriter {
+                output: String::with_capacity(4096),
+            };
+            self.inner
+                .render_with(&self.handler, tape, &render_opts, &mut writer)
+                .map_err(|e| NapiError::from_reason(format!("Render error: {e}")))?;
+            Ok(Buffer::from(writer.output.into_bytes()))
+        })
+    }
+
+    /// Produce a partial-navigation JSON response using the pinned view.
+    #[napi]
+    pub fn render_partial(
+        &self,
+        state_json: StateJsonInput<'_>,
+        style_inventory: SmallUtf8Input,
+    ) -> napi::Result<String> {
+        let state_str = state_json.as_utf8_str()?;
+        self.inner
+            .render_partial_json(state_str, style_inventory.as_str())
+            .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
     }
 }
 

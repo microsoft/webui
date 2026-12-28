@@ -54,6 +54,79 @@ pub struct BuildArgs {
     /// zero native addon required; runs on Node, Bun, Deno, and edge runtimes.
     #[arg(long)]
     pub emit_js_ssr: bool,
+
+    /// Emit opt-in route-split protocol shards (`shell.<hash>.bin`,
+    /// `shard.<group>.<hash>.bin`, `shards.json`) alongside monolithic
+    /// `protocol.bin`. Optional mode: `auto` (default, `common` shard) or
+    /// `shell-shared` (promote shared components to shell).
+    #[arg(long, num_args = 0..=1, default_missing_value = "auto", value_name = "MODE")]
+    pub protocol_shards: Option<String>,
+
+    /// Path to a JSON configuration file describing explicit route-split
+    /// protocol shard groups, shared strategy, and offline precache routes.
+    #[arg(long, value_name = "PATH")]
+    pub protocol_shard_config: Option<PathBuf>,
+
+    /// Output-relative directory for emitted protocol shards (default: `protocol-shards`).
+    /// Requires `--protocol-shards` or `--protocol-shard-config`.
+    #[arg(long, value_name = "DIR")]
+    pub protocol_shards_dir: Option<String>,
+}
+
+fn resolve_protocol_shard_options(args: &BuildArgs) -> Result<Option<webui::ProtocolShardOptions>> {
+    if args.protocol_shards.is_some() && args.protocol_shard_config.is_some() {
+        anyhow::bail!(
+            "cannot combine `--protocol-shards` with `--protocol-shard-config`.\nhelp: Pass either `--protocol-shards[=auto|shell-shared]` for automatic partitioning or `--protocol-shard-config <path>` for explicit group config."
+        );
+    }
+    let mut opts = if let Some(ref config_path) = args.protocol_shard_config {
+        let expanded = expand_tilde(config_path).with_context(|| {
+            format!(
+                "Failed to expand shard config path: {}",
+                config_path.display()
+            )
+        })?;
+        let text = fs::read_to_string(expanded.as_ref()).with_context(|| {
+            format!(
+                "Failed to read protocol shard config '{}'",
+                expanded.display()
+            )
+        })?;
+        let parsed: webui::ProtocolShardOptions =
+            serde_json::from_str(&text).with_context(|| {
+                format!(
+                    "Failed to parse protocol shard config '{}'",
+                    expanded.display()
+                )
+            })?;
+        Some(parsed)
+    } else if let Some(ref mode) = args.protocol_shards {
+        let shared_strategy = match mode.as_str() {
+            "auto" | "common" => webui::ProtocolShardSharedStrategy::CommonShard,
+            "shell-shared" | "shell" => webui::ProtocolShardSharedStrategy::Shell,
+            other => {
+                anyhow::bail!(
+                    "unknown `--protocol-shards` mode '{other}'.\nhelp: Use `--protocol-shards`, `--protocol-shards=auto`, or `--protocol-shards=shell-shared`."
+                );
+            }
+        };
+        Some(webui::ProtocolShardOptions {
+            shared_strategy,
+            ..webui::ProtocolShardOptions::default()
+        })
+    } else {
+        None
+    };
+
+    if let Some(ref dir) = args.protocol_shards_dir {
+        let Some(ref mut shard_opts) = opts else {
+            anyhow::bail!(
+                "`--protocol-shards-dir` requires `--protocol-shards` or `--protocol-shard-config`."
+            );
+        };
+        shard_opts.out_dir = dir.clone();
+    }
+    Ok(opts)
 }
 
 /// Derive `(module_filename, declaration_filename)` for `--emit-js-ssr` from the
@@ -181,6 +254,21 @@ fn validate_output_file_names(
             );
         }
     }
+    if let Some(shards) = result.protocol_shards.as_ref() {
+        let shards_dir = out_dir.join(&shards.out_dir);
+        for file_name in std::iter::once(shards.shell.file_name.as_str())
+            .chain(std::iter::once("shards.json"))
+            .chain(shards.shards.iter().map(|s| s.file_name.as_str()))
+        {
+            if !paths.insert(&shards_dir.join(file_name))? {
+                anyhow::bail!(
+                    "protocol shard output '{}/{}' collides with another build output.",
+                    shards.out_dir,
+                    file_name
+                );
+            }
+        }
+    }
     if let Some(metafile) = layout.metafile {
         component_asset_output::validate_metafile_path(
             modules_out,
@@ -288,6 +376,7 @@ fn run(args: &BuildArgs) -> Result<()> {
     build_options.component_asset_roots = args.emit_component_assets.clone();
     build_options.metafile = metafile.is_some();
     build_options.modules_out = Some(modules_out.to_path_buf());
+    build_options.protocol_shards = resolve_protocol_shard_options(args)?;
     build_options.theme = args
         .theme
         .as_deref()
@@ -356,6 +445,10 @@ fn run(args: &BuildArgs) -> Result<()> {
     }
     webui::write_lazy_packs(&out_dir, &result.lazy_pack_files)
         .with_context(|| "Failed to write lazy-region packs")?;
+    if let Some(shards) = result.protocol_shards.as_ref() {
+        webui::write_protocol_shards(&out_dir, shards)
+            .with_context(|| "Failed to write route-split protocol shards")?;
+    }
     let metafile_written = metafile.is_some() && result.metafile.is_some();
     let write_metafile = || -> Result<()> {
         match (&metafile, &result.metafile) {
@@ -428,6 +521,16 @@ fn run(args: &BuildArgs) -> Result<()> {
             console::style(&module.file_name).bold(),
             console::style(supporting).bold(),
             console::style(modules_out.display()).bold()
+        ));
+    }
+
+    if let Some(shards) = result.protocol_shards.as_ref() {
+        output::success(&format!(
+            "Emitted protocol shell ({} B) + {} shard{} to {}",
+            console::style(shards.shell.byte_length).bold(),
+            console::style(shards.shards.len()).bold(),
+            if shards.shards.len() == 1 { "" } else { "s" },
+            console::style(&shards.out_dir).bold()
         ));
     }
 
@@ -508,6 +611,9 @@ pub fn build(app: &std::path::Path, out: &std::path::Path, entry: &str) -> Resul
         metafile: None,
         theme: None,
         emit_js_ssr: false,
+        protocol_shards: None,
+        protocol_shard_config: None,
+        protocol_shards_dir: None,
     })
 }
 
@@ -600,6 +706,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -633,6 +742,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         }
     }
 
@@ -718,6 +830,9 @@ mod tests {
             metafile: Some(out_dir.path().join("component-assets.meta.json")),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -796,6 +911,9 @@ mod tests {
             metafile: Some(metafile.clone()),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -851,6 +969,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         });
 
         assert!(result.is_err());
@@ -891,6 +1012,9 @@ mod tests {
             metafile: Some(collision.clone()),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         });
 
         assert!(result.is_err());
@@ -938,6 +1062,9 @@ mod tests {
             metafile: Some(real_out.join("protocol.bin")),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         });
 
         assert!(result.is_err());
@@ -985,6 +1112,9 @@ mod tests {
             metafile: Some(target.join("protocol.bin")),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         });
 
         assert!(result.is_err());
@@ -1031,6 +1161,9 @@ mod tests {
             metafile: Some(metafile_alias),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         });
 
         assert!(result.is_err());
@@ -1075,6 +1208,9 @@ mod tests {
             metafile: Some(metafile),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         });
 
         assert!(result.is_err());
@@ -1110,6 +1246,9 @@ mod tests {
             metafile: Some(out_dir.path().join("meta.json")),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -1147,6 +1286,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         }
     }
 
@@ -1329,6 +1471,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         });
 
         let error = result.unwrap_err();
@@ -1370,6 +1515,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -1501,6 +1649,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -1578,6 +1729,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -1660,6 +1814,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -1734,6 +1891,9 @@ mod tests {
                     .to_string(),
             ),
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         });
 
         let err = result.expect_err("missing theme token must fail");
@@ -1780,6 +1940,9 @@ mod tests {
             metafile: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -1875,6 +2038,9 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         };
         execute(&link_args).unwrap();
 
@@ -1928,6 +2094,9 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         };
         execute(&style_args).unwrap();
         let style_proto =
@@ -1963,6 +2132,9 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         };
         execute(&module_args).unwrap();
         let module_proto = WebUIProtocol::from_protobuf(
@@ -2010,6 +2182,9 @@ mod tests {
             modules_out: None,
             theme: None,
             emit_js_ssr: true,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         };
         run(&args).unwrap();
 
@@ -2158,6 +2333,9 @@ void [html, bytes, step, partial, toks, customHtml];
             modules_out: None,
             theme: None,
             emit_js_ssr: true,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap_err();
         assert!(
@@ -2202,6 +2380,9 @@ void [html, bytes, step, partial, toks, customHtml];
             modules_out: Some(modules_dir.clone()),
             theme: None,
             emit_js_ssr: false,
+            protocol_shards: None,
+            protocol_shard_config: None,
+            protocol_shards_dir: None,
         })
         .unwrap();
 
@@ -2263,6 +2444,9 @@ void [html, bytes, step, partial, toks, customHtml];
                 modules_out: None,
                 theme: None,
                 emit_js_ssr: false,
+                protocol_shards: None,
+                protocol_shard_config: None,
+                protocol_shards_dir: None,
             })
             .unwrap();
             assert!(

@@ -89,6 +89,10 @@ pub struct Protocol {
     // Validate static opening placement once, only when this artifact streams.
     // A suspect artifact still checks each opening at its original render step.
     misplaced_streaming_root_openings: OnceLock<bool>,
+    #[cfg(feature = "shards")]
+    shards: Option<Arc<crate::shards::store::ShardedStore>>,
+    #[cfg(feature = "shards")]
+    unloaded_directory: Option<Arc<crate::shards::ShardDirectory>>,
 }
 
 /// Compile-time hydration classification for a streaming boundary body.
@@ -249,7 +253,290 @@ impl Protocol {
             continuation_state_plans: OnceLock::new(),
             mpa_route_patterns: OnceLock::new(),
             misplaced_streaming_root_openings: OnceLock::new(),
+            #[cfg(feature = "shards")]
+            shards: None,
+            #[cfg(feature = "shards")]
+            unloaded_directory: None,
         }
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn from_sharded_working_set(
+        mut protocol: WebUIProtocol,
+        parts: crate::shards::store::ShardedWorkingSetParts,
+    ) -> Self {
+        let style_metadata_error = Self::validate_component_style_metadata(&protocol);
+        let component_asset_style_preloads =
+            std::mem::take(&mut protocol.component_asset_style_preloads);
+        let style_scan = scan_protocol_styles_with_declared(
+            &protocol,
+            !component_asset_style_preloads.is_empty(),
+            |tag| parts.global_slots.contains_key(tag),
+        );
+        let css_strategy_mask = style_scan.css_strategy_mask;
+        let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
+        let has_style_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Style);
+        let (shadow_preloads, light_preloads) =
+            partition_component_asset_style_preloads(&protocol, &component_asset_style_preloads);
+        let component_asset_style_hrefs = if has_link_strategy {
+            crate::collect_component_asset_style_hrefs(&light_preloads)
+        } else {
+            Vec::new()
+        };
+        let component_asset_style_links =
+            crate::serialize_component_asset_style_links(&component_asset_style_hrefs);
+        let component_asset_style_manifest = if has_link_strategy {
+            crate::serialize_component_asset_style_manifest(&shadow_preloads).map_err(|error| {
+                format!("failed to serialize component asset style metadata: {error}")
+            })
+        } else {
+            Ok(String::new())
+        };
+        let component_index =
+            build_component_index_with_ids(&parts.global_ids, &protocol.client_fragments);
+        let has_style_only_inlined = style_scan.has_style_only_inlined;
+        let style_resource_index =
+            build_style_resource_index_with_inlined(&protocol, has_style_only_inlined);
+        let effective_style_index = if style_resource_index.is_empty() {
+            &component_index
+        } else {
+            &style_resource_index
+        };
+        let style_resources_requiring_escape = style_scan.style_resources_requiring_escape;
+        let inline_style_source_ineligible = if style_scan.ineligible_names.is_empty() {
+            Box::default()
+        } else {
+            let mut ineligible = Vec::new();
+            for name in style_scan.ineligible_names {
+                if let Some(&index) = effective_style_index.get(name) {
+                    set_component(&mut ineligible, index);
+                }
+            }
+            ineligible.into_boxed_slice()
+        };
+        let prepared_shadow_styles = if style_metadata_error.is_none()
+            && (has_link_strategy || has_style_strategy)
+            && protocol.style_chunks.is_empty()
+        {
+            prepare_shadow_styles(
+                &protocol,
+                &component_index,
+                effective_style_index,
+                &style_resources_requiring_escape,
+                &inline_style_source_ineligible,
+            )
+        } else {
+            Box::default()
+        };
+        let mut render_fragments = crate::RenderFragmentIndex::new(
+            &protocol,
+            &parts.global_ids,
+            &parts.global_slots,
+            &component_index,
+            &prepared_shadow_styles,
+        );
+        render_fragments.apply_sharded_overrides(
+            parts.route_presence,
+            parts.root_virtual_presence,
+            parts.has_virtual_repeats,
+        );
+        Self {
+            protocol,
+            style_metadata_error,
+            css_strategy_mask,
+            render_fragments,
+            lazy_index: parts.lazy_index,
+            component_asset_style_manifest,
+            component_asset_style_links,
+            component_asset_style_hrefs,
+            component_index,
+            style_resource_index,
+            has_style_only_inlined,
+            style_resources_requiring_escape,
+            inline_style_source_ineligible,
+            prepared_shadow_styles,
+            component_reachability: OnceLock::new(),
+            fragment_ids: parts.global_ids,
+            fragment_slots: parts.global_slots,
+            route_index: parts.route_index,
+            route_reachability_bits: crate::shards::store::initialized_once_lock(
+                parts.route_reach_bits,
+            ),
+            boundary_declarations: crate::shards::store::initialized_once_lock(
+                parts.boundary_index,
+            ),
+            continuation_state_plans: OnceLock::new(),
+            mpa_route_patterns: OnceLock::new(),
+            misplaced_streaming_root_openings: crate::shards::store::initialized_once_lock(
+                parts.misplaced_streaming_root_openings,
+            ),
+            shards: None,
+            unloaded_directory: Some(parts.directory),
+        }
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn attach_sharded_store(&mut self, store: Arc<crate::shards::store::ShardedStore>) {
+        self.shards = Some(store);
+    }
+
+    /// Decode a route-split [`webui_protocol::ProtocolShell`] binary (`shell.<64-hex>.bin`).
+    #[cfg(feature = "shards")]
+    pub fn from_shell_protobuf(
+        bytes: &[u8],
+    ) -> std::result::Result<Self, webui_protocol::ProtocolError> {
+        crate::shards::store::protocol_from_shell_bytes(bytes)
+    }
+
+    /// Construct a sharded [`Protocol`] from an already decoded [`webui_protocol::ProtocolShell`]
+    /// (allowing WASM hosts to drop the input byte buffer before index construction).
+    #[cfg(feature = "shards")]
+    pub fn from_decoded_shell(
+        shell: webui_protocol::ProtocolShell,
+    ) -> std::result::Result<Self, webui_protocol::ProtocolError> {
+        crate::shards::store::protocol_from_decoded_shell(shell)
+    }
+
+    /// Whether this protocol was loaded from a route-split shell envelope.
+    #[cfg(feature = "shards")]
+    #[must_use]
+    pub fn is_sharded(&self) -> bool {
+        self.shards.is_some()
+    }
+
+    /// Opaque content build identity (`"sha256:..."`).
+    #[must_use]
+    pub fn build_id(&self) -> &str {
+        &self.protocol.build_id
+    }
+
+    /// Borrow all shard descriptors declared by a sharded shell (empty for monolithic).
+    #[cfg(feature = "shards")]
+    #[must_use]
+    pub fn shard_descriptors(&self) -> Vec<crate::shards::ShardRef<'_>> {
+        self.shards
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.descriptors())
+    }
+
+    /// Determine which non-shell shard(s) are not yet resident for `(entry_id, request_path)`
+    /// under `mode`, returned in topological dependency order (zero I/O).
+    #[cfg(feature = "shards")]
+    pub fn missing_shards_for_route(
+        &self,
+        entry_id: &str,
+        request_path: &str,
+        mode: crate::shards::ShardPlanMode,
+    ) -> Result<Vec<crate::shards::ShardRef<'_>>, HandlerError> {
+        let Some(store) = self.shards.as_ref() else {
+            return Ok(Vec::new());
+        };
+        store.missing_shards_for_route(entry_id, request_path, mode)
+    }
+
+    /// Prepare a route in one call: matches the route, atomically reserves its
+    /// required shard set, returns numeric missing shard IDs, and resolves a
+    /// reusable immutable view when ready.
+    #[cfg(feature = "shards")]
+    pub fn prepare_shard_route(
+        &self,
+        entry_id: &str,
+        request_path: &str,
+        mode: crate::shards::ShardPlanMode,
+    ) -> Result<crate::shards::PreparedShardRoute, HandlerError> {
+        let Some(store) = self.shards.as_ref() else {
+            return Err(HandlerError::Invariant(
+                "prepare_shard_route() requires a Protocol loaded via from_shell_protobuf()"
+                    .to_string(),
+            ));
+        };
+        store.prepare_route(entry_id, request_path, mode)
+    }
+
+    /// Verify SHA-256 + directory integrity and load one shard binary (`idempotent`).
+    #[cfg(feature = "shards")]
+    pub fn load_shard(&self, shard_id: u32, bytes: &[u8]) -> Result<(), HandlerError> {
+        let Some(store) = self.shards.as_ref() else {
+            return Err(HandlerError::Invariant(
+                "load_shard() requires a Protocol loaded via from_shell_protobuf()".to_string(),
+            ));
+        };
+        store.load_shard(shard_id, bytes)
+    }
+
+    /// Evict a resident non-shell shard, returning `true` if it was loaded.
+    ///
+    /// Active renders and streaming sessions keep their pinned immutable views
+    /// alive until completion; once dropped, freed shard memory returns to the allocator.
+    #[cfg(feature = "shards")]
+    pub fn evict_shard(&self, shard_id: u32) -> bool {
+        self.shards
+            .as_ref()
+            .is_some_and(|store| store.evict_shard(shard_id))
+    }
+
+    /// Currently resident non-shell shard IDs.
+    #[cfg(feature = "shards")]
+    #[must_use]
+    pub fn loaded_shards(&self) -> Vec<u32> {
+        self.shards
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.loaded_shards())
+    }
+
+    /// Configure an optional automatic LRU residency cap on non-shell shards.
+    #[cfg(feature = "shards")]
+    pub fn set_max_loaded_shards(&self, cap: Option<usize>) {
+        if let Some(store) = self.shards.as_ref() {
+            store.set_max_loaded_shards(cap);
+        }
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn resolve_sharded_view_for_render(
+        &self,
+        entry_id: &str,
+        request_path: &str,
+        mode: crate::shards::ShardPlanMode,
+    ) -> Result<Option<Arc<crate::shards::store::PreparedShardView>>, HandlerError> {
+        let Some(store) = self.shards.as_ref() else {
+            return Ok(None);
+        };
+        store
+            .resolve_view_for_route(entry_id, request_path, mode)
+            .map(Some)
+    }
+
+    #[cfg(feature = "shards")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn upgrade_missing_fragment_error(&self, err: HandlerError) -> HandlerError {
+        let HandlerError::MissingFragment(ref id) = err else {
+            return err;
+        };
+        let Some(dir) = self.unloaded_directory.as_ref() else {
+            return err;
+        };
+        let Some(slot) = dir.slot(id) else {
+            return err;
+        };
+        let owner = dir.locations[slot as usize].owner;
+        if owner == 0 {
+            return err;
+        }
+        let (shard_name, href) = owner
+            .checked_sub(1)
+            .and_then(|idx| dir.descriptors.get(idx as usize))
+            .map_or_else(
+                || (format!("shard-{owner}"), String::new()),
+                |d| (d.name.clone(), d.href.clone()),
+            );
+        HandlerError::MissingShard(Box::new(crate::shards::MissingShardError {
+            shard_id: owner,
+            shard_name,
+            href,
+            fragment_id: id.clone(),
+        }))
     }
 
     pub(crate) fn protocol(&self) -> &WebUIProtocol {
@@ -461,6 +748,17 @@ impl Protocol {
         request_path: &str,
         inventory_hex: &str,
     ) -> Result<String, HandlerError> {
+        #[cfg(feature = "shards")]
+        if let Some(view) = self.resolve_sharded_view_for_render(
+            entry_id,
+            request_path,
+            crate::shards::ShardPlanMode::Buffered,
+        )? {
+            return view
+                .working_protocol
+                .render_partial_json(state_json, entry_id, request_path, inventory_hex)
+                .map_err(|err| view.working_protocol.upgrade_missing_fragment_error(err));
+        }
         self.ensure_style_metadata()?;
         if self.lazy_index.as_ref().is_some_and(|index| {
             self.fragment_slot(entry_id)
@@ -517,13 +815,24 @@ impl Protocol {
         request_path: &str,
         inventory_hex: &str,
     ) -> Result<PartialNavigation, HandlerError> {
+        #[cfg(feature = "shards")]
+        if let Some(view) = self.resolve_sharded_view_for_render(
+            entry_id,
+            request_path,
+            crate::shards::ShardPlanMode::Buffered,
+        )? {
+            return view
+                .working_protocol
+                .prepare_partial(state, entry_id, request_path, inventory_hex)
+                .map_err(|err| view.working_protocol.upgrade_missing_fragment_error(err));
+        }
         self.ensure_style_metadata()?;
         let render = self.render_fragments.resolve(self.protocol());
         let active = self
             .lazy_index
             .as_ref()
             .map(|index| {
-                crate::lazy::select(crate::lazy::SelectionInput {
+                let res = crate::lazy::select(crate::lazy::SelectionInput {
                     protocol: self.protocol(),
                     render: &render,
                     index,
@@ -531,7 +840,10 @@ impl Protocol {
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),
-                })
+                });
+                #[cfg(feature = "shards")]
+                let res = res.map_err(|err| self.upgrade_missing_fragment_error(err));
+                res
             })
             .transpose()?;
         let mut index = self.request_index();
@@ -1316,7 +1628,7 @@ struct RequestProtocolIndex<'a> {
 
 // ── Component Inventory ─────────────────────────────────────────────────
 
-enum BoundaryDeclarationIndex {
+pub(crate) enum BoundaryDeclarationIndex {
     Dense(Box<[Option<BoundaryDeclaration>]>),
     Sparse(HashMap<u32, BoundaryDeclaration>),
 }
@@ -1402,7 +1714,7 @@ fn build_boundary_declarations(
     }
 }
 
-fn analyze_boundary_body(
+pub(crate) fn analyze_boundary_body(
     protocol: &WebUIProtocol,
     uses_link_strategy: bool,
     direct_body: &[webui_protocol::WebUIFragment],
@@ -1549,6 +1861,28 @@ pub(crate) fn build_component_index(protocol: &WebUIProtocol) -> HashMap<String,
     index
 }
 
+#[cfg(feature = "shards")]
+fn build_component_index_with_ids(
+    global_ids: &[Arc<str>],
+    client_fragments: &HashMap<String, webui_protocol::ClientFragmentData>,
+) -> HashMap<String, u32> {
+    let mut sorted: Vec<&str> = global_ids
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|key| key.contains('-'))
+        .chain(client_fragments.keys().map(String::as_str))
+        .collect();
+    crate::small_sort::sort(&mut sorted);
+    sorted.dedup();
+    let mut index = HashMap::with_capacity(sorted.len());
+    for (i, name) in sorted.into_iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = i as u32;
+        index.insert(name.to_owned(), idx);
+    }
+    index
+}
+
 fn has_style_only_inlined_components(protocol: &WebUIProtocol) -> bool {
     protocol.components.iter().any(|(tag, component)| {
         protocol
@@ -1649,6 +1983,16 @@ fn scan_protocol_styles(
     protocol: &WebUIProtocol,
     has_component_asset_preloads: bool,
 ) -> ProtocolStyleScan<'_> {
+    scan_protocol_styles_with_declared(protocol, has_component_asset_preloads, |tag| {
+        protocol.fragments.contains_key(tag)
+    })
+}
+
+fn scan_protocol_styles_with_declared(
+    protocol: &WebUIProtocol,
+    has_component_asset_preloads: bool,
+    has_declared_fragment: impl Fn(&str) -> bool,
+) -> ProtocolStyleScan<'_> {
     let mut css_strategy_mask = css_strategy_bit(protocol.css_strategy());
     if has_component_asset_preloads {
         css_strategy_mask |= CSS_STRATEGY_BIT_LINK;
@@ -1659,7 +2003,7 @@ fn scan_protocol_styles(
     for (tag, component) in &protocol.components {
         let (resource, strategy) = protocol.component_data_style_resource(component);
         css_strategy_mask |= css_strategy_bit(strategy);
-        if !has_style_only_inlined && resource.is_some() && !protocol.fragments.contains_key(tag) {
+        if !has_style_only_inlined && resource.is_some() && !has_declared_fragment(tag) {
             has_style_only_inlined = true;
         }
         if strategy != CssStrategy::Link {

@@ -1,13 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use napi::bindgen_prelude::Either;
 use napi::Error;
 use napi_derive::napi;
 
 use super::{
-    build_options, js_build_result, js_chunk_group, js_css_manifest, js_required_capabilities,
-    projection_sources, JsBuildOptions, JsBuildResult, JsChunkGroup, JsCssManifest, JsEmitConfig,
-    JsGeneratedModule, JsLazyPackFile, JsProjectionManifest, JsRequiredCapabilities,
+    build_options, convert_protocol_shard_options, js_build_result, js_chunk_group,
+    js_css_manifest, js_required_capabilities, projection_sources, JsBuildOptions, JsBuildResult,
+    JsChunkGroup, JsCssManifest, JsEmitConfig, JsGeneratedModule, JsLazyPackFile,
+    JsProjectionManifest, JsProtocolShardOptions, JsRequiredCapabilities,
 };
 
 /// Completed client manifests for a retained compilation.
@@ -21,6 +23,8 @@ pub struct JsFinishBuildOptions {
     /// Emit an ahead-of-time JavaScript ESM SSR module (`jsSsr` and
     /// `jsSsrDeclaration`) directly from the finalized protocol in memory.
     pub emit_js_ssr: Option<bool>,
+    /// Override route-split protocol sharding configuration at finalization.
+    pub protocol_shards: Option<Either<bool, JsProtocolShardOptions>>,
 }
 
 /// A single-use native compilation retained during client bundling.
@@ -173,11 +177,12 @@ impl JsPreparedBuild {
             options.projection_manifests,
             options.projection_manifest_objects,
         );
+        let shard_override = convert_protocol_shard_options(options.protocol_shards)?;
         let result = self
             .inner
             .take()
             .ok_or_else(finished)?
-            .finish(sources)
+            .finish_with_protocol_shards(sources, shard_override)
             .map_err(|error| Error::from_reason(error.chain_message()))?;
         js_build_result(result, &emit_cfg, &self.entry, self.plugin)
     }

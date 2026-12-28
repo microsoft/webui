@@ -263,7 +263,7 @@ test('JSON-only routing excludes streaming and unselected policies from all emit
   excludes(json.inputs, [
     'ndjson.js', 'ndjson-reader.js', 'cache.js', 'actions.js', 'pending.js',
     'preload.js', 'preload-path.js', 'prepared-preload.js', 'route-boundary.js', 'view-transitions.js',
-    'diagnostics.js',
+    'diagnostics.js', 'sw-shards.js',
   ]);
   assert.ok(json.totalBytes < full.totalBytes * 0.9, 'lean routing should exclude at least 10% of the full dependency graph');
 });
@@ -650,6 +650,7 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   '@microsoft/webui-delivery/resources.js': { maxWaterfallDepth: 3, maxChainDepth: 4, maxModules: 7 },
   '@microsoft/webui-delivery/router.js': { maxWaterfallDepth: 4, maxChainDepth: 6 },
   '@microsoft/webui-delivery/router/preload.js': { maxWaterfallDepth: 4, maxChainDepth: 5, maxModules: 7 },
+  '@microsoft/webui-delivery/sw-shards.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
 };
 
 async function measureStaticEsmImportGraph(specifier: string): Promise<EsmImportGraphMetrics> {

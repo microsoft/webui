@@ -8,7 +8,9 @@ use crate::{
     route_matcher, route_renderer, BorrowedScopeValue, HandlerError, LoopBinding,
     RenderFragmentList, ResolvedRenderFragmentIndex, Result, ScopeEntry, VisibleLoopScope,
 };
-use index::{Step, HAS_LAZY};
+use index::Step;
+#[cfg(not(feature = "shards"))]
+use index::HAS_LAZY;
 use scope::{Scope, Values};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -18,6 +20,8 @@ use webui_protocol::{
 use webui_state::{StateArrayRef, StateRef};
 
 pub(crate) use index::LazyIndex;
+#[cfg(feature = "shards")]
+pub(crate) use index::{HAS_LAZY, HAS_OUTLET};
 pub(crate) type LazySelection<'a> = HashSet<&'a str>;
 
 pub(crate) const MAX_PLAN_STEPS: usize = 1_000_000;

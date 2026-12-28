@@ -7,6 +7,8 @@ use crate::error::WasmError;
 #[cfg(feature = "handler-streaming")]
 use js_sys::Uint8Array;
 use js_sys::{Array, Function, Object, Reflect};
+#[cfg(feature = "handler-shards")]
+use js_sys::{Error as JsError, Uint32Array};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
@@ -19,6 +21,8 @@ use webui_handler::{
     BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, OwnedJsonTape,
     SessionOptions, StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession,
 };
+#[cfg(feature = "handler-shards")]
+use webui_handler::{PreparedShardRoute as HandlerPreparedShardRoute, ShardPlanMode};
 #[cfg(test)]
 use webui_protocol::WebUIProtocol;
 
@@ -138,6 +142,100 @@ impl Protocol {
         })
     }
 
+    /// Decode a route-split shell envelope (`shell.<64-hex>.bin`).
+    ///
+    /// Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
+    /// immediately after protobuf decode and before index construction.
+    #[cfg(feature = "handler-shards")]
+    #[wasm_bindgen(js_name = fromShell)]
+    pub fn from_shell(shell_bytes: Vec<u8>, plugin: Option<String>) -> Result<Protocol, JsValue> {
+        let plugin = parse_optional_plugin(plugin.as_deref())
+            .map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let shell = webui_protocol::shards::decode_protocol_shell(&shell_bytes)
+            .map_err(|error| JsValue::from_str(&format!("Protocol shell error: {error}")))?;
+        drop(shell_bytes);
+        let inner = HandlerProtocol::from_decoded_shell(shell)
+            .map_err(|error| JsValue::from_str(&format!("Protocol shell error: {error}")))?;
+        Ok(Self {
+            inner: Arc::new(inner),
+            handler: Arc::new(create_handler(plugin)),
+            output_capacity_hints: RenderCapacityHints::new(),
+        })
+    }
+
+    /// Whether this protocol was loaded from a route-split shell envelope.
+    #[cfg(feature = "handler-shards")]
+    #[wasm_bindgen(js_name = isSharded)]
+    pub fn is_sharded(&self) -> bool {
+        self.inner.is_sharded()
+    }
+
+    /// Opaque content build identity (`"sha256:..."`).
+    #[cfg(feature = "handler-shards")]
+    #[wasm_bindgen(js_name = buildId)]
+    pub fn build_id(&self) -> String {
+        self.inner.build_id().to_string()
+    }
+
+    /// Verify SHA-256 + directory integrity and load one shard binary (`idempotent`).
+    ///
+    /// Takes an owned `Vec<u8>` so the copy buffer is freed immediately on return.
+    #[cfg(feature = "handler-shards")]
+    #[wasm_bindgen(js_name = loadShard)]
+    pub fn load_shard(&self, shard_id: u32, shard_bytes: Vec<u8>) -> Result<(), JsValue> {
+        let result = self
+            .inner
+            .load_shard(shard_id, &shard_bytes)
+            .map_err(shard_handler_error);
+        drop(shard_bytes);
+        result
+    }
+
+    /// Evict a resident non-shell shard, returning `true` if previously loaded.
+    #[cfg(feature = "handler-shards")]
+    #[wasm_bindgen(js_name = evictShard)]
+    pub fn evict_shard(&self, shard_id: u32) -> bool {
+        self.inner.evict_shard(shard_id)
+    }
+
+    /// Return currently resident non-shell shard IDs as a compact `Uint32Array`.
+    #[cfg(feature = "handler-shards")]
+    #[wasm_bindgen(js_name = loadedShards)]
+    pub fn loaded_shards(&self) -> Uint32Array {
+        let ids = self.inner.loaded_shards();
+        Uint32Array::from(ids.as_slice())
+    }
+
+    /// Configure an optional automatic LRU cap on resident non-shell shards.
+    #[cfg(feature = "handler-shards")]
+    #[wasm_bindgen(js_name = setMaxLoadedShards)]
+    pub fn set_max_loaded_shards(&self, cap: Option<u32>) {
+        self.inner.set_max_loaded_shards(cap.map(|c| c as usize));
+    }
+
+    /// Prepare a route in one call: matches the route, atomically reserves its
+    /// required shard set, and returns a reusable `PreparedShardRoute` handle.
+    #[cfg(feature = "handler-shards")]
+    #[wasm_bindgen(js_name = prepareShardRoute)]
+    pub fn prepare_shard_route(
+        &self,
+        entry: &str,
+        request_path: &str,
+        mode: Option<String>,
+    ) -> Result<PreparedShardRoute, JsValue> {
+        let plan_mode = parse_shard_plan_mode(mode.as_deref())?;
+        let route = self
+            .inner
+            .prepare_shard_route(entry, request_path, plan_mode)
+            .map_err(shard_handler_error)?;
+        Ok(PreparedShardRoute {
+            inner: route,
+            handler: Arc::clone(&self.handler),
+            entry: entry.to_string(),
+            request_path: request_path.to_string(),
+        })
+    }
+
     /// Render from an existing JSON string.
     #[wasm_bindgen(js_name = render)]
     pub fn render(&self, state_json: &str, options: Option<Object>) -> Result<String, JsValue> {
@@ -176,7 +274,16 @@ impl Protocol {
     ) -> Result<String, JsValue> {
         self.inner
             .render_partial_json(state_json, entry_id, request_path, inventory_hex)
-            .map_err(|error| JsValue::from_str(&format!("render_partial failed: {error}")))
+            .map_err(|error| {
+                #[cfg(feature = "handler-shards")]
+                {
+                    shard_handler_error(error)
+                }
+                #[cfg(not(feature = "handler-shards"))]
+                {
+                    JsValue::from_str(&format!("render_partial failed: {error}"))
+                }
+            })
     }
 
     /// Return CSS token names in build order.
@@ -426,6 +533,142 @@ fn optional_string_property(options: &Object, key: &str) -> Result<Option<String
         .as_string()
         .map(Some)
         .ok_or_else(|| JsValue::from_str(&format!("'{key}' must be a string")))
+}
+
+/// Prepared route handle pinning required shards with a numeric hot-path API.
+#[cfg(feature = "handler-shards")]
+#[wasm_bindgen]
+pub struct PreparedShardRoute {
+    inner: HandlerPreparedShardRoute,
+    handler: Arc<WebUIHandler>,
+    entry: String,
+    request_path: String,
+}
+
+#[cfg(feature = "handler-shards")]
+#[wasm_bindgen]
+impl PreparedShardRoute {
+    /// Required non-shell shard IDs in topological dependency order.
+    #[wasm_bindgen(js_name = requiredShardIds)]
+    pub fn required_shard_ids(&self) -> Uint32Array {
+        Uint32Array::from(self.inner.required_shard_ids())
+    }
+
+    /// Non-shell shard IDs not yet resident when this route was prepared/refreshed.
+    #[wasm_bindgen(js_name = missingShardIds)]
+    pub fn missing_shard_ids(&self) -> Uint32Array {
+        Uint32Array::from(self.inner.missing_shard_ids())
+    }
+
+    /// Whether every required shard is resident and ready to render.
+    #[wasm_bindgen(js_name = isReady)]
+    pub fn is_ready(&self) -> bool {
+        self.inner.is_ready()
+    }
+
+    /// Re-check residency after calling `protocol.loadShard(...)`, without rematching.
+    #[wasm_bindgen(js_name = refresh)]
+    pub fn refresh(&mut self) -> Result<bool, JsValue> {
+        self.inner.refresh().map_err(shard_handler_error)
+    }
+
+    /// Render a full document or fragment using the pinned resident view.
+    #[wasm_bindgen(js_name = render)]
+    pub fn render(&self, state_json: &str) -> Result<String, JsValue> {
+        let mut writer = StringWriter {
+            content: String::with_capacity(4096),
+        };
+        let options = RenderOptions::new(&self.entry, &self.request_path);
+        let result = with_thread_local_tape(state_json, |tape| {
+            self.inner
+                .render_with(&self.handler, tape, &options, &mut writer)
+                .map_err(shard_handler_error)
+        })
+        .unwrap_or_else(|error| {
+            Err(JsValue::from_str(
+                &WasmError::State(error.to_string()).to_string(),
+            ))
+        });
+        result?;
+        Ok(writer.content)
+    }
+
+    /// Render a partial-navigation JSON response using the pinned resident view.
+    #[cfg(feature = "handler-partial")]
+    #[wasm_bindgen(js_name = renderPartial)]
+    pub fn render_partial(
+        &self,
+        state_json: &str,
+        style_inventory: &str,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .render_partial_json(state_json, style_inventory)
+            .map_err(shard_handler_error)
+    }
+
+    /// Open a progressive `StreamingSession` pinned to this route's immutable view.
+    #[cfg(feature = "handler-streaming")]
+    #[wasm_bindgen(js_name = streamResponse)]
+    pub fn stream_response(&self, options: Option<Object>) -> Result<StreamingSession, JsValue> {
+        let mut session_options =
+            SessionOptions::new(self.entry.clone(), self.request_path.clone());
+        if let Some(options) = options {
+            session_options.nonce = optional_string_property(&options, "nonce")?;
+            session_options.head_inject = optional_string_property(&options, "headInject")?;
+            session_options.body_inject = optional_string_property(&options, "bodyInject")?;
+        }
+        self.inner
+            .stream_response(Arc::clone(&self.handler), session_options)
+            .map(|inner| StreamingSession { inner })
+            .map_err(shard_handler_error)
+    }
+}
+
+#[cfg(feature = "handler-shards")]
+fn parse_shard_plan_mode(mode: Option<&str>) -> Result<ShardPlanMode, JsValue> {
+    match mode {
+        None | Some("buffered") => Ok(ShardPlanMode::Buffered),
+        Some("streaming") => Ok(ShardPlanMode::Streaming),
+        Some(other) => Err(JsValue::from_str(&format!(
+            "unknown shard plan mode '{other}'; expected 'buffered' or 'streaming'"
+        ))),
+    }
+}
+
+#[cfg(feature = "handler-shards")]
+#[cold]
+#[inline(never)]
+fn shard_handler_error(error: HandlerError) -> JsValue {
+    if let HandlerError::MissingShard(ref missing) = error {
+        let js_err = JsError::new(&missing.to_string());
+        let _ = Reflect::set(
+            js_err.as_ref(),
+            &JsValue::from_str("code"),
+            &JsValue::from_str("WEBUI_MISSING_SHARD"),
+        );
+        let _ = Reflect::set(
+            js_err.as_ref(),
+            &JsValue::from_str("shardId"),
+            &JsValue::from_f64(f64::from(missing.shard_id)),
+        );
+        let _ = Reflect::set(
+            js_err.as_ref(),
+            &JsValue::from_str("shardName"),
+            &JsValue::from_str(&missing.shard_name),
+        );
+        let _ = Reflect::set(
+            js_err.as_ref(),
+            &JsValue::from_str("href"),
+            &JsValue::from_str(&missing.href),
+        );
+        let _ = Reflect::set(
+            js_err.as_ref(),
+            &JsValue::from_str("fragmentId"),
+            &JsValue::from_str(&missing.fragment_id),
+        );
+        return js_err.into();
+    }
+    JsValue::from_str(&error.to_string())
 }
 
 #[cfg(test)]

@@ -2267,3 +2267,170 @@ fn invalid_utf8_c_strings_are_rejected_without_ub() {
         webui_handler_destroy(handler);
     }
 }
+
+#[test]
+fn sharded_protocol_create_load_render_evict_and_null_guards() {
+    use webui_ffi::{
+        webui_protocol_create_from_shell, webui_protocol_evict_shard, webui_protocol_load_shard,
+        webui_protocol_missing_shards_for_route,
+    };
+    use webui_protocol::shards::{
+        encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, sha256_hex,
+        sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION, SHARD_FLAG_HAS_DIRECT_ROUTE,
+        SHARD_FLAG_REACHES_ROUTE,
+    };
+    use webui_protocol::{
+        web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
+        ShardEdgeKind, ShardFragmentBody, ShardFragmentInfo, ShardRouteRecord, WebUIFragmentRoute,
+    };
+
+    let mut catalog = WebUIProtocol::new(HashMap::new());
+    catalog.build_id =
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let route = WebUIFragmentRoute {
+        path: "/mail".to_string(),
+        fragment_id: "mail-page".to_string(),
+        ..Default::default()
+    };
+    let entry_body = FragmentList {
+        fragments: vec![WebUIFragment {
+            fragment: Some(Fragment::Route(route.clone())),
+        }],
+        contains_boundary: false,
+    };
+    let mail_body = FragmentList {
+        fragments: vec![WebUIFragment::raw("<main>Mail FFI</main>")],
+        contains_boundary: false,
+    };
+    let shard = ProtocolShard {
+        schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+        build_id: catalog.build_id.clone(),
+        shard_id: 1,
+        name: "mail".to_string(),
+        depends_on: Vec::new(),
+        bodies: vec![ShardFragmentBody {
+            global_slot: 1,
+            body: Some(mail_body),
+        }],
+    };
+    let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
+    let shell = ProtocolShell {
+        schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+        catalog: Some(catalog),
+        entry_id: "index.html".to_string(),
+        directory: vec![
+            ShardFragmentInfo {
+                fragment_id: "index.html".to_string(),
+                owner_shard: 0,
+                local_slot: 0,
+                edge_words: vec![0, ShardEdgeKind::Route as u32, 0],
+                flags: SHARD_FLAG_REACHES_ROUTE | SHARD_FLAG_HAS_DIRECT_ROUTE,
+                fragment_count: 1,
+            },
+            ShardFragmentInfo {
+                fragment_id: "mail-page".to_string(),
+                owner_shard: 1,
+                local_slot: 0,
+                edge_words: Vec::new(),
+                flags: 0,
+                fragment_count: 1,
+            },
+        ],
+        shell_bodies: vec![ShardFragmentBody {
+            global_slot: 0,
+            body: Some(entry_body),
+        }],
+        shards: vec![ProtocolShardDescriptor {
+            shard_id: 1,
+            name: "mail".to_string(),
+            href: format!(
+                "protocol-shards/shard.mail.{}.bin",
+                sha256_hex(&shard_bytes)
+            ),
+            content_hash: sha256_prefixed(&shard_bytes),
+            byte_length: u32::try_from(shard_bytes.len()).expect("len"),
+            depends_on: Vec::new(),
+            record_count: 1,
+        }],
+        boundaries: Vec::new(),
+        has_virtual_repeats: false,
+        misplaced_streaming_root_openings: false,
+        routes: vec![ShardRouteRecord { route: Some(route) }],
+    };
+    let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
+
+    unsafe {
+        // Null guards must fail cleanly without panicking.
+        assert!(webui_protocol_create_from_shell(std::ptr::null(), 0).is_null());
+        assert_eq!(
+            webui_protocol_load_shard(std::ptr::null(), 1, std::ptr::null(), 0),
+            -1
+        );
+        assert_eq!(webui_protocol_evict_shard(std::ptr::null(), 1), -1);
+        assert!(webui_protocol_missing_shards_for_route(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0
+        )
+        .is_null());
+
+        let protocol = webui_protocol_create_from_shell(shell_bytes.as_ptr(), shell_bytes.len());
+        assert!(
+            !protocol.is_null(),
+            "shell load failed: {:?}",
+            last_error_string()
+        );
+        let handler = webui_handler_create();
+        let entry = CString::new("index.html").unwrap();
+        let path = CString::new("/mail").unwrap();
+        let state = CString::new("{}").unwrap();
+
+        // Missing shards reports shard 1 ("mail") before load.
+        let missing_ptr =
+            webui_protocol_missing_shards_for_route(protocol, entry.as_ptr(), path.as_ptr(), 0);
+        assert!(!missing_ptr.is_null());
+        let missing_json = CStr::from_ptr(missing_ptr).to_str().unwrap().to_string();
+        webui_free(missing_ptr);
+        assert!(missing_json.contains("\"name\":\"mail\""), "{missing_json}");
+
+        // Render before load fails explicitly.
+        assert!(webui_handler_render(
+            handler,
+            protocol,
+            state.as_ptr(),
+            entry.as_ptr(),
+            path.as_ptr()
+        )
+        .is_null());
+
+        // Load shard 1 -> missing becomes empty -> render succeeds!
+        assert_eq!(
+            webui_protocol_load_shard(protocol, 1, shard_bytes.as_ptr(), shard_bytes.len()),
+            0
+        );
+        let missing_after =
+            webui_protocol_missing_shards_for_route(protocol, entry.as_ptr(), path.as_ptr(), 0);
+        assert_eq!(CStr::from_ptr(missing_after).to_str().unwrap(), "[]");
+        webui_free(missing_after);
+
+        let rendered = webui_handler_render(
+            handler,
+            protocol,
+            state.as_ptr(),
+            entry.as_ptr(),
+            path.as_ptr(),
+        );
+        assert!(!rendered.is_null());
+        let html = take_rendered_document(rendered);
+        assert!(html.contains("<main>Mail FFI</main>"), "{html}");
+
+        // Evict shard 1 -> returns 1 (evicted), shell 0 returns 0.
+        assert_eq!(webui_protocol_evict_shard(protocol, 0), 0);
+        assert_eq!(webui_protocol_evict_shard(protocol, 1), 1);
+        assert_eq!(webui_protocol_evict_shard(protocol, 1), 0);
+
+        webui_protocol_destroy(protocol);
+        webui_handler_destroy(handler);
+    }
+}

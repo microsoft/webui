@@ -99,6 +99,81 @@ pub struct JsCssManifest {
     pub route_closures: HashMap<String, Vec<String>>,
 }
 
+/// Explicit route-group assignment for opt-in protocol sharding.
+#[derive(Default, Clone)]
+#[napi(object)]
+pub struct JsProtocolShardGroup {
+    /// Unique lowercase ASCII shard slug (`shell`, `common`, `overlays` reserved).
+    pub name: String,
+    /// Route path prefixes assigned to this shard group.
+    pub prefixes: Vec<String>,
+    /// Optional explicit `<if lazy>` fragment IDs assigned to this group.
+    pub lazy_regions: Option<Vec<String>>,
+}
+
+/// Opt-in build-time route-split protocol sharding configuration.
+#[derive(Default, Clone)]
+#[napi(object)]
+pub struct JsProtocolShardOptions {
+    /// Explicit route-group rules. When omitted, auto-partitions top-level route segments.
+    pub route_groups: Option<Vec<JsProtocolShardGroup>>,
+    /// Multi-group shared component strategy: `"common"` (default) or `"shell"`.
+    pub shared_strategy: Option<String>,
+    /// Split non-route shell `<if lazy>` overlays into an on-demand `overlays` shard (default: `true`).
+    pub split_lazy_overlays: Option<bool>,
+    /// Exact paths precompiled into `shards.json`'s `offlineRoutes` disk-precache recipes.
+    pub offline_routes: Option<Vec<String>>,
+    /// Output-relative POSIX subdirectory (default: `"protocol-shards"`).
+    pub out_dir: Option<String>,
+}
+
+/// One emitted binary protocol shell artifact.
+#[napi(object)]
+pub struct JsProtocolArtifact {
+    /// Output-root-relative POSIX path (e.g. `"protocol-shards/shell.<64-hex>.bin"`).
+    pub href: String,
+    /// Full `"sha256:<64-hex>"` content digest of `bytes`.
+    pub content_hash: String,
+    /// Exact byte length of `bytes`.
+    pub byte_length: u32,
+    /// Complete binary payload including magic prefix.
+    pub bytes: Buffer,
+}
+
+/// One independently loadable route-split protocol shard artifact.
+#[napi(object)]
+pub struct JsProtocolShardArtifact {
+    /// Dense 1-based shard ID (`0` is reserved for shell).
+    pub id: u32,
+    /// Stable shard slug (e.g. `"common"`, `"mail"`, `"overlays"`).
+    pub name: String,
+    /// Output-root-relative POSIX path.
+    pub href: String,
+    /// Full `"sha256:<64-hex>"` content digest of `bytes`.
+    pub content_hash: String,
+    /// Exact byte length of `bytes`.
+    pub byte_length: u32,
+    /// Prerequisite shard IDs in topological dependency order.
+    pub depends_on: Vec<u32>,
+    /// Number of fragment records owned by this shard.
+    pub record_count: u32,
+    /// Complete binary payload including magic prefix.
+    pub bytes: Buffer,
+}
+
+/// Emitted route-split protocol shell, shard binaries, and `shards.json` manifest.
+#[napi(object)]
+pub struct JsProtocolShardsOutput {
+    /// Validated output-relative POSIX subdirectory.
+    pub out_dir: String,
+    /// Global shell envelope artifact.
+    pub shell: JsProtocolArtifact,
+    /// Independently loadable shard binaries ordered by `id`.
+    pub shards: Vec<JsProtocolShardArtifact>,
+    /// Deterministic JSON content for `<outDir>/shards.json`.
+    pub manifest_json: String,
+}
+
 /// Result of a successful build operation.
 #[napi(object)]
 pub struct JsBuildResult {
@@ -142,6 +217,8 @@ pub struct JsBuildResult {
     /// Non-fatal build advisories (plain text), e.g. CSS tokens used only with a
     /// literal `var()` fallback and absent from every theme.
     pub warnings: Vec<String>,
+    /// Opt-in route-split protocol shell, shard binaries, and `shards.json` manifest.
+    pub protocol_shards: Option<JsProtocolShardsOutput>,
     /// Build statistics.
     pub stats: JsBuildStats,
 }
@@ -332,4 +409,7 @@ pub struct JsBuildOptions {
     /// Optional runtime import specifier override for emitted split AOT client
     /// ES modules (defaults to `"@microsoft/webui-framework/aot-runtime.js"`).
     pub js_client_runtime_specifier: Option<String>,
+    /// Emit opt-in route-split protocol shards (`shell.<hash>.bin`,
+    /// `shard.<name>.<hash>.bin`, `shards.json`) alongside monolithic `protocol.bin`.
+    pub protocol_shards: Option<Either<bool, JsProtocolShardOptions>>,
 }

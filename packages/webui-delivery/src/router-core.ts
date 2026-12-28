@@ -683,7 +683,7 @@ export class WebUIRouter {
   ): Promise<StreamingPartialResponse | null> {
     const epoch = inventoryEpoch();
     const fullPath = prependBasePath(requestPath, this.basePath);
-    const headers = resourceHeaders((this.config.transport ?? jsonTransport).accept);
+    const headers = resourceHeaders((this.config.transport ?? jsonTransport).accept, speculative);
 
     const request = new ResourceRequest(signal, this.timeoutMs);
     const requestController = request.controller;
