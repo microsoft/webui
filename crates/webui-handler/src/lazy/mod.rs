@@ -75,7 +75,7 @@ pub(crate) fn select<'protocol>(
         .render
         .index(input.entry)
         .ok_or_else(|| HandlerError::MissingFragment(input.entry.to_owned()))?;
-    if input.index.records[slot].flags & HAS_LAZY == 0 {
+    if input.index.flags[slot] & HAS_LAZY == 0 {
         return Ok(HashSet::new());
     }
     let mut selection = Selection {
@@ -157,12 +157,13 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 next,
                 matched,
             } => {
-                let Some(step) = self.input.index.records[slot].steps.get(next).cloned() else {
+                let record = self.record(slot)?;
+                let Some(&step) = self.input.index.steps(slot, record.fragments).get(next) else {
                     return Ok(());
                 };
-                let consumed = match (&step, matched) {
+                let consumed = match (step, matched) {
                     (Step::Route(position), Some((best_idx, consumed)))
-                        if *position == best_idx =>
+                        if position as usize == best_idx =>
                     {
                         Some(consumed)
                     }
@@ -218,10 +219,11 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
         match step {
             Step::Component {
                 position,
-                attributes,
+                attr_start,
+                attr_end,
             } => {
                 let Some(Fragment::Component(component)) =
-                    record.fragments[position].fragment.as_ref()
+                    record.fragments[position as usize].fragment.as_ref()
                 else {
                     return Err(invalid_plan());
                 };
@@ -230,7 +232,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                     return Ok(());
                 }
                 let mut scope = Scope::new(self.loops.len());
-                for position in attributes {
+                for position in attr_start as usize..attr_end as usize {
                     if let Some(Fragment::Attribute(attribute)) =
                         record.fragments[position].fragment.as_ref()
                     {
@@ -247,7 +249,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 self.component(target, scope)
             }
             Step::Condition(position) => {
-                let fragment = record.fragments[position].fragment.as_ref();
+                let fragment = record.fragments[position as usize].fragment.as_ref();
                 let (condition, lazy) = match fragment {
                     Some(Fragment::IfCond(condition)) => (condition, condition.lazy),
                     _ => return Err(invalid_plan()),
@@ -266,7 +268,8 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 Ok(())
             }
             Step::Repeat(position) => {
-                let Some(Fragment::ForLoop(repeat)) = record.fragments[position].fragment.as_ref()
+                let Some(Fragment::ForLoop(repeat)) =
+                    record.fragments[position as usize].fragment.as_ref()
                 else {
                     return Err(invalid_plan());
                 };
@@ -290,7 +293,8 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 Ok(())
             }
             Step::Route(position) => {
-                let Some(Fragment::Route(route)) = record.fragments[position].fragment.as_ref()
+                let Some(Fragment::Route(route)) =
+                    record.fragments[position as usize].fragment.as_ref()
                 else {
                     return Err(invalid_plan());
                 };

@@ -1295,12 +1295,12 @@ mod tests {
                 FragmentList {
                     contains_boundary: false,
                     fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "item".to_string(),
                             collection: "items".to_string(),
                             fragment_id: "for-0".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     }],
                 },
             ),
@@ -1338,11 +1338,11 @@ mod tests {
                 FragmentList {
                     contains_boundary: false,
                     fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::IfCond(WebUIFragmentIf {
+                        fragment: Some(Fragment::IfCond(Box::new(WebUIFragmentIf {
                             condition: None,
                             fragment_id: "if-0".to_string(),
                             lazy: false,
-                        })),
+                        }))),
                     }],
                 },
             ),
@@ -1379,12 +1379,12 @@ mod tests {
                 FragmentList {
                     contains_boundary: false,
                     fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUIFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUIFragmentRoute {
                             path: "/about".to_string(),
                             fragment_id: "about-page".to_string(),
                             exact: true,
                             ..Default::default()
-                        })),
+                        }))),
                     }],
                 },
             ),
@@ -1420,12 +1420,12 @@ mod tests {
                             })),
                         },
                         WebUIFragment {
-                            fragment: Some(Fragment::Attribute(
+                            fragment: Some(Fragment::Attribute(Box::new(
                                 webui_protocol::WebUIFragmentAttribute {
                                     name: "playing".to_string(),
                                     ..Default::default()
                                 },
-                            )),
+                            ))),
                         },
                         WebUIFragment {
                             fragment: Some(Fragment::Raw(WebUIFragmentRaw {

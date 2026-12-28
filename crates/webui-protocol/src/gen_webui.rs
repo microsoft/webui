@@ -275,12 +275,12 @@ pub mod web_ui_fragment {
     pub enum Fragment {
         Raw(super::WebUiFragmentRaw),
         Component(super::WebUiFragmentComponent),
-        ForLoop(super::WebUiFragmentFor),
+        ForLoop(Box<super::WebUiFragmentFor>),
         Signal(super::WebUiFragmentSignal),
-        IfCond(super::WebUiFragmentIf),
-        Attribute(super::WebUiFragmentAttribute),
+        IfCond(Box<super::WebUiFragmentIf>),
+        Attribute(Box<super::WebUiFragmentAttribute>),
         Plugin(super::WebUiFragmentPlugin),
-        Route(super::WebUiFragmentRoute),
+        Route(Box<super::WebUiFragmentRoute>),
         Outlet(super::WebUiFragmentOutlet),
         Boundary(Box<super::WebUiFragmentBoundary>),
         /// Closes the inline boundary tape opened by the matching Boundary start in
@@ -502,7 +502,7 @@ pub mod condition_expr {
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[derive(Clone, PartialEq, Debug)]
     pub enum Expr {
-        Predicate(super::Predicate),
+        Predicate(Box<super::Predicate>),
         Not(Box<super::NotCondition>),
         Compound(Box<super::CompoundCondition>),
         Identifier(super::IdentifierCondition),
@@ -921,12 +921,12 @@ impl web_ui_fragment::Fragment {
     pub(crate) fn encode_wire(&self, buf: &mut Vec<u8>) { match self {
         Self::Raw(v) => crate::wire::encode_message(1, v, buf),
         Self::Component(v) => crate::wire::encode_message(2, v, buf),
-        Self::ForLoop(v) => crate::wire::encode_message(3, v, buf),
+        Self::ForLoop(v) => crate::wire::encode_message(3, v.as_ref(), buf),
         Self::Signal(v) => crate::wire::encode_message(4, v, buf),
-        Self::IfCond(v) => crate::wire::encode_message(5, v, buf),
-        Self::Attribute(v) => crate::wire::encode_message(6, v, buf),
+        Self::IfCond(v) => crate::wire::encode_message(5, v.as_ref(), buf),
+        Self::Attribute(v) => crate::wire::encode_message(6, v.as_ref(), buf),
         Self::Plugin(v) => crate::wire::encode_message(7, v, buf),
-        Self::Route(v) => crate::wire::encode_message(8, v, buf),
+        Self::Route(v) => crate::wire::encode_message(8, v.as_ref(), buf),
         Self::Outlet(v) => crate::wire::encode_message(9, v, buf),
         Self::Boundary(v) => crate::wire::encode_message(10, v.as_ref(), buf),
         Self::BoundaryEnd(v) => { crate::wire::encode_key(11, crate::wire::WIRE_VARINT, buf); crate::wire::encode_varint(u64::from(*v), buf); }
@@ -934,12 +934,12 @@ impl web_ui_fragment::Fragment {
     pub(crate) fn merge_field(slot: &mut Option<Self>, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Raw(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Raw(<WebUiFragmentRaw as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
         2 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Component(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Component(<WebUiFragmentComponent as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
-        3 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::ForLoop(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::ForLoop(<WebUiFragmentFor as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
+        3 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::ForLoop(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::ForLoop(Box::new(<WebUiFragmentFor as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         4 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Signal(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Signal(<WebUiFragmentSignal as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
-        5 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::IfCond(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::IfCond(<WebUiFragmentIf as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
-        6 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Attribute(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Attribute(<WebUiFragmentAttribute as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
+        5 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::IfCond(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::IfCond(Box::new(<WebUiFragmentIf as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
+        6 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Attribute(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Attribute(Box::new(<WebUiFragmentAttribute as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         7 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Plugin(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Plugin(<WebUiFragmentPlugin as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
-        8 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Route(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Route(<WebUiFragmentRoute as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
+        8 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Route(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Route(Box::new(<WebUiFragmentRoute as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         9 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Outlet(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Outlet(<WebUiFragmentOutlet as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
         10 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Boundary(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Boundary(Box::new(<WebUiFragmentBoundary as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         11 => { *slot = Some(Self::BoundaryEnd(crate::wire::read_u32(wire_type, input)?)); Ok(()) }
@@ -948,13 +948,13 @@ impl web_ui_fragment::Fragment {
 }
 impl condition_expr::Expr {
     pub(crate) fn encode_wire(&self, buf: &mut Vec<u8>) { match self {
-        Self::Predicate(v) => crate::wire::encode_message(1, v, buf),
+        Self::Predicate(v) => crate::wire::encode_message(1, v.as_ref(), buf),
         Self::Not(v) => crate::wire::encode_message(2, v.as_ref(), buf),
         Self::Compound(v) => crate::wire::encode_message(3, v.as_ref(), buf),
         Self::Identifier(v) => crate::wire::encode_message(4, v, buf),
     } }
     pub(crate) fn merge_field(slot: &mut Option<Self>, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
-        1 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Predicate(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Predicate(<Predicate as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
+        1 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Predicate(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Predicate(Box::new(<Predicate as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         2 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Not(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Not(Box::new(<NotCondition as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         3 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Compound(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Compound(Box::new(<CompoundCondition as WireMessage>::decode_wire(sub, depth + 1)?))); Ok(()) } }
         4 => { let mut sub = crate::wire::read_len_slice(wire_type, input)?; if let Some(Self::Identifier(existing)) = slot { existing.merge_wire(&mut sub, depth + 1) } else { *slot = Some(Self::Identifier(<IdentifierCondition as WireMessage>::decode_wire(sub, depth + 1)?)); Ok(()) } }
@@ -1125,6 +1125,28 @@ impl WireMessage for WebUiProtocol {
         crate::wire::encode_string(15, &self.asset_base, buf);
         crate::wire::encode_string_message_map(16, &self.hydration_reads, buf);
     }
+    fn merge_wire(&mut self, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> {
+        if depth > crate::wire::MAX_RECURSION_DEPTH {
+            return Err(crate::wire::WireError::RecursionLimit);
+        }
+        if !input.is_empty() {
+            let counts = crate::wire::count_len_fields_array::<17>(input);
+            if counts[1] > 0 { self.fragments.reserve(counts[1]); }
+            if counts[2] > 0 { self.tokens.reserve_exact(counts[2]); }
+            if counts[3] > 0 { self.components.reserve(counts[3]); }
+            if counts[7] > 0 { self.module_preloads.reserve_exact(counts[7]); }
+            if counts[10] > 0 { self.style_closures.reserve(counts[10]); }
+            if counts[11] > 0 { self.style_chunks.reserve_exact(counts[11]); }
+            if counts[12] > 0 { self.component_asset_style_preloads.reserve_exact(counts[12]); }
+            if counts[14] > 0 { self.client_fragments.reserve(counts[14]); }
+            if counts[16] > 0 { self.hydration_reads.reserve(counts[16]); }
+        }
+        while !input.is_empty() {
+            let (tag, wire_type) = crate::wire::read_tag(input)?;
+            self.merge_field(tag, wire_type, input, depth)?;
+        }
+        Ok(())
+    }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => crate::wire::merge_string_message_map(wire_type, input, &mut self.fragments, depth),
         2 => { self.tokens.push(crate::wire::read_string(wire_type, input)?); Ok(()) }
@@ -1179,6 +1201,22 @@ impl WireMessage for FragmentList {
     fn encode_wire(&self, buf: &mut Vec<u8>) {
         crate::wire::encode_message_repeated(1, &self.fragments, buf);
         crate::wire::encode_bool(2, self.contains_boundary, buf);
+    }
+    fn merge_wire(&mut self, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> {
+        if depth > crate::wire::MAX_RECURSION_DEPTH {
+            return Err(crate::wire::WireError::RecursionLimit);
+        }
+        if !input.is_empty() {
+            let count = crate::wire::count_len_fields(input, 1);
+            if count > 0 {
+                self.fragments.reserve_exact(count);
+            }
+        }
+        while !input.is_empty() {
+            let (tag, wire_type) = crate::wire::read_tag(input)?;
+            self.merge_field(tag, wire_type, input, depth)?;
+        }
+        Ok(())
     }
     fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
         1 => crate::wire::merge_message_repeated(wire_type, input, &mut self.fragments, depth),

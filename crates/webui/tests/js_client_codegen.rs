@@ -1200,33 +1200,19 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     assert!(dotted_mod.contains("_r1(\"my-card.v2\",_c0"));
 
     // Self-referential relative route cycle must return Err(InvalidProtocol), never hang.
-    use webui_protocol::{
-        web_ui_fragment::Fragment, FragmentList, WebUIFragment, WebUIFragmentRoute, WebUIProtocol,
-    };
+    use webui_protocol::{FragmentList, WebUIFragment, WebUIProtocol};
     let mut cyc = WebUIProtocol::default();
     cyc.fragments.insert(
         "index.html".to_owned(),
         FragmentList {
-            fragments: vec![WebUIFragment {
-                fragment: Some(Fragment::Route(WebUIFragmentRoute {
-                    path: "next".to_owned(),
-                    fragment_id: "loop-frag".to_owned(),
-                    ..Default::default()
-                })),
-            }],
+            fragments: vec![WebUIFragment::route("next", "loop-frag")],
             ..Default::default()
         },
     );
     cyc.fragments.insert(
         "loop-frag".to_owned(),
         FragmentList {
-            fragments: vec![WebUIFragment {
-                fragment: Some(Fragment::Route(WebUIFragmentRoute {
-                    path: "next".to_owned(),
-                    fragment_id: "loop-frag".to_owned(),
-                    ..Default::default()
-                })),
-            }],
+            fragments: vec![WebUIFragment::route("next", "loop-frag")],
             ..Default::default()
         },
     );

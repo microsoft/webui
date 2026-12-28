@@ -1834,15 +1834,7 @@ mod tests {
                     WebUIFragment::raw("<!doctype html><html><head>"),
                     WebUIFragment::signal("}}}webui:head_end", true),
                     WebUIFragment::raw("</head><body>"),
-                    WebUIFragment {
-                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
-                            webui_protocol::WebUIFragmentRoute {
-                                path: "/grid".to_string(),
-                                fragment_id: "light-grid".to_string(),
-                                ..Default::default()
-                            },
-                        )),
-                    },
+                    WebUIFragment::route("/grid", "light-grid"),
                     WebUIFragment::signal("}}}webui:body_end", true),
                     WebUIFragment::raw("</body></html>"),
                 ],
@@ -1908,15 +1900,7 @@ mod tests {
                     WebUIFragment::raw("<!doctype html><html><head>"),
                     WebUIFragment::signal("}}}webui:head_end", true),
                     WebUIFragment::raw("</head><body>"),
-                    WebUIFragment {
-                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
-                            webui_protocol::WebUIFragmentRoute {
-                                path: "/wrapped".to_string(),
-                                fragment_id: "wrapped-list".to_string(),
-                                ..Default::default()
-                            },
-                        )),
-                    },
+                    WebUIFragment::route("/wrapped", "wrapped-list"),
                     WebUIFragment::signal("}}}webui:body_end", true),
                     WebUIFragment::raw("</body></html>"),
                 ],

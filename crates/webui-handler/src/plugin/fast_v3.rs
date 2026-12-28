@@ -520,14 +520,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".to_string(),
                                 template: "attr-title".to_string(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),

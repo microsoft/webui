@@ -55,7 +55,7 @@ impl CompiledRouteIndex {
         for fragment_list in protocol.fragments.values() {
             for fragment in &fragment_list.fragments {
                 if let Some(Fragment::Route(route)) = fragment.fragment.as_ref() {
-                    pending.push(route);
+                    pending.push(route.as_ref());
                 }
             }
         }
