@@ -31,7 +31,6 @@ export interface ComponentStyleRuntime {
     host: HTMLElement,
   ) => Promise<void> | undefined;
   pt?: typeof import('./link-styles.js').prepareTemplateLinkStyles;
-  pr?: typeof import('./link-styles.js').prepareRegisteredLinkStyles;
   ps?: typeof import('./link-styles.js').prepareComponentStyleLinks;
   hl?: typeof import('./link-styles.js').templateMayContainLinkStyles;
   il?: typeof import('./link-styles.js').installAotTemplateLinkStyles;

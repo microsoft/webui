@@ -301,4 +301,26 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
       `CDP JSHeapUsedSize grew by ${heapDeltaBytes} bytes after churn`,
     ).toBeLessThanOrEqual(4 * 1024 * 1024);
   });
+
+  test('10. virtualized <for> inside <if> trims off-viewport SSR rows without pinning them in parent view .n', async ({ page }) => {
+    await page.waitForFunction(() => {
+      const el = document.querySelector('leak-virtual-if') as { $ready?: boolean } | null;
+      return el?.$ready === true;
+    });
+    const trimmed = await page.evaluate(() => window.__leakHarness.collectTrimmedVirtualSsrRows());
+    expect(trimmed.generalTrimmed).toBeGreaterThanOrEqual(20);
+    expect(trimmed.leafTrimmed).toBeGreaterThanOrEqual(20);
+
+    const generalGc = await waitForCollection(page, cdp, 'virtual-ssr-general');
+    expect(
+      generalGc.alive,
+      `virtualized general <for> inside <if> pinned ${generalGc.alive}/${generalGc.total} detached SSR rows`,
+    ).toBe(0);
+
+    const leafGc = await waitForCollection(page, cdp, 'virtual-ssr-leaf');
+    expect(
+      leafGc.alive,
+      `virtualized leaf <for> inside <if> pinned ${leafGc.alive}/${leafGc.total} detached SSR rows`,
+    ).toBe(0);
+  });
 });

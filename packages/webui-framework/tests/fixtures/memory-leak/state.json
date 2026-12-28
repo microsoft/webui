@@ -10,5 +10,28 @@
   "title": "seed",
   "active": false,
   "showNote": false,
-  "note": ""
+  "note": "",
+  "showVirtual": true,
+  "virtualRows": [
+    { "id": 1, "label": "V0", "flag": true }, { "id": 2, "label": "V1", "flag": false },
+    { "id": 3, "label": "V2", "flag": true }, { "id": 4, "label": "V3", "flag": false },
+    { "id": 5, "label": "V4", "flag": true }, { "id": 6, "label": "V5", "flag": false },
+    { "id": 7, "label": "V6", "flag": true }, { "id": 8, "label": "V7", "flag": false },
+    { "id": 9, "label": "V8", "flag": true }, { "id": 10, "label": "V9", "flag": false },
+    { "id": 11, "label": "V10", "flag": true }, { "id": 12, "label": "V11", "flag": false },
+    { "id": 13, "label": "V12", "flag": true }, { "id": 14, "label": "V13", "flag": false },
+    { "id": 15, "label": "V14", "flag": true }, { "id": 16, "label": "V15", "flag": false },
+    { "id": 17, "label": "V16", "flag": true }, { "id": 18, "label": "V17", "flag": false },
+    { "id": 19, "label": "V18", "flag": true }, { "id": 20, "label": "V19", "flag": false },
+    { "id": 21, "label": "V20", "flag": true }, { "id": 22, "label": "V21", "flag": false },
+    { "id": 23, "label": "V22", "flag": true }, { "id": 24, "label": "V23", "flag": false },
+    { "id": 25, "label": "V24", "flag": true }, { "id": 26, "label": "V25", "flag": false },
+    { "id": 27, "label": "V26", "flag": true }, { "id": 28, "label": "V27", "flag": false },
+    { "id": 29, "label": "V28", "flag": true }, { "id": 30, "label": "V29", "flag": false },
+    { "id": 31, "label": "V30", "flag": true }, { "id": 32, "label": "V31", "flag": false },
+    { "id": 33, "label": "V32", "flag": true }, { "id": 34, "label": "V33", "flag": false },
+    { "id": 35, "label": "V34", "flag": true }, { "id": 36, "label": "V35", "flag": false },
+    { "id": 37, "label": "V36", "flag": true }, { "id": 38, "label": "V37", "flag": false },
+    { "id": 39, "label": "V38", "flag": true }, { "id": 40, "label": "V39", "flag": false }
+  ]
 }

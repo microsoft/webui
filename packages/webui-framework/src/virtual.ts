@@ -81,7 +81,7 @@ export const VIRTUAL_BASE_CSS =
 export type { VirtualFocusRecoveredDetail, VirtualRangeDetail, VirtualScrollToOptions };
 
 const EMPTY: readonly unknown[] = [];
-const { abs, ceil, floor, max, min } = Math;
+const { abs, ceil, floor, max, min, round } = Math;
 const PASSIVE = { passive: true } as const;
 const ROOT_EVS = ['scroll', 'scrollend', 'wheel', 'keydown', 'pointerdown', 'touchstart'] as const;
 const EL_EVS = ['focusin', 'focusout', 'compositionstart', 'compositionend'] as const;
@@ -109,7 +109,6 @@ const cAF: (id: number) => void = globalThis.cancelAnimationFrame ?? clearTimeou
 
 // ── Cross-Shadow DOM, CSS, Spacer & ARIA Helpers ────────────────────
 
-function rootOf(n: Node): Node { for (; n.parentNode; n = n.parentNode); return n; }
 function parentOf(n: Node | null): Node | null {
   return !n ? null : n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host : null);
 }
@@ -130,7 +129,7 @@ function findById(el: HTMLElement, id: string): HTMLElement | null {
 function ensureCss(node: Node): void {
   const doc = node.ownerDocument;
   if (!doc) return;
-  const root = rootOf(node);
+  const root = node.getRootNode();
   const isDoc = root.nodeType === 9;
   if (!isDoc && !(root.nodeType === 11 && (root as ShadowRoot).host)) return;
   if (styledRoots.has(root)) return;
@@ -173,8 +172,7 @@ function mkSpacer(doc: Document, p: VirtualPlanV1, tok: string): HTMLElement {
 function setSpacer(sp: Element, p: VirtualPlanV1, px: number): void {
   const t = (p.ck === CK_TBODY ? sp.firstElementChild : sp) as HTMLElement | null;
   if (!t) return;
-  const v = `${px > 0 ? Math.round(px * 100) / 100 : 0}px`;
-  if (t.style.blockSize !== v) t.style.blockSize = v;
+  setCss(t, 'blockSize', `${px > 0 ? round(px * 100) / 100 : 0}px`);
   sp.removeAttribute('data-wv-s');
 }
 
@@ -359,7 +357,7 @@ function hasPop(el: Element): boolean {
     const cur = st.pop()!;
     if (pop(cur) || (cur.localName === 'dialog' && (cur as HTMLDialogElement).open)) return true;
     const id = cur.getAttribute('popovertarget');
-    if (id) { const p = (rootOf(cur) as Document).getElementById?.(id); if (p && pop(p)) return true; }
+    if (id) { const p = (cur.getRootNode() as Document).getElementById?.(id); if (p && pop(p)) return true; }
     for (let c = cur.shadowRoot?.firstElementChild; c; c = c.nextElementSibling) st.push(c);
     for (let c = cur.firstElementChild; c; c = c.nextElementSibling) st.push(c);
   }
@@ -1141,9 +1139,9 @@ function attach(s: VState): void {
       const { vh, vw, oy, ox } = s;
       if (res) {
         refreshVp(s); refreshOrig(s);
-        if (s.sr === s.el && s.sv > 0 && relTop(s) === 0) {
-          writeTop(s, s.sv);
-          if (relTop(s) > 0) { s.sv = 0; reconcileVp(s, true); }
+        if (s.sr === s.el && s.sv > 0) {
+          if (relTop(s) > 0) s.sv = 0;
+          else { writeTop(s, s.sv); if (relTop(s) > 0) { s.sv = 0; reconcileVp(s, true); } }
         }
       }
       if (inv) { if (s.me) mReset(s.me, s.tt, s.sp, s.rs); reconcileVp(s, true); }
@@ -1200,6 +1198,7 @@ function schedScroll(s: VState): void {
     s.rf = 0;
     if (s.di || s.su) return;
     const cur = relTop(s);
+    if (s.sv > 0 && (cur > 0 || s.el.clientHeight > 0)) s.sv = 0;
     if (s.gr) s.lx = relLeft(s);
     const dt = max(1, now - s.ts);
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
@@ -1593,7 +1592,7 @@ function disposeState(s: VState, rm: boolean | 2): void {
   s.rm.clear(); s.le.clear();
   if (s.gr) disposeGrid(s.el, s.gw, rm);
   if (rm === true) { s.pr?.remove(); for (const g of s.gs) g.remove(); s.ss.remove(); s.es.remove(); }
-  s.pr = null; s.gs.length = 0;
+  s.rep.ve = null; s.pr = null; s.gs.length = 0;
   const set = hostStates.get(s.h);
   set?.delete(s);
   if (set && !set.size) hostStates.delete(s.h);
@@ -1633,7 +1632,7 @@ setAotVirtualEngine({
     const s = mkState(host, rep, plan, el, items);
     loadData(s, items, seed);
     if (s.me) mReset(s.me, s.tt, s.sp, s.rs);
-    rep.vh = s; rep.y = hasCol;
+    rep.vh = s; rep.ve = endM ?? s.es; rep.y = hasCol;
 
     if (s.gr && anc) {
       const isAria = (plan.fl & FLAG_ARIA_GRID) !== 0;
@@ -1707,6 +1706,7 @@ setAotVirtualEngine({
     syncRs(s);
     afterHydrateRoot(() => {
       if (s.di) return;
+      rep.ve = s.es;
       if (s.st && !s.st.n) s.st.n = firstEl(rep, s.st.e);
       const isAria = s.gr && (plan.fl & FLAG_ARIA_GRID) !== 0, tc = s.gr ? tCols(s) : 1;
       for (const r of s.rm.values()) {
@@ -1746,13 +1746,13 @@ setAotVirtualEngine({
           pendingMounts.delete(rep);
           if (rep.vh || !rep.c || rep.c.nodeType !== 1 || !p.h.isConnected) return;
           const s = mkState(p.h, rep, plan, rep.c as HTMLElement, p.it);
-          rep.vh = s; syncData(s, p.it, p.fl);
+          rep.vh = s; rep.ve = s.es; syncData(s, p.it, p.fl);
         });
       }
       return;
     }
     const s = mkState(host, rep, plan, c as HTMLElement, items);
-    rep.vh = s; syncData(s, items, full);
+    rep.vh = s; rep.ve = s.es; syncData(s, items, full);
   },
 
   dispose(_host: AotHost, rep: AotRepeat, remove: boolean | 2): void {

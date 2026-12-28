@@ -101,7 +101,12 @@ preserving full client HTML over `"se": 1` SSR-elided entries. Bootstrap state
 (`window.__webui.state`) stays readable via `getSSRState(key?)` while active
 SSR-open lazy script loads, interaction boundaries, or explicit
 `retainSSRState()` leases are open, and releases automatically once every lease
-settles, times out, or a soft navigation replaces the page. Development-only
+settles, times out, or a soft navigation replaces the page. For long-lived
+multi-route SPAs, `clearTplCache()` and `collectAotTemplates(liveTags?)`
+(tree-shakeable exports from `@microsoft/webui-framework/runtime.js` and
+`@microsoft/webui-framework/aot-runtime.js`) evict cached parsed `<template>`
+`DocumentFragment`s for inactive routes on idle or visibility sweeps without
+removing registered `aotRegistry` specs. Development-only
 hydration-mismatch checks snapshot state and DOM synchronously at hydration so
 asynchronous post-hydration updates never produce false positives.
 
@@ -1041,21 +1046,36 @@ and before conflict validation against later registrations.
 | Mark | When |
 |---|---|
 | `webui:hydrate:total:start` | First component begins hydrating |
-| `webui:hydrate:total:end` | Last component finishes |
+| `webui:hydrate:entry` | Synchronously registered entry components finish Phase 1 hydration and flush |
+| `webui:hydrate:total:end` | Full startup cohort (including initial `aotRoutes` Phase 2 batch) finishes |
 | Measure `webui:hydrate:total` | Total wall-clock hydration time |
 
 ```typescript
+window.addEventListener('webui:entry-hydrated', () => {
+  // Entry shell components are hydrated and flushed while async route modules load.
+});
+
 window.addEventListener('webui:hydration-complete', () => {
   const entry = performance.getEntriesByName('webui:hydrate:total', 'measure')[0];
   if (entry) console.log(`Hydration: ${entry.duration.toFixed(1)}ms`);
 });
 ```
 
-The `webui:hydration-complete` event fires once after the parser-startup
-hydration cohort settles. For lazy roots, the cohort waits for the first
-intersection result: initially visible roots finish first, while dormant roots
-do not keep the event open or redispatch it later. Use `hydratedCallback()` for
-per-instance readiness.
+When `startRuntime()` runs with `{ client, aotRoutes }`, activation proceeds in
+two phases: Phase 1 synchronously activates and hydrates entry definitions
+already registered in `aotRegistry`, flushes Phase 1 renders, and emits
+`webui:hydrate:entry` / `webui:entry-hydrated` while keeping the SSR bootstrap
+state lease, `staticHosts`, and `webui:hydration-complete` open across
+`aotRoutes`. Route components whose classes or hosts arrive while initial route
+loading is pending park cleanly without blocking render completion, and Phase 2
+hydrates all newly loaded route components together in one atomic batch before
+scheduling `staticHosts` and firing `webui:hydration-complete`.
+
+The `webui:hydration-complete` event fires once after the full parser-startup
+hydration cohort (including initial `aotRoutes`) settles. For lazy roots, the
+cohort waits for the first intersection result: initially visible roots finish
+first, while dormant roots do not keep the event open or redispatch it later.
+Use `hydratedCallback()` for per-instance readiness.
 
 ---
 

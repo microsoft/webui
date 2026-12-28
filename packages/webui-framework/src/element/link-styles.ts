@@ -234,9 +234,10 @@ export function preloadComponentAssetStyles(
   ) return undefined;
 
   const preloads = (speculativeStylesheetPreloads ??= new Map());
+  const headPreloads = document.head.querySelectorAll?.<HTMLLinkElement>('link[rel="preload"][as="style"]');
   let pending: Promise<LinkStyleFailure | undefined>[] | undefined;
   for (let i = 0; i < hrefs.length; i++) {
-    if (hrefs[i].length === 0) continue;
+    if (!hrefs[i]) continue;
     const href = resolveAsset(hrefs[i]);
     const existing = preloads.get(href);
     if (existing) {
@@ -246,8 +247,13 @@ export function preloadComponentAssetStyles(
     // SSR emits equivalent document preloads before the client registry is
     // initialized. Reusing them avoids a second request when the router
     // announces the initial component catalog.
-    const headPreloads = document.head.querySelectorAll?.<HTMLLinkElement>('link[rel="preload"][as="style"]');
-    if (headPreloads && [...headPreloads].some(c => resolveHref(c.href) === href)) continue;
+    let found = false;
+    if (headPreloads) {
+      for (let j = 0; j < headPreloads.length; j++) {
+        if (resolveHref(headPreloads[j].href) === href) { found = true; break; }
+      }
+    }
+    if (found) continue;
 
     const link = createStylesheetPreload(href, undefined, priority);
     const preload: SpeculativeStylesheetPreload = {
@@ -481,16 +487,11 @@ export function installAotTemplateLinkStyles(
   let targets = view.t;
   const ls = view.ls;
   if (ls) {
-    if (Array.isArray(ls)) {
-      let extra: Node[] | undefined;
-      for (let i = 0; i < ls.length; i++) {
-        const l: AotListener | undefined = ls[i];
-        if (l && l.t !== host) (extra ??= []).push(l.t as Node);
-      }
-      if (extra) targets = [...targets, ...extra];
-    } else if (ls.t !== host) {
-      targets = [...targets, ls.t as Node];
+    let extra: Node[] | undefined;
+    for (const l of Array.isArray(ls) ? ls : [ls]) {
+      if (l && l.t !== host) (extra ??= []).push(l.t as Node);
     }
+    if (extra) targets = [...targets, ...extra];
   }
   const state = host as unknown as { $r?: AotView | null; $h?: boolean };
   return installTemplateLinkStyles(host, meta, host.shadowRoot, staging, targets, [

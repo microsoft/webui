@@ -229,7 +229,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 
 | API | Description |
 |----------|-------------|
-| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, cssManifest, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientFiles?, metafile?, warnings, stats }` |
+| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, cssManifest, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientRouteModules?, jsClientFiles?, metafile?, warnings, stats }` |
 | `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `cssManifest`, `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, pre-projection `lazyPackFiles`, and generated client modules |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`, plus optional `{ checkRuntime, checkHydrate, checkStreaming }`; `{ checkHydrate: false }` opts out when building a client-only bundle with `{ hydrate: false }`) against `built.requiredCapabilities` without throwing |
@@ -351,6 +351,7 @@ import { build } from '@microsoft/webui/build.js';
 const built = build({ appDir: './src', plugin: 'webui' });
 // built.jsClientEntry        -> "aot/entry.client.mjs"
 // built.jsClientRoutesEntry  -> "aot/routes.client.mjs" (present when <route> is used)
+// built.jsClientRouteModules -> { "/mail/:folderId": ["aot/routes/..."], ... } (ordered, deduplicated route modules for modulepreload wiring)
 // built.jsClientFiles        -> Record<relativePath, content>
 ```
 
@@ -391,9 +392,11 @@ Optional WebUI features compose via tree-shakeable subpaths:
   loaders automatically so each `<if lazy>` region and its child components
   split into separate on-demand ES chunks.
 - **Soft navigation (`@microsoft/webui-delivery`):** pass
-  `aotRoutes: loadRouteAotClient` to `router.start({ aotRoutes: loadRouteAotClient })`
-  so `WebUIRouter` loads per-route client modules on startup and before every
-  soft navigation (and warms them during speculative preloading).
+  `aotRoutes: loadRouteAotClient` (or `withRouteLoaders(loadRouteAotClient, loaders)`
+  from `@microsoft/webui-framework/runtime.js` when route component classes are
+  code-split) to `startRuntime(...)` and `router.start(...)` so shell and
+  initial route hydrate in a single batch and subsequent soft navigations load
+  per-route modules on demand.
 
 ## Build-time capability verification
 

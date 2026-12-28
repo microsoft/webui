@@ -46,7 +46,7 @@ export const _fh: AotFormHooks = () => [enterFormHydration, leaveFormHydration];
 
 /** Shared AOT component spec registry populated by generated `*.client.mjs` modules. */
 import { aotRegistry } from './registry.js';
-import { lazyAotEngine, setLazyStylesSink } from './lazy-contract.js';
+import { aotUpgradeDeferHook, lazyAotEngine, setLazyStylesSink } from './lazy-contract.js';
 export { aotRegistry };
 export let pendingAotStyles: ComponentStyles[] | undefined;
 let onAotRegistered: ((tag: string, spec: AotComponentSpec) => void) | undefined;
@@ -100,11 +100,67 @@ function applyAotStyles(componentStyles: ComponentStyles): void {
 }
 
 function registerOneAot(tag: string, spec: AotComponentSpec): void {
+  if ((spec.dk as unknown) === 1) (spec as { dk?: readonly string[] }).dk = spec.tr;
   registerTrustedBox(spec.r.h);
   const bs = spec.bs;
   if (bs) for (let j = 0; j < bs.length; j++) registerTrustedBox(bs[j]);
   aotRegistry.set(tag, spec);
   onAotRegistered?.(tag, spec);
+}
+
+/** Batch multiple AOT component registrations so upgrades run once all specs are registered. */
+export function _rb(fn: () => void): void {
+  aotUpgradeDeferHook?.(1);
+  try {
+    fn();
+  } finally {
+    aotUpgradeDeferHook?.(-1);
+  }
+}
+
+let emptySpec: AotComponentSpec | undefined;
+
+/** Compact shared registration for empty static-host placeholder components (`th: 1, nb: 1`). */
+export function _re(tag: string, buildId?: string): void {
+  if (!emptySpec) {
+    const box: AotHtmlBox = { h: '' };
+    const noop = (): void => {};
+    emptySpec = {
+      r: {
+        h: box,
+        m: (h, s, pr, ct) => _vw(_clf(box, h.ownerDocument, ct, 0), s, pr, 0, 0, 0, noop),
+        y: (_h, rt, s) => _vw(rt as ParentNode & Node, s, void 0, 0, 0, 0, noop),
+        p: noop,
+        e: 1,
+      },
+      th: 1,
+      nb: 1,
+      bs: [box],
+    };
+  }
+  _r1(tag, emptySpec, void 0, buildId);
+}
+
+/** Compact Link-mode `ComponentStyles` builder for inlined component/lazy style closures. */
+export function _cl(
+  owner: string,
+  entries: readonly (string | readonly string[])[],
+): ComponentStyles {
+  const resources: ComponentStyles['resources'] = Object.create(null);
+  const closure: string[] = [];
+  for (let i = 0; i < entries.length; ) {
+    const id = entries[i++] as string;
+    const href = entries[i++] as string;
+    const next = entries[i];
+    if (Array.isArray(next)) {
+      i++;
+      resources[id] = { kind: 'link', href, members: next as string[] };
+    } else {
+      resources[id] = { kind: 'link', href };
+    }
+    closure.push(id);
+  }
+  return { version: 1, strategy: 'link', resources, closures: { [owner]: closure } };
 }
 
 /** Zero-wrapper single-component registration emitted by `aot/components/*.client.mjs`. */
@@ -155,8 +211,74 @@ const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
 const HTML_ENC = 'text/html';
 const XHTML_ENC = 'application/xhtml+xml';
-const tplCache = new WeakMap<AotHtmlBox, DocumentFragment>();
-let foreignCache: WeakMap<AotHtmlBox, [string, string, boolean, DocumentFragment][]> | undefined;
+const tplCache = new Map<AotHtmlBox, DocumentFragment>();
+let foreignCache: Map<AotHtmlBox, [string, string, boolean, DocumentFragment][]> | undefined;
+let tplVisDoc: Document | undefined;
+
+const onTplVis = (): void => {
+  if (tplVisDoc?.visibilityState === 'hidden') clearTplCache();
+};
+
+function armTplVis(): void {
+  if (typeof document > 'u' || tplVisDoc === document) return;
+  tplVisDoc?.removeEventListener?.('visibilitychange', onTplVis);
+  tplVisDoc = document;
+  document.addEventListener?.('visibilitychange', onTplVis);
+}
+
+function disarmTplVis(): void {
+  if (!tplVisDoc) return;
+  tplVisDoc.removeEventListener?.('visibilitychange', onTplVis);
+  tplVisDoc = undefined;
+}
+
+/** Return the current number of cached parsed `<template>` `DocumentFragment` entries. */
+export function getTplCacheSize(): number {
+  return tplCache.size + (foreignCache?.size ?? 0);
+}
+
+/** Evict all cached parsed `<template>` `DocumentFragment`s (re-parsed on demand if mounted again). */
+export function clearTplCache(): number {
+  const count = tplCache.size + (foreignCache?.size ?? 0);
+  tplCache.clear();
+  foreignCache?.clear();
+  foreignCache = undefined;
+  disarmTplVis();
+  return count;
+}
+
+/**
+ * Evict cached parsed `<template>` `DocumentFragment`s for Route-GC / idle sweeps.
+ *
+ * When `liveTags` is provided, keeps cached fragments whose `AotHtmlBox` belongs
+ * to a tag in `liveTags` and evicts all others; when omitted, clears every cached
+ * fragment. Registered `aotRegistry` specs remain intact so revisited SPA routes
+ * keep working without re-executing ES modules.
+ */
+export function collectAotTemplates(liveTags?: ReadonlySet<string>): number {
+  if (!liveTags) return clearTplCache();
+  if (!tplCache.size && !foreignCache?.size) return 0;
+  const keep = new Set<AotHtmlBox>();
+  for (const tag of liveTags) {
+    const spec = aotRegistry.get(tag);
+    if (!spec) continue;
+    keep.add(spec.r.h);
+    const bs = spec.bs;
+    if (bs) for (let i = 0; i < bs.length; i++) keep.add(bs[i]);
+  }
+  let evicted = 0;
+  for (const box of tplCache.keys()) {
+    if (!keep.has(box)) { tplCache.delete(box); evicted++; }
+  }
+  if (foreignCache) {
+    for (const box of foreignCache.keys()) {
+      if (!keep.has(box)) { foreignCache.delete(box); evicted++; }
+    }
+    if (!foreignCache.size) foreignCache = undefined;
+  }
+  if (!tplCache.size && !foreignCache) disarmTplVis();
+  return evicted;
+}
 
 /** Freeze and register a compiler-emitted static HTML box with the `'webui'` Trusted Types policy. */
 export function registerTrustedBox(box: AotHtmlBox): void {
@@ -174,6 +296,12 @@ function hasHtmlEncoding(ctx: Element): boolean {
   return e === HTML_ENC || e === XHTML_ENC;
 }
 
+const capSet = <K, V>(m: Map<K, V>, k: K, v: V, max: number): V => {
+  if (m.size > max) m.delete(m.keys().next().value!);
+  m.set(k, v);
+  return v;
+};
+
 function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
   const ns = ctx && !(ctx instanceof HTMLElement) ? ctx.namespaceURI : null;
   if (!ns || ns === HTML_NS) {
@@ -181,7 +309,8 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
     if (!frag) {
       const tpl = document.createElement('template');
       setTemplateContent(tpl, box);
-      tplCache.set(box, frag = tpl.content);
+      frag = capSet(tplCache, box, tpl.content, 63);
+      armTplVis();
     }
     return frag;
   }
@@ -198,7 +327,8 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
   while (wrap.firstChild) frag.appendChild(wrap.firstChild);
   const entry: [string, string, boolean, DocumentFragment] = [ns, tag, htmlEnc, frag];
   if (list) list.push(entry);
-  else (foreignCache ??= new WeakMap()).set(box, [entry]);
+  else capSet(foreignCache ??= new Map(), box, [entry], 15);
+  armTplVis();
   return frag;
 }
 
@@ -319,8 +449,11 @@ function collectTemplateElements(root: Node): Node[] {
   return out;
 }
 
-/** UTF-8 byte length matching Rust `str::len()` for string `.length` bindings. */
-export function _ul(value: string): number {
+/** UTF-8 byte length for strings or `.length` for objects/arrays (`undefined` otherwise). */
+export function _ul(value: unknown): number | undefined {
+  if (value == null) return void 0;
+  if (typeof value === 'object') return (value as { length?: number }).length;
+  if (typeof value !== 'string') return void 0;
   let bytes = value.length;
   let point: number | undefined;
   for (let i = 0; (point = value.codePointAt(i)) !== undefined; i++) {
@@ -343,12 +476,26 @@ export function _r(host: AotHost, key: string): unknown {
     : (host as unknown as Record<string, unknown>)[key];
 }
 
+/** Guard an arbitrary value to a non-null object (returns `undefined` for primitives/nullish). */
+export const _ob = (v: unknown): Record<string, unknown> | undefined =>
+  v != null && typeof v === 'object' ? (v as Record<string, unknown>) : void 0;
+
+/** Resolve a root key on host as an object (or `undefined` if primitive/nullish). */
+export function _ro(host: AotHost, key: string): Record<string, unknown> | undefined {
+  return _ob(_r(host, key));
+}
+
 /** Resolve a dynamic scope root across linked `AotScope` frames, falling back to host. */
 export function _rs(host: AotHost, scope: AotScope | undefined, key: string): unknown {
   for (let cur = scope; cur; cur = cur.p) {
     if (cur.n === key) return cur.v;
   }
   return host.$ts ? _r(host, key) : (host as unknown as Record<string, unknown>)[key];
+}
+
+/** Resolve a dynamic scope root as an object (or `undefined` if primitive/nullish). */
+export function _rso(host: AotHost, scope: AotScope | undefined, key: string): Record<string, unknown> | undefined {
+  return _ob(_rs(host, scope, key));
 }
 
 /** Check whether all frames in `scope` have known state. */
@@ -362,6 +509,16 @@ export function _sk(scope: AotScope | undefined): boolean {
 /** Check whether `path` is backed by known state in `scope` or `host`. */
 export function _hs(host: AotHost, scope: AotScope | undefined, path: PathSpec): boolean {
   return host.$k(path, scope);
+}
+
+/** Hoisted root known-ness check: `0` = unknown, `1` = known partial, `2` = known complete (or relaxed). */
+export function _hk(host: AotHost, scope: AotScope | undefined, root: string): 0 | 1 | 2 {
+  return !host.$k(root, scope) ? 0 : (host.$x || !host.$i(root, scope)) ? 2 : 1;
+}
+
+/** Own-property check for partial-root member guards matching `dotWalk(..., own = true)`. */
+export function _ho(obj: Record<string, unknown> | undefined, prop: string): boolean {
+  return obj != null && Object.hasOwn(obj, prop);
 }
 
 /** Patch a `Text` node only when its string content changed. */
@@ -584,11 +741,126 @@ export function _raw(
   state.v = value;
 }
 
+function applyBinding(
+  h: AotHost,
+  t: readonly (Node | undefined)[],
+  slot: number,
+  op: number,
+  attr: string,
+  val: unknown,
+): void {
+  if (!op) _pt(t[slot], _s(val));
+  else if (op === 1) _sa(t[slot], attr, val);
+  else if (op === 2) _sb(t[slot], attr, _t(val));
+  else if (op === 3) _sb(t[slot], attr, !_t(val));
+  else if (op === 4) _sc(t[slot], attr, val, true);
+  else if (op === 5) _sp(h, t[slot], attr, _s(val));
+  else if (op === 6) _sp(h, t[slot], attr, _t(val));
+  else _sp(h, t[slot], attr, !_t(val));
+}
+
+/** Batch patch simple single-segment root bindings from a module-level descriptor table. */
+export function _pb(
+  h: AotHost,
+  t: readonly (Node | undefined)[],
+  s: AotScope | undefined,
+  k: string | undefined,
+  rk: boolean,
+  d: readonly (number | string)[],
+): void {
+  for (let i = 0; i < d.length; ) {
+    const root = d[i++] as string;
+    const slot = d[i++] as number;
+    const op = d[i++] as number;
+    const attr = op ? (d[i++] as string) : '';
+    if ((k === void 0 || k === root) && (!rk || _hs(h, s, root))) {
+      applyBinding(h, t, slot, op, attr, s ? _rs(h, s, root) : _r(h, root));
+    }
+  }
+}
+
+/** Batch patch simple 2-segment member bindings (`root.prop`, `prop !== "length"`) on a hoisted object. */
+export function _po(
+  h: AotHost,
+  t: readonly (Node | undefined)[],
+  o: Record<string, unknown> | undefined,
+  u: 1 | 2,
+  d: readonly (number | string)[],
+): void {
+  for (let i = 0; i < d.length; ) {
+    const slot = d[i++] as number;
+    const op = d[i++] as number;
+    const prop = d[i++] as string;
+    const attr = op ? (d[i++] as string) : '';
+    if (u > 1 || (o != null && Object.hasOwn(o, prop))) {
+      applyBinding(h, t, slot, op, attr, o?.[prop]);
+    }
+  }
+}
+
+/** Batch insert text (`0`), conditional (`1`), and repeat-anchor (`2`) placeholders in `_m`. */
+export function _ms(
+  v: AotView,
+  doc: Document,
+  els: readonly (Node | undefined)[] | null,
+  root: Node,
+  spec: readonly number[],
+  ra?: Comment[],
+): void {
+  for (let i = 0; i < spec.length; ) {
+    const pIdx = spec[i++];
+    const before = spec[i++];
+    let count = spec[i++];
+    const p = pIdx ? els?.[pIdx] : root;
+    if (!p) { i += count * 2; continue; }
+    const ref = before ? p.childNodes[before] || null : p.firstChild;
+    while (count--) {
+      const kind = spec[i++];
+      const idx = spec[i++];
+      const n = kind ? doc.createComment('') : doc.createTextNode('');
+      if (kind === 1) v.cd[idx] = n as Comment;
+      else if (kind === 2) ra![idx] = n as Comment;
+      else v.t[idx] = n;
+      p.insertBefore(n, ref);
+    }
+  }
+}
+
 function handleAotEvent(this: AotListener, event: Event): void {
   const { o, m, d, s } = this;
   if (d === 0) m.call(o);
   else if (d === 1) m.call(o, event);
-  else d(o, m, event, s);
+  else if (typeof d === 'function') d(o, m, event, s);
+  else if (Array.isArray(d)) m.apply(o, d.map((a) => (a === _U ? event : a)));
+  else m.call(o, d);
+}
+
+/** Batch attach listeners from a compact flat descriptor `[targetIdx, ev, handler, disp, flags, ...]`. */
+export function _evs(
+  host: AotHost,
+  view: AotView,
+  scope: AotScope | undefined,
+  root: Node,
+  els: readonly (Node | undefined)[] | null,
+  spec: readonly unknown[],
+): void {
+  const n = spec.length / 5;
+  view.ls = new Array<AotListener>(n);
+  for (let i = 0, slot = 0; i < spec.length; i += 5, slot++) {
+    const ti = spec[i] as number;
+    const target = ti < 0 ? host : ti ? els?.[ti] : root;
+    _ev(
+      host,
+      view,
+      target,
+      spec[i + 1] as string,
+      spec[i + 2] as string,
+      spec[i + 3] as AotListener['d'],
+      spec[i + 4] as number,
+      scope,
+      slot,
+    );
+  }
 }
 
 /** Attach a zero-closure `EventListenerObject` listener and track it on `view` for teardown. */

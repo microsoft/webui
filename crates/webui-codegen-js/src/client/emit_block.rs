@@ -9,13 +9,13 @@ use std::fmt::Write as _;
 use crate::client::emit_leaf::emit_leaf_row_block;
 use crate::client::expr::{
     emit_condition_expr, emit_event_arg_expr, emit_parts_expr, emit_path_expr,
-    emit_path_spec_literal, emit_paths_known_guard_skip, ExprCtx, ExprFlags, RuntimeImports,
-    ScopeCtx,
+    emit_path_spec_literal, emit_paths_known_guard_skip, ExprCtx, ExprFlags, HoistedGuard,
+    RuntimeImports, ScopeCtx, ScopeLookup,
 };
 use crate::client::layout::{can_unroll_mount_html, html_may_have_custom_elements, LayoutTree};
 use crate::client::parse_meta::{
     AttrBindingMeta, AttrOperand, AttrPart, BlockMeta, BlockRef, ComponentMeta, EventArg,
-    EventBindingMeta, PathSpec, PlannedCond, RepeatMeta, RootEventMeta, ShadowDomConfig,
+    EventBindingMeta, PathSpec, PlanAtom, PlannedCond, RepeatMeta, RootEventMeta, ShadowDomConfig,
     TemplateSlot, TextRunMeta,
 };
 use crate::js_str::{push_js_string, push_prop_access};
@@ -25,10 +25,13 @@ const RAW_MARKER_BOUNDARY_BASE: i32 = 0x4000_0000;
 /// Cap unrolled `firstElementChild`/`nextElementSibling` chains to keep large
 /// template blocks compact in JS source and V8 parse/bytecode heap.
 const UNROLL_WALK_LIMIT: usize = 8;
-/// Above this root-key count, prefer single-copy unified `_p` over `switch(k)`
-/// with recursive `k===void 0` full-pass delegation to avoid repeating every key
-/// string and emitting N recursive calls.
-const MAX_SWITCH_DELEGATE_KEYS: usize = 5;
+/// Minimum simple single-root or member bindings before emitting a compact
+/// module-level descriptor array (`_pb` / `_po`) instead of inline statements.
+const MIN_PATCH_TABLE_LEN: usize = 3;
+/// Minimum event listeners in a block before emitting a batch `_evs(...)` table.
+const MIN_EVENT_TABLE_LEN: usize = 4;
+/// Minimum text/cond placeholder slots in `_m` before emitting a batch `_ms(...)` table.
+const MIN_MOUNT_SLOT_TABLE_LEN: usize = 4;
 
 /// Per-block analyzed metadata across a single component.
 struct BlockAnalysis {
@@ -49,6 +52,12 @@ struct CompEmitCtx<'a> {
     /// Deduplicated static event dispatcher functions emitted before the component.
     event_dispatchers: Vec<String>,
     event_dispatcher_map: HashMap<String, usize>,
+    /// Deduplicated static repeat key functions emitted before the component.
+    key_fns: Vec<String>,
+    key_fn_map: HashMap<String, usize>,
+    /// Tracks which local blocks `0..meta.blocks.len()` have already been emitted
+    /// so `_db` knows whether a `BlockRef::Local(bi)` is safe to reference eagerly.
+    emitted_blocks: Vec<bool>,
 }
 
 fn emit_block_target_expr(
@@ -79,8 +88,48 @@ impl<'a> CompEmitCtx<'a> {
         if args.is_empty() {
             return "0".to_owned();
         }
-        if args.len() == 1 && matches!(args[0], EventArg::Event) {
-            return "1".to_owned();
+        if args.len() == 1 {
+            match &args[0] {
+                EventArg::Event => return "1".to_owned(),
+                EventArg::Str(s) => {
+                    let mut lit = String::with_capacity(s.len() + 2);
+                    push_js_string(&mut lit, s);
+                    return lit;
+                }
+                EventArg::Bool(b) => return if *b { "true" } else { "false" }.to_owned(),
+                EventArg::Null => return "null".to_owned(),
+                EventArg::Num(n) if n.is_finite() && *n != 0.0 && *n != 1.0 => {
+                    return n.to_string();
+                }
+                _ => {}
+            }
+        }
+        if args.iter().all(|a| !matches!(a, EventArg::Path(_))) {
+            let mut arr = String::from("[");
+            for (i, arg) in args.iter().enumerate() {
+                if i > 0 {
+                    arr.push(',');
+                }
+                match arg {
+                    EventArg::Event => {
+                        self.imports.need("_U");
+                        arr.push_str("_U");
+                    }
+                    EventArg::Str(s) => push_js_string(&mut arr, s),
+                    EventArg::Bool(b) => arr.push_str(if *b { "true" } else { "false" }),
+                    EventArg::Null => arr.push_str("null"),
+                    EventArg::Num(n) => {
+                        if n.is_finite() {
+                            let _ = write!(arr, "{n}");
+                        } else {
+                            arr.push_str("null");
+                        }
+                    }
+                    EventArg::Path(_) => unreachable!(),
+                }
+            }
+            arr.push(']');
+            return arr;
         }
         let mut flags = ExprFlags::default();
         let mut args_js = String::new();
@@ -103,6 +152,64 @@ impl<'a> CompEmitCtx<'a> {
             .push(format!("const {name}={body};\n"));
         name
     }
+
+    fn intern_key_fn(&mut self, body: String) -> String {
+        if let Some(&idx) = self.key_fn_map.get(&body) {
+            return format!("_k{}_{idx}", self.ci);
+        }
+        let idx = self.key_fns.len();
+        self.key_fn_map.insert(body.clone(), idx);
+        let name = format!("_k{}_{idx}", self.ci);
+        self.key_fns.push(format!("const {name}={body};\n"));
+        name
+    }
+}
+
+/// Compute an iterative post-order topological emission order for local blocks
+/// `0..meta.blocks.len()` so non-cyclic child blocks are emitted before their parents.
+fn compute_block_emit_order(meta: &ComponentMeta) -> Vec<usize> {
+    let n = meta.blocks.len();
+    let mut order = Vec::with_capacity(n);
+    // 0 = unvisited, 1 = visiting (on stack), 2 = finished
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(n);
+
+    for start in 0..n {
+        if state[start] != 0 {
+            continue;
+        }
+        stack.push((start, false));
+        while let Some((bi, expanded)) = stack.pop() {
+            if expanded {
+                if state[bi] != 2 {
+                    state[bi] = 2;
+                    order.push(bi);
+                }
+                continue;
+            }
+            if state[bi] != 0 {
+                continue;
+            }
+            state[bi] = 1;
+            stack.push((bi, true));
+            let b = &meta.blocks[bi];
+            for c in b.conds.iter().rev() {
+                if let BlockRef::Local(child) = c.target {
+                    if child < n && state[child] == 0 {
+                        stack.push((child, false));
+                    }
+                }
+            }
+            for r in b.repeats.iter().rev() {
+                if let BlockRef::Local(child) = r.target {
+                    if child < n && state[child] == 0 {
+                        stack.push((child, false));
+                    }
+                }
+            }
+        }
+    }
+    order
 }
 
 /// Emit a standalone lazy `<if lazy>` body descriptor (`const _b0_r = { ... };`
@@ -115,6 +222,7 @@ pub(crate) fn emit_lazy_fragment(
 ) -> Result<(), CodegenError> {
     let empty_exports = BTreeSet::new();
     let analysis = analyze_blocks(meta, &empty_exports, true);
+    let emit_order = compute_block_emit_order(meta);
     let mut ctx = CompEmitCtx {
         ci: 0,
         meta,
@@ -125,9 +233,12 @@ pub(crate) fn emit_lazy_fragment(
         imports,
         event_dispatchers: Vec::new(),
         event_dispatcher_map: HashMap::new(),
+        key_fns: Vec::new(),
+        key_fn_map: HashMap::new(),
+        emitted_blocks: vec![false; meta.blocks.len()],
     };
     let mut body = String::with_capacity(1024);
-    for bi in 0..meta.blocks.len() {
+    for bi in emit_order {
         let block = &meta.blocks[bi];
         let is_leaf = ctx.analysis[bi].is_leaf_row;
         let leaf_only = ctx.analysis[bi].leaf_only;
@@ -140,6 +251,7 @@ pub(crate) fn emit_lazy_fragment(
             let scope = ctx.analysis[bi].scope.clone();
             emit_general_block(&mut body, &mut ctx, Some(bi), block, &scope)?;
         }
+        ctx.emitted_blocks[bi] = true;
     }
     // Emit the lazy fragment's root as a removable non-root block with dynamic outer
     // scope access (`has_dynamic_outer: true`) so `<if lazy>` inside `<for>` reads
@@ -153,6 +265,9 @@ pub(crate) fn emit_lazy_fragment(
 
     for disp in &ctx.event_dispatchers {
         out.push_str(disp);
+    }
+    for kf in &ctx.key_fns {
+        out.push_str(kf);
     }
     out.push_str(&body);
     out.push_str("const _lbs=[_h0_r");
@@ -168,8 +283,16 @@ pub(crate) fn emit_lazy_fragment(
     Ok(())
 }
 
+/// Parameters for emitting a single compiled component with a caller-chosen index prefix `ci`.
+pub(crate) struct ComponentEmitSpec<'a> {
+    pub(crate) ci: usize,
+    pub(crate) meta: &'a ComponentMeta,
+    pub(crate) ssr_only_html: bool,
+    pub(crate) exported_blocks: &'a BTreeSet<usize>,
+}
+
 /// Emit all helper functions, block descriptors, and the top-level component
-/// descriptor `const _c{ci} = { ... };` for one component.
+/// descriptor `const _c0 = { ... };` for a standalone component module.
 pub(crate) fn emit_component(
     out: &mut String,
     meta: &ComponentMeta,
@@ -177,27 +300,50 @@ pub(crate) fn emit_component(
     exported_blocks: &BTreeSet<usize>,
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
+    emit_component_indexed(
+        out,
+        &ComponentEmitSpec {
+            ci: 0,
+            meta,
+            ssr_only_html,
+            exported_blocks,
+        },
+        imports,
+    )
+}
+
+/// Emit all helper functions, block descriptors, and `const _c{ci} = { ... };`
+/// using the caller-specified component index `ci` so multiple single-owner
+/// components can be safely inlined into one module without symbol collisions.
+pub(crate) fn emit_component_indexed(
+    out: &mut String,
+    spec: &ComponentEmitSpec<'_>,
+    imports: &mut RuntimeImports,
+) -> Result<(), CodegenError> {
     let empty_externals = HashMap::new();
-    let analysis = analyze_blocks(meta, exported_blocks, false);
+    let analysis = analyze_blocks(spec.meta, spec.exported_blocks, false);
+    let emit_order = compute_block_emit_order(spec.meta);
     let mut ctx = CompEmitCtx {
-        ci: 0,
-        meta,
-        ssr_only_html,
+        ci: spec.ci,
+        meta: spec.meta,
+        ssr_only_html: spec.ssr_only_html,
         is_lazy: false,
         analysis,
         external_blocks: &empty_externals,
         imports,
         event_dispatchers: Vec::new(),
         event_dispatcher_map: HashMap::new(),
+        key_fns: Vec::new(),
+        key_fn_map: HashMap::new(),
+        emitted_blocks: vec![false; spec.meta.blocks.len()],
     };
 
     let mut body = String::with_capacity(2048);
 
-    // Emit local blocks first so root/outer blocks can reference `_b{ci}_{bi}` directly.
-    // Recursive blocks reference each other via function/const bindings (JS hoists `function`
-    // and closures capture `const _b{ci}_{bi}` before runtime invocation).
-    for bi in 0..meta.blocks.len() {
-        let block = &meta.blocks[bi];
+    // Emit local blocks in post-order (children before parents) so data-driven `_db`
+    // block descriptors can reference child `_b{ci}_{child}` bindings directly without TDZ.
+    for bi in emit_order {
+        let block = &spec.meta.blocks[bi];
         let is_leaf = ctx.analysis[bi].is_leaf_row;
         let leaf_only = ctx.analysis[bi].leaf_only;
         if is_leaf {
@@ -209,19 +355,23 @@ pub(crate) fn emit_component(
             let scope = ctx.analysis[bi].scope.clone();
             emit_general_block(&mut body, &mut ctx, Some(bi), block, &scope)?;
         }
+        ctx.emitted_blocks[bi] = true;
     }
 
     // Emit root section descriptor `_b{ci}_r`.
-    emit_general_block(&mut body, &mut ctx, None, &meta.root, &ScopeCtx::Root)?;
+    emit_general_block(&mut body, &mut ctx, None, &spec.meta.root, &ScopeCtx::Root)?;
 
-    // Flush event dispatchers before blocks.
+    // Flush deduplicated event dispatchers and repeat key functions before blocks.
     for disp in &ctx.event_dispatchers {
         out.push_str(disp);
+    }
+    for kf in &ctx.key_fns {
+        out.push_str(kf);
     }
     out.push_str(&body);
 
     // Emit component descriptor `_c{ci}`.
-    emit_component_descriptor(out, &mut ctx, ssr_only_html)?;
+    emit_component_descriptor(out, &mut ctx, spec.ssr_only_html)?;
     Ok(())
 }
 
@@ -460,6 +610,24 @@ fn build_attr_slots(block: &BlockMeta) -> (Vec<usize>, Vec<usize>) {
     (slot_of_attr, unique_targets)
 }
 
+/// Owned hoisted root guard state held by [`SectionEmit`] while emitting a patch group.
+enum ActiveHoist {
+    Single(String),
+    Partial { root: String, obj_var: &'static str },
+}
+
+impl ActiveHoist {
+    fn as_guard(&self) -> HoistedGuard<'_> {
+        match self {
+            Self::Single(r) => HoistedGuard::Single(r.as_str()),
+            Self::Partial { root, obj_var } => HoistedGuard::Partial {
+                root: root.as_str(),
+                obj_var,
+            },
+        }
+    }
+}
+
 /// Section-scoped emitter state avoiding repetitive multi-parameter signatures.
 struct SectionEmit<'a, 'b> {
     ctx: &'a mut CompEmitCtx<'b>,
@@ -470,7 +638,7 @@ struct SectionEmit<'a, 'b> {
     root_events: &'a [RootEventMeta],
     attr_slots: Vec<usize>,
     unique_attr_targets: Vec<usize>,
-    hoisted_known_key: Option<String>,
+    hoisted: Option<ActiveHoist>,
     share_wire: bool,
     wire_needs_elements: bool,
 }
@@ -556,21 +724,26 @@ fn emit_general_block_with_suffix(
     push_js_string(out, if ssr_only_html { "" } else { &block.html });
     out.push_str("};\n");
 
-    // 100%-static non-root blocks reuse the shared `_stb` runtime factory instead of
-    // emitting 3 per-block functions (~420 B + 3 V8 SharedFunctionInfo closures).
-    let is_pure_static = !is_root
-        && !ssr_only_html
+    // 100%-static blocks (both non-root and root) reuse the shared `_stb` runtime factory
+    // instead of emitting 3 per-block functions (~420 B + 3 V8 SharedFunctionInfo closures).
+    let is_pure_static = !ssr_only_html
         && block.texts.is_empty()
         && block.attrs.is_empty()
         && block.conds.is_empty()
         && block.repeats.is_empty()
         && block.events.is_empty()
+        && root_events.is_empty()
         && block.refs.is_empty()
         && block.skip_mode != 3;
     if is_pure_static {
         ctx.imports.need("_stb");
-        if html_may_have_custom_elements(&block.html) {
-            let _ = writeln!(out, "const _b{ci}_{suffix}=_stb(_h{ci}_{suffix},1);");
+        let stb_flags =
+            usize::from(html_may_have_custom_elements(&block.html)) | (usize::from(is_root) << 1);
+        if stb_flags != 0 {
+            let _ = writeln!(
+                out,
+                "const _b{ci}_{suffix}=_stb(_h{ci}_{suffix},{stb_flags});"
+            );
         } else {
             let _ = writeln!(out, "const _b{ci}_{suffix}=_stb(_h{ci}_{suffix});");
         }
@@ -578,6 +751,29 @@ fn emit_general_block_with_suffix(
     }
 
     let needed = collect_needed_elements(block);
+    let (attr_slots, unique_attr_targets) = build_attr_slots(block);
+    let wire_needs_elements = block.has_inner_bindings() && !needed.is_empty();
+    let has_prime_attr = block.attrs.iter().any(|a| a.kind == 1 || a.kind == 6);
+    let use_data_block = !block.has_raw_text() && block.virtual_plans.is_empty() && !has_prime_attr;
+
+    if use_data_block {
+        let mut se = SectionEmit {
+            ctx,
+            block,
+            scope,
+            suffix,
+            is_root,
+            root_events,
+            attr_slots,
+            unique_attr_targets,
+            hoisted: None,
+            share_wire: false,
+            wire_needs_elements,
+        };
+        se.emit_patch(out)?;
+        return se.emit_data_block(out, ssr_only_html);
+    }
+
     let layout_tree = LayoutTree::from_ssr_layout(&block.layout);
     let unroll_within_limit = layout_tree.as_ref().is_some_and(|tree| {
         can_unroll_mount_html(&block.html, &block.layout)
@@ -590,13 +786,15 @@ fn emit_general_block_with_suffix(
         .sum::<usize>()
         + root_events.len()
         + block.refs.len();
+    let shared_work = wire_count + unique_attr_targets.len();
     let simple_ssr_eligible = !block.has_raw_text()
         && block.conds.is_empty()
         && block.repeats.is_empty()
         && unroll_within_limit;
-    let share_wire = !ssr_only_html && wire_count >= 2 && (!simple_ssr_eligible || wire_count >= 3);
+    let share_wire = !ssr_only_html
+        && (wire_count >= 2 || shared_work >= 3)
+        && (!simple_ssr_eligible || shared_work >= 4);
     let use_simple_ssr = simple_ssr_eligible && !share_wire;
-    let wire_needs_elements = block.has_inner_bindings() && !needed.is_empty();
 
     if block.has_inner_bindings() && !use_simple_ssr {
         let _ = write!(out, "const _l{ci}_{suffix}=[");
@@ -609,7 +807,6 @@ fn emit_general_block_with_suffix(
         out.push_str("];\n");
     }
 
-    let (attr_slots, unique_attr_targets) = build_attr_slots(block);
     let mut se = SectionEmit {
         ctx,
         block,
@@ -619,7 +816,7 @@ fn emit_general_block_with_suffix(
         root_events,
         attr_slots,
         unique_attr_targets,
-        hoisted_known_key: None,
+        hoisted: None,
         share_wire,
         wire_needs_elements,
     };
@@ -769,7 +966,6 @@ enum SlotKind {
 #[derive(Clone, Copy)]
 enum CondPatchMode<'a> {
     Toggle,
-    ToggleDescend,
     Cascade,
     Unified(&'a [String]),
 }
@@ -777,11 +973,407 @@ enum CondPatchMode<'a> {
 #[derive(Clone, Copy)]
 enum RepeatFullArg {
     AlwaysTrue,
-    Flag,
     Unified,
 }
 
+struct PatchBuf<'a> {
+    pre: &'a mut String,
+    body: &'a mut String,
+}
+
+type MountSlotGroup = Vec<(usize, SlotKind)>;
+
+struct SimpleBinding<'a> {
+    slot: usize,
+    op: u8,
+    attr: &'a str,
+    path: &'a PathSpec,
+}
+
+enum UnifiedChunk {
+    PbRun(Vec<usize>),
+    KeyGroup {
+        keys: Vec<String>,
+        members: Vec<usize>,
+    },
+}
+
+fn is_order_sensitive_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "type"
+            | "name"
+            | "form"
+            | "min"
+            | "max"
+            | "step"
+            | "multiple"
+            | "value"
+            | "checked"
+            | "selected"
+            | "open"
+            | "slot"
+            | "is"
+    )
+}
+
+fn is_order_sensitive_slot(block: &BlockMeta, canonical: usize) -> bool {
+    let tx_len = block.texts.len();
+    if canonical < tx_len {
+        return false;
+    }
+    if let Some(attr) = block.attrs.get(canonical - tx_len) {
+        return matches!(attr.kind, 1 | 4 | 5 | 6) || is_order_sensitive_attr(&attr.name);
+    }
+    true
+}
+
+fn can_coalesce_slot(
+    block: &BlockMeta,
+    chunks: &[UnifiedChunk],
+    target_group_idx: usize,
+    canonical: usize,
+) -> bool {
+    let tx_len = block.texts.len();
+    let attr_end = tx_len + block.attrs.len();
+    let is_structural = canonical >= attr_end;
+    let sensitive = is_order_sensitive_slot(block, canonical);
+
+    for chunk in &chunks[target_group_idx + 1..] {
+        let intervening: &[usize] = match chunk {
+            UnifiedChunk::PbRun(slots) => slots,
+            UnifiedChunk::KeyGroup { members, .. } => members,
+        };
+        for &other in intervening {
+            if is_structural && other >= attr_end {
+                return false;
+            }
+            if !is_structural
+                && other >= tx_len
+                && (sensitive || is_order_sensitive_slot(block, other))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn encode_mount_slots_literal(all_slots: Vec<(TemplateSlot, SlotKind)>) -> String {
+    let mut grouped: BTreeMap<(usize, std::cmp::Reverse<usize>), MountSlotGroup> = BTreeMap::new();
+    for (slot, kind) in all_slots {
+        grouped
+            .entry((slot.parent, std::cmp::Reverse(slot.before)))
+            .or_default()
+            .push((slot.order, kind));
+    }
+    let mut buf = String::from("[");
+    let mut first = true;
+    for ((parent, std::cmp::Reverse(before)), mut items) in grouped {
+        items.sort_by_key(|&(order, _)| order);
+        if !first {
+            buf.push(',');
+        }
+        first = false;
+        let _ = write!(buf, "{parent},{before},{}", items.len());
+        for (_, kind) in items {
+            match kind {
+                SlotKind::Text(i) => {
+                    let _ = write!(buf, ",0,{i}");
+                }
+                SlotKind::Cond(i) => {
+                    let _ = write!(buf, ",1,{i}");
+                }
+                SlotKind::Repeat(i) => {
+                    let _ = write!(buf, ",2,{i}");
+                }
+                SlotKind::Raw(..) => unreachable!(),
+            }
+        }
+    }
+    buf.push(']');
+    buf
+}
+
 impl<'a, 'b> SectionEmit<'a, 'b> {
+    fn emit_data_block(
+        &mut self,
+        out: &mut String,
+        ssr_only_html: bool,
+    ) -> Result<(), CodegenError> {
+        let ci = self.ctx.ci;
+        let suffix = self.suffix;
+        let block = self.block;
+        self.ctx.imports.need("_db");
+
+        let tx_len = block.texts.len();
+        let tc = tx_len + self.unique_attr_targets.len();
+        let has_ce = html_may_have_custom_elements(&block.html);
+        let flags: usize = usize::from(has_ce)
+            | (usize::from(self.is_root) << 1)
+            | (usize::from(!ssr_only_html && self.wire_needs_elements) << 2);
+
+        let mut layout_js = String::from("0");
+        if block.has_inner_bindings() {
+            layout_js.clear();
+            layout_js.push('[');
+            for (i, &shape) in block.layout.iter().enumerate() {
+                if i > 0 {
+                    layout_js.push(',');
+                }
+                let _ = write!(layout_js, "{shape}");
+            }
+            layout_js.push(']');
+        }
+
+        let mut mount_slots_js = String::from("0");
+        if !ssr_only_html && (tx_len > 0 || !block.conds.is_empty() || !block.repeats.is_empty()) {
+            let mut all_slots: Vec<(TemplateSlot, SlotKind)> =
+                Vec::with_capacity(tx_len + block.conds.len() + block.repeats.len());
+            for (i, t) in block.texts.iter().enumerate() {
+                all_slots.push((t.slot, SlotKind::Text(i)));
+            }
+            for (i, c) in block.conds.iter().enumerate() {
+                all_slots.push((c.slot, SlotKind::Cond(i)));
+            }
+            for (i, r) in block.repeats.iter().enumerate() {
+                all_slots.push((r.slot, SlotKind::Repeat(i)));
+            }
+            mount_slots_js = encode_mount_slots_literal(all_slots);
+        }
+
+        let mut attr_els_js = String::from("0");
+        if !self.unique_attr_targets.is_empty() {
+            attr_els_js.clear();
+            attr_els_js.push('[');
+            for (i, &t) in self.unique_attr_targets.iter().enumerate() {
+                if i > 0 {
+                    attr_els_js.push(',');
+                }
+                let _ = write!(attr_els_js, "{t}");
+            }
+            attr_els_js.push(']');
+        }
+
+        let mut tx_hydrate_js = String::from("0");
+        if tx_len > 0 {
+            let marker_bounds = compute_text_marker_boundaries(block);
+            tx_hydrate_js.clear();
+            tx_hydrate_js.push('[');
+            for (i, t) in block.texts.iter().enumerate() {
+                if i > 0 {
+                    tx_hydrate_js.push(',');
+                }
+                let mb = marker_bounds[i];
+                let _ = write!(
+                    tx_hydrate_js,
+                    "{},{},{mb}",
+                    t.slot.parent, t.static_successor
+                );
+            }
+            tx_hydrate_js.push(']');
+        }
+
+        let mut conds_js = String::from("0");
+        if !block.conds.is_empty() {
+            let needs_lazy = block.conds.iter().any(|c| {
+                matches!(c.target, BlockRef::Local(bi) if !self.ctx.emitted_blocks.get(bi).copied().unwrap_or(false))
+            });
+            conds_js.clear();
+            if needs_lazy {
+                conds_js.push_str("()=>");
+            }
+            conds_js.push('[');
+            for (i, c) in block.conds.iter().enumerate() {
+                if i > 0 {
+                    conds_js.push(',');
+                }
+                emit_block_target_expr(&mut conds_js, ci, &c.target, self.ctx.external_blocks);
+                let _ = write!(conds_js, ",{},{}", c.slot.parent, c.slot.before);
+            }
+            conds_js.push(']');
+        }
+
+        let total_listeners: usize = block
+            .events
+            .iter()
+            .map(|eg| eg.bindings.len())
+            .sum::<usize>()
+            + self.root_events.len();
+        let mut wire_js = String::from("0");
+        if !block.refs.is_empty() {
+            let mut pre = String::new();
+            let mut wfn = String::new();
+            if self.wire_needs_elements {
+                let _ = writeln!(wfn, "function _w{ci}_{suffix}(h,v,s,rt,_e){{");
+            } else {
+                let _ = writeln!(wfn, "function _w{ci}_{suffix}(h,v,s,rt){{");
+            }
+            self.emit_wire_events_and_refs_inline(&mut pre, &mut wfn, false, "rt");
+            wfn.push_str("}\n");
+            out.push_str(&pre);
+            out.push_str(&wfn);
+            wire_js = format!("_w{ci}_{suffix}");
+        } else if total_listeners > 0 {
+            wire_js = self.encode_events_literal();
+        }
+
+        let reps_js = self.encode_repeats_literal()?;
+
+        let mut parts = [
+            layout_js,
+            mount_slots_js,
+            attr_els_js,
+            tx_hydrate_js,
+            conds_js,
+            wire_js,
+            reps_js,
+        ];
+        let mut end = parts.len();
+        while end > 0 && parts[end - 1] == "0" {
+            end -= 1;
+        }
+
+        let _ = write!(
+            out,
+            "const _b{ci}_{suffix}=_db(_h{ci}_{suffix},_p{ci}_{suffix},[{flags},{tc}"
+        );
+        for item in &mut parts[..end] {
+            out.push(',');
+            out.push_str(item);
+        }
+        out.push(']');
+
+        let extra: usize = usize::from(block.html.is_empty())
+            | (usize::from(block.skip_mode == 3) << 1)
+            | (usize::from(ssr_only_html) << 2);
+        let mut lazy_ids: Vec<&str> = Vec::new();
+        for c in &block.conds {
+            if let BlockRef::External(id) = &c.target {
+                if !self.ctx.external_blocks.contains_key(id) && !lazy_ids.contains(&id.as_str()) {
+                    lazy_ids.push(id.as_str());
+                }
+            }
+        }
+        if extra != 0 || !lazy_ids.is_empty() {
+            let _ = write!(out, ",{extra}");
+        }
+        if !lazy_ids.is_empty() {
+            out.push_str(",[");
+            for (i, id) in lazy_ids.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_js_string(out, id);
+            }
+            out.push(']');
+        }
+        out.push_str(");\n");
+        Ok(())
+    }
+
+    fn encode_repeats_literal(&mut self) -> Result<String, CodegenError> {
+        if self.block.repeats.is_empty() {
+            return Ok("0".to_owned());
+        }
+        let ci = self.ctx.ci;
+        let needs_lazy = self.block.repeats.iter().any(|r| {
+            matches!(r.target, BlockRef::Local(bi) if !self.ctx.emitted_blocks.get(bi).copied().unwrap_or(false))
+        });
+        let mut buf = String::with_capacity(64 * self.block.repeats.len());
+        if needs_lazy {
+            buf.push_str("()=>");
+        }
+        buf.push('[');
+        for (i, rep) in self.block.repeats.iter().enumerate() {
+            if i > 0 {
+                buf.push(',');
+            }
+            let coll_path = self.ctx.meta.paths.get(rep.collection).ok_or_else(|| {
+                CodegenError::InvalidProtocol("repeat collection path out of bounds".to_owned())
+            })?;
+            let key_fn = emit_repeat_key_fn(self.ctx, rep)?;
+            let leaf_bi = match rep.target {
+                BlockRef::Local(bi) if self.ctx.analysis[bi].is_leaf_row => Some(bi),
+                _ => None,
+            };
+            if let Some(bi) = leaf_bi {
+                let _ = write!(buf, "0,_lf{ci}_{bi},\"\",{key_fn}");
+            } else {
+                buf.push_str("1,");
+                emit_block_target_expr(&mut buf, ci, &rep.target, self.ctx.external_blocks);
+                buf.push(',');
+                push_js_string(&mut buf, &rep.item_var);
+                let _ = write!(buf, ",{key_fn}");
+            }
+            let _ = write!(buf, ",{},{},", rep.slot.parent, rep.slot.before);
+            emit_path_spec_literal(&mut buf, coll_path);
+            buf.push(',');
+            let is_direct_host_root = matches!(
+                (coll_path, self.scope),
+                (PathSpec::Single(root), ScopeCtx::Root) if self.scope.has_scope_var(root) == ScopeLookup::Host
+            );
+            if is_direct_host_root {
+                buf.push('0');
+            } else {
+                let mut expr = String::new();
+                let mut flags = ExprFlags::default();
+                emit_path_expr(
+                    &mut expr,
+                    coll_path,
+                    self.scope,
+                    self.ctx.imports,
+                    &mut flags,
+                );
+                if flags.uses_tmp {
+                    let _ = write!(buf, "(h,s)=>{{let _a;return {expr};}}");
+                } else {
+                    let _ = write!(buf, "(h,s)=>{expr}");
+                }
+            }
+        }
+        buf.push(']');
+        Ok(buf)
+    }
+
+    fn encode_events_literal(&mut self) -> String {
+        let mut buf = String::from("[");
+        let mut first = true;
+        for eg in &self.block.events {
+            for EventBindingMeta {
+                handler,
+                args,
+                target,
+            } in &eg.bindings
+            {
+                if !first {
+                    buf.push(',');
+                }
+                first = false;
+                let disp = self.ctx.intern_event_dispatcher(args, self.scope);
+                let _ = write!(buf, "{target},");
+                push_js_string(&mut buf, &eg.name);
+                buf.push(',');
+                push_js_string(&mut buf, handler);
+                let _ = write!(buf, ",{disp},{}", eg.flags);
+            }
+        }
+        for re in self.root_events {
+            if !first {
+                buf.push(',');
+            }
+            first = false;
+            let disp = self.ctx.intern_event_dispatcher(&re.args, self.scope);
+            buf.push_str("-1,");
+            push_js_string(&mut buf, &re.name);
+            buf.push(',');
+            push_js_string(&mut buf, &re.handler);
+            let _ = write!(buf, ",{disp},{}", re.flags);
+        }
+        buf.push(']');
+        buf
+    }
+
     fn emit_mount(&mut self, out: &mut String) -> Result<(), CodegenError> {
         let ci = self.ctx.ci;
         let suffix = self.suffix;
@@ -806,24 +1398,26 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let c_len = block.conds.len();
         let r_len = block.repeats.len();
 
-        let _ = writeln!(out, "function _m{ci}_{suffix}(h,s,pr,ct){{");
-        out.push_str("  const _d=h.ownerDocument;\n");
+        let mut pre_mount = String::new();
+        let mut mount_body = String::new();
+        let _ = writeln!(mount_body, "function _m{ci}_{suffix}(h,s,pr,ct){{");
+        mount_body.push_str("  const _d=h.ownerDocument;\n");
         let _ = writeln!(
-            out,
+            mount_body,
             "  const _r=_clf(_h{ci}_{suffix},_d,ct,{});",
             usize::from(has_ce)
         );
         let _ = writeln!(
-            out,
+            mount_body,
             "  const v=_vw(_r,s,pr,{tc},{c_len},{r_len},_p{ci}_{suffix});"
         );
 
         if block.has_inner_bindings() {
             if let (Some(ref lt), Some(ref cl)) = (&tree, &closure) {
-                self.emit_unrolled_walk(out, lt, cl, false);
+                self.emit_unrolled_walk(&mut mount_body, lt, cl, false);
             } else if !needed.is_empty() {
                 self.ctx.imports.need("_els");
-                out.push_str("  const _e=_els(_r);\n");
+                mount_body.push_str("  const _e=_els(_r);\n");
             }
         }
 
@@ -846,111 +1440,167 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         }
 
         if !all_slots.is_empty() {
-            if raw_counter > 0 {
-                let _ = writeln!(out, "  v.rw=new Array({tx_len});");
-            }
-            let mut ref_vars: BTreeMap<(usize, usize), String> = BTreeMap::new();
-            for &(slot, _) in &all_slots {
-                if slot.before > 0 && !ref_vars.contains_key(&(slot.parent, slot.before)) {
-                    let var = format!("_sb{}", ref_vars.len());
-                    let p_expr = el_ref(slot.parent, can_unroll, "_r", "_e");
-                    let _ = writeln!(
-                        out,
-                        "  const {var}={p_expr}?{p_expr}.childNodes[{}]||null:null;",
-                        slot.before
-                    );
-                    ref_vars.insert((slot.parent, slot.before), var);
-                }
-            }
-            let mut grouped: BTreeMap<(usize, usize), Vec<(usize, SlotKind)>> = BTreeMap::new();
-            for (slot, kind) in all_slots {
-                grouped
-                    .entry((slot.parent, slot.before))
-                    .or_default()
-                    .push((slot.order, kind));
-            }
-            for ((parent, before), mut items) in grouped {
-                items.sort_by_key(|&(order, _)| order);
-                let p_expr = el_ref(parent, can_unroll, "_r", "_e");
-                let has_raw = items.iter().any(|&(_, k)| matches!(k, SlotKind::Raw(..)));
-                let before_expr = if before == 0 {
-                    if items.len() > 1 || has_raw {
-                        let var = format!("_fb{parent}");
-                        let _ = writeln!(out, "  const {var}={p_expr}?{p_expr}.firstChild:null;");
-                        var
-                    } else {
-                        format!("{p_expr}.firstChild")
-                    }
-                } else {
-                    ref_vars[&(parent, before)].clone()
-                };
-                let _ = writeln!(out, "  if({p_expr}){{");
-                for (_, kind) in items {
-                    match kind {
-                        SlotKind::Text(i) => {
-                            let _ = writeln!(
-                                out,
-                                "    {p_expr}.insertBefore(v.t[{i}]=_d.createTextNode(\"\"),{before_expr});"
-                            );
-                        }
-                        SlotKind::Raw(i, raw_idx) => {
-                            let _ = writeln!(
-                                out,
-                                "    const _rs{i}=_d.createComment(\"w{raw_idx}\"),_re{i}=_d.createComment(\"/w{raw_idx}\");"
-                            );
-                            let _ = writeln!(
-                                out,
-                                "    v.t[{i}]=_rs{i};v.rw[{i}]={{e:_re{i}}};{p_expr}.insertBefore(_rs{i},{before_expr});{p_expr}.insertBefore(_re{i},{before_expr});"
-                            );
-                        }
-                        SlotKind::Cond(i) => {
-                            let _ = writeln!(
-                                out,
-                                "    {p_expr}.insertBefore(v.cd[{i}]=_d.createComment(\"\"),{before_expr});"
-                            );
-                        }
-                        SlotKind::Repeat(i) => {
-                            let _ = writeln!(
-                                out,
-                                "    const _ra{i}=_d.createComment(\"\");{p_expr}.insertBefore(_ra{i},{before_expr});"
-                            );
-                            self.emit_repeat_init(
-                                out,
-                                (i, can_unroll),
-                                &p_expr,
-                                &format!("_ra{i}"),
-                            )?;
-                        }
-                    }
-                }
-                out.push_str("  }\n");
+            if raw_counter == 0 && !can_unroll && all_slots.len() >= MIN_MOUNT_SLOT_TABLE_LEN {
+                self.emit_mount_slots_table(
+                    &mut pre_mount,
+                    &mut mount_body,
+                    all_slots,
+                    !needed.is_empty(),
+                )?;
+            } else {
+                self.emit_mount_slots_inline(
+                    &mut mount_body,
+                    all_slots,
+                    (raw_counter, tx_len, can_unroll),
+                )?;
             }
         }
 
+        if !self.share_wire {
+            self.emit_assign_attr_targets(&mut mount_body, can_unroll, "_r");
+        }
+        self.emit_wire_events_and_refs(&mut pre_mount, &mut mount_body, can_unroll, "_r");
+
+        if !self.is_root {
+            self.ctx.imports.need("_cn");
+            mount_body.push_str("  v.n=_cn(_r);\n");
+            let _ = writeln!(mount_body, "  _p{ci}_{suffix}(h,v,s,void 0,false);");
+            if c_len > 0 || r_len > 0 {
+                self.ctx.imports.need("_rc");
+                mount_body.push_str("  if(ct&&ct!==_r)_rc(v,_r,ct);\n");
+            } else {
+                mount_body.push_str("  if(ct)v.c=ct;\n");
+            }
+        }
+        mount_body.push_str("  return v;\n}\n");
+        out.push_str(&pre_mount);
+        out.push_str(&mount_body);
+        Ok(())
+    }
+
+    fn emit_mount_slots_table(
+        &mut self,
+        pre: &mut String,
+        body: &mut String,
+        all_slots: Vec<(TemplateSlot, SlotKind)>,
+        has_els: bool,
+    ) -> Result<(), CodegenError> {
+        let ci = self.ctx.ci;
+        let suffix = self.suffix;
+        let r_len = self.block.repeats.len();
+        self.ctx.imports.need("_ms");
+        let literal = encode_mount_slots_literal(all_slots);
+        let _ = writeln!(pre, "const _ms{ci}_{suffix}={literal};");
+        let els_arg = if has_els { "_e" } else { "null" };
+        if r_len > 0 {
+            let _ = writeln!(body, "  const _ra=new Array({r_len});");
+            let _ = writeln!(body, "  _ms(v,_d,{els_arg},_r,_ms{ci}_{suffix},_ra);");
+            for ri in 0..r_len {
+                let p_expr = el_ref(self.block.repeats[ri].slot.parent, false, "_r", "_e");
+                let _ = writeln!(body, "  if(_ra[{ri}]){{");
+                self.emit_repeat_init(body, (ri, false), &p_expr, &format!("_ra[{ri}]"))?;
+                body.push_str("  }\n");
+            }
+        } else {
+            let _ = writeln!(body, "  _ms(v,_d,{els_arg},_r,_ms{ci}_{suffix});");
+        }
+        Ok(())
+    }
+
+    fn emit_mount_slots_inline(
+        &mut self,
+        out: &mut String,
+        all_slots: Vec<(TemplateSlot, SlotKind)>,
+        cfg: (usize, usize, bool),
+    ) -> Result<(), CodegenError> {
+        let (raw_counter, tx_len, can_unroll) = cfg;
+        if raw_counter > 0 {
+            let _ = writeln!(out, "  v.rw=new Array({tx_len});");
+        }
+        let mut ref_vars: BTreeMap<(usize, usize), String> = BTreeMap::new();
+        for &(slot, _) in &all_slots {
+            if slot.before > 0 && !ref_vars.contains_key(&(slot.parent, slot.before)) {
+                let var = format!("_sb{}", ref_vars.len());
+                let p_expr = el_ref(slot.parent, can_unroll, "_r", "_e");
+                let _ = writeln!(
+                    out,
+                    "  const {var}={p_expr}?{p_expr}.childNodes[{}]||null:null;",
+                    slot.before
+                );
+                ref_vars.insert((slot.parent, slot.before), var);
+            }
+        }
+        let mut grouped: BTreeMap<(usize, usize), Vec<(usize, SlotKind)>> = BTreeMap::new();
+        for (slot, kind) in all_slots {
+            grouped
+                .entry((slot.parent, slot.before))
+                .or_default()
+                .push((slot.order, kind));
+        }
+        for ((parent, before), mut items) in grouped {
+            items.sort_by_key(|&(order, _)| order);
+            let p_expr = el_ref(parent, can_unroll, "_r", "_e");
+            let has_raw = items.iter().any(|&(_, k)| matches!(k, SlotKind::Raw(..)));
+            let before_expr = if before == 0 {
+                if items.len() > 1 || has_raw {
+                    let var = format!("_fb{parent}");
+                    let _ = writeln!(out, "  const {var}={p_expr}?{p_expr}.firstChild:null;");
+                    var
+                } else {
+                    format!("{p_expr}.firstChild")
+                }
+            } else {
+                ref_vars[&(parent, before)].clone()
+            };
+            let _ = writeln!(out, "  if({p_expr}){{");
+            for (_, kind) in items {
+                match kind {
+                    SlotKind::Text(i) => {
+                        let _ = writeln!(
+                            out,
+                            "    {p_expr}.insertBefore(v.t[{i}]=_d.createTextNode(\"\"),{before_expr});"
+                        );
+                    }
+                    SlotKind::Raw(i, raw_idx) => {
+                        let _ = writeln!(
+                            out,
+                            "    const _rs{i}=_d.createComment(\"w{raw_idx}\"),_re{i}=_d.createComment(\"/w{raw_idx}\");"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "    v.t[{i}]=_rs{i};v.rw[{i}]={{e:_re{i}}};{p_expr}.insertBefore(_rs{i},{before_expr});{p_expr}.insertBefore(_re{i},{before_expr});"
+                        );
+                    }
+                    SlotKind::Cond(i) => {
+                        let _ = writeln!(
+                            out,
+                            "    {p_expr}.insertBefore(v.cd[{i}]=_d.createComment(\"\"),{before_expr});"
+                        );
+                    }
+                    SlotKind::Repeat(i) => {
+                        let _ = writeln!(
+                            out,
+                            "    const _ra{i}=_d.createComment(\"\");{p_expr}.insertBefore(_ra{i},{before_expr});"
+                        );
+                        self.emit_repeat_init(out, (i, can_unroll), &p_expr, &format!("_ra{i}"))?;
+                    }
+                }
+            }
+            out.push_str("  }\n");
+        }
+        Ok(())
+    }
+
+    fn emit_assign_attr_targets(&self, out: &mut String, unrolled: bool, root_var: &str) {
+        let tx_len = self.block.texts.len();
         for (slot, &target) in self.unique_attr_targets.iter().enumerate() {
-            let el = el_ref(target, can_unroll, "_r", "_e");
+            let el = el_ref(target, unrolled, root_var, "_e");
             if target == 0 {
                 let _ = writeln!(out, "  if({el}?.nodeType===1)v.t[{}]={el};", tx_len + slot);
             } else {
                 let _ = writeln!(out, "  v.t[{}]={el};", tx_len + slot);
             }
         }
-
-        self.emit_wire_events_and_refs(out, can_unroll, "_r");
-
-        if !self.is_root {
-            self.ctx.imports.need("_cn");
-            out.push_str("  v.n=_cn(_r);\n");
-            let _ = writeln!(out, "  _p{ci}_{suffix}(h,v,s,void 0,false);");
-            if c_len > 0 || r_len > 0 {
-                self.ctx.imports.need("_rc");
-                out.push_str("  if(ct&&ct!==_r)_rc(v,_r,ct);\n");
-            } else {
-                out.push_str("  if(ct)v.c=ct;\n");
-            }
-        }
-        out.push_str("  return v;\n}\n");
-        Ok(())
     }
 
     fn emit_hydrate(&mut self, out: &mut String, use_simple_ssr: bool) -> Result<(), CodegenError> {
@@ -967,18 +1617,22 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let c_len = block.conds.len();
         let r_len = block.repeats.len();
 
-        let _ = writeln!(out, "function _y{ci}_{suffix}(h,rt,s,rs,re){{");
+        let mut pre_hydrate = String::new();
+        let mut head = String::new();
+        let _ = writeln!(head, "function _y{ci}_{suffix}(h,rt,s,rs,re){{");
         let _ = writeln!(
-            out,
+            head,
             "  const v=_vw(rt,s,void 0,{tc},{c_len},{r_len},_p{ci}_{suffix});"
         );
 
         if !block.has_inner_bindings() {
-            self.emit_wire_events_and_refs(out, true, "rt");
+            self.emit_wire_events_and_refs(&mut pre_hydrate, &mut head, true, "rt");
             if !self.is_root {
-                out.push_str("  if(rs)v.n=_rn(rs,re,v);\n");
+                head.push_str("  if(rs)v.n=_rn(rs,re,v);\n");
             }
-            out.push_str("  return v;\n}\n");
+            head.push_str("  return v;\n}\n");
+            out.push_str(&pre_hydrate);
+            out.push_str(&head);
             return Ok(());
         }
 
@@ -1015,7 +1669,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             }
 
             self.emit_hydrate_attrs(&mut body, true, &mut flags)?;
-            self.emit_wire_events_and_refs(&mut body, true, "rt");
+            self.emit_wire_events_and_refs(&mut pre_hydrate, &mut body, true, "rt");
         } else {
             self.ctx.imports.need("_ssi");
             let need_flags: u8 = u8::from(c_len > 0)
@@ -1093,26 +1747,52 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 }
             }
 
+            if self.share_wire {
+                self.emit_wire_events_and_refs(&mut pre_hydrate, &mut body, false, "rt");
+            }
             self.emit_hydrate_attrs(&mut body, false, &mut flags)?;
 
             if c_len > 0 || r_len > 0 {
                 self.ctx.imports.need("_rm");
                 body.push_str("  const _st=[];\n");
                 if c_len > 0 {
-                    self.ctx.imports.need("_hc");
                     let _ = writeln!(
                         &mut body,
                         "    const _cm=_si.c.length==={}?_si.c:null;",
                         c_len * 2
                     );
-                    for (i, c) in block.conds.iter().enumerate() {
-                        let _ = write!(&mut body, "    _hc(h,v,{i},");
-                        emit_block_target_expr(&mut body, ci, &c.target, self.ctx.external_blocks);
-                        let _ = writeln!(
-                            &mut body,
-                            ",_cm,_e,rt,s,rs,re,{},{},_st);",
-                            c.slot.parent, c.slot.before
-                        );
+                    if c_len >= 3 {
+                        self.ctx.imports.need("_hcs");
+                        body.push_str("    _hcs(h,v,_cm,_e,rt,s,rs,re,_st,[");
+                        for (i, c) in block.conds.iter().enumerate() {
+                            if i > 0 {
+                                body.push(',');
+                            }
+                            emit_block_target_expr(
+                                &mut body,
+                                ci,
+                                &c.target,
+                                self.ctx.external_blocks,
+                            );
+                            let _ = write!(&mut body, ",{},{}", c.slot.parent, c.slot.before);
+                        }
+                        body.push_str("]);\n");
+                    } else {
+                        self.ctx.imports.need("_hc");
+                        for (i, c) in block.conds.iter().enumerate() {
+                            let _ = write!(&mut body, "    _hc(h,v,{i},");
+                            emit_block_target_expr(
+                                &mut body,
+                                ci,
+                                &c.target,
+                                self.ctx.external_blocks,
+                            );
+                            let _ = writeln!(
+                                &mut body,
+                                ",_cm,_e,rt,s,rs,re,{},{},_st);",
+                                c.slot.parent, c.slot.before
+                            );
+                        }
                     }
                 }
                 if r_len > 0 {
@@ -1185,13 +1865,17 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                         }
                     }
                 }
-                self.emit_wire_events_and_refs(&mut body, false, "rt");
+                if !self.share_wire {
+                    self.emit_wire_events_and_refs(&mut pre_hydrate, &mut body, false, "rt");
+                }
                 body.push_str("  _rm(_st);\n");
-            } else {
-                self.emit_wire_events_and_refs(&mut body, false, "rt");
+            } else if !self.share_wire {
+                self.emit_wire_events_and_refs(&mut pre_hydrate, &mut body, false, "rt");
             }
         }
 
+        out.push_str(&pre_hydrate);
+        out.push_str(&head);
         if flags.uses_tmp {
             out.push_str("  let _a;\n");
         }
@@ -1210,7 +1894,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         flags: &mut ExprFlags,
     ) -> Result<(), CodegenError> {
         let tx_len = self.block.texts.len();
-        let mut assigned_slots = vec![false; self.unique_attr_targets.len()];
+        let mut assigned_slots = vec![self.share_wire; self.unique_attr_targets.len()];
         for g in &self.block.attr_groups {
             let el = el_ref(g.target, unrolled, "rt", "_e");
             let slot = self.attr_slots[g.start];
@@ -1231,7 +1915,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 }
                 continue;
             }
-            if g.target == 0 {
+            if self.share_wire {
+                let _ = writeln!(out, "  if(v.t[{}]){{", tx_len + slot);
+            } else if g.target == 0 {
                 let _ = writeln!(out, "  if({el}?.nodeType===1){{");
             } else {
                 let _ = writeln!(out, "  if({el}){{");
@@ -1378,16 +2064,27 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
     fn emit_shared_wire_fn(&mut self, out: &mut String) {
         let ci = self.ctx.ci;
         let suffix = self.suffix;
+        let mut pre = String::new();
+        let mut body = String::new();
         if self.wire_needs_elements {
-            let _ = writeln!(out, "function _w{ci}_{suffix}(h,v,s,rt,_e){{");
+            let _ = writeln!(body, "function _w{ci}_{suffix}(h,v,s,rt,_e){{");
         } else {
-            let _ = writeln!(out, "function _w{ci}_{suffix}(h,v,s,rt){{");
+            let _ = writeln!(body, "function _w{ci}_{suffix}(h,v,s,rt){{");
         }
-        self.emit_wire_events_and_refs_inline(out, false, "rt");
-        out.push_str("}\n");
+        self.emit_assign_attr_targets(&mut body, false, "rt");
+        self.emit_wire_events_and_refs_inline(&mut pre, &mut body, false, "rt");
+        body.push_str("}\n");
+        out.push_str(&pre);
+        out.push_str(&body);
     }
 
-    fn emit_wire_events_and_refs(&mut self, out: &mut String, unrolled: bool, root_var: &str) {
+    fn emit_wire_events_and_refs(
+        &mut self,
+        pre: &mut String,
+        out: &mut String,
+        unrolled: bool,
+        root_var: &str,
+    ) {
         if self.share_wire {
             let ci = self.ctx.ci;
             let suffix = self.suffix;
@@ -1398,11 +2095,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             }
             return;
         }
-        self.emit_wire_events_and_refs_inline(out, unrolled, root_var);
+        self.emit_wire_events_and_refs_inline(pre, out, unrolled, root_var);
     }
 
     fn emit_wire_events_and_refs_inline(
         &mut self,
+        pre: &mut String,
         out: &mut String,
         unrolled: bool,
         root_var: &str,
@@ -1414,7 +2112,51 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             .map(|eg| eg.bindings.len())
             .sum::<usize>()
             + self.root_events.len();
-        if total_listeners > 0 {
+        if total_listeners >= MIN_EVENT_TABLE_LEN && (!unrolled || self.block.events.is_empty()) {
+            let ci = self.ctx.ci;
+            let suffix = self.suffix;
+            self.ctx.imports.need("_evs");
+            let _ = write!(pre, "const _ev{ci}_{suffix}=[");
+            let mut first = true;
+            for eg in &self.block.events {
+                for EventBindingMeta {
+                    handler,
+                    args,
+                    target,
+                } in &eg.bindings
+                {
+                    if !first {
+                        pre.push(',');
+                    }
+                    first = false;
+                    let disp = self.ctx.intern_event_dispatcher(args, self.scope);
+                    let _ = write!(pre, "{target},");
+                    push_js_string(pre, &eg.name);
+                    pre.push(',');
+                    push_js_string(pre, handler);
+                    let _ = write!(pre, ",{disp},{}", eg.flags);
+                }
+            }
+            for re in self.root_events {
+                if !first {
+                    pre.push(',');
+                }
+                first = false;
+                let disp = self.ctx.intern_event_dispatcher(&re.args, self.scope);
+                pre.push_str("-1,");
+                push_js_string(pre, &re.name);
+                pre.push(',');
+                push_js_string(pre, &re.handler);
+                let _ = write!(pre, ",{disp},{}", re.flags);
+            }
+            pre.push_str("];\n");
+            let els_arg = if self.wire_needs_elements && !unrolled {
+                "_e"
+            } else {
+                "null"
+            };
+            let _ = writeln!(out, "  _evs(h,v,s,{root_var},{els_arg},_ev{ci}_{suffix});");
+        } else if total_listeners > 0 {
             self.ctx.imports.need("_ev");
             if total_listeners > 1 {
                 let _ = writeln!(out, "  v.ls=new Array({total_listeners});");
@@ -1492,22 +2234,17 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let c_len = block.conds.len();
         let r_len = block.repeats.len();
 
-        let _ = writeln!(out, "function _p{ci}_{suffix}(h,v,s,k,rk,fl){{");
         if tx_len == 0 && a_len == 0 && c_len == 0 && r_len == 0 {
-            out.push_str("}\n");
+            let _ = writeln!(out, "function _p{ci}_{suffix}(h,v,s,k,rk,fl){{}}\n");
             return Ok(());
         }
 
+        let depth0_sv = depth0_scope_var(self.scope);
         let mut flags = ExprFlags {
-            allow_sv: matches!(
-                self.scope,
-                ScopeCtx::Block {
-                    own_item_var: Some(_),
-                    ..
-                }
-            ),
+            allow_sv: depth0_sv.is_some(),
             ..ExprFlags::default()
         };
+        let mut pre = String::new();
         let mut body = String::new();
 
         if !self.is_root {
@@ -1519,13 +2256,13 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             if self.is_root {
                 body.push_str("  if(k!==void 0)return;\n");
             }
-            self.emit_patch_all(&mut body, &mut flags)?;
-        } else if block.deps.len() <= MAX_SWITCH_DELEGATE_KEYS && can_delegate_full_pass(block) {
-            self.emit_patch_switch(&mut body, &mut flags)?;
+            self.emit_patch_all(&mut pre, &mut body, depth0_sv, &mut flags)?;
         } else {
-            self.emit_patch_unified(&mut body, &mut flags)?;
+            self.emit_patch_unified(&mut pre, &mut body, &mut flags)?;
         }
 
+        out.push_str(&pre);
+        let _ = writeln!(out, "function _p{ci}_{suffix}(h,v,s,k,rk,fl){{");
         if flags.uses_tmp {
             out.push_str("  let _a;\n");
         }
@@ -1539,29 +2276,69 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
 
     fn emit_patch_all(
         &mut self,
+        pre: &mut String,
         body: &mut String,
+        depth0_sv: Option<&str>,
         flags: &mut ExprFlags,
     ) -> Result<(), CodegenError> {
-        for i in 0..self.block.texts.len() {
-            body.push_str("  ");
-            self.emit_patch_text_stmt(body, i, flags)?;
-            body.push('\n');
+        let tx_len = self.block.texts.len();
+        let attr_end = tx_len + self.block.attrs.len();
+        let total = attr_end + self.block.conds.len() + self.block.repeats.len();
+        let mut hoisted_sv: Option<&str> = None;
+        if let Some(sv_name) = depth0_sv {
+            if total >= 2
+                && can_hoist_partial_group(self.block, &self.ctx.meta.paths, 0..total, sv_name)
+            {
+                self.ctx.imports.need("_hk");
+                body.push_str("  const _u=!rk?2:_hk(h,s,");
+                push_js_string(body, sv_name);
+                body.push_str(");if(!_u)return;\n");
+                flags.uses_sv = true;
+                hoisted_sv = Some(sv_name);
+                self.hoisted = Some(ActiveHoist::Partial {
+                    root: sv_name.to_owned(),
+                    obj_var: "_sv",
+                });
+            }
         }
-        for i in 0..self.block.attrs.len() {
-            body.push_str("  ");
-            self.emit_patch_attr_stmt(body, i, true, flags)?;
-            body.push('\n');
+        let mut pb = PatchBuf { pre, body };
+        let mut po_counter = 0usize;
+        let mut i = 0usize;
+        while i < attr_end {
+            if let Some(sv_name) = hoisted_sv {
+                let mut end = i;
+                while end < attr_end && self.is_po_eligible(end, sv_name) {
+                    end += 1;
+                }
+                if end - i >= MIN_PATCH_TABLE_LEN {
+                    let tag = format!("a{po_counter}");
+                    po_counter += 1;
+                    let run: Vec<usize> = (i..end).collect();
+                    self.emit_po_table_run(&mut pb, ("_sv", &tag, "  "), &run);
+                    i = end;
+                    continue;
+                }
+            }
+            pb.body.push_str("  ");
+            if i < tx_len {
+                self.emit_patch_text_stmt(pb.body, i, flags)?;
+            } else {
+                self.emit_patch_attr_stmt(pb.body, i - tx_len, true, flags)?;
+            }
+            pb.body.push('\n');
+            i += 1;
         }
         for i in 0..self.block.conds.len() {
-            body.push_str("  ");
-            self.emit_patch_cond_stmt(body, i, CondPatchMode::Cascade, flags)?;
-            body.push('\n');
+            pb.body.push_str("  ");
+            self.emit_patch_cond_stmt(pb.body, i, CondPatchMode::Cascade, flags)?;
+            pb.body.push('\n');
         }
         for i in 0..self.block.repeats.len() {
-            body.push_str("  ");
-            self.emit_patch_repeat_stmt(body, i, RepeatFullArg::AlwaysTrue, flags)?;
-            body.push('\n');
+            pb.body.push_str("  ");
+            self.emit_patch_repeat_stmt(pb.body, i, RepeatFullArg::AlwaysTrue, flags)?;
+            pb.body.push('\n');
         }
+        self.hoisted = None;
         Ok(())
     }
 
@@ -1569,22 +2346,18 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         &mut self,
         body: &mut String,
         descents: &[usize],
+        factored_wc: &[usize],
         flags: &mut ExprFlags,
     ) -> Result<(), CodegenError> {
         let c_len = self.block.conds.len();
         for &k_desc in descents.iter().rev() {
             if k_desc < c_len {
-                let is_empty_body = match &self.block.conds[k_desc].target {
-                    BlockRef::Local(cb_idx) => self
-                        .ctx
-                        .meta
-                        .blocks
-                        .get(*cb_idx)
-                        .is_some_and(|b| b.html.is_empty()),
-                    BlockRef::Owner(_) | BlockRef::External(_) => false,
-                };
-                if is_empty_body {
-                    body.push_str("        if(v.cd[");
+                if factored_wc.contains(&k_desc) {
+                    let _ = writeln!(body, "      _wc{k_desc}();");
+                    continue;
+                }
+                if self.is_empty_body_cond(k_desc) {
+                    body.push_str("      if(v.cd[");
                     let _ = write!(
                         body,
                         "{k_desc}]?.nodeType===8&&v.cd[{k_desc}].data===\"wc\"){{"
@@ -1592,117 +2365,23 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     self.emit_patch_cond_stmt(body, k_desc, CondPatchMode::Toggle, flags)?;
                     body.push_str("}else ");
                 } else {
-                    body.push_str("        ");
+                    body.push_str("      ");
                 }
                 self.ctx.imports.need("_dc");
                 let _ = writeln!(body, "_dc(h,v,{k_desc},k,rk,fl);");
             } else {
                 self.ctx.imports.need("_dr");
-                let _ = writeln!(body, "        _dr(h,v,{},k,rk,fl);", k_desc - c_len);
+                let _ = writeln!(body, "      _dr(h,v,{},k,rk,fl);", k_desc - c_len);
             }
         }
         Ok(())
     }
 
-    fn emit_patch_switch(
-        &mut self,
-        body: &mut String,
-        flags: &mut ExprFlags,
-    ) -> Result<(), CodegenError> {
-        let ci = self.ctx.ci;
-        let suffix = self.suffix;
-        let block = self.block;
-        let tx_len = block.texts.len();
-        let attr_end = tx_len + block.attrs.len();
-        let cond_end = attr_end + block.conds.len();
-        let cond_desc_end = cond_end + block.conds.len();
-
-        body.push_str("  if(k===void 0){\n");
-        for (root_key, slots) in &block.deps {
-            if slots.iter().any(|&s| s >= 0) {
-                let _ = write!(body, "    _p{ci}_{suffix}(h,v,s,");
-                push_js_string(body, root_key);
-                body.push_str(",rk,true);\n");
-            }
-        }
-        body.push_str("    return;\n  }\n  switch(k){\n");
-
-        for (root_key, slots) in &block.deps {
-            body.push_str("      case ");
-            push_js_string(body, root_key);
-            body.push_str(":\n");
-            let mut descents: Vec<usize> = Vec::new();
-            let mut positives: Vec<usize> = Vec::new();
-            for &slot in slots {
-                if slot < 0 {
-                    descents.push(usize::try_from(!slot).unwrap_or(0));
-                } else {
-                    positives.push(usize::try_from(slot).unwrap_or(0));
-                }
-            }
-            let hoist_key = descents.is_empty()
-                && positives.len() >= 2
-                && positives.iter().all(|&s_idx| {
-                    let canonical = if s_idx < attr_end {
-                        s_idx
-                    } else if s_idx < cond_desc_end {
-                        attr_end
-                            + (s_idx
-                                - if s_idx >= cond_end {
-                                    cond_end
-                                } else {
-                                    attr_end
-                                })
-                    } else {
-                        attr_end + block.conds.len() + (s_idx - cond_desc_end)
-                    };
-                    slot_requires_single_key(block, &self.ctx.meta.paths, canonical, root_key)
-                });
-            if hoist_key {
-                self.ctx.imports.need("_hs");
-                body.push_str("        if(rk&&!_hs(h,s,");
-                push_js_string(body, root_key);
-                body.push_str("))break;\n");
-                self.hoisted_known_key = Some(root_key.clone());
-            }
-            for s_idx in positives {
-                body.push_str("        ");
-                if s_idx < tx_len {
-                    self.emit_patch_text_stmt(body, s_idx, flags)?;
-                } else if s_idx < attr_end {
-                    self.emit_patch_attr_stmt(body, s_idx - tx_len, true, flags)?;
-                } else if s_idx < cond_desc_end {
-                    let descend = s_idx >= cond_end;
-                    let ci_idx = s_idx - if descend { cond_end } else { attr_end };
-                    let mode = if descend {
-                        CondPatchMode::ToggleDescend
-                    } else {
-                        CondPatchMode::Toggle
-                    };
-                    self.emit_patch_cond_stmt(body, ci_idx, mode, flags)?;
-                } else {
-                    self.emit_patch_repeat_stmt(
-                        body,
-                        s_idx - cond_desc_end,
-                        RepeatFullArg::Flag,
-                        flags,
-                    )?;
-                }
-                body.push('\n');
-            }
-            self.hoisted_known_key = None;
-            self.emit_patch_descents(body, &descents, flags)?;
-            body.push_str("        break;\n");
-        }
-        body.push_str("  }\n");
-        Ok(())
-    }
-
-    /// Single-copy patch emitter for blocks with multi-key or scope-only bindings:
-    /// emits every text/attr/cond/repeat binding once instead of duplicating across
-    /// every matching `switch` case plus a full-pass fallthrough.
+    /// Single-copy, non-adjacent key-grouped patch emitter with module-level
+    /// `_pb`/`_po` descriptor tables for simple text/attr/bool/prop bindings.
     fn emit_patch_unified(
         &mut self,
+        pre: &mut String,
         body: &mut String,
         flags: &mut ExprFlags,
     ) -> Result<(), CodegenError> {
@@ -1751,80 +2430,513 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             }
         }
 
-        body.push_str("  const _f=k===void 0;\n");
+        let single_key: Option<&str> = if block.deps.len() == 1
+            && descent_cases.is_empty()
+            && slot_keys.iter().all(|ks| ks.len() == 1)
+        {
+            block.deps.keys().next().map(String::as_str)
+        } else {
+            None
+        };
 
-        let mut i = 0usize;
-        while i < total {
-            let keys = slot_keys[i].as_slice();
-            let mut end = i + 1;
-            while end < total && slot_keys[end].as_slice() == keys {
-                end += 1;
-            }
-            let hoist_key = if keys.len() == 1 && end - i >= 2 {
-                let single = keys[0].as_str();
-                (i..end)
-                    .all(|c| slot_requires_single_key(block, &self.ctx.meta.paths, c, single))
-                    .then_some(single)
-            } else {
-                None
-            };
-            if let Some(hk) = hoist_key {
-                self.ctx.imports.need("_hs");
-                body.push_str("  if((_f||k===");
-                push_js_string(body, hk);
-                body.push_str(")&&(!rk||_hs(h,s,");
-                push_js_string(body, hk);
-                body.push_str("))){\n");
-                self.hoisted_known_key = Some(hk.to_owned());
-            } else {
-                body.push_str("  if(_f");
-                for key in keys {
-                    body.push_str("||k===");
-                    push_js_string(body, key);
+        let chunks = self.plan_unified_chunks(&slot_keys, single_key.is_none());
+        let has_key_group = chunks
+            .iter()
+            .any(|ch| matches!(ch, UnifiedChunk::KeyGroup { .. }));
+        let needs_f = if single_key.is_some() {
+            c_len > 0 || r_len > 0
+        } else {
+            has_key_group || !descent_cases.is_empty()
+        };
+
+        if let Some(only_key) = single_key {
+            body.push_str("  if(k!==void 0&&k!==");
+            push_js_string(body, only_key);
+            body.push_str(")return;\n");
+        }
+        if needs_f {
+            body.push_str("  const _f=k===void 0;\n");
+        }
+
+        let mut po_counter = 0usize;
+        let mut pb_counter = 0usize;
+        let mut pb = PatchBuf { pre, body };
+        for chunk in &chunks {
+            match chunk {
+                UnifiedChunk::PbRun(slots) => {
+                    self.emit_pb_table_run(&mut pb, pb_counter, slots);
+                    pb_counter += 1;
                 }
-                body.push_str("){\n");
-            }
-            for canonical in i..end {
-                body.push_str("    ");
-                if canonical < tx_len {
-                    self.emit_patch_text_stmt(body, canonical, flags)?;
-                } else if canonical < attr_end {
-                    self.emit_patch_attr_stmt(body, canonical - tx_len, true, flags)?;
-                } else if canonical < attr_end + c_len {
-                    let ci_idx = canonical - attr_end;
-                    self.emit_patch_cond_stmt(
-                        body,
-                        ci_idx,
-                        CondPatchMode::Unified(&cond_desc_keys[ci_idx]),
-                        flags,
-                    )?;
-                } else {
-                    self.emit_patch_repeat_stmt(
-                        body,
-                        canonical - attr_end - c_len,
-                        RepeatFullArg::Unified,
+                UnifiedChunk::KeyGroup { keys, members } => {
+                    self.emit_unified_group(
+                        &mut pb,
+                        (keys.as_slice(), members.as_slice(), single_key.is_some()),
+                        (&cond_desc_keys, &mut po_counter),
                         flags,
                     )?;
                 }
-                body.push('\n');
             }
-            self.hoisted_known_key = None;
-            body.push_str("  }\n");
-            i = end;
         }
 
         if !descent_cases.is_empty() {
-            body.push_str("  if(!_f)switch(k){\n");
-            for (root_key, descents) in &descent_cases {
-                body.push_str("    case ");
-                push_js_string(body, root_key);
-                body.push_str(":\n");
-                self.emit_patch_descents(body, descents, flags)?;
-                body.push_str("      break;\n");
+            self.emit_descent_dispatch(body, &descent_cases, flags)?;
+        }
+        Ok(())
+    }
+
+    fn is_empty_body_cond(&self, idx: usize) -> bool {
+        match &self.block.conds[idx].target {
+            BlockRef::Local(cb_idx) => self
+                .ctx
+                .meta
+                .blocks
+                .get(*cb_idx)
+                .is_some_and(|b| b.html.is_empty()),
+            BlockRef::Owner(_) | BlockRef::External(_) => false,
+        }
+    }
+
+    fn emit_descent_dispatch(
+        &mut self,
+        body: &mut String,
+        descent_cases: &[(&str, Vec<usize>)],
+        flags: &mut ExprFlags,
+    ) -> Result<(), CodegenError> {
+        let mut groups: Vec<(Vec<&str>, &[usize])> = Vec::new();
+        for (root_key, descents) in descent_cases {
+            if let Some(entry) = groups.iter_mut().find(|(_, d)| *d == descents.as_slice()) {
+                entry.0.push(*root_key);
+            } else {
+                groups.push((vec![*root_key], descents.as_slice()));
             }
+        }
+
+        let c_len = self.block.conds.len();
+        let mut wc_counts = vec![0usize; c_len];
+        for (_, descents) in &groups {
+            for &k_desc in *descents {
+                if k_desc < c_len && self.is_empty_body_cond(k_desc) {
+                    wc_counts[k_desc] += 1;
+                }
+            }
+        }
+        let factored: Vec<usize> = wc_counts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &cnt)| (cnt >= 2).then_some(i))
+            .collect();
+
+        if factored.is_empty() && groups.len() == 1 {
+            let (keys, descents) = &groups[0];
+            body.push_str("  if(!_f&&(");
+            for (i, rk) in keys.iter().enumerate() {
+                if i > 0 {
+                    body.push_str("||");
+                }
+                body.push_str("k===");
+                push_js_string(body, rk);
+            }
+            body.push_str(")){\n");
+            self.emit_patch_descents(body, descents, &[], flags)?;
+            body.push_str("  }\n");
+            return Ok(());
+        }
+
+        if !factored.is_empty() {
+            body.push_str("  if(!_f){\n");
+            for &ci_idx in &factored {
+                let _ = write!(
+                    body,
+                    "    const _wc{ci_idx}=()=>{{if(v.cd[{ci_idx}]?.nodeType===8&&v.cd[{ci_idx}].data===\"wc\"){{"
+                );
+                self.emit_patch_cond_stmt(body, ci_idx, CondPatchMode::Toggle, flags)?;
+                self.ctx.imports.need("_dc");
+                let _ = writeln!(body, "}}else _dc(h,v,{ci_idx},k,rk,fl);}};");
+            }
+            body.push_str("    switch(k){\n");
+        } else {
+            body.push_str("  if(!_f)switch(k){\n");
+        }
+
+        for (keys, descents) in &groups {
+            for rk in keys {
+                body.push_str("    case ");
+                push_js_string(body, rk);
+                body.push_str(":\n");
+            }
+            self.emit_patch_descents(body, descents, &factored, flags)?;
+            body.push_str("      break;\n");
+        }
+        body.push_str("  }\n");
+        if !factored.is_empty() {
             body.push_str("  }\n");
         }
         Ok(())
+    }
+
+    fn emit_unified_group(
+        &mut self,
+        pb: &mut PatchBuf<'_>,
+        group: (&[String], &[usize], bool),
+        aux: (&[Vec<String>], &mut usize),
+        flags: &mut ExprFlags,
+    ) -> Result<(), CodegenError> {
+        let (keys, members, omit_key_guard) = group;
+        let (cond_desc_keys, po_counter) = aux;
+        let tx_len = self.block.texts.len();
+        let attr_end = tx_len + self.block.attrs.len();
+        let c_len = self.block.conds.len();
+
+        let hoist_key = if keys.len() == 1 && members.len() >= 2 {
+            let single = keys[0].as_str();
+            members
+                .iter()
+                .all(|&c| slot_requires_single_key(self.block, &self.ctx.meta.paths, c, single))
+                .then_some(single)
+        } else {
+            None
+        };
+
+        let mut close_outer_brace = false;
+        let mut close_partial_brace = false;
+        let mut hoisted_obj_var: Option<&'static str> = None;
+
+        if let Some(hk) = hoist_key {
+            self.ctx.imports.need("_hs");
+            if omit_key_guard {
+                pb.body.push_str("  if(!rk||_hs(h,s,");
+                push_js_string(pb.body, hk);
+                pb.body.push_str(")){\n");
+            } else {
+                pb.body.push_str("  if((_f||k===");
+                push_js_string(pb.body, hk);
+                pb.body.push_str(")&&(!rk||_hs(h,s,");
+                push_js_string(pb.body, hk);
+                pb.body.push_str("))){\n");
+            }
+            close_outer_brace = true;
+            self.hoisted = Some(ActiveHoist::Single(hk.to_owned()));
+        } else {
+            if !omit_key_guard {
+                pb.body.push_str("  if(_f");
+                for key in keys {
+                    pb.body.push_str("||k===");
+                    push_js_string(pb.body, key);
+                }
+                pb.body.push_str("){\n");
+                close_outer_brace = true;
+            }
+            if keys.len() == 1
+                && members.len() >= 2
+                && can_hoist_partial_group(
+                    self.block,
+                    &self.ctx.meta.paths,
+                    members.iter().copied(),
+                    &keys[0],
+                )
+            {
+                hoisted_obj_var = self.begin_partial_hoist(pb.body, &keys[0], flags);
+                close_partial_brace = hoisted_obj_var.is_some();
+            }
+        }
+
+        let mut mi = 0usize;
+        while mi < members.len() {
+            if let Some(obj_var) = hoisted_obj_var {
+                let root = &keys[0];
+                let mut end = mi;
+                while end < members.len() && self.is_po_eligible(members[end], root) {
+                    end += 1;
+                }
+                if end - mi >= MIN_PATCH_TABLE_LEN {
+                    let tag = po_counter.to_string();
+                    *po_counter += 1;
+                    self.emit_po_table_run(pb, (obj_var, &tag, "    "), &members[mi..end]);
+                    mi = end;
+                    continue;
+                }
+            }
+            let canonical = members[mi];
+            pb.body.push_str("    ");
+            if canonical < tx_len {
+                self.emit_patch_text_stmt(pb.body, canonical, flags)?;
+            } else if canonical < attr_end {
+                self.emit_patch_attr_stmt(pb.body, canonical - tx_len, true, flags)?;
+            } else if canonical < attr_end + c_len {
+                let ci_idx = canonical - attr_end;
+                self.emit_patch_cond_stmt(
+                    pb.body,
+                    ci_idx,
+                    CondPatchMode::Unified(&cond_desc_keys[ci_idx]),
+                    flags,
+                )?;
+            } else {
+                self.emit_patch_repeat_stmt(
+                    pb.body,
+                    canonical - attr_end - c_len,
+                    RepeatFullArg::Unified,
+                    flags,
+                )?;
+            }
+            pb.body.push('\n');
+            mi += 1;
+        }
+
+        self.hoisted = None;
+        flags.hoisted_obj = None;
+        if close_partial_brace {
+            pb.body.push_str("    }\n");
+        }
+        if close_outer_brace {
+            pb.body.push_str("  }\n");
+        }
+        Ok(())
+    }
+
+    fn simple_binding(&self, canonical: usize) -> Option<SimpleBinding<'_>> {
+        let tx_len = self.block.texts.len();
+        if canonical < tx_len {
+            let t = &self.block.texts[canonical];
+            if t.raw || t.parts.len() != 1 {
+                return None;
+            }
+            let AttrPart::Path(r) = t.parts[0] else {
+                return None;
+            };
+            let path = self.ctx.meta.paths.get(r)?;
+            return Some(SimpleBinding {
+                slot: canonical,
+                op: 0,
+                attr: "",
+                path,
+            });
+        }
+        let idx = canonical - tx_len;
+        let attr = self.block.attrs.get(idx)?;
+        let slot = tx_len + self.attr_slots[idx];
+        match attr.kind {
+            0 => {
+                let AttrOperand::Path(r) = attr.operand else {
+                    return None;
+                };
+                Some(SimpleBinding {
+                    slot,
+                    op: 1,
+                    attr: &attr.name,
+                    path: self.ctx.meta.paths.get(r)?,
+                })
+            }
+            1 => {
+                let AttrOperand::Path(r) = attr.operand else {
+                    return None;
+                };
+                Some(SimpleBinding {
+                    slot,
+                    op: 4,
+                    attr: &attr.name,
+                    path: self.ctx.meta.paths.get(r)?,
+                })
+            }
+            2 => {
+                let AttrOperand::Condition(ref c) = attr.operand else {
+                    return None;
+                };
+                if c.plan.len() != 1 || c.paths.len() != 1 {
+                    return None;
+                }
+                let op = match c.plan[0] {
+                    PlanAtom::Int(0) => 2,
+                    PlanAtom::Int(1) => 3,
+                    _ => return None,
+                };
+                Some(SimpleBinding {
+                    slot,
+                    op,
+                    attr: &attr.name,
+                    path: self.ctx.meta.paths.get(c.paths[0])?,
+                })
+            }
+            4 => {
+                let AttrOperand::Path(r) = attr.operand else {
+                    return None;
+                };
+                Some(SimpleBinding {
+                    slot,
+                    op: 5,
+                    attr: &attr.name,
+                    path: self.ctx.meta.paths.get(r)?,
+                })
+            }
+            5 | 6 => {
+                let AttrOperand::Condition(ref c) = attr.operand else {
+                    return None;
+                };
+                if c.plan.len() != 1 || c.paths.len() != 1 {
+                    return None;
+                }
+                let op = match c.plan[0] {
+                    PlanAtom::Int(0) => 6,
+                    PlanAtom::Int(1) => 7,
+                    _ => return None,
+                };
+                Some(SimpleBinding {
+                    slot,
+                    op,
+                    attr: &attr.name,
+                    path: self.ctx.meta.paths.get(c.paths[0])?,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn is_pb_eligible(&self, canonical: usize, slot_keys: &[Vec<String>]) -> bool {
+        let attr_end = self.block.texts.len() + self.block.attrs.len();
+        if canonical >= attr_end || slot_keys[canonical].len() != 1 {
+            return false;
+        }
+        self.simple_binding(canonical).is_some_and(|sb| {
+            let segs = sb.path.segments();
+            segs.len() == 1 && segs[0] == slot_keys[canonical][0]
+        })
+    }
+
+    fn is_po_eligible(&self, canonical: usize, root: &str) -> bool {
+        let attr_end = self.block.texts.len() + self.block.attrs.len();
+        if canonical >= attr_end {
+            return false;
+        }
+        self.simple_binding(canonical).is_some_and(|sb| {
+            let segs = sb.path.segments();
+            segs.len() == 2 && segs[0] == root && segs[1] != "length"
+        })
+    }
+
+    fn plan_unified_chunks(&self, slot_keys: &[Vec<String>], allow_pb: bool) -> Vec<UnifiedChunk> {
+        let total = slot_keys.len();
+        let mut chunks: Vec<UnifiedChunk> = Vec::new();
+        let mut i = 0usize;
+        while i < total {
+            if allow_pb && self.is_pb_eligible(i, slot_keys) {
+                let mut end = i + 1;
+                while end < total && self.is_pb_eligible(end, slot_keys) {
+                    end += 1;
+                }
+                if end - i >= MIN_PATCH_TABLE_LEN {
+                    chunks.push(UnifiedChunk::PbRun((i..end).collect()));
+                    i = end;
+                    continue;
+                }
+            }
+            let keys = slot_keys[i].as_slice();
+            let target_idx = chunks.iter().rposition(
+                |ch| matches!(ch, UnifiedChunk::KeyGroup { keys: gk, .. } if gk.as_slice() == keys),
+            );
+            if let Some(gi) = target_idx {
+                if can_coalesce_slot(self.block, &chunks, gi, i) {
+                    if let UnifiedChunk::KeyGroup { members, .. } = &mut chunks[gi] {
+                        members.push(i);
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            chunks.push(UnifiedChunk::KeyGroup {
+                keys: keys.to_vec(),
+                members: vec![i],
+            });
+            i += 1;
+        }
+        chunks
+    }
+
+    fn emit_pb_table_run(&mut self, pb: &mut PatchBuf<'_>, idx: usize, slots: &[usize]) {
+        let ci = self.ctx.ci;
+        let suffix = self.suffix;
+        self.ctx.imports.need("_pb");
+        let _ = write!(pb.pre, "const _db{ci}_{suffix}_{idx}=[");
+        for (i, &c) in slots.iter().enumerate() {
+            let Some(sb) = self.simple_binding(c) else {
+                continue;
+            };
+            let root = sb.path.segments()[0];
+            if i > 0 {
+                pb.pre.push(',');
+            }
+            push_js_string(pb.pre, root);
+            let _ = write!(pb.pre, ",{},{}", sb.slot, sb.op);
+            if sb.op != 0 {
+                pb.pre.push(',');
+                push_js_string(pb.pre, sb.attr);
+            }
+        }
+        pb.pre.push_str("];\n");
+        let _ = writeln!(pb.body, "  _pb(h,v.t,s,k,rk,_db{ci}_{suffix}_{idx});");
+    }
+
+    fn emit_po_table_run(
+        &mut self,
+        pb: &mut PatchBuf<'_>,
+        cfg: (&str, &str, &str),
+        members: &[usize],
+    ) {
+        let (obj_var, tag, indent) = cfg;
+        let ci = self.ctx.ci;
+        let suffix = self.suffix;
+        self.ctx.imports.need("_po");
+        let _ = write!(pb.pre, "const _do{ci}_{suffix}_{tag}=[");
+        for (i, &c) in members.iter().enumerate() {
+            let Some(sb) = self.simple_binding(c) else {
+                continue;
+            };
+            let prop = sb.path.segments()[1];
+            if i > 0 {
+                pb.pre.push(',');
+            }
+            let _ = write!(pb.pre, "{},{},", sb.slot, sb.op);
+            push_js_string(pb.pre, prop);
+            if sb.op != 0 {
+                pb.pre.push(',');
+                push_js_string(pb.pre, sb.attr);
+            }
+        }
+        pb.pre.push_str("];\n");
+        let _ = writeln!(
+            pb.body,
+            "{indent}_po(h,v.t,{obj_var},_u,_do{ci}_{suffix}_{tag});"
+        );
+    }
+
+    fn begin_partial_hoist(
+        &mut self,
+        body: &mut String,
+        root: &str,
+        flags: &mut ExprFlags,
+    ) -> Option<&'static str> {
+        let lookup = self.scope.has_scope_var(root);
+        let obj_var = match lookup {
+            ScopeLookup::Host => "_o",
+            ScopeLookup::OwnFrame | ScopeLookup::OuterFrame(0) if flags.allow_sv => "_sv",
+            _ => return None,
+        };
+        self.ctx.imports.need("_hk");
+        body.push_str("    const _u=!rk?2:_hk(h,s,");
+        push_js_string(body, root);
+        body.push_str(");if(_u){\n");
+        if obj_var == "_o" {
+            self.ctx.imports.need("_ro");
+            body.push_str("    const _o=_ro(h,");
+            push_js_string(body, root);
+            body.push_str(");\n");
+            flags.hoisted_obj = Some(root.to_owned());
+        } else {
+            flags.uses_sv = true;
+        }
+        self.hoisted = Some(ActiveHoist::Partial {
+            root: root.to_owned(),
+            obj_var,
+        });
+        Some(obj_var)
     }
 
     fn emit_known_if_prefix(
@@ -1841,7 +2953,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             path_refs,
             &self.ctx.meta.paths,
             self.ctx.imports,
-            self.hoisted_known_key.as_deref(),
+            self.hoisted.as_ref().map(ActiveHoist::as_guard),
         )? {
             out.push_str("if(");
             out.push_str(&guard);
@@ -2046,7 +3158,6 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         emit_block_target_expr(out, ci, &c.target, self.ctx.external_blocks);
         match mode {
             CondPatchMode::Toggle => out.push_str(",rk,fl?1:0,void 0,fl);"),
-            CondPatchMode::ToggleDescend => out.push_str(",rk,fl?1:0,k,fl);"),
             CondPatchMode::Cascade => out.push_str(",rk,1,void 0,true);"),
             CondPatchMode::Unified(desc_keys) => {
                 out.push_str(",rk,_f||fl?1:0,");
@@ -2090,12 +3201,94 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         emit_path_expr(out, coll_path, self.scope, self.ctx.imports, flags);
         let full_str = match full_arg {
             RepeatFullArg::AlwaysTrue => "true",
-            RepeatFullArg::Flag => "fl",
             RepeatFullArg::Unified => "_f||fl",
         };
         let _ = write!(out, ",{full_str});");
         Ok(())
     }
+}
+
+fn depth0_scope_var(scope: &ScopeCtx) -> Option<&str> {
+    match scope {
+        ScopeCtx::Block {
+            own_item_var: Some(v),
+            ..
+        } => Some(v.as_str()),
+        ScopeCtx::Block { known_outer, .. } => known_outer
+            .iter()
+            .find(|(_, hops)| *hops == 0)
+            .map(|(name, _)| name.as_str()),
+        _ => None,
+    }
+}
+
+fn slot_path_refs(block: &BlockMeta, canonical: usize) -> Vec<usize> {
+    let tx_len = block.texts.len();
+    let attr_end = tx_len + block.attrs.len();
+    let cond_end = attr_end + block.conds.len();
+    if canonical < tx_len {
+        block.texts[canonical]
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                AttrPart::Path(r) => Some(*r),
+                AttrPart::Static(_) => None,
+            })
+            .collect()
+    } else if canonical < attr_end {
+        match &block.attrs[canonical - tx_len].operand {
+            AttrOperand::Path(r) => vec![*r],
+            AttrOperand::Condition(c) => c.paths.clone(),
+            AttrOperand::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    AttrPart::Path(r) => Some(*r),
+                    AttrPart::Static(_) => None,
+                })
+                .collect(),
+        }
+    } else if canonical < cond_end {
+        block.conds[canonical - attr_end].cond.paths.clone()
+    } else if let Some(rep) = block.repeats.get(canonical - cond_end) {
+        vec![rep.collection]
+    } else {
+        Vec::new()
+    }
+}
+
+fn can_hoist_partial_group(
+    block: &BlockMeta,
+    paths: &[PathSpec],
+    canonicals: impl IntoIterator<Item = usize>,
+    root: &str,
+) -> bool {
+    let mut member_slots = 0usize;
+    let mut total_slots = 0usize;
+    for c in canonicals {
+        total_slots += 1;
+        let refs = slot_path_refs(block, c);
+        let mut requires_root = false;
+        let mut has_member = false;
+        for r in refs {
+            match paths.get(r) {
+                Some(PathSpec::Single(s)) if s == root => requires_root = true,
+                Some(PathSpec::Multi(segs)) if segs.first().map(String::as_str) == Some(root) => {
+                    requires_root = true;
+                    if segs.len() >= 2 && segs[1] != "length" {
+                        has_member = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !requires_root {
+            return false;
+        }
+        if has_member {
+            member_slots += 1;
+        }
+    }
+    total_slots >= 2 && member_slots >= 2
 }
 
 fn slot_requires_single_key(
@@ -2132,44 +3325,6 @@ fn slot_requires_single_key(
     } else {
         false
     }
-}
-
-fn can_delegate_full_pass(block: &BlockMeta) -> bool {
-    if block.deps.is_empty() {
-        return false;
-    }
-    let tx_len = block.texts.len();
-    let a_len = block.attrs.len();
-    let c_len = block.conds.len();
-    let r_len = block.repeats.len();
-    let total = tx_len + a_len + c_len + r_len;
-    if total == 0 {
-        return false;
-    }
-    let attr_end = tx_len + a_len;
-    let cond_end = attr_end + c_len;
-    let cond_desc_end = cond_end + c_len;
-    let mut counts = vec![0u8; total];
-    for slots in block.deps.values() {
-        for &slot in slots {
-            if slot < 0 {
-                continue;
-            }
-            let s = usize::try_from(slot).unwrap_or(usize::MAX);
-            let canonical = if s < attr_end {
-                s
-            } else if s < cond_desc_end {
-                let ci = s - if s >= cond_end { cond_end } else { attr_end };
-                attr_end + ci
-            } else if s - cond_desc_end < r_len {
-                attr_end + c_len + (s - cond_desc_end)
-            } else {
-                return false;
-            };
-            counts[canonical] = counts[canonical].saturating_add(1);
-        }
-    }
-    counts.iter().all(|&c| c == 1)
 }
 
 fn compute_text_marker_boundaries(block: &BlockMeta) -> Vec<i32> {
@@ -2228,11 +3383,12 @@ fn emit_repeat_key_fn(
     let mut expr = String::new();
     let mut flags = ExprFlags::default();
     emit_path_expr(&mut expr, &full_key, &leaf_scope, ctx.imports, &mut flags);
-    if flags.uses_tmp {
-        Ok(format!("v=>{{let _a;return {expr};}}"))
+    let body = if flags.uses_tmp {
+        format!("v=>{{let _a;return {expr};}}")
     } else {
-        Ok(format!("v=>{expr}"))
-    }
+        format!("v=>{expr}")
+    };
+    Ok(ctx.intern_key_fn(body))
 }
 
 fn emit_component_descriptor(
@@ -2324,14 +3480,6 @@ fn emit_component_descriptor(
         out.push_str(",lo:1");
     }
     if !meta.root.deps.is_empty() {
-        out.push_str(",dk:[");
-        for (i, k) in meta.root.deps.keys().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            push_js_string(out, k);
-        }
-        out.push(']');
         let tx_len = meta.root.texts.len();
         let a_len = meta.root.attrs.len();
         let c_len = meta.root.conds.len();
@@ -2362,7 +3510,32 @@ fn emit_component_descriptor(
             };
             groups.push(gid);
         }
-        if next_gid < groups.len() {
+        let has_dg = next_gid < groups.len();
+        let can_reuse_tr = meta.root.deps.len() == meta.template_roots.len()
+            && if has_dg {
+                meta.root
+                    .deps
+                    .keys()
+                    .zip(meta.template_roots.iter())
+                    .all(|(dk, tr)| dk == tr)
+            } else {
+                meta.template_roots
+                    .iter()
+                    .all(|tr| meta.root.deps.contains_key(tr))
+            };
+        if can_reuse_tr {
+            out.push_str(",dk:1");
+        } else {
+            out.push_str(",dk:[");
+            for (i, k) in meta.root.deps.keys().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_js_string(out, k);
+            }
+            out.push(']');
+        }
+        if has_dg {
             out.push_str(",dg:[");
             for (i, gid) in groups.iter().enumerate() {
                 if i > 0 {

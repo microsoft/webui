@@ -186,7 +186,8 @@ test('generated lazy installer emits only selected behavior in deferred chunks t
     const inputs = Object.values(output.metafile!.outputs).flatMap(file =>
       Object.entries(file.inputs).filter(([, contribution]) => contribution.bytesInOutput > 0)
         .map(([path]) => path.replaceAll('\\', '/')));
-    assert.equal(inputs.some(path => path.endsWith('/aot/components/lazy-card.client.mjs')), true);
+    assert.equal(inputs.some(path => path.endsWith('/aot/lazy/app-shell-lazy-0.client.mjs')), true);
+    assert.equal(inputs.some(path => path.endsWith('/lazy-card.ts')), true);
     assert.equal(inputs.some(path => path.endsWith('/unrelated-card.ts')), false);
     assert.equal(inputs.some(path => path.includes('/webui-framework/dist/')), true);
     assert.equal(inputs.some(path => path.includes('/webui-delivery/dist/')), false);

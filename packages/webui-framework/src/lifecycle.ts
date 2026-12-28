@@ -39,6 +39,8 @@
 
 import { isStreamingHydrationMode } from './streaming-mode.js';
 
+let beforeComplete: (() => void) | undefined;
+
 /** How many startup or active-batch hydration operations remain. */
 let pendingCount = 0;
 
@@ -55,20 +57,20 @@ const enum HydrationPhase {
 let phase = HydrationPhase.DocumentReady;
 
 /** Install parser-readiness tracking explicitly, without side effects from API imports. */
-export function installHydrationLifecycle(): void {
+export function installHydrationLifecycle(onBeforeComplete?: () => void): void {
+  if (onBeforeComplete) beforeComplete = onBeforeComplete;
   if (phase & HydrationPhase.Installed) return;
   phase |= HydrationPhase.Installed;
-  const hasDoc = typeof document < 'u' && !!document.addEventListener;
+  if (typeof document > 'u' || !document.addEventListener) return;
   // The head marker precedes runtime startup, even when the independent
   // streaming coordinator arrives later. Reserve its completion gate once.
+  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && isStreamingHydrationMode()) {
+    beginStreamingGate();
+  }
   if (
-    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
-    && hasDoc
-    && isStreamingHydrationMode()
-  ) beginStreamingGate();
-  if (!hasDoc ||
     document.readyState === 'complete' ||
-    ((performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined)?.domContentLoadedEventStart ?? 0) > 0) return;
+    (performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined)?.domContentLoadedEventStart
+  ) return;
   phase &= ~HydrationPhase.DocumentReady;
   const o = { once: true };
   document.addEventListener('DOMContentLoaded', markDocumentReady, o);
@@ -79,9 +81,10 @@ export function installHydrationLifecycle(): void {
 }
 
 function markDocumentReady(): void {
-  if (phase & HydrationPhase.DocumentReady) return;
-  phase |= HydrationPhase.DocumentReady;
-  tryComplete();
+  if (!(phase & HydrationPhase.DocumentReady)) {
+    phase |= HydrationPhase.DocumentReady;
+    tryComplete();
+  }
 }
 
 /** Whether parser/deferred module startup can still register hydration work. */
@@ -125,9 +128,7 @@ export function hydrationStart(): void {
  * When the last component finishes, fires the global event + measure.
  */
 export function hydrationEnd(): void {
-  if (pendingCount === 0) return;
-  pendingCount--;
-  tryComplete();
+  if (pendingCount && !--pendingCount) tryComplete();
 }
 
 /** Reserve a synchronous definition cohort without starting its timing mark. */
@@ -161,11 +162,10 @@ export function markBoundaryPending(): void {
  * `terminal` is true for the boundary carrying the terminal record.
  */
 export function markBoundaryCommitted(terminal: boolean): void {
-  const gate = streamingGate;
-  if (!gate || !gate[StreamingField.Boundaries]) return;
-  gate[StreamingField.Boundaries]--;
-  if (terminal) gate[StreamingField.Status] |= StreamingStatus.Terminal;
-  tryComplete();
+  if (streamingGate?.[StreamingField.Boundaries]) {
+    if (terminal) streamingGate[StreamingField.Status] |= StreamingStatus.Terminal;
+    if (!--streamingGate[StreamingField.Boundaries]) tryComplete();
+  }
 }
 
 /**
@@ -182,10 +182,9 @@ export function markLateActivationPending(): void {
  * defined and its deferred roots were activated, or the wait was abandoned).
  */
 export function settleLateActivation(): void {
-  const gate = streamingGate;
-  if (!gate || !gate[StreamingField.LateActivations]) return;
-  gate[StreamingField.LateActivations]--;
-  tryComplete();
+  if (streamingGate?.[StreamingField.LateActivations] && !--streamingGate[StreamingField.LateActivations]) {
+    tryComplete();
+  }
 }
 
 /**
@@ -197,13 +196,18 @@ export function settleLateActivation(): void {
 function tryComplete(): void {
   if (
     (phase & (HydrationPhase.Completed | HydrationPhase.DocumentReady)) !== HydrationPhase.DocumentReady ||
-    pendingCount !== 0
+    pendingCount ||
+    (streamingGate
+      ? streamingGate[StreamingField.Status] !== StreamingStatus.Terminal
+        || streamingGate[StreamingField.Boundaries] || streamingGate[StreamingField.LateActivations]
+      : !(phase & HydrationPhase.Started))
   ) return;
-  const gate = streamingGate;
-  if (gate
-    ? gate[StreamingField.Status] !== StreamingStatus.Terminal
-      || gate[StreamingField.Boundaries] || gate[StreamingField.LateActivations]
-    : !(phase & HydrationPhase.Started)) return;
+  if (beforeComplete) {
+    pendingCount++;
+    try { beforeComplete(); }
+    catch (e) { pendingCount--; queueMicrotask(tryComplete); throw e; }
+    if (--pendingCount) return;
+  }
 
   phase |= HydrationPhase.Completed;
   // A streaming page with no components at all reaches terminal without ever
@@ -213,6 +217,12 @@ function tryComplete(): void {
     performance.measure(TOTAL_MARK, `${TOTAL_MARK}:start`, `${TOTAL_MARK}:end`);
   }
   window.dispatchEvent(new Event('webui:hydration-complete'));
+}
+
+/** Mark and announce that synchronously registered entry components finished hydrating. */
+export function emitEntryHydrated(): void {
+  if (typeof performance < 'u') performance.mark?.('webui:hydrate:entry');
+  if (typeof window < 'u' && window.dispatchEvent) window.dispatchEvent(new Event('webui:entry-hydrated'));
 }
 
 // ── Test-only surface ─────────────────────────────────────────────────

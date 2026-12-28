@@ -50,6 +50,7 @@ interface RegionRec {
   b?: AotBlockSpec;
   l?: () => Promise<{ register(): void }>;
   m?: AotLazyRegionMeta;
+  h?: readonly string[];
   s?: readonly (() => Promise<unknown>)[];
   sr?: Promise<void>;
   p?: Promise<AotBlockSpec | undefined>;
@@ -379,6 +380,10 @@ function ensureLazyEngine(): void {
   if (installed) return;
   installed = true;
   installRenderCompletionRuntime();
+  if (typeof window < 'u') {
+    ((window.__webui ??= {}) as { _lp?: (id: string) => Promise<unknown> })._lp =
+      (id) => loadLazyBlock(id, 'high');
+  }
   setLazyAotEngine({
     g: _glz,
     a: armBlockLazyTriggers,
@@ -411,17 +416,25 @@ export function _rlz(
     lazyStylesSink(componentStyles, low);
   }
   r.b = block;
+  releaseIntentRegion(id, r.m?.o);
 }
 
 /** Register bundler-splittable dynamic `import()` loaders and optional trigger/style metadata for `<if lazy>` regions. */
 export function _rll(
   map: Readonly<Record<string, () => Promise<{ register(): void }>>>,
   meta?: Readonly<Record<string, AotLazyRegionMeta>>,
+  hrefs?: readonly string[],
 ): void {
   ensureLazyEngine();
   requestLazyComponentStyles();
   for (const id in map) reg(id).l = map[id];
-  if (meta) for (const id in meta) reg(id).m = meta[id];
+  if (meta) {
+    for (const id in meta) {
+      const r = reg(id);
+      r.m = meta[id];
+      if (hrefs) r.h = hrefs;
+    }
+  }
 }
 
 /** Register per-region deferred script loaders executed in parallel on activation (or after `load` on low-priority prefetch). */
@@ -447,8 +460,11 @@ function afterLoad(cb: () => void): void {
 }
 
 function preloadStylesFor(r: RegionRec, priority: LazyPriority): void {
-  const hrefs = r.m?.s;
-  if (!hrefs?.length || typeof window > 'u') return;
+  const raw = r.m?.s;
+  if (!raw?.length || typeof window > 'u') return;
+  const hrefs = r.h
+    ? raw.map((x) => (typeof x === 'number' ? r.h![x] : x))
+    : (raw as readonly string[]);
   const run = (): void => { window.__webuiPreloadStyles?.(hrefs, priority); };
   if (priority === 'low') afterLoad(run);
   else run();
@@ -666,15 +682,31 @@ function onIntentEvent(ev: Event): void {
 }
 
 const INTENT_OPTS: AddEventListenerOptions = { capture: true, passive: true };
+const DOC_INTENT_EVENTS = ['pointerover', 'focusin', 'touchstart', 'pointerdown'] as const;
 
-function listenIntent(target: EventTarget, types: readonly string[]): void {
-  for (let i = 0; i < types.length; i++) target.addEventListener(types[i], onIntentEvent, INTENT_OPTS);
+function listenIntent(target: EventTarget, types: readonly string[], remove?: boolean): void {
+  const m = remove ? 'removeEventListener' : 'addEventListener';
+  for (let i = 0; i < types.length; i++) target[m](types[i], onIntentEvent, INTENT_OPTS);
 }
 
 function ensureDocIntentListeners(): void {
   if (docIntent || typeof document > 'u') return;
   docIntent = true;
-  listenIntent(document, ['pointerover', 'focusin', 'touchstart', 'pointerdown']);
+  listenIntent(document, DOC_INTENT_EVENTS);
+}
+
+function releaseIntentRegion(id: string, owner?: string): void {
+  if (!intentByOwner.size) return;
+  const set = owner ? intentByOwner.get(owner) : undefined;
+  if (set) {
+    if (set.delete(id) && !set.size) intentByOwner.delete(owner!);
+  } else {
+    for (const [o, s] of intentByOwner) if (s.delete(id) && !s.size) intentByOwner.delete(o);
+  }
+  if (!intentByOwner.size && docIntent && typeof document < 'u') {
+    docIntent = false;
+    listenIntent(document, DOC_INTENT_EVENTS, true);
+  }
 }
 
 function watchLazyHost(host: Element): void {

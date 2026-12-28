@@ -15,7 +15,6 @@ import {
   preloadComponentAssetStyles,
   prepareComponentStyleLinks,
   prepareComponentStyleRoots,
-  prepareRegisteredLinkStyles,
   prepareTemplateLinkStyles,
   promotedComponentLinkSheet,
   setLinkGuardHook,
@@ -58,7 +57,6 @@ export function installLinkStylesRuntime(): void {
     templateMayContainAuthorStyles,
   );
   runtime.pt = prepareTemplateLinkStyles;
-  runtime.pr = prepareRegisteredLinkStyles;
   runtime.ps = prepareComponentStyleLinks;
   runtime.hl = templateMayContainLinkStyles;
   runtime.il = installAotTemplateLinkStyles;

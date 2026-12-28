@@ -13,6 +13,7 @@ import {
 import { resolveAsset } from '../asset-base.js';
 import {
   catalogFor,
+  existingCatalogFor,
   resolveInlineStyle,
   type ComponentStyles,
   type ComponentStyleResource,
@@ -165,10 +166,12 @@ export function collectStyleLinkHrefs(
   resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
 ): string[] | undefined {
   const installed = resident?.();
+  const cat = typeof document < 'u' && existingCatalogFor(document);
+  const seen = cat ? targetStyleState(document, cat).i : undefined;
   let hrefs: Set<string> | undefined;
   for (const id of Object.keys(styles.resources)) {
-    const resource = styles.resources[id];
-    if (resource.kind === 'link' && !installed?.has(id)) (hrefs ??= new Set()).add(resource.href);
+    const r = styles.resources[id];
+    if (r.kind === 'link' && !installed?.has(id) && !hasCompactId(seen, id)) (hrefs ??= new Set()).add(r.href);
   }
   return hrefs && [...hrefs];
 }
