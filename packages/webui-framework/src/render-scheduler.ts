@@ -78,6 +78,7 @@ function render(element: RenderTarget): void {
 }
 
 function drain(single?: RenderTarget | 0, invoke?: () => void): void {
+  if (!single && cursor >= pendingRenders.length) return void (scheduled = false);
   const previous = batchingRender;
   batchingRender = !single;
   flushing++;

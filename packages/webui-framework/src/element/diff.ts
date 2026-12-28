@@ -12,7 +12,6 @@
 
 import { MARKER_COND_START, type SSRRepeatRange } from './markers.js';
 import { pathString } from './path.js';
-import { renderWork } from '../render-completion-contract.js';
 import { lazyAotEngine } from './lazy-contract.js';
 import {
   _clf,
@@ -294,9 +293,7 @@ function clearRepeatBulk(
     container.appendChild(a);
   };
   if (rep.f === 0) {
-    if (typeof window < 'u') window.__webuiCaptureStyles?.([container]);
-    if (renderWork) withRenderRemoval(a, null, wipe);
-    else wipe();
+    wipe();
   } else {
     for (let i = 0; i < len; i++) disposeView(host, rep.rs[i], 2);
     if (typeof window < 'u') window.__webuiCaptureStyles?.([container]);
@@ -305,16 +302,10 @@ function clearRepeatBulk(
   return true;
 }
 
-function removeLeafNode(el: Element): void {
-  const parent = el.parentNode;
-  if (!parent) return;
-  if (typeof window < 'u') window.__webuiCaptureStyles?.([el]);
-  if (renderWork) withRenderRemoval(el, el, () => { parent.removeChild(el); });
-  else parent.removeChild(el);
-}
+const rmLeaf = (el: Element): void => { el.parentNode?.removeChild(el); };
 
 export function removeEntry(host: AotHost, rep: AotRepeat, entry: AotLeafRow | AotView): void {
-  if (rep.f === 0) removeLeafNode((entry as AotLeafRow).n);
+  if (rep.f === 0) rmLeaf((entry as AotLeafRow).n);
   else disposeView(host, entry as AotView, true);
 }
 
@@ -355,7 +346,7 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
         rep.vh = undefined;
       } else if (rep.f === 0) {
         if (remove === true && rep.rs.length && (!rep.c || rep.rs.length < 2 || !clearRepeatBulk(host, rep, rep.c, true))) {
-          for (let j = 0; j < rep.rs.length; j++) if (rep.rs[j]) removeLeafNode(rep.rs[j].n);
+          for (let j = 0; j < rep.rs.length; j++) if (rep.rs[j]) rmLeaf(rep.rs[j].n);
         }
       } else if (remove !== true || rep.rs.length < 2 || !rep.c || rep.c !== view.c || !clearRepeatBulk(host, rep, rep.c, true)) {
         for (let j = 0; j < rep.rs.length; j++) if (rep.rs[j]) (stack ??= []).push(rep.rs[j]);
@@ -827,17 +818,22 @@ function collectKeys(
   let oldEnd = oldLen;
   let newEnd = newLen;
   let readAny = false;
+  let sufInc = true;
   if (leafRows) {
     while (oldEnd > 0 && newEnd > 0 && Object.is(leafRows[oldEnd - 1].v, items[newEnd - 1])) {
-      nextKeys[--newEnd] = oldKeys[--oldEnd];
+      const k = oldKeys[--oldEnd];
+      sufInc &&= typeof k === 'number' && (newEnd === newLen || k < (nextKeys[newEnd] as number));
+      nextKeys[--newEnd] = k;
     }
   } else if (viewRows) {
     while (oldEnd > 0 && newEnd > 0 && Object.is(viewRows[oldEnd - 1].s?.v, items[newEnd - 1])) {
-      nextKeys[--newEnd] = oldKeys[--oldEnd];
+      const k = oldKeys[--oldEnd];
+      sufInc &&= typeof k === 'number' && (newEnd === newLen || k < (nextKeys[newEnd] as number));
+      nextKeys[--newEnd] = k;
     }
   }
   let sharedOrder = newEnd === newLen || oldLen === newLen;
-  let increasing = newEnd === newLen;
+  let increasing = true;
   try {
     if (leafRows) {
       for (let i = 0; i < newEnd; i++) {
@@ -871,7 +867,15 @@ function collectKeys(
   } catch {
     return 0;
   }
-  if (!increasing && readAny && (!sharedOrder || newLen > oldLen)) {
+  const disjoint = increasing && (
+    newEnd === newLen
+    || (sufInc && (
+      !newEnd
+      || (nextKeys[newEnd - 1] as number) < (nextKeys[newEnd] as number)
+      || (nextKeys[0] as number) > (nextKeys[newLen - 1] as number)
+    ))
+  );
+  if (!disjoint && readAny && (!sharedOrder || newLen > oldLen)) {
     map.clear();
     for (let i = 0; i < newLen; i++) map.set(nextKeys[i], 0);
     const unique = map.size === newLen;
@@ -1105,7 +1109,7 @@ function syncLeafFastKeyed(
     _mv(container, rowA.n, afterB);
     if (b > a + 1) _mv(container, rowB.n, afterA);
   } else if (gap) {
-    for (let i = a; i < a + gap; i++) removeLeafNode(rows[i].n);
+    for (let i = a; i < a + gap; i++) rmLeaf(rows[i].n);
     if (a + gap < oldLen) {
       rows.copyWithin(a, a + gap, oldLen);
       oldKeys.copyWithin(a, a + gap, oldLen);
@@ -1131,27 +1135,26 @@ export function createEntry(host: AotHost, rep: AotRepeat, item: unknown, contai
 
 export function rebindEntry(rep: AotRepeat, entry: AotLeafRow | AotView, item: unknown, full?: boolean): boolean {
   if (rep.f === 0) {
-    const row = entry as AotLeafRow;
-    if (full || !Object.is(row.v, item)) rep.b.p(row, item);
+    if (full || !Object.is((entry as AotLeafRow).v, item)) rep.b.p(entry as AotLeafRow, item);
     return false;
   }
-  const view = entry as AotView;
-  const s = view.s;
+  const s = (entry as AotView).s;
   if (!s) return true;
   const partial = rep.r || undefined;
   const mode: 1 | 2 = full || !s.k ? 2 : 1;
-  if (mode > 1 || s.u || rep.b.fs !== 3 || !s.pr !== !partial || !Object.is(s.v, item)) {
-    if (mode > (s.u ?? 0)) s.u = mode;
-  }
+  if (mode > (s.u ?? 0) && (mode > 1 || rep.b.fs !== 3 || !s.pr !== !partial || !Object.is(s.v, item))) s.u = mode;
   s.v = item; s.k = true; s.pr = partial;
   return !!s.u;
 }
 
 export function flushGeneralEntry(host: AotHost, rep: AotGeneralRepeat, view: AotView): void {
   const s = view.s, mode = s ? s.u : 2;
-  if (!mode) return;
-  const rk = !!rep.r || !!(host as unknown as { $gu?: boolean }).$gu;
-  runViewPatch(host, view, s, mode < 2 ? rep.iv : void 0, rk, mode === 2, true);
+  if (mode) {
+    runViewPatch(
+      host, view, s, mode < 2 ? rep.iv : void 0,
+      !!(rep.r || (host as unknown as { $gu?: boolean }).$gu), mode === 2, true,
+    );
+  }
 }
 
 function insertRange(
@@ -1217,10 +1220,18 @@ function syncPositional(host: AotHost, rep: AotRepeat, items: readonly unknown[]
   }
   const reuse = Math.min(oldLen, newLen);
   let firstDirty = reuse, lastDirty = -1;
-  for (let i = 0; i < reuse; i++) {
-    if (rebindEntry(rep, arr[i], items[i], full)) {
-      if (i < firstDirty) firstDirty = i;
-      lastDirty = i;
+  if (rep.f === 0) {
+    const p = rep.b.p;
+    for (let i = 0; i < reuse; i++) {
+      const row = arr[i] as AotLeafRow;
+      if (full || !Object.is(row.v, items[i])) p(row, items[i]);
+    }
+  } else {
+    for (let i = 0; i < reuse; i++) {
+      if (rebindEntry(rep, arr[i], items[i], full)) {
+        if (i < firstDirty) firstDirty = i;
+        lastDirty = i;
+      }
     }
   }
   if (newLen > reuse) {
@@ -1273,13 +1284,17 @@ function reconcileByKey(host: AotHost, rep: AotRepeat, items: readonly unknown[]
   const arr = rep.rs as (AotLeafRow | AotView)[];
   const oldKeys = rep.ks, nextKeys = rep.nk, oldLen = arr.length, newLen = items.length;
   let start = 0, anyDirty = false;
+  const isLeaf = rep.f === 0;
   while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) {
-    if (rebindEntry(rep, arr[start], items[start], full)) anyDirty = true;
-    start++;
+    const e = arr[start], it = items[start++];
+    if (isLeaf) { if (full || !Object.is((e as AotLeafRow).v, it)) rep.b.p(e as AotLeafRow, it); }
+    else if (rebindEntry(rep, e, it, full)) anyDirty = true;
   }
   let oldEnd = oldLen, newEnd = newLen;
   while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
-    if (rebindEntry(rep, arr[--oldEnd], items[--newEnd], full)) anyDirty = true;
+    const e = arr[--oldEnd], it = items[--newEnd];
+    if (isLeaf) { if (full || !Object.is((e as AotLeafRow).v, it)) rep.b.p(e as AotLeafRow, it); }
+    else if (rebindEntry(rep, e, it, full)) anyDirty = true;
   }
   const suffixLen = oldLen - oldEnd, midNewLen = newEnd - start;
   if (!midNewLen) {
@@ -1322,7 +1337,7 @@ function reconcileByKey(host: AotHost, rep: AotRepeat, items: readonly unknown[]
       }
       if (oldEnd > start) {
         if (oldEnd - start === oldLen && oldLen > 1 && clearRepeatBulk(host, rep, container)) ref = null;
-        else for (let i = start; i < oldEnd; i++) removeLeafNode((arr[i] as AotLeafRow).n);
+        else for (let i = start; i < oldEnd; i++) rmLeaf((arr[i] as AotLeafRow).n);
         if (!ref) {
           const tail = lastRepeatNode(rep, start);
           ref = tail ? tail.nextSibling : container.firstChild;
@@ -1442,7 +1457,7 @@ function syncRepeatCore(host: AotHost, rep: AotRepeat, resolved: unknown, full?:
 /** Reconcile a fast monomorphic leaf `<for>` repeat. */
 export function _forF(host: AotHost, rep: AotLeafRepeat | undefined, resolved: unknown, full?: boolean): void {
   if (!rep) return;
-  const partial = host.$i(rep.col, rep.s);
+  const partial = (rep.s || host.$pr) ? host.$i(rep.col, rep.s) : false;
   if (partial && !host.$x && rep.rs.length > 0) return;
   const wasPartial = !!rep.pr;
   rep.pr = partial || undefined;
@@ -1481,8 +1496,20 @@ let drainingRepeats = false;
  * structural queues so the child drains all of its own `<for>`/`<if>`/patch
  * work before `hydratedCallback()` and `$whenRendered()` observe completion.
  */
-export function withIsolatedStructuralQueues<T>(fn: () => T): T {
-  if (!drainingRepeats && !drainingConds && !drainingPatches) return fn();
+export function withIsolatedStructuralQueues<T>(fn: () => T): T;
+export function withIsolatedStructuralQueues<T, A, B, C>(
+  fn: (a: A, b: B, c: C) => T,
+  a: A,
+  b: B,
+  c: C,
+): T;
+export function withIsolatedStructuralQueues(
+  fn: (a?: never, b?: never, c?: never) => unknown,
+  a?: never,
+  b?: never,
+  c?: never,
+): unknown {
+  if (!drainingRepeats && !drainingConds && !drainingPatches) return fn(a, b, c);
   const prevDR = drainingRepeats, prevRB = repeatBase, prevRC = repeatCursor, prevRL = repeatQueue.length;
   const prevDC = drainingConds, prevCB = condBase, prevCC = condCursor, prevCL = condQueue.length;
   const prevDP = drainingPatches, prevPB = patchBase, prevPC = patchCursor, prevPL = patchQueue.length;
@@ -1491,7 +1518,7 @@ export function withIsolatedStructuralQueues<T>(fn: () => T): T {
   condBase = condCursor = prevCL;
   patchBase = patchCursor = prevPL;
   try {
-    return fn();
+    return fn(a, b, c);
   } finally {
     repeatQueue.length = prevRL;
     drainingRepeats = prevDR; repeatBase = prevRB; repeatCursor = prevRC;

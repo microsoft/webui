@@ -810,7 +810,7 @@ export class AotElement extends HTMLElement implements AotHost {
   declare $pr: Set<string> | undefined;
   declare $ds: Record<string, unknown> | undefined;
   declare $x: boolean | undefined;
-  declare private $dp: string | Set<string> | null | undefined;
+  declare private $dp: string | string[] | null | undefined;
   declare [RENDER_PENDING]?: number;
   declare private $dq: number | undefined;
   declare $pu: Record<string, unknown> | undefined;
@@ -1104,49 +1104,19 @@ export class AotElement extends HTMLElement implements AotHost {
     if (!this[RENDER_PENDING]) return;
     const root = this.$r;
     if (!this.$ready || !root) { this.$dp = null; finishRender(this); return; }
-    let ok = this.isConnected;
-    if (!ok) { finishRender(this); return; }
+    if (!this.isConnected) { finishRender(this); return; }
     const rk = requireKnown || !!this.$gu;
     const prevRelaxed = this.$x;
     this.$x = true;
     try {
-      withIsolatedStructuralQueues(() => {
-        while (this.$dp && ok) {
-          const dirty = this.$dp;
-          this.$dp = null;
-          if (typeof dirty === 'string') {
-            root.up(this, root, void 0, dirty, rk, full);
-            ok = this.$r === root && this.$ready && this.isConnected;
-          } else {
-            const iter = dirty.values();
-            try {
-              for (let s = iter.next(); !s.done; s = iter.next()) {
-                root.up(this, root, void 0, s.value, rk, full);
-                if (!(ok = this.$r === root && this.$ready && this.isConnected)) {
-                  for (const rem of iter) markDirtyKey(this, rem);
-                  break;
-                }
-              }
-            } catch (error) {
-              for (const rem of iter) markDirtyKey(this, rem);
-              throw error;
-            }
-          }
-          if (!ok) break;
-          const wc = resolveWildcards(this);
-          if (wc) {
-            for (let i = 0; i < wc.length; i++) root.up(this, root, void 0, wc[i], rk, full);
-            ok = this.$r === root && this.$ready && this.isConnected;
-          }
-        }
-      });
+      withIsolatedStructuralQueues(runRenderLoop, this, rk, full);
     } catch (error) {
       renderWork?.x(this, error);
       throw error;
     } finally {
       this.$x = prevRelaxed;
       finishRender(this);
-      if (this.$dp && (ok || this.isConnected)) enqueueRender(this);
+      if (this.$dp && this.isConnected) enqueueRender(this);
     }
   }
 
@@ -1372,11 +1342,41 @@ function applyMap(
   }
 }
 
+const isHostAlive = (h: AotElement, r: AotView): boolean => h['$r'] === r && h['$ready'] && h.isConnected;
+const runFullPatch = (h: AotElement, v: AotView, rk: boolean): void => v.up(h, v, void 0, void 0, rk, true);
+
+function runRenderLoop(host: AotElement, rk: boolean, full: boolean): void {
+  const root = host['$r']!;
+  let ok = true;
+  while (host['$dp'] && ok) {
+    const dirty = host['$dp'];
+    host['$dp'] = null;
+    if (typeof dirty === 'string') {
+      root.up(host, root, void 0, dirty, rk, full);
+    } else {
+      let i = 0;
+      try {
+        for (; i < dirty.length; i++) {
+          root.up(host, root, void 0, dirty[i], rk, full);
+          if (!(ok = isHostAlive(host, root))) break;
+        }
+      } finally {
+        while (++i < dirty.length) markDirtyKey(host, dirty[i]);
+      }
+    }
+    const wc = ok && resolveWildcards(host);
+    if (wc && (ok = isHostAlive(host, root))) {
+      for (let i = 0; i < wc.length; i++) root.up(host, root, void 0, wc[i], rk, full);
+    }
+    if (ok && host['$dp']) ok = isHostAlive(host, root);
+  }
+}
+
 function markDirtyKey(host: AotElement, path: string): void {
   const dirty = host['$dp'];
   if (!dirty || dirty === path) host['$dp'] = path;
-  else if (typeof dirty === 'string') host['$dp'] = new Set<string>().add(dirty).add(path);
-  else dirty.add(path);
+  else if (typeof dirty === 'string') host['$dp'] = [dirty, path];
+  else if (!dirty.includes(path)) dirty.push(path);
 }
 
 function clearRawCaches(root: AotView): void {
@@ -1515,7 +1515,7 @@ function mountHost(
       if (isSSR) {
         validateTrustedTemplateBlock(spec.r.h as unknown as TemplateBlockMeta);
         if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
-          rootView = withIsolatedStructuralQueues(() => hydrateRoot(host, spec.r, root));
+          rootView = withIsolatedStructuralQueues(hydrateRoot, host, spec.r, root);
         } else {
           fail(
             typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
@@ -1579,7 +1579,7 @@ function mountHost(
         }
         if (host[RENDER_PENDING]) flushRender(host, () => host[RENDER](true, !!writes));
         if (reconnecting) {
-          withIsolatedStructuralQueues(() => rootView.up(host, rootView, void 0, void 0, true, true));
+          withIsolatedStructuralQueues(runFullPatch, host, rootView, true);
         }
       }
       formOk = true;
@@ -1593,7 +1593,7 @@ function mountHost(
       const hasLinks = !!(meta && componentStyleRuntime!.hl!(meta));
       if (hasLinks) view.n = _cn(staging);
       try {
-        withIsolatedStructuralQueues(() => view.up(host, view, void 0, void 0, false, true));
+        withIsolatedStructuralQueues(runFullPatch, host, view, false);
       } catch (error) {
         disposeView(host, view, false);
         host['$r'] = null;

@@ -161,10 +161,10 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
         "deep-leaf module must not contain bench-app code"
     );
 
-    // Unrolled DOM slot walks
+    // Unrolled DOM slot walks (direct firstChild/nextSibling for whitespace-free leaf rows)
     assert!(
-        bench_code.contains(".firstElementChild") && bench_code.contains(".nextElementSibling"),
-        "expected unrolled firstElementChild/nextElementSibling walks"
+        bench_code.contains(".firstChild") && bench_code.contains(".nextSibling"),
+        "expected unrolled firstChild/nextSibling walks:\n{bench_code}"
     );
 
     // Compiled reactive root-key dispatch (no recursive self-calls)
@@ -2313,12 +2313,12 @@ fn data_blocks_repeat_keys_and_wc_descent_cases_compact_and_deduplicate() {
             && !panel.contains("function _y0_"),
         "expected all non-virtual blocks to compile to zero-closure _db:\n{panel}"
     );
-    // 2. Identical repeat key functions (`row.id` & `item.id`) deduplicate to one `_k0_0=v=>_ob(v)?.id`.
+    // 2. Identical repeat key functions (`row.id` & `item.id`) deduplicate to one inline `_k0_0`.
     assert!(
-        panel.contains("const _k0_0=v=>_ob(v)?.id;")
+        panel.contains("const _k0_0=v=>v&&typeof v===\"object\"?v.id:void 0;")
             && panel.matches("const _k0_").count() == 1
             && !panel.contains("!=null&&typeof v===\"object\""),
-        "expected deduplicated _k0_0 key function using _ob(v)?.id:\n{panel}"
+        "expected deduplicated inline _k0_0 key function:\n{panel}"
     );
     // 3. Identical descent keys (`a1`, `a2`, `d1`, `d2`, `rows`) collapse into a single guard in `_p0_r`
     //    so the empty-body `wc` conditional check is emitted once instead of 5 times.
@@ -2340,7 +2340,7 @@ fn owner_block_lazy_export_does_not_collide_with_runtime_ob_import() {
         (
             "lazy-owner/lazy-owner.html",
             r#"<div>
-  <for each="row in rows" key="{{row.id}}"><span>{{row.label}}</span></for>
+  <for each="row in rows" key="{{row.id}}"><span @click="onPick(row.id)">{{row.label}}</span></for>
   <if condition="innerOk"><em>{{msg}}</em></if>
   <if condition="showPanel" lazy><section>{{panelTitle}}</section></if>
 </div>"#,
