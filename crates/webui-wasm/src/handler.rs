@@ -125,11 +125,15 @@ pub struct Protocol {
 #[wasm_bindgen]
 impl Protocol {
     /// Decode protobuf bytes once for repeated rendering.
+    ///
+    /// Takes ownership of the copied wire buffer so it is freed back to the
+    /// WASM allocator immediately after protobuf decoding, before runtime
+    /// indices are allocated.
     #[wasm_bindgen(constructor)]
-    pub fn new(protocol_bytes: &[u8], plugin: Option<String>) -> Result<Protocol, JsValue> {
+    pub fn new(protocol_bytes: Vec<u8>, plugin: Option<String>) -> Result<Protocol, JsValue> {
         let plugin = parse_optional_plugin(plugin.as_deref())
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let inner = HandlerProtocol::from_protobuf(protocol_bytes)
+        let inner = HandlerProtocol::from_protobuf_owned(protocol_bytes)
             .map_err(|error| JsValue::from_str(&format!("Protocol error: {error}")))?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -595,7 +599,7 @@ mod tests {
         let bytes = WebUIProtocol::new(fragments)
             .to_protobuf()
             .expect("protocol should serialize");
-        let protocol = Protocol::new(&bytes, None).expect("protocol should load");
+        let protocol = Protocol::new(bytes, None).expect("protocol should load");
         let cold_capacity = protocol.output_capacity_hints.load("index.html", "/");
 
         let first = protocol

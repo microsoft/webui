@@ -532,6 +532,90 @@ pub(crate) fn merge_message_boxed_field<M: WireMessage>(
         .merge_wire(&mut sub, depth + 1)
 }
 
+/// Count length-delimited top-level occurrences of tags `< N` in a single pass
+/// so root maps/vecs can pre-reserve exact capacity without repeated rehashing.
+/// Stops early on malformed input; the real decode pass reports the error.
+#[inline]
+pub(crate) fn count_len_fields_array<const N: usize>(mut input: &[u8]) -> [usize; N] {
+    let mut counts = [0usize; N];
+    while !input.is_empty() {
+        let Ok((tag, wire_type)) = read_tag(&mut input) else {
+            break;
+        };
+        match wire_type {
+            WIRE_LEN => {
+                if read_len_slice(WIRE_LEN, &mut input).is_err() {
+                    break;
+                }
+                if let Some(slot) = counts.get_mut(tag as usize) {
+                    *slot += 1;
+                }
+            }
+            WIRE_VARINT => {
+                if read_varint(&mut input).is_err() {
+                    break;
+                }
+            }
+            WIRE_64BIT => {
+                let Some((_, tail)) = input.split_at_checked(8) else {
+                    break;
+                };
+                input = tail;
+            }
+            WIRE_32BIT => {
+                let Some((_, tail)) = input.split_at_checked(4) else {
+                    break;
+                };
+                input = tail;
+            }
+            _ => break,
+        }
+    }
+    counts
+}
+
+/// Count length-delimited occurrences of `target_tag` in a sub-message slice so
+/// repeated-message fields can reserve exact capacity without power-of-two growth.
+/// Stops early on any malformed input; the real decode pass reports the error.
+#[inline]
+pub(crate) fn count_len_fields(mut input: &[u8], target_tag: u32) -> usize {
+    let mut count = 0usize;
+    while !input.is_empty() {
+        let Ok((tag, wire_type)) = read_tag(&mut input) else {
+            break;
+        };
+        match wire_type {
+            WIRE_LEN => {
+                if read_len_slice(WIRE_LEN, &mut input).is_err() {
+                    break;
+                }
+                if tag == target_tag {
+                    count += 1;
+                }
+            }
+            WIRE_VARINT => {
+                if read_varint(&mut input).is_err() {
+                    break;
+                }
+            }
+            WIRE_64BIT => {
+                let Some((_, tail)) = input.split_at_checked(8) else {
+                    break;
+                };
+                input = tail;
+            }
+            WIRE_32BIT => {
+                let Some((_, tail)) = input.split_at_checked(4) else {
+                    break;
+                };
+                input = tail;
+            }
+            _ => break,
+        }
+    }
+    count
+}
+
 #[inline]
 pub(crate) fn merge_message_repeated<M: WireMessage>(
     wire_type: u8,

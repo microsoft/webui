@@ -396,9 +396,7 @@ mod tests {
                 "index.html".into(),
                 FragmentList {
                     contains_boundary: false,
-                    fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::Route(root_route)),
-                    }],
+                    fragments: vec![WebUIFragment::route_from(root_route)],
                 },
             )]),
             ..Default::default()

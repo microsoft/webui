@@ -3549,7 +3549,7 @@ impl HtmlParser {
                 let Some(Fragment::Route(root)) = fragment.fragment.as_ref() else {
                     continue;
                 };
-                let mut routes = vec![root];
+                let mut routes = vec![root.as_ref()];
                 while let Some(route) = routes.pop() {
                     routes.extend(route.children.iter());
                     if route.children.is_empty() {
@@ -3668,7 +3668,7 @@ impl HtmlParser {
                 .get(owner_record_id)
                 .is_some_and(|targets| targets.iter().any(|target| reaches(target))),
             Some(Fragment::Route(route)) => {
-                let mut pending = vec![route];
+                let mut pending = vec![route.as_ref()];
                 while let Some(current) = pending.pop() {
                     if reaches(&current.fragment_id)
                         || reaches(&current.content_fragment_id)
@@ -6970,14 +6970,14 @@ impl HtmlParser {
                     if let Some(signal_name) = Self::extract_single_handlebars(val) {
                         self.validate_attr_binding_path(element, &attr, signal_name)?;
                         let frag = WebUIFragment {
-                            fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                                 WebUIFragmentAttribute {
                                     name: attr_name.to_string(),
                                     value: signal_name.to_string(),
                                     attr_skip: true,
                                     ..Default::default()
                                 },
-                            )),
+                            ))),
                         };
                         self.add_fragment(frag, fragments);
                         result.binding_count += 1;
@@ -6992,20 +6992,20 @@ impl HtmlParser {
                             },
                         );
                         let frag = WebUIFragment {
-                            fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                                 WebUIFragmentAttribute {
                                     name: attr_name.to_string(),
                                     template: template_id,
                                     attr_skip: true,
                                     ..Default::default()
                                 },
-                            )),
+                            ))),
                         };
                         self.add_fragment(frag, fragments);
                         result.binding_count += 1;
                     } else {
                         let frag = WebUIFragment {
-                            fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                                 WebUIFragmentAttribute {
                                     name: attr_name.to_string(),
                                     value: html_escape::decode_html_entities(val).into_owned(),
@@ -7013,7 +7013,7 @@ impl HtmlParser {
                                     attr_skip: true,
                                     ..Default::default()
                                 },
-                            )),
+                            ))),
                         };
                         self.add_fragment(frag, fragments);
                     }
@@ -7056,14 +7056,14 @@ impl HtmlParser {
                 } else if is_component {
                     let frag = Self::maybe_mark_attr_start(
                         WebUIFragment {
-                            fragment: Some(web_ui_fragment::Fragment::Attribute(
+                            fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                                 WebUIFragmentAttribute {
                                     name: attr_name.to_string(),
                                     value: html_escape::decode_html_entities(val).into_owned(),
                                     raw_value: true,
                                     ..Default::default()
                                 },
-                            )),
+                            ))),
                         },
                         &mut first_dynamic_emitted,
                     );

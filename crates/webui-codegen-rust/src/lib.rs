@@ -646,15 +646,7 @@ mod tests {
             FragmentList {
                 fragments: vec![
                     WebUIFragment::raw("<a"),
-                    WebUIFragment {
-                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
-                            webui_protocol::WebUIFragmentAttribute {
-                                name: "href".to_owned(),
-                                template: "attr-1".to_owned(),
-                                ..webui_protocol::WebUIFragmentAttribute::default()
-                            },
-                        )),
-                    },
+                    WebUIFragment::attribute_template("href", "attr-1"),
                     WebUIFragment::raw(">link</a>"),
                 ],
                 contains_boundary: false,
@@ -696,12 +688,12 @@ mod tests {
                     WebUIFragment::raw("<x-row"),
                     WebUIFragment {
                         fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
-                            webui_protocol::WebUIFragmentAttribute {
+                            Box::new(webui_protocol::WebUIFragmentAttribute {
                                 name: "label".to_owned(),
                                 value: "item.label".to_owned(),
                                 attr_start: true,
                                 ..webui_protocol::WebUIFragmentAttribute::default()
-                            },
+                            }),
                         )),
                     },
                     WebUIFragment::raw(">"),
@@ -970,16 +962,7 @@ mod tests {
                     WebUIFragment::signal("}}}webui:head_end", true),
                     WebUIFragment::raw("</head><body>"),
                     WebUIFragment::route("/", "x-home"),
-                    WebUIFragment {
-                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::IfCond(
-                            webui_protocol::WebUIFragmentIf {
-                                condition: Some(ConditionExpr::identifier("showLazy")),
-                                fragment_id: "lazy-1".to_owned(),
-                                lazy: true,
-                                ..webui_protocol::WebUIFragmentIf::default()
-                            },
-                        )),
-                    },
+                    WebUIFragment::lazy_if(ConditionExpr::identifier("showLazy"), "lazy-1"),
                     WebUIFragment::for_loop("node", "nodes", "rec-loop"),
                     WebUIFragment::signal("}}}webui:body_end", true),
                     WebUIFragment::raw("</body></html>"),
@@ -1031,25 +1014,23 @@ mod tests {
         fragments.insert(
             "index.html".to_owned(),
             FragmentList {
-                fragments: vec![WebUIFragment {
-                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
-                        webui_protocol::WebUiFragmentRoute {
-                            path: "/p".to_owned(),
-                            fragment_id: "parent-shell".to_owned(),
+                fragments: vec![WebUIFragment::route_from(
+                    webui_protocol::WebUiFragmentRoute {
+                        path: "/p".to_owned(),
+                        fragment_id: "parent-shell".to_owned(),
+                        children: vec![webui_protocol::WebUiFragmentRoute {
+                            path: "/".to_owned(),
+                            fragment_id: "root-shell".to_owned(),
                             children: vec![webui_protocol::WebUiFragmentRoute {
-                                path: "/".to_owned(),
-                                fragment_id: "root-shell".to_owned(),
-                                children: vec![webui_protocol::WebUiFragmentRoute {
-                                    path: "leaf".to_owned(),
-                                    fragment_id: "leaf-page".to_owned(),
-                                    ..Default::default()
-                                }],
+                                path: "leaf".to_owned(),
+                                fragment_id: "leaf-page".to_owned(),
                                 ..Default::default()
                             }],
                             ..Default::default()
-                        },
-                    )),
-                }],
+                        }],
+                        ..Default::default()
+                    },
+                )],
                 contains_boundary: false,
             },
         );
@@ -1078,15 +1059,10 @@ mod tests {
         fragments.insert(
             "leaf-page".to_owned(),
             FragmentList {
-                fragments: vec![WebUIFragment {
-                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::IfCond(
-                        webui_protocol::WebUIFragmentIf {
-                            condition: Some(ConditionExpr::identifier("showLazy")),
-                            fragment_id: "leaf-page::lazy:@0".to_owned(),
-                            lazy: true,
-                        },
-                    )),
-                }],
+                fragments: vec![WebUIFragment::lazy_if(
+                    ConditionExpr::identifier("showLazy"),
+                    "leaf-page::lazy:@0",
+                )],
                 contains_boundary: false,
             },
         );

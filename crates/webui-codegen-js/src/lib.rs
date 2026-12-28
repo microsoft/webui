@@ -373,7 +373,9 @@ mod tests {
             "index.html".to_owned(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::ForLoop(repeat)),
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::ForLoop(
+                        Box::new(repeat),
+                    )),
                 }],
                 contains_boundary: false,
             },
@@ -570,11 +572,11 @@ mod tests {
         );
         let self_ref_attr = WebUIFragment {
             fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
-                webui_protocol::WebUIFragmentAttribute {
+                Box::new(webui_protocol::WebUIFragmentAttribute {
                     name: "title".to_owned(),
                     template: "self-attr".to_owned(),
                     ..Default::default()
-                },
+                }),
             )),
         };
         proto.fragments.insert(
