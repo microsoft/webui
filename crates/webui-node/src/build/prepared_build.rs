@@ -125,6 +125,20 @@ impl JsPreparedBuild {
             .and_then(|out| out.routes_entry.clone()))
     }
 
+    /// Map from normalized route pattern to deduplicated `aot/routes/<slug>.client.mjs` path,
+    /// encoded as alternating `[route_pattern, module_path, ...]`.
+    #[napi(getter)]
+    pub fn js_client_route_modules(&self) -> napi::Result<Option<Vec<String>>> {
+        Ok(self.active()?.js_client_output().and_then(|out| {
+            (!out.route_modules.is_empty()).then(|| {
+                out.route_modules
+                    .iter()
+                    .flat_map(|(k, v)| [k.clone(), v.clone()])
+                    .collect()
+            })
+        }))
+    }
+
     /// Split AOT client ESM files and `.d.mts` declarations as alternating
     /// `[path, content, ...]`.
     #[napi(getter)]

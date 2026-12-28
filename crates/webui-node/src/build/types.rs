@@ -136,6 +136,9 @@ pub struct JsBuildResult {
     pub js_client_entry: Option<String>,
     /// Dynamic route-loader module path (`"aot/routes.client.mjs"`) for routed `--plugin webui` builds.
     pub js_client_routes_entry: Option<String>,
+    /// Map from normalized route pattern to deduplicated `aot/routes/<slug>.client.mjs` path,
+    /// encoded as alternating `[route_pattern, module_path, ...]`.
+    pub js_client_route_modules: Option<Vec<String>>,
     /// Split AOT client ESM files and declarations as alternating
     /// `[path, content, path, content, ...]` for `--plugin webui` builds.
     pub js_client_files: Option<Vec<String>>,

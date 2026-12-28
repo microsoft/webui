@@ -581,5 +581,366 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
     }
   });
+
+  test('_cl, _re, _ro, _rso, _hk, _ho helpers and bounded tplCache eviction', async () => {
+    const { _cl, _clf, _hk, _ho, _re, _ro, _rso, aotRegistry } = await import('./element/dom.js');
+    // 1. _cl builds standard Link ComponentStyles with and without chunk members
+    const catalog = _cl('pane-view', [
+      '_tier-frame0', '_tier-frame0.abc.webui.css', ['pane-view', 'o-button'],
+      'extra', 'extra.def.webui.css',
+    ]);
+    assert.equal(catalog.version, 1);
+    assert.equal(catalog.strategy, 'link');
+    assert.deepEqual(catalog.closures, { 'pane-view': ['_tier-frame0', 'extra'] });
+    assert.deepEqual(catalog.resources['_tier-frame0'], {
+      kind: 'link',
+      href: '_tier-frame0.abc.webui.css',
+      members: ['pane-view', 'o-button'],
+    });
+    assert.deepEqual(catalog.resources.extra, { kind: 'link', href: 'extra.def.webui.css' });
+
+    // 2. _re registers a shared empty static-host spec
+    _re('empty-placeholder-a');
+    _re('empty-placeholder-b');
+    try {
+      const specA = aotRegistry.get('empty-placeholder-a');
+      const specB = aotRegistry.get('empty-placeholder-b');
+      assert.ok(specA && specA === specB && specA.th === 1 && specA.nb === 1 && specA.r.h.h === '');
+    } finally {
+      aotRegistry.delete('empty-placeholder-a');
+      aotRegistry.delete('empty-placeholder-b');
+    }
+
+    // 3. _ro / _rso / _hk / _ho parity across complete, partial, unknown, and primitive roots
+    class ProbeHost extends WebUIElement {
+      pane: unknown = { a: 1 };
+    }
+    const host = new ProbeHost();
+    host.$ts = { partial: { x: 42 }, prim: 'hello' };
+    host.$pr = new Set(['partial']);
+    assert.deepEqual(_ro(host, 'pane'), { a: 1 });
+    assert.equal(_ro(host, 'prim'), undefined);
+    assert.equal(_hk(host, undefined, 'pane'), 2);
+    assert.equal(_hk(host, undefined, 'partial'), 1);
+    assert.equal(_hk(host, undefined, 'missing'), 0);
+    assert.equal(_ho(_ro(host, 'partial'), 'x'), true);
+    assert.equal(_ho(_ro(host, 'partial'), 'y'), false);
+    assert.equal(_ho(undefined, 'x'), false);
+    const scope = { n: 'row', v: { id: 'r1' }, k: true, pr: true };
+    assert.deepEqual(_rso(host, scope, 'row'), { id: 'r1' });
+    assert.equal(_hk(host, scope, 'row'), 1);
+    host.$x = true;
+    assert.equal(_hk(host, scope, 'row'), 2);
+    host.$x = false;
+
+    // 4. Bounded tplCache evicts oldest parsed template after 64 distinct boxes
+    let creates = 0;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const fakeDoc = {
+      createElement: () => {
+        creates++;
+        return { content: { id: creates } };
+      },
+      importNode: (frag: unknown) => frag,
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: fakeDoc });
+    try {
+      const boxes = Array.from({ length: 66 }, (_, i) => ({ h: `<span>${i}</span>` }));
+      for (const box of boxes) _clf(box, fakeDoc as unknown as Document, null, 0);
+      assert.equal(creates, 66);
+      // Last box is still cached (no new template creation)
+      _clf(boxes[65], fakeDoc as unknown as Document, null, 0);
+      assert.equal(creates, 66);
+      // Oldest box (index 0) was evicted after >64 entries and re-parses cleanly
+      _clf(boxes[0], fakeDoc as unknown as Document, null, 0);
+      assert.equal(creates, 67);
+    } finally {
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('lazy-aot removes document intent listeners once all intent regions register', async () => {
+    const { _rll, _rlz } = await import('./element/lazy-aot.js');
+    const { lazyAotEngine } = await import('./element/lazy-contract.js');
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const added: string[] = [];
+    const removed: string[] = [];
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        activeElement: null,
+        addEventListener: (t: string) => { added.push(t); },
+        removeEventListener: (t: string) => { removed.push(t); },
+      },
+    });
+    try {
+      _rll(
+        { 'intent-host::lazy:@0': async () => ({ register() {} }) },
+        { 'intent-host::lazy:@0': { t: 1, o: 'intent-host', p: ['open'] } },
+      );
+      lazyAotEngine!.a({ contains: () => false } as unknown as Element, ['intent-host::lazy:@0']);
+      assert.deepEqual(added, ['pointerover', 'focusin', 'touchstart', 'pointerdown']);
+      assert.deepEqual(removed, []);
+      _rlz('intent-host::lazy:@0', {
+        h: { h: '' },
+        m: () => ({} as never),
+        y: () => ({} as never),
+        p: () => {},
+      });
+      assert.deepEqual(removed, ['pointerover', 'focusin', 'touchstart', 'pointerdown']);
+    } finally {
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('_rb batches route registrations so all specs enter aotRegistry before any component defines or upgrades', async () => {
+    // Without _rb batching, registering a child before its parent upgrades the child
+    // while the parent is absent from aotRegistry, bypassing findUnreadyAncestor()
+    // and causing premature hydration of prop-guarded SSR branches.
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const seenParentInRegistry: boolean[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => {
+          if (t === 'a-pf-child') seenParentInRegistry.push(regMod.aotRegistry.has('z-pf-parent'));
+          defs.set(t, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        location: { pathname: '/' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      class AChild extends mod.WebUIElement {}
+      class ZParent extends mod.WebUIElement {}
+      AChild.define('a-pf-child');
+      ZParent.define('z-pf-parent');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      domMod._rb(() => {
+        // Even if child registers first, _rb defers upgrades until parent is also in aotRegistry
+        domMod._r1('a-pf-child', mkSpec(), undefined, 'b1');
+        domMod._r1('z-pf-parent', mkSpec(), undefined, 'b1');
+      });
+      assert.deepEqual(
+        seenParentInRegistry,
+        [true],
+        'parent spec must already be in aotRegistry when child defines so findUnreadyAncestor defers child hydration',
+      );
+    } finally {
+      regMod.aotRegistry.delete('z-pf-parent');
+      regMod.aotRegistry.delete('a-pf-child');
+      regMod.pendingDefinitions.delete('z-pf-parent');
+      regMod.pendingDefinitions.delete('a-pf-child');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('startRuntime defers activation until initial aotRoutes resolves so entry and route hydrate in one batch', async () => {
+    // Hydrating entry shell components before aotRoutes settles paints intermediate frames
+    // before webui:hydration-complete listeners (e.g., layout binders) run.
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const events: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    regMod.setAotRuntimeReady(false);
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { pathname: '/search' },
+    });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => {
+          events.push(`define:${t}`);
+          defs.set(t, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        location: { pathname: '/search' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      class AppShell extends mod.WebUIElement {}
+      class SearchPage extends mod.WebUIElement {}
+      AppShell.define('ab-shell');
+      SearchPage.define('ab-page');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      let resolveRoute!: () => void;
+      const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+      mod.startRuntime({
+        client: () => {
+          domMod._r1('ab-shell', mkSpec(), undefined, 'b1');
+        },
+        aotRoutes: async () => {
+          await routeGate;
+          domMod._r1('ab-page', mkSpec(), undefined, 'b1');
+          return true;
+        },
+      });
+      // Entry shell must NOT define/hydrate while initial aotRoutes is still pending:
+      assert.deepEqual(events, [], `entry shell hydrated before aotRoutes settled: ${JSON.stringify(events)}`);
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['define:ab-shell', 'define:ab-page']);
+    } finally {
+      regMod.aotRegistry.delete('ab-shell');
+      regMod.aotRegistry.delete('ab-page');
+      regMod.pendingDefinitions.delete('ab-shell');
+      regMod.pendingDefinitions.delete('ab-page');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('upgradeDefer retains window.__webui.state via _sl lease until deferred definitions flush', async () => {
+    // When an SSR-active <if lazy> region holds upgradeDefer > 0, route components
+    // calling Class.define() park in deferredRegistrations. Without holding _sl,
+    // router startup deletes window.__webui.state before the deferred class defines,
+    // starving it of SSR bootstrap state.
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lazyContract = await import('./element/lazy-contract.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const defs = new Map<string, CustomElementConstructor>();
+    let stateSeenAtDefine: unknown = 'not-defined';
+    const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = {
+      state: { selectedMessages: [{ id: 'm1', hasAttachment: true }] },
+    };
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => {
+          if (t === 'def-thread-page') stateSeenAtDefine = bag.state;
+          defs.set(t, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: bag,
+        location: { pathname: '/mail/inbox/id/thread-99' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      domMod._r1('def-thread-page', mkSpec(), undefined, 'b1');
+      // 1. SSR-active lazy region enters upgradeDefer (+1)
+      lazyContract.aotUpgradeDeferHook!(1);
+      // 2. Route component module loads & parks its define() while deferred
+      class DefThreadPage extends mod.WebUIElement {}
+      DefThreadPage.define('def-thread-page');
+      assert.equal(defs.has('def-thread-page'), false, 'class should stay parked while upgradeDefer > 0');
+      // 3. Router initial-navigation finally block runs while class is still parked
+      if (bag._sl) bag._rb = () => { if (!bag._sl) delete bag.state; };
+      else delete bag.state;
+      assert.ok(bag.state !== undefined, 'window.__webui.state must be retained via _sl while upgradeDefer > 0');
+      // 4. SSR-active lazy region finishes (-1): deferred class defines WITH state alive, then _rb frees state
+      lazyContract.aotUpgradeDeferHook!(-1);
+      assert.deepEqual(stateSeenAtDefine, { selectedMessages: [{ id: 'm1', hasAttachment: true }] });
+      assert.equal(bag.state, undefined, 'window.__webui.state must be released once deferred definitions finish');
+      assert.equal(bag._sl, undefined, '_sl must be cleared once upgradeDefer reaches 0');
+    } finally {
+      regMod.aotRegistry.delete('def-thread-page');
+      regMod.pendingDefinitions.delete('def-thread-page');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
 });
 

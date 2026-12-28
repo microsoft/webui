@@ -379,6 +379,10 @@ function ensureLazyEngine(): void {
   if (installed) return;
   installed = true;
   installRenderCompletionRuntime();
+  if (typeof window < 'u') {
+    ((window.__webui ??= {}) as { _lp?: (id: string) => Promise<unknown> })._lp =
+      (id) => loadLazyBlock(id, 'high');
+  }
   setLazyAotEngine({
     g: _glz,
     a: armBlockLazyTriggers,
@@ -411,6 +415,7 @@ export function _rlz(
     lazyStylesSink(componentStyles, low);
   }
   r.b = block;
+  releaseIntentRegion(id, r.m?.o);
 }
 
 /** Register bundler-splittable dynamic `import()` loaders and optional trigger/style metadata for `<if lazy>` regions. */
@@ -666,15 +671,31 @@ function onIntentEvent(ev: Event): void {
 }
 
 const INTENT_OPTS: AddEventListenerOptions = { capture: true, passive: true };
+const DOC_INTENT_EVENTS = ['pointerover', 'focusin', 'touchstart', 'pointerdown'] as const;
 
-function listenIntent(target: EventTarget, types: readonly string[]): void {
-  for (let i = 0; i < types.length; i++) target.addEventListener(types[i], onIntentEvent, INTENT_OPTS);
+function listenIntent(target: EventTarget, types: readonly string[], remove?: boolean): void {
+  const m = remove ? 'removeEventListener' : 'addEventListener';
+  for (let i = 0; i < types.length; i++) target[m](types[i], onIntentEvent, INTENT_OPTS);
 }
 
 function ensureDocIntentListeners(): void {
   if (docIntent || typeof document > 'u') return;
   docIntent = true;
-  listenIntent(document, ['pointerover', 'focusin', 'touchstart', 'pointerdown']);
+  listenIntent(document, DOC_INTENT_EVENTS);
+}
+
+function releaseIntentRegion(id: string, owner?: string): void {
+  if (!intentByOwner.size) return;
+  const set = owner ? intentByOwner.get(owner) : undefined;
+  if (set) {
+    if (set.delete(id) && !set.size) intentByOwner.delete(owner!);
+  } else {
+    for (const [o, s] of intentByOwner) if (s.delete(id) && !s.size) intentByOwner.delete(o);
+  }
+  if (!intentByOwner.size && docIntent && typeof document < 'u') {
+    docIntent = false;
+    listenIntent(document, DOC_INTENT_EVENTS, true);
+  }
 }
 
 function watchLazyHost(host: Element): void {

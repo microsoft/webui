@@ -39,6 +39,8 @@
 
 import { isStreamingHydrationMode } from './streaming-mode.js';
 
+let beforeComplete: (() => void) | undefined;
+
 /** How many startup or active-batch hydration operations remain. */
 let pendingCount = 0;
 
@@ -55,7 +57,8 @@ const enum HydrationPhase {
 let phase = HydrationPhase.DocumentReady;
 
 /** Install parser-readiness tracking explicitly, without side effects from API imports. */
-export function installHydrationLifecycle(): void {
+export function installHydrationLifecycle(onBeforeComplete?: () => void): void {
+  if (onBeforeComplete) beforeComplete = onBeforeComplete;
   if (phase & HydrationPhase.Installed) return;
   phase |= HydrationPhase.Installed;
   const hasDoc = typeof document < 'u' && !!document.addEventListener;
@@ -212,6 +215,7 @@ function tryComplete(): void {
     performance.mark(`${TOTAL_MARK}:end`);
     performance.measure(TOTAL_MARK, `${TOTAL_MARK}:start`, `${TOTAL_MARK}:end`);
   }
+  beforeComplete?.();
   window.dispatchEvent(new Event('webui:hydration-complete'));
 }
 

@@ -173,10 +173,10 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     assert!(bench_code.contains("_forF("));
     assert!(bench_code.contains("_forG("));
 
-    // Split ES module exports
+    // Split ES module exports (single-owner entry components inline directly into entry)
     assert!(shared_code.contains("export const buildId="));
-    assert!(entry_code.contains("./components/bench-app.client.mjs"));
-    assert!(entry_code.contains("./components/deep-leaf.client.mjs"));
+    assert!(entry_code.contains("_r1(\"bench-app\""));
+    assert!(entry_code.contains("_r1(\"deep-leaf\""));
     assert!(entry_code.contains("export function registerAotClient()"));
     assert!(entry_decl.contains("export function registerAotClient(): void;"));
 }
@@ -221,9 +221,10 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
     let decl = out
         .file("aot/components/todo-box.client.d.mts")
         .expect("todo-box declaration");
-    let style_mod = out
-        .file("aot/styles/todo-box.client.mjs")
-        .expect("todo-box style module");
+    assert!(
+        out.file("aot/styles/todo-box.client.mjs").is_none(),
+        "single-owner Style resource must inline directly into todo-box module"
+    );
 
     assert!(code.contains("from \"./custom-aot.js\""));
     assert!(decl.contains("from \"./custom-aot.js\";"));
@@ -243,8 +244,8 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
         "expected per-component compiled componentStyles catalog:\n{code}"
     );
     assert!(
-        style_mod.contains("color: blue") || style_mod.contains("color:blue"),
-        "expected split style module:\n{style_mod}"
+        code.contains("color: blue") || code.contains("color:blue"),
+        "expected inlined single-owner style body:\n{code}"
     );
 }
 
@@ -299,11 +300,8 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
         .find(|f| f.path.starts_with("aot/lazy/") && f.path.ends_with(".client.mjs"))
         .expect("expected split lazy region chunk");
     assert!(
-        lazy_chunk.content.contains("_rlz(")
-            && lazy_chunk
-                .content
-                .contains("../components/lazy-child.client.mjs"),
-        "lazy chunk must register its block and child component deps:\n{}",
+        lazy_chunk.content.contains("_rlz(") && lazy_chunk.content.contains("_r1(\"lazy-child\""),
+        "lazy chunk must register its block and inline single-owner child component deps:\n{}",
         lazy_chunk.content
     );
 
@@ -508,7 +506,7 @@ fn handles_shared_dag_compound_conditions_and_rejects_streaming_work_policy_and_
     let stream_entry = stream_out
         .file("aot/entry.client.mjs")
         .expect("streaming entry");
-    assert!(stream_entry.contains("./components/live-box.client.mjs"));
+    assert!(stream_entry.contains("_r1(\"live-box\""));
 
     // Work policy (`w-hydrate="lazy"`) emits `wp:1` on the compiled AOT component descriptor.
     let lazy_wp_app = write_files(&[
@@ -1079,26 +1077,26 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
         .file("aot/routes/admin.client.mjs")
         .expect("admin route");
 
-    // Startup entry MUST import only app-shell — never home-page, admin-page, or shared-pill!
-    assert!(entry.contains("./components/app-shell.client.mjs"));
+    // Startup entry MUST register only app-shell (inlined) — never home-page, admin-page, or shared-pill!
+    assert!(entry.contains("_r1(\"app-shell\""));
     assert!(!entry.contains("home-page"));
     assert!(!entry.contains("admin-page"));
     assert!(!entry.contains("shared-pill"));
 
-    // Route modules import ONLY their own route components and never leak each other.
-    assert!(home_route.contains("../components/home-page.client.mjs"));
+    // Route modules inline their single-owner page, import shared components, and never leak each other.
+    assert!(home_route.contains("_r1(\"home-page\""));
     assert!(home_route.contains("../components/shared-pill.client.mjs"));
     assert!(!home_route.contains("admin-page"));
 
-    assert!(admin_route.contains("../components/admin-page.client.mjs"));
+    assert!(admin_route.contains("_r1(\"admin-page\""));
     assert!(admin_route.contains("../components/shared-pill.client.mjs"));
     assert!(!admin_route.contains("home-page"));
 
-    // Style modules are split per resource so app-shell never imports admin-page's CSS.
+    // Single-owner styles inline directly into their component module so app-shell never imports admin-page's CSS.
     let shell_mod = out
         .file("aot/components/app-shell.client.mjs")
         .expect("app-shell module");
-    assert!(shell_mod.contains("../styles/app-shell.client.mjs"));
+    assert!(shell_mod.contains("\"app-shell\":{kind:\"style\""));
     assert!(!shell_mod.contains("admin-page"));
 
     // Dynamic import() loader map covers both routes in declaration order via hierarchical _matchLoaders.
@@ -1172,13 +1170,20 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     assert!(routes_idx.contains("\"/users/:id\":"));
     assert!(routes_idx.contains("_matchLoaders(p)"));
 
-    // Child route `/account/profile` carries ancestor `account-shell` closure without sibling `settings-view`
+    // Per-level delta route modules: parent `/account` owns `account-shell`, child `/account/profile`
+    // owns only `profile-view` (without duplicating `account-shell` or leaking sibling `settings-view`),
+    // and `routeLoaders["/account/profile"]` loads both ancestor and leaf loaders together.
+    let account_route = out
+        .file("aot/routes/account.client.mjs")
+        .expect("account parent route module");
     let profile_route = out
         .file("aot/routes/account-profile.client.mjs")
         .expect("account-profile route module");
-    assert!(profile_route.contains("../components/account-shell.client.mjs"));
-    assert!(profile_route.contains("../components/profile-view.client.mjs"));
+    assert!(account_route.contains("_r1(\"account-shell\""));
+    assert!(profile_route.contains("_r1(\"profile-view\""));
+    assert!(!profile_route.contains("account-shell"));
     assert!(!profile_route.contains("settings-view"));
+    assert!(routes_idx.contains("\"/account/profile\":()=>Promise.all([_l[0](),_l[1]()])"));
 
     // Valid custom-element tag containing `.` emits a safe unique module stem while preserving tag name.
     let mut dotted_proto = built.protocol.clone();
@@ -1270,8 +1275,11 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     let reused_routes = reused_out
         .file("aot/routes.client.mjs")
         .expect("reused routes.client.mjs");
-    assert!(reused_routes.contains("[\"/a\",0,_l[0],[[1]]]"));
-    assert!(reused_routes.contains("[\"b\",1,_l[1],[]]"));
+    // Parent `/a` owns `shell-view` at loader index `0`; child `b` reuses it with an empty
+    // delta (`-1`) and `routeLoaders["/a/b"]` resolves directly to `_l[0]`.
+    assert!(reused_routes.contains("[\"/a\",0,0,[[1]]]"));
+    assert!(reused_routes.contains("[\"b\",1,-1,[]]"));
+    assert!(reused_routes.contains("\"/a/b\":_l[0]"));
 
     // Entry-HTML `<if lazy>` registers SSR-rendered components in `aot/entry.client.mjs`
     // while component-scoped `<if lazy>` keeps its child components in split lazy chunks.
@@ -1299,7 +1307,7 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         .file("aot/entry.client.mjs")
         .expect("entry lazy module");
     assert!(
-        entry_lazy_js.contains("./components/lazy-card.client.mjs"),
+        entry_lazy_js.contains("_r1(\"lazy-card\""),
         "entry-HTML <if lazy> component must be registered at startup:\n{entry_lazy_js}"
     );
 
@@ -1397,15 +1405,11 @@ fn component_asset_roots_with_css_bundle_avoids_stale_style_chunk_indices() {
         .file("aot/components/asset-dialog.client.mjs")
         .expect("asset-dialog AOT module");
     assert!(
-        dialog_mod.contains("../styles/asset-dialog.client.mjs"),
-        "asset-dialog must reference its own per-component style module, not a stale chunk:\n{dialog_mod}"
+        dialog_mod.contains("_cl(\"asset-dialog\",[\"asset-dialog\",\"asset-dialog.css\",\"asset-detail\",\"asset-detail.css\"])"),
+        "asset-dialog must inline its own per-component Link style closure via _cl, not a stale chunk:\n{dialog_mod}"
     );
     assert!(
-        dialog_mod.contains("../styles/asset-detail.client.mjs"),
-        "asset-dialog must reference its child per-component style module:\n{dialog_mod}"
-    );
-    assert!(
-        !dialog_mod.contains("../styles/chunk-"),
+        !dialog_mod.contains("_chunk-"),
         "asset-dialog must not reference renumbered/pruned style chunks:\n{dialog_mod}"
     );
     let emitted_css: std::collections::HashSet<&str> = built
@@ -1569,11 +1573,11 @@ fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_
 
     let client = built.js_client_output.as_ref().expect("AOT client output");
     for file in &client.files {
-        if file.path.starts_with("aot/styles/") && file.path.ends_with(".client.mjs") {
+        if file.path.ends_with(".client.mjs") {
             assert!(
                 !file.content.contains("\"tile-grid.css\"")
                     && !file.content.contains("\"suggestion-card.css\""),
-                "style module {} must never reference a pruned standalone .css href:\n{}",
+                "AOT module {} must never reference a pruned standalone .css href:\n{}",
                 file.path,
                 file.content
             );
@@ -1587,8 +1591,9 @@ fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_
         .file("aot/components/suggestion-card.client.mjs")
         .expect("suggestion-card module");
     assert!(
-        tile_mod.contains("../styles/_chunk-") && card_mod.contains("../styles/_chunk-"),
-        "bundled member components must import their merged chunk style module:\ntile={tile_mod}\ncard={card_mod}"
+        tile_mod.contains("_cl(\"tile-grid\",[\"_chunk-")
+            && card_mod.contains("_cl(\"suggestion-card\",[\"_chunk-"),
+        "bundled member components must inline their merged chunk Link resource via _cl:\ntile={tile_mod}\ncard={card_mod}"
     );
     // Also verify shared `_w0_r` event wiring and hoisted `rk&&!_hs` guard on `tile-grid`.
     assert!(
@@ -1685,5 +1690,377 @@ fn css_bundle_mixed_strategy_chunk_uses_per_chunk_strategy_not_global_default() 
         !chunk_style_file.content.contains("kind:\"link\""),
         "Style chunk must not be emitted with global Link strategy:\n{}",
         chunk_style_file.content
+    );
+}
+
+#[test]
+fn promotes_universal_root_layout_compacts_empty_static_hosts_and_deduplicates_routes() {
+    let app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body>
+  <route path="/" component="app-shell">
+    <route path="./" component="mail-view">
+      <route path="" component="mail-inbox-page" exact></route>
+      <route path="mail/inbox" component="mail-inbox-page" exact></route>
+      <route path="mail/:folderId" component="mail-folder-page" exact></route>
+    </route>
+    <route path="calendar" component="calendar-page" exact></route>
+  </route>
+</body></html>"#,
+        ),
+        (
+            "app-shell/app-shell.html",
+            r#"<template><header>{{userName}}</header><outlet></outlet></template>"#,
+        ),
+        ("app-shell/app-shell.css", "header { display: flex; }"),
+        ("app-shell/app-shell.ts", "export class AppShell {}"),
+        (
+            "mail-view/mail-view.html",
+            r#"<template><main>{{folderName}}<outlet></outlet></main></template>"#,
+        ),
+        ("mail-view/mail-view.css", "main { display: grid; }"),
+        ("mail-view/mail-view.ts", "export class MailView {}"),
+        (
+            "mail-inbox-page/mail-inbox-page.html",
+            "<template></template>",
+        ),
+        (
+            "mail-folder-page/mail-folder-page.html",
+            "<template></template>",
+        ),
+        (
+            "calendar-page/calendar-page.html",
+            r#"<template><section>{{calTitle}}</section></template>"#,
+        ),
+        (
+            "calendar-page/calendar-page.css",
+            "section { padding: 8px; }",
+        ),
+        (
+            "calendar-page/calendar-page.ts",
+            "export class CalendarPage {}",
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client output");
+    let entry = out.file("aot/entry.client.mjs").expect("entry module");
+    let routes_idx = out.file("aot/routes.client.mjs").expect("routes index");
+
+    // 1. Universal non-exact root layout `<route path="/" component="app-shell">` promotes and inlines into entry.
+    assert!(
+        entry.contains("_r1(\"app-shell\""),
+        "universal root layout app-shell must be promoted and inlined into entry.client.mjs:\n{entry}"
+    );
+    assert!(
+        !entry.contains("mail-view") && !entry.contains("calendar-page"),
+        "child route components must stay out of entry.client.mjs:\n{entry}"
+    );
+
+    // 2. Empty static-host placeholders (`mail-inbox-page`, `mail-folder-page`) compact via `_re`
+    //    instead of emitting separate component files/chunks.
+    assert!(
+        out.file("aot/components/mail-inbox-page.client.mjs")
+            .is_none()
+            && out
+                .file("aot/components/mail-folder-page.client.mjs")
+                .is_none(),
+        "empty static-host placeholders must not emit standalone component files"
+    );
+    assert!(
+        entry.contains("_re(\"mail-inbox-page\",buildId)")
+            && entry.contains("_re(\"mail-folder-page\",buildId)"),
+        "empty static-host placeholders must register compactly via _re:\n{entry}"
+    );
+
+    // 3. All 4 mail routes (`/`, `./`, `/mail/inbox`, `/mail/:folderId`) share ONE deduplicated route file,
+    //    `/calendar` gets its own, and the shell-only root route needs ZERO route file.
+    let route_files: Vec<&str> = out
+        .files
+        .iter()
+        .filter(|f| f.path.starts_with("aot/routes/") && f.path.ends_with(".client.mjs"))
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(
+        route_files.len(),
+        2,
+        "expected exactly 2 deduplicated route files (mail + calendar), got {route_files:?}\nroutes_idx:\n{routes_idx}"
+    );
+    assert!(
+        routes_idx.contains("const _d=new Set()"),
+        "loadRouteAotClient must cache already-loaded route loader indices:\n{routes_idx}"
+    );
+
+    // 4. Link-mode styles are inlined via `_cl(...)` with ZERO standalone `aot/styles/*.client.mjs` micro-files.
+    let style_files: Vec<&str> = out
+        .files
+        .iter()
+        .filter(|f| f.path.starts_with("aot/styles/") && f.path.ends_with(".client.mjs"))
+        .map(|f| f.path.as_str())
+        .collect();
+    assert!(
+        style_files.is_empty(),
+        "Link-mode styles must be inlined instead of emitting standalone aot/styles/*.client.mjs files: {style_files:?}"
+    );
+
+    // 5. `route_modules` exposes the exact deduplicated route module path for bundler modulepreloads.
+    let mail_mod = out
+        .route_modules
+        .get("/mail/inbox")
+        .expect("route_modules['/mail/inbox']");
+    assert_eq!(
+        out.route_modules.get("/mail/:folderId"),
+        Some(mail_mod),
+        "deduplicated mail routes must map to the exact same route module: {:?}",
+        out.route_modules
+    );
+    assert!(
+        out.route_modules.contains_key("/calendar"),
+        "route_modules must include /calendar: {:?}",
+        out.route_modules
+    );
+}
+
+#[test]
+fn compacts_object_roots_hoists_partial_guards_nested_sv_and_batches_hcs_and_tiered_css() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><pane-view></pane-view></body></html>",
+        ),
+        (
+            "pane-view/pane-view.html",
+            r#"<template>
+  <div data-a="{{pane.a}}" data-b="{{pane.b}}" data-c="{{pane.c}}" ?data-on="{{pane.on}}">
+    <if condition="pane.x"><span>x</span></if>
+    <if condition="pane.y"><span>y</span></if>
+    <if condition="pane.z"><span>z</span></if>
+    <for each="row in rows" key="{{row.id}}">
+      <if condition="!row.editing">
+        <div data-id="{{row.id}}" aria-selected="{{row.sel}}" tabindex="{{row.tab}}">{{row.label}}</div>
+      </if>
+    </for>
+    <if condition="pane.open" lazy><lazy-card></lazy-card></if>
+  </div>
+</template>"#,
+        ),
+        ("pane-view/pane-view.css", ".pane { display: flex; }"),
+        ("pane-view/pane-view.ts", "export class PaneView {}"),
+        (
+            "lazy-card/lazy-card.html",
+            "<template><article>{{msg}}</article></template>",
+        ),
+        ("lazy-card/lazy-card.css", "article { padding: 4px; }"),
+        ("lazy-card/lazy-card.ts", "export class LazyCard {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        css_bundle: true,
+        css_bundle_tiers: vec![webui::CssBundleTier {
+            name: "frame0".to_owned(),
+            roots: vec!["pane-view".to_owned()],
+            components: Vec::new(),
+            exclusive_to: Vec::new(),
+        }],
+        prune_standalone_css: true,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("tiered cssBundle build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+    let pane = out
+        .file("aot/components/pane-view.client.mjs")
+        .expect("pane-view module");
+
+    // 1. Single-key object root `pane` hoists `_hk` + `_ro` (`_o`) and uses `_ho(_o,...)` + `_o?.prop`.
+    assert!(
+        pane.contains("_hk(h,s,\"pane\")") && pane.contains("const _o=_ro(h,\"pane\")"),
+        "expected hoisted _hk + _ro for multi-member root `pane`:\n{pane}"
+    );
+    assert!(
+        pane.contains("_ho(_o,\"a\")") && pane.contains("_o?.a"),
+        "expected compact _ho(_o,...) and _o?.a member reads:\n{pane}"
+    );
+    assert!(
+        !pane.contains("!=null&&typeof _a===\"object\"?_a.a"),
+        "must not emit verbose 74-byte object-guard chains:\n{pane}"
+    );
+
+    // 2. Nested `<if condition="!row.editing">` inside `<for>` hoists depth-0 `_sv` + `_hk(h,s,"row")`.
+    assert!(
+        pane.contains("_hk(h,s,\"row\")")
+            && pane.contains("_ho(_sv,\"sel\")")
+            && pane.contains("_sv?.sel"),
+        "expected depth-0 _sv and _hk/_ho hoisting inside nested <if> within <for>:\n{pane}"
+    );
+
+    // 3. >= 3 conditionals in root `_y0_r` batch into `_hcs(...)`.
+    assert!(
+        pane.contains("_hcs(h,v,_cm,_e,rt,s,rs,re,_st,["),
+        "expected batched _hcs for >= 3 conditionals:\n{pane}"
+    );
+
+    // 4. Tiered cssBundle resolves cleanly in `_cl(...)` and lazy `s:[...]` without referencing pruned sheets.
+    assert!(
+        pane.contains("_cl(\"pane-view\",[\"_tier-frame0\"")
+            || pane.contains("_cl(\"pane-view\",[\"pane-view\""),
+        "expected compact _cl style catalog on pane-view:\n{pane}"
+    );
+}
+
+#[test]
+fn js_client_parent_first_order_delta_routes_and_single_owner_inlining() {
+    let app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body>
+<route path="/" component="mail-app">
+  <route path="./" component="mail-view">
+    <route path="" exact component="mail-inbox-page"></route>
+    <route path="email/:threadId" exact component="mail-thread-page"></route>
+    <route path="search" exact component="mail-search-page"></route>
+  </route>
+  <route path="calendar" exact component="mail-calendar-page"></route>
+</route>
+</body></html>"#,
+        ),
+        (
+            "mail-app/mail-app.html",
+            "<template><div class=\"shell\"><o-header></o-header><outlet></outlet></div></template>",
+        ),
+        ("mail-app/mail-app.ts", "export class MailApp {}"),
+        ("o-header/o-header.html", "<template><header>{{title}}</header></template>"),
+        ("o-header/o-header.ts", "export class OHeader {}"),
+        (
+            "mail-view/mail-view.html",
+            "<template><div class=\"mail\"><o-ribbon></o-ribbon><outlet></outlet></div></template>",
+        ),
+        ("mail-view/mail-view.ts", "export class MailView {}"),
+        (
+            "o-ribbon/o-ribbon.html",
+            r#"<template><if condition="tab == 'view'" lazy><o-ribbon-view></o-ribbon-view></if></template>"#,
+        ),
+        ("o-ribbon/o-ribbon.ts", "export class ORibbon {}"),
+        ("o-ribbon-view/o-ribbon-view.html", "<template><div>View tab {{mode}}</div></template>"),
+        ("o-ribbon-view/o-ribbon-view.ts", "export class ORibbonView {}"),
+        ("mail-inbox-page/mail-inbox-page.html", "<template></template>"),
+        // Alphabetically email-message < mail-thread-page! Parent must register BEFORE child.
+        (
+            "mail-thread-page/mail-thread-page.html",
+            r#"<template><email-message :m="{{msg}}"></email-message></template>"#,
+        ),
+        ("mail-thread-page/mail-thread-page.ts", "export class MailThreadPage {}"),
+        (
+            "email-message/email-message.html",
+            "<template><article>{{m.subject}}</article></template>",
+        ),
+        ("email-message/email-message.ts", "export class EmailMessage {}"),
+        (
+            "mail-search-page/mail-search-page.html",
+            "<template><section>{{query}}</section></template>",
+        ),
+        ("mail-search-page/mail-search-page.ts", "export class MailSearchPage {}"),
+        (
+            "mail-calendar-page/mail-calendar-page.html",
+            "<template><section>{{month}}</section></template>",
+        ),
+        ("mail-calendar-page/mail-calendar-page.ts", "export class MailCalendarPage {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("delta route + inlining build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+
+    // 1. Entry inlines single-owner mail-app + o-header in parent-first order (mail-app before o-header).
+    let entry = out.file("aot/entry.client.mjs").expect("entry");
+    assert!(
+        !entry.contains("./components/mail-app.client.mjs")
+            && !entry.contains("./components/o-header.client.mjs"),
+        "entry must inline single-owner components directly:\n{entry}"
+    );
+    let ma_pos = entry.find("_r1(\"mail-app\"").expect("inlined mail-app");
+    let oh_pos = entry.find("_r1(\"o-header\"").expect("inlined o-header");
+    assert!(
+        ma_pos < oh_pos,
+        "mail-app must register before child o-header:\n{entry}"
+    );
+
+    // 2. Per-level delta routes: thread route owns ONLY mail-thread-page + email-message (not mail-view!),
+    //    inlines both single-owner components, and registers mail-thread-page BEFORE email-message!
+    let thread_path = out
+        .route_modules
+        .get("/email/:threadId")
+        .expect("thread route module");
+    let thread_mod = out.file(thread_path).expect("thread module content");
+    assert!(
+        !thread_mod.contains("mail-view"),
+        "child route module must be a delta and not re-import parent layout mail-view:\n{thread_mod}"
+    );
+    assert!(
+        !thread_mod.contains("../components/mail-thread-page.client.mjs")
+            && !thread_mod.contains("../components/email-message.client.mjs"),
+        "thread route must inline single-owner components directly:\n{thread_mod}"
+    );
+    let mtp_pos = thread_mod
+        .find("_r1(\"mail-thread-page\"")
+        .expect("inlined mail-thread-page");
+    let em_pos = thread_mod
+        .find("_r1(\"email-message\"")
+        .expect("inlined email-message");
+    assert!(
+        mtp_pos < em_pos,
+        "parent mail-thread-page must register before alphabetically earlier child email-message:\n{thread_mod}"
+    );
+
+    // 3. Parent mail-view route module is the sole owner of mail-view + o-ribbon and inlines both.
+    let mail_path = out
+        .route_modules
+        .get("/")
+        .expect("mail layout route module");
+    let mail_mod = out.file(mail_path).expect("mail layout module");
+    assert!(
+        mail_mod.contains("_r1(\"mail-view\"") && mail_mod.contains("_r1(\"o-ribbon\""),
+        "parent layout route must inline mail-view + o-ribbon:\n{mail_mod}"
+    );
+    assert!(
+        !mail_mod.contains("../components/mail-view.client.mjs"),
+        "parent layout route must not import standalone mail-view module:\n{mail_mod}"
+    );
+
+    // 4. Lazy region inlines single-owner o-ribbon-view directly (zero secondary component chunk).
+    let lazy_mod = out
+        .file("aot/lazy/o-ribbon-lazy-0.client.mjs")
+        .expect("o-ribbon lazy module");
+    assert!(
+        lazy_mod.contains("_r1(\"o-ribbon-view\"")
+            && !lazy_mod.contains("../components/o-ribbon-view.client.mjs"),
+        "lazy region must inline single-owner o-ribbon-view directly:\n{lazy_mod}"
+    );
+
+    // 5. routes.client.mjs matches ancestor + leaf loaders in parent-first order and batches via _rb.
+    let routes_idx = out.file("aot/routes.client.mjs").expect("routes index");
+    assert!(
+        routes_idx.contains("_rb("),
+        "routes.client.mjs must batch route registration via _rb:\n{routes_idx}"
     );
 }

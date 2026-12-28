@@ -365,6 +365,123 @@ describe('WebUIRouter', () => {
         router.destroy();
       }
     });
+
+    test('starts aotRoutes in parallel with fetchPartial during soft navigation', async () => {
+      const order: string[] = [];
+      const router = new WebUIRouter();
+      let resolveFetch!: (value: unknown) => void;
+      const fetchGate = new Promise((resolve) => { resolveFetch = resolve; });
+      try {
+        Reflect.set(router, 'started', true);
+        Reflect.set(router, 'isInitialNavigation', false);
+        Reflect.set(router, 'ssrPreloadsCleared', true);
+        Reflect.set(router, 'navGeneration', 1);
+        Reflect.set(router, 'activeChain', []);
+        Reflect.set(router, 'config', {
+          aotRoutes: async (path: string) => {
+            order.push(`aot-start:${path}`);
+            return true;
+          },
+        });
+        (router as any).fetchPartial = async (path: string) => {
+          order.push(`fetch-start:${path}`);
+          await fetchGate;
+          order.push(`fetch-end:${path}`);
+          return {
+            path,
+            chain: [{ path, component: 'aot-sent' }],
+            state: {},
+          };
+        };
+        (router as any).commitWithData = async () => {
+          order.push('commit');
+          return true;
+        };
+
+        const navPromise = (router as any).handleNavigation({ requestPath: '/mail/sentitems' });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.ok(
+          order.includes('aot-start:/mail/sentitems'),
+          `aotRoutes must start before fetchPartial settles (got: ${JSON.stringify(order)})`,
+        );
+        resolveFetch(undefined);
+        await navPromise;
+        assert.equal(order.at(-1), 'commit');
+      } finally {
+        router.destroy();
+      }
+    });
+
+    test('preloads server-probed active ::lazy: regions from partial componentStyles before commit', async () => {
+      // Server-probed active <if lazy> closures (e.g. layout-view::lazy:@0) must preload
+      // before commitNavigation mounts the route so Frame 0 includes the lazy subtree.
+      const order: string[] = [];
+      const router = new WebUIRouter();
+      const prevCe = (globalThis as { customElements?: unknown }).customElements;
+      const prevWebui = window.__webui;
+      Object.defineProperty(globalThis, 'customElements', {
+        configurable: true,
+        value: {
+          get: (tag: string) => (tag === 'search-page' ? class {} : undefined),
+        },
+      });
+      window.__webui = {
+        _lp: async (id: string) => {
+          order.push(`lazy-start:${id}`);
+          await Promise.resolve();
+          order.push(`lazy-done:${id}`);
+        },
+      } as unknown as typeof window.__webui;
+      try {
+        Reflect.set(router, 'started', true);
+        Reflect.set(router, 'isInitialNavigation', false);
+        Reflect.set(router, 'navGeneration', 1);
+        Reflect.set(router, 'activeChain', []);
+        Reflect.set(router, 'config', {
+          aotRoutes: async () => {
+            order.push('aot-route');
+            return true;
+          },
+        });
+        (router as any).mountComponent = () => {
+          order.push('mount');
+        };
+        const committed = await (router as any).commitWithData(
+          {
+            path: '/search?q=meeting',
+            chain: [{ path: '/search', component: 'search-page' }],
+            state: {},
+            componentStyles: {
+              version: 1,
+              strategy: 'link',
+              resources: {},
+              closures: {
+                'layout-view': ['layout-view'],
+                'layout-view::lazy:@0': ['search-toolbar'],
+                'item-list::lazy:@2': ['item-list'],
+              },
+            },
+          },
+          '/search?q=meeting',
+          { q: 'meeting' },
+          1,
+          0,
+        );
+        assert.equal(committed, true);
+        assert.ok(
+          order.includes('lazy-done:layout-view::lazy:@0') && order.includes('lazy-done:item-list::lazy:@2'),
+          `expected active ::lazy: regions to preload (got: ${JSON.stringify(order)})`,
+        );
+        assert.ok(
+          order.indexOf('lazy-done:layout-view::lazy:@0') < order.indexOf('mount'),
+          `lazy region must finish before mount (got: ${JSON.stringify(order)})`,
+        );
+      } finally {
+        Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+        window.__webui = prevWebui;
+        router.destroy();
+      }
+    });
   });
 
   describe('boundary UI lifecycle', () => {

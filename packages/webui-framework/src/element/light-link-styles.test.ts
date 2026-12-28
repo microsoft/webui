@@ -5,6 +5,7 @@ import { strict as assert } from 'node:assert';
 import { describe, test } from 'node:test';
 import {
   installLightLinkStylesRuntime,
+  prepareLightComponentLinks,
   preloadLightLinkStyles,
 } from './light-link-styles.js';
 import {
@@ -466,5 +467,52 @@ describe('Light-DOM link STYLE_WORK guard and CSP nonce', () => {
     } finally {
       componentStyleRuntime?.og?.(undefined);
     }
+  });
+
+  test('prepareLightComponentLinks skips standalone member hrefs already covered by an installed bundled chunk in <head>', async () => {
+    const { doc, head, view } = createLightDoc();
+    const chunkLink = new MockLink();
+    chunkLink.rel = 'stylesheet';
+    chunkLink.href = '/_chunk-shell-frame0.abc12345.webui.css';
+    chunkLink.setAttribute('data-webui-resource', '_chunk-shell-frame0');
+    chunkLink.setAttribute('data-webui-strategy', 'link');
+    chunkLink.sheet = {} as CSSStyleSheet;
+    head.appendChild(chunkLink);
+
+    registerComponentStyles({
+      version: 1,
+      strategy: 'link',
+      resources: {
+        '_chunk-shell-frame0': {
+          kind: 'link',
+          href: '/_chunk-shell-frame0.abc12345.webui.css',
+          members: ['o-button', 'o-divider', 'o-menu-item'],
+        },
+      },
+      closures: { 'mail-app': ['_chunk-shell-frame0'] },
+    }, doc);
+
+    await withDocument(doc, view, async () => {
+      const pending = prepareLightComponentLinks({
+        version: 1,
+        strategy: 'link',
+        resources: {
+          'o-divider': { kind: 'link', href: '/o-divider.11111111.webui.css' },
+          'o-menu-item': { kind: 'link', href: '/o-menu-item.22222222.webui.css' },
+          'fresh-widget': { kind: 'link', href: '/fresh-widget.33333333.webui.css' },
+        },
+        closures: {
+          'o-ribbon::lazy:@5': ['o-divider', 'o-menu-item', 'fresh-widget'],
+        },
+      });
+      const preloads = head.children.filter((l) => l.rel === 'preload');
+      assert.deepEqual(
+        preloads.map((l) => l.href),
+        ['https://app.example/fresh-widget.33333333.webui.css'],
+        'chunk members already installed in <head> must never trigger redundant standalone CSS preloads',
+      );
+      preloads.forEach((l) => l.fire('load'));
+      await pending;
+    });
   });
 });

@@ -549,6 +549,13 @@ export class WebUIRouter {
         navCache?.gc();
 
         let partialData: StreamingPartialResponse | null = null;
+        const aotRouteTask: Promise<{ ok: true } | { ok: false; err: unknown }> | undefined =
+          this.config.aotRoutes
+            ? Promise.resolve(this.config.aotRoutes(requestPath)).then(
+                () => ({ ok: true as const }),
+                (err: unknown) => ({ ok: false as const, err }),
+              )
+            : undefined;
         const cached = navCache?.lookup(requestPath) ?? null;
         if (cached) {
           partialData = cached;
@@ -643,6 +650,7 @@ export class WebUIRouter {
             thisGen,
             boundaryGen,
             signal,
+            aotRouteTask,
           );
         } catch (error) {
           this.invalidateBoundaryState(boundaryGen);
@@ -1005,6 +1013,7 @@ export class WebUIRouter {
     navigationGeneration: number,
     boundaryGeneration: number,
     signal?: AbortSignal,
+    aotRouteTask?: Promise<{ ok: true } | { ok: false; err: unknown }>,
   ): Promise<boolean> {
     const topState = partialData.state ?? null;
     const newChain: RouteChainEntry[] = (partialData.chain ?? []).map(e => ({
@@ -1034,7 +1043,11 @@ export class WebUIRouter {
     const tasks: Promise<unknown>[] = newChain
       .filter(entry => entry.component)
       .map(entry => ensureComponentLoaded(entry.component, this.loaders, this.loaderPromises));
-    if (this.config.aotRoutes) tasks.push(this.config.aotRoutes(requestPath));
+    if (aotRouteTask) {
+      tasks.push(aotRouteTask.then((res) => { if (!res.ok) throw res.err; }));
+    } else if (this.config.aotRoutes) {
+      tasks.push(this.config.aotRoutes(requestPath));
+    }
     const preload = Promise.all(tasks);
     const links = this.routeLinks;
     const required = links?.required(newChain, true, this.activeChain);
@@ -1053,8 +1066,16 @@ export class WebUIRouter {
 
     // Resolve static loader() methods on component constructors (pre-commit).
     // Loader results replace server state for those components.
+    const lp = typeof window < 'u'
+      ? (window.__webui as { _lp?: (id: string) => Promise<unknown> } | undefined)?._lp
+      : undefined;
+    const closures = lp && partialData.componentStyles?.closures;
+    const lazyReady = lp && closures
+      ? Promise.all(Object.keys(closures).filter(k => k.includes('::lazy:')).map(k => lp(k).catch(() => {})))
+      : undefined;
     const loaderStates = await resolveLoaders(newChain, query, signal);
     if (styleReady) await styleReady;
+    if (lazyReady) await lazyReady;
     if (signal?.aborted || navigationGeneration !== this.navGeneration) {
       return false;
     }

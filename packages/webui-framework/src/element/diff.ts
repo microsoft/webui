@@ -583,6 +583,31 @@ export function _hc(
   owner.cd[idx] = anchor;
 }
 
+/** Batch conditional SSR hydration helper for blocks with >= 3 conditionals. */
+export function _hcs(
+  host: AotHost,
+  owner: AotView,
+  condMarkers: readonly (Comment | null)[] | null,
+  elements: readonly (Node | undefined)[],
+  ssrRoot: Node,
+  scope: AotScope | undefined,
+  rangeStart: Node | undefined,
+  rangeEnd: Node | null,
+  stale: Node[],
+  entries: readonly (AotBlockSpec | string | number)[],
+): void {
+  for (let i = 0, idx = 0; i < entries.length; i += 3, idx++) {
+    _hc(
+      host, owner, idx,
+      entries[i] as AotBlockSpec | string,
+      condMarkers, elements, ssrRoot, scope, rangeStart, rangeEnd,
+      entries[i + 1] as number,
+      entries[i + 2] as number,
+      stale,
+    );
+  }
+}
+
 const condQueue: unknown[] = [];
 let condBase = 0;
 let condCursor = 0;

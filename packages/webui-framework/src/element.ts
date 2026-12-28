@@ -42,6 +42,7 @@ import {
   type LazyHydrationMode,
 } from './lazy-hydration-contract.js';
 import {
+  beginHydrationBatch,
   hydrationEnd,
   hydrationStart,
   installHydrationLifecycle,
@@ -142,50 +143,92 @@ const HYDRATION_NOTIFIED = 2;
 const AUTHORED_LIVE = 1;
 const AUTHORED_FLUSHING = 2;
 
-let lazyUpgradeDefer = 0;
-let deferredRegistrations: Map<string, AotComponentSpec> | undefined;
-if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) {
-  setAotUpgradeDeferHook((delta) => {
-    lazyUpgradeDefer += delta;
-    if (lazyUpgradeDefer <= 0) {
-      lazyUpgradeDefer = 0;
-      const queued = deferredRegistrations;
-      deferredRegistrations = undefined;
-      if (queued?.size && aotRuntimeReady) {
-        runHydrationBatch(() => {
-          for (const [tag, spec] of queued) {
-            completeDefinition(tag, spec);
-            flushWaitingHosts(tag, spec);
-          }
-        });
-        for (const [tag, spec] of queued) staticHostHook?.(tag, spec);
-      }
-    }
-  });
+interface RuntimeGlobalBag {
+  state?: Record<string, unknown>;
+  chain?: unknown;
+  templateHostExclusions?: Set<string>;
+  _sl?: number;
+  _rb?: () => void;
+  _sc?: () => void;
+  _ic?: number;
+  __th?: number;
+  __si?: number;
+  __sr?: () => void;
+  __sh?: () => void;
 }
+
+const wbag = (create?: 1): RuntimeGlobalBag | undefined =>
+  typeof window < 'u' ? ((create ? (window.__webui ??= {}) : window.__webui) as RuntimeGlobalBag | undefined) : undefined;
+
+const addLease = (): RuntimeGlobalBag | undefined => {
+  const b = wbag(1);
+  if (b) b._sl = (b._sl || 0) + 1;
+  return b;
+};
+
+function dropStateLease(bag?: RuntimeGlobalBag, clearSc?: boolean): boolean {
+  if (!bag?._sl || --bag._sl) return false;
+  delete bag._sl;
+  if (clearSc) delete bag._sc;
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
+    for (const set of [...waitingSpecHosts.values()]) {
+      for (const h of set) if (h.$deferredSSR) { untrackWaitingHost(h); if (h.isConnected) resumeStreamingRoot?.(h); }
+    }
+  }
+  bag._rb?.();
+  return true;
+}
+
+function finishSpec(tag: string, spec: AotComponentSpec): void {
+  completeDefinition(tag, spec);
+  flushWaitingHosts(tag, spec);
+}
+
+let upgradeDefer = 0;
+let deferLease = 0;
+let deferredRegistrations: Map<string, AotComponentSpec> | undefined;
+function adjustUpgradeDefer(delta: number): void {
+  if ((upgradeDefer += delta) > 0) {
+    if (!deferLease) {
+      beginHydrationBatch();
+      addLease();
+      deferLease = 1;
+    }
+    return;
+  }
+  upgradeDefer = 0;
+  const queued = deferredRegistrations;
+  deferredRegistrations = undefined;
+  const lease = deferLease;
+  deferLease = 0;
+  try {
+    if (queued?.size && aotRuntimeReady) {
+      for (const [tag, spec] of queued) finishSpec(tag, spec);
+      for (const [tag, spec] of queued) staticHostHook?.(tag, spec);
+    }
+  } finally {
+    if (lease) {
+      dropStateLease(wbag());
+      hydrationEnd();
+    }
+  }
+}
+setAotUpgradeDeferHook(adjustUpgradeDefer);
 
 setKnownTagChecker((tag) => {
   if (pendingDefinitions.has(tag)) return true;
   const spec = aotRegistry.get(tag);
-  return !!spec && (!spec.th || !!(typeof window < 'u' && (window.__webui as { __th?: number } | undefined)?.__th));
+  return !!spec && (!spec.th || !!wbag()?.__th);
 });
 connectAotRegistry(
   (tag, spec) => {
     if (!aotRuntimeReady) return;
     if (spec.hl) componentStyleRuntime?.pt?.(styleMetaShim(spec));
-    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) && lazyUpgradeDefer > 0) {
-      (deferredRegistrations ??= new Map()).set(tag, spec);
-      return;
-    }
-    runHydrationBatch(() => {
-      completeDefinition(tag, spec);
-      flushWaitingHosts(tag, spec);
-    });
+    if (upgradeDefer > 0) { (deferredRegistrations ??= new Map()).set(tag, spec); return; }
+    runHydrationBatch(() => finishSpec(tag, spec));
     staticHostHook?.(tag, spec);
   },
-  (styles, deferLinks) => {
-    registerStyles(styles, deferLinks);
-  },
+  registerStyles,
 );
 
 export { aotRegistry, registerAotTemplates };
@@ -217,7 +260,7 @@ function loadBootstrapData(): void {
   const data = text ? (JSON.parse(text) as NonNullable<Window['__webui']>) : undefined;
   let incomingStyles: ComponentStyles | undefined;
   if (data) {
-    const prev = window.__webui;
+    const prev = wbag() as NonNullable<Window['__webui']> | undefined;
     if (typeof data.buildId === 'string' && prev?.buildId && !sameBuildId(prev.buildId, data.buildId)) {
       buildMismatch();
     }
@@ -262,11 +305,10 @@ function registerStyles(styles: unknown, deferLinks?: boolean): void {
   if (styleCatalogBridge) {
     const prepared = styleCatalogBridge[3](styles as ComponentStyles);
     if (prepared) {
-      const initialRoute = typeof window < 'u' && !!(window.__webui as { _sl?: number } | undefined)?._sl;
       if (deferLinks && typeof document < 'u' && document.readyState !== 'complete') {
         const run = (): void => { componentStyleRuntime?.ps?.(prepared); };
         if (typeof window < 'u') window.addEventListener('load', run, { once: true });
-      } else if (!initialRoute) {
+      } else if (!wbag()?._sl) {
         componentStyleRuntime?.ps?.(prepared);
       }
     }
@@ -281,9 +323,8 @@ export function getSSRState<T = unknown>(key: string): T | undefined;
 export function getSSRState(key?: string): unknown {
   if (typeof window > 'u') return undefined;
   loadBootstrapData();
-  const state = window.__webui?.state;
-  if (!state) return undefined;
-  return key === undefined ? state : Object.hasOwn(state, key) ? state[key] : undefined;
+  const state = wbag()?.state;
+  return !state ? undefined : key === undefined ? state : Object.hasOwn(state, key) ? state[key] : undefined;
 }
 
 /**
@@ -301,40 +342,24 @@ export function retainSSRState(
   if (typeof window > 'u') return noopRelease;
   loadBootstrapData();
   const loading = typeof document < 'u' && document.readyState === 'loading' && !webuiDataParsed;
-  const bag = (loading ? (window.__webui ??= {}) : window.__webui) as ({
-    state?: Record<string, unknown>;
-    chain?: unknown;
-    templateHostExclusions?: Set<string>;
-    _sl?: number;
-    _rb?: () => void;
-    _sc?: () => void;
-    _ic?: number;
-  } | undefined);
+  const bag = wbag(loading ? 1 : undefined);
   if (!bag || (bag.state === undefined && !loading)) return noopRelease;
   const leases = activeLeases ??= new Set();
-  bag._sl = (bag._sl ?? 0) + 1;
+  addLease();
   bag._sc ??= () => leases.forEach((fn) => fn());
   const release = (timedOut?: unknown): void => {
     if (!leases.delete(release)) return;
     clearTimeout(timer);
-    if (bag._sl && !--bag._sl) {
-      delete bag._sl;
-      delete bag._sc;
-      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
-        for (const set of [...waitingSpecHosts.values()]) {
-          for (const h of set) if (h.$deferredSSR) { untrackWaitingHost(h); if (h.isConnected) resumeStreamingRoot?.(h); }
-        }
-      }
-      if (bag._rb) bag._rb();
-      else if (
-        timedOut === noopRelease
-        && !aotRuntimeReady
-        && bag.chain === undefined
-        && !bag.templateHostExclusions
-        && !bag._ic
-      ) {
-        delete bag.state;
-      }
+    if (
+      dropStateLease(bag, true)
+      && !bag._rb
+      && timedOut === noopRelease
+      && !aotRuntimeReady
+      && bag.chain === undefined
+      && !bag.templateHostExclusions
+      && !bag._ic
+    ) {
+      delete bag.state;
     }
   };
   leases.add(release);
@@ -349,15 +374,7 @@ export function retainSSRState(
 }
 
 export function releaseSSRBootstrapState(): void {
-  if (typeof window > 'u') return;
-  const bag = window.__webui as ({
-    state?: Record<string, unknown>;
-    chain?: unknown;
-    templateHostExclusions?: Set<string>;
-    _sl?: number;
-    _rb?: () => void;
-    _sc?: () => void;
-  } | undefined);
+  const bag = wbag();
   if (!bag || bag.chain !== undefined) return;
   if (bag._sl || bag.templateHostExclusions) {
     bag._rb ||= releaseSSRBootstrapState;
@@ -848,14 +865,10 @@ export class AotElement extends HTMLElement implements AotHost {
 
   static define(tagName: string): void {
     const ctor = this as CustomElementConstructor;
-    const deferring = (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128)) && lazyUpgradeDefer > 0;
-    const spec = aotRuntimeReady && !deferring ? aotRegistry.get(tagName) : undefined;
-    if (!spec) {
+    const spec = aotRuntimeReady ? aotRegistry.get(tagName) : undefined;
+    if (!spec || upgradeDefer > 0) {
       pendingDefinitions.set(tagName, ctor);
-      if (deferring) {
-        const existing = aotRegistry.get(tagName);
-        if (existing) (deferredRegistrations ??= new Map()).set(tagName, existing);
-      }
+      if (spec) (deferredRegistrations ??= new Map()).set(tagName, spec);
       return;
     }
     defineAotConstructor(ctor, tagName, spec);
@@ -1857,13 +1870,31 @@ export interface RuntimeOptions {
  * (without parsing JSON `TemplateMeta`), and activates all deferred component
  * definitions in one hydration batch.
  */
-function activateAotRuntime(staticHosts?: () => void): void {
+let routeWait = 0;
+
+function activateAotRuntime(): void {
+  if (aotRuntimeReady || routeWait) return;
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+    && isStreamingHydrationMode()
+    && typeof document < 'u'
+    && document.readyState === 'loading'
+    && !wbag()?.__si
+  ) {
+    const bag = wbag(1)!;
+    if (!bag.__sr) {
+      const resume = (): void => { if (bag.__sr === resume) { delete bag.__sr; activateAotRuntime(); } };
+      bag.__sr = resume;
+      document.addEventListener('DOMContentLoaded', resume, { once: true });
+    }
+    return;
+  }
   loadBootstrapData();
-  installHydrationLifecycle();
   if (typeof window < 'u' && window.addEventListener) {
     window.addEventListener(HYDRATION_COMPLETE_EVENT, releaseSSRBootstrapState, { once: true });
   }
-  if (aotRuntimeReady) return;
+  const staticHosts = pendingStaticHosts;
+  pendingStaticHosts = undefined;
 
   // Validate compiled stylesheet requirements (including per-resource strategy bits)
   // before activating any definitions so a missing/mismatched `{ styles }` installer
@@ -1891,9 +1922,10 @@ function activateAotRuntime(staticHosts?: () => void): void {
   let deferredStaticBoot: Record<string, unknown> | undefined;
   if (staticHosts) {
     noteStaticHosts();
-    if (typeof window < 'u') {
-      ((window.__webui ??= {}) as { __th?: number }).__th = 1;
-      deferredStaticBoot = window.__webui?.state;
+    const b = wbag(1);
+    if (b) {
+      b.__th = 1;
+      deferredStaticBoot = b.state;
     }
     bindAotStaticHostBridge({
       Base: AotElement,
@@ -1933,7 +1965,7 @@ function activateAotRuntime(staticHosts?: () => void): void {
         if (spec) flushWaitingHosts(tag, spec);
       }
       if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
-        (window.__webui as { __sh?: () => void } | undefined)?.__sh?.();
+        wbag()?.__sh?.();
       }
       return true;
     });
@@ -1954,55 +1986,27 @@ function activateAotRuntime(staticHosts?: () => void): void {
   }
 }
 
-export function startRuntime(options?: RuntimeOptions): void {
-  options?.trustedTypes?.();
-  const s = options?.styles;
-  if (s) for (const f of typeof s === 'function' ? [s] : s) f();
-  options?.renderCompletion?.();
-  const c = options?.client;
-  if (c) for (const f of typeof c === 'function' ? [c] : c) f();
-  if (options?.aotRoutes && typeof window < 'u') {
-    const bag = (window.__webui ??= {}) as { _sl?: number; _rb?: () => void };
-    bag._sl = (bag._sl || 0) + 1;
+function invokeCallbacks(cb?: (() => void) | readonly (() => void)[]): void {
+  if (cb) for (const f of typeof cb === 'function' ? [cb] : cb) f();
+}
+
+export function startRuntime(o?: RuntimeOptions): void {
+  o?.trustedTypes?.();
+  invokeCallbacks(o?.styles);
+  o?.renderCompletion?.();
+  if (o?.staticHosts) pendingStaticHosts = o.staticHosts;
+  installHydrationLifecycle(flush);
+  const bag = o?.aotRoutes && addLease();
+  if (bag) {
+    routeWait++;
     hydrationStart();
-    void Promise.resolve(options.aotRoutes(location.pathname)).finally(() => {
-      if (bag._sl && !--bag._sl) {
-        delete bag._sl;
-        if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
-          for (const set of [...waitingSpecHosts.values()]) {
-            for (const h of set) if (h.$deferredSSR) { untrackWaitingHost(h); if (h.isConnected) resumeStreamingRoot?.(h); }
-          }
-        }
-        bag._rb?.();
-      }
+    void Promise.resolve(o.aotRoutes!(location.pathname)).finally(() => {
+      if (routeWait) routeWait--;
+      activateAotRuntime();
+      dropStateLease(bag);
       hydrationEnd();
     });
   }
-  if (options?.staticHosts) pendingStaticHosts = options.staticHosts;
-  if (aotRuntimeReady) return;
-  if (
-    (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
-    && isStreamingHydrationMode()
-    && typeof document < 'u'
-    && document.readyState === 'loading'
-    && typeof window < 'u'
-    && !(window.__webui as { __si?: number } | undefined)?.__si
-  ) {
-    const bag = (window.__webui ??= {}) as { __sr?: () => void };
-    if (!bag.__sr) {
-      const resume = (): void => {
-        if (bag.__sr !== resume) return;
-        delete bag.__sr;
-        const sh = pendingStaticHosts;
-        pendingStaticHosts = undefined;
-        activateAotRuntime(sh);
-      };
-      bag.__sr = resume;
-      document.addEventListener('DOMContentLoaded', resume, { once: true });
-    }
-    return;
-  }
-  const sh = pendingStaticHosts;
-  pendingStaticHosts = undefined;
-  activateAotRuntime(sh);
+  invokeCallbacks(o?.client);
+  activateAotRuntime();
 }

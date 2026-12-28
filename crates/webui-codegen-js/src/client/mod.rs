@@ -92,6 +92,9 @@ pub struct JsClientOutput {
     /// Relative path of the dynamic route-loader module (`"aot/routes.client.mjs"`)
     /// when the protocol declares `<route>` targets.
     pub routes_entry: Option<String>,
+    /// Map from normalized declared route pattern (e.g. `"/"`, `"/mail/:folderId"`)
+    /// to its emitted deduplicated `aot/routes/<slug>.client.mjs` relative path.
+    pub route_modules: BTreeMap<String, String>,
     /// All emitted `.client.mjs` and `.client.d.mts` files in deterministic sorted order.
     pub files: Vec<JsClientFile>,
 }
@@ -142,7 +145,9 @@ pub fn emit_client(
         options.entry.as_str()
     };
 
-    let (style_units, comp_style_plans) = styles::build_split_style_plans(protocol, &components);
+    let (mut style_units, comp_style_plans) =
+        styles::build_split_style_plans(protocol, &components);
+    styles::mark_standalone_style_units(&mut style_units, &comp_style_plans);
     let component_stems = build_component_stems(&components);
     let mut files: Vec<JsClientFile> =
         Vec::with_capacity(2 + style_units.len() + components.len() * 2 + 4);
@@ -150,34 +155,74 @@ pub fn emit_client(
     styles::emit_shared_and_style_files(protocol, &style_units, &mut files);
     let known_set: BTreeSet<&str> = components.keys().copied().collect();
     let module_graph = graph::plan_client_module_graph(protocol, entry_name, &known_set)?;
-    let lazy_ctx = lazy::LazyEmitCtx {
+
+    // Parse all component metas once so we can detect trivial empty static-host placeholders
+    // (`th: 1, nb: 1, h: ""`, zero styles/lazy/bindings) before emitting route/lazy/component files.
+    let mut parsed_metas: HashMap<&str, parse_meta::ComponentMeta> =
+        HashMap::with_capacity(components.len());
+    for &tag in components.keys() {
+        let json = template_jsons.get(tag).map_or("", String::as_str);
+        parsed_metas.insert(tag, parse_meta::parse_component_meta(tag, json)?);
+    }
+
+    let reachable_tags = collect_reachable_tags(&module_graph);
+    let lazy_owners: HashSet<&str> = protocol
+        .client_fragments
+        .values()
+        .map(|f| f.owner.as_str())
+        .collect();
+    let trivial_empty_hosts = collect_trivial_empty_hosts(
+        &components,
+        &parsed_metas,
+        &comp_style_plans,
+        &reachable_tags,
+        &lazy_owners,
+    );
+
+    let lazy_plan_ctx = lazy::LazyPlanCtx {
         known_components: &known_set,
-        component_stems: &component_stems,
+        trivial_empty_hosts: &trivial_empty_hosts,
         style_units: &style_units,
         comp_style_plans: &comp_style_plans,
         lazy_scripts: &options.lazy_scripts,
         template_jsons,
-        runtime_spec,
     };
-    let lazy_out = lazy::emit_lazy_files(protocol, &lazy_ctx, &mut files)?;
+    let lazy_plan = lazy::plan_lazy_files(protocol, &lazy_plan_ctx)?;
+    let route_plan = routes::plan_route_loaders(&module_graph, &trivial_empty_hosts);
+    let inline_owners = compute_single_owner_inlining(
+        &module_graph.entry_components,
+        &route_plan,
+        &lazy_plan,
+        &trivial_empty_hosts,
+    );
 
     let comp_ctx = ComponentEmitCtx {
+        components: &components,
         style_units: &style_units,
         comp_style_plans: &comp_style_plans,
         component_stems: &component_stems,
-        owner_exported_blocks: &lazy_out.owner_exported_blocks,
-        owner_lazy: &lazy_out.owner_lazy,
-        template_jsons,
+        trivial_empty_hosts: &trivial_empty_hosts,
+        parsed_metas: &parsed_metas,
+        owner_exported_blocks: &lazy_plan.owner_exported_blocks,
+        owner_lazy: &lazy_plan.owner_lazy,
         runtime_spec,
     };
     emit_component_files(&components, &comp_ctx, &mut files)?;
+    lazy::emit_lazy_files(
+        &lazy_plan,
+        &comp_ctx,
+        &inline_owners,
+        &options.lazy_scripts,
+        &mut files,
+    )?;
 
     emit_entry_file(
         &module_graph.entry_components,
-        &component_stems,
-        lazy_out.has_orphan_lazy,
+        &comp_ctx,
+        &inline_owners,
+        lazy_plan.has_orphan_lazy,
         &mut files,
-    );
+    )?;
     emit_component_asset_styles_file(
         protocol,
         &style_units,
@@ -185,12 +230,19 @@ pub fn emit_client(
         &module_graph.entry_components,
         &mut files,
     );
-    let routes_entry = routes::emit_route_files(&module_graph, &component_stems, &mut files);
+    let route_out = routes::emit_route_files(
+        &route_plan,
+        &module_graph,
+        &comp_ctx,
+        &inline_owners,
+        &mut files,
+    )?;
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(JsClientOutput {
         entry: AOT_ENTRY_MODULE_PATH.to_owned(),
-        routes_entry,
+        routes_entry: route_out.routes_entry,
+        route_modules: route_out.route_modules,
         files,
     })
 }
@@ -236,14 +288,216 @@ fn build_component_stems<'a>(
     stems
 }
 
-struct ComponentEmitCtx<'a> {
-    style_units: &'a BTreeMap<String, StyleUnitInfo>,
-    comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
-    component_stems: &'a HashMap<&'a str, String>,
-    owner_exported_blocks: &'a HashMap<String, BTreeSet<usize>>,
-    owner_lazy: &'a HashMap<String, Vec<lazy::OwnerLazyEntry>>,
-    template_jsons: &'a HashMap<String, String>,
-    runtime_spec: &'a str,
+fn collect_reachable_tags(module_graph: &graph::ClientModuleGraph) -> HashSet<&str> {
+    let mut out = HashSet::new();
+    for tag in &module_graph.entry_components {
+        out.insert(tag.as_str());
+    }
+    for route in &module_graph.routes {
+        for tag in &route.components {
+            out.insert(tag.as_str());
+        }
+    }
+    out
+}
+
+fn collect_trivial_empty_hosts<'a>(
+    components: &BTreeMap<&'a str, &ComponentData>,
+    parsed_metas: &HashMap<&'a str, parse_meta::ComponentMeta>,
+    comp_style_plans: &BTreeMap<String, ComponentStylePlan>,
+    reachable_tags: &HashSet<&str>,
+    lazy_owners: &HashSet<&str>,
+) -> BTreeSet<&'a str> {
+    let mut out = BTreeSet::new();
+    for (&tag, &data) in components {
+        if !reachable_tags.contains(tag) || lazy_owners.contains(tag) {
+            continue;
+        }
+        let has_styles = comp_style_plans
+            .get(tag)
+            .is_some_and(|p| !p.unit_ids.is_empty());
+        if has_styles {
+            continue;
+        }
+        let Some(meta) = parsed_metas.get(tag) else {
+            continue;
+        };
+        let is_empty_th = meta.static_host
+            && !data.ssr_only_html
+            && meta.root.html.is_empty()
+            && meta.blocks.is_empty()
+            && !meta.root.has_inner_bindings()
+            && meta.root_events.is_empty()
+            && matches!(meta.descendant_state, parse_meta::DescendantState::None)
+            && matches!(meta.shadow, parse_meta::ShadowDomConfig::None)
+            && meta.work_policy.is_none()
+            && meta.template_roots.is_empty()
+            && meta.template_attrs.is_none()
+            && meta.root.deps.is_empty();
+        if is_empty_th {
+            out.insert(tag);
+        }
+    }
+    out
+}
+
+/// Sole owning module for a single-owner component eligible for direct inlining.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InlineOwner {
+    Entry,
+    Route(usize),
+    Lazy(String),
+}
+
+fn compute_single_owner_inlining<'a>(
+    entry_components: &'a [String],
+    route_plan: &'a routes::RouteLoadersPlan,
+    lazy_plan: &'a lazy::LazyPlan,
+    trivial_empty_hosts: &BTreeSet<&str>,
+) -> HashMap<&'a str, InlineOwner> {
+    let mut owners: HashMap<&'a str, Option<InlineOwner>> = HashMap::new();
+    let mut record = |tag: &'a str, owner: InlineOwner| {
+        if trivial_empty_hosts.contains(tag) || lazy_plan.owner_exported_blocks.contains_key(tag) {
+            return;
+        }
+        match owners.get_mut(tag) {
+            None => {
+                owners.insert(tag, Some(owner));
+            }
+            Some(slot) => {
+                if slot.as_ref() != Some(&owner) {
+                    *slot = None;
+                }
+            }
+        }
+    };
+    for tag in entry_components {
+        record(tag.as_str(), InlineOwner::Entry);
+    }
+    for (li, umod) in route_plan.unique_modules.iter().enumerate() {
+        for tag in &umod.components {
+            record(tag.as_str(), InlineOwner::Route(li));
+        }
+    }
+    for region in &lazy_plan.regions {
+        for tag in &region.comp_deps {
+            record(tag.as_str(), InlineOwner::Lazy(region.region_id.clone()));
+        }
+    }
+    owners
+        .into_iter()
+        .filter_map(|(tag, opt)| opt.map(|o| (tag, o)))
+        .collect()
+}
+
+pub(crate) struct ComponentEmitCtx<'a> {
+    pub(crate) components: &'a BTreeMap<&'a str, &'a ComponentData>,
+    pub(crate) style_units: &'a BTreeMap<String, StyleUnitInfo>,
+    pub(crate) comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
+    pub(crate) component_stems: &'a HashMap<&'a str, String>,
+    pub(crate) trivial_empty_hosts: &'a BTreeSet<&'a str>,
+    pub(crate) parsed_metas: &'a HashMap<&'a str, parse_meta::ComponentMeta>,
+    pub(crate) owner_exported_blocks: &'a HashMap<String, BTreeSet<usize>>,
+    pub(crate) owner_lazy: &'a HashMap<String, Vec<lazy::OwnerLazyEntry>>,
+    pub(crate) runtime_spec: &'a str,
+}
+
+#[derive(Default)]
+pub(crate) struct MultiCompModuleState<'a> {
+    pub(crate) imports: RuntimeImports,
+    pub(crate) needs_build_id: bool,
+    pub(crate) needs_css_strategy: bool,
+    pub(crate) standalone_style_ids: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> MultiCompModuleState<'a> {
+    pub(crate) fn record_style_plan(
+        &mut self,
+        plan: Option<&'a ComponentStylePlan>,
+        units: &BTreeMap<String, StyleUnitInfo>,
+    ) {
+        let Some(plan) = plan else {
+            return;
+        };
+        if !plan.is_pure_link(units) {
+            self.needs_css_strategy = true;
+            for uid in &plan.unit_ids {
+                if units.get(uid.as_str()).is_some_and(|u| u.standalone) {
+                    let next = self.standalone_style_ids.len();
+                    self.standalone_style_ids
+                        .entry(uid.as_str())
+                        .or_insert(next);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct InlinedComponentOut {
+    pub(crate) body: String,
+    pub(crate) reg_stmt: String,
+}
+
+/// Compile one single-owner component directly into its sole owning module (`entry`,
+/// `routes/<slug>`, or `lazy/<slug>`) using distinct `_h{ci}_...`/`_c{ci}`/`_cs{ci}` symbols.
+pub(crate) fn compile_inlined_component<'a>(
+    tag: &str,
+    ci: usize,
+    in_subdir: bool,
+    ctx: &'a ComponentEmitCtx<'a>,
+    state: &mut MultiCompModuleState<'a>,
+) -> Result<InlinedComponentOut, CodegenError> {
+    let meta = ctx.parsed_metas.get(tag).ok_or_else(|| {
+        CodegenError::InvalidProtocol(format!("missing parsed meta for component <{tag}>"))
+    })?;
+    let ssr_only_html = ctx
+        .components
+        .get(tag)
+        .is_some_and(|data| data.ssr_only_html);
+    let empty_exports = BTreeSet::new();
+    state.imports.need("_r1");
+    state.needs_build_id = true;
+
+    let mut body = String::with_capacity(1024);
+    emit_block::emit_component_indexed(
+        &mut body,
+        &emit_block::ComponentEmitSpec {
+            ci,
+            meta,
+            ssr_only_html,
+            exported_blocks: &empty_exports,
+        },
+        &mut state.imports,
+    )?;
+
+    let style_plan = ctx
+        .comp_style_plans
+        .get(tag)
+        .filter(|p| !p.unit_ids.is_empty());
+    styles::register_style_runtime_imports(style_plan, ctx.style_units, &mut state.imports);
+    state.record_style_plan(style_plan, ctx.style_units);
+    let style_var = format!("const _cs{ci}");
+    styles::append_component_styles_binding(
+        &mut body,
+        (&style_var, tag),
+        style_plan,
+        ctx.style_units,
+        &state.standalone_style_ids,
+    );
+
+    let mut reg_stmt = String::with_capacity(96);
+    if let Some(entries) = ctx.owner_lazy.get(tag) {
+        lazy::emit_owner_lazy_statements(
+            &mut reg_stmt,
+            entries,
+            (ci, in_subdir),
+            &mut state.imports,
+        );
+    }
+    reg_stmt.push_str("_r1(");
+    push_js_string(&mut reg_stmt, tag);
+    let _ = write!(reg_stmt, ",_c{ci},_cs{ci},buildId);");
+    Ok(InlinedComponentOut { body, reg_stmt })
 }
 
 fn emit_component_files(
@@ -254,8 +508,12 @@ fn emit_component_files(
     let comp_decl = emit_component_declaration(ctx.runtime_spec);
     let empty_exports = BTreeSet::new();
     for (&tag, &data) in components {
-        let json = ctx.template_jsons.get(tag).map_or("", String::as_str);
-        let meta = parse_meta::parse_component_meta(tag, json)?;
+        if ctx.trivial_empty_hosts.contains(tag) {
+            continue;
+        }
+        let Some(meta) = ctx.parsed_metas.get(tag) else {
+            continue;
+        };
         let exported = ctx.owner_exported_blocks.get(tag).unwrap_or(&empty_exports);
         for &bi in exported {
             if bi >= meta.blocks.len() {
@@ -268,42 +526,30 @@ fn emit_component_files(
         let mut imports = RuntimeImports::default();
         imports.need("_r1");
         let mut body = String::with_capacity(1024);
-        emit_block::emit_component(&mut body, &meta, data.ssr_only_html, exported, &mut imports)?;
+        emit_block::emit_component(&mut body, meta, data.ssr_only_html, exported, &mut imports)?;
 
         let mut owner_lazy_js = String::new();
         if let Some(entries) = ctx.owner_lazy.get(tag) {
-            lazy::emit_owner_lazy_statements(&mut owner_lazy_js, entries, &mut imports);
+            lazy::emit_owner_lazy_statements(&mut owner_lazy_js, entries, (0, true), &mut imports);
         }
 
         let style_plan = ctx
             .comp_style_plans
             .get(tag)
             .filter(|p| !p.unit_ids.is_empty());
+        styles::register_style_runtime_imports(style_plan, ctx.style_units, &mut imports);
         let mut comp_js = String::with_capacity(body.len() + owner_lazy_js.len() + 384);
         comp_js.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n");
         comp_js
             .push_str("// Zero-eval, strict CSP & Trusted Types compliant static ES module.\n\n");
         imports.emit_import(&mut comp_js, ctx.runtime_spec);
-        if let Some(plan) = style_plan {
-            comp_js.push_str("import {buildId,cssStrategy} from \"../_shared.client.mjs\";\n");
-            for (si, unit_id) in plan.unit_ids.iter().enumerate() {
-                if let Some(unit) = ctx.style_units.get(unit_id.as_str()) {
-                    let _ = writeln!(
-                        comp_js,
-                        "import {{id as _si{si},resource as _sr{si}}} from \"../styles/{}.client.mjs\";",
-                        unit.file_stem
-                    );
-                }
-            }
-        } else {
-            comp_js.push_str("import {buildId} from \"../_shared.client.mjs\";\n");
-        }
+        styles::emit_style_module_imports(&mut comp_js, style_plan, ctx.style_units, true);
         comp_js.push_str(&body);
         comp_js.push_str("\nexport const tag=");
         push_js_string(&mut comp_js, tag);
         comp_js.push_str(";\nexport const template=_c0;\n");
 
-        styles::append_component_styles_export(&mut comp_js, tag, style_plan);
+        styles::append_component_styles_export(&mut comp_js, tag, style_plan, ctx.style_units);
 
         comp_js.push_str("let _done;\nexport function register(){if(_done)return;_done=1;");
         comp_js.push_str(&owner_lazy_js);
@@ -336,32 +582,84 @@ fn emit_component_files(
 
 fn emit_entry_file(
     entry_components: &[String],
-    component_stems: &HashMap<&str, String>,
+    ctx: &ComponentEmitCtx<'_>,
+    inline_owners: &HashMap<&str, InlineOwner>,
     has_lazy: bool,
     files: &mut Vec<JsClientFile>,
-) {
-    let mut entry_js = String::with_capacity(256 + entry_components.len() * 64);
+) -> Result<(), CodegenError> {
+    let trivial_empty_hosts = ctx.trivial_empty_hosts;
+    let component_stems = ctx.component_stems;
+    let runtime_spec = ctx.runtime_spec;
+    let active_entry: Vec<&str> = entry_components
+        .iter()
+        .map(String::as_str)
+        .filter(|tag| !trivial_empty_hosts.contains(tag))
+        .collect();
+
+    let mut mod_state = MultiCompModuleState {
+        needs_build_id: true,
+        ..MultiCompModuleState::default()
+    };
+    if !trivial_empty_hosts.is_empty() {
+        mod_state.imports.need("_re");
+    }
+
+    let mut imported: Vec<(usize, &str)> = Vec::new();
+    let mut inlined_bodies = String::new();
+    let mut reg_stmts = String::new();
+    let mut next_ci = 0usize;
+    for &tag in &active_entry {
+        let is_sole_owner = inline_owners
+            .get(tag)
+            .is_some_and(|o| matches!(o, InlineOwner::Entry));
+        if is_sole_owner {
+            let inlined = compile_inlined_component(tag, next_ci, false, ctx, &mut mod_state)?;
+            next_ci += 1;
+            inlined_bodies.push_str(&inlined.body);
+            reg_stmts.push_str(&inlined.reg_stmt);
+        } else {
+            let idx = imported.len();
+            imported.push((idx, tag));
+            let _ = write!(reg_stmts, "_cr{idx}();");
+        }
+    }
+
+    let mut entry_js = String::with_capacity(
+        256 + inlined_bodies.len() + (imported.len() + trivial_empty_hosts.len()) * 64,
+    );
     entry_js.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n");
     entry_js.push_str("// Imports and registers only startup/entry-reachable components.\n\n");
-    entry_js.push_str("import {buildId} from \"./_shared.client.mjs\";\n");
+    mod_state.imports.emit_import(&mut entry_js, runtime_spec);
+    styles::emit_multi_style_imports(
+        &mut entry_js,
+        &styles::MultiStyleImportSpec {
+            include_build_id: true,
+            needs_css_strategy: mod_state.needs_css_strategy,
+            in_subdir: false,
+            standalone_ids: &mod_state.standalone_style_ids,
+        },
+        ctx.style_units,
+    );
     if has_lazy {
         entry_js.push_str("import {registerAotLazyLoaders as _rl} from \"./lazy.client.mjs\";\n");
     }
-    for (i, tag) in entry_components.iter().enumerate() {
-        let stem = component_stems
-            .get(tag.as_str())
-            .map_or(tag.as_str(), String::as_str);
+    for (idx, tag) in &imported {
+        let stem = component_stems.get(tag).map_or(*tag, String::as_str);
         let _ = writeln!(
             entry_js,
-            "import {{register as _r{i}}} from \"./components/{stem}.client.mjs\";"
+            "import {{register as _cr{idx}}} from \"./components/{stem}.client.mjs\";"
         );
     }
-    entry_js.push_str("\nexport {buildId};\nexport function registerAotClient(){");
+    entry_js.push_str(&inlined_bodies);
+    entry_js.push_str("\nexport {buildId};\nlet _done;\nexport function registerAotClient(){if(_done)return;_done=1;");
     if has_lazy {
         entry_js.push_str("_rl();");
     }
-    for i in 0..entry_components.len() {
-        let _ = write!(entry_js, "_r{i}();");
+    entry_js.push_str(&reg_stmts);
+    for &tag in trivial_empty_hosts {
+        entry_js.push_str("_re(");
+        push_js_string(&mut entry_js, tag);
+        entry_js.push_str(",buildId);");
     }
     entry_js.push_str("}\n");
 
@@ -373,6 +671,7 @@ fn emit_entry_file(
         path: "aot/entry.client.d.mts".to_owned(),
         content: emit_entry_declaration().to_owned(),
     });
+    Ok(())
 }
 
 fn emit_component_asset_styles_file(

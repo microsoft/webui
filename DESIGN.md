@@ -65,10 +65,12 @@ compiles build-time compiler IR into two targets:
   `build()` / `prepareBuild()` from the in-memory build-time template IR (never
   serialized into `protocol.bin`) as split, zero-`eval`, strict CSP and Trusted
   Types compliant ES modules (`aot/entry.client.mjs`, per-component
-  `aot/components/<tag>.client.mjs`, per-style `aot/styles/<id>.client.mjs`,
+  `aot/components/<tag>.client.mjs`, shared inline-CSS `aot/styles/<id>.client.mjs`
+  with Link-mode and single-owner styles inlined directly,
   per-lazy-region `aot/lazy/<slug>.client.mjs` registered by its owning
-  component module, and per-route `aot/routes/<slug>.client.mjs` +
-  `aot/routes.client.mjs`, each with `.d.mts`). Paired with the
+  component module, and deduplicated per-level delta `aot/routes/<slug>.client.mjs` +
+  `aot/routes.client.mjs`, with single-owner components inlined directly into their
+  sole owning entry/route/lazy module, each with `.d.mts`). Paired with the
   `@microsoft/webui-framework` root runtime (`@microsoft/webui-framework`,
   `./runtime.js`, `./aot-runtime.js`, `./static-hosts.js`, `./form.js`,
   `./virtual.js`), it compiles mount, SSR hydration adoption, and reactive

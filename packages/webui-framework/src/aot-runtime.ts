@@ -9,6 +9,7 @@
  */
 
 export {
+  _cl,
   _clf,
   _cn,
   _el,
@@ -17,6 +18,8 @@ export {
   _fc,
   _fh,
   _ft,
+  _hk,
+  _ho,
   _hs,
   _la,
   _lb,
@@ -28,8 +31,12 @@ export {
   _pt,
   _r,
   _raw,
+  _rb,
+  _re,
   _rm,
+  _ro,
   _rs,
+  _rso,
   _s,
   _sa,
   _sb,
@@ -51,6 +58,7 @@ export {
   _forF,
   _forG,
   _hc,
+  _hcs,
   _hrf,
   _hrg,
   _rc,

@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 use crate::client::emit_leaf::emit_leaf_row_block;
 use crate::client::expr::{
     emit_condition_expr, emit_event_arg_expr, emit_parts_expr, emit_path_expr,
-    emit_path_spec_literal, emit_paths_known_guard_skip, ExprCtx, ExprFlags, RuntimeImports,
-    ScopeCtx,
+    emit_path_spec_literal, emit_paths_known_guard_skip, ExprCtx, ExprFlags, HoistedGuard,
+    RuntimeImports, ScopeCtx, ScopeLookup,
 };
 use crate::client::layout::{can_unroll_mount_html, html_may_have_custom_elements, LayoutTree};
 use crate::client::parse_meta::{
@@ -168,8 +168,16 @@ pub(crate) fn emit_lazy_fragment(
     Ok(())
 }
 
+/// Parameters for emitting a single compiled component with a caller-chosen index prefix `ci`.
+pub(crate) struct ComponentEmitSpec<'a> {
+    pub(crate) ci: usize,
+    pub(crate) meta: &'a ComponentMeta,
+    pub(crate) ssr_only_html: bool,
+    pub(crate) exported_blocks: &'a BTreeSet<usize>,
+}
+
 /// Emit all helper functions, block descriptors, and the top-level component
-/// descriptor `const _c{ci} = { ... };` for one component.
+/// descriptor `const _c0 = { ... };` for a standalone component module.
 pub(crate) fn emit_component(
     out: &mut String,
     meta: &ComponentMeta,
@@ -177,12 +185,32 @@ pub(crate) fn emit_component(
     exported_blocks: &BTreeSet<usize>,
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
+    emit_component_indexed(
+        out,
+        &ComponentEmitSpec {
+            ci: 0,
+            meta,
+            ssr_only_html,
+            exported_blocks,
+        },
+        imports,
+    )
+}
+
+/// Emit all helper functions, block descriptors, and `const _c{ci} = { ... };`
+/// using the caller-specified component index `ci` so multiple single-owner
+/// components can be safely inlined into one module without symbol collisions.
+pub(crate) fn emit_component_indexed(
+    out: &mut String,
+    spec: &ComponentEmitSpec<'_>,
+    imports: &mut RuntimeImports,
+) -> Result<(), CodegenError> {
     let empty_externals = HashMap::new();
-    let analysis = analyze_blocks(meta, exported_blocks, false);
+    let analysis = analyze_blocks(spec.meta, spec.exported_blocks, false);
     let mut ctx = CompEmitCtx {
-        ci: 0,
-        meta,
-        ssr_only_html,
+        ci: spec.ci,
+        meta: spec.meta,
+        ssr_only_html: spec.ssr_only_html,
         is_lazy: false,
         analysis,
         external_blocks: &empty_externals,
@@ -196,8 +224,8 @@ pub(crate) fn emit_component(
     // Emit local blocks first so root/outer blocks can reference `_b{ci}_{bi}` directly.
     // Recursive blocks reference each other via function/const bindings (JS hoists `function`
     // and closures capture `const _b{ci}_{bi}` before runtime invocation).
-    for bi in 0..meta.blocks.len() {
-        let block = &meta.blocks[bi];
+    for bi in 0..spec.meta.blocks.len() {
+        let block = &spec.meta.blocks[bi];
         let is_leaf = ctx.analysis[bi].is_leaf_row;
         let leaf_only = ctx.analysis[bi].leaf_only;
         if is_leaf {
@@ -212,7 +240,7 @@ pub(crate) fn emit_component(
     }
 
     // Emit root section descriptor `_b{ci}_r`.
-    emit_general_block(&mut body, &mut ctx, None, &meta.root, &ScopeCtx::Root)?;
+    emit_general_block(&mut body, &mut ctx, None, &spec.meta.root, &ScopeCtx::Root)?;
 
     // Flush event dispatchers before blocks.
     for disp in &ctx.event_dispatchers {
@@ -221,7 +249,7 @@ pub(crate) fn emit_component(
     out.push_str(&body);
 
     // Emit component descriptor `_c{ci}`.
-    emit_component_descriptor(out, &mut ctx, ssr_only_html)?;
+    emit_component_descriptor(out, &mut ctx, spec.ssr_only_html)?;
     Ok(())
 }
 
@@ -460,6 +488,24 @@ fn build_attr_slots(block: &BlockMeta) -> (Vec<usize>, Vec<usize>) {
     (slot_of_attr, unique_targets)
 }
 
+/// Owned hoisted root guard state held by [`SectionEmit`] while emitting a patch group.
+enum ActiveHoist {
+    Single(String),
+    Partial { root: String, obj_var: &'static str },
+}
+
+impl ActiveHoist {
+    fn as_guard(&self) -> HoistedGuard<'_> {
+        match self {
+            Self::Single(r) => HoistedGuard::Single(r.as_str()),
+            Self::Partial { root, obj_var } => HoistedGuard::Partial {
+                root: root.as_str(),
+                obj_var,
+            },
+        }
+    }
+}
+
 /// Section-scoped emitter state avoiding repetitive multi-parameter signatures.
 struct SectionEmit<'a, 'b> {
     ctx: &'a mut CompEmitCtx<'b>,
@@ -470,7 +516,7 @@ struct SectionEmit<'a, 'b> {
     root_events: &'a [RootEventMeta],
     attr_slots: Vec<usize>,
     unique_attr_targets: Vec<usize>,
-    hoisted_known_key: Option<String>,
+    hoisted: Option<ActiveHoist>,
     share_wire: bool,
     wire_needs_elements: bool,
 }
@@ -619,7 +665,7 @@ fn emit_general_block_with_suffix(
         root_events,
         attr_slots,
         unique_attr_targets,
-        hoisted_known_key: None,
+        hoisted: None,
         share_wire,
         wire_needs_elements,
     };
@@ -1099,20 +1145,43 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 self.ctx.imports.need("_rm");
                 body.push_str("  const _st=[];\n");
                 if c_len > 0 {
-                    self.ctx.imports.need("_hc");
                     let _ = writeln!(
                         &mut body,
                         "    const _cm=_si.c.length==={}?_si.c:null;",
                         c_len * 2
                     );
-                    for (i, c) in block.conds.iter().enumerate() {
-                        let _ = write!(&mut body, "    _hc(h,v,{i},");
-                        emit_block_target_expr(&mut body, ci, &c.target, self.ctx.external_blocks);
-                        let _ = writeln!(
-                            &mut body,
-                            ",_cm,_e,rt,s,rs,re,{},{},_st);",
-                            c.slot.parent, c.slot.before
-                        );
+                    if c_len >= 3 {
+                        self.ctx.imports.need("_hcs");
+                        body.push_str("    _hcs(h,v,_cm,_e,rt,s,rs,re,_st,[");
+                        for (i, c) in block.conds.iter().enumerate() {
+                            if i > 0 {
+                                body.push(',');
+                            }
+                            emit_block_target_expr(
+                                &mut body,
+                                ci,
+                                &c.target,
+                                self.ctx.external_blocks,
+                            );
+                            let _ = write!(&mut body, ",{},{}", c.slot.parent, c.slot.before);
+                        }
+                        body.push_str("]);\n");
+                    } else {
+                        self.ctx.imports.need("_hc");
+                        for (i, c) in block.conds.iter().enumerate() {
+                            let _ = write!(&mut body, "    _hc(h,v,{i},");
+                            emit_block_target_expr(
+                                &mut body,
+                                ci,
+                                &c.target,
+                                self.ctx.external_blocks,
+                            );
+                            let _ = writeln!(
+                                &mut body,
+                                ",_cm,_e,rt,s,rs,re,{},{},_st);",
+                                c.slot.parent, c.slot.before
+                            );
+                        }
                     }
                 }
                 if r_len > 0 {
@@ -1498,14 +1567,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             return Ok(());
         }
 
+        let depth0_sv = depth0_scope_var(self.scope);
         let mut flags = ExprFlags {
-            allow_sv: matches!(
-                self.scope,
-                ScopeCtx::Block {
-                    own_item_var: Some(_),
-                    ..
-                }
-            ),
+            allow_sv: depth0_sv.is_some(),
             ..ExprFlags::default()
         };
         let mut body = String::new();
@@ -1519,7 +1583,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             if self.is_root {
                 body.push_str("  if(k!==void 0)return;\n");
             }
-            self.emit_patch_all(&mut body, &mut flags)?;
+            self.emit_patch_all(&mut body, depth0_sv, &mut flags)?;
         } else if block.deps.len() <= MAX_SWITCH_DELEGATE_KEYS && can_delegate_full_pass(block) {
             self.emit_patch_switch(&mut body, &mut flags)?;
         } else {
@@ -1540,8 +1604,28 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
     fn emit_patch_all(
         &mut self,
         body: &mut String,
+        depth0_sv: Option<&str>,
         flags: &mut ExprFlags,
     ) -> Result<(), CodegenError> {
+        let total = self.block.texts.len()
+            + self.block.attrs.len()
+            + self.block.conds.len()
+            + self.block.repeats.len();
+        if let Some(sv_name) = depth0_sv {
+            if total >= 2
+                && can_hoist_partial_group(self.block, &self.ctx.meta.paths, 0..total, sv_name)
+            {
+                self.ctx.imports.need("_hk");
+                body.push_str("  const _u=!rk?2:_hk(h,s,");
+                push_js_string(body, sv_name);
+                body.push_str(");if(!_u)return;\n");
+                flags.uses_sv = true;
+                self.hoisted = Some(ActiveHoist::Partial {
+                    root: sv_name.to_owned(),
+                    obj_var: "_sv",
+                });
+            }
+        }
         for i in 0..self.block.texts.len() {
             body.push_str("  ");
             self.emit_patch_text_stmt(body, i, flags)?;
@@ -1562,6 +1646,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             self.emit_patch_repeat_stmt(body, i, RepeatFullArg::AlwaysTrue, flags)?;
             body.push('\n');
         }
+        self.hoisted = None;
         Ok(())
     }
 
@@ -1640,30 +1725,48 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     positives.push(usize::try_from(slot).unwrap_or(0));
                 }
             }
+            let canonical_pos = |s_idx: usize| -> usize {
+                if s_idx < attr_end {
+                    s_idx
+                } else if s_idx < cond_desc_end {
+                    attr_end
+                        + (s_idx
+                            - if s_idx >= cond_end {
+                                cond_end
+                            } else {
+                                attr_end
+                            })
+                } else {
+                    attr_end + block.conds.len() + (s_idx - cond_desc_end)
+                }
+            };
             let hoist_key = descents.is_empty()
                 && positives.len() >= 2
                 && positives.iter().all(|&s_idx| {
-                    let canonical = if s_idx < attr_end {
-                        s_idx
-                    } else if s_idx < cond_desc_end {
-                        attr_end
-                            + (s_idx
-                                - if s_idx >= cond_end {
-                                    cond_end
-                                } else {
-                                    attr_end
-                                })
-                    } else {
-                        attr_end + block.conds.len() + (s_idx - cond_desc_end)
-                    };
-                    slot_requires_single_key(block, &self.ctx.meta.paths, canonical, root_key)
+                    slot_requires_single_key(
+                        block,
+                        &self.ctx.meta.paths,
+                        canonical_pos(s_idx),
+                        root_key,
+                    )
                 });
+            let mut close_partial_brace = false;
             if hoist_key {
                 self.ctx.imports.need("_hs");
                 body.push_str("        if(rk&&!_hs(h,s,");
                 push_js_string(body, root_key);
                 body.push_str("))break;\n");
-                self.hoisted_known_key = Some(root_key.clone());
+                self.hoisted = Some(ActiveHoist::Single(root_key.clone()));
+            } else if descents.is_empty()
+                && positives.len() >= 2
+                && can_hoist_partial_group(
+                    block,
+                    &self.ctx.meta.paths,
+                    positives.iter().map(|&s| canonical_pos(s)),
+                    root_key,
+                )
+            {
+                close_partial_brace = self.begin_partial_hoist(body, root_key, flags, true);
             }
             for s_idx in positives {
                 body.push_str("        ");
@@ -1690,7 +1793,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 }
                 body.push('\n');
             }
-            self.hoisted_known_key = None;
+            self.hoisted = None;
+            flags.hoisted_obj = None;
+            if close_partial_brace {
+                body.push_str("        }\n");
+            }
             self.emit_patch_descents(body, &descents, flags)?;
             body.push_str("        break;\n");
         }
@@ -1768,6 +1875,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             } else {
                 None
             };
+            let mut close_partial_brace = false;
             if let Some(hk) = hoist_key {
                 self.ctx.imports.need("_hs");
                 body.push_str("  if((_f||k===");
@@ -1775,7 +1883,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 body.push_str(")&&(!rk||_hs(h,s,");
                 push_js_string(body, hk);
                 body.push_str("))){\n");
-                self.hoisted_known_key = Some(hk.to_owned());
+                self.hoisted = Some(ActiveHoist::Single(hk.to_owned()));
             } else {
                 body.push_str("  if(_f");
                 for key in keys {
@@ -1783,6 +1891,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     push_js_string(body, key);
                 }
                 body.push_str("){\n");
+                if keys.len() == 1
+                    && end - i >= 2
+                    && can_hoist_partial_group(block, &self.ctx.meta.paths, i..end, &keys[0])
+                {
+                    close_partial_brace = self.begin_partial_hoist(body, &keys[0], flags, false);
+                }
             }
             for canonical in i..end {
                 body.push_str("    ");
@@ -1808,7 +1922,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 }
                 body.push('\n');
             }
-            self.hoisted_known_key = None;
+            self.hoisted = None;
+            flags.hoisted_obj = None;
+            if close_partial_brace {
+                body.push_str("    }\n");
+            }
             body.push_str("  }\n");
             i = end;
         }
@@ -1827,6 +1945,48 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         Ok(())
     }
 
+    fn begin_partial_hoist(
+        &mut self,
+        body: &mut String,
+        root: &str,
+        flags: &mut ExprFlags,
+        in_switch: bool,
+    ) -> bool {
+        let indent = if in_switch { "        " } else { "    " };
+        let lookup = self.scope.has_scope_var(root);
+        let obj_var = match lookup {
+            ScopeLookup::Host => "_o",
+            ScopeLookup::OwnFrame | ScopeLookup::OuterFrame(0) if flags.allow_sv => "_sv",
+            _ => return false,
+        };
+        self.ctx.imports.need("_hk");
+        body.push_str(indent);
+        if in_switch {
+            body.push_str("{const _u=!rk?2:_hk(h,s,");
+            push_js_string(body, root);
+            body.push_str(");if(!_u)break;\n");
+        } else {
+            body.push_str("const _u=!rk?2:_hk(h,s,");
+            push_js_string(body, root);
+            body.push_str(");if(_u){\n");
+        }
+        if obj_var == "_o" {
+            self.ctx.imports.need("_ro");
+            body.push_str(indent);
+            body.push_str("const _o=_ro(h,");
+            push_js_string(body, root);
+            body.push_str(");\n");
+            flags.hoisted_obj = Some(root.to_owned());
+        } else {
+            flags.uses_sv = true;
+        }
+        self.hoisted = Some(ActiveHoist::Partial {
+            root: root.to_owned(),
+            obj_var,
+        });
+        true
+    }
+
     fn emit_known_if_prefix(
         &mut self,
         out: &mut String,
@@ -1841,7 +2001,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             path_refs,
             &self.ctx.meta.paths,
             self.ctx.imports,
-            self.hoisted_known_key.as_deref(),
+            self.hoisted.as_ref().map(ActiveHoist::as_guard),
         )? {
             out.push_str("if(");
             out.push_str(&guard);
@@ -2096,6 +2256,89 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let _ = write!(out, ",{full_str});");
         Ok(())
     }
+}
+
+fn depth0_scope_var(scope: &ScopeCtx) -> Option<&str> {
+    match scope {
+        ScopeCtx::Block {
+            own_item_var: Some(v),
+            ..
+        } => Some(v.as_str()),
+        ScopeCtx::Block { known_outer, .. } => known_outer
+            .iter()
+            .find(|(_, hops)| *hops == 0)
+            .map(|(name, _)| name.as_str()),
+        _ => None,
+    }
+}
+
+fn slot_path_refs(block: &BlockMeta, canonical: usize) -> Vec<usize> {
+    let tx_len = block.texts.len();
+    let attr_end = tx_len + block.attrs.len();
+    let cond_end = attr_end + block.conds.len();
+    if canonical < tx_len {
+        block.texts[canonical]
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                AttrPart::Path(r) => Some(*r),
+                AttrPart::Static(_) => None,
+            })
+            .collect()
+    } else if canonical < attr_end {
+        match &block.attrs[canonical - tx_len].operand {
+            AttrOperand::Path(r) => vec![*r],
+            AttrOperand::Condition(c) => c.paths.clone(),
+            AttrOperand::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    AttrPart::Path(r) => Some(*r),
+                    AttrPart::Static(_) => None,
+                })
+                .collect(),
+        }
+    } else if canonical < cond_end {
+        block.conds[canonical - attr_end].cond.paths.clone()
+    } else if let Some(rep) = block.repeats.get(canonical - cond_end) {
+        vec![rep.collection]
+    } else {
+        Vec::new()
+    }
+}
+
+fn can_hoist_partial_group(
+    block: &BlockMeta,
+    paths: &[PathSpec],
+    canonicals: impl IntoIterator<Item = usize>,
+    root: &str,
+) -> bool {
+    let mut member_slots = 0usize;
+    let mut total_slots = 0usize;
+    for c in canonicals {
+        total_slots += 1;
+        let refs = slot_path_refs(block, c);
+        let mut requires_root = false;
+        let mut has_member = false;
+        for r in refs {
+            match paths.get(r) {
+                Some(PathSpec::Single(s)) if s == root => requires_root = true,
+                Some(PathSpec::Multi(segs)) if segs.first().map(String::as_str) == Some(root) => {
+                    requires_root = true;
+                    if segs.len() == 2 && segs[1] != "length" {
+                        has_member = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !requires_root {
+            return false;
+        }
+        if has_member {
+            member_slots += 1;
+        }
+    }
+    total_slots >= 2 && member_slots >= 2
 }
 
 fn slot_requires_single_key(

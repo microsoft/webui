@@ -70,8 +70,9 @@ test('build() and prepareBuild().finish() emit byte-identical AOT client outputs
     assert.equal(typeof compDecl, 'string');
     assert.ok(compJs.includes('@microsoft/webui-framework/aot-runtime.js'));
     assert.ok(compDecl.includes('@microsoft/webui-framework/aot-runtime.js'));
-    assert.ok(built.jsClientFiles!['aot/entry.client.mjs']?.includes('./components/item-card.client.mjs'));
-    assert.ok(built.jsClientFiles!['aot/styles/item-card.client.mjs']?.includes('kind:"link"'));
+    assert.ok(built.jsClientFiles!['aot/entry.client.mjs']?.includes('_r1("item-card"'));
+    assert.ok(compJs.includes('_cl("item-card",["item-card",'));
+    assert.equal(built.jsClientFiles!['aot/styles/item-card.client.mjs'], undefined);
 
     // Custom runtimeSpecifier flows into both component code and .d.mts across build and finish.
     const customSpec = './vendor/webui-aot-runtime.js';
@@ -178,7 +179,7 @@ test('split AOT client modules code-split by route: bundling entry.client.mjs sh
       external: ['@microsoft/webui-framework/aot-runtime.js'],
     });
     const adminRouteMod = built.jsClientFiles!['aot/routes/admin.client.mjs'];
-    assert.ok(adminRouteMod.includes('../components/admin-view.client.mjs'));
+    assert.ok(adminRouteMod.includes('_r1("admin-view"'));
     assert.ok(!adminRouteMod.includes('home-view'));
 
     // Hierarchical _matchLoaders never indexes Object.prototype keys.
@@ -242,6 +243,7 @@ test('loadRouteAotClient matches SSR priority: literal-only specificity, declara
       join(dir, 'mock-rt.mjs'),
       `export const registered = [];
        export function _r1(tag) { registered.push(tag); }
+       export function _rb(fn) { fn(); }
        export function _reg(map) { registered.push(...Object.keys(map)); }
        export function _clf() { return {}; }
        export function _els() { return []; }
@@ -331,6 +333,7 @@ test('loadRouteAotClient loads all matched routes across independent fragment-lo
       join(dir, 'mock-rt.mjs'),
       `export const registered = [];
        export function _r1(tag) { registered.push(tag); }
+       export function _rb(fn) { fn(); }
        export function _reg(map) { registered.push(...Object.keys(map)); }
        export function _clf() { return {}; }
        export function _els() { return []; }

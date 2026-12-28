@@ -46,7 +46,7 @@ export const _fh: AotFormHooks = () => [enterFormHydration, leaveFormHydration];
 
 /** Shared AOT component spec registry populated by generated `*.client.mjs` modules. */
 import { aotRegistry } from './registry.js';
-import { lazyAotEngine, setLazyStylesSink } from './lazy-contract.js';
+import { aotUpgradeDeferHook, lazyAotEngine, setLazyStylesSink } from './lazy-contract.js';
 export { aotRegistry };
 export let pendingAotStyles: ComponentStyles[] | undefined;
 let onAotRegistered: ((tag: string, spec: AotComponentSpec) => void) | undefined;
@@ -107,6 +107,61 @@ function registerOneAot(tag: string, spec: AotComponentSpec): void {
   onAotRegistered?.(tag, spec);
 }
 
+/** Batch multiple AOT component registrations so upgrades run once all specs are registered. */
+export function _rb(fn: () => void): void {
+  aotUpgradeDeferHook?.(1);
+  try {
+    fn();
+  } finally {
+    aotUpgradeDeferHook?.(-1);
+  }
+}
+
+let emptySpec: AotComponentSpec | undefined;
+
+/** Compact shared registration for empty static-host placeholder components (`th: 1, nb: 1`). */
+export function _re(tag: string, buildId?: string): void {
+  if (!emptySpec) {
+    const box: AotHtmlBox = { h: '' };
+    const noop = (): void => {};
+    emptySpec = {
+      r: {
+        h: box,
+        m: (h, s, pr, ct) => _vw(_clf(box, h.ownerDocument, ct, 0), s, pr, 0, 0, 0, noop),
+        y: (_h, rt, s) => _vw(rt as ParentNode & Node, s, void 0, 0, 0, 0, noop),
+        p: noop,
+        e: 1,
+      },
+      th: 1,
+      nb: 1,
+      bs: [box],
+    };
+  }
+  _r1(tag, emptySpec, void 0, buildId);
+}
+
+/** Compact Link-mode `ComponentStyles` builder for inlined component/lazy style closures. */
+export function _cl(
+  owner: string,
+  entries: readonly (string | readonly string[])[],
+): ComponentStyles {
+  const resources: ComponentStyles['resources'] = Object.create(null);
+  const closure: string[] = [];
+  for (let i = 0; i < entries.length; ) {
+    const id = entries[i++] as string;
+    const href = entries[i++] as string;
+    const next = entries[i];
+    if (Array.isArray(next)) {
+      i++;
+      resources[id] = { kind: 'link', href, members: next as string[] };
+    } else {
+      resources[id] = { kind: 'link', href };
+    }
+    closure.push(id);
+  }
+  return { version: 1, strategy: 'link', resources, closures: { [owner]: closure } };
+}
+
 /** Zero-wrapper single-component registration emitted by `aot/components/*.client.mjs`. */
 export function _r1(
   tag: string,
@@ -155,8 +210,8 @@ const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
 const HTML_ENC = 'text/html';
 const XHTML_ENC = 'application/xhtml+xml';
-const tplCache = new WeakMap<AotHtmlBox, DocumentFragment>();
-let foreignCache: WeakMap<AotHtmlBox, [string, string, boolean, DocumentFragment][]> | undefined;
+const tplCache = new Map<AotHtmlBox, DocumentFragment>();
+let foreignCache: Map<AotHtmlBox, [string, string, boolean, DocumentFragment][]> | undefined;
 
 /** Freeze and register a compiler-emitted static HTML box with the `'webui'` Trusted Types policy. */
 export function registerTrustedBox(box: AotHtmlBox): void {
@@ -181,6 +236,7 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
     if (!frag) {
       const tpl = document.createElement('template');
       setTemplateContent(tpl, box);
+      if (tplCache.size > 63) tplCache.delete(tplCache.keys().next().value!);
       tplCache.set(box, frag = tpl.content);
     }
     return frag;
@@ -198,7 +254,11 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
   while (wrap.firstChild) frag.appendChild(wrap.firstChild);
   const entry: [string, string, boolean, DocumentFragment] = [ns, tag, htmlEnc, frag];
   if (list) list.push(entry);
-  else (foreignCache ??= new WeakMap()).set(box, [entry]);
+  else {
+    const fc = foreignCache ??= new Map();
+    if (fc.size > 15) fc.delete(fc.keys().next().value!);
+    fc.set(box, [entry]);
+  }
   return frag;
 }
 
@@ -343,12 +403,24 @@ export function _r(host: AotHost, key: string): unknown {
     : (host as unknown as Record<string, unknown>)[key];
 }
 
+/** Resolve a root key on host as an object (or `undefined` if primitive/nullish). */
+export function _ro(host: AotHost, key: string): Record<string, unknown> | undefined {
+  const v = _r(host, key);
+  return v != null && typeof v === 'object' ? (v as Record<string, unknown>) : void 0;
+}
+
 /** Resolve a dynamic scope root across linked `AotScope` frames, falling back to host. */
 export function _rs(host: AotHost, scope: AotScope | undefined, key: string): unknown {
   for (let cur = scope; cur; cur = cur.p) {
     if (cur.n === key) return cur.v;
   }
   return host.$ts ? _r(host, key) : (host as unknown as Record<string, unknown>)[key];
+}
+
+/** Resolve a dynamic scope root as an object (or `undefined` if primitive/nullish). */
+export function _rso(host: AotHost, scope: AotScope | undefined, key: string): Record<string, unknown> | undefined {
+  const v = _rs(host, scope, key);
+  return v != null && typeof v === 'object' ? (v as Record<string, unknown>) : void 0;
 }
 
 /** Check whether all frames in `scope` have known state. */
@@ -362,6 +434,16 @@ export function _sk(scope: AotScope | undefined): boolean {
 /** Check whether `path` is backed by known state in `scope` or `host`. */
 export function _hs(host: AotHost, scope: AotScope | undefined, path: PathSpec): boolean {
   return host.$k(path, scope);
+}
+
+/** Hoisted root known-ness check: `0` = unknown, `1` = known partial, `2` = known complete (or relaxed). */
+export function _hk(host: AotHost, scope: AotScope | undefined, root: string): 0 | 1 | 2 {
+  return !host.$k(root, scope) ? 0 : (host.$x || !host.$i(root, scope)) ? 2 : 1;
+}
+
+/** Own-property check for partial-root member guards matching `dotWalk(..., own = true)`. */
+export function _ho(obj: Record<string, unknown> | undefined, prop: string): boolean {
+  return obj != null && Object.hasOwn(obj, prop);
 }
 
 /** Patch a `Text` node only when its string content changed. */

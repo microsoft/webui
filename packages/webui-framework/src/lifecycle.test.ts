@@ -381,4 +381,33 @@ describe('hydration lifecycle — late activation gate', () => {
       assert.equal(dispatched.length, 1);
     });
   });
+
+  test('flushes pending post-hydration renders before dispatching webui:hydration-complete', async () => {
+    // Renders queued during connectedCallback()/hydratedCallback() must flush BEFORE
+    // webui:hydration-complete listeners (such as layout binders) run, so post-hydration
+    // renders never overwrite attributes set by hydration-complete listeners.
+    const lifecycle = await freshLifecycle();
+    const sched = await import('./render-scheduler.js');
+    lifecycle.installHydrationLifecycle(sched.flush);
+    const order: string[] = [];
+    withPerformanceAndWindow((dispatched) => {
+      const target = {
+        [sched.RENDER_PENDING]: 0,
+        [sched.RENDER]() {
+          order.push('render');
+          sched.finishRender(target as unknown as Element);
+        },
+      } as unknown as Parameters<typeof sched.enqueueRender>[0];
+
+      lifecycle.hydrationStart();
+      sched.enqueueRender(target);
+      lifecycle.hydrationEnd();
+      if (dispatched.length) order.push(dispatched[0].type);
+      assert.deepEqual(
+        order,
+        ['render', 'webui:hydration-complete'],
+        `pending render must flush before webui:hydration-complete (got: ${JSON.stringify(order)})`,
+      );
+    });
+  });
 });
