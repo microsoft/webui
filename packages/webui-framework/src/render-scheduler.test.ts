@@ -913,4 +913,27 @@ test('stateful fast-check model verifies disconnect, detached @attr write, $flus
   );
 });
 
+test('no-op microtask after synchronous flush() resets scheduled state for subsequent async renders', () => {
+  withQueue(queued => {
+    const host = new Target();
+    let renders = 0;
+    host.run = () => { renders++; };
+
+    enqueueRender(host);
+    assert.equal(queued.length, 1);
+    flush();
+    assert.equal(renders, 1);
+    // Draining the already-queued microtask takes the empty fast path and clears `scheduled`.
+    queued.shift()?.();
+    assert.equal(renders, 1);
+
+    // Next enqueueRender must schedule a fresh microtask and commit asynchronously.
+    enqueueRender(host);
+    assert.equal(queued.length, 1);
+    queued.shift()?.();
+    assert.equal(renders, 2);
+  });
+});
+
+
 

@@ -3367,6 +3367,15 @@ fn emit_repeat_key_fn(
         ctx.meta.paths.get(key_ref).ok_or_else(|| {
             CodegenError::InvalidProtocol("repeat key path out of bounds".to_owned())
         })?;
+    if let PathSpec::Single(prop) = key_path {
+        if !prop.is_empty() && prop != "length" {
+            let mut body = String::with_capacity(prop.len() + 36);
+            body.push_str("v=>v&&typeof v===\"object\"?");
+            push_prop_access(&mut body, "v", prop);
+            body.push_str(":void 0");
+            return Ok(ctx.intern_key_fn(body));
+        }
+    }
     let full_key = match key_path {
         PathSpec::Single(s) if s.is_empty() => PathSpec::Single(rep.item_var.clone()),
         PathSpec::Single(s) => PathSpec::Multi(vec![rep.item_var.clone(), s.clone()]),

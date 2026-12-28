@@ -339,7 +339,6 @@ function createRenderObserver() {
   let expectedRemovals: WeakMap<Work, Set<Completion>> | undefined;
   let removing: Set<Node> | undefined;
   let spareJ: Set<Work> | undefined;
-  const resolved = Promise.resolve();
   // A lone root needs no membership indexes until another observer or
   // descendant joins it. Keep the same opening microtask across promotion.
   let solo: Completion | undefined;
@@ -757,12 +756,8 @@ function createRenderObserver() {
     try {
       // Only a positive containment shortcut; live ancestry remains authoritative.
       completion.q = element.shadowRoot ?? element;
-      if (solo === completion) {
-        void resolved.then(() => close(completion));
-      } else {
-        discoverPending(completion);
-        queueMicrotask(() => close(completion));
-      }
+      if (solo !== completion) discoverPending(completion);
+      queueMicrotask(() => close(completion));
     } catch (error) {
       if (solo === completion) promoteSolo();
       snapshot = undefined;

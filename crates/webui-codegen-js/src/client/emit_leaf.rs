@@ -104,7 +104,10 @@ pub(crate) fn emit_leaf_row_block(
 
     // Emit mount function `_lm{ci}_{bi}(v)`
     let _ = writeln!(out, "function _lm{ci}_{bi}(v){{");
-    let _ = writeln!(out, "  const _n0=_lt{ci}_{bi}().cloneNode(true);");
+    let _ = writeln!(
+        out,
+        "  const _n0=(_le{ci}_{bi}||_lt{ci}_{bi}()).cloneNode(true);"
+    );
     emit_bp_walk_vars(out, &bp.ops);
     for (i, &slot) in bp.tx_s.iter().enumerate() {
         let _ = writeln!(out, "  const _t{i}=_n{slot}.firstChild;");
@@ -211,13 +214,13 @@ pub(crate) fn emit_leaf_row_block(
             let ti = tx_for_prop[0];
             let _ = writeln!(
                 out,
-                "  if(_v{pi}!==r.ps{pi}||typeof _v{pi}===\"object\"&&_v{pi}!==null)r.ps{pi}=_lt(r.t{ti},_v{pi},r.ps{pi});",
+                "  if(_v{pi}!==r.ps{pi})r.ps{pi}=typeof _v{pi}===\"string\"&&typeof r.ps{pi}===\"string\"?(r.t{ti}.data=_v{pi}):_lt(r.t{ti},_v{pi},r.ps{pi});",
             );
             continue;
         }
         let _ = writeln!(
             out,
-            "  if(_v{pi}!==r.ps{pi}||typeof _v{pi}===\"object\"&&_v{pi}!==null){{\n    const _q{pi}=_pr(_v{pi});\n    if(_q{pi}===_U||!Object.is(r.ps{pi},_q{pi})){{",
+            "  if(_v{pi}!==r.ps{pi}){{\n    const _q{pi}=_pr(_v{pi});\n    if(_q{pi}===_U||!Object.is(r.ps{pi},_q{pi})){{",
         );
         let _ = writeln!(
             out,
@@ -332,5 +335,70 @@ fn emit_bp_walk_vars(out: &mut String, ops: &[isize]) {
         } else {
             let _ = writeln!(out, "  const _n{dst}=_n{op}.firstElementChild;");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::parse_meta::{AttrBindingMeta, AttrOperand, TemplateSlot, TextRunMeta};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn leaf_row_emits_cached_clone_and_inline_string_text_fast_path() {
+        let block = BlockMeta {
+            html: "<tr><td></td></tr>".to_owned(),
+            layout: Vec::new(),
+            refs: Vec::new(),
+            texts: vec![TextRunMeta {
+                slot: TemplateSlot {
+                    parent: 1,
+                    before: 0,
+                    order: 0,
+                },
+                parts: Vec::new(),
+                raw: false,
+                static_successor: 0,
+            }],
+            attrs: vec![AttrBindingMeta {
+                name: "data-id".to_owned(),
+                kind: 0,
+                operand: AttrOperand::Parts(Vec::new()),
+            }],
+            attr_groups: Vec::new(),
+            conds: Vec::new(),
+            repeats: Vec::new(),
+            virtual_plans: Vec::new(),
+            events: Vec::new(),
+            deps: BTreeMap::new(),
+            has_form_controls: false,
+            skip_mode: 3,
+            blueprint: None,
+        };
+        let bp = BlueprintMeta {
+            ops: vec![0],
+            tx_s: vec![1],
+            a_s: vec![0],
+            tk: vec!["label".to_owned()],
+            ak: vec!["id".to_owned()],
+            am: vec![0],
+        };
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        assert!(emit_leaf_row_block(&mut out, (0, 0), &block, &bp, &mut imports).is_ok());
+
+        assert!(
+            out.contains("const _n0=(_le0_0||_lt0_0()).cloneNode(true);"),
+            "expected cached prototype lookup in _lm: {out}"
+        );
+        assert!(
+            out.contains("if(_v0!==r.ps0)r.ps0=typeof _v0===\"string\"&&typeof r.ps0===\"string\"?(r.t0.data=_v0):_lt(r.t0,_v0,r.ps0);"),
+            "expected inline string-to-string fast path in _lp: {out}"
+        );
+        assert!(
+            !out.contains("typeof _v0===\"object\"&&_v0!==null")
+                && !out.contains("typeof _v1===\"object\"&&_v1!==null"),
+            "redundant non-null object guard should be omitted because ps slots never hold objects: {out}"
+        );
     }
 }

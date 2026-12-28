@@ -2036,5 +2036,97 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
     }
   });
+
+  test('multi-key dirty tracking deduplicates keys and preserves remaining keys across mid-batch disconnect or throw', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const schedMod = await import('./render-scheduler.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    const seen: string[] = [];
+    let failOn: string | null = null;
+    let disconnectOn: string | null = null;
+    try {
+      const noop = () => {};
+      const mkView = (rt: unknown) => ({
+        c: rt, n: [], t: [], cd: [], rp: [],
+        up: (h: { isConnected: boolean }, _v: unknown, _s: unknown, key?: string) => {
+          if (!key) return;
+          seen.push(key);
+          if (key === disconnectOn) h.isConnected = false;
+          if (key === failOn) throw new Error(`boom:${key}`);
+        },
+      });
+      const spec = {
+        tr: ['a', 'b', 'c'],
+        dk: ['a', 'b', 'c'],
+        r: { h: { h: '' }, m: () => mkView(null) as never, y: (_h: unknown, rt: unknown) => mkView(rt) as never, p: noop },
+        bs: [{ h: '' }],
+      };
+      domMod._r1('mk-dirty-host', spec, undefined, 'b1');
+      const host = Object.create(mod.WebUIElement.prototype) as InstanceType<typeof mod.WebUIElement>;
+      Object.assign(host, {
+        localName: 'mk-dirty-host',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        hasAttribute: () => false,
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+      });
+      host.connectedCallback();
+
+      // 1. Two-key + duplicate-key batch commits each key once in enqueue order.
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('b');
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('c');
+      host.$flush();
+      assert.deepEqual(seen, ['a', 'b', 'c']);
+
+      // 2. Throw mid-batch preserves remaining keys and re-enqueues them while connected.
+      seen.length = 0;
+      failOn = 'a';
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('b');
+      host[schedMod.REQUEST_UPDATE]('c');
+      assert.throws(() => host.$flush(), /boom:a/);
+      failOn = null;
+      host.$flush();
+      assert.deepEqual(seen, ['a', 'b', 'c']);
+
+      // 3. Mid-batch disconnect preserves remaining keys for reconnect without running them detached.
+      seen.length = 0;
+      disconnectOn = 'a';
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('b');
+      host.$flush();
+      assert.deepEqual(seen, ['a']);
+      disconnectOn = null;
+      (host as unknown as { isConnected: boolean }).isConnected = true;
+      host.connectedCallback();
+      assert.deepEqual(seen, ['a', 'b']);
+    } finally {
+      regMod.aotRegistry.delete('mk-dirty-host');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
 });
+
 

@@ -774,7 +774,13 @@ export function _pb(
     const op = d[i++] as number;
     const attr = op ? (d[i++] as string) : '';
     if ((k === void 0 || k === root) && (!rk || _hs(h, s, root))) {
-      applyBinding(h, t, slot, op, attr, s ? _rs(h, s, root) : _r(h, root));
+      const val = s
+        ? _rs(h, s, root)
+        : h.$ts
+          ? _r(h, root)
+          : (h as unknown as Record<string, unknown>)[root];
+      if (!op) _pt(t[slot], _s(val));
+      else applyBinding(h, t, slot, op, attr, val);
     }
   }
 }
@@ -907,20 +913,18 @@ export function _ev(
 
 // ── Cross-realm ShadowRoot-safe focus & moveBefore ──────────────────
 
-function deepActiveElement(doc: Document | null): Element | null {
+export function deepActiveElement(doc: Document | null): Element | null {
   let active: Element | null = doc?.activeElement ?? null;
   while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
   return active;
 }
 
-function containsAcrossShadow(ancestor: Node, descendant: Node | null): boolean {
-  for (
-    let cur = descendant;
-    cur;
-    cur = cur.parentNode ?? (cur.nodeType === 11 ? (cur as ShadowRoot).host : null)
-  ) {
-    if (cur === ancestor) return true;
-  }
+export function parentOf(n: Node | null): Node | null {
+  return !n ? null : n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host : null);
+}
+
+export function containsAcrossShadow(ancestor: Node, descendant: Node | null): boolean {
+  for (let cur = descendant; cur; cur = parentOf(cur)) if (cur === ancestor) return true;
   return false;
 }
 
