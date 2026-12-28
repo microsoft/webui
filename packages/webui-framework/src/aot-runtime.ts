@@ -26,8 +26,6 @@ export {
   _lb,
   _lt,
   _ms,
-  _mv,
-  _ne,
   _ns,
   _ob,
   _pb,

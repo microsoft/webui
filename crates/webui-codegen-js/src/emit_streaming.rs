@@ -608,15 +608,6 @@ function _strScriptOpen(ctx) {
 function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable, pendingDeferred, deferredOwnerTag) {
   const st = ctx.str;
   const firstCheckpoint = !st.bootstrapSent;
-  // Commit captured rendered tags into cumulative streaming inventory and encode only this checkpoint's delta.
-  const invDelta = [];
-  for (let i = 0; i < st.capTags.length; i++) {
-    const idx = _CIDX[st.capTags[i]];
-    if (idx !== undefined && !_hasBit(st.inventory, idx)) {
-      _setBit(st.inventory, idx);
-      _setBit(invDelta, idx);
-    }
-  }
   const allTags = _strExpandTags(st.capTags, ctx.reqPath);
   const newTmplTags = [];
   for (let i = 0; i < allTags.length; i++) {
@@ -710,13 +701,7 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     if (si !== undefined) _setBit(st.sentStyles, si);
   }
   const styleInv = (firstCheckpoint || styles.resNames.length > 0) ? _styleInvHex(styles.resNames, ksi) : "";
-  const knownInv = st.knownInv;
-  if (firstCheckpoint && knownInv && knownInv.length > 0) {
-    _mergeInvBytes(st.inventory, knownInv);
-    _mergeInvBytes(invDelta, knownInv);
-  }
-  const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags, knownInv) : null;
-  const invHex = _encTrimInv(invDelta);
+  const templatesJson = _HYDRATION ? _buildBootstrapTemplatesJson(newTmplTags) : null;
   _strPut(ctx, _strScriptOpen(ctx) + ">[" + seq + "," + kind + "," + target + "," + _writeBootstrapJson({
     sendBuildId: firstCheckpoint,
     styleInv,
@@ -728,7 +713,6 @@ function _strEmitRangeRecord(ctx, kind, target, declId, enclosingSpan, updatable
     chain: chainJson,
     stylesJson: styles.json,
     cssHrefs,
-    inv: invHex,
     nonce: ctx.nonce,
     stateRef,
     stateDelta,
@@ -2364,7 +2348,7 @@ export function streamResponse(options) {{
   const bodyInject = (options && options.bodyInject) ? options.bodyInject : null;
   const invOpt = (options && options.inventory) ? options.inventory : null;
   const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;
-  const knownInv = invOpt ? _resolveClientInv(invOpt) : null;
+  if (invOpt) _resolveClientInv(invOpt);
   const knownStyle = sInvOpt ? _resolveClientInv(sInvOpt) : null;
   let started = false, done = false, failed = false, awaitingAdvance = false, gen = null;
   const st = {{
@@ -2398,8 +2382,6 @@ export function streamResponse(options) {{
     deferred: Object.create(null),
     deferredCount: 0,
     bodyEnded: false,
-    inventory: [],
-    knownInv,
     knownStyle,
     sentTmpl: [],
     sentStyles: [],
@@ -2680,7 +2662,7 @@ export function renderStreaming(state, onChunk, options) {{
   const bodyInject = (options && options.bodyInject) ? options.bodyInject : null;
   const invOpt = (options && options.inventory) ? options.inventory : null;
   const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;
-  const knownInv = invOpt ? _resolveClientInv(invOpt) : null;
+  if (invOpt) _resolveClientInv(invOpt);
   const knownStyle = sInvOpt ? _resolveClientInv(sInvOpt) : null;
   const st = {{
     headMarker: false,
@@ -2713,8 +2695,6 @@ export function renderStreaming(state, onChunk, options) {{
     deferred: Object.create(null),
     deferredCount: 0,
     bodyEnded: false,
-    inventory: [],
-    knownInv,
     knownStyle,
     sentTmpl: [],
     sentStyles: [],

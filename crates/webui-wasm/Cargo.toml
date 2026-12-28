@@ -27,7 +27,7 @@ handler = ["handler-lite", "handler-streaming", "handler-partial", "microsoft-we
 handler-lite = ["dep:microsoft-webui-handler"]
 # Progressive `StreamingSession` exports (`Protocol::streamResponse`).
 handler-streaming = ["handler-lite", "microsoft-webui-handler/streaming-tape"]
-# Partial-navigation and component-template exports (`renderPartial`, `renderComponentTemplates`).
+# Partial-navigation exports (`renderPartial`).
 handler-partial = ["handler-lite", "dep:serde_json"]
 parser = ["dep:microsoft-webui-parser", "dep:serde-wasm-bindgen", "dep:serde_json", "microsoft-webui-protocol/serde", "microsoft-webui-protocol/projection-manifest", "microsoft-webui-protocol/content-identity"]
 

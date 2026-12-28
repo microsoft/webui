@@ -722,7 +722,6 @@ impl Protocol {
 
     fn request_index(&self) -> RequestProtocolIndex<'_> {
         RequestProtocolIndex {
-            component_index: &self.component_index,
             style_resource_index: self.style_resource_index(),
             route_index: self.route_index(),
             active_lazy: None,
@@ -1332,7 +1331,6 @@ impl ProtocolIndex {
 
     fn request_index(&mut self) -> RequestProtocolIndex<'_> {
         RequestProtocolIndex {
-            component_index: &self.component_index,
             style_resource_index: if self.style_resource_index.is_empty() {
                 &self.component_index
             } else {
@@ -1345,8 +1343,6 @@ impl ProtocolIndex {
 }
 
 struct RequestProtocolIndex<'a> {
-    #[allow(dead_code)]
-    component_index: &'a HashMap<String, u32>,
     style_resource_index: &'a HashMap<String, u32>,
     route_index: &'a CompiledRouteIndex,
     active_lazy: Option<&'a crate::lazy::LazySelection<'a>>,
