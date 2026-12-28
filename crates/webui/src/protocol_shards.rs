@@ -171,6 +171,17 @@ pub struct ProtocolShardsReport {
     pub shard_sizes: BTreeMap<String, usize>,
 }
 
+/// Precomputed build-time route-prefix hint for 1-RTT parallel SW cold boot
+/// (allows `sw-shards.js` to fetch `shell.bin` + initial route shards in parallel).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteShardHint {
+    /// Longest-prefix route path (e.g. `"/mail"`, `"/calendar"`).
+    pub prefix: String,
+    /// Required non-shell shard IDs in topological dependency order.
+    pub shard_ids: Vec<u32>,
+}
+
 /// Complete output produced when [`crate::BuildOptions::protocol_shards`] is enabled.
 #[derive(Debug, Clone)]
 pub struct ProtocolShardsOutput {
@@ -182,6 +193,8 @@ pub struct ProtocolShardsOutput {
     pub shards: Vec<ProtocolShardArtifact>,
     /// Precomputed offline route recipes for disk-only SW precaching.
     pub offline_routes: Vec<OfflineRouteRecipe>,
+    /// Compact route-prefix hints for 1-RTT parallel `shell + shard` cold-boot fetches.
+    pub route_hints: Vec<RouteShardHint>,
     /// Deterministic JSON content for `<out_dir>/shards.json`.
     pub manifest_json: String,
     /// Byte-level shell/shard size breakdown.
@@ -197,6 +210,7 @@ struct ManifestJson<'a> {
     shell: ManifestArtifactJson<'a>,
     shards: Vec<ManifestShardJson<'a>>,
     offline_routes: &'a [OfflineRouteRecipe],
+    route_hints: &'a [RouteShardHint],
 }
 
 #[derive(Serialize)]
@@ -426,23 +440,22 @@ pub fn partition_protocol(
     let shell_file_name = format!("shell.{shell_digest_hex}.bin");
     let shell_href = format!("{out_dir}/{shell_file_name}");
 
-    // Precompute exact offline route recipes using the real Rust route matcher.
-    let offline_routes = if options.offline_routes.is_empty() {
-        Vec::new()
-    } else {
-        let dir = ShardDirectory::from_shell(&shell_msg);
-        options
-            .offline_routes
-            .iter()
-            .map(|path| {
-                let plan = plan_route_shards(&dir, entry_slot, path, ShardPlanMode::Streaming);
-                OfflineRouteRecipe {
-                    path: path.clone(),
-                    shard_ids: plan.required_shards.to_vec(),
-                }
-            })
-            .collect()
-    };
+    // Precompute exact offline route recipes and 1-RTT route-prefix hints using
+    // the real Rust route matcher in Buffered mode (excluding unrelated
+    // cross-workspace shell `<if lazy>` overlays).
+    let dir = ShardDirectory::from_shell(&shell_msg);
+    let offline_routes: Vec<OfflineRouteRecipe> = options
+        .offline_routes
+        .iter()
+        .map(|path| {
+            let plan = plan_route_shards(&dir, entry_slot, path, ShardPlanMode::Buffered);
+            OfflineRouteRecipe {
+                path: path.clone(),
+                shard_ids: plan.required_shards.to_vec(),
+            }
+        })
+        .collect();
+    let route_hints = build_route_shard_hints(&dir, entry_slot, &shell_msg.routes);
 
     let manifest = ManifestJson {
         schema: "webui.protocol-shards/v1",
@@ -466,6 +479,7 @@ pub fn partition_protocol(
             })
             .collect(),
         offline_routes: &offline_routes,
+        route_hints: &route_hints,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest).map_err(|err| {
         WebUIError::InvalidBuildOptions(format!("failed to serialize shards.json: {err}"))
@@ -492,9 +506,73 @@ pub fn partition_protocol(
         },
         shards: shard_artifacts,
         offline_routes,
+        route_hints,
         manifest_json,
         report,
     })
+}
+
+fn build_route_shard_hints(
+    dir: &ShardDirectory,
+    entry_slot: u32,
+    routes: &[ShardRouteRecord],
+) -> Vec<RouteShardHint> {
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    let mut stack: Vec<(&WebUIFragmentRoute, String)> = routes
+        .iter()
+        .filter_map(|r| r.route.as_ref())
+        .map(|r| (r, String::new()))
+        .collect();
+    while let Some((route, parent)) = stack.pop() {
+        let full = join_route_path(&parent, &route.path);
+        // Extract the static literal prefix (stopping before any `:param` or `*splat`)
+        // so parameterized routes like `/mail/thread/:id` produce a clean `/mail/thread` hint.
+        let mut literal_prefix = String::new();
+        for seg in full.split('/').filter(|s| !s.is_empty()) {
+            if seg.starts_with(':') || seg.starts_with('*') {
+                break;
+            }
+            literal_prefix.push('/');
+            literal_prefix.push_str(seg);
+        }
+        if literal_prefix.is_empty() {
+            literal_prefix.push('/');
+        }
+        paths.insert(literal_prefix);
+        for child in &route.children {
+            stack.push((child, full.clone()));
+        }
+    }
+
+    // Deduplicate redundant child prefixes whose required shard set equals their parent's.
+    let mut raw_hints: Vec<RouteShardHint> = paths
+        .into_iter()
+        .filter_map(|prefix| {
+            let plan = plan_route_shards(dir, entry_slot, &prefix, ShardPlanMode::Buffered);
+            (!plan.required_shards.is_empty()).then_some(RouteShardHint {
+                prefix,
+                shard_ids: plan.required_shards.to_vec(),
+            })
+        })
+        .collect();
+    raw_hints.sort_by(|a, b| {
+        a.prefix
+            .len()
+            .cmp(&b.prefix.len())
+            .then(a.prefix.cmp(&b.prefix))
+    });
+    let mut compact: Vec<RouteShardHint> = Vec::with_capacity(raw_hints.len());
+    for hint in raw_hints {
+        let covered_by_parent = compact
+            .iter()
+            .rev()
+            .find(|parent| path_matches_prefix(&hint.prefix, &parent.prefix))
+            .is_some_and(|parent| parent.shard_ids == hint.shard_ids);
+        if !covered_by_parent {
+            compact.push(hint);
+        }
+    }
+    compact
 }
 
 /// Write immutable content-addressed shard and shell binaries to `out_dir`

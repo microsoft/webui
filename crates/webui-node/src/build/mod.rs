@@ -21,7 +21,7 @@ pub use types::{
     JsCssBundleOptions, JsCssBundleTier, JsCssManifest, JsCssManifestChunk, JsGeneratedDeclaration,
     JsGeneratedModule, JsLazyPackFile, JsProjectionManifest, JsProtocolArtifact,
     JsProtocolShardArtifact, JsProtocolShardGroup, JsProtocolShardOptions, JsProtocolShardsOutput,
-    JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
+    JsProtocolShardsReport, JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
 };
 
 pub(super) struct JsEmitConfig {
@@ -333,6 +333,20 @@ pub(super) fn js_build_result(
             })
             .collect(),
         manifest_json: out.manifest_json,
+        report: JsProtocolShardsReport {
+            monolithic_bytes: out.report.monolithic_bytes as u32,
+            shell_bytes: out.report.shell_bytes as u32,
+            shell_catalog_bytes: out.report.shell_catalog_bytes as u32,
+            shell_directory_bytes: out.report.shell_directory_bytes as u32,
+            shell_bodies_bytes: out.report.shell_bodies_bytes as u32,
+            total_shard_bytes: out.report.total_shard_bytes as u32,
+            shard_sizes: out
+                .report
+                .shard_sizes
+                .into_iter()
+                .map(|(k, v)| (k, v as u32))
+                .collect(),
+        },
     });
 
     Ok(JsBuildResult {

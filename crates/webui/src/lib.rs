@@ -55,7 +55,7 @@ pub use prepared_build::{prepare_build, PreparedBuild};
 pub use protocol_shards::{
     partition_protocol, write_protocol_shards, OfflineRouteRecipe, ProtocolArtifact,
     ProtocolShardArtifact, ProtocolShardGroup, ProtocolShardOptions, ProtocolShardSharedStrategy,
-    ProtocolShardsOutput, ProtocolShardsReport, DEFAULT_PROTOCOL_SHARDS_DIR,
+    ProtocolShardsOutput, ProtocolShardsReport, RouteShardHint, DEFAULT_PROTOCOL_SHARDS_DIR,
 };
 pub use runtime_features::{
     derive_runtime_features, derive_runtime_features_for_entry, refine_runtime_features_for_source,

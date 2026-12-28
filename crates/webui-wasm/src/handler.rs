@@ -573,15 +573,35 @@ impl PreparedShardRoute {
     }
 
     /// Render a full document or fragment using the pinned resident view.
+    ///
+    /// Optionally accepts `{ nonce?, headInject?, bodyInject?, inventory?, styleInventory? }`.
     #[wasm_bindgen(js_name = render)]
-    pub fn render(&self, state_json: &str) -> Result<String, JsValue> {
+    pub fn render(&self, state_json: &str, options: Option<Object>) -> Result<String, JsValue> {
+        let mut nonce = None;
+        let mut head_inject = None;
+        let mut body_inject = None;
+        let mut inventory = None;
+        let mut style_inventory = None;
+        if let Some(opts) = options {
+            nonce = shard_optional_string_prop(&opts, "nonce")?;
+            head_inject = shard_optional_string_prop(&opts, "headInject")?;
+            body_inject = shard_optional_string_prop(&opts, "bodyInject")?;
+            inventory = shard_optional_string_prop(&opts, "inventory")?;
+            style_inventory = shard_optional_string_prop(&opts, "styleInventory")?;
+        }
+        let mut render_options = RenderOptions::new(&self.entry, &self.request_path);
+        render_options.nonce = nonce.as_deref();
+        render_options.head_inject = head_inject.as_deref();
+        render_options.body_inject = body_inject.as_deref();
+        render_options.inventory = inventory.as_deref();
+        render_options.style_inventory = style_inventory.as_deref();
+
         let mut writer = StringWriter {
             content: String::with_capacity(4096),
         };
-        let options = RenderOptions::new(&self.entry, &self.request_path);
         let result = with_thread_local_tape(state_json, |tape| {
             self.inner
-                .render_with(&self.handler, tape, &options, &mut writer)
+                .render_with(&self.handler, tape, &render_options, &mut writer)
                 .map_err(shard_handler_error)
         })
         .unwrap_or_else(|error| {
@@ -622,6 +642,19 @@ impl PreparedShardRoute {
             .map(|inner| StreamingSession { inner })
             .map_err(shard_handler_error)
     }
+}
+
+#[cfg(feature = "handler-shards")]
+fn shard_optional_string_prop(options: &Object, key: &str) -> Result<Option<String>, JsValue> {
+    let value = Reflect::get(options, &JsValue::from_str(key))
+        .map_err(|_| JsValue::from_str(&format!("failed to read '{key}' option")))?;
+    if value.is_undefined() || value.is_null() {
+        return Ok(None);
+    }
+    value
+        .as_string()
+        .map(Some)
+        .ok_or_else(|| JsValue::from_str(&format!("'{key}' must be a string")))
 }
 
 #[cfg(feature = "handler-shards")]

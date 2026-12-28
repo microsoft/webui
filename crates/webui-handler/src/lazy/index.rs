@@ -19,7 +19,7 @@ pub(super) struct RecordPlan {
 }
 
 #[derive(Clone)]
-pub(super) enum Step {
+pub(crate) enum Step {
     Component {
         position: usize,
         attributes: Range<usize>,
@@ -93,26 +93,16 @@ impl LazyIndex {
     }
 
     /// Construct a [`LazyIndex`] from precomputed global `HAS_LAZY`/`HAS_OUTLET`
-    /// flags, compiling execution steps ONLY for resident fragment bodies.
+    /// flags only (for zero-clone sharded protocols where per-shard `LoadedShard`
+    /// owns compiled steps).
     #[cfg(feature = "shards")]
-    pub(crate) fn from_global_flags(
-        protocol: &WebUIProtocol,
-        ids: &[Arc<str>],
-        flags: &[u8],
-    ) -> Self {
-        let records = ids
+    pub(crate) fn from_flags_only(flags: &[u8]) -> Self {
+        let records = flags
             .iter()
-            .zip(flags.iter().copied())
-            .map(|(id, flag)| {
-                let steps = protocol
-                    .fragments
-                    .get(id.as_ref())
-                    .filter(|_| flag != 0)
-                    .map_or_else(Vec::new, compile_steps);
-                RecordPlan {
-                    flags: flag,
-                    steps: steps.into_boxed_slice(),
-                }
+            .copied()
+            .map(|flag| RecordPlan {
+                flags: flag,
+                steps: Box::default(),
             })
             .collect();
         Self { records }
@@ -151,6 +141,11 @@ fn propagate(flags: &mut [u8], reverse: &[Vec<usize>]) {
             }
         }
     }
+}
+
+#[cfg(feature = "shards")]
+pub(crate) fn compile_steps_for_list(list: &FragmentList) -> Box<[Step]> {
+    compile_steps(list).into_boxed_slice()
 }
 
 fn compile_steps(list: &FragmentList) -> Vec<Step> {

@@ -29,6 +29,19 @@ export interface OfflineRouteRecipe {
   readonly shardIds: readonly number[];
 }
 
+export interface RouteShardHint {
+  readonly prefix: string;
+  readonly shardIds: readonly number[];
+}
+
+export interface ShardedRenderOptions {
+  readonly nonce?: string;
+  readonly headInject?: string;
+  readonly bodyInject?: string;
+  readonly inventory?: string;
+  readonly styleInventory?: string;
+}
+
 export interface ProtocolShardManifest {
   readonly schema: 'webui.protocol-shards/v1';
   readonly buildId: string;
@@ -36,6 +49,7 @@ export interface ProtocolShardManifest {
   readonly shell: ProtocolArtifactDescriptor;
   readonly shards: readonly ProtocolShardDescriptor[];
   readonly offlineRoutes?: readonly OfflineRouteRecipe[];
+  readonly routeHints?: readonly RouteShardHint[];
 }
 
 export interface PreparedShardRouteHandle {
@@ -43,7 +57,7 @@ export interface PreparedShardRouteHandle {
   missingShardIds(): Uint32Array;
   isReady(): boolean;
   refresh(): boolean;
-  render(stateJson: string): string;
+  render(stateJson: string, options?: ShardedRenderOptions): string;
   renderPartial?(stateJson: string, styleInventory: string): string;
   free(): void;
 }
@@ -159,7 +173,11 @@ export interface ShardedProtocolManager<TProtocol extends ShardedWasmProtocol> {
    * Side-effect-free buffered `render()` with bounded 1-retry-per-shard
    * auto-loading for dynamically active cross-shard `<if lazy>` regions.
    */
-  renderBuffered(requestPath: string, stateJson: string): Promise<string>;
+  renderBuffered(
+    requestPath: string,
+    stateJson: string,
+    options?: ShardedRenderOptions,
+  ): Promise<string>;
   /**
    * Precache `shell` + selected/all shards to Cache Storage with 0 B WASM RAM.
    * Verifies byte length + SHA-256 via Web Crypto before writing to Cache Storage.
@@ -266,8 +284,48 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   let protocol: TProtocol | null = null;
   let shellInitPromise: Promise<TProtocol> | null = null;
   const inFlightShards = new Map<number, Promise<void>>();
+  const prefetchedShardBytes = new Map<
+    number,
+    Promise<{ readonly bytes: Uint8Array; readonly fromCache: boolean }>
+  >();
   let activeLeases = 0;
   const leaseWaiters: Array<() => void> = [];
+
+  const matchRouteHintShardIds = (requestPath: string): readonly number[] => {
+    const hints = manifest.routeHints;
+    if (!hints || hints.length === 0) return [];
+    const clean = (requestPath.split(/[?#]/, 1)[0] || '/').replace(/\/+$/, '') || '/';
+    let bestLen = -1;
+    let bestIds: readonly number[] = [];
+    for (let i = 0; i < hints.length; i++) {
+      const hint = hints[i];
+      const prefix = hint.prefix.replace(/\/+$/, '') || '/';
+      const matches =
+        prefix === '/'
+          ? clean.startsWith('/')
+          : clean === prefix || clean.startsWith(`${prefix}/`);
+      if (matches && prefix.length > bestLen) {
+        bestLen = prefix.length;
+        bestIds = hint.shardIds;
+      }
+    }
+    return bestIds;
+  };
+
+  const startHintedShardPrefetch = (requestPath: string): void => {
+    if (protocol !== null) return;
+    const hintIds = matchRouteHintShardIds(requestPath);
+    for (let i = 0; i < hintIds.length; i++) {
+      const id = hintIds[i];
+      if (prefetchedShardBytes.has(id) || inFlightShards.has(id)) continue;
+      const desc = descriptorsById.get(id);
+      if (!desc) continue;
+      const p = readOrFetchArtifact(desc, false);
+      // Swallow unhandled rejections if shell init fails before consumption.
+      void p.catch(() => {});
+      prefetchedShardBytes.set(id, p);
+    }
+  };
 
   const openCache = async (): Promise<Cache | null> => {
     if (!cachesApi) return null;
@@ -422,8 +480,13 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
 
     const work = (async () => {
       // Single integrity check: Rust `loadShard()` verifies exact byte length + SHA-256.
-      // Cache only AFTER `loadShard()` succeeds (and skip copying when already cached).
-      const { bytes, fromCache } = await readOrFetchArtifact(desc, false);
+      // Reuse any 1-RTT hinted prefetch in flight, and cache only AFTER `loadShard()` succeeds
+      // (skipping copy when already served from Cache Storage).
+      const prefetched = prefetchedShardBytes.get(shardId);
+      if (prefetched) prefetchedShardBytes.delete(shardId);
+      const { bytes, fromCache } = prefetched
+        ? await prefetched
+        : await readOrFetchArtifact(desc, false);
       if (myGen !== generation || protocol !== proto) {
         return;
       }
@@ -491,6 +554,8 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     mode: 'buffered' | 'streaming',
     fn: (route: PreparedShardRouteHandle, protocol: TProtocol) => Promise<T> | T,
   ): Promise<T> => {
+    // 1-RTT cold boot: kick off hinted route shard fetches in parallel with `ensureShell()`.
+    startHintedShardPrefetch(requestPath);
     const proto = await ensureShell();
     const myGen = generation;
     acquireLease();
@@ -546,8 +611,12 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
       return route.renderPartial(stateJson, styleInventory);
     });
 
-  const renderBuffered = (requestPath: string, stateJson: string): Promise<string> =>
-    runTypedBufferedWithRetry(requestPath, (route) => route.render(stateJson));
+  const renderBuffered = (
+    requestPath: string,
+    stateJson: string,
+    renderOptions?: ShardedRenderOptions,
+  ): Promise<string> =>
+    runTypedBufferedWithRetry(requestPath, (route) => route.render(stateJson, renderOptions));
 
   const precacheToDisk = async (precacheOpts: PrecacheDiskOptions = {}): Promise<number> => {
     const targetIds = new Set<number>();
@@ -590,6 +659,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   const release = async (): Promise<void> => {
     generation += 1;
     inFlightShards.clear();
+    prefetchedShardBytes.clear();
     if (activeLeases > 0) {
       await new Promise<void>((resolve) => {
         leaseWaiters.push(resolve);

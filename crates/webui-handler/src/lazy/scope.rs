@@ -8,9 +8,7 @@ use crate::{
 };
 use serde_json::Value;
 use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
-use webui_protocol::{
-    web_ui_fragment::Fragment, ConditionExpr, WebUIFragmentAttribute, WebUIProtocol,
-};
+use webui_protocol::{web_ui_fragment::Fragment, ConditionExpr, WebUIFragmentAttribute};
 use webui_state::{StateArrayRef, StateKind, StateRef};
 
 pub(super) struct Scope<'protocol, 'state> {
@@ -84,7 +82,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         &self,
         attribute: &'protocol WebUIFragmentAttribute,
         name: &'protocol str,
-        protocol: &WebUIProtocol,
+        render: &crate::ResolvedRenderFragmentIndex<'protocol>,
         target: &mut Scope<'protocol, 'state>,
     ) -> Result<()> {
         if attribute.attr_skip {
@@ -94,7 +92,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
             Some(Value::Bool(self.condition(condition)?))
         } else if !attribute.template.is_empty() {
             Some(Value::String(
-                self.template_attribute(protocol, &attribute.template)?,
+                self.template_attribute(render, &attribute.template)?,
             ))
         } else if attribute.raw_value {
             Some(Value::String(attribute.value.clone()))
@@ -128,13 +126,19 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         Ok(())
     }
 
-    fn template_attribute(&self, protocol: &WebUIProtocol, id: &str) -> Result<String> {
-        let list = protocol
-            .fragments
-            .get(id)
+    fn template_attribute(
+        &self,
+        render: &crate::ResolvedRenderFragmentIndex<'protocol>,
+        id: &str,
+    ) -> Result<String> {
+        let slot = render
+            .index(id)
             .ok_or_else(|| HandlerError::MissingFragment(id.to_owned()))?;
-        let mut value = String::with_capacity(crate::template_attr_capacity(&list.fragments));
-        for fragment in &list.fragments {
+        let list = render
+            .list(slot)
+            .ok_or_else(|| HandlerError::MissingFragment(id.to_owned()))?;
+        let mut value = String::with_capacity(crate::template_attr_capacity(list.fragments));
+        for fragment in list.fragments {
             match fragment.fragment.as_ref() {
                 Some(Fragment::Raw(raw)) => value.push_str(&raw.value),
                 Some(Fragment::Signal(signal)) => {

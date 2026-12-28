@@ -162,7 +162,7 @@ function buildTestFixture() {
           missing = req.filter((id) => !self.loaded.has(id));
           return missing.length === 0;
         },
-        render: (stateJson: string) => {
+        render: (stateJson: string, options?: { nonce?: string }) => {
           if (stateJson.includes('"overlay":true') && !self.loaded.has(2)) {
             const err = Object.assign(new Error('missing overlays'), {
               code: 'WEBUI_MISSING_SHARD' as const,
@@ -171,7 +171,8 @@ function buildTestFixture() {
             });
             throw err;
           }
-          return `<html>${path}:${stateJson}</html>`;
+          const nonceTag = options?.nonce ? `:nonce=${options.nonce}` : '';
+          return `<html>${path}:${stateJson}${nonceTag}</html>`;
         },
         renderPartial: (stateJson: string, inv: string) => {
           if (stateJson.includes('"overlay":true') && !self.loaded.has(2)) {
@@ -337,4 +338,49 @@ test('handleWarmMessage ignores mismatched buildId, isPrefetchRequest detects he
     true,
   );
   assert.equal(isMissingShardError(new Error('other')), false);
+});
+
+test('routeHints fetches shell and initial route shard in parallel (1 RTT) and renderBuffered forwards nonce', async () => {
+  const { manifest, fetchImpl, MockProtocol } = buildTestFixture();
+  const hintedManifest: ProtocolShardManifest = {
+    ...manifest,
+    routeHints: [{ prefix: '/mail', shardIds: [1] }],
+  };
+  const cachesImpl = makeMemoryCaches();
+  const requestedUrls: string[] = [];
+  let releaseShell!: () => void;
+  const shellGate = new Promise<void>((r) => {
+    releaseShell = r;
+  });
+
+  const parallelFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    requestedUrls.push(url);
+    if (url.includes('shell')) {
+      await shellGate;
+    }
+    return fetchImpl(input, init);
+  };
+
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest: hintedManifest,
+    fetchImpl: parallelFetch,
+    cachesImpl,
+  });
+
+  const renderPromise = manager.renderBuffered('/mail', '{"overlay":false}', {
+    nonce: 'csp-abc',
+  });
+
+  // Yield a tick while shell is still blocked: shard 1 MUST already have started fetching!
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(requestedUrls.length, 2, 'shell and hinted shard must start in parallel (1 RTT)');
+  assert.ok(requestedUrls.some((u) => u.includes('shell')));
+  assert.ok(requestedUrls.some((u) => u.includes('shard.mail')));
+
+  releaseShell();
+  const html = await renderPromise;
+  assert.equal(html, '<html>/mail:{"overlay":false}:nonce=csp-abc</html>');
+  assert.equal(requestedUrls.length, 2, 'hinted shard must not be fetched twice');
 });

@@ -81,15 +81,30 @@ impl WebUIHandler {
             let protocol = context.protocol;
             let request_path = context.request_path;
             let route_index = context.route_index;
+            #[cfg(feature = "shards")]
+            let resident = context.render_fragments.resident();
             let reachable = {
                 let streaming = streaming_state(context)?;
-                crate::route_handler::collect_reachable_components_from_roots(
-                    protocol,
-                    &streaming.checkpoint_walk_roots,
-                    streaming.component_reachability,
-                    request_path,
-                    route_index,
-                )
+                #[cfg(feature = "shards")]
+                {
+                    crate::route_handler::collect_reachable_components_from_roots_with_resident(
+                        (protocol, resident),
+                        &streaming.checkpoint_walk_roots,
+                        streaming.component_reachability,
+                        request_path,
+                        route_index,
+                    )
+                }
+                #[cfg(not(feature = "shards"))]
+                {
+                    crate::route_handler::collect_reachable_components_from_roots(
+                        protocol,
+                        &streaming.checkpoint_walk_roots,
+                        streaming.component_reachability,
+                        request_path,
+                        route_index,
+                    )
+                }
             };
             replace_checkpoint_reachability(streaming_state(context)?, component_index, &reachable);
         }
@@ -278,7 +293,7 @@ impl WebUIHandler {
         }
         if context.has_style_only_inlined && (has_link_strategy || has_module_strategy) {
             crate::collect_style_only_inlined_assets(
-                context.protocol,
+                (context.protocol, context.render_fragments.raw_index()),
                 &context.rendered_components,
                 &component_styles,
                 (&mut css_hrefs, &mut style_specs, &mut deferred_css_modules),

@@ -21,13 +21,14 @@ use webui_state::{StateArrayRef, StateRef};
 
 pub(crate) use index::LazyIndex;
 #[cfg(feature = "shards")]
-pub(crate) use index::{HAS_LAZY, HAS_OUTLET};
+pub(crate) use index::{compile_steps_for_list, Step as LazyStep, HAS_LAZY, HAS_OUTLET};
 pub(crate) type LazySelection<'a> = HashSet<&'a str>;
 
 pub(crate) const MAX_PLAN_STEPS: usize = 1_000_000;
 pub(crate) const MAX_PLAN_DEPTH: usize = 1024;
 
 pub(crate) struct SelectionInput<'protocol, 'state, 'index> {
+    #[allow(dead_code)]
     pub(crate) protocol: &'protocol WebUIProtocol,
     pub(crate) render: &'index ResolvedRenderFragmentIndex<'protocol>,
     pub(crate) index: &'protocol LazyIndex,
@@ -113,10 +114,13 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
     }
 
     fn record(&self, slot: usize) -> Result<RenderFragmentList<'protocol>> {
-        self.input
-            .render
-            .list(slot)
-            .ok_or_else(|| HandlerError::Invariant("lazy selection lost a compiled record".into()))
+        self.input.render.list(slot).ok_or_else(|| {
+            if let Some(id) = self.input.render.id(slot) {
+                HandlerError::MissingFragment(id.to_owned())
+            } else {
+                HandlerError::Invariant("lazy selection lost a compiled record".into())
+            }
+        })
     }
 
     fn target(&self, id: &str) -> Result<usize> {
@@ -161,7 +165,15 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 next,
                 matched,
             } => {
-                let Some(step) = self.input.index.records[slot].steps.get(next).cloned() else {
+                #[cfg(feature = "shards")]
+                let step = if let Some(res) = self.input.render.resident() {
+                    res.lazy_step(slot, next)
+                } else {
+                    self.input.index.records[slot].steps.get(next).cloned()
+                };
+                #[cfg(not(feature = "shards"))]
+                let step = self.input.index.records[slot].steps.get(next).cloned();
+                let Some(step) = step else {
                     return Ok(());
                 };
                 let consumed = match (&step, matched) {
@@ -242,7 +254,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                             self.values().attribute(
                                 attribute,
                                 name,
-                                self.input.protocol,
+                                self.input.render,
                                 &mut scope,
                             )?;
                         }

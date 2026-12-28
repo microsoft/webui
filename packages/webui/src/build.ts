@@ -225,6 +225,17 @@ export interface ProtocolShardArtifact extends ProtocolArtifact {
   recordCount: number;
 }
 
+/** Byte-level shell and shard breakdown report for budget verification. */
+export interface ProtocolShardsReport {
+  readonly monolithicBytes: number;
+  readonly shellBytes: number;
+  readonly shellCatalogBytes: number;
+  readonly shellDirectoryBytes: number;
+  readonly shellBodiesBytes: number;
+  readonly totalShardBytes: number;
+  readonly shardSizes: Record<string, number>;
+}
+
 /** Route-split protocol shell, shard binaries, and `shards.json` bootstrap manifest. */
 export interface ProtocolShardsOutput {
   /** Validated output-relative POSIX subdirectory. */
@@ -235,6 +246,8 @@ export interface ProtocolShardsOutput {
   shards: readonly ProtocolShardArtifact[];
   /** Deterministic JSON content for `<outDir>/shards.json`. */
   manifestJson: string;
+  /** Byte-level shell/shard size breakdown report. */
+  report: ProtocolShardsReport;
 }
 
 /** Options for compiling a WebUI application. */

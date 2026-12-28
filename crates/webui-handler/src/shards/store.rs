@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Allocation-conscious sharded [`Protocol`] store, atomic route reservations,
-//! cached immutable [`PreparedShardView`]s, and bounded LRU eviction.
+//! Zero-clone sharded [`Protocol`] store, per-shard compiled execution slices,
+//! lightweight 32-byte [`ResidentSnapshot`] pinning, and bounded LRU eviction.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,31 +14,159 @@ use webui_protocol::shards::{
 };
 use webui_protocol::{
     FragmentList, ProtocolShardDescriptor, ProtocolShell, ShardBoundaryClass, ShardBoundaryInfo,
-    ShardRouteRecord, WebUIProtocol,
+    ShardRouteRecord,
 };
 use webui_state::StateSource;
 
-use crate::lazy::LazyIndex;
+use crate::lazy::{compile_steps_for_list, LazyIndex, LazyStep};
 use crate::route_handler::{BoundaryDeclaration, BoundaryDeclarationIndex, BoundaryHydrationClass};
 use crate::route_matcher::CompiledRouteIndex;
 use crate::shards::planner::{plan_route_shards, RouteShardPlan, ShardDirectory, ShardPlanMode};
 use crate::shards::{MissingShardError, ShardRef};
 use crate::streaming::{SessionOptions, StreamingSession};
-use crate::{HandlerError, Protocol, RenderOptions, ResponseWriter, Result, WebUIHandler};
+use crate::{
+    compile_shard_render_metadata, HandlerError, Protocol, RenderFragmentList,
+    RenderFragmentMetadata, RenderOptions, ResponseWriter, Result, WebUIHandler,
+};
 
-/// Maximum cached prepared views per sharded [`Protocol`] (bounded FIFO/LRU).
-const MAX_CACHED_VIEWS: usize = 16;
-
-/// Immutable decoded bodies for one loaded shard (including shell shard 0).
+/// Immutable decoded bodies and precompiled execution metadata for ONE shard
+/// (including shell shard 0). Owned once behind `Arc<LoadedShard>` and never cloned.
 pub(crate) struct LoadedShard {
-    pub(crate) global_slots: Box<[u32]>,
     pub(crate) bodies: Box<[FragmentList]>,
+    pub(crate) metadata: Box<[RenderFragmentMetadata]>,
+    pub(crate) ranges: Box<[u32]>,
+    pub(crate) attr_names: Box<str>,
+    pub(crate) lazy_steps: Box<[Box<[LazyStep]>]>,
 }
 
-/// Immutable, reusable working-set view holding only the shell + required
-/// resident shards for a route family (e.g. `[common, mail]`).
-pub(crate) struct PreparedShardView {
-    pub(crate) working_protocol: Arc<Protocol>,
+impl LoadedShard {
+    pub(crate) fn compile(
+        protocol: &Protocol,
+        directory: &ShardDirectory,
+        global_slots: &[u32],
+        bodies: Vec<FragmentList>,
+    ) -> Self {
+        let compiled = compile_shard_render_metadata(
+            protocol.protocol(),
+            &bodies,
+            protocol.fragment_slots_map(),
+            protocol.component_index(),
+            protocol.prepared_shadow_styles(),
+        );
+        let lazy_steps: Vec<Box<[LazyStep]>> = global_slots
+            .iter()
+            .zip(bodies.iter())
+            .map(|(&global_slot, list)| {
+                let flags = directory
+                    .records
+                    .get(global_slot as usize)
+                    .map_or(0, |r| r.flags);
+                if flags & (SHARD_FLAG_HAS_LAZY | SHARD_FLAG_HAS_OUTLET) != 0 {
+                    compile_steps_for_list(list)
+                } else {
+                    Box::default()
+                }
+            })
+            .collect();
+        Self {
+            bodies: bodies.into_boxed_slice(),
+            metadata: compiled.metadata,
+            ranges: compiled.ranges,
+            attr_names: compiled.attr_names,
+            lazy_steps: lazy_steps.into_boxed_slice(),
+        }
+    }
+}
+
+/// Tiny (~32 bytes on `wasm32`) immutable per-request snapshot of currently
+/// resident `Arc<LoadedShard>` handles (index `0` = shell, `1..=N` = loaded shards).
+///
+/// Captures ALL currently resident shards so dynamically loaded retry shards
+/// (e.g. `overlays` loaded on `WEBUI_MISSING_SHARD`) are visible immediately,
+/// while pinning every active `Arc<LoadedShard>` against concurrent `evict_shard`.
+pub(crate) struct ResidentSnapshot {
+    pub(crate) directory: Arc<ShardDirectory>,
+    pub(crate) loaded: Box<[Option<Arc<LoadedShard>>]>,
+}
+
+impl ResidentSnapshot {
+    /// O(1) zero-hash direct render-list lookup by dense global slot.
+    #[inline]
+    pub(crate) fn render_list(
+        &self,
+        global_slot: usize,
+        route_presence: &[u64],
+    ) -> Option<RenderFragmentList<'_>> {
+        let loc = *self.directory.locations.get(global_slot)?;
+        let shard = self.loaded.get(loc.owner as usize)?.as_ref()?;
+        let local = loc.local_slot as usize;
+        let body = shard.bodies.get(local)?;
+        let start = *shard.ranges.get(local)? as usize;
+        let end = *shard.ranges.get(local + 1)? as usize;
+        let metadata = shard.metadata.get(start..end)?;
+        let has_routes = route_presence
+            .get(global_slot / 64)
+            .is_some_and(|word| word & (1u64 << (global_slot % 64)) != 0);
+        Some(RenderFragmentList {
+            fragments: &body.fragments,
+            metadata,
+            attr_names: &shard.attr_names,
+            contains_boundary: body.contains_boundary,
+            has_routes,
+        })
+    }
+
+    /// O(1) direct fragment body lookup by dense global slot.
+    #[inline]
+    pub(crate) fn fragment_by_slot(&self, global_slot: usize) -> Option<&FragmentList> {
+        let loc = *self.directory.locations.get(global_slot)?;
+        let shard = self.loaded.get(loc.owner as usize)?.as_ref()?;
+        shard.bodies.get(loc.local_slot as usize)
+    }
+
+    /// Look up a fragment body by ID, distinguishing unknown IDs (`Ok(None)`),
+    /// declared-but-unloaded shards (`Err(MissingShard)`), and resident bodies (`Ok(Some)`).
+    #[inline]
+    pub(crate) fn fragment_by_id(&self, id: &str) -> Result<Option<&FragmentList>> {
+        let Some(slot) = self.directory.slot(id) else {
+            return Ok(None);
+        };
+        let loc = self.directory.locations[slot as usize];
+        let Some(shard) = self.loaded.get(loc.owner as usize).and_then(Option::as_ref) else {
+            return Err(self.missing_shard_error(loc.owner, id));
+        };
+        Ok(shard.bodies.get(loc.local_slot as usize))
+    }
+
+    /// O(1) direct lazy step lookup from the owning resident shard.
+    #[inline]
+    pub(crate) fn lazy_step(&self, global_slot: usize, next: usize) -> Option<LazyStep> {
+        let loc = *self.directory.locations.get(global_slot)?;
+        let shard = self.loaded.get(loc.owner as usize)?.as_ref()?;
+        shard
+            .lazy_steps
+            .get(loc.local_slot as usize)?
+            .get(next)
+            .cloned()
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn missing_shard_error(&self, shard_id: u32, fragment_id: &str) -> HandlerError {
+        let (shard_name, href) = shard_id
+            .checked_sub(1)
+            .and_then(|idx| self.directory.descriptors.get(idx as usize))
+            .map_or_else(
+                || (format!("shard-{shard_id}"), String::new()),
+                |d| (d.name.clone(), d.href.clone()),
+            );
+        HandlerError::MissingShard(Box::new(MissingShardError {
+            shard_id,
+            shard_name,
+            href,
+            fragment_id: fragment_id.to_string(),
+        }))
+    }
 }
 
 struct ShardRegistry {
@@ -47,8 +175,6 @@ struct ShardRegistry {
     /// Most-recently-used at the back; updated only at route acquisition / load.
     lru: Vec<u32>,
     max_loaded: Option<usize>,
-    /// Cached immutable working-set views keyed by sorted resident shard IDs.
-    views: Vec<(Box<[u32]>, Arc<PreparedShardView>)>,
 }
 
 impl ShardRegistry {
@@ -58,7 +184,6 @@ impl ShardRegistry {
             reservations: vec![0; shard_count + 1].into_boxed_slice(),
             lru: Vec::new(),
             max_loaded: None,
-            views: Vec::new(),
         }
     }
 
@@ -78,10 +203,6 @@ impl ShardRegistry {
         }
     }
 
-    fn invalidate_views_containing(&mut self, shard_id: u32) {
-        self.views.retain(|(ids, _)| !ids.contains(&shard_id));
-    }
-
     fn evict_one_unreserved(&mut self, protected: &[u32]) -> bool {
         let victim_pos = self.lru.iter().position(|&id| {
             let idx = id as usize;
@@ -96,7 +217,6 @@ impl ShardRegistry {
         if let Some(slot) = self.loaded.get_mut(victim_id as usize) {
             *slot = None;
         }
-        self.invalidate_views_containing(victim_id);
         true
     }
 
@@ -126,75 +246,34 @@ impl ShardRegistry {
         }
     }
 
-    fn lookup_view(&self, shard_ids: &[u32]) -> Option<Arc<PreparedShardView>> {
-        self.views
-            .iter()
-            .find(|(ids, _)| ids.as_ref() == shard_ids)
-            .map(|(_, view)| Arc::clone(view))
-    }
-
-    fn insert_view(&mut self, shard_ids: Box<[u32]>, view: Arc<PreparedShardView>) {
-        if self
-            .views
-            .iter()
-            .any(|(ids, _)| ids.as_ref() == shard_ids.as_ref())
-        {
-            return;
+    fn snapshot(
+        &self,
+        directory: &Arc<ShardDirectory>,
+        shell: &Arc<LoadedShard>,
+    ) -> ResidentSnapshot {
+        let mut loaded = Vec::with_capacity(self.loaded.len());
+        loaded.push(Some(Arc::clone(shell)));
+        for slot in self.loaded.iter().skip(1) {
+            loaded.push(slot.as_ref().map(Arc::clone));
         }
-        if self.views.len() >= MAX_CACHED_VIEWS {
-            self.views.remove(0);
+        ResidentSnapshot {
+            directory: Arc::clone(directory),
+            loaded: loaded.into_boxed_slice(),
         }
-        self.views.push((shard_ids, view));
     }
 }
 
-/// Core runtime store owned by a sharded [`Protocol`].
+/// Core runtime shard registry owned directly by the SINGLE shell [`Protocol`].
+///
+/// Stores zero duplicate `catalog`s and zero cached cloned `Protocol` views.
 pub(crate) struct ShardedStore {
     pub(crate) directory: Arc<ShardDirectory>,
-    pub(crate) catalog: WebUIProtocol,
     pub(crate) routes: Box<[ShardRouteRecord]>,
-    pub(crate) boundaries: Box<[ShardBoundaryInfo]>,
-    pub(crate) has_virtual_repeats: bool,
-    pub(crate) misplaced_streaming_root_openings: bool,
     pub(crate) shell: Arc<LoadedShard>,
     registry: Mutex<ShardRegistry>,
 }
 
 impl ShardedStore {
-    pub(crate) fn from_shell(
-        shell: ProtocolShell,
-    ) -> std::result::Result<Arc<Self>, webui_protocol::ProtocolError> {
-        let directory = Arc::new(ShardDirectory::from_shell(&shell));
-        let catalog = shell.catalog.ok_or_else(|| {
-            webui_protocol::ProtocolError::Validation("ProtocolShell missing catalog".to_string())
-        })?;
-        let mut global_slots = Vec::with_capacity(shell.shell_bodies.len());
-        let mut bodies = Vec::with_capacity(shell.shell_bodies.len());
-        for entry in shell.shell_bodies {
-            let body = entry.body.ok_or_else(|| {
-                webui_protocol::ProtocolError::Validation(
-                    "ProtocolShell shell_body missing FragmentList".to_string(),
-                )
-            })?;
-            global_slots.push(entry.global_slot);
-            bodies.push(body);
-        }
-        let shard_count = directory.descriptors.len();
-        Ok(Arc::new(Self {
-            directory,
-            catalog,
-            routes: shell.routes.into_boxed_slice(),
-            boundaries: shell.boundaries.into_boxed_slice(),
-            has_virtual_repeats: shell.has_virtual_repeats,
-            misplaced_streaming_root_openings: shell.misplaced_streaming_root_openings,
-            shell: Arc::new(LoadedShard {
-                global_slots: global_slots.into_boxed_slice(),
-                bodies: bodies.into_boxed_slice(),
-            }),
-            registry: Mutex::new(ShardRegistry::new(shard_count)),
-        }))
-    }
-
     pub(crate) fn descriptor(&self, shard_id: u32) -> Option<&ProtocolShardDescriptor> {
         shard_id
             .checked_sub(1)
@@ -247,13 +326,17 @@ impl ShardedStore {
         Ok(missing)
     }
 
-    pub(crate) fn load_shard(&self, shard_id: u32, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn load_shard(
+        &self,
+        protocol: &Protocol,
+        shard_id: u32,
+        bytes: &[u8],
+    ) -> Result<()> {
         let desc = self.descriptor(shard_id).ok_or_else(|| {
             HandlerError::Protocol(webui_protocol::ProtocolError::Validation(format!(
                 "unknown shard_id {shard_id}"
             )))
         })?;
-        // Fast idempotency check before decoding/hashing when already resident.
         {
             let mut reg = lock_registry(&self.registry)?;
             if reg
@@ -264,12 +347,14 @@ impl ShardedStore {
                 reg.touch_lru(shard_id);
                 return Ok(());
             }
+            // Evict obsolete unreserved shards BEFORE decoding incoming bytes
+            // so `dlmalloc` reuses freed blocks instead of growing WASM pages!
+            reg.evict_to_budget(shard_id, &desc.depends_on);
         }
 
-        // Verify exact byte length + SHA-256 + directory edges outside the lock.
         let shard = decode_protocol_shard(
             bytes,
-            &self.catalog.build_id,
+            &protocol.protocol().build_id,
             desc,
             &self.directory_as_infos(),
             &self.routes,
@@ -287,13 +372,14 @@ impl ShardedStore {
             global_slots.push(entry.global_slot);
             bodies.push(body);
         }
-        let loaded = Arc::new(LoadedShard {
-            global_slots: global_slots.into_boxed_slice(),
-            bodies: bodies.into_boxed_slice(),
-        });
+        let loaded = Arc::new(LoadedShard::compile(
+            protocol,
+            &self.directory,
+            &global_slots,
+            bodies,
+        ));
 
         let mut reg = lock_registry(&self.registry)?;
-        // Evict obsolete unreserved shards BEFORE inserting to keep memory bounded.
         reg.evict_to_budget(shard_id, &desc.depends_on);
         if let Some(slot) = reg.loaded.get_mut(shard_id as usize) {
             *slot = Some(loaded);
@@ -316,7 +402,6 @@ impl ShardedStore {
             .is_some();
         if was_loaded {
             reg.remove_from_lru(shard_id);
-            reg.invalidate_views_containing(shard_id);
         }
         was_loaded
     }
@@ -348,66 +433,35 @@ impl ShardedStore {
         }
     }
 
-    /// Acquire (or build and cache) an immutable working-set [`PreparedShardView`]
-    /// for `(entry_id, request_path, mode)`. Fails explicitly with
-    /// [`HandlerError::MissingShard`] if any required shard is not loaded.
-    pub(crate) fn resolve_view_for_route(
+    /// Verify all shards required by `(entry_id, request_path, mode)` are
+    /// resident and capture a tiny 32-byte [`ResidentSnapshot`] containing ALL
+    /// currently loaded shards (zero `Protocol` / `FragmentList` cloning).
+    pub(crate) fn snapshot_for_route(
         &self,
         entry_id: &str,
         request_path: &str,
         mode: ShardPlanMode,
-    ) -> Result<Arc<PreparedShardView>> {
+    ) -> Result<ResidentSnapshot> {
         let plan = self.plan_for_route(entry_id, request_path, mode)?;
-        self.acquire_view_for_required(&plan.required_shards, entry_id)
-    }
-
-    fn acquire_view_for_required(
-        &self,
-        required: &[u32],
-        trigger_fragment: &str,
-    ) -> Result<Arc<PreparedShardView>> {
-        let loaded_arcs = {
-            let mut reg = lock_registry(&self.registry)?;
-            for &id in required {
-                reg.touch_lru(id);
-            }
-            if let Some(cached) = reg.lookup_view(required) {
-                return Ok(cached);
-            }
-            let mut arcs = Vec::with_capacity(required.len());
-            for &id in required {
-                let Some(arc) = reg.loaded.get(id as usize).and_then(Option::as_ref) else {
-                    return Err(self.missing_shard_error(id, trigger_fragment));
-                };
-                arcs.push(Arc::clone(arc));
-            }
-            arcs
-        };
-
-        let working = build_working_set_protocol(self, &loaded_arcs);
-        let view = Arc::new(PreparedShardView {
-            working_protocol: Arc::new(working),
-        });
-
         let mut reg = lock_registry(&self.registry)?;
-        // Only cache the view if all member shards are still resident.
-        let all_still_resident = required
-            .iter()
-            .all(|&id| reg.loaded.get(id as usize).is_some_and(Option::is_some));
-        if all_still_resident {
-            reg.insert_view(required.to_vec().into_boxed_slice(), Arc::clone(&view));
+        for &id in &plan.required_shards {
+            if reg.loaded.get(id as usize).is_none_or(Option::is_none) {
+                return Err(self.missing_shard_error(id, entry_id));
+            }
+            reg.touch_lru(id);
         }
-        Ok(view)
+        Ok(reg.snapshot(&self.directory, &self.shell))
     }
 
     pub(crate) fn prepare_route(
-        self: &Arc<Self>,
+        &self,
+        protocol: &Arc<Protocol>,
         entry_id: &str,
         request_path: &str,
         mode: ShardPlanMode,
     ) -> Result<PreparedShardRoute> {
         let plan = self.plan_for_route(entry_id, request_path, mode)?;
-        let (missing, cached_view) = {
+        let (missing, snapshot) = {
             let mut reg = lock_registry(&self.registry)?;
             let mut missing = Vec::new();
             for &id in &plan.required_shards {
@@ -419,30 +473,22 @@ impl ShardedStore {
                     missing.push(id);
                 }
             }
-            let cached = if missing.is_empty() {
-                reg.lookup_view(&plan.required_shards)
+            let snap = if missing.is_empty() {
+                Some(Arc::new(reg.snapshot(&self.directory, &self.shell)))
             } else {
                 None
             };
-            (missing, cached)
-        };
-
-        let view = if let Some(v) = cached_view {
-            Some(v)
-        } else if missing.is_empty() {
-            Some(self.acquire_view_for_required(&plan.required_shards, entry_id)?)
-        } else {
-            None
+            (missing, snap)
         };
 
         Ok(PreparedShardRoute {
-            store: Arc::clone(self),
+            protocol: Arc::clone(protocol),
             entry_id: entry_id.to_string(),
             request_path: request_path.to_string(),
             mode,
             required_shards: plan.required_shards,
             missing_shards: missing,
-            view,
+            snapshot,
         })
     }
 
@@ -494,15 +540,17 @@ impl ShardedStore {
 /// Prepared, reservation-holding route handle returned by
 /// [`Protocol::prepare_shard_route`].
 ///
-/// Releases its shard reservations automatically on [`Drop`].
+/// Pins the single shell [`Protocol`] and a tiny 32-byte [`ResidentSnapshot`]
+/// (zero protocol/catalog/fragment cloning), automatically exposing any
+/// dynamically loaded retry shards on `refresh()`. Releases reservations on `Drop`.
 pub struct PreparedShardRoute {
-    store: Arc<ShardedStore>,
+    protocol: Arc<Protocol>,
     entry_id: String,
     request_path: String,
     mode: ShardPlanMode,
     required_shards: Box<[u32]>,
     missing_shards: Vec<u32>,
-    view: Option<Arc<PreparedShardView>>,
+    snapshot: Option<Arc<ResidentSnapshot>>,
 }
 
 impl PreparedShardRoute {
@@ -518,10 +566,10 @@ impl PreparedShardRoute {
         &self.missing_shards
     }
 
-    /// Whether every required shard is resident and the prepared view is ready.
+    /// Whether every required shard is resident and the pinned snapshot is ready.
     #[must_use]
     pub fn is_ready(&self) -> bool {
-        self.missing_shards.is_empty() && self.view.is_some()
+        self.missing_shards.is_empty() && self.snapshot.is_some()
     }
 
     /// Planning mode used when preparing this route.
@@ -530,47 +578,50 @@ impl PreparedShardRoute {
         self.mode
     }
 
-    /// Re-check residency after the host calls [`Protocol::load_shard`] for any
-    /// missing shard IDs, without rematching the route path.
+    /// Re-check residency after calling [`Protocol::load_shard`], capturing ALL
+    /// currently resident shards (including dynamically loaded retry shards)
+    /// without rematching the route path or cloning any protocol data.
     pub fn refresh(&mut self) -> Result<bool> {
-        let missing = {
-            let reg = lock_registry(&self.store.registry)?;
+        let Some(store) = self.protocol.sharded_store() else {
+            return Err(HandlerError::Invariant(
+                "PreparedShardRoute belongs to a non-sharded Protocol".to_string(),
+            ));
+        };
+        let (missing, snap) = {
+            let reg = lock_registry(&store.registry)?;
             let mut list = Vec::new();
             for &id in &self.required_shards {
                 if reg.loaded.get(id as usize).is_none_or(Option::is_none) {
                     list.push(id);
                 }
             }
-            list
+            let snap = if list.is_empty() {
+                Some(Arc::new(reg.snapshot(&store.directory, &store.shell)))
+            } else {
+                None
+            };
+            (list, snap)
         };
         self.missing_shards = missing;
-        if self.missing_shards.is_empty() {
-            self.view = Some(
-                self.store
-                    .acquire_view_for_required(&self.required_shards, &self.entry_id)?,
-            );
-            Ok(true)
-        } else {
-            self.view = None;
-            Ok(false)
-        }
+        self.snapshot = snap;
+        Ok(self.is_ready())
     }
 
-    fn require_view(&self) -> Result<&Arc<PreparedShardView>> {
+    fn require_snapshot(&self) -> Result<&Arc<ResidentSnapshot>> {
         if let Some(first_missing) = self.missing_shards.first().copied() {
-            return Err(self
-                .store
-                .missing_shard_error(first_missing, &self.entry_id));
+            if let Some(store) = self.protocol.sharded_store() {
+                return Err(store.missing_shard_error(first_missing, &self.entry_id));
+            }
         }
-        self.view.as_ref().ok_or_else(|| {
+        self.snapshot.as_ref().ok_or_else(|| {
             HandlerError::Invariant(
-                "PreparedShardRoute view unavailable; call refresh() after load_shard()"
+                "PreparedShardRoute snapshot unavailable; call refresh() after load_shard()"
                     .to_string(),
             )
         })
     }
 
-    /// Render a full document or fragment using the pinned resident view.
+    /// Render a full document or fragment using the pinned zero-clone snapshot.
     pub fn render_with<S: StateSource + ?Sized>(
         &self,
         handler: &WebUIHandler,
@@ -578,34 +629,32 @@ impl PreparedShardRoute {
         options: &RenderOptions<'_>,
         writer: &mut dyn ResponseWriter,
     ) -> Result<()> {
-        let view = self.require_view()?;
-        handler.render(&view.working_protocol, state, options, writer)
+        let snap = self.require_snapshot()?;
+        handler.render_with_snapshot((&self.protocol, snap), state, options, writer)
     }
 
-    /// Produce a partial-navigation JSON response from serialized JSON state.
+    /// Produce a partial-navigation JSON response using the pinned zero-clone snapshot.
     pub fn render_partial_json(&self, state_json: &str, style_inventory: &str) -> Result<String> {
-        let view = self.require_view()?;
-        view.working_protocol.render_partial_json(
+        let snap = self.require_snapshot()?;
+        self.protocol.render_partial_json_with_snapshot(
             state_json,
-            &self.entry_id,
-            &self.request_path,
-            style_inventory,
+            (&self.entry_id, &self.request_path, style_inventory),
+            snap,
         )
     }
 
     /// Produce a partial-navigation JSON response from a parsed JSON [`Value`].
     pub fn render_partial(&self, state: Value, style_inventory: &str) -> Result<String> {
-        let view = self.require_view()?;
-        view.working_protocol.render_partial(
+        let snap = self.require_snapshot()?;
+        self.protocol.render_partial_with_snapshot(
             state,
-            &self.entry_id,
-            &self.request_path,
-            style_inventory,
+            (&self.entry_id, &self.request_path, style_inventory),
+            snap,
         )
     }
 
     /// Open a progressive [`StreamingSession`] pinned to this route's immutable
-    /// working-set view (requires [`ShardPlanMode::Streaming`]).
+    /// zero-clone snapshot (requires [`ShardPlanMode::Streaming`]).
     pub fn stream_response(
         &self,
         handler: Arc<WebUIHandler>,
@@ -617,14 +666,21 @@ impl PreparedShardRoute {
                     .to_string(),
             ));
         }
-        let view = self.require_view()?;
-        StreamingSession::new(handler, Arc::clone(&view.working_protocol), options)
+        let snap = Arc::clone(self.require_snapshot()?);
+        StreamingSession::new_with_resident(
+            handler,
+            Arc::clone(&self.protocol),
+            options,
+            Some(snap),
+        )
     }
 }
 
 impl Drop for PreparedShardRoute {
     fn drop(&mut self) {
-        self.store.release_reservations(&self.required_shards);
+        if let Some(store) = self.protocol.sharded_store() {
+            store.release_reservations(&self.required_shards);
+        }
     }
 }
 
@@ -646,57 +702,7 @@ fn lock_registry(mutex: &Mutex<ShardRegistry>) -> Result<std::sync::MutexGuard<'
         .map_err(|_| HandlerError::Invariant("shard registry lock poisoned".to_string()))
 }
 
-/// Build an immutable working-set [`Protocol`] containing ONLY `shell` +
-/// `loaded_shards` fragment bodies while preserving 100% of global monolithic
-/// index positions (`component_index`, `style_resource_index`, `fragment_slots`,
-/// `route_index`, `boundary_declarations`, `route_reachability_bits`, `LazyIndex`).
-fn build_working_set_protocol(
-    store: &ShardedStore,
-    loaded_shards: &[Arc<LoadedShard>],
-) -> Protocol {
-    let dir = &store.directory;
-    let total_resident: usize =
-        store.shell.bodies.len() + loaded_shards.iter().map(|s| s.bodies.len()).sum::<usize>();
-
-    let mut working_doc = store.catalog.clone();
-    working_doc.fragments = HashMap::with_capacity(total_resident);
-    for shard in std::iter::once(&store.shell).chain(loaded_shards.iter()) {
-        for (&global_slot, body) in shard.global_slots.iter().zip(shard.bodies.iter()) {
-            if let Some(id) = dir.fragment_ids.get(global_slot as usize) {
-                working_doc.fragments.insert(id.to_string(), body.clone());
-            }
-        }
-    }
-
-    let route_index = CompiledRouteIndex::from_route_records(&store.routes);
-    let global_ids: Vec<Arc<str>> = dir.fragment_ids.to_vec();
-    let global_slots = dir.fragment_slots.clone();
-
-    let lazy_index = build_sharded_lazy_index(&working_doc, dir);
-    let boundary_index = build_sharded_boundary_index(&store.boundaries, &dir.fragment_ids);
-    let route_reach_bits = build_sharded_route_reachability_bits(dir);
-    let (route_presence, root_virtual_presence) =
-        build_sharded_presence_bitsets(dir, store.has_virtual_repeats);
-
-    Protocol::from_sharded_working_set(
-        working_doc,
-        ShardedWorkingSetParts {
-            global_ids,
-            global_slots,
-            route_index,
-            lazy_index,
-            boundary_index,
-            route_reach_bits,
-            route_presence,
-            root_virtual_presence,
-            has_virtual_repeats: store.has_virtual_repeats,
-            misplaced_streaming_root_openings: store.misplaced_streaming_root_openings,
-            directory: Arc::clone(&store.directory),
-        },
-    )
-}
-
-pub(crate) struct ShardedWorkingSetParts {
+pub(crate) struct ShardedShellParts {
     pub(crate) global_ids: Vec<Arc<str>>,
     pub(crate) global_slots: HashMap<Arc<str>, u32>,
     pub(crate) route_index: CompiledRouteIndex,
@@ -710,10 +716,7 @@ pub(crate) struct ShardedWorkingSetParts {
     pub(crate) directory: Arc<ShardDirectory>,
 }
 
-fn build_sharded_lazy_index(
-    working_doc: &WebUIProtocol,
-    dir: &ShardDirectory,
-) -> Option<LazyIndex> {
+fn build_sharded_lazy_index(dir: &ShardDirectory) -> Option<LazyIndex> {
     let any_lazy = dir
         .records
         .iter()
@@ -735,11 +738,7 @@ fn build_sharded_lazy_index(
             f
         })
         .collect();
-    Some(LazyIndex::from_global_flags(
-        working_doc,
-        &dir.fragment_ids,
-        &flags,
-    ))
+    Some(LazyIndex::from_flags_only(&flags))
 }
 
 fn build_sharded_boundary_index(
@@ -831,7 +830,7 @@ fn build_sharded_presence_bitsets(
     )
 }
 
-/// Construct a shell-backed [`Protocol`] from a decoded [`ProtocolShell`].
+/// Decode and construct a zero-clone sharded [`Protocol`] from shell bytes.
 pub(crate) fn protocol_from_shell_bytes(
     bytes: &[u8],
 ) -> std::result::Result<Protocol, webui_protocol::ProtocolError> {
@@ -839,15 +838,69 @@ pub(crate) fn protocol_from_shell_bytes(
     protocol_from_decoded_shell(shell)
 }
 
-/// Construct a shell-backed [`Protocol`] from an already decoded [`ProtocolShell`]
-/// (allows WASM bindings to `drop(bytes)` before building indexes).
+/// Construct a zero-clone sharded [`Protocol`] from an already decoded
+/// [`ProtocolShell`] (allocating `catalog`, `route_index`, `directory`, and
+/// shell `LoadedShard` **exactly once**).
 pub(crate) fn protocol_from_decoded_shell(
     shell: ProtocolShell,
 ) -> std::result::Result<Protocol, webui_protocol::ProtocolError> {
-    let store = ShardedStore::from_shell(shell)?;
-    let mut base = build_working_set_protocol(&store, &[]);
-    base.attach_sharded_store(store);
-    Ok(base)
+    let directory = Arc::new(ShardDirectory::from_shell(&shell));
+    let catalog = shell.catalog.ok_or_else(|| {
+        webui_protocol::ProtocolError::Validation("ProtocolShell missing catalog".to_string())
+    })?;
+    let mut shell_global_slots = Vec::with_capacity(shell.shell_bodies.len());
+    let mut shell_bodies = Vec::with_capacity(shell.shell_bodies.len());
+    for entry in shell.shell_bodies {
+        let body = entry.body.ok_or_else(|| {
+            webui_protocol::ProtocolError::Validation(
+                "ProtocolShell shell_body missing FragmentList".to_string(),
+            )
+        })?;
+        shell_global_slots.push(entry.global_slot);
+        shell_bodies.push(body);
+    }
+
+    let route_index = CompiledRouteIndex::from_route_records(&shell.routes);
+    let global_ids: Vec<Arc<str>> = directory.fragment_ids.to_vec();
+    let global_slots = directory.fragment_slots.clone();
+    let lazy_index = build_sharded_lazy_index(&directory);
+    let boundary_index = build_sharded_boundary_index(&shell.boundaries, &directory.fragment_ids);
+    let route_reach_bits = build_sharded_route_reachability_bits(&directory);
+    let (route_presence, root_virtual_presence) =
+        build_sharded_presence_bitsets(&directory, shell.has_virtual_repeats);
+
+    let mut protocol = Protocol::from_sharded_shell(
+        catalog,
+        ShardedShellParts {
+            global_ids,
+            global_slots,
+            route_index,
+            lazy_index,
+            boundary_index,
+            route_reach_bits,
+            route_presence,
+            root_virtual_presence,
+            has_virtual_repeats: shell.has_virtual_repeats,
+            misplaced_streaming_root_openings: shell.misplaced_streaming_root_openings,
+            directory: Arc::clone(&directory),
+        },
+    );
+
+    let shell_shard = Arc::new(LoadedShard::compile(
+        &protocol,
+        &directory,
+        &shell_global_slots,
+        shell_bodies,
+    ));
+    let shard_count = directory.descriptors.len();
+    let store = Arc::new(ShardedStore {
+        directory,
+        routes: shell.routes.into_boxed_slice(),
+        shell: shell_shard,
+        registry: Mutex::new(ShardRegistry::new(shard_count)),
+    });
+    protocol.attach_sharded_store(store);
+    Ok(protocol)
 }
 
 /// Helper to create a pre-initialized [`OnceLock`].

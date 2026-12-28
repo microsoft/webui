@@ -161,6 +161,18 @@ pub struct JsProtocolShardArtifact {
     pub bytes: Buffer,
 }
 
+/// Byte-level shell and shard breakdown report returned alongside `protocolShards`.
+#[napi(object)]
+pub struct JsProtocolShardsReport {
+    pub monolithic_bytes: u32,
+    pub shell_bytes: u32,
+    pub shell_catalog_bytes: u32,
+    pub shell_directory_bytes: u32,
+    pub shell_bodies_bytes: u32,
+    pub total_shard_bytes: u32,
+    pub shard_sizes: HashMap<String, u32>,
+}
+
 /// Emitted route-split protocol shell, shard binaries, and `shards.json` manifest.
 #[napi(object)]
 pub struct JsProtocolShardsOutput {
@@ -172,6 +184,8 @@ pub struct JsProtocolShardsOutput {
     pub shards: Vec<JsProtocolShardArtifact>,
     /// Deterministic JSON content for `<outDir>/shards.json`.
     pub manifest_json: String,
+    /// Byte-level shell/shard size breakdown report.
+    pub report: JsProtocolShardsReport,
 }
 
 /// Result of a successful build operation.

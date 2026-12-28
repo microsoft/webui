@@ -80,6 +80,7 @@ impl<'data> RecordCache<'data> {
     fn record(
         &mut self,
         protocol: &'data crate::Protocol,
+        #[cfg(feature = "shards")] resident: Option<&'data crate::shards::store::ResidentSnapshot>,
         slot: u32,
     ) -> Result<&'data webui_protocol::FragmentList> {
         for (cached, list) in self.entries.iter().flatten() {
@@ -87,7 +88,12 @@ impl<'data> RecordCache<'data> {
                 return Ok(list);
             }
         }
-        let list = slot_fragment(protocol, slot)?;
+        let list = slot_fragment(
+            protocol,
+            #[cfg(feature = "shards")]
+            resident,
+            slot,
+        )?;
         self.entries[self.next] = Some((slot, list));
         self.next = (self.next + 1) % RECORD_CACHE_SIZE;
         Ok(list)
@@ -278,7 +284,6 @@ pub(super) struct SavedFrames(Vec<Frame>);
 
 impl ContinuationVm {
     pub(crate) fn new(entry_id: &str, protocol: &crate::Protocol) -> Result<Self> {
-        protocol_fragment(protocol.protocol(), entry_id)?;
         let entry_slot = protocol
             .fragment_slot(entry_id)
             .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
@@ -557,7 +562,12 @@ impl ContinuationVm {
                 "pending boundary lost its enclosing fragment frame".to_string(),
             ));
         };
-        let list = slot_fragment(protocol, frame.slot)?;
+        let list = slot_fragment(
+            protocol,
+            #[cfg(feature = "shards")]
+            context.render_fragments.resident(),
+            frame.slot,
+        )?;
         let start_index = frame.index.checked_sub(1).ok_or_else(|| {
             HandlerError::Invariant("pending boundary has invalid start index".to_string())
         })?;
@@ -675,14 +685,24 @@ impl ContinuationVm {
         while let Some(frame) = self.frames.pop() {
             match frame {
                 Frame::EnterFragment(slot) => {
-                    let list = records.record(protocol, slot)?;
+                    let list = records.record(
+                        protocol,
+                        #[cfg(feature = "shards")]
+                        context.render_fragments.resident(),
+                        slot,
+                    )?;
                     let frame = open_fragment(slot, list, context);
                     if let Some(status) = self.run_fragment(frame, list, runtime, context)? {
                         return Ok(status);
                     }
                 }
                 Frame::Fragment(frame) => {
-                    let list = records.record(protocol, frame.slot)?;
+                    let list = records.record(
+                        protocol,
+                        #[cfg(feature = "shards")]
+                        context.render_fragments.resident(),
+                        frame.slot,
+                    )?;
                     if let Some(status) = self.run_fragment(frame, list, runtime, context)? {
                         return Ok(status);
                     }
@@ -1030,7 +1050,14 @@ impl ContinuationVm {
                     "component fragment does not match its buffered span opening",
                 ));
             }
-            if !protocol_fragment(protocol.protocol(), &component.fragment_id)?.contains_boundary {
+            if !id_fragment(
+                protocol,
+                #[cfg(feature = "shards")]
+                context.render_fragments.resident(),
+                &component.fragment_id,
+            )?
+            .contains_boundary
+            {
                 return Err(malformed_span_signal_error(
                     &component.fragment_id,
                     "component span signals require a boundary-containing fragment record",
@@ -1596,7 +1623,13 @@ impl ContinuationVm {
         protocol: &'data crate::Protocol,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
-        let spanning = protocol_fragment(protocol.protocol(), &tag)?.contains_boundary;
+        let spanning = id_fragment(
+            protocol,
+            #[cfg(feature = "shards")]
+            context.render_fragments.resident(),
+            &tag,
+        )?
+        .contains_boundary;
         let enclosed = context.streaming.as_ref().is_some_and(|streaming| {
             streaming.active_boundary.is_some() || streaming.current_span.is_some()
         });
@@ -1803,10 +1836,42 @@ fn open_fragment(
 }
 
 /// Borrow the record a continuation frame is walking.
-fn slot_fragment(protocol: &crate::Protocol, slot: u32) -> Result<&webui_protocol::FragmentList> {
+#[allow(clippy::needless_lifetimes)]
+fn slot_fragment<'a>(
+    protocol: &'a crate::Protocol,
+    #[cfg(feature = "shards")] resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    slot: u32,
+) -> Result<&'a webui_protocol::FragmentList> {
+    #[cfg(feature = "shards")]
+    if let Some(res) = resident {
+        if let Some(list) = res.fragment_by_slot(slot as usize) {
+            return Ok(list);
+        }
+        let id = protocol
+            .fragment_id(slot)
+            .ok_or_else(|| unknown_fragment_slot_error(slot))?;
+        return Err(
+            protocol.upgrade_missing_fragment_error(HandlerError::MissingFragment(id.to_string()))
+        );
+    }
     let id = protocol
         .fragment_id(slot)
         .ok_or_else(|| unknown_fragment_slot_error(slot))?;
+    protocol_fragment(protocol.protocol(), id)
+}
+
+#[allow(clippy::needless_lifetimes)]
+fn id_fragment<'a>(
+    protocol: &'a crate::Protocol,
+    #[cfg(feature = "shards")] resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    id: &str,
+) -> Result<&'a webui_protocol::FragmentList> {
+    #[cfg(feature = "shards")]
+    if let Some(res) = resident {
+        return res
+            .fragment_by_id(id)?
+            .ok_or_else(|| HandlerError::MissingFragment(id.to_string()));
+    }
     protocol_fragment(protocol.protocol(), id)
 }
 

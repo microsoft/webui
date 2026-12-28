@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use webui_protocol::shards::SHARD_FLAG_CONTAINS_BOUNDARY;
 use webui_protocol::{ProtocolShardDescriptor, ProtocolShell, ShardEdgeKind, WebUIFragmentRoute};
 
 use crate::route_matcher::{
@@ -188,6 +189,7 @@ pub fn plan_route_shards(
     let shard_count = dir.descriptors.len();
     let mut shard_needed = vec![false; shard_count + 1];
     let mut visited_slots = vec![false; dir.locations.len()];
+    let mut deferred_streaming_lazy: Vec<(u32, usize)> = Vec::new();
     let mut planner = RoutePlannerState {
         dir,
         segments: &segments,
@@ -248,11 +250,10 @@ pub fn plan_route_shards(
                 }
                 ShardEdgeKind::LazyIf => {
                     if mode == ShardPlanMode::Streaming {
-                        planner.stack.push(PlanFrame {
-                            slot: operand,
-                            base_segments: frame.base_segments,
-                            outlet_children: frame.outlet_children,
-                        });
+                        // Record for second-pass filtering once active route owners are known
+                        // so shell-level `<if lazy>` edges pointing into unrelated workspaces
+                        // (e.g. Calendar/People/Settings from `mail-app`) do not defeat sharding.
+                        deferred_streaming_lazy.push((operand, frame.base_segments));
                     }
                 }
                 ShardEdgeKind::Component
@@ -269,6 +270,76 @@ pub fn plan_route_shards(
                 ShardEdgeKind::Unspecified => {}
             }
             idx += 1;
+        }
+    }
+
+    // Second pass (Streaming only): follow deferred `<if lazy>` edges ONLY when
+    // the lazy target either contains a `<boundary>` (required for conservative
+    // streaming continuation) OR belongs to the already-active route's shard /
+    // shell / common / overlays — never pulling unrelated workspace route shards.
+    if mode == ShardPlanMode::Streaming && !deferred_streaming_lazy.is_empty() {
+        let overlays_id = dir
+            .descriptors
+            .iter()
+            .find(|d| d.name == "overlays")
+            .map(|d| d.shard_id);
+        let common_id = dir
+            .descriptors
+            .iter()
+            .find(|d| d.name == "common")
+            .map(|d| d.shard_id);
+        for (target_slot, base_segments) in deferred_streaming_lazy {
+            let target_idx = target_slot as usize;
+            let Some(loc) = dir.locations.get(target_idx) else {
+                continue;
+            };
+            let has_boundary = dir
+                .records
+                .get(target_idx)
+                .is_some_and(|r| (r.flags & SHARD_FLAG_CONTAINS_BOUNDARY) != 0);
+            let owner = loc.owner;
+            let is_active_or_overlay = owner == 0
+                || Some(owner) == common_id
+                || Some(owner) == overlays_id
+                || shard_needed.get(owner as usize).copied().unwrap_or(false);
+            if has_boundary || is_active_or_overlay {
+                planner.stack.push(PlanFrame {
+                    slot: target_slot,
+                    base_segments,
+                    outlet_children: None,
+                });
+            }
+        }
+        while let Some(frame) = planner.stack.pop() {
+            let slot_idx = frame.slot as usize;
+            let Some(loc) = dir.locations.get(slot_idx) else {
+                continue;
+            };
+            if let Some(flag) = shard_needed.get_mut(loc.owner as usize) {
+                *flag = true;
+            }
+            if visited_slots[slot_idx] {
+                continue;
+            }
+            visited_slots[slot_idx] = true;
+            for &[_, kind_u32, operand] in dir.edges(frame.slot) {
+                let kind = ShardEdgeKind::try_from(i32::try_from(kind_u32).unwrap_or(0))
+                    .unwrap_or(ShardEdgeKind::Unspecified);
+                match kind {
+                    ShardEdgeKind::Component
+                    | ShardEdgeKind::If
+                    | ShardEdgeKind::For
+                    | ShardEdgeKind::Attribute
+                    | ShardEdgeKind::BoundaryFallback => {
+                        planner.stack.push(PlanFrame {
+                            slot: operand,
+                            base_segments: frame.base_segments,
+                            outlet_children: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 

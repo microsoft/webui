@@ -224,37 +224,104 @@ fn full_ssr_partial_nav_hybrid_handoff_lazy_and_streaming_match_monolith_byte_fo
     }
     drop(cal_route);
 
-    // 4. Cross-shard `<if lazy>` (`showOverlay: true`):
-    //    Fails explicitly with `MissingShard` naming `overlays` when unloaded, then matches
-    //    monolithic byte-for-byte once `overlays` is loaded!
+    // 4. Cross-shard `<if lazy>` (`showOverlay: true`, Outlook Bugs #1 & #2):
+    //    On a `Buffered` `PreparedShardRoute`, both `render_with` AND `render_partial_json`
+    //    must fail with `MissingShard { shard_name: "overlays" }` (NEVER `Invariant`),
+    //    and after loading `overlays` + `refresh()` the EXACT SAME `Buffered` route must
+    //    see the dynamically loaded shard and match monolithic byte-for-byte!
     let mut overlay_state = state.clone();
     overlay_state["showOverlay"] = json!(true);
-    let overlay_err = render_doc(&handler, &sharded, &overlay_state, "/mail")
-        .expect_err("active unloaded lazy overlay must fail with MissingShard");
-    let overlay_shard_id = match overlay_err {
+    let overlay_state_json = serde_json::to_string(&overlay_state).expect("overlay json");
+    let mut buffered_mail_route = sharded
+        .prepare_shard_route("index.html", "/mail", ShardPlanMode::Buffered)
+        .expect("prepare buffered /mail");
+    assert!(buffered_mail_route.is_ready());
+    let partial_overlay_err = buffered_mail_route
+        .render_partial_json(&overlay_state_json, "")
+        .expect_err("active unloaded lazy overlay on renderPartial must fail with MissingShard");
+    let overlay_shard_id = match partial_overlay_err {
         HandlerError::MissingShard(e) => {
             assert_eq!(e.shard_name, "overlays");
             e.shard_id
         }
-        other => panic!("expected MissingShard for overlays, got {other:?}"),
+        other => panic!("expected MissingShard for overlays on renderPartial, got {other:?}"),
     };
+    let mut tmp_out = StringWriter(String::new());
+    let doc_overlay_err = buffered_mail_route
+        .render_with(
+            &handler,
+            &overlay_state,
+            &RenderOptions::new("index.html", "/mail"),
+            &mut tmp_out,
+        )
+        .expect_err("active unloaded lazy overlay on render must fail with MissingShard");
+    assert!(
+        matches!(doc_overlay_err, HandlerError::MissingShard(ref e) if e.shard_name == "overlays"),
+        "expected MissingShard for overlays on render, got {doc_overlay_err:?}"
+    );
+
     sharded
         .load_shard(overlay_shard_id, shard_bytes_by_id(overlay_shard_id))
         .expect("load overlays");
-    // Ensure overlays shard is present for direct render: prepare/load via Streaming mode
-    // or render_doc directly (Buffered route plan does not include inactive lazy overlays,
-    // so verify Streaming mode preflights overlays and matches monolith byte-for-byte!).
+    assert!(buffered_mail_route
+        .refresh()
+        .expect("refresh after retry load"));
+    let mono_overlay_html =
+        render_doc(&handler, &mono, &overlay_state, "/mail").expect("mono overlay");
+    let mut buffered_overlay_out = StringWriter(String::new());
+    buffered_mail_route
+        .render_with(
+            &handler,
+            &overlay_state,
+            &RenderOptions::new("index.html", "/mail"),
+            &mut buffered_overlay_out,
+        )
+        .expect("buffered route must see dynamically loaded overlays shard");
+    assert_eq!(buffered_overlay_out.0, mono_overlay_html);
+    let mono_overlay_partial = mono
+        .render_partial_json(&overlay_state_json, "index.html", "/mail", "")
+        .expect("mono overlay partial");
+    let sharded_overlay_partial = buffered_mail_route
+        .render_partial_json(&overlay_state_json, "")
+        .expect("buffered route renderPartial must see dynamically loaded overlays shard");
+    assert_eq!(sharded_overlay_partial, mono_overlay_partial);
+    drop(buffered_mail_route);
+
+    // Outlook Bug #3 regression: `ShardPlanMode::Streaming` on `/mail` must NOT pull
+    // unrelated workspace shards (`calendar` or `settings`)!
+    let calendar_shard_id = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "calendar")
+        .expect("calendar shard")
+        .id;
+    let settings_shard_id = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "settings")
+        .expect("settings shard")
+        .id;
     let mut stream_route = sharded
         .prepare_shard_route("index.html", "/mail", ShardPlanMode::Streaming)
         .expect("prepare streaming /mail");
+    assert!(
+        !stream_route
+            .required_shard_ids()
+            .contains(&calendar_shard_id),
+        "Streaming /mail must not pull unrelated calendar shard"
+    );
+    assert!(
+        !stream_route
+            .required_shard_ids()
+            .contains(&settings_shard_id),
+        "Streaming /mail must not pull unrelated settings shard"
+    );
     for &id in stream_route.missing_shard_ids() {
         sharded
             .load_shard(id, shard_bytes_by_id(id))
             .expect("load streaming dep");
     }
     assert!(stream_route.refresh().expect("refresh streaming"));
-    let mono_overlay_html =
-        render_doc(&handler, &mono, &overlay_state, "/mail").expect("mono overlay");
     let mut sharded_overlay_out = StringWriter(String::new());
     stream_route
         .render_with(
@@ -265,6 +332,15 @@ fn full_ssr_partial_nav_hybrid_handoff_lazy_and_streaming_match_monolith_byte_fo
         )
         .expect("sharded overlay");
     assert_eq!(sharded_overlay_out.0, mono_overlay_html);
+
+    // Also assert `routeHints` emitted by manifest cover `/mail` without unrelated shards.
+    let mail_hint = shards_out
+        .route_hints
+        .iter()
+        .find(|h| h.prefix == "/mail")
+        .expect("mail routeHint");
+    assert!(!mail_hint.shard_ids.contains(&calendar_shard_id));
+    assert!(!mail_hint.shard_ids.contains(&settings_shard_id));
 
     // 5. Progressive StreamingSession (DPU out-of-order deferral) + mid-stream `evict_shard`:
     let mail_shard_id = shards_out
