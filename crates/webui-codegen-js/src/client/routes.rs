@@ -193,15 +193,42 @@ pub(crate) fn emit_route_files(
     push_route_groups_literal(&mut loader_js, &module_graph.root_groups);
     loader_js.push_str(";\nconst _routes=[\n");
     loader_js.push_str(&table_entries);
+    let active_boundaries: Vec<String> = module_graph
+        .boundary_components
+        .iter()
+        .filter(|tag| !ctx.trivial_empty_hosts.contains(tag.as_str()))
+        .cloned()
+        .collect();
+    let has_boundaries = !active_boundaries.is_empty();
+    if has_boundaries {
+        emit_boundary_module(&active_boundaries, ctx, inline_owners, (route_decl, files))?;
+    }
+
     loader_js.push_str(
         "];\n\
 function _segs(p){const s=p.split(\"/\");const o=[];for(let i=0;i<s.length;i++)if(s[i])o.push(s[i]);return o;}\n\
 function _validSeg(s){if(!s.includes(\"%\"))return s!==\"..\"&&!s.includes(\"\\0\");try{const d=decodeURIComponent(s);return d!==\"..\"&&!d.includes(\"\\0\");}catch{return false;}}\n\
 function _matchOne(pat,ps,base,ex){const rel=!pat||!pat.startsWith(\"/\"),off=rel?base:0;if(off>ps.length)return null;const ks=_segs(pat.startsWith(\"./\")?pat.slice(2):pat);let spec=off,ri=off;for(let pi=0;pi<ks.length;pi++){const seg=ks[pi];if(seg[0]===\"*\"){for(;ri<ps.length;ri++)if(!_validSeg(ps[ri]))return null;}else if(seg[0]===\":\"&&seg.endsWith(\"?\")){if(ri<ps.length){if(!_validSeg(ps[ri]))return null;ri++;}}else if(seg[0]===\":\"){if(ri>=ps.length||!_validSeg(ps[ri]))return null;ri++;}else{if(ri>=ps.length||ps[ri]!==seg)return null;spec++;ri++;}}if(ex&&ri<ps.length)return null;return [spec,ri];}\n\
 function _pick(grp,ps,base){let win=-1,wSpec=-1,wCons=base;for(let i=0;i<grp.length;i++){const idx=grp[i],e=_routes[idx],m=_matchOne(e[0],ps,base,e[1]);if(m&&m[0]>wSpec){win=idx;wSpec=m[0];wCons=m[1];}}return win<0?null:[win,wCons];}\n\
-function _matchLoaders(p){const ps=_segs(p),out=[],stk=[];for(let g=_rootGroups.length-1;g>=0;g--){const hit=_pick(_rootGroups[g],ps,0);if(hit)stk.push(hit[0],hit[1]);}while(stk.length){const base=stk.pop(),idx=stk.pop(),c=_routes[idx],cgs=c[3];out.push(c[2]);for(let g=cgs.length-1;g>=0;g--){const hit=_pick(cgs[g],ps,base);if(hit)stk.push(hit[0],hit[1]);}}return out;}\n\
-export async function loadRouteAotClient(path){if(typeof path!==\"string\"||!path.startsWith(\"/\"))return false;let p=path,q=p.indexOf(\"?\");if(q>=0)p=p.slice(0,q);q=p.indexOf(\"#\");if(q>=0)p=p.slice(0,q);if(p.length>1&&p.endsWith(\"/\"))p=p.slice(0,-1);const ls=_matchLoaders(p);if(!ls.length)return false;const pend=[];for(let i=0;i<ls.length;i++){const x=ls[i];if(x>=0&&!_d.has(x)&&!pend.includes(x))pend.push(x);}if(!pend.length)return true;const ms=await Promise.all(pend.map((x)=>_l[x]()));_rb(()=>{for(let i=0;i<ms.length;i++){ms[i].registerRoute();_d.add(pend[i]);}});return true;}\n",
+function _matchLoaders(p){const ps=_segs(p),out=[],stk=[];for(let g=_rootGroups.length-1;g>=0;g--){const hit=_pick(_rootGroups[g],ps,0);if(hit)stk.push(hit[0],hit[1]);}while(stk.length){const base=stk.pop(),idx=stk.pop(),c=_routes[idx],cgs=c[3];out.push(c[2]);for(let g=cgs.length-1;g>=0;g--){const hit=_pick(cgs[g],ps,base);if(hit)stk.push(hit[0],hit[1]);}}return out;}\n",
     );
+    if has_boundaries {
+        loader_js.push_str("const _bt=[");
+        for (i, tag) in active_boundaries.iter().enumerate() {
+            if i > 0 {
+                loader_js.push(',');
+            }
+            push_js_string(&mut loader_js, tag);
+        }
+        loader_js.push_str(
+            "];let _bp;const _lb=()=>(_bp??=import(\"./routes/_boundaries.client.mjs\").then((m)=>{_rb(m.registerRoute);},(e)=>{_bp=void 0;throw e;}));if(typeof window<\"u\")(window.__webui??={})._lb=(t)=>(_bt.includes(t)?_lb():void 0);\n\
+export async function loadRouteAotClient(path){if(typeof path!==\"string\"||!path.startsWith(\"/\"))return false;let p=path,q=p.indexOf(\"?\");if(q>=0)p=p.slice(0,q);q=p.indexOf(\"#\");if(q>=0)p=p.slice(0,q);if(p.length>1&&p.endsWith(\"/\"))p=p.slice(0,-1);const needB=!_bp&&typeof document<\"u\"&&_bt.some((t)=>document.querySelector(t));const ls=_matchLoaders(p);if(!ls.length){if(needB)await _lb();return false;}const pend=[];for(let i=0;i<ls.length;i++){const x=ls[i];if(x>=0&&!_d.has(x)&&!pend.includes(x))pend.push(x);}if(!pend.length){if(needB)await _lb();return true;}const tasks=pend.map((x)=>_l[x]());if(needB)tasks.push(_lb());const ms=await Promise.all(tasks);_rb(()=>{for(let i=0;i<pend.length;i++){ms[i].registerRoute();_d.add(pend[i]);}});return true;}\n",
+        );
+    } else {
+        loader_js.push_str(
+            "export async function loadRouteAotClient(path){if(typeof path!==\"string\"||!path.startsWith(\"/\"))return false;let p=path,q=p.indexOf(\"?\");if(q>=0)p=p.slice(0,q);q=p.indexOf(\"#\");if(q>=0)p=p.slice(0,q);if(p.length>1&&p.endsWith(\"/\"))p=p.slice(0,-1);const ls=_matchLoaders(p);if(!ls.length)return false;const pend=[];for(let i=0;i<ls.length;i++){const x=ls[i];if(x>=0&&!_d.has(x)&&!pend.includes(x))pend.push(x);}if(!pend.length)return true;const ms=await Promise.all(pend.map((x)=>_l[x]()));_rb(()=>{for(let i=0;i<ms.length;i++){ms[i].registerRoute();_d.add(pend[i]);}});return true;}\n",
+        );
+    }
     files.push(JsClientFile {
         path: AOT_ROUTES_MODULE_PATH.to_owned(),
         content: loader_js,
@@ -268,6 +295,7 @@ fn emit_one_route_module(
             "import {{register as _cr{idx}}} from \"../components/{stem}.client.mjs\";"
         );
     }
+    mod_state.lazy_hrefs.emit_const(&mut route_js);
     route_js.push_str(&inlined_bodies);
     route_js.push_str("\nexport const routePath=");
     push_js_string(&mut route_js, &umod.primary_path);
@@ -281,6 +309,72 @@ fn emit_one_route_module(
     });
     files.push(JsClientFile {
         path: format!("aot/routes/{}.client.d.mts", umod.slug),
+        content: route_decl.to_owned(),
+    });
+    Ok(())
+}
+
+fn emit_boundary_module(
+    components: &[String],
+    ctx: &ComponentEmitCtx<'_>,
+    inline_owners: &HashMap<&str, InlineOwner>,
+    out_decl_and_files: (&str, &mut Vec<JsClientFile>),
+) -> Result<(), CodegenError> {
+    let (route_decl, files) = out_decl_and_files;
+    let mut mod_state = MultiCompModuleState::default();
+    let mut imported: Vec<(usize, &str)> = Vec::new();
+    let mut inlined_bodies = String::new();
+    let mut reg_stmts = String::new();
+    let mut next_ci = 0usize;
+
+    for tag in components {
+        let is_sole_owner = inline_owners
+            .get(tag.as_str())
+            .is_some_and(|o| matches!(o, InlineOwner::Boundary));
+        if is_sole_owner {
+            let inlined = compile_inlined_component(tag, next_ci, true, ctx, &mut mod_state)?;
+            next_ci += 1;
+            inlined_bodies.push_str(&inlined.body);
+            reg_stmts.push_str(&inlined.reg_stmt);
+        } else {
+            let idx = imported.len();
+            imported.push((idx, tag.as_str()));
+            let _ = write!(reg_stmts, "_cr{idx}();");
+        }
+    }
+
+    let mut js = String::with_capacity(256 + inlined_bodies.len() + imported.len() * 64);
+    js.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n\n");
+    mod_state.imports.emit_import(&mut js, ctx.runtime_spec);
+    emit_multi_style_imports(
+        &mut js,
+        &MultiStyleImportSpec {
+            include_build_id: mod_state.needs_build_id,
+            needs_css_strategy: mod_state.needs_css_strategy,
+            in_subdir: true,
+            standalone_ids: &mod_state.standalone_style_ids,
+        },
+        ctx.style_units,
+    );
+    for (idx, tag) in &imported {
+        let stem = ctx.component_stems.get(tag).map_or(*tag, String::as_str);
+        let _ = writeln!(
+            js,
+            "import {{register as _cr{idx}}} from \"../components/{stem}.client.mjs\";"
+        );
+    }
+    mod_state.lazy_hrefs.emit_const(&mut js);
+    js.push_str(&inlined_bodies);
+    js.push_str("\nexport const routePath=\"_boundaries\";\nlet _done;\nexport function registerRoute(){if(_done)return;_done=1;");
+    js.push_str(&reg_stmts);
+    js.push_str("}\n");
+
+    files.push(JsClientFile {
+        path: "aot/routes/_boundaries.client.mjs".to_owned(),
+        content: js,
+    });
+    files.push(JsClientFile {
+        path: "aot/routes/_boundaries.client.d.mts".to_owned(),
         content: route_decl.to_owned(),
     });
     Ok(())

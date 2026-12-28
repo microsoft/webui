@@ -15,6 +15,7 @@ export {
   _el,
   _els,
   _ev,
+  _evs,
   _fc,
   _fh,
   _ft,
@@ -24,9 +25,12 @@ export {
   _la,
   _lb,
   _lt,
+  _ms,
   _mv,
   _ne,
   _ns,
+  _pb,
+  _po,
   _pr,
   _pt,
   _r,
@@ -49,6 +53,8 @@ export {
   _ul,
   _vw,
   _wl,
+  clearTplCache,
+  collectAotTemplates,
 } from './element/dom.js';
 export { _glz, _rll, _rls, _rlz } from './element/lazy-aot.js';
 export {

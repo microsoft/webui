@@ -190,12 +190,8 @@ pub fn emit_client(
     };
     let lazy_plan = lazy::plan_lazy_files(protocol, &lazy_plan_ctx)?;
     let route_plan = routes::plan_route_loaders(&module_graph, &trivial_empty_hosts);
-    let inline_owners = compute_single_owner_inlining(
-        &module_graph.entry_components,
-        &route_plan,
-        &lazy_plan,
-        &trivial_empty_hosts,
-    );
+    let inline_owners =
+        compute_single_owner_inlining(&module_graph, &route_plan, &lazy_plan, &trivial_empty_hosts);
 
     let comp_ctx = ComponentEmitCtx {
         components: &components,
@@ -294,6 +290,9 @@ fn collect_reachable_tags(module_graph: &graph::ClientModuleGraph) -> HashSet<&s
     for tag in &module_graph.entry_components {
         out.insert(tag.as_str());
     }
+    for tag in &module_graph.boundary_components {
+        out.insert(tag.as_str());
+    }
     for route in &module_graph.routes {
         for tag in &route.components {
             out.insert(tag.as_str());
@@ -346,12 +345,13 @@ fn collect_trivial_empty_hosts<'a>(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InlineOwner {
     Entry,
+    Boundary,
     Route(usize),
     Lazy(String),
 }
 
 fn compute_single_owner_inlining<'a>(
-    entry_components: &'a [String],
+    module_graph: &'a graph::ClientModuleGraph,
     route_plan: &'a routes::RouteLoadersPlan,
     lazy_plan: &'a lazy::LazyPlan,
     trivial_empty_hosts: &BTreeSet<&str>,
@@ -372,8 +372,11 @@ fn compute_single_owner_inlining<'a>(
             }
         }
     };
-    for tag in entry_components {
+    for tag in &module_graph.entry_components {
         record(tag.as_str(), InlineOwner::Entry);
+    }
+    for tag in &module_graph.boundary_components {
+        record(tag.as_str(), InlineOwner::Boundary);
     }
     for (li, umod) in route_plan.unique_modules.iter().enumerate() {
         for tag in &umod.components {
@@ -409,6 +412,7 @@ pub(crate) struct MultiCompModuleState<'a> {
     pub(crate) needs_build_id: bool,
     pub(crate) needs_css_strategy: bool,
     pub(crate) standalone_style_ids: BTreeMap<&'a str, usize>,
+    pub(crate) lazy_hrefs: lazy::LazyHrefPool,
 }
 
 impl<'a> MultiCompModuleState<'a> {
@@ -492,6 +496,7 @@ pub(crate) fn compile_inlined_component<'a>(
             &mut reg_stmt,
             entries,
             (ci, in_subdir),
+            Some(&mut state.lazy_hrefs),
             &mut state.imports,
         );
     }
@@ -531,7 +536,13 @@ fn emit_component_files(
 
         let mut owner_lazy_js = String::new();
         if let Some(entries) = ctx.owner_lazy.get(tag) {
-            lazy::emit_owner_lazy_statements(&mut owner_lazy_js, entries, (0, true), &mut imports);
+            lazy::emit_owner_lazy_statements(
+                &mut owner_lazy_js,
+                entries,
+                (0, true),
+                None,
+                &mut imports,
+            );
         }
 
         let style_plan = ctx
@@ -651,6 +662,7 @@ fn emit_entry_file(
             "import {{register as _cr{idx}}} from \"./components/{stem}.client.mjs\";"
         );
     }
+    mod_state.lazy_hrefs.emit_const(&mut entry_js);
     entry_js.push_str(&inlined_bodies);
     entry_js.push_str("\nexport {buildId};\nlet _done;\nexport function registerAotClient(){if(_done)return;_done=1;");
     if has_lazy {

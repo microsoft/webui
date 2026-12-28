@@ -101,7 +101,12 @@ preserving full client HTML over `"se": 1` SSR-elided entries. Bootstrap state
 (`window.__webui.state`) stays readable via `getSSRState(key?)` while active
 SSR-open lazy script loads, interaction boundaries, or explicit
 `retainSSRState()` leases are open, and releases automatically once every lease
-settles, times out, or a soft navigation replaces the page. Development-only
+settles, times out, or a soft navigation replaces the page. For long-lived
+multi-route SPAs, `clearTplCache()` and `collectAotTemplates(liveTags?)`
+(tree-shakeable exports from `@microsoft/webui-framework/runtime.js` and
+`@microsoft/webui-framework/aot-runtime.js`) evict cached parsed `<template>`
+`DocumentFragment`s for inactive routes on idle or visibility sweeps without
+removing registered `aotRegistry` specs. Development-only
 hydration-mismatch checks snapshot state and DOM synchronously at hydration so
 asynchronous post-hydration updates never produce false positives.
 

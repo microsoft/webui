@@ -567,15 +567,22 @@ export class WebUIRouter {
               this.pendingTimer = null;
               try {
                 const pending = this.pendingState();
-                if (
-                  thisGen === this.navGeneration &&
-                  boundaryGen === this.boundaryGeneration
-                ) {
-                  pending.mountPending(
-                    pendingBoundary.component,
-                    pendingBoundary.container,
-                  );
-                }
+                const mount = (): void => {
+                  if (
+                    thisGen === this.navGeneration &&
+                    boundaryGen === this.boundaryGeneration
+                  ) {
+                    pending.mountPending(
+                      pendingBoundary.component,
+                      pendingBoundary.container,
+                    );
+                  }
+                };
+                const lb = (window.__webui as { _lb?: (t: string) => Promise<void> | undefined } | undefined)?._lb?.(
+                  pendingBoundary.component,
+                );
+                if (lb) void lb.then(mount, mount);
+                else mount();
               } catch (error) {
                 if (error instanceof DOMException && error.name === 'AbortError') return;
                 console.error('[Router] Pending UI preparation failed:', error);
@@ -593,6 +600,12 @@ export class WebUIRouter {
               const errorBoundaryGen = this.invalidateBoundaryState(boundaryGen);
               if (errorBoundaryGen === null) return;
               const pending = this.pendingState();
+              const lb = (window.__webui as { _lb?: (t: string) => Promise<void> | undefined } | undefined)?._lb?.(
+                errorBoundary.component,
+              );
+              if (lb) {
+                try { await lb; } catch { /* mount error boundary even if offline */ }
+              }
               if (
                 thisGen !== this.navGeneration ||
                 errorBoundaryGen !== this.boundaryGeneration

@@ -167,9 +167,8 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
         "expected unrolled firstElementChild/nextElementSibling walks"
     );
 
-    // Compiled reactive switch(k) dispatch
-    assert!(bench_code.contains("switch(k)"));
-    assert!(bench_code.contains("case \"rows\":"));
+    // Compiled reactive root-key dispatch (no recursive self-calls)
+    assert!(bench_code.contains("k===\"rows\""));
     assert!(bench_code.contains("_forF("));
     assert!(bench_code.contains("_forG("));
 
@@ -1482,15 +1481,17 @@ fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_laz
         "expected shared _stb static-block descriptor:\n{home}"
     );
 
-    // 3. `<for>` block deduplicates 4 attributes on the same `<div>` into 1 `v.t[]` element slot
-    //    and hoists `_sv` + emits dotted `_hs(h,s,"item.name")` (no `["item","name"]` array literal).
+    // 3. `<for>` block deduplicates 4 attributes on the same `<div>` into 1 `v.t[]` element slot,
+    //    hoists `_sv`, and batches simple member bindings via `_po(...)` without array path literals.
     assert!(
         home.contains("const _sv=s&&s.v!=null&&typeof s.v===\"object\"?s.v:void 0;"),
         "expected hoisted _sv object guard:\n{home}"
     );
     assert!(
-        home.contains("_sv?.name") && !home.contains("[\"item\",\"name\"]"),
-        "expected _sv?.name and dotted _hs path literal:\n{home}"
+        home.contains("_po(h,v.t,_sv,_u,")
+            && home.contains("\"name\",\"data-name\"")
+            && !home.contains("[\"item\",\"name\"]"),
+        "expected _po member batch table and no array path literals:\n{home}"
     );
     // 1 text slot + 1 deduplicated attr target slot = tc == 2 (not 1 + 4 = 5).
     assert!(
@@ -1587,7 +1588,7 @@ fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_
         "expected shared _w0_r wiring emitted once instead of duplicated in _m and _y:\n{tile_mod}"
     );
     assert!(
-        tile_mod.contains("if(rk&&!_hs(h,s,\"label\"))break;")
+        tile_mod.contains("if(!rk||_hs(h,s,\"label\")){")
             && tile_mod.matches("_hs(h,s,\"label\")").count() == 1,
         "expected hoisted per-key _hs guard emitted once for multi-binding key `label`:\n{tile_mod}"
     );
@@ -1871,26 +1872,30 @@ fn compacts_object_roots_hoists_partial_guards_nested_sv_and_batches_hcs_and_tie
         .file("aot/components/pane-view.client.mjs")
         .expect("pane-view module");
 
-    // 1. Single-key object root `pane` hoists `_hk` + `_ro` (`_o`) and uses `_ho(_o,...)` + `_o?.prop`.
+    // 1. Single-key object root `pane` hoists `_hk` + `_ro` (`_o`) once across attrs + conds,
+    //    batches simple member bindings via `_po`, and uses `_ho(_o,...)` + `_o?.prop` for conds.
     assert!(
-        pane.contains("_hk(h,s,\"pane\")") && pane.contains("const _o=_ro(h,\"pane\")"),
-        "expected hoisted _hk + _ro for multi-member root `pane`:\n{pane}"
+        pane.matches("_hk(h,s,\"pane\")").count() == 1 && pane.contains("const _o=_ro(h,\"pane\")"),
+        "expected single hoisted _hk + _ro for multi-member root `pane`:\n{pane}"
     );
     assert!(
-        pane.contains("_ho(_o,\"a\")") && pane.contains("_o?.a"),
-        "expected compact _ho(_o,...) and _o?.a member reads:\n{pane}"
+        pane.contains("_po(h,v.t,_o,_u,")
+            && pane.contains("\"a\",\"data-a\"")
+            && pane.contains("_ho(_o,\"x\")")
+            && pane.contains("_o?.x"),
+        "expected _po batch table for simple attrs and _ho/_o?.x for conds:\n{pane}"
     );
     assert!(
         !pane.contains("!=null&&typeof _a===\"object\"?_a.a"),
         "must not emit verbose 74-byte object-guard chains:\n{pane}"
     );
 
-    // 2. Nested `<if condition="!row.editing">` inside `<for>` hoists depth-0 `_sv` + `_hk(h,s,"row")`.
+    // 2. Nested `<if condition="!row.editing">` inside `<for>` hoists depth-0 `_sv` + `_hk(h,s,"row")` + `_po`.
     assert!(
         pane.contains("_hk(h,s,\"row\")")
-            && pane.contains("_ho(_sv,\"sel\")")
-            && pane.contains("_sv?.sel"),
-        "expected depth-0 _sv and _hk/_ho hoisting inside nested <if> within <for>:\n{pane}"
+            && pane.contains("_po(h,v.t,_sv,_u,")
+            && pane.contains("\"sel\",\"aria-selected\""),
+        "expected depth-0 _sv and _hk/_po hoisting inside nested <if> within <for>:\n{pane}"
     );
 
     // 3. >= 3 conditionals in root `_y0_r` batch into `_hcs(...)`.
@@ -2062,5 +2067,101 @@ fn js_client_parent_first_order_delta_routes_and_single_owner_inlining() {
     assert!(
         routes_idx.contains("_rb("),
         "routes.client.mjs must batch route registration via _rb:\n{routes_idx}"
+    );
+}
+
+#[test]
+fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs() {
+    let app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><route path="/" component="app-shell" pending="page-skeleton" error="route-error"><route path="/" exact component="dash-page"></route></route></body></html>"#,
+        ),
+        (
+            "app-shell/app-shell.html",
+            r#"<div data-a="{{a}}" data-b="{{b}}" data-c="{{c}}" ?data-d="{{!d}}" data-len="{{items.length}}" @click="{onAct('nav', $event)}" @keydown="{onAct('key')}" @focus="{onAct(false)}" @blur="{onAct(null)}"><if lazy condition="open1"><lazy-a></lazy-a></if><if lazy condition="open2"><lazy-b></lazy-b></if><outlet></outlet></div>"#,
+        ),
+        (
+            "app-shell/app-shell.ts",
+            "export class AppShell { onAct() {} }\nAppShell.define('app-shell');",
+        ),
+        ("app-shell/app-shell.css", ".s{display:block}"),
+        (
+            "dash-page/dash-page.html",
+            r#"<section data-1="{{m.a}}" data-other="{{other}}" data-2="{{m.b}}" data-3="{{m.c}}"><p>{{m.d}}</p></section>"#,
+        ),
+        (
+            "page-skeleton/page-skeleton.html",
+            r#"<div class="skel">Loading...</div>"#,
+        ),
+        (
+            "route-error/route-error.html",
+            r#"<div class="err">{{error}}</div>"#,
+        ),
+        ("lazy-a/lazy-a.html", r#"<shared-btn></shared-btn>"#),
+        ("lazy-b/lazy-b.html", r#"<shared-btn></shared-btn>"#),
+        ("shared-btn/shared-btn.html", r#"<button>OK</button>"#),
+        ("shared-btn/shared-btn.css", ".b{color:red}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("build with boundaries, _pb/_po/_evs/_ul, static root, and repeated lazy hrefs");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+    let entry = out.file("aot/entry.client.mjs").expect("entry");
+    let routes_idx = out.file("aot/routes.client.mjs").expect("routes index");
+    let boundaries = out
+        .file("aot/routes/_boundaries.client.mjs")
+        .expect("split boundary module");
+
+    // 1. Cold pending/error boundaries stay out of entry.client.mjs and live in _boundaries.client.mjs.
+    assert!(
+        !entry.contains("page-skeleton") && !entry.contains("route-error"),
+        "cold route boundaries must not bloat entry.client.mjs:\n{entry}"
+    );
+    assert!(
+        boundaries.contains("_r1(\"page-skeleton\"")
+            && boundaries.contains("_r1(\"route-error\"")
+            && boundaries.contains("_stb(_h"),
+        "boundaries module must inline boundary components and use _stb for static root page-skeleton:\n{boundaries}"
+    );
+    assert!(
+        routes_idx.contains("_boundaries.client.mjs") && routes_idx.contains("._lb="),
+        "routes.client.mjs must wire lazy _lb loader for route boundaries:\n{routes_idx}"
+    );
+
+    // 2. Entry uses _pb for >=3 root bindings, _ul() for .length, _evs with zero-closure literal/array args,
+    //    and shared _lh CSS href table with numeric indices for repeated lazy stylesheet hrefs.
+    assert!(
+        entry.contains("_pb(h,v.t,s,k,rk,") && entry.contains("_ul(_r(h,\"items\"))"),
+        "expected _pb root table and compact _ul() length helper:\n{entry}"
+    );
+    assert!(
+        entry.contains("_evs(h,v,s,")
+            && entry.contains("[\"nav\",_U]")
+            && !entry.contains("const _ea"),
+        "expected _evs batch wiring and zero _ea closures for literal/event args:\n{entry}"
+    );
+    assert!(
+        entry.contains("const _lh=[") && entry.contains("},_lh);"),
+        "expected shared _lh href table with numeric indices in _rll:\n{entry}"
+    );
+
+    // 3. Non-adjacent `m` slots in dash-page coalesce into ONE `k==="m"` block with ONE `_po(...)`.
+    let dash_path = out
+        .route_modules
+        .get("/")
+        .and_then(|v| v.first())
+        .expect("dash route module");
+    let dash = out.file(dash_path).expect("dash module");
+    assert!(
+        dash.matches("k===\"m\"").count() == 1 && dash.contains("_po(h,v.t,_o,_u,"),
+        "non-adjacent object-member bindings on `m` must coalesce into one _po block:\n{dash}"
     );
 }

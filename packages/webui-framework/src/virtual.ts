@@ -1591,7 +1591,7 @@ function disposeState(s: VState, rm: boolean | 2): void {
   s.rm.clear(); s.le.clear();
   if (s.gr) disposeGrid(s.el, s.gw, rm);
   if (rm === true) { s.pr?.remove(); for (const g of s.gs) g.remove(); s.ss.remove(); s.es.remove(); }
-  s.pr = null; s.gs.length = 0;
+  s.rep.ve = null; s.pr = null; s.gs.length = 0;
   const set = hostStates.get(s.h);
   set?.delete(s);
   if (set && !set.size) hostStates.delete(s.h);
@@ -1631,7 +1631,7 @@ setAotVirtualEngine({
     const s = mkState(host, rep, plan, el, items);
     loadData(s, items, seed);
     if (s.me) mReset(s.me, s.tt, s.sp, s.rs);
-    rep.vh = s; rep.y = hasCol;
+    rep.vh = s; rep.ve = endM ?? s.es; rep.y = hasCol;
 
     if (s.gr && anc) {
       const isAria = (plan.fl & FLAG_ARIA_GRID) !== 0;
@@ -1705,6 +1705,7 @@ setAotVirtualEngine({
     syncRs(s);
     afterHydrateRoot(() => {
       if (s.di) return;
+      rep.ve = s.es;
       if (s.st && !s.st.n) s.st.n = firstEl(rep, s.st.e);
       const isAria = s.gr && (plan.fl & FLAG_ARIA_GRID) !== 0, tc = s.gr ? tCols(s) : 1;
       for (const r of s.rm.values()) {
@@ -1744,13 +1745,13 @@ setAotVirtualEngine({
           pendingMounts.delete(rep);
           if (rep.vh || !rep.c || rep.c.nodeType !== 1 || !p.h.isConnected) return;
           const s = mkState(p.h, rep, plan, rep.c as HTMLElement, p.it);
-          rep.vh = s; syncData(s, p.it, p.fl);
+          rep.vh = s; rep.ve = s.es; syncData(s, p.it, p.fl);
         });
       }
       return;
     }
     const s = mkState(host, rep, plan, c as HTMLElement, items);
-    rep.vh = s; syncData(s, items, full);
+    rep.vh = s; rep.ve = s.es; syncData(s, items, full);
   },
 
   dispose(_host: AotHost, rep: AotRepeat, remove: boolean | 2): void {

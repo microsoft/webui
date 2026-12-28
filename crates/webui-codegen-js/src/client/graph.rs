@@ -19,6 +19,8 @@ use crate::CodegenError;
 pub(crate) struct ClientModuleGraph {
     /// Entry-reachable component tags (sorted, deduplicated).
     pub(crate) entry_components: Vec<String>,
+    /// Route `pending`/`error` boundary components excluded from eager startup unless already in entry.
+    pub(crate) boundary_components: Vec<String>,
     /// Per-route non-entry component modules in exact declaration priority order.
     pub(crate) routes: Vec<RouteModulePlan>,
     /// Independent fragment-local sibling groups of top-level route indices.
@@ -82,12 +84,14 @@ pub(crate) fn plan_client_module_graph(
         // register all known non-inert components in the entry module.
         return Ok(ClientModuleGraph {
             entry_components: known_components.iter().map(|&t| t.to_owned()).collect(),
+            boundary_components: Vec::new(),
             routes: Vec::new(),
             root_groups: Vec::new(),
         });
     }
 
     let mut entry_set: BTreeSet<String> = BTreeSet::new();
+    let mut boundary_set: BTreeSet<String> = BTreeSet::new();
     collect_non_route_closure(protocol, &[entry], known_components, &mut entry_set);
 
     // Collect top-level <route> declarations grouped by their declaring FragmentList
@@ -128,13 +132,19 @@ pub(crate) fn plan_client_module_graph(
         } = item;
         let full_path = join_route_path(&parent_path, &route.path);
 
-        // Pending and error boundary components must be available before the route chunk loads.
+        // Collect route pending/error boundary components separately so cold error/skeleton UI
+        // stays out of `entry.client.mjs` and loads on demand when a boundary mounts.
         for boundary in [
             route.pending_component.as_str(),
             route.error_component.as_str(),
         ] {
             if !boundary.is_empty() {
-                collect_non_route_closure(protocol, &[boundary], known_components, &mut entry_set);
+                collect_non_route_closure(
+                    protocol,
+                    &[boundary],
+                    known_components,
+                    &mut boundary_set,
+                );
             }
         }
 
@@ -286,8 +296,14 @@ pub(crate) fn plan_client_module_graph(
     }
 
     let entry_refs: Vec<&str> = entry_set.iter().map(String::as_str).collect();
+    let boundary_refs: Vec<&str> = boundary_set
+        .iter()
+        .filter(|tag| !entry_set.contains(*tag))
+        .map(String::as_str)
+        .collect();
     Ok(ClientModuleGraph {
         entry_components: sort_parent_first(&entry_refs, protocol),
+        boundary_components: sort_parent_first(&boundary_refs, protocol),
         routes,
         root_groups,
     })

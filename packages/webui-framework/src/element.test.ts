@@ -1574,5 +1574,175 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
     }
   });
+
+  test('_rn and lastViewNode skip virtualized repeat ranges via rep.ve so trimmed SSR rows are never pinned', async () => {
+    const diffMod = await import('./element/diff.js');
+    // Build a linked sibling list: start -> repStart -> row0 -> row1 -> endSpacer -> endM -> after -> end
+    const parent = { nodeType: 1 } as unknown as ParentNode & Node;
+    const mk = (nodeType: number, tag: string) =>
+      ({ nodeType, tag, parentNode: parent, nextSibling: null as Node | null }) as unknown as Node & { tag: string };
+    const nodes = [
+      mk(8, 'if-start'),
+      mk(8, 'wr'),
+      mk(1, 'row-0'),
+      mk(1, 'row-1'),
+      mk(1, 'end-spacer'),
+      mk(8, '/wr'),
+      mk(1, 'after-sib'),
+      mk(8, 'if-end'),
+    ];
+    for (let i = 0; i < nodes.length - 1; i++) {
+      (nodes[i] as unknown as { nextSibling: Node }).nextSibling = nodes[i + 1];
+    }
+    const [ifStart, wr, , , endSpacer, endM, afterSib, ifEnd] = nodes;
+    const rep: import('./element/aot-types.js').AotGeneralRepeat = {
+      f: 1,
+      b: {} as never,
+      iv: 'row',
+      k: 0,
+      c: parent,
+      a: wr as unknown as Comment,
+      o: undefined as unknown as import('./element/aot-types.js').AotView,
+      col: 'rows',
+      rs: [],
+      ks: [],
+      nk: [],
+      ve: endM,
+    };
+    const owner: import('./element/aot-types.js').AotView = {
+      p: undefined, c: parent, n: [], t: [], cd: [], rp: [rep], up: () => {},
+    };
+    rep.o = owner;
+
+    // During SSR hydration (ve === endM), _rn skips row-0, row-1, end-spacer, and /wr:
+    const owned = diffMod._rn(ifStart, ifEnd, owner, new Set([endM]));
+    assert.deepEqual(owned, [wr, afterSib]);
+
+    // After hydration (ve === endSpacer), lastViewNode resolves to endSpacer when wr is the tail:
+    rep.ve = endSpacer;
+    owner.n = [wr];
+    assert.equal(diffMod.lastViewNode(owner), endSpacer);
+  });
+
+  test('_pb, _po, _ul, _evs (zero-closure event args), and clearTplCache/collectAotTemplates preserve exact semantics', async () => {
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    // 1. _ul handles nullish, arrays/objects, ASCII, multi-byte UTF-8, and non-strings identically.
+    assert.equal(domMod._ul(null), undefined);
+    assert.equal(domMod._ul(undefined), undefined);
+    assert.equal(domMod._ul(42), undefined);
+    assert.equal(domMod._ul([1, 2, 3]), 3);
+    assert.equal(domMod._ul('abc'), 3);
+    assert.equal(domMod._ul('é😀'), 6);
+
+    // 2. _pb and _po patch text, attr, bool, and !bool slots cleanly with partial-object guards.
+    const textNode = { data: '' } as unknown as CharacterData;
+    const attrs = new Map<string, string>();
+    const elNode = {
+      nodeType: 1,
+      localName: 'div',
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      hasAttribute: (k: string) => attrs.has(k),
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+    } as unknown as Element;
+    const host = {
+      title: 'Hi',
+      open: false,
+      obj: { label: 'Row', active: true },
+      $a: () => true,
+      $k: () => true,
+      $i: () => false,
+    } as unknown as import('./element/aot-types.js').AotHost;
+    domMod._pb(host, [textNode, elNode], undefined, undefined, false, [
+      'title', 0, 0,
+      'title', 1, 1, 'data-t',
+      'open', 1, 3, 'data-closed',
+    ]);
+    assert.equal(textNode.data, 'Hi');
+    assert.equal(attrs.get('data-t'), 'Hi');
+    assert.equal(attrs.has('data-closed'), true);
+
+    domMod._po(host, [textNode, elNode], { label: 'Partial' }, 1, [
+      0, 0, 'label',
+      1, 2, 'missingFlag', 'data-flag',
+    ]);
+    assert.equal(textNode.data, 'Partial');
+    assert.equal(attrs.has('data-flag'), false, 'partial guard must skip absent own keys');
+
+    // 3. _evs wires zero-closure literal + [lit, _U] dispatchers without creating closures.
+    const calls: unknown[][] = [];
+    const handlers = new Map<string, EventListenerObject>();
+    const evtTarget = {
+      nodeType: 1,
+      addEventListener: (ev: string, l: EventListenerObject) => { handlers.set(ev, l); },
+    } as unknown as Element;
+    const evtHost = {
+      onAct(...args: unknown[]) { calls.push(args); },
+      addEventListener: (ev: string, l: EventListenerObject) => { handlers.set(`host:${ev}`, l); },
+    } as unknown as import('./element/aot-types.js').AotHost;
+    const view = { p: undefined, c: null, n: [], t: [], cd: [], rp: [], up: () => {} };
+    domMod._evs(evtHost, view, undefined, evtTarget, [evtTarget, evtTarget], [
+      1, 'click', 'onAct', 'pin', 0,
+      -1, 'nav', 'onAct', ['tab-nav', domMod._U], 0,
+      1, 'toggle', 'onAct', false, 0,
+      1, 'reset', 'onAct', null, 0,
+    ]);
+    const fakeEv = { type: 'nav' } as Event;
+    handlers.get('click')!.handleEvent(fakeEv);
+    handlers.get('host:nav')!.handleEvent(fakeEv);
+    handlers.get('toggle')!.handleEvent(fakeEv);
+    handlers.get('reset')!.handleEvent(fakeEv);
+    assert.deepEqual(calls, [['pin'], ['tab-nav', fakeEv], [false], [null]]);
+
+    // 4. clearTplCache / collectAotTemplates evict cached DocumentFragments without dropping aotRegistry specs.
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    let createCount = 0;
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        createElement: () => {
+          createCount++;
+          const content = { nodeType: 11, firstChild: null };
+          return { content, set innerHTML(_v: string) {} };
+        },
+        importNode: (n: Node) => n,
+      },
+    });
+    const boxA = { h: '<div>A</div>' };
+    const boxB = { h: '<div>B</div>' };
+    const noop = () => {};
+    const mkSpec = (box: { h: string }) => ({
+      r: { h: box, m: () => ({} as never), y: () => ({} as never), p: noop },
+      bs: [box],
+    });
+    try {
+      domMod._r1('gc-live', mkSpec(boxA));
+      domMod._r1('gc-stale', mkSpec(boxB));
+      domMod._clf(boxA, document, null, 0);
+      domMod._clf(boxB, document, null, 0);
+      assert.equal(createCount, 2);
+      // Re-cloning hits tplCache (no new <template> parse):
+      domMod._clf(boxA, document, null, 0);
+      assert.equal(createCount, 2);
+      // Selective collectAotTemplates keeps gc-live warm and evicts gc-stale:
+      const evicted = domMod.collectAotTemplates(new Set(['gc-live']));
+      assert.ok(evicted >= 1);
+      assert.ok(regMod.aotRegistry.has('gc-stale'), 'aotRegistry must remain intact for SPA revisits');
+      domMod._clf(boxA, document, null, 0);
+      assert.equal(createCount, 2, 'live tag fragment must remain cached');
+      domMod._clf(boxB, document, null, 0);
+      assert.equal(createCount, 3, 'evicted stale tag re-parses on demand');
+      // clearTplCache evicts everything:
+      assert.ok(domMod.clearTplCache() >= 2);
+      domMod._clf(boxA, document, null, 0);
+      assert.equal(createCount, 4);
+    } finally {
+      regMod.aotRegistry.delete('gc-live');
+      regMod.aotRegistry.delete('gc-stale');
+      domMod.clearTplCache();
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
 });
 

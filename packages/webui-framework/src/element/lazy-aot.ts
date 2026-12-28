@@ -50,6 +50,7 @@ interface RegionRec {
   b?: AotBlockSpec;
   l?: () => Promise<{ register(): void }>;
   m?: AotLazyRegionMeta;
+  h?: readonly string[];
   s?: readonly (() => Promise<unknown>)[];
   sr?: Promise<void>;
   p?: Promise<AotBlockSpec | undefined>;
@@ -422,11 +423,18 @@ export function _rlz(
 export function _rll(
   map: Readonly<Record<string, () => Promise<{ register(): void }>>>,
   meta?: Readonly<Record<string, AotLazyRegionMeta>>,
+  hrefs?: readonly string[],
 ): void {
   ensureLazyEngine();
   requestLazyComponentStyles();
   for (const id in map) reg(id).l = map[id];
-  if (meta) for (const id in meta) reg(id).m = meta[id];
+  if (meta) {
+    for (const id in meta) {
+      const r = reg(id);
+      r.m = meta[id];
+      if (hrefs) r.h = hrefs;
+    }
+  }
 }
 
 /** Register per-region deferred script loaders executed in parallel on activation (or after `load` on low-priority prefetch). */
@@ -452,8 +460,11 @@ function afterLoad(cb: () => void): void {
 }
 
 function preloadStylesFor(r: RegionRec, priority: LazyPriority): void {
-  const hrefs = r.m?.s;
-  if (!hrefs?.length || typeof window > 'u') return;
+  const raw = r.m?.s;
+  if (!raw?.length || typeof window > 'u') return;
+  const hrefs = r.h
+    ? raw.map((x) => (typeof x === 'number' ? r.h![x] : x))
+    : (raw as readonly string[]);
   const run = (): void => { window.__webuiPreloadStyles?.(hrefs, priority); };
   if (priority === 'low') afterLoad(run);
   else run();

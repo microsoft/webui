@@ -13,6 +13,10 @@ export {
   type StyleInstaller,
 } from './element.js';
 export {
+  clearTplCache,
+  collectAotTemplates,
+} from './element/dom.js';
+export {
   resolveCspNonce,
   trustedTypesPolicy,
   type TrustedTypesInstaller,

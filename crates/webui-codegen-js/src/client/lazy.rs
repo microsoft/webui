@@ -79,6 +79,39 @@ fn adjust_specifier_for_subdir(spec: &str, in_subdir: bool) -> String {
     }
 }
 
+/// Module-level interned stylesheet href table shared across `_rll` calls in one JS module.
+#[derive(Default)]
+pub(crate) struct LazyHrefPool {
+    pub(crate) hrefs: Vec<String>,
+    index: HashMap<String, usize>,
+}
+
+impl LazyHrefPool {
+    pub(crate) fn intern(&mut self, href: &str) -> usize {
+        if let Some(&idx) = self.index.get(href) {
+            return idx;
+        }
+        let idx = self.hrefs.len();
+        self.hrefs.push(href.to_owned());
+        self.index.insert(href.to_owned(), idx);
+        idx
+    }
+
+    pub(crate) fn emit_const(&self, out: &mut String) {
+        if self.hrefs.is_empty() {
+            return;
+        }
+        out.push_str("const _lh=[");
+        for (i, h) in self.hrefs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(out, h);
+        }
+        out.push_str("];\n");
+    }
+}
+
 /// Emit per-component `_rll(...)` (and optional `_rls(...)`) statements inside
 /// a component or inlined owner module so startup/route chunks never eagerly load
 /// unrelated routes' lazy manifests.
@@ -86,6 +119,7 @@ pub(crate) fn emit_owner_lazy_statements(
     out: &mut String,
     entries: &[OwnerLazyEntry],
     ci_and_subdir: (usize, bool),
+    mut shared_hrefs: Option<&mut LazyHrefPool>,
     imports: &mut RuntimeImports,
 ) {
     if entries.is_empty() {
@@ -93,6 +127,25 @@ pub(crate) fn emit_owner_lazy_statements(
     }
     let (ci, in_subdir) = ci_and_subdir;
     let lazy_prefix = if in_subdir { "../lazy/" } else { "./lazy/" };
+    let mut local_pool: Option<LazyHrefPool> = None;
+    let mut use_shared_pool = false;
+    let total_hrefs: usize = entries.iter().map(|e| e.hrefs.len()).sum();
+    if total_hrefs > 0 {
+        if shared_hrefs.is_some() {
+            use_shared_pool = true;
+        } else {
+            let mut uniq: HashSet<&str> = HashSet::with_capacity(total_hrefs);
+            for e in entries {
+                for h in &e.hrefs {
+                    uniq.insert(h.as_str());
+                }
+            }
+            if uniq.len() < total_hrefs {
+                local_pool = Some(LazyHrefPool::default());
+            }
+        }
+    }
+
     imports.need("_rll");
     out.push_str("_rll({");
     for (i, e) in entries.iter().enumerate() {
@@ -126,13 +179,36 @@ pub(crate) fn emit_owner_lazy_statements(
                 if hi > 0 {
                     out.push(',');
                 }
-                push_js_string(out, h);
+                if use_shared_pool {
+                    if let Some(pool) = shared_hrefs.as_deref_mut() {
+                        let idx = pool.intern(h);
+                        let _ = write!(out, "{idx}");
+                    }
+                } else if let Some(pool) = local_pool.as_mut() {
+                    let idx = pool.intern(h);
+                    let _ = write!(out, "{idx}");
+                } else {
+                    push_js_string(out, h);
+                }
             }
             out.push(']');
         }
         out.push('}');
     }
-    out.push_str("});");
+    if use_shared_pool {
+        out.push_str("},_lh);");
+    } else if let Some(pool) = local_pool {
+        out.push_str("},[");
+        for (i, h) in pool.hrefs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(out, h);
+        }
+        out.push_str("]);");
+    } else {
+        out.push_str("});");
+    }
 
     let has_scripts = entries.iter().any(|e| !e.scripts.is_empty());
     if has_scripts {
@@ -246,8 +322,9 @@ fn emit_lazy_meta_entry(
     region_id: &str,
     owner_tag: &str,
     info: Option<&LazyTriggerInfo>,
-    hrefs: &[String],
+    hrefs: (&[String], Option<&mut LazyHrefPool>),
 ) {
+    let (href_list, mut pool) = hrefs;
     let trigger = info.map_or(4, |t| t.trigger);
     let paths = info.map_or(&[][..], |t| t.paths.as_slice());
     out.push_str("  ");
@@ -264,13 +341,18 @@ fn emit_lazy_meta_entry(
         }
         out.push(']');
     }
-    if !hrefs.is_empty() {
+    if !href_list.is_empty() {
         out.push_str(",s:[");
-        for (i, h) in hrefs.iter().enumerate() {
+        for (i, h) in href_list.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            push_js_string(out, h);
+            if let Some(p) = pool.as_deref_mut() {
+                let idx = p.intern(h);
+                let _ = write!(out, "{idx}");
+            } else {
+                push_js_string(out, h);
+            }
         }
         out.push(']');
     }
@@ -452,6 +534,19 @@ pub(crate) fn emit_lazy_files(
 
     let mut meta_js = String::with_capacity(128 + plan.regions.len() * 96);
     meta_js.push_str("export const lazyMeta={\n");
+    let mut index_href_pool = {
+        let mut total = 0usize;
+        let mut uniq: HashSet<&str> = HashSet::new();
+        for r in &plan.regions {
+            if r.is_entry {
+                total += r.hrefs.len();
+                for h in &r.hrefs {
+                    uniq.insert(h.as_str());
+                }
+            }
+        }
+        (uniq.len() < total).then(LazyHrefPool::default)
+    };
 
     let region_decl = emit_lazy_region_declaration(ctx.runtime_spec);
 
@@ -466,14 +561,22 @@ pub(crate) fn emit_lazy_files(
                 &r.region_id,
                 &r.owner_tag,
                 plan.trigger_map.get(&r.region_id),
-                &r.hrefs,
+                (&r.hrefs, index_href_pool.as_mut()),
             );
         }
     }
 
     meta_js.push_str("};\n");
     loader_js.push_str("};\n");
+    if let Some(ref pool) = index_href_pool {
+        pool.emit_const(&mut loader_js);
+    }
     loader_js.push_str(&meta_js);
+    let rll_call = if index_href_pool.is_some() {
+        "_rll(lazyLoaders,lazyMeta,_lh);"
+    } else {
+        "_rll(lazyLoaders,lazyMeta);"
+    };
     if has_scripts {
         let mut unique_scripts: BTreeMap<&str, &str> = BTreeMap::new();
         for entries in lazy_scripts.values() {
@@ -508,12 +611,14 @@ pub(crate) fn emit_lazy_files(
             loader_js.push_str("],\n");
         }
         loader_js.push_str("};\n");
-        loader_js.push_str(
-            "let _wired;\nexport function registerAotLazyLoaders(){if(_wired)return;_wired=1;_rll(lazyLoaders,lazyMeta);_rls(lazyRegionScripts);}\nexport async function loadLazyAotRegion(id){if(!Object.hasOwn(lazyLoaders,id))return false;const m=await lazyLoaders[id]();m.register();return true;}\n",
+        let _ = writeln!(
+            loader_js,
+            "let _wired;\nexport function registerAotLazyLoaders(){{if(_wired)return;_wired=1;{rll_call}_rls(lazyRegionScripts);}}\nexport async function loadLazyAotRegion(id){{if(!Object.hasOwn(lazyLoaders,id))return false;const m=await lazyLoaders[id]();m.register();return true;}}"
         );
     } else {
-        loader_js.push_str(
-            "let _wired;\nexport function registerAotLazyLoaders(){if(_wired)return;_wired=1;_rll(lazyLoaders,lazyMeta);}\nexport async function loadLazyAotRegion(id){if(!Object.hasOwn(lazyLoaders,id))return false;const m=await lazyLoaders[id]();m.register();return true;}\n",
+        let _ = writeln!(
+            loader_js,
+            "let _wired;\nexport function registerAotLazyLoaders(){{if(_wired)return;_wired=1;{rll_call}}}\nexport async function loadLazyAotRegion(id){{if(!Object.hasOwn(lazyLoaders,id))return false;const m=await lazyLoaders[id]();m.register();return true;}}"
         );
     }
     files.push(JsClientFile {
@@ -608,6 +713,7 @@ fn emit_one_lazy_region(
             "import {{register as _d{di}}} from \"../components/{stem}.client.mjs\";"
         );
     }
+    mod_state.lazy_hrefs.emit_const(&mut mod_js);
     for (ei, ext_id) in r.eager_ext_ids.iter().enumerate() {
         if let Some(ext_slug) = plan.slug_by_id.get(ext_id.as_str()) {
             let _ = writeln!(

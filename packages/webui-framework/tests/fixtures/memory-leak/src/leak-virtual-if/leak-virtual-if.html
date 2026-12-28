@@ -1,0 +1,20 @@
+<template shadowrootmode="open">
+  <div class="vlist-general" style="height:160px;overflow-y:auto">
+    <if condition="showVirtual">
+      <for each="row in virtualRows" virtual-row-size="40" virtual-ssr-count="40">
+        <div key="{{row.id}}" class="vrow-general" data-id="{{row.id}}" style="height:40px">
+          <span>{{row.label}}</span>
+          <if condition="row.flag"><em>!</em></if>
+          <button @click="{onVirtualClick(row)}">Go</button>
+        </div>
+      </for>
+    </if>
+  </div>
+  <div class="vlist-leaf" style="height:160px;overflow-y:auto">
+    <if condition="showVirtual">
+      <for each="row in virtualRows" virtual-row-size="40" virtual-ssr-count="40">
+        <div key="{{row.id}}" class="vrow-leaf" data-id="{{row.id}}" style="height:40px">{{row.label}}</div>
+      </for>
+    </if>
+  </div>
+</template>

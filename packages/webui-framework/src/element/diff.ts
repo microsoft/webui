@@ -111,23 +111,35 @@ export function lastViewNode(view: AotView): Node | null {
     if (last.nodeType !== 8) return last;
     const rep = findRootRepeat(cur, last);
     if (!rep) return last;
+    const p = last.parentNode;
+    if (rep.ve) return rep.ve.parentNode === p ? rep.ve : last;
     if (rep.f === 0) {
-      const tail = rep.rs.length ? rep.rs[rep.rs.length - 1].n : null;
-      return tail && tail.parentNode === last.parentNode ? tail : last;
+      const tail = rep.rs[rep.rs.length - 1]?.n;
+      return tail?.parentNode === p ? tail : last;
     }
-    cur = lastNonEmptyView(rep.rs, rep.rs.length, last.parentNode);
+    cur = lastNonEmptyView(rep.rs, rep.rs.length, p);
   }
   return last;
 }
 
 function lastRepeatNode(rep: AotRepeat, count = rep.rs.length): Node | null {
+  const p = rep.a?.parentNode;
+  if (rep.ve) return rep.ve.parentNode === p ? rep.ve : rep.a;
   if (rep.f === 0) {
-    const p = rep.a?.parentNode;
     while (count--) if (rep.rs[count].n.parentNode === p) return rep.rs[count].n;
     return rep.a;
   }
-  const v = lastNonEmptyView(rep.rs, count, rep.a?.parentNode);
+  const v = lastNonEmptyView(rep.rs, count, p);
   return v ? lastViewNode(v) : rep.a;
+}
+
+function advanceRepeat(owner: AotView | undefined, node: Node, parent: Node | null): Node {
+  if (owner && node.nodeType === 8) {
+    const rep = findRootRepeat(owner, node);
+    const tail = rep && lastRepeatNode(rep);
+    if (tail && tail.parentNode === parent) return tail;
+  }
+  return node;
 }
 
 /** Snapshot live siblings strictly between `start` and `end`, skipping descendant repeat items and stale markers with exact-sized arrays. */
@@ -140,7 +152,7 @@ export function _rn(
   if (drainingHydrate && !stale) return EMPTY;
   const first = start.nextSibling;
   if (!first || first === end) return [];
-  const skip = !!owner && (owner.rp.length > 0 || owner.cd.length > 0);
+  const skip = owner && (owner.rp.length || owner.cd.length) ? owner : undefined;
   const parent = start.parentNode;
   let count = 0;
   let n0: Node | undefined;
@@ -150,11 +162,7 @@ export function _rn(
     if (count === 0) n0 = node;
     else if (count === 1) n1 = node;
     count++;
-    if (skip && node.nodeType === 8) {
-      const rep = findRootRepeat(owner!, node);
-      const tail = rep && lastRepeatNode(rep);
-      if (tail && tail.parentNode === parent) node = tail;
-    }
+    node = advanceRepeat(skip, node, parent);
   }
   if (!count) return [];
   if (count === 1) return [n0!];
@@ -164,11 +172,7 @@ export function _rn(
   for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
     if (stale?.has(node)) continue;
     out[i++] = node;
-    if (skip && node.nodeType === 8) {
-      const rep = findRootRepeat(owner!, node);
-      const tail = rep && lastRepeatNode(rep);
-      if (tail && tail.parentNode === parent) node = tail;
-    }
+    node = advanceRepeat(skip, node, parent);
   }
   return out;
 }
@@ -1544,8 +1548,9 @@ function _stY(
 }
 
 /** Shared descriptor factory for 100%-static `<if>` / `<for>` branches. */
-export function _stb(box: AotHtmlBox, hasCe?: 1): AotBlockSpec {
-  const ce = hasCe ? 1 : 0;
+export function _stb(box: AotHtmlBox, flags?: number): AotBlockSpec {
+  const ce = (flags ?? 0) & 1;
+  const isRoot = (flags ?? 0) & 2;
   const m = (
     h: AotHost,
     s: AotScope | undefined,
@@ -1554,8 +1559,10 @@ export function _stb(box: AotHtmlBox, hasCe?: 1): AotBlockSpec {
   ): AotView => {
     const r = _clf(box, h.ownerDocument, ct, ce);
     const v = _vw(r, s, pr, 0, 0, 0, _noop);
-    v.n = _cn(r);
-    if (ct) v.c = ct;
+    if (!isRoot) {
+      v.n = _cn(r);
+      if (ct) v.c = ct;
+    }
     return v;
   };
   return box.h ? { h: box, m, y: _stY, p: _noop } : { h: box, m, y: _stY, p: _noop, e: 1 };

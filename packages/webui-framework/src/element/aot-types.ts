@@ -49,7 +49,7 @@ export interface AotListener extends EventListenerObject {
   readonly e: string;
   readonly c: boolean;
   readonly m: (...args: unknown[]) => unknown;
-  readonly d: 0 | 1 | ((h: AotHost, m: (...args: unknown[]) => unknown, ev: Event, s?: AotScope) => void);
+  readonly d: 0 | 1 | string | boolean | number | null | readonly unknown[] | ((h: AotHost, m: (...args: unknown[]) => unknown, ev: Event, s?: AotScope) => void);
   readonly s: AotScope | undefined;
 }
 
@@ -97,8 +97,8 @@ export interface AotLazyRegionMeta {
   readonly o: string;
   /** Condition root path names (`$prefetch(path)`). */
   readonly p?: readonly string[];
-  /** Exclusive Link stylesheet hrefs to preload in parallel with the chunk. */
-  readonly s?: readonly string[];
+  /** Exclusive Link stylesheet hrefs (or numeric indices into `_rll` `hrefs` table) to preload. */
+  readonly s?: readonly (string | number)[];
 }
 
 /** Root section descriptor (`m` may be `0` when the compiler elided an SSR-only root). */
@@ -147,6 +147,8 @@ export interface AotLeafRepeat {
   vsk?: (host: AotHost, scope: AotScope) => boolean;
   /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
   vh?: unknown;
+  /** Tail DOM boundary node (`endM` during SSR hydration, then `s.es`) skipped by `_rn`/`lastViewNode`. */
+  ve?: Node | null;
 }
 
 /** General `<for>` repeat state (supports nested `<if>`, `<for>`, custom elements, events, refs). */
@@ -178,6 +180,8 @@ export interface AotGeneralRepeat {
   vst?: AotView;
   /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
   vh?: unknown;
+  /** Tail DOM boundary node (`endM` during SSR hydration, then `s.es`) skipped by `_rn`/`lastViewNode`. */
+  ve?: Node | null;
 }
 
 export type AotRepeat = AotLeafRepeat | AotGeneralRepeat;

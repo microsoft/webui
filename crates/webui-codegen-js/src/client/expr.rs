@@ -138,6 +138,23 @@ pub(crate) fn emit_path_expr(
     flags: &mut ExprFlags,
 ) {
     let segs = path.segments();
+    if segs.len() >= 2 && segs.last().copied() == Some("length") {
+        imports.need("_ul");
+        out.push_str("_ul(");
+        emit_path_segs(out, &segs[..segs.len() - 1], scope, imports, flags);
+        out.push(')');
+        return;
+    }
+    emit_path_segs(out, &segs, scope, imports, flags);
+}
+
+fn emit_path_segs(
+    out: &mut String,
+    segs: &[&str],
+    scope: &ScopeCtx,
+    imports: &mut RuntimeImports,
+    flags: &mut ExprFlags,
+) {
     let root = segs.first().copied().unwrap_or("");
     let rest = if segs.len() > 1 { &segs[1..] } else { &[] };
 
