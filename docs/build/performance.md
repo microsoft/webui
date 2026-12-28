@@ -422,6 +422,27 @@ window.addEventListener("webui:hydration-complete", () => {
 });
 ```
 
+### Reclaiming cached template fragments on SPA sweeps
+
+For long-lived multi-route SPAs, `@microsoft/webui-framework/runtime.js` (and
+`@microsoft/webui-framework/aot-runtime.js`) export two tree-shakeable helpers
+for evicting cached parsed `<template>` `DocumentFragment`s on route
+transitions, idle callbacks, or `visibilitychange` (`hidden`):
+
+```javascript
+import { clearTplCache, collectAotTemplates } from "@microsoft/webui-framework/runtime.js";
+
+// Keep cached fragments only for currently active component tags, evicting all others:
+collectAotTemplates(new Set(["app-shell", "mail-view"]));
+
+// Or clear every cached parsed template fragment immediately:
+clearTplCache();
+```
+
+Both helpers leave registered `aotRegistry` component specs intact, so
+revisiting an earlier route re-parses its static `<template>` on demand without
+re-executing ES modules.
+
 Use the same browser, viewport, CPU/network settings, cache state, and assets
 for before/after comparisons. Record multiple runs and variability. A single
 server round cannot estimate run-to-run uncertainty, and browser navigations

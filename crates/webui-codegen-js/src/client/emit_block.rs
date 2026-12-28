@@ -890,27 +890,85 @@ struct SimpleBinding<'a> {
     path: &'a PathSpec,
 }
 
-fn group_slots_by_keys(
-    range: std::ops::Range<usize>,
-    slot_keys: &[Vec<String>],
-    skip: Option<&[bool]>,
-) -> Vec<(Vec<String>, Vec<usize>)> {
-    let mut groups: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
-    let mut index: HashMap<&[String], usize> = HashMap::new();
-    for c in range {
-        if skip.is_some_and(|s| s.get(c).copied().unwrap_or(false)) {
-            continue;
-        }
-        let keys = slot_keys[c].as_slice();
-        if let Some(&gi) = index.get(keys) {
-            groups[gi].1.push(c);
-        } else {
-            let gi = groups.len();
-            index.insert(keys, gi);
-            groups.push((keys.to_vec(), vec![c]));
+enum UnifiedChunk {
+    PbRun(Vec<usize>),
+    KeyGroup {
+        keys: Vec<String>,
+        members: Vec<usize>,
+    },
+}
+
+fn is_order_sensitive_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "type"
+            | "min"
+            | "max"
+            | "step"
+            | "multiple"
+            | "value"
+            | "checked"
+            | "selected"
+            | "open"
+            | "slot"
+            | "is"
+    )
+}
+
+fn is_order_sensitive_slot(block: &BlockMeta, canonical: usize) -> bool {
+    let tx_len = block.texts.len();
+    if canonical < tx_len {
+        return false;
+    }
+    if let Some(attr) = block.attrs.get(canonical - tx_len) {
+        return matches!(attr.kind, 1 | 4 | 5 | 6) || is_order_sensitive_attr(&attr.name);
+    }
+    true
+}
+
+fn target_slot_of(block: &BlockMeta, attr_slots: &[usize], canonical: usize) -> Option<usize> {
+    let tx_len = block.texts.len();
+    if canonical < tx_len {
+        Some(canonical)
+    } else if canonical < tx_len + block.attrs.len() {
+        Some(tx_len + attr_slots[canonical - tx_len])
+    } else {
+        None
+    }
+}
+
+fn can_coalesce_slot(
+    block: &BlockMeta,
+    attr_slots: &[usize],
+    chunks: &[UnifiedChunk],
+    target_group_idx: usize,
+    canonical: usize,
+) -> bool {
+    let tx_len = block.texts.len();
+    let attr_end = tx_len + block.attrs.len();
+    let is_structural = canonical >= attr_end;
+    let sensitive = is_order_sensitive_slot(block, canonical);
+    let my_target = target_slot_of(block, attr_slots, canonical);
+
+    for chunk in &chunks[target_group_idx + 1..] {
+        let intervening: &[usize] = match chunk {
+            UnifiedChunk::PbRun(slots) => slots,
+            UnifiedChunk::KeyGroup { members, .. } => members,
+        };
+        for &other in intervening {
+            if is_structural && other >= attr_end {
+                return false;
+            }
+            if !is_structural
+                && my_target.is_some()
+                && my_target == target_slot_of(block, attr_slots, other)
+                && (sensitive || is_order_sensitive_slot(block, other))
+            {
+                return false;
+            }
         }
     }
-    groups
+    true
 }
 
 impl<'a, 'b> SectionEmit<'a, 'b> {
@@ -1860,38 +1918,42 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 });
             }
         }
-        let mut handled_p1: Vec<bool> = vec![false; attr_end];
-        if let Some(sv_name) = hoisted_sv {
-            let candidates: Vec<usize> = (0..attr_end).collect();
-            let mut pb = PatchBuf { pre, body };
-            self.try_emit_po_table(
-                &mut pb,
-                (sv_name, "_sv", "a", "  "),
-                &candidates,
-                &mut handled_p1,
-            );
-        }
-        for (i, &done) in handled_p1.iter().enumerate() {
-            if done {
-                continue;
+        let mut pb = PatchBuf { pre, body };
+        let mut po_counter = 0usize;
+        let mut i = 0usize;
+        while i < attr_end {
+            if let Some(sv_name) = hoisted_sv {
+                let mut end = i;
+                while end < attr_end && self.is_po_eligible(end, sv_name) {
+                    end += 1;
+                }
+                if end - i >= MIN_PATCH_TABLE_LEN {
+                    let tag = format!("a{po_counter}");
+                    po_counter += 1;
+                    let run: Vec<usize> = (i..end).collect();
+                    self.emit_po_table_run(&mut pb, ("_sv", &tag, "  "), &run);
+                    i = end;
+                    continue;
+                }
             }
-            body.push_str("  ");
+            pb.body.push_str("  ");
             if i < tx_len {
-                self.emit_patch_text_stmt(body, i, flags)?;
+                self.emit_patch_text_stmt(pb.body, i, flags)?;
             } else {
-                self.emit_patch_attr_stmt(body, i - tx_len, true, flags)?;
+                self.emit_patch_attr_stmt(pb.body, i - tx_len, true, flags)?;
             }
-            body.push('\n');
+            pb.body.push('\n');
+            i += 1;
         }
         for i in 0..self.block.conds.len() {
-            body.push_str("  ");
-            self.emit_patch_cond_stmt(body, i, CondPatchMode::Cascade, flags)?;
-            body.push('\n');
+            pb.body.push_str("  ");
+            self.emit_patch_cond_stmt(pb.body, i, CondPatchMode::Cascade, flags)?;
+            pb.body.push('\n');
         }
         for i in 0..self.block.repeats.len() {
-            body.push_str("  ");
-            self.emit_patch_repeat_stmt(body, i, RepeatFullArg::AlwaysTrue, flags)?;
-            body.push('\n');
+            pb.body.push_str("  ");
+            self.emit_patch_repeat_stmt(pb.body, i, RepeatFullArg::AlwaysTrue, flags)?;
+            pb.body.push('\n');
         }
         self.hoisted = None;
         Ok(())
@@ -1998,18 +2060,14 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             None
         };
 
-        let mut pb_handled = vec![false; attr_end];
-        let mut pb_emitted = false;
-        if single_key.is_none() {
-            pb_emitted = self.try_emit_pb_table(pre, body, &slot_keys, &mut pb_handled);
-        }
-
-        let all_groups = group_slots_by_keys(0..total, &slot_keys, Some(&pb_handled));
-
+        let chunks = self.plan_unified_chunks(&slot_keys, single_key.is_none());
+        let has_key_group = chunks
+            .iter()
+            .any(|ch| matches!(ch, UnifiedChunk::KeyGroup { .. }));
         let needs_f = if single_key.is_some() {
             c_len > 0 || r_len > 0
         } else {
-            !all_groups.is_empty() || !descent_cases.is_empty()
+            has_key_group || !descent_cases.is_empty()
         };
 
         if let Some(only_key) = single_key {
@@ -2018,21 +2076,27 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             body.push_str(")return;\n");
         }
         if needs_f {
-            // When `_pb` already ran, keep `_f` declaration right after `_pb` (before grouped checks).
             body.push_str("  const _f=k===void 0;\n");
-        } else if pb_emitted && all_groups.is_empty() && descent_cases.is_empty() {
-            return Ok(());
         }
 
         let mut po_counter = 0usize;
+        let mut pb_counter = 0usize;
         let mut pb = PatchBuf { pre, body };
-        for (keys, members) in &all_groups {
-            self.emit_unified_group(
-                &mut pb,
-                (keys.as_slice(), members.as_slice(), single_key.is_some()),
-                (&cond_desc_keys, &mut po_counter),
-                flags,
-            )?;
+        for chunk in &chunks {
+            match chunk {
+                UnifiedChunk::PbRun(slots) => {
+                    self.emit_pb_table_run(&mut pb, pb_counter, slots);
+                    pb_counter += 1;
+                }
+                UnifiedChunk::KeyGroup { keys, members } => {
+                    self.emit_unified_group(
+                        &mut pb,
+                        (keys.as_slice(), members.as_slice(), single_key.is_some()),
+                        (&cond_desc_keys, &mut po_counter),
+                        flags,
+                    )?;
+                }
+            }
         }
 
         if descent_cases.len() == 1 {
@@ -2122,23 +2186,23 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             }
         }
 
-        let mut po_handled = vec![false; members.len()];
-        if let Some(obj_var) = hoisted_obj_var {
-            let tag = po_counter.to_string();
-            if self.try_emit_po_table_members(
-                pb,
-                (&keys[0], obj_var, &tag, "    "),
-                members,
-                &mut po_handled,
-            ) {
-                *po_counter += 1;
+        let mut mi = 0usize;
+        while mi < members.len() {
+            if let Some(obj_var) = hoisted_obj_var {
+                let root = &keys[0];
+                let mut end = mi;
+                while end < members.len() && self.is_po_eligible(members[end], root) {
+                    end += 1;
+                }
+                if end - mi >= MIN_PATCH_TABLE_LEN {
+                    let tag = po_counter.to_string();
+                    *po_counter += 1;
+                    self.emit_po_table_run(pb, (obj_var, &tag, "    "), &members[mi..end]);
+                    mi = end;
+                    continue;
+                }
             }
-        }
-
-        for (mi, &canonical) in members.iter().enumerate() {
-            if po_handled[mi] {
-                continue;
-            }
+            let canonical = members[mi];
             pb.body.push_str("    ");
             if canonical < tx_len {
                 self.emit_patch_text_stmt(pb.body, canonical, flags)?;
@@ -2161,6 +2225,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 )?;
             }
             pb.body.push('\n');
+            mi += 1;
         }
 
         self.hoisted = None;
@@ -2271,105 +2336,105 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         }
     }
 
-    fn try_emit_pb_table(
-        &mut self,
-        pre: &mut String,
-        body: &mut String,
-        slot_keys: &[Vec<String>],
-        handled: &mut [bool],
-    ) -> bool {
-        let mut eligible: Vec<usize> = Vec::new();
-        for (c, keys) in slot_keys.iter().enumerate().take(handled.len()) {
-            if keys.len() != 1 {
-                continue;
-            }
-            if let Some(sb) = self.simple_binding(c) {
-                let segs = sb.path.segments();
-                if segs.len() == 1 && segs[0] == keys[0] {
-                    eligible.push(c);
-                }
-            }
-        }
-        if eligible.len() < MIN_PATCH_TABLE_LEN {
+    fn is_pb_eligible(&self, canonical: usize, slot_keys: &[Vec<String>]) -> bool {
+        let attr_end = self.block.texts.len() + self.block.attrs.len();
+        if canonical >= attr_end || slot_keys[canonical].len() != 1 {
             return false;
         }
+        self.simple_binding(canonical).is_some_and(|sb| {
+            let segs = sb.path.segments();
+            segs.len() == 1 && segs[0] == slot_keys[canonical][0]
+        })
+    }
+
+    fn is_po_eligible(&self, canonical: usize, root: &str) -> bool {
+        let attr_end = self.block.texts.len() + self.block.attrs.len();
+        if canonical >= attr_end {
+            return false;
+        }
+        self.simple_binding(canonical).is_some_and(|sb| {
+            let segs = sb.path.segments();
+            segs.len() == 2 && segs[0] == root && segs[1] != "length"
+        })
+    }
+
+    fn plan_unified_chunks(&self, slot_keys: &[Vec<String>], allow_pb: bool) -> Vec<UnifiedChunk> {
+        let total = slot_keys.len();
+        let mut chunks: Vec<UnifiedChunk> = Vec::new();
+        let mut i = 0usize;
+        while i < total {
+            if allow_pb && self.is_pb_eligible(i, slot_keys) {
+                let mut end = i + 1;
+                while end < total && self.is_pb_eligible(end, slot_keys) {
+                    end += 1;
+                }
+                if end - i >= MIN_PATCH_TABLE_LEN {
+                    chunks.push(UnifiedChunk::PbRun((i..end).collect()));
+                    i = end;
+                    continue;
+                }
+            }
+            let keys = slot_keys[i].as_slice();
+            let target_idx = chunks.iter().rposition(
+                |ch| matches!(ch, UnifiedChunk::KeyGroup { keys: gk, .. } if gk.as_slice() == keys),
+            );
+            if let Some(gi) = target_idx {
+                if can_coalesce_slot(self.block, &self.attr_slots, &chunks, gi, i) {
+                    if let UnifiedChunk::KeyGroup { members, .. } = &mut chunks[gi] {
+                        members.push(i);
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            chunks.push(UnifiedChunk::KeyGroup {
+                keys: keys.to_vec(),
+                members: vec![i],
+            });
+            i += 1;
+        }
+        chunks
+    }
+
+    fn emit_pb_table_run(&mut self, pb: &mut PatchBuf<'_>, idx: usize, slots: &[usize]) {
         let ci = self.ctx.ci;
         let suffix = self.suffix;
         self.ctx.imports.need("_pb");
-        let _ = write!(pre, "const _db{ci}_{suffix}=[");
-        for (i, &c) in eligible.iter().enumerate() {
+        let _ = write!(pb.pre, "const _db{ci}_{suffix}_{idx}=[");
+        for (i, &c) in slots.iter().enumerate() {
             let Some(sb) = self.simple_binding(c) else {
                 continue;
             };
-            handled[c] = true;
             let root = sb.path.segments()[0];
             if i > 0 {
-                pre.push(',');
+                pb.pre.push(',');
             }
-            push_js_string(pre, root);
-            let _ = write!(pre, ",{},{}", sb.slot, sb.op);
+            push_js_string(pb.pre, root);
+            let _ = write!(pb.pre, ",{},{}", sb.slot, sb.op);
             if sb.op != 0 {
-                pre.push(',');
-                push_js_string(pre, sb.attr);
+                pb.pre.push(',');
+                push_js_string(pb.pre, sb.attr);
             }
         }
-        pre.push_str("];\n");
-        let _ = writeln!(body, "  _pb(h,v.t,s,k,rk,_db{ci}_{suffix});");
-        true
+        pb.pre.push_str("];\n");
+        let _ = writeln!(pb.body, "  _pb(h,v.t,s,k,rk,_db{ci}_{suffix}_{idx});");
     }
 
-    fn try_emit_po_table(
+    fn emit_po_table_run(
         &mut self,
         pb: &mut PatchBuf<'_>,
-        cfg: (&str, &str, &str, &str),
-        canonicals: &[usize],
-        handled: &mut [bool],
-    ) -> bool {
-        let mut po_flags = vec![false; canonicals.len()];
-        let emitted = self.try_emit_po_table_members(pb, cfg, canonicals, &mut po_flags);
-        if emitted {
-            for (i, &c) in canonicals.iter().enumerate() {
-                if po_flags[i] {
-                    handled[c] = true;
-                }
-            }
-        }
-        emitted
-    }
-
-    fn try_emit_po_table_members(
-        &mut self,
-        pb: &mut PatchBuf<'_>,
-        cfg: (&str, &str, &str, &str),
+        cfg: (&str, &str, &str),
         members: &[usize],
-        handled: &mut [bool],
-    ) -> bool {
-        let (root, obj_var, tag, indent) = cfg;
-        let attr_end = self.block.texts.len() + self.block.attrs.len();
-        let mut eligible: Vec<usize> = Vec::new();
-        for (mi, &c) in members.iter().enumerate() {
-            if c >= attr_end {
-                continue;
-            }
-            if let Some(sb) = self.simple_binding(c) {
-                let segs = sb.path.segments();
-                if segs.len() == 2 && segs[0] == root && segs[1] != "length" {
-                    eligible.push(mi);
-                }
-            }
-        }
-        if eligible.len() < MIN_PATCH_TABLE_LEN {
-            return false;
-        }
+    ) {
+        let (obj_var, tag, indent) = cfg;
         let ci = self.ctx.ci;
         let suffix = self.suffix;
         self.ctx.imports.need("_po");
         let _ = write!(pb.pre, "const _do{ci}_{suffix}_{tag}=[");
-        for (i, &mi) in eligible.iter().enumerate() {
-            let Some(sb) = self.simple_binding(members[mi]) else {
+        for (i, &c) in members.iter().enumerate() {
+            let Some(sb) = self.simple_binding(c) else {
                 continue;
             };
-            handled[mi] = true;
             let prop = sb.path.segments()[1];
             if i > 0 {
                 pb.pre.push(',');
@@ -2386,7 +2451,6 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             pb.body,
             "{indent}_po(h,v.t,{obj_var},_u,_do{ci}_{suffix}_{tag});"
         );
-        true
     }
 
     fn begin_partial_hoist(

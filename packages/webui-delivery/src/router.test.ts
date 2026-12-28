@@ -3589,5 +3589,47 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
         router.destroy();
       }
     });
+
+    test('offline navigation error keeps current route visible when lazy boundary loader rejects and element is undefined', async () => {
+      const router = new WebUIRouter();
+      const priv = router as unknown as {
+        activeChain: Array<{ component: string; path: string }>;
+        config: { boundaries?: { error: () => { component: string; container: Element } | null; create: () => unknown } };
+        fetchPartial: () => Promise<null>;
+        handleNavigation: (req: { requestPath: string }) => Promise<void>;
+      };
+      const prevWebui = window.__webui;
+      const prevCe = (globalThis as { customElements?: unknown }).customElements;
+      let mountErrorCalled = 0;
+      priv.activeChain = [{ component: 'app-shell', path: '/' }];
+      priv.fetchPartial = async () => null;
+      priv.config = {
+        boundaries: {
+          error: () => ({ component: 'offline-error-display', container: {} as Element }),
+          create: () => ({
+            clearElements() {},
+            destroy() {},
+            mountPending() {},
+            mountError() { mountErrorCalled++; },
+          }),
+        },
+      };
+      Object.defineProperty(globalThis, 'customElements', {
+        configurable: true,
+        value: { get: () => undefined },
+      });
+      window.__webui = {
+        _lb: () => Promise.reject(new TypeError('Failed to fetch dynamically imported module')),
+      } as unknown as Window['__webui'];
+
+      try {
+        await priv.handleNavigation({ requestPath: '/offline-dest' });
+        assert.equal(mountErrorCalled, 0, 'must not hide active route to mount an undefined offline error boundary');
+      } finally {
+        window.__webui = prevWebui;
+        Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+        router.destroy();
+      }
+    });
   }
 });

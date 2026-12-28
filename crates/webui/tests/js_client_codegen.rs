@@ -2165,3 +2165,73 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
         "non-adjacent object-member bindings on `m` must coalesce into one _po block:\n{dash}"
     );
 }
+
+#[test]
+fn patch_tables_preserve_template_order_around_order_sensitive_bindings() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><order-po></order-po><order-pb></order-pb><order-mix></order-mix></body></html>",
+        ),
+        (
+            "order-po/order-po.html",
+            r#"<input type="{{model.kind}}{{model.suffix}}" :value="{{model.value}}" data-a="{{model.a}}" data-b="{{model.b}}" />"#,
+        ),
+        (
+            "order-pb/order-pb.html",
+            r#"<input type="{{kind}}{{suffix}}" :value="{{kind}}" data-a="{{a}}" data-b="{{b}}" />"#,
+        ),
+        (
+            "order-mix/order-mix.html",
+            r#"<input data-x="{{kind}}" type="{{kind}}{{suffix}}" :value="{{kind}}" data-a="{{a}}" data-b="{{b}}" />"#,
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("order-sensitive patch table build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+
+    // 1. _po must execute AFTER multipart `type` attribute in template order.
+    let po_mod = out
+        .file("aot/components/order-po.client.mjs")
+        .expect("order-po");
+    let po_fn = &po_mod[po_mod.find("function _p0_r").expect("_p0_r")..];
+    let po_type_pos = po_fn.find("\"type\"").expect("type attr in _p0_r");
+    let po_call_pos = po_fn.find("_po(h,v.t,_o,_u,").expect("_po call in _p0_r");
+    assert!(
+        po_type_pos < po_call_pos,
+        "multipart `type` must patch before `_po` sets `:value`:\n{po_fn}"
+    );
+
+    // 2. _pb must execute AFTER multipart `type` attribute in template order.
+    let pb_mod = out
+        .file("aot/components/order-pb.client.mjs")
+        .expect("order-pb");
+    let pb_fn = &pb_mod[pb_mod.find("function _p0_r").expect("_p0_r")..];
+    let pb_type_pos = pb_fn.find("\"type\"").expect("type attr in _p0_r");
+    let pb_call_pos = pb_fn.find("_pb(h,v.t,s,k,rk,").expect("_pb call in _p0_r");
+    assert!(
+        pb_type_pos < pb_call_pos,
+        "multipart `type` must patch before `_pb` sets `:value`:\n{pb_fn}"
+    );
+
+    // 3. Earlier `data-x="{{kind}}"` must not pull `:value="{{kind}}"` ahead of intervening `type="{{kind}}{{suffix}}"`.
+    let mix_mod = out
+        .file("aot/components/order-mix.client.mjs")
+        .expect("order-mix");
+    let mix_fn = &mix_mod[mix_mod.find("function _p0_r").expect("_p0_r")..];
+    let mix_data_x_pos = mix_fn.find("\"data-x\"").expect("data-x in _p0_r");
+    let mix_type_pos = mix_fn.find("\"type\"").expect("type in _p0_r");
+    let mix_pb_pos = mix_fn.find("_pb(h,v.t,s,k,rk,").expect("_pb in _p0_r");
+    assert!(
+        mix_data_x_pos < mix_type_pos && mix_type_pos < mix_pb_pos,
+        "exact template order data-x < type < _pb(:value) must be preserved:\n{mix_fn}"
+    );
+}

@@ -581,7 +581,7 @@ export class WebUIRouter {
                 const lb = (window.__webui as { _lb?: (t: string) => Promise<void> | undefined } | undefined)?._lb?.(
                   pendingBoundary.component,
                 );
-                if (lb) void lb.then(mount, mount);
+                if (lb) void lb.then(mount, () => { if (customElements.get(pendingBoundary.component)) mount(); });
                 else mount();
               } catch (error) {
                 if (error instanceof DOMException && error.name === 'AbortError') return;
@@ -604,7 +604,14 @@ export class WebUIRouter {
                 errorBoundary.component,
               );
               if (lb) {
-                try { await lb; } catch { /* mount error boundary even if offline */ }
+                try {
+                  await lb;
+                } catch {
+                  if (!customElements.get(errorBoundary.component)) {
+                    console.warn('[Router] Navigation fetch failed for:', requestPath);
+                    return;
+                  }
+                }
               }
               if (
                 thisGen !== this.navGeneration ||
