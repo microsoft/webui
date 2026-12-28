@@ -818,17 +818,22 @@ function collectKeys(
   let oldEnd = oldLen;
   let newEnd = newLen;
   let readAny = false;
+  let sufInc = true;
   if (leafRows) {
     while (oldEnd > 0 && newEnd > 0 && Object.is(leafRows[oldEnd - 1].v, items[newEnd - 1])) {
-      nextKeys[--newEnd] = oldKeys[--oldEnd];
+      const k = oldKeys[--oldEnd];
+      sufInc &&= typeof k === 'number' && (newEnd === newLen || k < (nextKeys[newEnd] as number));
+      nextKeys[--newEnd] = k;
     }
   } else if (viewRows) {
     while (oldEnd > 0 && newEnd > 0 && Object.is(viewRows[oldEnd - 1].s?.v, items[newEnd - 1])) {
-      nextKeys[--newEnd] = oldKeys[--oldEnd];
+      const k = oldKeys[--oldEnd];
+      sufInc &&= typeof k === 'number' && (newEnd === newLen || k < (nextKeys[newEnd] as number));
+      nextKeys[--newEnd] = k;
     }
   }
   let sharedOrder = newEnd === newLen || oldLen === newLen;
-  let increasing = newEnd === newLen;
+  let increasing = true;
   try {
     if (leafRows) {
       for (let i = 0; i < newEnd; i++) {
@@ -862,7 +867,15 @@ function collectKeys(
   } catch {
     return 0;
   }
-  if (!increasing && readAny && (!sharedOrder || newLen > oldLen)) {
+  const disjoint = increasing && (
+    newEnd === newLen
+    || (sufInc && (
+      !newEnd
+      || (nextKeys[newEnd - 1] as number) < (nextKeys[newEnd] as number)
+      || (nextKeys[0] as number) > (nextKeys[newLen - 1] as number)
+    ))
+  );
+  if (!disjoint && readAny && (!sharedOrder || newLen > oldLen)) {
     map.clear();
     for (let i = 0; i < newLen; i++) map.set(nextKeys[i], 0);
     const unique = map.size === newLen;
@@ -1207,10 +1220,18 @@ function syncPositional(host: AotHost, rep: AotRepeat, items: readonly unknown[]
   }
   const reuse = Math.min(oldLen, newLen);
   let firstDirty = reuse, lastDirty = -1;
-  for (let i = 0; i < reuse; i++) {
-    if (rebindEntry(rep, arr[i], items[i], full)) {
-      if (i < firstDirty) firstDirty = i;
-      lastDirty = i;
+  if (rep.f === 0) {
+    const p = rep.b.p;
+    for (let i = 0; i < reuse; i++) {
+      const row = arr[i] as AotLeafRow;
+      if (full || !Object.is(row.v, items[i])) p(row, items[i]);
+    }
+  } else {
+    for (let i = 0; i < reuse; i++) {
+      if (rebindEntry(rep, arr[i], items[i], full)) {
+        if (i < firstDirty) firstDirty = i;
+        lastDirty = i;
+      }
     }
   }
   if (newLen > reuse) {
@@ -1263,13 +1284,17 @@ function reconcileByKey(host: AotHost, rep: AotRepeat, items: readonly unknown[]
   const arr = rep.rs as (AotLeafRow | AotView)[];
   const oldKeys = rep.ks, nextKeys = rep.nk, oldLen = arr.length, newLen = items.length;
   let start = 0, anyDirty = false;
+  const isLeaf = rep.f === 0;
   while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) {
-    if (rebindEntry(rep, arr[start], items[start], full)) anyDirty = true;
-    start++;
+    const e = arr[start], it = items[start++];
+    if (isLeaf) { if (full || !Object.is((e as AotLeafRow).v, it)) rep.b.p(e as AotLeafRow, it); }
+    else if (rebindEntry(rep, e, it, full)) anyDirty = true;
   }
   let oldEnd = oldLen, newEnd = newLen;
   while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
-    if (rebindEntry(rep, arr[--oldEnd], items[--newEnd], full)) anyDirty = true;
+    const e = arr[--oldEnd], it = items[--newEnd];
+    if (isLeaf) { if (full || !Object.is((e as AotLeafRow).v, it)) rep.b.p(e as AotLeafRow, it); }
+    else if (rebindEntry(rep, e, it, full)) anyDirty = true;
   }
   const suffixLen = oldLen - oldEnd, midNewLen = newEnd - start;
   if (!midNewLen) {

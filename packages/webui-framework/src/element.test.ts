@@ -2127,6 +2127,141 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
     }
   });
+
+  test('_lt patches both Text nodes and sole-child Elements including empty, SSR _U, and non-Text fallback', async () => {
+    const domMod = await import('./element/dom.js');
+    // 1. Text node (nodeType === 3)
+    const textNode = { nodeType: 3, data: 'init' } as unknown as CharacterData;
+    assert.equal(domMod._lt(textNode, 'next', 'init'), 'next');
+    assert.equal(textNode.data, 'next');
+    assert.equal(domMod._lt(textNode, NaN, NaN), NaN);
+
+    // 2. Sole-child Element starting empty -> textContent creates Text child -> subsequent updates mutate data in place
+    let textContentWrites = 0;
+    const mkSoleEl = (initial: string | null) => {
+      let child: { nodeType: number; data: string; nextSibling: Node | null } | null =
+        initial === null ? null : { nodeType: 3, data: initial, nextSibling: null };
+      return {
+        nodeType: 1,
+        get firstChild() { return child; },
+        get textContent() { return child ? child.data : ''; },
+        set textContent(v: string) {
+          textContentWrites++;
+          child = v ? { nodeType: 3, data: v, nextSibling: null } : null;
+        },
+        setChild(c: typeof child) { child = c; },
+      };
+    };
+    const el = mkSoleEl(null);
+    assert.equal(domMod._lt(el as unknown as Node, 'alpha', ''), 'alpha');
+    assert.equal(el.textContent, 'alpha');
+    assert.equal(textContentWrites, 1);
+
+    // In-place Text.data update (no extra textContent replacement)
+    assert.equal(domMod._lt(el as unknown as Node, 'beta', 'alpha'), 'beta');
+    assert.equal(el.firstChild?.data, 'beta');
+    assert.equal(textContentWrites, 1);
+
+    // SSR sentinel `_U` skips write when existing SSR text matches and updates in place when it differs
+    assert.equal(domMod._lt(el as unknown as Node, 'beta', domMod._U), 'beta');
+    assert.equal(textContentWrites, 1);
+    assert.equal(domMod._lt(el as unknown as Node, 'gamma', domMod._U), 'gamma');
+    assert.equal(el.firstChild?.data, 'gamma');
+    assert.equal(textContentWrites, 1);
+
+    // Mutable object always returns `_U` and re-evaluates toString()
+    let tick = 1;
+    const mutable = { toString: () => `v${tick++}` };
+    assert.equal(domMod._lt(el as unknown as Node, mutable, domMod._U), domMod._U);
+    assert.equal(el.firstChild?.data, 'v1');
+    assert.equal(domMod._lt(el as unknown as Node, mutable, domMod._U), domMod._U);
+    assert.equal(el.firstChild?.data, 'v2');
+
+    // Non-Text child (e.g. externally injected Element) falls back cleanly to textContent
+    el.setChild({ nodeType: 1, data: 'span', nextSibling: null });
+    assert.equal(domMod._lt(el as unknown as Node, 'clean', 'v2'), 'clean');
+    assert.equal(el.firstChild?.nodeType, 3);
+    assert.equal(el.firstChild?.data, 'clean');
+    assert.equal(textContentWrites, 2);
+  });
+
+  test('keyed _forF handles disjoint numeric prepend without Map fallback and rejects overlapping duplicate prepend keys', async () => {
+    const diffMod = await import('./element/diff.js');
+    const nodes: Array<{ id: number; parentNode: unknown; nextSibling: unknown }> = [];
+    const anchor = { nodeType: 8, parentNode: null as unknown, nextSibling: null as unknown };
+    const syncLinks = () => {
+      anchor.nextSibling = nodes[0] ?? null;
+      for (let i = 0; i < nodes.length; i++) nodes[i].nextSibling = nodes[i + 1] ?? null;
+    };
+    const container = {
+      nodeType: 1,
+      ownerDocument: {
+        createDocumentFragment: () => {
+          const fragItems: typeof nodes = [];
+          return {
+            nodeType: 11,
+            appendChild(n: (typeof nodes)[number]) { fragItems.push(n); return n; },
+            _items: fragItems,
+          };
+        },
+      },
+      get firstChild() { return anchor; },
+      get lastChild() { return nodes[nodes.length - 1] ?? anchor; },
+      insertBefore(n: { nodeType: number; _items?: typeof nodes } & (typeof nodes)[number], ref: unknown) {
+        const idx = ref ? nodes.indexOf(ref as (typeof nodes)[number]) : nodes.length;
+        const pos = idx < 0 ? nodes.length : idx;
+        const batch = n.nodeType === 11 && n._items ? n._items : [n];
+        for (const item of batch) item.parentNode = container;
+        nodes.splice(pos, 0, ...batch);
+        syncLinks();
+        return n;
+      },
+      removeChild(n: (typeof nodes)[number]) {
+        const idx = nodes.indexOf(n);
+        if (idx >= 0) nodes.splice(idx, 1);
+        n.parentNode = null;
+        syncLinks();
+        return n;
+      },
+    };
+    anchor.parentNode = container;
+    const spec: import('./element/aot-types.js').AotLeafSpec = {
+      m: (v: unknown) => {
+        const item = v as { id: number };
+        const el = { id: item.id, parentNode: null, nextSibling: null };
+        return { n: el as unknown as Element, v: item };
+      },
+      p: (r, v) => {
+        const item = v as { id: number };
+        (r.n as unknown as { id: number }).id = item.id;
+        r.v = item;
+      },
+      y: () => null,
+    };
+    const host = { $i: () => false, $k: () => true } as unknown as import('./element/aot-types.js').AotHost;
+    const rep = diffMod._rf(spec, (v) => (v as { id: number }).id, container as unknown as ParentNode & Node, anchor as unknown as Comment, 'rows');
+
+    const base = [{ id: 1 }, { id: 2 }, { id: 3 }];
+    diffMod._forF(host, rep, base);
+    assert.deepEqual(nodes.map((n) => n.id), [1, 2, 3]);
+    const old0 = nodes[0];
+
+    // Disjoint higher numeric range prepended ([10, 11, 1, 2, 3]): preserves suffix node identity.
+    diffMod._forF(host, rep, [{ id: 10 }, { id: 11 }, ...base]);
+    assert.deepEqual(nodes.map((n) => n.id), [10, 11, 1, 2, 3]);
+    assert.strictEqual(nodes[2], old0);
+
+    // Overlapping duplicate key prepended ([1, 99, 10, 11, 1, 2, 3]): detected and falls back to positional reconciliation.
+    const prevWarn = console.warn;
+    console.warn = () => {};
+    try {
+      diffMod._forF(host, rep, [{ id: 1 }, { id: 99 }, ...rep.rs.map((r) => r.v)]);
+    } finally {
+      console.warn = prevWarn;
+    }
+    assert.deepEqual(nodes.map((n) => n.id), [1, 99, 10, 11, 1, 2, 3]);
+    assert.equal(rep.ks.length, 0, 'duplicate prepend keys must clear key cache and fall back positionally');
+  });
 });
 
 

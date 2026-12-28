@@ -161,10 +161,10 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
         "deep-leaf module must not contain bench-app code"
     );
 
-    // Unrolled DOM slot walks
+    // Unrolled DOM slot walks (direct firstChild/nextSibling for whitespace-free leaf rows)
     assert!(
-        bench_code.contains(".firstElementChild") && bench_code.contains(".nextElementSibling"),
-        "expected unrolled firstElementChild/nextElementSibling walks"
+        bench_code.contains(".firstChild") && bench_code.contains(".nextSibling"),
+        "expected unrolled firstChild/nextSibling walks:\n{bench_code}"
     );
 
     // Compiled reactive root-key dispatch (no recursive self-calls)

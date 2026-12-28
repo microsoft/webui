@@ -335,15 +335,15 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
 /** Build a pre-wired single-root prototype `Element` for a fast leaf `<for>` row. */
 export function _el(
   box: AotHtmlBox,
-  ops: readonly number[],
-  txSlots: readonly number[],
+  ops?: readonly number[],
+  txSlots?: readonly number[],
 ): Element {
   const el = document.importNode(getTplFrag(box), true).firstElementChild!;
-  if (txSlots.length > 0) {
-    const slots = new Array<Element>(ops.length + 1);
+  if (txSlots?.length) {
+    const slots = new Array<Element>(ops!.length + 1);
     slots[0] = el;
-    for (let i = 0; i < ops.length; i++) {
-      const op = ops[i];
+    for (let i = 0; i < ops!.length; i++) {
+      const op = ops![i];
       slots[i + 1] = (op < 0 ? slots[~op].nextElementSibling : slots[op].firstElementChild)!;
     }
     for (let i = 0; i < txSlots.length; i++) {
@@ -528,20 +528,17 @@ export function _pt(node: Node | undefined, value: string): void {
   }
 }
 
-/** Leaf-row text slot patcher (handles uncached SSR sentinel `_U`), returning new cache value. */
-export function _lt(node: CharacterData, raw: unknown, prev: unknown): unknown {
-  if (typeof raw === 'string') {
-    if (typeof prev === 'string') {
-      if (prev !== raw) node.data = raw;
-      return raw;
-    }
-    if (node.data !== raw) node.data = raw;
-    return raw;
-  }
+/** Leaf-row text slot patcher (handles `Text` nodes, sole-child `Element`s, and SSR `_U`). */
+export function _lt(node: Node, raw: unknown, prev: unknown): unknown {
   const q = raw == null || typeof raw !== 'object' ? raw : _U;
   if (q === _U || !Object.is(prev, q)) {
-    const s = raw == null ? '' : String(raw);
-    if (node.data !== s) node.data = s;
+    const s = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+    const fc = node.nodeType === 3 ? node : node.firstChild;
+    if (fc && (fc === node || (fc.nodeType === 3 && !fc.nextSibling))) {
+      if ((fc as CharacterData).data !== s) (fc as CharacterData).data = s;
+    } else if (node.textContent !== s) {
+      node.textContent = s;
+    }
   }
   return q;
 }
