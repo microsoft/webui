@@ -186,6 +186,7 @@ function finishSpec(tag: string, spec: AotComponentSpec): void {
 
 let upgradeDefer = 0;
 let deferLease = 0;
+let routeCohort: Set<string> | undefined;
 let deferredRegistrations: Map<string, AotComponentSpec> | undefined;
 function adjustUpgradeDefer(delta: number): void {
   if ((upgradeDefer += delta) > 0) {
@@ -198,6 +199,7 @@ function adjustUpgradeDefer(delta: number): void {
   const lease = deferLease;
   deferLease = 0;
   try {
+    if (routeWait < 0) { routeWait = 0; activateAotRuntime(1); }
     if (queued?.size && aotRuntimeReady && !routeWait) {
       for (const [tag, spec] of queued) finishSpec(tag, spec);
       for (const [tag, spec] of queued) staticHostHook?.(tag, spec);
@@ -215,7 +217,8 @@ setKnownTagChecker((tag) => {
 });
 connectAotRegistry(
   (tag, spec) => {
-    if (!aotRuntimeReady || routeWait) return;
+    if (!aotRuntimeReady) return;
+    if (routeWait) { (routeCohort ??= new Set()).add(tag); return; }
     if (spec.hl) componentStyleRuntime?.pt?.(styleMetaShim(spec));
     if (upgradeDefer > 0) { (deferredRegistrations ??= new Map()).set(tag, spec); return; }
     runHydrationBatch(() => finishSpec(tag, spec));
@@ -932,7 +935,7 @@ export class AotElement extends HTMLElement implements AotHost {
       return;
     }
     const spec = specOf(this);
-    if (!spec || !aotRuntimeReady) {
+    if (!spec || !aotRuntimeReady || routeCohort?.has(this.localName)) {
       trackWaitingHost(this);
       if (aotRuntimeReady && !spec && !routeWait) {
         blockRenderWork(this, MISSING_META_REASON);
@@ -1830,6 +1833,7 @@ let routeWait = 0;
 function activateAotRuntime(phase2?: 1): void {
   const phase1 = !aotRuntimeReady;
   if (!phase1 && !phase2) return;
+  if (phase2 && upgradeDefer > 0) { routeWait = -1; return; }
   if (
     (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
     && isStreamingHydrationMode()
@@ -1847,9 +1851,7 @@ function activateAotRuntime(phase2?: 1): void {
   }
   if (phase1) {
     loadBootstrapData();
-    if (typeof window < 'u' && window.addEventListener) {
-      window.addEventListener(HYDRATION_COMPLETE_EVENT, releaseSSRBootstrapState, { once: true });
-    }
+    if (typeof window < 'u') window.addEventListener?.(HYDRATION_COMPLETE_EVENT, releaseSSRBootstrapState, { once: true });
   }
   const staticHosts = routeWait ? undefined : pendingStaticHosts;
   if (!routeWait) pendingStaticHosts = undefined;
@@ -1904,6 +1906,7 @@ function activateAotRuntime(phase2?: 1): void {
   try {
     runHydrationBatch(() => {
       if (phase1) setAotRuntimeReady(true);
+      if (!routeWait) routeCohort = undefined;
       for (const [tag] of pendingDefinitions) {
         const spec = aotRegistry.get(tag);
         if (spec) completeDefinition(tag, spec);
@@ -1982,8 +1985,10 @@ export function startRuntime(o?: RuntimeOptions): void {
   if (bag) {
     let t: ReturnType<typeof setTimeout> | 0;
     const done = (end?: 1): void => {
-      if (t) { clearTimeout(t); t = 0; if (!--routeWait) activateAotRuntime(1); hydrationEnd(); }
-      if (end) dropStateLease(bag);
+      const f = t;
+      t = 0;
+      try { if (f) { clearTimeout(f); if (!--routeWait) activateAotRuntime(1); } }
+      finally { if (f) hydrationEnd(); if (end) dropStateLease(bag); }
     };
     t = setTimeout(done, 3_000);
     routeWait++;

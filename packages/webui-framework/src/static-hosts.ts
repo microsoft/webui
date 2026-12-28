@@ -31,9 +31,11 @@ function applyNoopPending(host: HTMLElement): void {
   const pending = takePendingParentState(host);
   if (pending) {
     const target = host as unknown as Record<string, unknown>;
-    const { d, s } = pending;
-    if (d) for (const k of Object.keys(d)) if (!Object.hasOwn(target, k)) target[k] = d[k];
-    if (s) for (const k of Object.keys(s)) if (!(d && Object.hasOwn(d, k)) && !Object.hasOwn(target, k)) target[k] = s[k];
+    const copy = (src?: Record<string, unknown>): void => {
+      if (src) for (const k in src) if (!Object.hasOwn(target, k)) target[k] = src[k];
+    };
+    copy(pending.d);
+    copy(pending.s);
   }
   unblockRenderWork(host);
   notifyStaticHost(host);

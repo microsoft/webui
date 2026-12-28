@@ -1744,5 +1744,271 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
     }
   });
+
+  test('natively registered route-cohort host parks during routeWait while entry-cohort host mounts immediately', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lifeMod = await import('./lifecycle.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const mounted: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/native' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: { get: (t: string) => defs.get(t), define: (t: string, c: CustomElementConstructor) => { defs.set(t, c); } },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: { state: {} }, location: { pathname: '/native' }, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      const noop = () => {};
+      const mkSpec = (tag: string) => ({
+        r: {
+          h: { h: '' },
+          m: () => ({ c: null, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never),
+          y: (_h: unknown, rt: unknown) => { mounted.push(tag); return { c: rt, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never; },
+          p: noop,
+        },
+        bs: [{ h: '' }],
+      });
+      mod.startRuntime({
+        client: () => domMod._r1('nc-entry', mkSpec('nc-entry'), undefined, 'b1'),
+        aotRoutes: async () => {
+          // Preloaded route spec arrives asynchronously after Phase 1 while sibling loader still keeps routeWait > 0:
+          await Promise.resolve();
+          domMod._r1('nc-route', mkSpec('nc-route'), undefined, 'b1');
+          await routeGate;
+          return true;
+        },
+      });
+      await Promise.resolve();
+      // Entry-cohort host connecting during routeWait mounts immediately:
+      const mkHost = (tag: string) => {
+        const h = Object.create(mod.WebUIElement.prototype) as InstanceType<typeof mod.WebUIElement>;
+        Object.assign(h, {
+          localName: tag, isConnected: true, shadowRoot: null, firstChild: { nodeType: 3 },
+          ownerDocument: document, hasAttribute: () => false, getRootNode: () => document,
+          parentNode: null, parentElement: null, assignedSlot: null,
+        });
+        return h;
+      };
+      mkHost('nc-entry').connectedCallback();
+      assert.deepEqual(mounted, ['nc-entry'], 'entry-cohort host must mount immediately during routeWait');
+
+      // Natively defined route-cohort host connecting during routeWait MUST park until Phase 2:
+      mkHost('nc-route').connectedCallback();
+      assert.deepEqual(mounted, ['nc-entry'], 'route-cohort host must stay parked until Phase 2 settles');
+
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(mounted, ['nc-entry', 'nc-route'], 'Phase 2 must hydrate parked route-cohort host');
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('nc-entry');
+      regMod.aotRegistry.delete('nc-route');
+      regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('Phase 2 respects an active upgradeDefer hold from a Phase 1 lazy activation before upgrading or running staticHosts', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lazyContract = await import('./element/lazy-contract.js');
+    const lifeMod = await import('./lifecycle.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const events: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/hold' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => { events.push(`define:${t}`); defs.set(t, c); },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: { state: {} },
+        location: { pathname: '/hold' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      const noop = () => {};
+      const mkSpec = () => ({ r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop }, bs: [{ h: '' }] });
+      class HoldShell extends mod.WebUIElement {}
+      class HoldLazyChild extends mod.WebUIElement {}
+      HoldShell.define('hd-shell');
+      mod.startRuntime({
+        client: () => domMod._r1('hd-shell', mkSpec(), undefined, 'b1'),
+        staticHosts: () => { events.push('static-hosts'); },
+        aotRoutes: async () => {
+          await routeGate;
+          domMod._r1('hd-child', mkSpec(), undefined, 'b1');
+          return true;
+        },
+      });
+      // Phase 1 shell enters an SSR <if lazy> upgradeDefer hold during routeWait:
+      lazyContract.aotUpgradeDeferHook!(1);
+      HoldLazyChild.define('hd-child');
+      // Route settles while upgradeDefer > 0: Phase 2 MUST wait for the hold to release!
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['define:hd-shell', 'event:webui:entry-hydrated']);
+
+      // Releasing the hold drains Phase 2 atomically, fires hydration-complete, then runs staticHosts:
+      lazyContract.aotUpgradeDeferHook!(-1);
+      assert.deepEqual(events, [
+        'define:hd-shell',
+        'event:webui:entry-hydrated',
+        'define:hd-child',
+        'event:webui:hydration-complete',
+      ]);
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, [
+        'define:hd-shell',
+        'event:webui:entry-hydrated',
+        'define:hd-child',
+        'event:webui:hydration-complete',
+        'static-hosts',
+      ]);
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('hd-shell');
+      regMod.aotRegistry.delete('hd-child');
+      regMod.pendingDefinitions.delete('hd-shell');
+      regMod.pendingDefinitions.delete('hd-child');
+      regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('deadline-time Phase 2 throw still releases hydrationEnd so webui:hydration-complete fires and late settle drops lease once', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lifeMod = await import('./lifecycle.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const events: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = { state: { ok: 1 } };
+    regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/boom' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (tag: string) => defs.get(tag),
+        define: (tag: string, c: CustomElementConstructor) => {
+          defs.set(tag, c);
+          if (tag === 'bm-throw') throw new Error('phase2 boom');
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: bag,
+        location: { pathname: '/boom' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    let resolveStalled!: () => void;
+    const stalledGate = new Promise<void>((r) => { resolveStalled = r; });
+    try {
+      const noop = () => {};
+      const mkSpec = () => ({ r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop }, bs: [{ h: '' }] });
+      class BoomChild extends mod.WebUIElement {}
+      mod.startRuntime({
+        client: () => domMod._r1('bm-shell', mkSpec(), undefined, 'b1'),
+        aotRoutes: async () => {
+          await Promise.resolve();
+          domMod._r1('bm-throw', mkSpec(), undefined, 'b1');
+          BoomChild.define('bm-throw');
+          await stalledGate;
+          return true;
+        },
+      });
+      await Promise.resolve();
+      assert.deepEqual(events, ['event:webui:entry-hydrated']);
+
+      // Advancing past 3s deadline throws from Phase 2, yet finally releases hydrationEnd -> hydration-complete fires!
+      assert.throws(() => t.mock.timers.tick(3_000), /phase2 boom/);
+      assert.deepEqual(events, ['event:webui:entry-hydrated', 'event:webui:hydration-complete']);
+      assert.equal(bag._sl, 1, 'SSR state lease remains held until late route settles');
+
+      // Late settle releases _sl once without double-firing hydration-complete:
+      resolveStalled();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(bag._sl, undefined);
+      assert.deepEqual(events, ['event:webui:entry-hydrated', 'event:webui:hydration-complete']);
+    } finally {
+      resolveStalled();
+      await Promise.resolve();
+      regMod.aotRegistry.delete('bm-shell');
+      regMod.aotRegistry.delete('bm-throw');
+      regMod.pendingDefinitions.delete('bm-throw');
+      regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
 });
 
