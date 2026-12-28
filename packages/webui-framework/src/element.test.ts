@@ -1136,6 +1136,7 @@ describe('downstream Step 3 regressions', () => {
     const mod = await import('./element.js');
     const domMod = await import('./element/dom.js');
     const regMod = await import('./element/registry.js');
+    const lifeMod = await import('./lifecycle.js');
     const prevReady = regMod.aotRuntimeReady;
     const events: string[] = [];
     const defs = new Map<string, CustomElementConstructor>();
@@ -1147,6 +1148,7 @@ describe('downstream Step 3 regressions', () => {
       state: { hero: 'kept' },
     };
     regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
     Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/slow' } });
     Object.defineProperty(globalThis, 'customElements', {
       configurable: true,
@@ -1165,7 +1167,7 @@ describe('downstream Step 3 regressions', () => {
         location: { pathname: '/slow' },
         addEventListener() {},
         removeEventListener() {},
-        dispatchEvent() { return true; },
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
       },
     });
     Object.defineProperty(globalThis, 'document', {
@@ -1203,21 +1205,32 @@ describe('downstream Step 3 regressions', () => {
         },
       });
       // Phase 1 activates shell synchronously; staticHosts and route definitions wait on routeWait:
-      assert.deepEqual(events, ['define:dl-shell']);
+      assert.deepEqual(events, ['define:dl-shell', 'event:webui:entry-hydrated']);
       assert.equal(bag._sl, 1, 'SSR state lease must remain held while route is pending');
 
-      // Advance past the 3s deadline: Phase 2 unlocks routeWait and runs staticHosts,
-      // while SSR state lease stays held for late route arrival:
+      // Advance past the 3s deadline: Phase 2 unlocks routeWait, dispatches webui:hydration-complete
+      // (unblocking router startup), and runs staticHosts, while SSR state lease stays held for late route:
       t.mock.timers.tick(3_000);
-      assert.deepEqual(events, ['define:dl-shell', 'static-hosts']);
+      assert.deepEqual(events, [
+        'define:dl-shell',
+        'event:webui:entry-hydrated',
+        'event:webui:hydration-complete',
+        'static-hosts',
+      ]);
       assert.equal(bag._sl, 1, 'SSR state lease must remain held until late route resolves');
 
-      // Late route finally resolves: defines cleanly and releases the lease once:
+      // Late route finally resolves: defines cleanly and releases the lease once (no duplicate event):
       resolveStalled();
       await Promise.resolve();
       await Promise.resolve();
       await Promise.resolve();
-      assert.deepEqual(events, ['define:dl-shell', 'static-hosts', 'define:dl-page']);
+      assert.deepEqual(events, [
+        'define:dl-shell',
+        'event:webui:entry-hydrated',
+        'event:webui:hydration-complete',
+        'static-hosts',
+        'define:dl-page',
+      ]);
       assert.equal(bag._sl, undefined, 'lease must be cleanly released when late route settles');
     } finally {
       resolveStalled();
@@ -1228,6 +1241,7 @@ describe('downstream Step 3 regressions', () => {
       regMod.pendingDefinitions.delete('dl-shell');
       regMod.pendingDefinitions.delete('dl-page');
       regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
       Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
       Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
       Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });

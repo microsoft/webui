@@ -166,11 +166,6 @@ const takeLease = (start?: 1): RuntimeGlobalBag | undefined => {
   return b;
 };
 
-const releaseLease = (bag = wbag()): void => {
-  dropStateLease(bag);
-  hydrationEnd();
-};
-
 function dropStateLease(bag?: RuntimeGlobalBag, clearSc?: boolean): boolean {
   if (!bag?._sl || --bag._sl) return false;
   delete bag._sl;
@@ -208,7 +203,7 @@ function adjustUpgradeDefer(delta: number): void {
       for (const [tag, spec] of queued) staticHostHook?.(tag, spec);
     }
   } finally {
-    if (lease) releaseLease();
+    if (lease) { dropStateLease(wbag()); hydrationEnd(); }
   }
 }
 setAotUpgradeDeferHook(adjustUpgradeDefer);
@@ -1987,8 +1982,8 @@ export function startRuntime(o?: RuntimeOptions): void {
   if (bag) {
     let t: ReturnType<typeof setTimeout> | 0;
     const done = (end?: 1): void => {
-      if (t) { clearTimeout(t); t = 0; if (!--routeWait) activateAotRuntime(1); }
-      if (end) releaseLease(bag);
+      if (t) { clearTimeout(t); t = 0; if (!--routeWait) activateAotRuntime(1); hydrationEnd(); }
+      if (end) dropStateLease(bag);
     };
     t = setTimeout(done, 3_000);
     routeWait++;
