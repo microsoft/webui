@@ -344,19 +344,19 @@ mod tests {
                     fragments: vec![
                         comp_frag("shell-banner"),
                         WebUIFragment {
-                            fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                            fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                                 item: "item".into(),
                                 collection: "items".into(),
                                 fragment_id: "for-0".into(),
                                 virtual_config: None,
-                            })),
+                            }))),
                         },
                         WebUIFragment {
-                            fragment: Some(Fragment::IfCond(WebUIFragmentIf {
+                            fragment: Some(Fragment::IfCond(Box::new(WebUIFragmentIf {
                                 condition: None,
                                 fragment_id: "if-0".into(),
                                 lazy: false,
-                            })),
+                            }))),
                         },
                     ],
                 },

@@ -215,7 +215,7 @@ mod tests {
         template: &str,
     ) -> WebUIFragment {
         WebUIFragment {
-            fragment: Some(Fragment::Attribute(WebUIFragmentAttribute {
+            fragment: Some(Fragment::Attribute(Box::new(WebUIFragmentAttribute {
                 name: name.into(),
                 value: value.into(),
                 complex,
@@ -223,7 +223,7 @@ mod tests {
                 template: template.into(),
                 condition_tree: boolean.then(|| ConditionExpr::identifier(value)),
                 ..Default::default()
-            })),
+            }))),
         }
     }
 

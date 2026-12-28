@@ -409,8 +409,7 @@ mod tests {
         let mut writer = NullSink;
         let mut context = WebUIProcessContext {
             protocol: protocol.protocol(),
-            render_fragments: protocol.render_fragments().resolve(protocol.protocol()),
-            lazy_index: protocol.lazy_index(),
+            render_fragments: protocol.render_fragments().resolve(&protocol),
             component_asset_style_manifest: protocol.component_asset_style_manifest()?,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),

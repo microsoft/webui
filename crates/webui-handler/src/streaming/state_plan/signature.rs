@@ -260,7 +260,7 @@ pub(super) fn match_route_signature(
         };
         let has_routes = usize::try_from(slot)
             .ok()
-            .is_some_and(|idx| protocol.render_fragments().has_routes(idx));
+            .is_some_and(|idx| protocol.render_fragments().has_routes(idx, protocol));
         let best_route = if has_routes {
             route_renderer::find_best_route_shape_with_segments(
                 &list.fragments,

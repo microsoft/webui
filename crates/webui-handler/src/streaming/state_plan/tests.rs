@@ -51,10 +51,10 @@ fn route_key_collection_scopes_to_matched_route_and_children() -> Result<()> {
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(matched_route)),
+                        fragment: Some(Fragment::Route(Box::new(matched_route))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(unmatched_sibling)),
+                        fragment: Some(Fragment::Route(Box::new(unmatched_sibling))),
                     },
                 ],
                 contains_boundary: true,
@@ -148,36 +148,36 @@ fn bare_for_loop_item_is_excluded_while_dotted_and_shared_bodies_stay_safe() -> 
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "tag".to_string(),
                             collection: "tags".to_string(),
                             fragment_id: "for-bare".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "row".to_string(),
                             collection: "rows".to_string(),
                             fragment_id: "for-dotted".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "alpha".to_string(),
                             collection: "alphas".to_string(),
                             fragment_id: "shared-body".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "beta".to_string(),
                             collection: "betas".to_string(),
                             fragment_id: "shared-body".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: false,
@@ -237,7 +237,7 @@ fn sticky_condition_collects_global_and_dotted_keys_while_excluding_bare_loop_it
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "entry".to_string(),
                             collection: "entries".to_string(),
                             fragment_id: "v-global".to_string(),
@@ -249,10 +249,10 @@ fn sticky_condition_collects_global_and_dotted_keys_while_excluding_bare_loop_it
                                 )),
                                 ..Default::default()
                             })),
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "row".to_string(),
                             collection: "rows".to_string(),
                             fragment_id: "v-dotted".to_string(),
@@ -260,7 +260,7 @@ fn sticky_condition_collects_global_and_dotted_keys_while_excluding_bare_loop_it
                                 sticky_condition: Some(ConditionExpr::identifier("row.isHeader")),
                                 ..Default::default()
                             })),
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: false,
@@ -292,20 +292,20 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "l0".to_string(),
                             collection: "c0".to_string(),
                             fragment_id: "nest-1".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "sharedOuter".to_string(),
                             collection: "cSharedOuter".to_string(),
                             fragment_id: "shared-outer-body".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: false,
@@ -315,12 +315,12 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
             "nest-1".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "l1".to_string(),
                         collection: "c1".to_string(),
                         fragment_id: "nest-2".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -329,12 +329,12 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
             "nest-2".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "l2".to_string(),
                         collection: "c2".to_string(),
                         fragment_id: "nest-3".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -343,12 +343,12 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
             "nest-3".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "l3".to_string(),
                         collection: "c3".to_string(),
                         fragment_id: "nest-4".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -357,12 +357,12 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
             "nest-4".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "l4".to_string(),
                         collection: "c4".to_string(),
                         fragment_id: "nest-5-shadow".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -371,13 +371,13 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
             "nest-5-shadow".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         // Repeated / shadowed item name.
                         item: "l1".to_string(),
                         collection: "c5".to_string(),
                         fragment_id: "nest-leaf".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -407,20 +407,20 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "alpha".to_string(),
                             collection: "cAlpha".to_string(),
                             fragment_id: "shared-mid".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "beta".to_string(),
                             collection: "cBeta".to_string(),
                             fragment_id: "shared-mid".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: false,
@@ -430,12 +430,12 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
             "shared-mid".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "inner".to_string(),
                         collection: "cInner".to_string(),
                         fragment_id: "shared-inner-body".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -489,12 +489,12 @@ fn shared_loop_body_across_three_callsites_preserves_common_intersection() -> Re
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "row".to_string(),
                         collection: "rows".to_string(),
                         fragment_id: "under-row".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -504,28 +504,28 @@ fn shared_loop_body_across_three_callsites_preserves_common_intersection() -> Re
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "a".to_string(),
                             collection: "cA1".to_string(),
                             fragment_id: "row-a-then-b".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "a".to_string(),
                             collection: "cA2".to_string(),
                             fragment_id: "row-a-then-c".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "b".to_string(),
                             collection: "cB3".to_string(),
                             fragment_id: "row-b-then-c".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: false,
@@ -535,12 +535,12 @@ fn shared_loop_body_across_three_callsites_preserves_common_intersection() -> Re
             "row-a-then-b".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "b".to_string(),
                         collection: "cB1".to_string(),
                         fragment_id: "shared-leaf".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -549,12 +549,12 @@ fn shared_loop_body_across_three_callsites_preserves_common_intersection() -> Re
             "row-a-then-c".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "c".to_string(),
                         collection: "cC2".to_string(),
                         fragment_id: "shared-leaf".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -563,12 +563,12 @@ fn shared_loop_body_across_three_callsites_preserves_common_intersection() -> Re
             "row-b-then-c".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                    fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                         item: "c".to_string(),
                         collection: "cC3".to_string(),
                         fragment_id: "shared-leaf".to_string(),
                         virtual_config: None,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -605,11 +605,11 @@ fn route_scoped_plan_cache_shares_parameterized_paths_and_evicts_with_clock() ->
     for idx in 0..5 {
         let tag = format!("route-{idx}-page");
         route_frags.push(WebUIFragment {
-            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+            fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                 path: format!("/r{idx}/:id"),
                 fragment_id: tag.clone(),
                 ..Default::default()
-            })),
+            }))),
         });
         fragments.insert(
             tag,
@@ -702,18 +702,18 @@ fn unmatched_all_projection_route_does_not_force_full_state_on_matched_route() -
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "/narrow".to_string(),
                             fragment_id: "narrow-page".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "/opaque".to_string(),
                             fragment_id: "opaque-page".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: true,
@@ -786,7 +786,7 @@ fn templateless_route_components_and_nested_inline_content_retain_server_roots()
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(parent)),
+                    fragment: Some(Fragment::Route(Box::new(parent))),
                 }],
                 contains_boundary: true,
             },
@@ -842,11 +842,11 @@ fn cyclic_routed_fragment_graph_terminates_cleanly() -> Result<()> {
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "/loop".to_string(),
                         fragment_id: "loop-a".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -933,12 +933,12 @@ fn content_only_and_shared_component_siblings_select_only_matched_index() -> Res
     for r in 0..ROUTES {
         let content_id = format!("inline-route-{r}");
         entry_routes.push(WebUIFragment {
-            fragment: Some(Fragment::Route(WebUiFragmentRoute {
+            fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                 path: format!("/inline-{r}"),
                 fragment_id: String::new(),
                 content_fragment_id: content_id.clone(),
                 ..Default::default()
-            })),
+            }))),
         });
         let mut body = Vec::with_capacity(KEYS_PER_ROUTE);
         for k in 0..KEYS_PER_ROUTE {
@@ -975,20 +975,20 @@ fn content_only_and_shared_component_siblings_select_only_matched_index() -> Res
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "/first".to_string(),
                             fragment_id: "shared-view".to_string(),
                             content_fragment_id: "first-content".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "/second".to_string(),
                             fragment_id: "shared-view".to_string(),
                             content_fragment_id: "second-content".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: false,
@@ -1060,7 +1060,7 @@ fn shared_routed_loop_body_with_different_visit_bases_does_not_collide_in_cache(
                 "index.html".to_string(),
                 FragmentList {
                     fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::Route(parent)),
+                        fragment: Some(Fragment::Route(Box::new(parent))),
                     }],
                     contains_boundary: false,
                 },
@@ -1069,12 +1069,12 @@ fn shared_routed_loop_body_with_different_visit_bases_does_not_collide_in_cache(
                 "a-content".to_string(),
                 FragmentList {
                     fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "alpha".to_string(),
                             collection: "alphas".to_string(),
                             fragment_id: "shared-body".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     }],
                     contains_boundary: false,
                 },
@@ -1083,12 +1083,12 @@ fn shared_routed_loop_body_with_different_visit_bases_does_not_collide_in_cache(
                 "opt-content".to_string(),
                 FragmentList {
                     fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "beta".to_string(),
                             collection: "betas".to_string(),
                             fragment_id: "shared-body".to_string(),
                             virtual_config: None,
-                        })),
+                        }))),
                     }],
                     contains_boundary: false,
                 },
@@ -1097,12 +1097,12 @@ fn shared_routed_loop_body_with_different_visit_bases_does_not_collide_in_cache(
                 "shared-body".to_string(),
                 FragmentList {
                     fragments: vec![WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "child".to_string(),
                             fragment_id: String::new(),
                             content_fragment_id: "child-content".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     }],
                     contains_boundary: false,
                 },
@@ -1144,18 +1144,18 @@ fn non_component_strategy_uses_lock_free_static_memo_for_routed_entries() -> Res
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "/a".to_string(),
                             fragment_id: "page-a".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "/b".to_string(),
                             fragment_id: "page-b".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: false,
@@ -1187,11 +1187,11 @@ fn concurrent_routed_cache_misses_share_one_cached_plan() -> Result<()> {
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "/items/:id".to_string(),
                         fragment_id: "item-page".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1252,11 +1252,11 @@ fn self_referencing_relative_route_falls_back_bounded_without_caching() -> Resul
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::IfCond(WebUIFragmentIf {
+                    fragment: Some(Fragment::IfCond(Box::new(WebUIFragmentIf {
                         condition: Some(ConditionExpr::identifier("enterCycle")),
                         fragment_id: "guarded-cycle".to_string(),
                         lazy: false,
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1265,11 +1265,11 @@ fn self_referencing_relative_route_falls_back_bounded_without_caching() -> Resul
             "guarded-cycle".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "x".to_string(),
                         fragment_id: "self-route".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1278,11 +1278,11 @@ fn self_referencing_relative_route_falls_back_bounded_without_caching() -> Resul
             "self-route".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "x".to_string(),
                         fragment_id: "self-route".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1322,12 +1322,12 @@ fn route_inside_pending_component_retains_child_hydration_keys() -> Result<()> {
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "/a".to_string(),
                         fragment_id: "page-a".to_string(),
                         pending_component: "pending-shell".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1337,11 +1337,11 @@ fn route_inside_pending_component_retains_child_hydration_keys() -> Result<()> {
             "pending-shell".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "/a".to_string(),
                         fragment_id: "pending-child".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1394,21 +1394,21 @@ fn wide_shallow_route_graph_succeeds_uncached_without_rejecting_session() -> Res
     for i in 0..BRANCHES {
         let if_id = format!("if-branch-{i}");
         entry_frags.push(WebUIFragment {
-            fragment: Some(Fragment::IfCond(WebUIFragmentIf {
+            fragment: Some(Fragment::IfCond(Box::new(WebUIFragmentIf {
                 condition: Some(ConditionExpr::identifier("showBranch")),
                 fragment_id: if_id.clone(),
                 lazy: false,
-            })),
+            }))),
         });
         fragments.insert(
             if_id,
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "/a".to_string(),
                         fragment_id: "shared-target".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1464,18 +1464,18 @@ fn leaf_splat_route_shares_one_cached_plan_across_url_depths() -> Result<()> {
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "/hot".to_string(),
                             fragment_id: "hot-page".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                        fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                             path: "/files/*rest".to_string(),
                             fragment_id: "files-page".to_string(),
                             ..Default::default()
-                        })),
+                        }))),
                     },
                 ],
                 contains_boundary: false,
@@ -1531,12 +1531,12 @@ fn pending_and_error_targets_reject_unregistered_and_allow_client_only_component
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "/a".to_string(),
                         fragment_id: "page-a".to_string(),
                         pending_component: "ghost-pending".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1567,12 +1567,12 @@ fn pending_and_error_targets_reject_unregistered_and_allow_client_only_component
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                         path: "/a".to_string(),
                         fragment_id: "page-a".to_string(),
                         error_component: "client-only-error".to_string(),
                         ..Default::default()
-                    })),
+                    }))),
                 }],
                 contains_boundary: false,
             },
@@ -1611,11 +1611,11 @@ fn full_state_static_plan_validates_missing_route_targets_up_front() {
         "index.html".to_string(),
         FragmentList {
             fragments: vec![WebUIFragment {
-                fragment: Some(Fragment::Route(WebUiFragmentRoute {
+                fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
                     path: "/broken".to_string(),
                     fragment_id: "missing-route-page".to_string(),
                     ..Default::default()
-                })),
+                }))),
             }],
             contains_boundary: false,
         },
@@ -1653,7 +1653,7 @@ fn queued_all_projection_component_wins_over_intermediate_key_cap_overflow() -> 
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::Route(parent)),
+                    fragment: Some(Fragment::Route(Box::new(parent))),
                 }],
                 contains_boundary: false,
             },

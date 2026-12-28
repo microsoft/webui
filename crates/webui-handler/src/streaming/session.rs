@@ -1086,8 +1086,7 @@ impl SessionCore {
         let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
             protocol: protocol.protocol(),
-            render_fragments: protocol.render_fragments().resolve(protocol.protocol()),
-            lazy_index: protocol.lazy_index(),
+            render_fragments: protocol.render_fragments().resolve(protocol),
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),

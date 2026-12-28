@@ -759,11 +759,11 @@ mod tests {
             FragmentList {
                 contains_boundary: false,
                 fragments: vec![WebUIFragment {
-                    fragment: Some(Fragment::IfCond(WebUIFragmentIf {
+                    fragment: Some(Fragment::IfCond(Box::new(WebUIFragmentIf {
                         condition: None,
                         fragment_id: "index.html::if:0".into(),
                         lazy: false,
-                    })),
+                    }))),
                 }],
             },
         );
@@ -862,19 +862,19 @@ mod tests {
                 contains_boundary: true,
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
+                        fragment: Some(Fragment::ForLoop(Box::new(WebUIFragmentFor {
                             item: "x".into(),
                             collection: "xs".into(),
                             fragment_id: "b0".into(),
                             virtual_config: None,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::IfCond(WebUIFragmentIf {
+                        fragment: Some(Fragment::IfCond(Box::new(WebUIFragmentIf {
                             condition: None,
                             fragment_id: "b1".into(),
                             lazy: false,
-                        })),
+                        }))),
                     },
                     WebUIFragment {
                         fragment: Some(Fragment::Signal(WebUIFragmentSignal {
