@@ -1998,7 +1998,11 @@ fn js_client_parent_first_order_delta_routes_and_single_owner_inlining() {
         .route_modules
         .get("/")
         .expect("mail layout route module list");
-    assert_eq!(mail_mods.len(), 1, "root mail layout has 1 route module: {mail_mods:?}");
+    assert_eq!(
+        mail_mods.len(),
+        1,
+        "root mail layout has 1 route module: {mail_mods:?}"
+    );
     let mail_path = &mail_mods[0];
     let thread_mods = out
         .route_modules
