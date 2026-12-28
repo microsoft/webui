@@ -9,6 +9,10 @@ export class Protocol {
     [Symbol.dispose](): void;
     /**
      * Decode protobuf bytes once for repeated rendering.
+     *
+     * Takes ownership of the copied wire buffer so it is freed back to the
+     * WASM allocator immediately after protobuf decoding, before runtime
+     * indices are allocated.
      */
     constructor(protocol_bytes: Uint8Array, plugin?: string | null);
     /**

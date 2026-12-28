@@ -16,6 +16,10 @@ export class Protocol {
     }
     /**
      * Decode protobuf bytes once for repeated rendering.
+     *
+     * Takes ownership of the copied wire buffer so it is freed back to the
+     * WASM allocator immediately after protobuf decoding, before runtime
+     * indices are allocated.
      * @param {Uint8Array} protocol_bytes
      * @param {string | null} [plugin]
      */
