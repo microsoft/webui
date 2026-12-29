@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::Value;
 use webui_protocol::shards::{
-    decode_protocol_shard, decode_protocol_shell, SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_HAS_LAZY,
-    SHARD_FLAG_HAS_OUTLET, SHARD_FLAG_REACHES_ROUTE,
+    decode_protocol_shard_with_view, decode_protocol_shell, BorrowedShardFragmentInfo,
+    ShardDirectoryView, SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_HAS_LAZY, SHARD_FLAG_HAS_OUTLET,
+    SHARD_FLAG_REACHES_ROUTE, SHARD_FLAG_ROOT_VIRTUAL_REPEAT,
 };
 use webui_protocol::{
     FragmentList, ProtocolShardDescriptor, ProtocolShell, ShardBoundaryClass, ShardBoundaryInfo,
@@ -76,7 +77,12 @@ impl ResidentSnapshot {
         let prepared = if let Some(prepared) = cell.get() {
             prepared.as_ref()
         } else {
-            Self::init_slot_cold(cell, id, body, protocol)
+            let has_root_virtual_for = self
+                .directory
+                .records
+                .get(global_slot)
+                .is_some_and(|r| (r.flags & SHARD_FLAG_ROOT_VIRTUAL_REPEAT) != 0);
+            Self::init_slot_cold(cell, id, body, protocol, has_root_virtual_for)
         };
         Some((body, prepared))
     }
@@ -88,9 +94,14 @@ impl ResidentSnapshot {
         id: &str,
         body: &FragmentList,
         protocol: &Protocol,
+        has_root_virtual_for: bool,
     ) -> &'a PreparedFragmentSlot {
-        cell.get_or_init(|| Box::new(compile_fragment_slot(id, body, protocol)))
-            .as_ref()
+        cell.get_or_init(|| {
+            let mut slot = compile_fragment_slot(id, body, protocol);
+            slot.has_root_virtual_for = has_root_virtual_for;
+            Box::new(slot)
+        })
+        .as_ref()
     }
 
     /// O(1) direct fragment body lookup by dense global slot.
@@ -325,11 +336,11 @@ impl ShardedStore {
             reg.evict_to_budget(shard_id, &desc.depends_on);
         }
 
-        let shard = decode_protocol_shard(
+        let shard = decode_protocol_shard_with_view(
             bytes,
             &protocol.protocol().build_id,
             desc,
-            &self.directory_as_infos(),
+            &*self.directory,
             &self.routes,
         )?;
         let mut bodies = Vec::with_capacity(shard.bodies.len());
@@ -385,6 +396,8 @@ impl ShardedStore {
     }
 
     pub(crate) fn set_max_loaded_shards(&self, cap: Option<usize>) {
+        // Normalize `Some(0)` to `None` (unlimited) consistently with `evict_to_budget`.
+        let cap = cap.filter(|&n| n > 0);
         if let Ok(mut reg) = lock_registry(&self.registry) {
             reg.max_loaded = cap;
             if let Some(limit) = cap {
@@ -482,24 +495,29 @@ impl ShardedStore {
             fragment_id: fragment_id.to_string(),
         }))
     }
+}
 
-    fn directory_as_infos(&self) -> Vec<webui_protocol::ShardFragmentInfo> {
-        let dir = &self.directory;
-        (0..dir.locations.len())
-            .map(|slot| {
-                let rec = dir.records[slot];
-                let start = rec.edge_start as usize;
-                let end = start + rec.edge_len as usize;
-                webui_protocol::ShardFragmentInfo {
-                    fragment_id: dir.fragment_ids[slot].to_string(),
-                    owner_shard: dir.locations[slot].owner,
-                    local_slot: dir.locations[slot].local_slot,
-                    edge_words: dir.edge_words[start..end].to_vec(),
-                    flags: rec.flags,
-                    fragment_count: rec.fragment_count,
-                }
-            })
-            .collect()
+impl ShardDirectoryView for ShardDirectory {
+    fn slot_by_id(&self, id: &str) -> Option<u32> {
+        self.slot(id)
+    }
+
+    fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>> {
+        let idx = usize::try_from(slot).ok()?;
+        let rec = *self.records.get(idx)?;
+        let loc = *self.locations.get(idx)?;
+        let id = self.fragment_ids.get(idx)?;
+        let start = rec.edge_start as usize;
+        let end = start.checked_add(rec.edge_len as usize)?;
+        let edge_words = self.edge_words.get(start..end)?;
+        Some(BorrowedShardFragmentInfo {
+            fragment_id: id.as_ref(),
+            owner_shard: loc.owner,
+            local_slot: loc.local_slot,
+            edge_words,
+            flags: rec.flags,
+            fragment_count: rec.fragment_count,
+        })
     }
 }
 

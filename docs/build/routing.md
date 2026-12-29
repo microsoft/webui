@@ -358,9 +358,9 @@ readiness signal. The router imports neither runtime.
 
 When a Service Worker renders routes with WASM using opt-in `--protocol-shards`
 builds, `routePreload()` automatically tags speculative partial requests with
-`X-WebUI-Prefetch: 1` and posts `{ type: 'webui:warm-route', path, buildId }`
-to `navigator.serviceWorker.controller` so destination route shards warm before
-the user clicks.
+`X-WebUI-Prefetch: 1` on hover/focus, and calling `preload.warm(path)` posts
+`{ type: 'webui:warm-route', path, buildId }` to `navigator.serviceWorker.controller`
+so destination route shards warm before the user clicks.
 
 Import the standalone worker helper `@microsoft/webui-delivery/sw-shards.js`
 inside the Service Worker (never imported by main-thread bundles):

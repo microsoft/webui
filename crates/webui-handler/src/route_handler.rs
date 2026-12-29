@@ -486,6 +486,7 @@ impl Protocol {
     }
 
     /// Configure an optional automatic LRU residency cap on non-shell shards.
+    /// Passing `None` or `Some(0)` disables automatic eviction (unlimited).
     #[cfg(feature = "shards")]
     pub fn set_max_loaded_shards(&self, cap: Option<usize>) {
         if let Some(store) = self.shards.as_ref() {
@@ -754,7 +755,17 @@ impl Protocol {
                 .collect()
         });
         let cell = table.get(index)?;
-        Some(cell.get_or_init(|| crate::mpa::collect_mpa_route_patterns(&self.protocol, entry_id)))
+        Some(cell.get_or_init(|| {
+            #[cfg(feature = "shards")]
+            if let Some(store) = self.sharded_store() {
+                return crate::mpa::collect_mpa_route_patterns_from_directory(
+                    &store.directory,
+                    &store.routes,
+                    entry_id,
+                );
+            }
+            crate::mpa::collect_mpa_route_patterns(&self.protocol, entry_id)
+        }))
     }
 
     /// Borrow the build-time CSS token list.

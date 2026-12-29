@@ -223,6 +223,8 @@ interface NativePreparedShardRoute {
   refresh(): boolean;
   render(stateJson: NativeStateJson, options?: NativeRenderExtraOptions): Buffer;
   renderPartial(stateJson: NativeStateJson, styleInventory: string): string;
+  release?(): void;
+  free?(): void;
 }
 
 declare const preparedStateBrand: unique symbol;
@@ -626,6 +628,21 @@ export class PreparedShardRoute {
   /** Produce a partial-navigation JSON response using the pinned view. */
   renderPartial(state: object | string | Uint8Array, styleInventory = ""): string {
     return this.#native.renderPartial(encodeStateInput(state), styleInventory);
+  }
+
+  /** Deterministically release this route's shard reservations. */
+  release(): void {
+    this.#native.release?.();
+  }
+
+  /** Alias for {@link release} matching the WASM `PreparedShardRoute.free()` API. */
+  free(): void {
+    this.#native.free?.();
+  }
+
+  /** Release shard reservations automatically when used with `using`. */
+  [Symbol.dispose](): void {
+    this.release();
   }
 }
 

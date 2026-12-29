@@ -111,6 +111,54 @@ pub fn encode_protocol_shard_deterministic(shard: &ProtocolShard) -> Result<Vec<
     Ok(buf)
 }
 
+/// Borrowed metadata for one global fragment slot during zero-copy shard validation.
+pub struct BorrowedShardFragmentInfo<'a> {
+    /// Global fragment record ID.
+    pub fragment_id: &'a str,
+    /// Owning shard ID (`0` = shell, `1..=N` = loadable shard).
+    pub owner_shard: u32,
+    /// Dense 0-based slot inside the owning shard's body slice.
+    pub local_slot: u32,
+    /// Packed `(pos, edge_kind, operand)` triples.
+    pub edge_words: &'a [u32],
+    /// Precomputed `SHARD_FLAG_*` bitmask.
+    pub flags: u32,
+    /// Expected `FragmentList::fragments.len()`.
+    pub fragment_count: u32,
+}
+
+/// Borrowed global shard directory view avoiding O(all-fragments) cloning and
+/// `HashMap` allocation on every `load_shard()` call.
+pub trait ShardDirectoryView {
+    /// Look up the dense global slot for `id`.
+    fn slot_by_id(&self, id: &str) -> Option<u32>;
+    /// Borrow metadata for global `slot`.
+    fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>>;
+}
+
+struct SliceDirectoryView<'a> {
+    directory: &'a [ShardFragmentInfo],
+    slot_by_id: &'a HashMap<&'a str, u32>,
+}
+
+impl ShardDirectoryView for SliceDirectoryView<'_> {
+    fn slot_by_id(&self, id: &str) -> Option<u32> {
+        self.slot_by_id.get(id).copied()
+    }
+
+    fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>> {
+        let info = self.directory.get(usize::try_from(slot).ok()?)?;
+        Some(BorrowedShardFragmentInfo {
+            fragment_id: info.fragment_id.as_str(),
+            owner_shard: info.owner_shard,
+            local_slot: info.local_slot,
+            edge_words: &info.edge_words,
+            flags: info.flags,
+            fragment_count: info.fragment_count,
+        })
+    }
+}
+
 /// Decode, verify SHA-256 + byte length, and strictly validate a [`ProtocolShard`]
 /// against the shell's build identity, descriptor, directory, and route table.
 pub fn decode_protocol_shard(
@@ -120,13 +168,35 @@ pub fn decode_protocol_shard(
     directory: &[ShardFragmentInfo],
     routes: &[crate::ShardRouteRecord],
 ) -> Result<ProtocolShard> {
+    let mut slot_by_id = HashMap::with_capacity(directory.len());
+    for (idx, info) in directory.iter().enumerate() {
+        if let Ok(slot) = u32::try_from(idx) {
+            slot_by_id.insert(info.fragment_id.as_str(), slot);
+        }
+    }
+    let view = SliceDirectoryView {
+        directory,
+        slot_by_id: &slot_by_id,
+    };
+    decode_protocol_shard_with_view(bytes, expected_build_id, descriptor, &view, routes)
+}
+
+/// Decode, verify SHA-256 + byte length, and strictly validate a [`ProtocolShard`]
+/// using a borrowed [`ShardDirectoryView`] without cloning the global directory.
+pub fn decode_protocol_shard_with_view<D: ShardDirectoryView>(
+    bytes: &[u8],
+    expected_build_id: &str,
+    descriptor: &ProtocolShardDescriptor,
+    directory: &D,
+    routes: &[crate::ShardRouteRecord],
+) -> Result<ProtocolShard> {
     verify_shard_integrity(bytes, descriptor)?;
     let Some(payload) = bytes.strip_prefix(&PROTOCOL_SHARD_MAGIC) else {
         return Err(invalid_magic_error("ProtocolShard"));
     };
     let shard = ProtocolShard::decode_wire(payload, 0)
         .map_err(|e| ProtocolError::Validation(format!("ProtocolShard decode error: {e}")))?;
-    validate_protocol_shard(&shard, expected_build_id, descriptor, directory, routes)?;
+    validate_protocol_shard_with_view(&shard, expected_build_id, descriptor, directory, routes)?;
     Ok(shard)
 }
 
@@ -194,13 +264,11 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
     validate_routes(&shell.routes, &slot_by_id)?;
     validate_boundaries(&shell.boundaries, shell.directory.len())?;
     validate_shard_record_counts(&shell.directory, &shell.shards)?;
-    validate_bodies_against_directory(
-        0,
-        &shell.shell_bodies,
-        &shell.directory,
-        &slot_by_id,
-        &shell.routes,
-    )?;
+    let shell_view = SliceDirectoryView {
+        directory: &shell.directory,
+        slot_by_id: &slot_by_id,
+    };
+    validate_bodies_against_directory(0, &shell.shell_bodies, &shell_view, &shell.routes)?;
     let expected_shell_records = shell
         .directory
         .iter()
@@ -501,11 +569,12 @@ fn validate_shard_header(shard: &ProtocolShard) -> Result<()> {
     Ok(())
 }
 
-fn validate_protocol_shard(
+/// Strictly validate a decoded [`ProtocolShard`] against a borrowed [`ShardDirectoryView`].
+pub fn validate_protocol_shard_with_view<D: ShardDirectoryView>(
     shard: &ProtocolShard,
     expected_build_id: &str,
     descriptor: &ProtocolShardDescriptor,
-    directory: &[ShardFragmentInfo],
+    directory: &D,
     routes: &[crate::ShardRouteRecord],
 ) -> Result<()> {
     validate_shard_header(shard)?;
@@ -537,26 +606,13 @@ fn validate_protocol_shard(
             descriptor.record_count
         )));
     }
-    let mut slot_by_id = HashMap::with_capacity(directory.len());
-    for (idx, info) in directory.iter().enumerate() {
-        if let Ok(slot) = u32::try_from(idx) {
-            slot_by_id.insert(info.fragment_id.as_str(), slot);
-        }
-    }
-    validate_bodies_against_directory(
-        shard.shard_id,
-        &shard.bodies,
-        directory,
-        &slot_by_id,
-        routes,
-    )
+    validate_bodies_against_directory(shard.shard_id, &shard.bodies, directory, routes)
 }
 
-fn validate_bodies_against_directory(
+fn validate_bodies_against_directory<D: ShardDirectoryView>(
     owner_shard: u32,
     bodies: &[ShardFragmentBody],
-    directory: &[ShardFragmentInfo],
-    slot_by_id: &HashMap<&str, u32>,
+    directory: &D,
     routes: &[crate::ShardRouteRecord],
 ) -> Result<()> {
     let mut expected_local = 0u32;
@@ -571,8 +627,7 @@ fn validate_bodies_against_directory(
             }
         }
         prev_global = Some(global_slot);
-        let dir_idx = usize::try_from(global_slot).unwrap_or(usize::MAX);
-        let info = directory.get(dir_idx).ok_or_else(|| {
+        let info = directory.fragment_info(global_slot).ok_or_else(|| {
             shard_validation_error(format!(
                 "shard {owner_shard} body global_slot {global_slot} out of directory range"
             ))
@@ -592,15 +647,15 @@ fn validate_bodies_against_directory(
                 "shard {owner_shard} body global_slot {global_slot} is missing FragmentList"
             ))
         })?;
-        validate_single_body(info, body, slot_by_id, routes)?;
+        validate_single_body(&info, body, directory, routes)?;
     }
     Ok(())
 }
 
-fn validate_single_body(
-    info: &ShardFragmentInfo,
+fn validate_single_body<D: ShardDirectoryView>(
+    info: &BorrowedShardFragmentInfo<'_>,
     body: &FragmentList,
-    slot_by_id: &HashMap<&str, u32>,
+    directory: &D,
     routes: &[crate::ShardRouteRecord],
 ) -> Result<()> {
     let expected_count = usize::try_from(info.fragment_count).unwrap_or(usize::MAX);
@@ -623,7 +678,7 @@ fn validate_single_body(
     let mut cursor = BodyEdgeCursor {
         info,
         offset: 0,
-        slot_by_id,
+        directory,
     };
     for (pos, frag) in body.fragments.iter().enumerate() {
         let pos_u32 = u32::try_from(pos)
@@ -674,7 +729,10 @@ fn validate_single_body(
                     )));
                 }
                 open_boundary = Some(boundary.declaration_id);
-                if !slot_by_id.contains_key(boundary.owner_fragment_id.as_str()) {
+                if directory
+                    .slot_by_id(boundary.owner_fragment_id.as_str())
+                    .is_none()
+                {
                     return Err(shard_validation_error(format!(
                         "fragment `{}` boundary {} references unknown owner `{}`",
                         info.fragment_id, boundary.declaration_id, boundary.owner_fragment_id
@@ -717,15 +775,15 @@ fn validate_single_body(
     Ok(())
 }
 
-struct BodyEdgeCursor<'a> {
-    info: &'a ShardFragmentInfo,
+struct BodyEdgeCursor<'a, D: ShardDirectoryView> {
+    info: &'a BorrowedShardFragmentInfo<'a>,
     offset: usize,
-    slot_by_id: &'a HashMap<&'a str, u32>,
+    directory: &'a D,
 }
 
-impl BodyEdgeCursor<'_> {
+impl<D: ShardDirectoryView> BodyEdgeCursor<'_, D> {
     fn expect_slot(&mut self, pos: u32, kind: ShardEdgeKind, target_id: &str) -> Result<()> {
-        let expected_slot = *self.slot_by_id.get(target_id).ok_or_else(|| {
+        let expected_slot = self.directory.slot_by_id(target_id).ok_or_else(|| {
             shard_validation_error(format!(
                 "fragment `{}` references unknown target `{target_id}`",
                 self.info.fragment_id

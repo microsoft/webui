@@ -231,6 +231,8 @@ pub struct StreamStatus {
 pub struct StreamingResponse<'a, W: FlushWriter + ?Sized> {
     handler: &'a WebUIHandler,
     protocol: &'a Protocol,
+    #[cfg(feature = "shards")]
+    resident: Option<crate::shards::store::ResidentSnapshot>,
     options: RenderOptions<'a>,
     sink: StreamingSink<'a, W>,
     pub(crate) core: SessionCore,
@@ -274,15 +276,36 @@ impl WebUIHandler {
             &protocol.protocol().build_id,
             options.style_inventory,
         )?;
+        #[cfg(feature = "shards")]
+        let resident = protocol.snapshot_for_route(
+            options.entry_id,
+            options.request_path,
+            crate::shards::ShardPlanMode::Streaming,
+        )?;
         let mut core = if one_shot {
             SessionCore::new_one_shot(self, protocol, options.entry_id)?
         } else {
-            SessionCore::new(self, protocol, options.entry_id, options.request_path)?
+            #[cfg(feature = "shards")]
+            {
+                SessionCore::new_with_resident(
+                    self,
+                    protocol,
+                    options.entry_id,
+                    options.request_path,
+                    resident.as_ref(),
+                )?
+            }
+            #[cfg(not(feature = "shards"))]
+            {
+                SessionCore::new(self, protocol, options.entry_id, options.request_path)?
+            }
         };
         core.set_client_style_inventory(client_style_inventory_bits);
         Ok(StreamingResponse {
             handler: self,
             protocol,
+            #[cfg(feature = "shards")]
+            resident,
             options: RenderOptions {
                 entry_id: options.entry_id,
                 request_path: options.request_path,
@@ -429,6 +452,8 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         let Self {
             handler,
             protocol,
+            #[cfg(feature = "shards")]
+            resident,
             options,
             sink,
             core,
@@ -439,7 +464,7 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
                 handler,
                 protocol,
                 #[cfg(feature = "shards")]
-                resident: None,
+                resident: resident.as_ref(),
                 options,
                 writer: sink,
             },
@@ -533,6 +558,7 @@ impl SessionCore {
         self.streaming.client_style_inventory_bits = style_inv;
     }
 
+    #[cfg(not(feature = "shards"))]
     pub(crate) fn new(
         handler: &WebUIHandler,
         protocol: &Protocol,

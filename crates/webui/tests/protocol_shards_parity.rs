@@ -50,7 +50,15 @@ fn create_multi_workspace_fixture() -> TempDir {
         ),
         (
             "mail-page.html",
-            r#"<template><shared-badge text="{{badge}}"></shared-badge><boundary name="inbox" defer><fallback><p>Loading mail...</p></fallback><p class="inbox">Mail {{inbox}}</p></boundary></template>"#,
+            r#"<template><shared-badge text="{{badge}}"></shared-badge><virtual-rows items="{{rows}}"></virtual-rows><boundary name="inbox" defer><fallback><p>Loading mail...</p></fallback><p class="inbox">Mail {{inbox}}</p></boundary></template>"#,
+        ),
+        (
+            "virtual-rows.html",
+            r#"<template><for each="row in items" virtual="fixed" virtual-row-size="24px"><div key="{{row.id}}">{{row.label}}</div></for></template>"#,
+        ),
+        (
+            "virtual-rows.ts",
+            "import { WebUIElement, observable } from '@microsoft/webui-framework';\nexport class VirtualRows extends WebUIElement { @observable items: Array<{ id: string; label: string }> = []; }\n",
         ),
         ("mail-page.css", ".inbox { color: navy; }"),
         (
@@ -144,6 +152,7 @@ fn full_ssr_partial_nav_hybrid_handoff_lazy_and_streaming_match_monolith_byte_fo
     let state = json!({
         "badge": "3",
         "inbox": "Welcome",
+        "rows": [{"id": "r1", "label": "Row 1"}],
         "events": "Standup",
         "theme": "dark",
         "note": "Pinned",
@@ -391,7 +400,7 @@ fn full_ssr_partial_nav_hybrid_handoff_lazy_and_streaming_match_monolith_byte_fo
     assert_eq!(s4.bytes, m4.bytes);
     assert!(m4.done && s4.done);
 
-    // 6. LRU residency cap + reservation pinning:
+    // 6. LRU residency cap + reservation pinning + `set_max_loaded_shards(Some(0))` = unlimited:
     sharded.set_max_loaded_shards(Some(1));
     let settings_shard_id = shards_out
         .shards
@@ -412,7 +421,112 @@ fn full_ssr_partial_nav_hybrid_handoff_lazy_and_streaming_match_monolith_byte_fo
         .expect("load mail while settings pinned");
     assert!(sharded.loaded_shards().contains(&settings_shard_id));
     drop(pinned_settings);
-    // Once unpinned, enforcing cap evicts the oldest unreserved shard cleanly.
+    // `Some(0)` normalizes to unlimited (must NOT purge resident shards!).
+    let before_zero = sharded.loaded_shards().len();
+    sharded.set_max_loaded_shards(Some(0));
+    assert_eq!(sharded.loaded_shards().len(), before_zero);
+    // Once unpinned, enforcing cap `Some(1)` evicts the oldest unreserved shard cleanly.
     sharded.set_max_loaded_shards(Some(1));
     assert_eq!(sharded.loaded_shards().len(), 1);
+
+    // 7. Regression coverage for:
+    //    - root virtual `<for>` (`data-wv-list` via `SHARD_FLAG_ROOT_VIRTUAL_REPEAT`)
+    //    - MPA `<script type="speculationrules">` on sharded `Protocol`
+    //    - one-shot `handler.render_streaming` AND borrowed `handler.stream_response`
+    sharded.set_max_loaded_shards(None);
+    let mut mail_stream_prep = sharded
+        .prepare_shard_route("index.html", "/mail", ShardPlanMode::Streaming)
+        .expect("prepare streaming /mail for one-shot + mpa");
+    for &id in mail_stream_prep.missing_shard_ids() {
+        sharded
+            .load_shard(id, shard_bytes_by_id(id))
+            .expect("load mail streaming shard");
+    }
+    assert!(mail_stream_prep.refresh().expect("refresh mail stream"));
+    drop(mail_stream_prep);
+
+    let mpa_cfg = webui_handler::MpaNavigationConfig::default();
+    let mpa_opts = RenderOptions::new("index.html", "/mail").with_mpa_navigation(&mpa_cfg);
+    let mut mono_mpa_out = StringWriter(String::new());
+    handler
+        .render(&mono, &state, &mpa_opts, &mut mono_mpa_out)
+        .expect("mono mpa render");
+    let mut sharded_mpa_out = StringWriter(String::new());
+    handler
+        .render(&sharded, &state, &mpa_opts, &mut sharded_mpa_out)
+        .expect("sharded mpa render");
+    assert!(
+        mono_mpa_out.0.contains("data-wv-list"),
+        "fixture must emit root virtual repeat data-wv-list"
+    );
+    assert!(
+        mono_mpa_out.0.contains(r#"type="speculationrules""#),
+        "fixture must emit MPA speculationrules"
+    );
+    assert_eq!(
+        sharded_mpa_out.0, mono_mpa_out.0,
+        "sharded MPA + virtual repeat HTML must match monolith byte-for-byte"
+    );
+
+    // One-shot `handler.render_streaming` parity:
+    struct VecFlushWriter(Vec<u8>);
+    impl ResponseWriter for VecFlushWriter {
+        fn write(&mut self, content: &str) -> webui_handler::Result<()> {
+            self.0.extend_from_slice(content.as_bytes());
+            Ok(())
+        }
+        fn end(&mut self) -> webui_handler::Result<()> {
+            Ok(())
+        }
+    }
+    impl webui_handler::FlushWriter for VecFlushWriter {
+        fn flush(&mut self) -> webui_handler::Result<()> {
+            Ok(())
+        }
+    }
+    let stream_opts = RenderOptions::new("index.html", "/mail");
+    let mut mono_oneshot = VecFlushWriter(Vec::new());
+    handler
+        .render_streaming(&mono, &state, &stream_opts, &mut mono_oneshot)
+        .expect("mono render_streaming");
+    let mut sharded_oneshot = VecFlushWriter(Vec::new());
+    handler
+        .render_streaming(&sharded, &state, &stream_opts, &mut sharded_oneshot)
+        .expect("sharded render_streaming");
+    assert_eq!(
+        sharded_oneshot.0, mono_oneshot.0,
+        "sharded one-shot render_streaming must match monolith byte-for-byte"
+    );
+
+    // Borrowed `handler.stream_response` parity:
+    let mut mono_borrowed_buf = VecFlushWriter(Vec::new());
+    {
+        let mut resp = handler
+            .stream_response(&mono, &stream_opts, &mut mono_borrowed_buf)
+            .expect("mono stream_response");
+        let s1 = resp.start(&state).expect("mono start");
+        let bid = s1.boundary.expect("mono boundary").instance_id;
+        let _ = resp
+            .resume(bid, &state, webui::BoundaryMode::Final)
+            .expect("mono resume");
+        let end = resp.advance().expect("mono advance");
+        assert!(end.done);
+    }
+    let mut sharded_borrowed_buf = VecFlushWriter(Vec::new());
+    {
+        let mut resp = handler
+            .stream_response(&sharded, &stream_opts, &mut sharded_borrowed_buf)
+            .expect("sharded stream_response");
+        let s1 = resp.start(&state).expect("sharded start");
+        let bid = s1.boundary.expect("sharded boundary").instance_id;
+        let _ = resp
+            .resume(bid, &state, webui::BoundaryMode::Final)
+            .expect("sharded resume");
+        let end = resp.advance().expect("sharded advance");
+        assert!(end.done);
+    }
+    assert_eq!(
+        sharded_borrowed_buf.0, mono_borrowed_buf.0,
+        "sharded borrowed stream_response must match monolith byte-for-byte"
+    );
 }

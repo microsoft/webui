@@ -563,3 +563,102 @@ test('maxShards: 2 does not livelock when buffered render retries a dynamic over
   assert.equal(await htmlPromise, '<html>ok-with-overlay</html>');
   assert.equal(prepareCount, 1, 'retry must hold the single PreparedShardRoute reservation open');
 });
+
+test('throwing prepareShardRoute and release() racing a pending request never leak leases', async () => {
+  const { manifest, fetchImpl, MockProtocol, counters } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+  let failNextPrepare = true;
+
+  class FlakyPrepareProtocol extends MockProtocol {
+    static override fromShell(bytes: Uint8Array): FlakyPrepareProtocol {
+      const base = MockProtocol.fromShell(bytes);
+      Object.setPrototypeOf(base, FlakyPrepareProtocol.prototype);
+      return base as FlakyPrepareProtocol;
+    }
+    override prepareShardRoute(
+      entry: string,
+      path: string,
+    ): PreparedShardRouteHandle {
+      if (failNextPrepare) {
+        failNextPrepare = false;
+        throw new Error('bad entry');
+      }
+      return super.prepareShardRoute(entry, path);
+    }
+  }
+
+  const manager = createShardedProtocol({
+    Protocol: FlakyPrepareProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl,
+    maxShards: 0, // normalized to unlimited
+  });
+
+  // 1. Synchronous throw in prepareShardRoute must not leak activeLeases.
+  await assert.rejects(() => manager.renderBuffered('/mail', '{}'), /bad entry/);
+  // Subsequent release() must resolve immediately (not hang waiting on leaked lease).
+  await manager.release();
+  assert.equal(counters().protocolFrees, 1);
+
+  // 2. release() racing a pending withPreparedRoute after ensureShell() resolves must
+  //    re-initialize cleanly without touching the freed handle or hanging release().
+  await manager.ensureShell();
+  const pendingRender = manager.renderBuffered('/mail', '{"overlay":false}');
+  await manager.release();
+  const html = await pendingRender;
+  assert.equal(html, '<html>/mail:{"overlay":false}</html>');
+  await manager.release();
+  assert.equal(counters().protocolFrees, 3);
+});
+
+test('cache-only warm scopes to routeHints, skips redundant re-hashing, and swallows fetch errors', async () => {
+  const { manifest, fetchImpl, MockProtocol } = buildTestFixture();
+  const hintedManifest: ProtocolShardManifest = {
+    ...manifest,
+    offlineRoutes: [],
+    routeHints: [{ prefix: '/mail', shardIds: [1] }],
+  };
+  const cachesImpl = makeMemoryCaches();
+  const fetched: string[] = [];
+  let failNetwork = false;
+  const trackingFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    fetched.push(url);
+    if (failNetwork) {
+      return new Response(null, { status: 503 });
+    }
+    return fetchImpl(input, init);
+  };
+
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest: hintedManifest,
+    fetchImpl: trackingFetch,
+    cachesImpl,
+    warmMode: 'cache-only',
+  });
+
+  let wait1: Promise<unknown> | undefined;
+  manager.handleWarmMessage({
+    data: { type: 'webui:warm-route', path: '/mail/inbox', buildId: hintedManifest.buildId },
+    waitUntil(p) {
+      wait1 = p;
+    },
+  });
+  await wait1;
+  // Must only fetch shell + hinted shard 1 (NOT shard 2 overlays!).
+  assert.equal(fetched.length, 2);
+  assert.ok(fetched.every((u) => !u.includes('overlays')));
+
+  // Failed background warm must never produce an unhandled rejection.
+  failNetwork = true;
+  let wait2: Promise<unknown> | undefined;
+  manager.handleWarmMessage({
+    data: { type: 'webui:warm-route', path: '/unknown', buildId: hintedManifest.buildId },
+    waitUntil(p) {
+      wait2 = p;
+    },
+  });
+  await wait2;
+});

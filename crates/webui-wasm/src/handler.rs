@@ -281,7 +281,7 @@ impl Protocol {
             .map_err(|error| {
                 #[cfg(feature = "handler-shards")]
                 {
-                    shard_handler_error(error)
+                    shard_handler_error_prefixed(error, "render_partial failed")
                 }
                 #[cfg(not(feature = "handler-shards"))]
                 {
@@ -676,6 +676,20 @@ fn parse_shard_plan_mode(mode: Option<&str>) -> Result<ShardPlanMode, JsValue> {
 #[cold]
 #[inline(never)]
 fn shard_handler_error(error: HandlerError) -> JsValue {
+    shard_handler_error_inner(error, None)
+}
+
+#[cfg(all(feature = "handler-shards", feature = "handler-partial"))]
+#[cold]
+#[inline(never)]
+fn shard_handler_error_prefixed(error: HandlerError, prefix: &str) -> JsValue {
+    shard_handler_error_inner(error, Some(prefix))
+}
+
+#[cfg(feature = "handler-shards")]
+#[cold]
+#[inline(never)]
+fn shard_handler_error_inner(error: HandlerError, prefix: Option<&str>) -> JsValue {
     if let HandlerError::MissingShard(ref missing) = error {
         let js_err = JsError::new(&missing.to_string());
         let _ = Reflect::set(
@@ -705,7 +719,10 @@ fn shard_handler_error(error: HandlerError) -> JsValue {
         );
         return js_err.into();
     }
-    JsValue::from_str(&error.to_string())
+    match prefix {
+        Some(p) => JsValue::from_str(&format!("{p}: {error}")),
+        None => JsValue::from_str(&error.to_string()),
+    }
 }
 
 #[cfg(test)]

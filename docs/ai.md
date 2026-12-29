@@ -1616,10 +1616,11 @@ destroy before restarting.
 For interaction-deferred routing, statically import `routePreload` from
 `@microsoft/webui-delivery/router/preload.js`, call `prepare()` on the policy,
 and pass that same policy to `start()` after dynamically importing `router.js`.
-When a Service Worker is active, `routePreload()` also tags speculative partial
-fetches with `X-WebUI-Prefetch: 1` and notifies the worker with a
-`webui:warm-route` message so route shards (via the standalone
-`@microsoft/webui-delivery/sw-shards.js` entry) can warm before click.
+When a Service Worker is active, `routePreload()` tags speculative partial
+fetches with `X-WebUI-Prefetch: 1` on hover/focus, and `preload.warm(path)`
+posts `{ type: 'webui:warm-route', path, buildId }` to the worker so route
+shards (via the standalone `@microsoft/webui-delivery/sw-shards.js` entry) can
+warm before click.
 See [selecting router capabilities](/build/routing#selecting-router-capabilities)
 for the import/configuration pairs.
 Navigation caching defaults to a 4 MiB estimated decoded-data budget.

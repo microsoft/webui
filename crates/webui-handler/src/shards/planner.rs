@@ -19,16 +19,19 @@ use crate::route_matcher::{
 };
 
 /// Whether shard planning targets a buffered render (excluding inactive
-/// `<if lazy>` bodies) or a streaming render (conservatively preflighting all
-/// continuation and fallback bodies up front).
+/// `<if lazy>` bodies) or a streaming render (preflighting active route,
+/// shared/overlay, and boundary-bearing `<if lazy>` bodies up front).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShardPlanMode {
     /// Buffered SSR or `render_partial`: inactive `<if lazy>` targets are
     /// omitted unless reached via another eager/active path.
     Buffered,
-    /// Progressive streaming (`StreamingSession`): preflights the full
-    /// conservative closure (including lazy conditionals and boundary
-    /// fallbacks) so no mid-stream network fetch can ever occur.
+    /// Progressive streaming (`StreamingSession`): preflights the active route
+    /// closure plus local, shared, overlay, and boundary-bearing `<if lazy>`
+    /// targets without eagerly pulling unrelated workspace shards. If an
+    /// unrelated cross-workspace `<if lazy>` target becomes active at render
+    /// time, hosts must preload that shard before starting the stream or handle
+    /// `HandlerError::MissingShard` (or use `Buffered` mode with retry).
     Streaming,
 }
 

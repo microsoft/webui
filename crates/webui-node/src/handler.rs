@@ -691,7 +691,7 @@ impl Protocol {
             .prepare_shard_route(&entry, &request_path, plan_mode)
             .map_err(|e| NapiError::from_reason(e.to_string()))?;
         Ok(PreparedShardRoute {
-            inner: route,
+            inner: Some(route),
             handler: Arc::clone(&self.handler),
             entry,
             request_path,
@@ -912,38 +912,55 @@ impl Protocol {
 }
 
 /// Prepared, reservation-holding shard route handle for Node.js hosts.
+///
+/// Call `free()` / `release()` (or `using` via `Symbol.dispose`) in a `finally`
+/// block to release shard reservations deterministically instead of waiting for V8 GC.
 #[napi]
 pub struct PreparedShardRoute {
-    inner: HandlerPreparedShardRoute,
+    inner: Option<HandlerPreparedShardRoute>,
     handler: Arc<WebUIHandler>,
     entry: String,
     request_path: String,
+}
+
+impl PreparedShardRoute {
+    fn inner(&self) -> napi::Result<&HandlerPreparedShardRoute> {
+        self.inner
+            .as_ref()
+            .ok_or_else(|| NapiError::from_reason("PreparedShardRoute has already been released"))
+    }
+
+    fn inner_mut(&mut self) -> napi::Result<&mut HandlerPreparedShardRoute> {
+        self.inner
+            .as_mut()
+            .ok_or_else(|| NapiError::from_reason("PreparedShardRoute has already been released"))
+    }
 }
 
 #[napi]
 impl PreparedShardRoute {
     /// Required non-shell shard IDs in topological dependency order.
     #[napi]
-    pub fn required_shard_ids(&self) -> Vec<u32> {
-        self.inner.required_shard_ids().to_vec()
+    pub fn required_shard_ids(&self) -> napi::Result<Vec<u32>> {
+        Ok(self.inner()?.required_shard_ids().to_vec())
     }
 
     /// Non-shell shard IDs not yet resident when prepared/refreshed.
     #[napi]
-    pub fn missing_shard_ids(&self) -> Vec<u32> {
-        self.inner.missing_shard_ids().to_vec()
+    pub fn missing_shard_ids(&self) -> napi::Result<Vec<u32>> {
+        Ok(self.inner()?.missing_shard_ids().to_vec())
     }
 
     /// Whether every required shard is resident and ready to render.
     #[napi]
-    pub fn is_ready(&self) -> bool {
-        self.inner.is_ready()
+    pub fn is_ready(&self) -> napi::Result<bool> {
+        Ok(self.inner()?.is_ready())
     }
 
     /// Re-check residency after `protocol.loadShard(...)`, without rematching.
     #[napi]
     pub fn refresh(&mut self) -> napi::Result<bool> {
-        self.inner
+        self.inner_mut()?
             .refresh()
             .map_err(|e| NapiError::from_reason(e.to_string()))
     }
@@ -955,13 +972,14 @@ impl PreparedShardRoute {
         state_json: StateJsonInput<'_>,
         options: Option<JsRenderExtraOptions>,
     ) -> napi::Result<Buffer> {
+        let inner = self.inner()?;
         let state_str = state_json.as_utf8_str()?;
         let render_opts = build_render_options(&self.entry, &self.request_path, options.as_ref());
         with_parsed_tape(state_str, |tape| {
             let mut writer = BufferedWriter {
                 output: String::with_capacity(4096),
             };
-            self.inner
+            inner
                 .render_with(&self.handler, tape, &render_opts, &mut writer)
                 .map_err(|e| NapiError::from_reason(format!("Render error: {e}")))?;
             Ok(Buffer::from(writer.output.into_bytes()))
@@ -975,10 +993,23 @@ impl PreparedShardRoute {
         state_json: StateJsonInput<'_>,
         style_inventory: SmallUtf8Input,
     ) -> napi::Result<String> {
+        let inner = self.inner()?;
         let state_str = state_json.as_utf8_str()?;
-        self.inner
+        inner
             .render_partial_json(state_str, style_inventory.as_str())
             .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
+    }
+
+    /// Deterministically release this route's shard reservations and pinned `Protocol` handle.
+    #[napi]
+    pub fn release(&mut self) {
+        self.inner.take();
+    }
+
+    /// Alias for [`Self::release`] matching the WASM `PreparedShardRoute.free()` API.
+    #[napi]
+    pub fn free(&mut self) {
+        self.inner.take();
     }
 }
 

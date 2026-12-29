@@ -1435,9 +1435,6 @@ impl WebUiProtocol {
                 return Err(Self::unterminated_boundary_tape_error(declaration_id));
             }
         }
-        if !self.hydration_reads.is_empty() {
-            self.validate_hydration_reads()?;
-        }
 
         Ok(())
     }

@@ -93,6 +93,7 @@ export interface ShardedProtocolOptions<TProtocol extends ShardedWasmProtocol> {
   readonly cacheName?: string;
   /**
    * Optional resident non-shell shard cap for automatic LRU eviction.
+   * Passing `undefined` or `0` disables automatic eviction (unlimited).
    * When combining `sharedStrategy: 'common'` with `splitLazyOverlays: true`,
    * `maxShards >= 3` (`common` + active route + `overlays`) avoids evicting an
    * active overlay on subsequent navigations.
@@ -272,10 +273,15 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   const entry = options.entry ?? manifest.entry ?? 'index.html';
   const plugin = options.plugin ?? 'webui';
   const warmMode = options.warmMode ?? 'protocol';
+  const maxShards =
+    typeof options.maxShards === 'number' && options.maxShards > 0
+      ? options.maxShards
+      : undefined;
   const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const cachesApi = options.cachesImpl ?? (typeof caches !== 'undefined' ? caches : undefined);
   const fetchGate = new Semaphore(Math.max(1, options.maxConcurrentFetches ?? 4));
   const decodeGate = new Semaphore(Math.max(1, options.maxConcurrentDecodes ?? 1));
+  const verifiedHrefs = new Set<string>();
 
   const descriptorsById = new Map<number, ProtocolShardDescriptor>();
   const descriptorsByName = new Map<string, ProtocolShardDescriptor>();
@@ -375,12 +381,16 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
       if (hit) {
         const bytes = new Uint8Array(await hit.arrayBuffer());
         if (bytes.byteLength === artifact.byteLength) {
-          if (!verifyInJs) return { bytes, fromCache: true };
+          if (!verifyInJs || verifiedHrefs.has(artifact.href)) {
+            return { bytes, fromCache: true };
+          }
           if ((await computeSha256Prefixed(bytes)) === artifact.contentHash) {
+            verifiedHrefs.add(artifact.href);
             return { bytes, fromCache: true };
           }
         }
         // Corrupt or truncated cached artifact -> evict before refetching.
+        verifiedHrefs.delete(artifact.href);
         await cache.delete(url);
       }
     }
@@ -403,6 +413,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
             `[webui-sw] Artifact digest mismatch for ${url}: expected ${artifact.contentHash}, got ${digest}`,
           );
         }
+        verifiedHrefs.add(artifact.href);
       }
       if (cache && verifyInJs) {
         const copy = new Uint8Array(bytes.byteLength);
@@ -472,8 +483,8 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
           `[webui-sw] Shell buildId mismatch: manifest=${manifest.buildId}, shell=${instance.buildId()}`,
         );
       }
-      if (typeof options.maxShards === 'number' && options.maxShards > 0) {
-        instance.setMaxLoadedShards(options.maxShards);
+      if (maxShards !== undefined) {
+        instance.setMaxLoadedShards(maxShards);
       }
       protocol = instance;
       return instance;
@@ -577,22 +588,38 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     // 1-RTT cold boot: start `ensureShell()` first so `shell.bin` is never queued
     // behind hinted shards, then immediately kick off hinted shard fetches in parallel.
     const hintedIds = protocol === null ? matchRouteHintShardIds(requestPath) : [];
-    const shellPromise = ensureShell();
-    if (hintedIds.length > 0) {
-      startHintedShardPrefetch(requestPath);
-    }
-    let proto: TProtocol;
-    try {
-      proto = await shellPromise;
-    } catch (error) {
+    const clearHints = (): void => {
       for (let i = 0; i < hintedIds.length; i++) {
         prefetchedShardBytes.delete(hintedIds[i]);
       }
+    };
+    let proto: TProtocol;
+    let myGen: number;
+    while (true) {
+      const shellPromise = ensureShell();
+      if (hintedIds.length > 0 && protocol === null) {
+        startHintedShardPrefetch(requestPath);
+      }
+      try {
+        proto = await shellPromise;
+      } catch (error) {
+        clearHints();
+        throw error;
+      }
+      if (protocol === proto) {
+        myGen = generation;
+        break;
+      }
+      // `release()` freed `proto` during the await microtask; re-initialize cleanly.
+    }
+    let route: PreparedShardRouteHandle;
+    try {
+      route = proto.prepareShardRoute(entry, requestPath, mode);
+    } catch (error) {
+      clearHints();
       throw error;
     }
-    const myGen = generation;
     acquireLease();
-    const route = proto.prepareShardRoute(entry, requestPath, mode);
     try {
       const missing = route.missingShardIds();
       if (missing.length > 0) {
@@ -602,14 +629,10 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
         }
         route.refresh();
       }
-      for (let i = 0; i < hintedIds.length; i++) {
-        prefetchedShardBytes.delete(hintedIds[i]);
-      }
+      clearHints();
       return await fn(route, proto);
     } finally {
-      for (let i = 0; i < hintedIds.length; i++) {
-        prefetchedShardBytes.delete(hintedIds[i]);
-      }
+      clearHints();
       try {
         route.free();
       } catch {
@@ -640,9 +663,9 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
               throw error;
             }
             retriedShards.add(error.shardId);
-            if (options.maxShards !== undefined && retriedShards.size > 1) {
+            if (maxShards !== undefined && retriedShards.size > 1) {
               const needed = route.requiredShardIds().length + retriedShards.size;
-              if (needed > options.maxShards) {
+              if (needed > maxShards) {
                 if (!boostedCap) {
                   boostedCap = true;
                   capBoostUsers += 1;
@@ -660,8 +683,8 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
       } finally {
         if (boostedCap) {
           capBoostUsers = Math.max(0, capBoostUsers - 1);
-          if (capBoostUsers === 0 && options.maxShards !== undefined && protocol === proto) {
-            proto.setMaxLoadedShards(options.maxShards);
+          if (capBoostUsers === 0 && maxShards !== undefined && protocol === proto) {
+            proto.setMaxLoadedShards(maxShards);
           }
         }
       }
@@ -744,6 +767,40 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     }
   };
 
+  const warmCacheForPath = async (requestPath: string): Promise<void> => {
+    const targetIds = new Set<number>();
+    const hinted = matchRouteHintShardIds(requestPath);
+    const collectWithDeps = (ids: readonly number[]): void => {
+      const stack: number[] = [];
+      for (let i = 0; i < ids.length; i++) stack.push(ids[i]);
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        if (targetIds.has(id)) continue;
+        targetIds.add(id);
+        const desc = descriptorsById.get(id);
+        if (desc) {
+          for (let j = 0; j < desc.dependsOn.length; j++) {
+            stack.push(desc.dependsOn[j]);
+          }
+        }
+      }
+    };
+    if (hinted.length > 0) {
+      collectWithDeps(hinted);
+    } else if (manifest.offlineRoutes?.length) {
+      for (let i = 0; i < manifest.offlineRoutes.length; i++) {
+        collectWithDeps(manifest.offlineRoutes[i].shardIds);
+      }
+    }
+    await readOrFetchArtifact(manifest.shell, true);
+    const tasks: Array<Promise<unknown>> = [];
+    for (const id of targetIds) {
+      const desc = descriptorsById.get(id);
+      if (desc) tasks.push(readOrFetchArtifact(desc, true));
+    }
+    await Promise.all(tasks);
+  };
+
   const handleWarmMessage = (event: {
     readonly data: unknown;
     waitUntil?(promise: Promise<unknown>): void;
@@ -757,7 +814,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     }
     const work =
       warmMode === 'cache-only'
-        ? precacheToDisk({ mode: 'offline-routes' }).then(() => undefined)
+        ? warmCacheForPath(data.path).catch(() => undefined)
         : ensureRoute(data.path, 'buffered').catch(() => undefined);
     event.waitUntil?.(work);
     return true;

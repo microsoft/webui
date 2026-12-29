@@ -102,14 +102,17 @@ import init, { Protocol } from './wasm/handler/webui_wasm_handler.js';
 
 await init();
 
-const shellBytes = new Uint8Array(await (await fetch('/protocol-shards/shell.bin')).arrayBuffer());
+const manifest = await (await fetch('/protocol-shards/shards.json')).json();
+const shellBytes = new Uint8Array(await (await fetch(`/${manifest.shell.href}`)).arrayBuffer());
 const protocol = Protocol.fromShell(shellBytes, 'webui');
 protocol.setMaxLoadedShards(3);
 
+const shardsById = new Map(manifest.shards.map((s) => [s.id, s]));
 const route = protocol.prepareShardRoute('index.html', '/mail', 'buffered');
 try {
   for (const shardId of route.missingShardIds()) {
-    const bytes = new Uint8Array(await (await fetch(shardUrl(shardId))).arrayBuffer());
+    const desc = shardsById.get(shardId);
+    const bytes = new Uint8Array(await (await fetch(`/${desc.href}`)).arrayBuffer());
     protocol.loadShard(shardId, bytes);
   }
   route.refresh();

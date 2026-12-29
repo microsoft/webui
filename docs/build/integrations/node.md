@@ -206,7 +206,7 @@ Bun.serve({
 | API | Description |
 |----------|-------------|
 | `new Protocol(protocol, options?)` | Decode and index protocol bytes once and bind the selected plugin |
-| `Protocol.fromShell(shellBytes, options?)` | Load an opt-in route-split `shell.<hash>.bin` protocol for on-demand shard loading (`prepareShardRoute`, `loadShard`, `evictShard`, `loadedShards`, `setMaxLoadedShards`, `isSharded`, `buildId`) |
+| `Protocol.fromShell(shellBytes, options?)` | Load an opt-in route-split `shell.<hash>.bin` protocol for on-demand shard loading (`prepareShardRoute`, `loadShard`, `evictShard`, `loadedShards`, `setMaxLoadedShards`, `isSharded`, `buildId`); call `route.free()` / `route.release()` (or `using route = ...`) on each `PreparedShardRoute` to release shard reservations deterministically |
 | `protocol.render(state, options?)` | Render into a UTF-8 `Buffer` for direct HTTP writes |
 | `protocol.prepareState(state)` | Parse an immutable, process-local native state snapshot once |
 | `protocol.renderPrepared(state, options?)` | Render a prepared snapshot without serializing or parsing it again |
