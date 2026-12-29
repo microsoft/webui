@@ -296,15 +296,27 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   let activeLeases = 0;
   const leaseWaiters: Array<() => void> = [];
 
+  const normalizeHintPath = (raw: string): string => {
+    const q = raw.indexOf('?');
+    const h = raw.indexOf('#');
+    let end = raw.length;
+    if (q !== -1 && q < end) end = q;
+    if (h !== -1 && h < end) end = h;
+    while (end > 0 && raw.charCodeAt(end - 1) === 47) {
+      end -= 1;
+    }
+    return end === 0 ? '/' : raw.slice(0, end);
+  };
+
   const matchRouteHintShardIds = (requestPath: string): readonly number[] => {
     const hints = manifest.routeHints;
     if (!hints || hints.length === 0) return [];
-    const clean = (requestPath.split(/[?#]/, 1)[0] || '/').replace(/\/+$/, '') || '/';
+    const clean = normalizeHintPath(requestPath);
     let bestLen = -1;
     let bestIds: readonly number[] = [];
     for (let i = 0; i < hints.length; i++) {
       const hint = hints[i];
-      const prefix = hint.prefix.replace(/\/+$/, '') || '/';
+      const prefix = normalizeHintPath(hint.prefix);
       const matches =
         prefix === '/'
           ? clean.startsWith('/')
@@ -471,7 +483,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     try {
       return await task;
     } finally {
-      if (shellInitPromise === task) shellInitPromise = null;
+      if (Object.is(shellInitPromise, task)) shellInitPromise = null;
     }
   };
 
@@ -516,7 +528,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     try {
       await work;
     } finally {
-      if (inFlightShards.get(shardId) === work) {
+      if (Object.is(inFlightShards.get(shardId), work)) {
         inFlightShards.delete(shardId);
       }
     }

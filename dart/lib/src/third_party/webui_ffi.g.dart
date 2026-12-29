@@ -184,8 +184,8 @@ external ffi.Pointer<webui_protocol_t> webui_protocol_create(
 ///
 /// # Safety
 ///
-/// `protocol_ptr` must be a pointer returned by [`webui_protocol_create`], or
-/// `NULL` for a no-op.
+/// `protocol_ptr` must be a pointer returned by [`webui_protocol_create`] or
+/// [`webui_protocol_create_from_shell`], or `NULL` for a no-op.
 @ffi.Native<ffi.Void Function(ffi.Pointer<webui_protocol_t>)>()
 external void webui_protocol_destroy(
   ffi.Pointer<webui_protocol_t> protocol_ptr,
