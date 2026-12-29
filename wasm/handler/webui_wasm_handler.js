@@ -1,9 +1,169 @@
 /* @ts-self-types="./webui_wasm_handler.d.ts" */
 
 /**
+ * Prepared route handle pinning required shards with a numeric hot-path API.
+ */
+export class PreparedShardRoute {
+    static __wrap(ptr) {
+        const obj = Object.create(PreparedShardRoute.prototype);
+        obj.__wbg_ptr = ptr;
+        PreparedShardRouteFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        PreparedShardRouteFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_preparedshardroute_free(ptr, 0);
+    }
+    /**
+     * Whether every required shard is resident and ready to render.
+     * @returns {boolean}
+     */
+    isReady() {
+        const ret = wasm.preparedshardroute_isReady(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Non-shell shard IDs not yet resident when this route was prepared/refreshed.
+     * @returns {Uint32Array}
+     */
+    missingShardIds() {
+        const ret = wasm.preparedshardroute_missingShardIds(this.__wbg_ptr);
+        return takeObject(ret);
+    }
+    /**
+     * Re-check residency after calling `protocol.loadShard(...)`, without rematching.
+     * @returns {boolean}
+     */
+    refresh() {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.preparedshardroute_refresh(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            return r0 !== 0;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Render a full document or fragment using the pinned resident view.
+     *
+     * Optionally accepts `{ nonce?, headInject?, bodyInject?, inventory?, styleInventory? }`.
+     * @param {string} state_json
+     * @param {object | null} [options]
+     * @returns {string}
+     */
+    render(state_json, options) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(state_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.preparedshardroute_render(retptr, this.__wbg_ptr, ptr0, len0, isLikeNone(options) ? 0 : addHeapObject(options));
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr2 = r0;
+            var len2 = r1;
+            if (r3) {
+                ptr2 = 0; len2 = 0;
+                throw takeObject(r2);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Render a partial-navigation JSON response using the pinned resident view.
+     * @param {string} state_json
+     * @param {string} style_inventory
+     * @returns {string}
+     */
+    renderPartial(state_json, style_inventory) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(state_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(style_inventory, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len1 = WASM_VECTOR_LEN;
+            wasm.preparedshardroute_renderPartial(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            var r3 = getDataViewMemory0().getInt32(retptr + 4 * 3, true);
+            var ptr3 = r0;
+            var len3 = r1;
+            if (r3) {
+                ptr3 = 0; len3 = 0;
+                throw takeObject(r2);
+            }
+            deferred4_0 = ptr3;
+            deferred4_1 = len3;
+            return getStringFromWasm0(ptr3, len3);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Required non-shell shard IDs in topological dependency order.
+     * @returns {Uint32Array}
+     */
+    requiredShardIds() {
+        const ret = wasm.preparedshardroute_requiredShardIds(this.__wbg_ptr);
+        return takeObject(ret);
+    }
+    /**
+     * Open a progressive `StreamingSession` pinned to this route's immutable view.
+     * @param {object | null} [options]
+     * @returns {StreamingSession}
+     */
+    streamResponse(options) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.preparedshardroute_streamResponse(retptr, this.__wbg_ptr, isLikeNone(options) ? 0 : addHeapObject(options));
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            return StreamingSession.__wrap(r0);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+}
+if (Symbol.dispose) PreparedShardRoute.prototype[Symbol.dispose] = PreparedShardRoute.prototype.free;
+
+/**
  * A decoded protocol with reusable indices for repeated WASM renders.
  */
 export class Protocol {
+    static __wrap(ptr) {
+        const obj = Object.create(Protocol.prototype);
+        obj.__wbg_ptr = ptr;
+        ProtocolFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
         this.__wbg_ptr = 0;
@@ -13,6 +173,101 @@ export class Protocol {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_protocol_free(ptr, 0);
+    }
+    /**
+     * Opaque content build identity (`"sha256:..."`).
+     * @returns {string}
+     */
+    buildId() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            wasm.protocol_buildId(retptr, this.__wbg_ptr);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            deferred1_0 = r0;
+            deferred1_1 = r1;
+            return getStringFromWasm0(r0, r1);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+            wasm.__wbindgen_export4(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Evict a resident non-shell shard, returning `true` if previously loaded.
+     * @param {number} shard_id
+     * @returns {boolean}
+     */
+    evictShard(shard_id) {
+        const ret = wasm.protocol_evictShard(this.__wbg_ptr, shard_id);
+        return ret !== 0;
+    }
+    /**
+     * Decode a route-split shell envelope (`shell.<64-hex>.bin`).
+     *
+     * Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
+     * immediately after protobuf decode and before index construction.
+     * @param {Uint8Array} shell_bytes
+     * @param {string | null} [plugin]
+     * @returns {Protocol}
+     */
+    static fromShell(shell_bytes, plugin) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passArray8ToWasm0(shell_bytes, wasm.__wbindgen_export);
+            const len0 = WASM_VECTOR_LEN;
+            var ptr1 = isLikeNone(plugin) ? 0 : passStringToWasm0(plugin, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len1 = WASM_VECTOR_LEN;
+            wasm.protocol_fromShell(retptr, ptr0, len0, ptr1, len1);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            return Protocol.__wrap(r0);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Whether this protocol was loaded from a route-split shell envelope.
+     * @returns {boolean}
+     */
+    isSharded() {
+        const ret = wasm.protocol_isSharded(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Verify SHA-256 + directory integrity and load one shard binary (`idempotent`).
+     *
+     * Takes an owned `Vec<u8>` so the copy buffer is freed immediately on return.
+     * @param {number} shard_id
+     * @param {Uint8Array} shard_bytes
+     */
+    loadShard(shard_id, shard_bytes) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passArray8ToWasm0(shard_bytes, wasm.__wbindgen_export);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.protocol_loadShard(retptr, this.__wbg_ptr, shard_id, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            if (r1) {
+                throw takeObject(r0);
+            }
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Return currently resident non-shell shard IDs as a compact `Uint32Array`.
+     * @returns {Uint32Array}
+     */
+    loadedShards() {
+        const ret = wasm.protocol_loadedShards(this.__wbg_ptr);
+        return takeObject(ret);
     }
     /**
      * Decode protobuf bytes once for repeated rendering.
@@ -40,6 +295,35 @@ export class Protocol {
             this.__wbg_ptr = r0;
             ProtocolFinalization.register(this, this.__wbg_ptr, this);
             return this;
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
+    /**
+     * Prepare a route in one call: matches the route, atomically reserves its
+     * required shard set, and returns a reusable `PreparedShardRoute` handle.
+     * @param {string} entry
+     * @param {string} request_path
+     * @param {string | null} [mode]
+     * @returns {PreparedShardRoute}
+     */
+    prepareShardRoute(entry, request_path, mode) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(entry, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(request_path, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len1 = WASM_VECTOR_LEN;
+            var ptr2 = isLikeNone(mode) ? 0 : passStringToWasm0(mode, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            var len2 = WASM_VECTOR_LEN;
+            wasm.protocol_prepareShardRoute(retptr, this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            return PreparedShardRoute.__wrap(r0);
         } finally {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
@@ -137,6 +421,13 @@ export class Protocol {
             wasm.__wbindgen_add_to_stack_pointer(16);
             heap[stack_pointer++] = undefined;
         }
+    }
+    /**
+     * Configure an optional automatic LRU cap on resident non-shell shards.
+     * @param {number | null} [cap]
+     */
+    setMaxLoadedShards(cap) {
+        wasm.protocol_setMaxLoadedShards(this.__wbg_ptr, isLikeNone(cap) ? Number.MAX_SAFE_INTEGER : (cap) >>> 0);
     }
     /**
      * Open a host-driven progressive response for a streaming entry.
@@ -397,12 +688,20 @@ function __wbg_get_imports() {
             const ret = Reflect.get(getObject(arg0), getObject(arg1));
             return addHeapObject(ret);
         }, arguments); },
+        __wbg_new_358857d90afd5a2d: function(arg0, arg1) {
+            const ret = new Error(getStringFromWasm0(arg0, arg1));
+            return addHeapObject(ret);
+        },
         __wbg_new_ebe3e0f6837f0879: function() {
             const ret = new Object();
             return addHeapObject(ret);
         },
         __wbg_new_from_slice_3eea173078478cfe: function(arg0, arg1) {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
+            return addHeapObject(ret);
+        },
+        __wbg_new_from_slice_8aed4f0384605526: function(arg0, arg1) {
+            const ret = new Uint32Array(getArrayU32FromWasm0(arg0, arg1));
             return addHeapObject(ret);
         },
         __wbg_new_with_length_2ccc5dbfb4541247: function(arg0) {
@@ -436,6 +735,9 @@ function __wbg_get_imports() {
     };
 }
 
+const PreparedShardRouteFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_preparedshardroute_free(ptr, 1));
 const ProtocolFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_protocol_free(ptr, 1));
@@ -529,6 +831,11 @@ function dropObject(idx) {
     heap_next = idx;
 }
 
+function getArrayU32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
@@ -544,6 +851,14 @@ function getDataViewMemory0() {
 
 function getStringFromWasm0(ptr, len) {
     return decodeText(ptr >>> 0, len);
+}
+
+let cachedUint32ArrayMemory0 = null;
+function getUint32ArrayMemory0() {
+    if (cachedUint32ArrayMemory0 === null || cachedUint32ArrayMemory0.byteLength === 0) {
+        cachedUint32ArrayMemory0 = new Uint32Array(wasm.memory.buffer);
+    }
+    return cachedUint32ArrayMemory0;
 }
 
 let cachedUint8ArrayMemory0 = null;
@@ -660,6 +975,7 @@ function __wbg_finalize_init(instance, module) {
     wasm = instance.exports;
     wasmModule = module;
     cachedDataViewMemory0 = null;
+    cachedUint32ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
     return wasm;
 }

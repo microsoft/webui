@@ -1037,6 +1037,11 @@ destroy before restarting.
 For interaction-deferred routing, statically import <code>routePreload</code> from
 <code>@microsoft/webui-delivery/router/preload.js</code>, call <code>prepare()</code> on the policy,
 and pass that same policy to <code>start()</code> after dynamically importing <code>router.js</code>.
+When a Service Worker is active, <code>routePreload()</code> tags speculative partial
+fetches with <code>X-WebUI-Prefetch: 1</code> on hover/focus, and <code>preload.warm(path)</code>
+posts <code>&#123; type: 'webui:warm-route', path, buildId &#125;</code> to the worker so route
+shards (via the standalone <code>@microsoft/webui-delivery/sw-shards.js</code> entry) can
+warm before click.
 See <a href="/webui/build/routing#selecting-router-capabilities">selecting router capabilities</a>
 for the import/configuration pairs.
 Navigation caching defaults to a 4 MiB estimated decoded-data budget.
@@ -1239,6 +1244,9 @@ dependency and <code>--servedir</code> when it has no static assets.</p><code-bl
 </span><span class="hl-comment">#</span><span class="hl-comment"> Note: rejects protocols with &lt;if lazy&gt; or virtualized &lt;for&gt; repeats; omit and use native SSR for those (see CLI reference).</span><span class="hl-comment">
 </span>webui build ./src --out ./dist --plugin<span class="hl-keyword">=</span>webui --emit-js-ssr
 
+<span class="hl-comment">#</span><span class="hl-comment"> Optional: also emit route-split protocol shards for Service Workers / edge WASM hosts alongside protocol.bin</span><span class="hl-comment">
+</span>webui build ./src --out ./dist --plugin<span class="hl-keyword">=</span>webui --protocol-shards
+
 <span class="hl-comment">#</span><span class="hl-comment"> Inspect the compiled protocol</span><span class="hl-comment">
 </span>webui inspect ./dist/protocol.bin
 </code></pre></code-block><p><code>webui serve</code> listens on IPv4 loopback on a nonzero <code>--port</code> (port 0 is
@@ -1266,7 +1274,17 @@ not the root:</p><ul><li><strong>Programmatic AOT JS SSR:</strong> pass <code>em
 or <code>prepared.finish(&#123; emitJsSsr: true &#125;)</code> to receive <code>result.jsSsr</code>
 (<code>.ssr.mjs</code>) and <code>result.jsSsrDeclaration</code> (<code>.ssr.d.mts</code>) without re-decoding
 <code>protocol.bin</code>, or call <code>emitJsSsr(protocolBytes, &#123; plugin, defaultEntry &#125;)</code>
-to emit <code>&#123; code, declaration &#125;</code> from existing <code>protocol.bin</code> bytes.</li><li><strong>Generated client ES modules:</strong> <code>build(&#123; appDir, plugin: 'webui' &#125;)</code> and
+to emit <code>&#123; code, declaration &#125;</code> from existing <code>protocol.bin</code> bytes.</li><li><strong>Opt-in route-split protocol shards (Service Workers &amp; edge WASM):</strong> long-lived
+servers should keep loading monolithic <code>protocol.bin</code>. For memory-constrained
+Service Workers or hybrid Server-SSR + offline-SW apps, pass
+<code>protocolShards: true</code> (or <code>&#123; routeGroups, offlineRoutes, sharedStrategy, splitLazyOverlays &#125;</code>)
+to <code>build()</code> / <code>prepared.finish()</code> (or <code>--protocol-shards</code> on <code>webui build</code>)
+to emit <code>protocol-shards/</code> (<code>shards.json</code>, <code>shell.&lt;hash&gt;.bin</code>,
+<code>shard.&lt;group&gt;.&lt;hash&gt;.bin</code>) alongside <code>protocol.bin</code> with matching <code>buildId</code>
+and <code>X-WebUI-Style-Inventory</code> bit positions, and consume them in the worker
+with <code>createShardedProtocol</code> from <code>@microsoft/webui-delivery/sw-shards.js</code>.
+See <a href="/webui/build/performance#opt-in-route-split-protocol-sharding-service-workers-edge-hosts">Route-split protocol sharding</a>
+and <a href="/webui/build/integrations/wasm#route-split-protocol-sharding">WebAssembly sharding</a>.</li><li><strong>Generated client ES modules:</strong> <code>build(&#123; appDir, plugin: 'webui' &#125;)</code> and
 <code>prepareBuild(&#123; appDir, plugin: 'webui' &#125;)</code> emit code-splittable client ES
 modules by default (<code>result.jsClientEntry</code>, optional
 <code>result.jsClientRoutesEntry</code> for routed apps, and <code>result.jsClientFiles</code>). Pass
