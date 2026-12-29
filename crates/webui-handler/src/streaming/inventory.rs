@@ -368,8 +368,11 @@ mod tests {
         let state = serde_json::Value::Object(serde_json::Map::new());
         let mut writer = NullSink;
         let mut context = WebUIProcessContext {
+            prepared_protocol: &protocol,
             protocol: protocol.protocol(),
-            render_fragments: protocol.render_fragments().resolve(&protocol),
+            body: &protocol.protocol().body,
+            #[cfg(feature = "shards")]
+            resident_shards: None,
             component_asset_style_manifest: protocol.component_asset_style_manifest()?,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
@@ -398,7 +401,7 @@ mod tests {
             style_resources_requiring_escape: protocol.style_resources_requiring_escape(),
             inline_style_source_ineligible: protocol.inline_style_source_ineligible(),
             prepared_shadow_styles: protocol.prepared_shadow_styles(),
-            style_chunk_index: protocol.protocol().style_chunk_index(),
+            style_chunk_index: protocol.style_chunk_index(),
             css_strategy_mask: protocol.css_strategy_mask(),
             head_inject: None,
             body_inject: None,

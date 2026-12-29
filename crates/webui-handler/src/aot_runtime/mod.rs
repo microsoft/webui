@@ -7,6 +7,7 @@
 //! generated via `webui_codegen_rust::Codegen` (and by the code generator itself
 //! at build time via [`codegen`]).
 
+#[cfg(feature = "compiler-ir")]
 pub mod codegen;
 pub mod routes;
 pub mod typed;
@@ -884,13 +885,13 @@ pub fn write_full_state<W: ResponseWriter + ?Sized>(
 /// Pre-decoded canonical `hydration_reads` subset used by AOT bootstrap and partial
 /// state serialization when a protocol contains narrow event/property read plans.
 pub struct AotHydrationReads {
-    pub(crate) protocol: webui_protocol::WebUIProtocol,
+    pub(crate) protocol: webui_protocol::CompactProtocol,
 }
 
 impl AotHydrationReads {
-    /// Decode a compact protobuf carrying only `hydration_reads` and `client_fragments`.
+    /// Decode a compact WUP2 binary carrying only `hydration_reads` and `client_fragments`.
     pub fn from_protobuf(bytes: &[u8]) -> Result<Self> {
-        let protocol = webui_protocol::WebUIProtocol::from_protobuf(bytes)?;
+        let protocol = webui_protocol::CompactProtocol::from_bytes(bytes)?;
         Ok(Self { protocol })
     }
 }

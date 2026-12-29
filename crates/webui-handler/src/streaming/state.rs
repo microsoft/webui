@@ -8,7 +8,6 @@ use crate::hydration_reads::SnapshotInput;
 #[cfg(feature = "serde-json")]
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use webui_protocol::WebUIProtocol;
 
 use super::root::{ComponentHostOrigin, PendingStreamingRoot};
 #[cfg(feature = "serde-json")]
@@ -546,14 +545,4 @@ pub(crate) fn increment_state_revision(progress: &mut StreamingProgress) -> Resu
 #[inline(never)]
 fn state_revision_overflow_error() -> HandlerError {
     HandlerError::Invariant("streaming state revision overflowed the platform limit".to_string())
-}
-
-pub(crate) fn protocol_fragment<'a>(
-    protocol: &'a WebUIProtocol,
-    id: &str,
-) -> Result<&'a webui_protocol::FragmentList> {
-    protocol
-        .fragments
-        .get(id)
-        .ok_or_else(|| HandlerError::MissingFragment(id.to_string()))
 }

@@ -18,13 +18,12 @@ use webui_handler::shards::{
     extract_global_shell_facts, plan_route_shards, ShardDirectory, ShardPlanMode,
 };
 use webui_protocol::shards::{
-    encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, sha256_hex,
-    sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+    encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, lower_sharded_ir,
+    measure_shell_section_bytes, sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
 };
 use webui_protocol::{
     web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
-    ShardEdgeKind, ShardFragmentBody, ShardFragmentInfo, ShardRouteRecord, WebUIFragmentRoute,
-    WebUIProtocol,
+    ShardEdgeKind, ShardFragmentInfo, WebUIFragmentRoute, WebUIProtocol,
 };
 
 use crate::WebUIError;
@@ -280,7 +279,7 @@ pub fn partition_protocol(
         ))
     })?;
 
-    let (slot_edges, routes, eager_adj, lazy_edges) =
+    let (mut slot_edges, routes, eager_adj, lazy_edges) =
         extract_graph(protocol, &facts.sorted_ids, &slot_by_id)?;
 
     let assignment = compute_ownership(
@@ -314,39 +313,50 @@ pub fn partition_protocol(
     // Compute topological `depends_on` for each non-shell shard from eager edges.
     let depends_on_map = compute_shard_dependencies(shard_count, &owner_shard_id, &eager_adj);
 
-    // Serialize each non-shell shard deterministically and compute full SHA-256 digests.
+    // Lower finalized IR once into WUP2 shell catalog+body and per-shard CompactBodyBlocks.
+    let lowered = lower_sharded_ir(protocol, &facts.sorted_ids, &owner_shard_id, shard_count)?;
+
+    // Remap `ShardEdgeKind::Route` operands to exact root indices in `lowered.catalog.routes`.
+    let route_kind_u32 = ShardEdgeKind::Route as u32;
+    for (slot, edges) in slot_edges.iter_mut().enumerate() {
+        for chunk in edges.as_chunks_mut::<3>().0 {
+            if chunk[1] == route_kind_u32 {
+                let op_pos = chunk[0] as usize;
+                let r_idx = *lowered
+                    .route_idx_by_pos
+                    .get(&(slot, op_pos))
+                    .ok_or_else(|| {
+                        WebUIError::InvalidBuildOptions(format!(
+                            "missing lowered route index for slot {slot} pos {op_pos}"
+                        ))
+                    })?;
+                chunk[2] = r_idx;
+            }
+        }
+    }
+
+    // Serialize each non-shell shard deterministically (`WUSHD02`) and compute full SHA-256 digests.
     let mut shard_artifacts = Vec::with_capacity(shard_count);
     let mut descriptors = Vec::with_capacity(shard_count);
     let mut shard_sizes = BTreeMap::new();
     let mut total_shard_bytes = 0usize;
 
-    for (idx, bucket) in ordered_buckets.iter().enumerate() {
+    for (idx, (bucket, (global_slots, body))) in
+        ordered_buckets.iter().zip(lowered.shard_bodies).enumerate()
+    {
         let shard_id = u32::try_from(idx + 1)
             .map_err(|_| WebUIError::InvalidBuildOptions("shard count exceeds u32".to_string()))?;
         let name = bucket.shard_name().to_string();
         let depends_on = depends_on_map[shard_id as usize].clone();
+        let record_count = u32::try_from(global_slots.len()).unwrap_or(u32::MAX);
 
-        let mut bodies = Vec::new();
-        for (slot, &owner) in owner_shard_id.iter().enumerate() {
-            if owner == shard_id {
-                let id = &facts.sorted_ids[slot];
-                let body = protocol.fragments.get(id).cloned().ok_or_else(|| {
-                    WebUIError::InvalidBuildOptions(format!("missing body for fragment `{id}`"))
-                })?;
-                bodies.push(ShardFragmentBody {
-                    global_slot: u32::try_from(slot).unwrap_or(u32::MAX),
-                    body: Some(body),
-                });
-            }
-        }
-        let record_count = u32::try_from(bodies.len()).unwrap_or(u32::MAX);
         let shard_msg = ProtocolShard {
-            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
-            build_id: protocol.build_id.clone(),
+            build_id: protocol.build_id.as_str().into(),
             shard_id,
-            name: name.clone(),
-            depends_on: depends_on.clone(),
-            bodies,
+            name: name.as_str().into(),
+            depends_on: depends_on.clone().into_boxed_slice(),
+            global_slots: global_slots.into_boxed_slice(),
+            body,
         };
         let bytes = encode_protocol_shard_deterministic(&shard_msg)?;
         let digest_hex = sha256_hex(&bytes);
@@ -381,9 +391,8 @@ pub fn partition_protocol(
         });
     }
 
-    // Build global directory and shell-owned bodies (shard 0).
+    // Build global directory.
     let mut directory = Vec::with_capacity(slot_count);
-    let mut shell_bodies = Vec::new();
     for (slot, id) in facts.sorted_ids.iter().enumerate() {
         let frag_list = protocol
             .fragments
@@ -397,38 +406,22 @@ pub fn partition_protocol(
             flags: facts.slot_flags[slot],
             fragment_count: u32::try_from(frag_list.fragments.len()).unwrap_or(u32::MAX),
         });
-        if owner_shard_id[slot] == 0 {
-            shell_bodies.push(ShardFragmentBody {
-                global_slot: u32::try_from(slot).unwrap_or(u32::MAX),
-                body: Some(frag_list.clone()),
-            });
-        }
     }
-
-    // Clone catalog with empty `fragments`, preserving exact monolithic `build_id`.
-    let mut catalog = protocol.clone();
-    catalog.fragments.clear();
-    let shell_catalog_bytes = catalog.to_protobuf_deterministic()?.len();
 
     let shell_msg = ProtocolShell {
         schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
-        catalog: Some(catalog),
+        catalog: lowered.catalog,
         entry_id: entry_id.to_string(),
+        shell_global_slots: lowered.shell_global_slots,
         directory,
-        shell_bodies,
         shards: descriptors,
         boundaries: facts.boundaries,
         has_virtual_repeats: facts.has_virtual_repeats,
         misplaced_streaming_root_openings: facts.misplaced_streaming_root_openings,
-        routes,
     };
 
     // Measure shell sub-section sizes for the shell-metadata budget report.
-    let shell_bodies_bytes: usize = shell_msg
-        .shell_bodies
-        .iter()
-        .map(|b| webui_protocol::ProtobufMessage::encode_to_vec(b).len())
-        .sum();
+    let (shell_catalog_bytes, shell_bodies_bytes) = measure_shell_section_bytes(&shell_msg)?;
     let shell_bytes_vec = encode_protocol_shell_deterministic(&shell_msg)?;
     let shell_bytes_len = shell_bytes_vec.len();
     let shell_directory_bytes = shell_bytes_len
@@ -448,14 +441,20 @@ pub fn partition_protocol(
         .offline_routes
         .iter()
         .map(|path| {
-            let plan = plan_route_shards(&dir, entry_slot, path, ShardPlanMode::Buffered);
+            let plan = plan_route_shards(
+                &dir,
+                &shell_msg.catalog,
+                entry_slot,
+                path,
+                ShardPlanMode::Buffered,
+            );
             OfflineRouteRecipe {
                 path: path.clone(),
                 shard_ids: plan.required_shards.to_vec(),
             }
         })
         .collect();
-    let route_hints = build_route_shard_hints(&dir, entry_slot, &shell_msg.routes);
+    let route_hints = build_route_shard_hints(&dir, &shell_msg.catalog, entry_slot, &routes);
 
     let manifest = ManifestJson {
         schema: "webui.protocol-shards/v1",
@@ -514,15 +513,13 @@ pub fn partition_protocol(
 
 fn build_route_shard_hints(
     dir: &ShardDirectory,
+    catalog: &webui_protocol::CompactProtocol,
     entry_slot: u32,
-    routes: &[ShardRouteRecord],
+    routes: &[WebUIFragmentRoute],
 ) -> Vec<RouteShardHint> {
     let mut paths: BTreeSet<String> = BTreeSet::new();
-    let mut stack: Vec<(&WebUIFragmentRoute, String)> = routes
-        .iter()
-        .filter_map(|r| r.route.as_ref())
-        .map(|r| (r, String::new()))
-        .collect();
+    let mut stack: Vec<(&WebUIFragmentRoute, String)> =
+        routes.iter().map(|r| (r, String::new())).collect();
     while let Some((route, parent)) = stack.pop() {
         let full = join_route_path(&parent, &route.path);
         // Extract the static literal prefix (stopping before any `:param` or `*splat`)
@@ -548,7 +545,8 @@ fn build_route_shard_hints(
     let mut raw_hints: Vec<RouteShardHint> = paths
         .into_iter()
         .filter_map(|prefix| {
-            let plan = plan_route_shards(dir, entry_slot, &prefix, ShardPlanMode::Buffered);
+            let plan =
+                plan_route_shards(dir, catalog, entry_slot, &prefix, ShardPlanMode::Buffered);
             (!plan.required_shards.is_empty()).then_some(RouteShardHint {
                 prefix,
                 shard_ids: plan.required_shards.to_vec(),
@@ -733,7 +731,7 @@ fn normalize_prefix(prefix: &str) -> Result<String, WebUIError> {
 
 type ExtractedGraph = (
     Vec<Vec<u32>>,
-    Vec<ShardRouteRecord>,
+    Vec<WebUIFragmentRoute>,
     Vec<Vec<u32>>,
     Vec<(u32, u32)>,
 );
@@ -789,9 +787,7 @@ fn extract_graph(
                     let route_idx = u32::try_from(routes.len()).map_err(|_| {
                         WebUIError::InvalidBuildOptions("route count exceeds u32".to_string())
                     })?;
-                    routes.push(ShardRouteRecord {
-                        route: Some((**route).clone()),
-                    });
+                    routes.push((**route).clone());
                     edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, route_idx]);
                 }
                 Some(Fragment::Outlet(_)) => {
@@ -834,7 +830,7 @@ fn compute_ownership(
     entry_slot: u32,
     sorted_ids: &[String],
     slot_by_id: &HashMap<&str, u32>,
-    routes: &[ShardRouteRecord],
+    routes: &[WebUIFragmentRoute],
     eager_adj: &[Vec<u32>],
     lazy_edges: &[(u32, u32)],
     options: &ProtocolShardOptions,
@@ -1052,7 +1048,7 @@ fn propagate_eager_bucket(
 }
 
 fn collect_route_seeds(
-    routes: &[ShardRouteRecord],
+    routes: &[WebUIFragmentRoute],
     slot_by_id: &HashMap<&str, u32>,
     options: &ProtocolShardOptions,
     shell_seeds: &mut Vec<u32>,
@@ -1066,7 +1062,6 @@ fn collect_route_seeds(
 
     let mut stack: Vec<RouteFrame<'_>> = routes
         .iter()
-        .filter_map(|rec| rec.route.as_ref())
         .map(|route| RouteFrame {
             route,
             parent_path: String::new(),
@@ -1351,15 +1346,18 @@ mod tests {
 
         // Shell decodes & validates strictly, preserving exact monolithic build_id.
         let decoded_shell = decode_protocol_shell(&shards.shell.bytes).expect("decode shell");
-        let catalog = decoded_shell.catalog.as_ref().expect("catalog");
-        assert_eq!(catalog.build_id, result.protocol.build_id);
-        assert!(catalog.fragments.is_empty());
+        let catalog = &decoded_shell.catalog;
+        assert_eq!(catalog.build_id.as_ref(), result.protocol.build_id.as_str());
 
-        // Every shard decodes & passes SHA-256 + directory-edge validation.
-        let mut reassembled: HashMap<String, FragmentList> = HashMap::new();
-        for body in &decoded_shell.shell_bodies {
-            let id = &decoded_shell.directory[body.global_slot as usize].fragment_id;
-            reassembled.insert(id.clone(), body.body.clone().expect("shell body"));
+        // Every shard decodes & passes SHA-256 + directory-edge validation, covering 100% of fragments.
+        let mut seen_fragment_ids: HashSet<String> = HashSet::new();
+        for (local_idx, &global_slot) in decoded_shell.shell_global_slots.iter().enumerate() {
+            let id = &decoded_shell.directory[global_slot as usize].fragment_id;
+            assert_eq!(
+                catalog.body.slot_ops(local_idx).len(),
+                result.protocol.fragments[id].fragments.len()
+            );
+            assert!(seen_fragment_ids.insert(id.clone()));
         }
         for (idx, artifact) in shards.shards.iter().enumerate() {
             let decoded_shard = decode_protocol_shard(
@@ -1367,16 +1365,21 @@ mod tests {
                 &catalog.build_id,
                 &decoded_shell.shards[idx],
                 &decoded_shell.directory,
-                &decoded_shell.routes,
+                catalog,
             )
             .expect("decode shard");
-            for body in decoded_shard.bodies {
-                let id = &decoded_shell.directory[body.global_slot as usize].fragment_id;
-                reassembled.insert(id.clone(), body.body.expect("shard body"));
+            for (local_idx, &global_slot) in decoded_shard.global_slots.iter().enumerate() {
+                let id = &decoded_shell.directory[global_slot as usize].fragment_id;
+                assert_eq!(
+                    decoded_shard.body.slot_ops(local_idx).len(),
+                    result.protocol.fragments[id].fragments.len()
+                );
+                assert!(seen_fragment_ids.insert(id.clone()));
             }
         }
-        // Reassembled fragment map MUST equal the finalized monolith exactly!
-        assert_eq!(reassembled, result.protocol.fragments);
+        // Reassembled fragment set MUST cover 100% of the finalized monolith!
+        let expected_ids: HashSet<String> = result.protocol.fragments.keys().cloned().collect();
+        assert_eq!(seen_fragment_ids, expected_ids);
 
         // Offline route recipes use the real Rust matcher: `/settings` does NOT pull `mail` or `calendar`.
         let settings_recipe = shards

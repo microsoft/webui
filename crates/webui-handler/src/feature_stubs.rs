@@ -7,12 +7,11 @@
 
 pub(crate) mod virtual_ssr {
     use crate::{HandlerError, ResponseWriter, Result, WebUIHandler, WebUIProcessContext};
-    use webui_protocol::{VirtualRepeatConfig, WebUIFragmentFor};
+    use webui_protocol::compact::{CompactForLoop, CompactVirtualConfig};
 
     pub(crate) struct VirtualForSpec<'protocol> {
-        pub(crate) for_loop: &'protocol WebUIFragmentFor,
-        pub(crate) config: &'protocol VirtualRepeatConfig,
-        pub(crate) target: Option<usize>,
+        pub(crate) for_loop: CompactForLoop,
+        pub(crate) config: &'protocol CompactVirtualConfig,
     }
 
     #[derive(Clone, Debug)]
@@ -74,7 +73,7 @@ pub(crate) mod virtual_ssr {
             spec: VirtualForSpec<'protocol>,
             _context: &mut WebUIProcessContext<'protocol, 'state, '_>,
         ) -> Result<()> {
-            let _ = (&spec.for_loop, &spec.config, spec.target);
+            let _ = (spec.for_loop, spec.config);
             Err(HandlerError::Rendering(
                 "virtual-ssr feature is disabled in this handler-core build".to_string(),
             ))
@@ -84,7 +83,7 @@ pub(crate) mod virtual_ssr {
 
 pub mod mpa {
     use crate::{HandlerError, ResponseWriter, Result};
-    use webui_protocol::WebUIProtocol;
+    use webui_protocol::{CompactProtocol, FragId};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub enum SpeculationAction {
@@ -117,16 +116,30 @@ pub mod mpa {
 
     #[must_use]
     #[inline]
+    pub(crate) fn collect_mpa_route_patterns_compact(
+        _protocol: &CompactProtocol,
+        _entry_slot: FragId,
+    ) -> MpaRoutePatterns {
+        MpaRoutePatterns::default()
+    }
+
+    #[cfg(feature = "compiler-ir")]
+    #[must_use]
+    #[inline]
     pub fn collect_mpa_route_patterns(
-        _protocol: &WebUIProtocol,
+        _protocol: &webui_protocol::WebUIProtocol,
         _entry_id: &str,
     ) -> MpaRoutePatterns {
         MpaRoutePatterns::default()
     }
 
+    #[cfg(feature = "compiler-ir")]
     #[must_use]
     #[inline]
-    pub fn collect_get_route_patterns(_protocol: &WebUIProtocol, _entry_id: &str) -> Vec<String> {
+    pub fn collect_get_route_patterns(
+        _protocol: &webui_protocol::WebUIProtocol,
+        _entry_id: &str,
+    ) -> Vec<String> {
         Vec::new()
     }
 
@@ -167,10 +180,9 @@ pub mod mpa {
 }
 
 pub(crate) mod lazy {
-    use crate::{route_matcher, ResolvedRenderFragmentIndex, Result};
+    use crate::{route_matcher, Result};
     use std::collections::HashSet;
-    use std::sync::Arc;
-    use webui_protocol::WebUIProtocol;
+    use webui_protocol::CompactProtocol;
     use webui_state::StateRef;
 
     pub(crate) type LazySelection<'a> = HashSet<&'a str>;
@@ -179,7 +191,7 @@ pub(crate) mod lazy {
 
     impl LazyIndex {
         #[inline]
-        pub(crate) fn new(_protocol: &WebUIProtocol, _fragment_ids: &[Arc<str>]) -> Option<Self> {
+        pub(crate) fn new(_protocol: &CompactProtocol) -> Option<Self> {
             None
         }
 
@@ -190,9 +202,10 @@ pub(crate) mod lazy {
     }
 
     #[allow(dead_code)]
-    pub(crate) struct SelectionInput<'protocol, 'state, 'index> {
-        pub(crate) protocol: &'protocol WebUIProtocol,
-        pub(crate) render: &'index ResolvedRenderFragmentIndex<'protocol>,
+    pub(crate) struct SelectionInput<'protocol, 'state> {
+        pub(crate) protocol: &'protocol CompactProtocol,
+        #[cfg(feature = "shards")]
+        pub(crate) resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
         pub(crate) index: &'protocol LazyIndex,
         pub(crate) state: StateRef<'state>,
         pub(crate) entry: &'protocol str,
@@ -202,7 +215,7 @@ pub(crate) mod lazy {
 
     #[inline]
     pub(crate) fn select<'protocol>(
-        _input: SelectionInput<'protocol, '_, '_>,
+        _input: SelectionInput<'protocol, '_>,
     ) -> Result<LazySelection<'protocol>> {
         Ok(HashSet::new())
     }
@@ -211,25 +224,45 @@ pub(crate) mod lazy {
 pub(crate) mod hydration_reads {
     use crate::{KeyView, ResponseWriter, Result};
     use std::collections::HashSet;
-    use webui_protocol::{HydrationReadField, WebUIProtocol};
+    use webui_protocol::compact::CompactReadField;
+    use webui_protocol::CompactProtocol;
     use webui_state::StateRef;
+
+    pub(crate) trait ReadFieldView {
+        fn key<'a>(&'a self, protocol: Option<&'a CompactProtocol>) -> &'a str;
+        fn array_index(&self) -> Option<u32>;
+    }
+
+    impl ReadFieldView for CompactReadField {
+        #[inline]
+        fn key<'a>(&'a self, protocol: Option<&'a CompactProtocol>) -> &'a str {
+            protocol.map_or("", |p| p.str(self.key))
+        }
+
+        #[inline]
+        fn array_index(&self) -> Option<u32> {
+            (self.array_index != u32::MAX).then_some(self.array_index)
+        }
+    }
 
     #[inline]
     pub(crate) fn compact_string_length(_byte_len: usize) -> bool {
         false
     }
 
-    pub(crate) struct ReadSelection<'a>(std::marker::PhantomData<&'a ()>);
+    pub(crate) struct ReadSelection<'a> {
+        pub(crate) protocol: &'a CompactProtocol,
+    }
 
     pub(crate) struct EventPaths<'a> {
-        pub(crate) paths: Vec<&'a [HydrationReadField]>,
+        pub(crate) paths: Vec<&'a [CompactReadField]>,
         pub(crate) compact_lengths: bool,
     }
 
     #[derive(Clone, Debug)]
     pub(crate) struct FrozenEventRoot {
         pub(crate) key: Box<str>,
-        pub(crate) paths: Box<[Box<[HydrationReadField]>]>,
+        pub(crate) paths: Box<[Box<[CompactReadField]>]>,
         pub(crate) compact_lengths: bool,
     }
 
@@ -284,7 +317,7 @@ pub(crate) mod hydration_reads {
 
     #[inline]
     pub(crate) fn select<'a, 'b>(
-        _protocol: &'a WebUIProtocol,
+        _protocol: &'a CompactProtocol,
         _tags: impl IntoIterator<Item = &'b str>,
         _whole: KeyView<'_>,
         _streaming: bool,
@@ -294,7 +327,7 @@ pub(crate) mod hydration_reads {
 
     #[inline]
     pub(crate) fn select_with_lazy<'a, 'b>(
-        _protocol: &'a WebUIProtocol,
+        _protocol: &'a CompactProtocol,
         _tags: impl IntoIterator<Item = &'b str>,
         _whole: KeyView<'_>,
         _active_lazy: Option<HashSet<&'a str>>,
@@ -304,7 +337,7 @@ pub(crate) mod hydration_reads {
 
     #[inline]
     pub(crate) fn select_checked<'a, 'b>(
-        _protocol: &'a WebUIProtocol,
+        _protocol: &'a CompactProtocol,
         _tags: impl IntoIterator<Item = &'b str>,
         _whole: KeyView<'_>,
         _streaming: bool,
@@ -315,7 +348,7 @@ pub(crate) mod hydration_reads {
 
     #[inline]
     pub(crate) fn has_narrow_roots<'a, 'b>(
-        _protocol: &'a WebUIProtocol,
+        _protocol: &'a CompactProtocol,
         _tags: impl IntoIterator<Item = &'b str>,
         _whole: KeyView<'_>,
     ) -> bool {

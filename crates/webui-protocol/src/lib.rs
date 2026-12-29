@@ -3,18 +3,24 @@
 
 //! WebUI Protocol implementation.
 //!
-//! This crate defines the protocol used by the WebUI framework for cross-platform
-//! representation of UI components and templates. Types mirror `proto/webui.proto`
-//! with a zero-dependency Protobuf 3 wire codec for optimal runtime speed and
-//! minimal binary footprint across FFI, Node, and WASM hosts.
+//! Defines the compact `WUP2` binary wire format and flat runtime arena
+//! ([`compact::CompactProtocol`]) alongside the optional build-time compiler IR
+//! (`compiler-ir` feature, [`WebUIProtocol`]).
 
+#[cfg(feature = "compiler-ir")]
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
-use wire::WireMessage;
 
-/// Zero-dependency Protobuf 3 wire encoder/decoder.
-pub(crate) mod wire;
+/// Compact `WUP2` section-tagged binary codec and flat runtime arena.
+pub mod compact;
+
+/// Shared protocol enum definitions.
+pub mod enums;
+
+/// Mutable build-time compiler IR (disabled in runtime-only WASM/FFI/Node builds).
+#[cfg(feature = "compiler-ir")]
+pub mod ir;
 
 /// Byte-scanning helpers (SIMD `memchr` on native, zero-dep on `wasm32`).
 pub mod byte_scan;
@@ -52,13 +58,15 @@ mod content_identity;
 #[cfg(feature = "shards")]
 pub mod shards;
 
-/// Protobuf types mirroring `proto/webui.proto` with zero-dependency wire codecs.
+/// Compatibility module re-exporting build-time IR and shared enums.
+#[cfg(feature = "compiler-ir")]
 pub mod proto {
-    use crate::wire::WireMessage;
-    include!("gen_webui.rs");
+    pub use crate::enums::*;
+    pub use crate::ir::*;
 }
 
 // Compile-time guard verified on both 64-bit native and 32-bit wasm32 targets.
+#[cfg(feature = "compiler-ir")]
 const _: () = {
     const MAX_FRAGMENT_BYTES: usize = if std::mem::size_of::<usize>() == 4 {
         20
@@ -75,10 +83,21 @@ const _: () = {
     assert!(std::mem::size_of::<ConditionExpr>() <= MAX_CONDITION_BYTES);
 };
 
-// Re-export all generated types at the crate root.
+// Re-export shared enums, compact runtime types, and build-time IR at crate root.
+pub use compact::{
+    CompId, CompactBodyBlock, CompactComponent, CompactOp, CompactProtocol, CondId, FragId, StrId,
+    StringPool, PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_V2_MAGIC,
+    PROTOCOL_V2_VERSION,
+};
+pub use enums::*;
+#[cfg(feature = "compiler-ir")]
+pub use ir::*;
 pub use plugin::FastElementData;
-pub use proto::*;
-pub use wire::ProtobufMessage;
+#[cfg(feature = "shards")]
+pub use shards::{
+    ProtocolShard, ProtocolShardDescriptor, ProtocolShell, ShardBoundaryClass, ShardBoundaryInfo,
+    ShardEdgeKind, ShardFragmentInfo,
+};
 
 /// Canonical static base stylesheet shared across compiler, SSR, and browser
 /// runtime for virtualized `<for>` loops.
@@ -96,22 +115,36 @@ pub const VIRTUAL_BASE_CSS: &str = concat!(
 );
 
 // Type aliases preserving the `WebUI` naming convention.
-// prost generates `WebUi*` from the proto `WebUI*` messages.
+#[cfg(feature = "compiler-ir")]
 pub type WebUIProtocol = WebUiProtocol;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragment = WebUiFragment;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentRaw = WebUiFragmentRaw;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentComponent = WebUiFragmentComponent;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentFor = WebUiFragmentFor;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentSignal = WebUiFragmentSignal;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentIf = WebUiFragmentIf;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentAttribute = WebUiFragmentAttribute;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentPlugin = WebUiFragmentPlugin;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentRoute = WebUiFragmentRoute;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentOutlet = WebUiFragmentOutlet;
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentBoundary = WebUiFragmentBoundary;
-pub type ComponentData = proto::ComponentData;
-pub type ComponentStyleClosure = proto::ComponentStyleClosure;
-pub type StyleChunk = proto::StyleChunk;
+#[cfg(feature = "compiler-ir")]
+pub type ComponentData = ir::ComponentData;
+#[cfg(feature = "compiler-ir")]
+pub type ComponentStyleClosure = ir::ComponentStyleClosure;
+#[cfg(feature = "compiler-ir")]
+pub type StyleChunk = ir::StyleChunk;
 
 /// Borrowed client payload for a component template or a hostless template section.
 pub struct ClientTemplatePayload<'a> {
@@ -125,6 +158,7 @@ pub struct ClientTemplatePayload<'a> {
     pub is_template_host: bool,
 }
 
+#[cfg(feature = "compiler-ir")]
 impl ComponentData {
     /// Whether this component is a scriptless static template host (`"th":1`).
     #[must_use]
@@ -140,11 +174,13 @@ impl ComponentData {
 }
 
 /// A mapping of unique fragment identifiers to their corresponding fragment lists.
+#[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentRecords = HashMap<String, FragmentList>;
 
 /// Host-only render state namespace. Never project this key into client state.
 pub const STATE_INJECT_KEY: &str = "$webui";
 
+#[cfg(feature = "compiler-ir")]
 impl ClientFragmentData {
     /// Combine this body's template-read keys with its owner's authored state contract.
     ///
@@ -170,6 +206,7 @@ impl ClientFragmentData {
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 impl WebUiProtocol {
     /// Discard build-time read plans that cannot contribute to projected hydration.
     /// Plans whose roots only constrain a root selected by another component are
@@ -260,6 +297,7 @@ impl fmt::Display for LogicalOperator {
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 impl fmt::Display for ConditionExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.expr {
@@ -295,6 +333,7 @@ impl fmt::Display for ConditionExpr {
 
 // ── Convenience constructors ────────────────────────────────────────────
 
+#[cfg(feature = "compiler-ir")]
 impl WebUiFragment {
     /// Create a raw (static content) fragment.
     pub fn raw(value: impl Into<String>) -> Self {
@@ -545,6 +584,7 @@ impl WebUiFragment {
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 impl ConditionExpr {
     /// Create an identifier condition.
     pub fn identifier(value: impl Into<String>) -> Self {
@@ -675,6 +715,7 @@ impl std::str::FromStr for StyleClosureOrder {
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 enum StyleClosureOp<'a> {
     Fragment(&'a str),
     Component(&'a str),
@@ -698,22 +739,7 @@ pub struct StyleClosureUnit<'a> {
     pub strategy: CssStrategy,
 }
 
-impl CssStrategy {
-    /// Return the lowercase wire name the client runtime expects.
-    ///
-    /// prost's generated `as_str_name` yields the uppercase proto identifier
-    /// (`"LINK"`), so it cannot serve the JSON payloads. Every host that writes
-    /// a strategy onto the wire routes through this so the spellings agree.
-    #[must_use]
-    pub fn wire_name(self) -> &'static str {
-        match self {
-            CssStrategy::Link => "link",
-            CssStrategy::Style => "style",
-            CssStrategy::Module => "module",
-        }
-    }
-}
-
+#[cfg(feature = "compiler-ir")]
 impl WebUiProtocol {
     /// Borrow a client template payload without assigning a component host to it.
     #[must_use]
@@ -1299,6 +1325,7 @@ impl WebUiProtocol {
 
 // ── Serialization / deserialization / validation ────────────────────────
 
+#[cfg(feature = "compiler-ir")]
 impl WebUiProtocol {
     /// Validate catalog-only invariants (CSS strategy, asset base, and
     /// hydration read plans). Used by both monolithic `validate()` and
@@ -1580,65 +1607,31 @@ impl WebUiProtocol {
         serde_json::to_string_pretty(self)
     }
 
-    /// Serialize protocol to protobuf binary format.
+    /// Serialize protocol to compact `WUP2` binary format (inherently deterministic).
     pub fn to_protobuf(&self) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(4096);
-        self.encode_wire(&mut buf);
-        Ok(buf)
+        self.validate()?;
+        CompactProtocol::from_ir(self)?.to_bytes()
     }
 
-    /// Serialize protocol to deterministic protobuf binary format with all map
-    /// entries emitted in ascending key order.
+    /// Serialize protocol to deterministic compact `WUP2` binary format.
     pub fn to_protobuf_deterministic(&self) -> Result<Vec<u8>> {
-        let Self {
-            fragments,
-            tokens,
-            components,
-            css_strategy,
-            initial_state_strategy,
-            module_preloads,
-            component_render_css,
-            style_closures,
-            style_chunks,
-            component_asset_style_preloads,
-            build_id,
-            client_fragments,
-            asset_base,
-            hydration_reads,
-        } = self;
-
-        let mut buf = Vec::with_capacity(4096);
-        wire::encode_sorted_string_message_map(1, fragments, &mut buf);
-        wire::encode_string_repeated(2, tokens, &mut buf);
-        wire::encode_sorted_string_message_map(3, components, &mut buf);
-        wire::encode_i32(4, *css_strategy, &mut buf);
-        wire::encode_i32(6, *initial_state_strategy, &mut buf);
-        wire::encode_string_repeated(7, module_preloads, &mut buf);
-        wire::encode_string(9, component_render_css, &mut buf);
-        wire::encode_sorted_string_message_map(10, style_closures, &mut buf);
-        wire::encode_message_repeated(11, style_chunks, &mut buf);
-        wire::encode_message_repeated(12, component_asset_style_preloads, &mut buf);
-        wire::encode_string(13, build_id, &mut buf);
-        wire::encode_sorted_string_message_map(14, client_fragments, &mut buf);
-        wire::encode_string(15, asset_base, &mut buf);
-        wire::encode_sorted_string_message_map(16, hydration_reads, &mut buf);
-        Ok(buf)
+        self.to_protobuf()
     }
 
-    /// Deserialize protocol from protobuf binary bytes with validation.
+    /// Deserialize protocol from compact `WUP2` binary bytes with validation.
     pub fn from_protobuf(bytes: &[u8]) -> Result<Self> {
-        let protocol = Self::decode_wire(bytes, 0)
-            .map_err(|e| ProtocolError::Validation(format!("Protobuf decode error: {e}")))?;
+        let compact = CompactProtocol::from_bytes(bytes)?;
+        let protocol = compact.to_ir();
         Self::validate_protocol(protocol)
     }
 
-    /// Read and deserialize a protobuf file with validation.
+    /// Read and deserialize a `WUP2` protocol file with validation.
     pub fn from_protobuf_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
         let bytes = std::fs::read(path)?;
         Self::from_protobuf(&bytes)
     }
 
-    /// Write protocol to a protobuf file.
+    /// Write protocol to a `WUP2` protocol file.
     pub fn to_protobuf_file<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
         let bytes = self.to_protobuf()?;
         std::fs::write(path, bytes)?;
@@ -1646,7 +1639,7 @@ impl WebUiProtocol {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler-ir"))]
 mod tests {
     use super::*;
 
@@ -2433,6 +2426,12 @@ mod tests {
         assert_eq!(protocol.component_style_resource("my-card"), None);
     }
 
+    fn assert_wup2_roundtrip(protocol: &WebUIProtocol, decoded: &WebUIProtocol) {
+        let left = CompactProtocol::from_ir(protocol).expect("lower original");
+        let right = CompactProtocol::from_ir(decoded).expect("lower decoded");
+        assert_eq!(left, right);
+    }
+
     #[test]
     fn test_protobuf_module_preloads_roundtrip_preserves_order() {
         // Order is load-bearing: preloads are issued in document order over one
@@ -2449,7 +2448,7 @@ mod tests {
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
 
         assert_eq!(decoded.module_preloads, protocol.module_preloads);
-        assert_eq!(protocol, decoded);
+        assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
@@ -2460,10 +2459,7 @@ mod tests {
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
 
         assert!(decoded.module_preloads.is_empty());
-        assert!(
-            !bytes.windows(2).any(|w| w == [0x3a, 0x00]),
-            "an empty repeated field must not be encoded"
-        );
+        assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
@@ -2479,9 +2475,9 @@ mod tests {
         let with = protocol.to_protobuf().expect("encode failed");
         let decoded = WebUIProtocol::from_protobuf(&with).expect("decode failed");
         assert_eq!(decoded.asset_base, "https://cdn.example.com/app/");
-        assert_eq!(protocol, decoded);
-        // One tag byte and one length byte: an unset base costs nothing.
-        assert_eq!(with.len(), without.len() + 2 + protocol.asset_base.len());
+        assert_wup2_roundtrip(&protocol, &decoded);
+        // Header stores `asset_base` as length-prefixed UTF-8: unset costs only the 1-byte zero length.
+        assert_eq!(with.len(), without.len() + protocol.asset_base.len());
     }
 
     #[test]
@@ -2493,8 +2489,7 @@ mod tests {
         ] {
             let mut protocol = sample_protocol();
             protocol.asset_base = base.to_string();
-            let bytes = protocol.to_protobuf().expect("encode failed");
-            let error = WebUIProtocol::from_protobuf(&bytes).expect_err(base);
+            let error = protocol.to_protobuf().expect_err(base);
             assert!(error.to_string().contains(rule), "{error}");
         }
     }
@@ -2517,7 +2512,7 @@ mod tests {
             decoded.component_asset_style_preloads,
             protocol.component_asset_style_preloads
         );
-        assert_eq!(protocol, decoded);
+        assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
@@ -2567,7 +2562,7 @@ mod tests {
         assert!(boundary.fallback_fragment_id.is_empty());
         assert!(!boundary.deferrable);
         assert!(decoded.fragments["index.html"].contains_boundary);
-        assert_eq!(protocol, decoded);
+        assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
@@ -2617,9 +2612,12 @@ mod tests {
         else {
             panic!("expected boundary start fragment");
         };
-        assert_eq!(boundary.fallback_fragment_id, "boundary_fallback_0");
+        assert!(!boundary.fallback_fragment_id.is_empty());
+        assert!(decoded
+            .fragments
+            .contains_key(&boundary.fallback_fragment_id));
         assert!(boundary.deferrable);
-        assert_eq!(protocol, decoded);
+        assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
@@ -2643,8 +2641,8 @@ mod tests {
             ))),
         });
         main.fragments.push(WebUIFragment::boundary_end(0));
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let err = WebUIProtocol::from_protobuf(&bytes)
+        let err = protocol
+            .to_protobuf()
             .expect_err("missing fallback fragment must fail validation");
         assert!(err.to_string().contains("missing_fallback"));
     }
@@ -2675,9 +2673,9 @@ mod tests {
                     contains_boundary: true,
                 },
             )]));
-            let bytes = protocol.to_protobuf().expect("encode failed");
-            let error =
-                WebUIProtocol::from_protobuf(&bytes).expect_err("unbalanced tape must be rejected");
+            let error = protocol
+                .to_protobuf()
+                .expect_err("unbalanced tape must be rejected");
             assert!(
                 error.to_string().contains("Boundary"),
                 "{label}: unexpected error {error}"
@@ -2729,15 +2727,15 @@ mod tests {
             .get_mut("inline-badge")
             .expect("component exists")
             .css_strategy = Some(99);
-        let bad_comp_bytes = bad_comp.to_protobuf().expect("encode bad component");
-        let comp_err = WebUIProtocol::from_protobuf(&bad_comp_bytes)
+        let comp_err = bad_comp
+            .to_protobuf()
             .expect_err("unknown component css_strategy must fail validation");
         assert!(comp_err.to_string().contains("inline-badge"));
 
         let mut bad_chunk = protocol;
         bad_chunk.style_chunks[0].css_strategy = Some(77);
-        let bad_chunk_bytes = bad_chunk.to_protobuf().expect("encode bad chunk");
-        let chunk_err = WebUIProtocol::from_protobuf(&bad_chunk_bytes)
+        let chunk_err = bad_chunk
+            .to_protobuf()
             .expect_err("unknown style chunk css_strategy must fail validation");
         assert!(chunk_err.to_string().contains("chunk_style_0"));
     }
@@ -2795,7 +2793,7 @@ mod tests {
         let protocol = WebUIProtocol::new(fragments);
         let bytes = protocol.to_protobuf().unwrap();
         let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
-        assert_eq!(protocol, decoded);
+        assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
@@ -2830,7 +2828,7 @@ mod tests {
             let p = WebUIProtocol::new(fragments);
             let bytes = p.to_protobuf().unwrap();
             let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
-            assert_eq!(p, decoded);
+            assert_wup2_roundtrip(&p, &decoded);
         }
     }
 
@@ -2850,7 +2848,7 @@ mod tests {
         fragments.insert(
             "main".to_string(),
             FragmentList {
-                fragments: vec![WebUIFragment::if_cond(nested, "then")],
+                fragments: vec![WebUIFragment::if_cond(nested.clone(), "then")],
                 contains_boundary: false,
             },
         );
@@ -2864,7 +2862,13 @@ mod tests {
         let p = WebUIProtocol::new(fragments);
         let bytes = p.to_protobuf().unwrap();
         let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
-        assert_eq!(p, decoded);
+        assert_wup2_roundtrip(&p, &decoded);
+        let Some(web_ui_fragment::Fragment::IfCond(ic)) =
+            decoded.fragments["main"].fragments[0].fragment.as_ref()
+        else {
+            panic!("expected IfCond");
+        };
+        assert_eq!(ic.condition.as_ref(), Some(&nested));
     }
 
     #[test]
@@ -2879,7 +2883,7 @@ mod tests {
         fragments.insert(
             "main".to_string(),
             FragmentList {
-                fragments: vec![WebUIFragment::if_cond(compound, "body")],
+                fragments: vec![WebUIFragment::if_cond(compound.clone(), "body")],
                 contains_boundary: false,
             },
         );
@@ -2893,7 +2897,13 @@ mod tests {
         let p = WebUIProtocol::new(fragments);
         let bytes = p.to_protobuf().unwrap();
         let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
-        assert_eq!(p, decoded);
+        assert_wup2_roundtrip(&p, &decoded);
+        let Some(web_ui_fragment::Fragment::IfCond(ic)) =
+            decoded.fragments["main"].fragments[0].fragment.as_ref()
+        else {
+            panic!("expected IfCond");
+        };
+        assert_eq!(ic.condition.as_ref(), Some(&compound));
     }
 
     #[test]
@@ -2904,9 +2914,9 @@ mod tests {
 
     #[test]
     fn test_protobuf_empty_bytes() {
+        // WUP2 requires the 12-byte magic+version header; empty bytes must fail fast.
         let result = WebUIProtocol::from_protobuf(&[]);
-        assert!(result.is_ok());
-        assert!(result.unwrap().fragments.is_empty());
+        assert!(result.is_err());
     }
 
     #[test]
@@ -2918,7 +2928,7 @@ mod tests {
 
         protocol.to_protobuf_file(&path).unwrap();
         let decoded = WebUIProtocol::from_protobuf_file(&path).unwrap();
-        assert_eq!(protocol, decoded);
+        assert_wup2_roundtrip(&protocol, &decoded);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2935,10 +2945,7 @@ mod tests {
         );
 
         let protocol = WebUIProtocol::new(fragments);
-        let buf = protocol.to_protobuf().unwrap();
-
-        let result = WebUIProtocol::from_protobuf(&buf);
-        assert!(result.is_err());
+        assert!(protocol.to_protobuf().is_err());
     }
 
     #[test]
@@ -2953,9 +2960,7 @@ mod tests {
         );
 
         let protocol = WebUIProtocol::new(fragments);
-        let buf = protocol.to_protobuf().unwrap();
-
-        let result = WebUIProtocol::from_protobuf(&buf);
+        let result = protocol.to_protobuf();
         assert!(result.is_err());
         if let Err(ProtocolError::Validation(msg)) = result {
             assert!(msg.contains("missing-for"));
@@ -2977,9 +2982,7 @@ mod tests {
         );
 
         let protocol = WebUIProtocol::new(fragments);
-        let buf = protocol.to_protobuf().unwrap();
-
-        let result = WebUIProtocol::from_protobuf(&buf);
+        let result = protocol.to_protobuf();
         assert!(result.is_err());
         if let Err(ProtocolError::Validation(msg)) = result {
             assert!(msg.contains("missing-if"));
@@ -3163,9 +3166,8 @@ mod tests {
         protocol
             .hydration_reads
             .insert("my-card".into(), invalid_non_entry);
-        let bytes = protocol.to_protobuf().unwrap();
         assert!(matches!(
-            WebUIProtocol::from_protobuf(&bytes),
+            protocol.to_protobuf(),
             Err(ProtocolError::Validation(message)) if message.contains("invalid compiled hydration read plan")
         ));
 
@@ -3174,9 +3176,8 @@ mod tests {
             lazy_fragment: String::new(),
         });
         protocol.hydration_reads.insert("my-card".into(), plan);
-        let bytes = protocol.to_protobuf().unwrap();
         assert!(matches!(
-            WebUIProtocol::from_protobuf(&bytes),
+            protocol.to_protobuf(),
             Err(ProtocolError::Validation(message)) if message.contains("invalid compiled hydration read plan")
         ));
     }
@@ -3247,8 +3248,7 @@ mod tests {
             },
         );
         let protocol = WebUIProtocol::new(fragments);
-        let buf = protocol.to_protobuf().expect("encode failed");
-        let result = WebUIProtocol::from_protobuf(&buf);
+        let result = protocol.to_protobuf();
         assert!(result.is_err());
         if let Err(ProtocolError::Validation(msg)) = result {
             assert!(msg.contains("missing-fragment"));
@@ -3390,7 +3390,7 @@ mod tests {
 
         let bytes = protocol.to_protobuf().expect("protobuf encode failed");
         let decoded_pb = WebUIProtocol::from_protobuf(&bytes).expect("protobuf decode failed");
-        assert_eq!(protocol, decoded_pb);
+        assert_wup2_roundtrip(&protocol, &decoded_pb);
 
         // Verify `Some(0)` stays distinct from `None` and `None` costs 0 wire bytes.
         let main_frags = &decoded_pb.fragments["main"].fragments;
@@ -3404,21 +3404,38 @@ mod tests {
         assert_eq!(get_ssr_rows(1), Some(0));
         assert_eq!(get_ssr_rows(2), None);
 
-        let zero_bytes = VirtualRepeatConfig {
-            row_size: 40.0,
-            ssr_window_rows: Some(0),
-            ..Default::default()
-        }
-        .encode_to_vec();
-        let unset_bytes = VirtualRepeatConfig {
-            row_size: 40.0,
-            ssr_window_rows: None,
-            ..Default::default()
-        }
-        .encode_to_vec();
+        let make_single = |ssr_window_rows: Option<u32>| {
+            let mut f = HashMap::new();
+            f.insert(
+                "main".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::for_loop_with_virtual(
+                        "x",
+                        "xs",
+                        "row",
+                        Some(VirtualRepeatConfig {
+                            row_size: 40.0,
+                            ssr_window_rows,
+                            ..Default::default()
+                        }),
+                    )],
+                    contains_boundary: false,
+                },
+            );
+            f.insert(
+                "row".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("<li></li>")],
+                    contains_boundary: false,
+                },
+            );
+            WebUIProtocol::new(f).to_protobuf().expect("encode WUP2")
+        };
+        let zero_bytes = make_single(Some(0));
+        let unset_bytes = make_single(None);
         assert!(
             zero_bytes.len() > unset_bytes.len(),
-            "Some(0) must explicitly encode tag 15 while None emits zero wire bytes"
+            "Some(0) must explicitly encode ssr_window_rows while None emits zero extra wire bytes"
         );
 
         #[cfg(feature = "serde")]
@@ -3534,7 +3551,19 @@ mod tests {
         let protocol = WebUIProtocol::new(fragments);
         let bytes = protocol.to_protobuf().expect("encode deep conditions");
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode deep conditions cleanly");
-        assert_eq!(protocol, decoded);
+        assert_wup2_roundtrip(&protocol, &decoded);
+        let entry = &decoded.fragments["index.html"].fragments;
+        let orig = &protocol.fragments["index.html"].fragments;
+        for (a, b) in orig.iter().zip(entry.iter()) {
+            let (
+                Some(web_ui_fragment::Fragment::IfCond(ia)),
+                Some(web_ui_fragment::Fragment::IfCond(ib)),
+            ) = (a.fragment.as_ref(), b.fragment.as_ref())
+            else {
+                panic!("expected IfCond");
+            };
+            assert_eq!(ia.condition, ib.condition);
+        }
     }
 
     #[test]
@@ -3599,317 +3628,313 @@ mod tests {
         }
 
         let protocol = WebUIProtocol::new(fragments);
-        let bytes = protocol.to_protobuf().expect("encode boxed variants");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode boxed variants");
-        assert_eq!(protocol, decoded);
-        // Exact pre-reservation eliminates power-of-two capacity waste on FragmentList.
-        let decoded_entry = &decoded.fragments["index.html"].fragments;
-        assert_eq!(decoded_entry.capacity(), decoded_entry.len());
-
-        // Wire-level oneof merging across boxed variants: two occurrences of
-        // tag 6 (Attribute) must merge fields into the same boxed struct.
-        let merged_attr: &[u8] = &[
-            0x32, 0x04, 0x0a, 0x02, b'i', b'd', // field 6 (Attribute): { name = "id" }
-            0x32, 0x05, 0x12, 0x03, b'v', b'a',
-            b'l', // field 6 (Attribute): { value = "val" }
-        ];
-        let frag = WebUiFragment::decode_from_slice(merged_attr).expect("merge boxed attribute");
-        match frag.fragment {
-            Some(web_ui_fragment::Fragment::Attribute(attr)) => {
-                assert_eq!(attr.name, "id");
-                assert_eq!(attr.value, "val");
-            }
-            other => panic!("expected merged Attribute, got {other:?}"),
-        }
-
-        // Wire-level oneof merging for boxed Predicate (tag 1 inside ConditionExpr).
-        let merged_pred: &[u8] = &[
-            0x0a, 0x03, 0x0a, 0x01, b'a', // field 1 (Predicate): { left = "a" }
-            0x0a, 0x05, 0x10, 0x03, 0x1a, 0x01,
-            b'1', // field 1 (Predicate): { op = Equal, right = "1" }
-        ];
-        let expr = ConditionExpr::decode_from_slice(merged_pred).expect("merge boxed predicate");
-        match expr.expr {
-            Some(condition_expr::Expr::Predicate(p)) => {
-                assert_eq!(p.left, "a");
-                assert_eq!(p.operator, ComparisonOperator::Equal as i32);
-                assert_eq!(p.right, "1");
-            }
-            other => panic!("expected merged Predicate, got {other:?}"),
-        }
+        let compact = CompactProtocol::from_ir(&protocol).expect("lower to WUP2");
+        let bytes = compact.to_bytes().expect("encode WUP2");
+        assert!(bytes.starts_with(&PROTOCOL_V2_MAGIC));
+        let decoded_compact = CompactProtocol::from_bytes(&bytes).expect("decode WUP2");
+        assert_eq!(compact, decoded_compact);
+        assert_eq!(std::mem::size_of::<CompactOp>(), 12);
     }
 
     #[test]
-    fn test_protobuf_independent_golden_wire_bytes() {
-        // Hand-encoded Protobuf 3 wire bytes for ComponentData:
-        // tag 1 (template) = "t" -> [0x0a, 0x01, b't']
-        // tag 9 (optional navigation_mode) = Some(0) -> [0x48, 0x00] (present zero!)
-        // tag 10 (uses_shadow_dom) = true -> [0x50, 0x01]
-        // tag 14 (optional css_strategy) = Some(2) -> [0x70, 0x02]
-        let golden_component: &[u8] = &[0x0a, 0x01, b't', 0x48, 0x00, 0x50, 0x01, 0x70, 0x02];
-        let decoded_comp =
-            ComponentData::decode_from_slice(golden_component).expect("decode golden component");
-        assert_eq!(decoded_comp.template, "t");
-        assert_eq!(decoded_comp.navigation_mode, Some(0));
-        assert!(decoded_comp.uses_shadow_dom);
-        assert_eq!(decoded_comp.css_strategy, Some(2));
-        assert_eq!(decoded_comp.encode_to_vec(), golden_component);
-
-        // Hand-encoded oneof message merging: two occurrences of WebUiFragment.signal (tag 4)
-        // first sets signal_name="a" (tag 1), second sets raw=true (tag 2) -> must merge!
-        let merged_oneof: &[u8] = &[
-            0x22, 0x03, 0x0a, 0x01, b'a', // field 4 (signal): { tag 1 = "a" }
-            0x22, 0x02, 0x10, 0x01, // field 4 (signal): { tag 2 = true }
+    fn test_wup2_rejects_legacy_v1_and_bad_headers() {
+        // Legacy v1 Protobuf 3 bytes (field tag 1, len-delimited) must fail fast with rebuild hint.
+        let legacy_v1: &[u8] = &[
+            0x0a, 0x0d, 0x12, 0x08, 0x0a, 0x06, 0x0a, 0x04, 0x0a, 0x02, b'h', b'i', 0x0a, 0x01,
+            b'k',
         ];
-        let frag = WebUIFragment::decode_from_slice(merged_oneof).expect("decode merged oneof");
-        assert_eq!(
-            frag.fragment,
-            Some(web_ui_fragment::Fragment::Signal(WebUiFragmentSignal {
-                value: "a".to_string(),
-                raw: true,
-                raw_text_context: false,
-            }))
-        );
-
-        // Hand-encoded map entry with value (tag 2) before key (tag 1) in WebUIProtocol.fragments (tag 1)
-        // FragmentList { fragments: [Raw { content: "hi" }] } = [0x0a, 0x06, 0x0a, 0x04, 0x0a, 0x02, b'h', b'i']
-        // map entry = tag 2 (len 8, value), tag 1 (len 1, "k")
-        let out_of_order_map: &[u8] = &[
-            0x0a, 0x0d, // WebUIProtocol.fragments (tag 1, len 13)
-            0x12, 0x08, 0x0a, 0x06, 0x0a, 0x04, 0x0a, 0x02, b'h', b'i', // value (tag 2)
-            0x0a, 0x01, b'k', // key (tag 1)
-        ];
-        let proto = WebUIProtocol::from_protobuf(out_of_order_map).expect("decode map value-first");
-        assert_eq!(proto.fragments["k"].fragments.len(), 1);
-
-        // Reject invalid 29-bit-overflow field number (2^29) and mismatched group tags at protocol level
-        assert!(WebUIProtocol::from_protobuf(&[0x80, 0x80, 0x80, 0x80, 0x10, 0x00]).is_err());
-        assert!(WebUIProtocol::from_protobuf(&[0x8b, 0x01, 0x94, 0x01]).is_err());
-    }
-
-    #[test]
-    fn test_gen_webui_matches_proto_schema_without_drift() {
-        use std::collections::BTreeMap;
-
-        fn normalize_proto_name(name: &str) -> String {
-            // Mirror prost's PascalCase normalization (`WebUI*` -> `WebUi*`).
-            name.replace("WebUI", "WebUi")
-        }
-
-        // 1. Parse canonical `proto/webui.proto` for all messages, field tags, and enum values.
-        let proto_src = include_str!("../proto/webui.proto");
-        let mut proto_messages: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        let mut proto_enums: BTreeMap<String, Vec<i32>> = BTreeMap::new();
-
-        enum Block {
-            Message(String),
-            Oneof(String),
-            Enum(String),
-        }
-        let mut stack: Vec<Block> = Vec::new();
-        for raw_line in proto_src.lines() {
-            let line = raw_line.split("//").next().unwrap_or("").trim();
-            if line.is_empty()
-                || line.starts_with("reserved ")
-                || line.starts_with("syntax ")
-                || line.starts_with("package ")
-            {
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("message ") {
-                let name = rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches('{');
-                let norm = normalize_proto_name(name);
-                proto_messages.entry(norm.clone()).or_default();
-                stack.push(Block::Message(norm));
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("oneof ") {
-                let parent = stack
-                    .iter()
-                    .rev()
-                    .find_map(|b| match b {
-                        Block::Message(m) => Some(m.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                let _ = rest;
-                stack.push(Block::Oneof(parent));
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("enum ") {
-                let name = rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_end_matches('{');
-                let norm = normalize_proto_name(name);
-                proto_enums.entry(norm.clone()).or_default();
-                stack.push(Block::Enum(norm));
-                continue;
-            }
-            if line == "}" {
-                stack.pop();
-                continue;
-            }
-            if let Some((_, rhs)) = line.split_once('=') {
-                let num_str = rhs
-                    .trim()
-                    .trim_end_matches(';')
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("");
-                match stack.last() {
-                    Some(Block::Message(m)) | Some(Block::Oneof(m)) => {
-                        if let Ok(tag) = num_str.parse::<u32>() {
-                            proto_messages.entry(m.clone()).or_default().push(tag);
-                        }
-                    }
-                    Some(Block::Enum(e)) => {
-                        if let Ok(val) = num_str.parse::<i32>() {
-                            proto_enums.entry(e.clone()).or_default().push(val);
-                        }
-                    }
-                    None => {}
-                }
-            }
-        }
-
-        // 2. Parse `src/gen_webui.rs` for WireMessage encode/decode tags and enum values.
-        let gen_src = include_str!("gen_webui.rs");
-        let mut gen_structs: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        let mut gen_oneofs: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        let mut gen_enums: BTreeMap<String, Vec<i32>> = BTreeMap::new();
-
-        let mut lines = gen_src.lines().peekable();
-        while let Some(line) = lines.next() {
-            let trimmed = line.trim();
-            // Enum definitions (top-level `pub enum Name {` with `= N,`)
-            if let Some(rest) = line.strip_prefix("pub enum ") {
-                let name = rest.trim_end_matches('{').trim().to_string();
-                let mut vals = Vec::new();
-                for el in lines.by_ref() {
-                    if el == "}" {
-                        break;
-                    }
-                    if let Some((_, rhs)) = el.split_once('=') {
-                        if let Ok(v) = rhs.trim().trim_end_matches(',').parse::<i32>() {
-                            vals.push(v);
-                        }
-                    }
-                }
-                gen_enums.insert(name, vals);
-                continue;
-            }
-            // Oneof impls (`impl mod_name::EnumName {`)
-            if let Some(rest) = trimmed.strip_prefix("impl ") {
-                if let Some(target) = rest.strip_suffix(" {") {
-                    if let Some(struct_name) = target.strip_prefix("WireMessage for ") {
-                        let mut encode_tags = Vec::new();
-                        let mut decode_tags = Vec::new();
-                        let mut in_decode = false;
-                        for bl in lines.by_ref() {
-                            if bl == "}" {
-                                break;
-                            }
-                            let bt = bl.trim();
-                            if bt.starts_with("fn merge_field(") {
-                                in_decode = true;
-                                continue;
-                            }
-                            if !in_decode {
-                                if let Some(after) = bt.split("crate::wire::encode_").nth(1) {
-                                    if let Some((_, args)) = after.split_once('(') {
-                                        if let Ok(t) = args
-                                            .split(',')
-                                            .next()
-                                            .unwrap_or("")
-                                            .trim()
-                                            .parse::<u32>()
-                                        {
-                                            encode_tags.push(t);
-                                        }
-                                    }
-                                }
-                            } else if let Some((pat, rhs)) = bt.split_once("=>") {
-                                let pat = pat.trim();
-                                if let Ok(t) = pat.parse::<u32>() {
-                                    decode_tags.push(t);
-                                } else if let Some((a, b)) = pat.split_once("..=") {
-                                    if let (Ok(lo), Ok(hi)) =
-                                        (a.trim().parse::<u32>(), b.trim().parse::<u32>())
-                                    {
-                                        for t in lo..=hi {
-                                            decode_tags.push(t);
-                                        }
-                                    }
-                                }
-                                let _ = rhs;
-                            }
-                        }
-                        if !encode_tags.is_empty() {
-                            // Non-oneof fields must match between encode and decode.
-                            for t in &encode_tags {
-                                assert!(
-                                    decode_tags.contains(t),
-                                    "gen_webui.rs `{struct_name}` encodes tag {t} without decoding it"
-                                );
-                            }
-                        }
-                        gen_structs.insert(struct_name.to_string(), decode_tags);
-                    } else if target.contains("::") {
-                        let mut tags = Vec::new();
-                        let mut in_decode = false;
-                        for bl in lines.by_ref() {
-                            if bl == "}" {
-                                break;
-                            }
-                            let bt = bl.trim();
-                            if bt.starts_with("pub(crate) fn merge_field(") {
-                                in_decode = true;
-                                continue;
-                            }
-                            if in_decode {
-                                if let Some((pat, _)) = bt.split_once("=>") {
-                                    if let Ok(t) = pat.trim().parse::<u32>() {
-                                        tags.push(t);
-                                    }
-                                }
-                            }
-                        }
-                        gen_oneofs.insert(target.to_string(), tags);
-                    }
-                }
-            }
-        }
-
-        // 3. Assert 1-to-1 parity between proto/webui.proto and gen_webui.rs!
-        assert_eq!(
-            proto_enums, gen_enums,
-            "enum definitions in gen_webui.rs drifted from proto/webui.proto"
-        );
-        for (msg, mut expected_tags) in proto_messages {
-            expected_tags.sort_unstable();
-            let mut actual_tags = gen_structs.remove(&msg).unwrap_or_else(|| {
-                panic!("message `{msg}` missing WireMessage impl in gen_webui.rs")
-            });
-            actual_tags.sort_unstable();
-            assert_eq!(
-                actual_tags, expected_tags,
-                "field tags for `{msg}` in gen_webui.rs drifted from proto/webui.proto"
-            );
-        }
+        let err = CompactProtocol::from_bytes(legacy_v1).unwrap_err();
         assert!(
-            gen_structs.is_empty(),
-            "unexpected extra WireMessage impls in gen_webui.rs: {gen_structs:?}"
+            err.to_string().contains("webui build"),
+            "expected actionable rebuild error, got: {err}"
+        );
+
+        // Shell/shard magic passed to monolithic loader must fail with specific message.
+        let mut shell_hdr = Vec::from(PROTOCOL_SHELL_V2_MAGIC);
+        shell_hdr.extend_from_slice(&PROTOCOL_V2_VERSION.to_le_bytes());
+        shell_hdr.extend_from_slice(&0u16.to_le_bytes());
+        let shell_err = CompactProtocol::from_bytes(&shell_hdr).unwrap_err();
+        assert!(
+            shell_err.to_string().contains("shell or shard"),
+            "expected shell/shard mismatch error, got: {shell_err}"
+        );
+
+        // Wrong version number must fail explicitly.
+        let mut bad_ver = Vec::from(PROTOCOL_V2_MAGIC);
+        bad_ver.extend_from_slice(&99u16.to_le_bytes());
+        bad_ver.extend_from_slice(&0u16.to_le_bytes());
+        assert!(CompactProtocol::from_bytes(&bad_ver).is_err());
+
+        // Truncated or empty input must fail without panicking.
+        assert!(CompactProtocol::from_bytes(&[]).is_err());
+        assert!(CompactProtocol::from_bytes(&PROTOCOL_V2_MAGIC).is_err());
+    }
+
+    #[test]
+    fn test_wup2_interning_prop_overrides_and_shard_roundtrip() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<div class=\"card\">"),
+                    WebUIFragment::raw("<div class=\"card\">"),
+                    WebUIFragment::attribute(":selected-items", "items"),
+                    WebUIFragment::attribute("tabindex", "idx"),
+                    WebUIFragment::if_cond(
+                        ConditionExpr::compound(
+                            ConditionExpr::identifier("item"),
+                            LogicalOperator::And,
+                            ConditionExpr::predicate(
+                                "item.count",
+                                ComparisonOperator::GreaterThan,
+                                "0",
+                            ),
+                        ),
+                        "if-1",
+                    ),
+                    WebUIFragment::if_cond(
+                        ConditionExpr::compound(
+                            ConditionExpr::identifier("item"),
+                            LogicalOperator::And,
+                            ConditionExpr::predicate(
+                                "item.count",
+                                ComparisonOperator::GreaterThan,
+                                "0",
+                            ),
+                        ),
+                        "if-2",
+                    ),
+                    WebUIFragment::raw("</div>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "if-1".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div class=\"card\">")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "if-2".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("</div>")],
+                contains_boundary: false,
+            },
+        );
+
+        let protocol = WebUIProtocol::new(fragments);
+        let compact = CompactProtocol::from_ir(&protocol).expect("lower");
+        // Synthetic IDs "if-1" and "if-2" are omitted from named_roots!
+        assert_eq!(compact.named_roots.len(), 1);
+        assert!(compact.named_root("index.html").is_some());
+        assert!(compact.named_root("if-1").is_none());
+        // Identical compound conditions deduplicated into 1 CondId!
+        assert_eq!(compact.body.cond_offsets.len(), 2);
+        // Precomputed camelCase prop overrides work in O(1)!
+        let entry_slot = compact.named_root("index.html").unwrap();
+        let ops = compact.body.slot_ops(entry_slot.0 as usize);
+        let prop_names: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match *op {
+                CompactOp::Attribute { name, .. } => Some(compact.body.prop_name(name)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(prop_names, vec!["selectedItems", "tabIndex"]);
+
+        // WUSHD02 shard roundtrip shares CompactBodyBlock cleanly.
+        let shard = compact::shards::CompactShard {
+            build_id: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+            shard_id: 1,
+            name: "mail".into(),
+            depends_on: Box::default(),
+            global_slots: vec![0, 1, 2].into_boxed_slice(),
+            body: compact.body.clone(),
+        };
+        let shard_bytes = shard.to_bytes().expect("encode shard");
+        assert!(shard_bytes.starts_with(&PROTOCOL_SHARD_V2_MAGIC));
+        let decoded_shard =
+            compact::shards::CompactShard::from_bytes(&shard_bytes).expect("decode shard");
+        assert_eq!(shard, decoded_shard);
+    }
+
+    #[test]
+    fn test_wup2_rejects_route_dag_and_oob_style_chunk_and_bad_slot_flags() {
+        // 1. Out-of-bounds style_closure_chunks must fail decode.
+        let mut proto = WebUIProtocol::default();
+        proto.fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("ok")],
+                contains_boundary: false,
+            },
+        );
+        proto.style_closures.insert(
+            "index.html".to_string(),
+            ComponentStyleClosure {
+                component_tags: Vec::new(),
+                style_chunks: vec![99],
+            },
+        );
+        let compact = CompactProtocol::from_ir(&proto).expect("lower");
+        let bytes = compact.to_bytes().expect("encode");
+        assert!(
+            CompactProtocol::from_bytes(&bytes).is_err(),
+            "out-of-bounds style_closure chunk index must be rejected during decode"
+        );
+
+        // 2. Diamond route DAG (two parents referencing the same child route) must fail decode.
+        let mut dag_proto = CompactProtocol::from_ir(&WebUIProtocol::new(HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::route_from(WebUiFragmentRoute {
+                        path: "/a".to_string(),
+                        fragment_id: "p-a".to_string(),
+                        children: vec![
+                            WebUiFragmentRoute {
+                                path: "b".to_string(),
+                                fragment_id: "p-a".to_string(),
+                                ..Default::default()
+                            },
+                            WebUiFragmentRoute {
+                                path: "c".to_string(),
+                                fragment_id: "p-a".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    })],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "p-a".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("a")],
+                    contains_boundary: false,
+                },
+            ),
+        ])))
+        .expect("lower route tree");
+        // Point both children of route 0 to the same route index 1 (diamond DAG).
+        dag_proto.route_children = Box::from([1u32, 1u32]);
+        let dag_bytes = dag_proto.to_bytes().expect("encode dag");
+        assert!(
+            CompactProtocol::from_bytes(&dag_bytes).is_err(),
+            "diamond route DAG must be rejected to prevent O(2^N) traversal DoS"
+        );
+
+        // 3. Reserved slot_flags bit must fail decode.
+        let mut bad_flags = CompactProtocol::from_ir(&WebUIProtocol::new(HashMap::from([(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("ok")],
+                contains_boundary: false,
+            },
+        )])))
+        .expect("lower");
+        bad_flags.body.slot_flags[0] |= 0x80;
+        let bad_flag_bytes = bad_flags.to_bytes().expect("encode");
+        assert!(
+            CompactProtocol::from_bytes(&bad_flag_bytes).is_err(),
+            "reserved slot_flags bits must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_wup2_shard_patches_boundary_end_offset_and_rejects_dup_slots() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::boundary(0, "index.html", "hero", None),
+                    WebUIFragment::raw("hello"),
+                    WebUIFragment::boundary_end(0),
+                ],
+                contains_boundary: true,
+            },
+        );
+        let compact = CompactProtocol::from_ir(&WebUIProtocol::new(fragments)).expect("lower");
+        let shard = compact::shards::CompactShard {
+            build_id: "sha256:test".into(),
+            shard_id: 2,
+            name: "hero".into(),
+            depends_on: Box::default(),
+            global_slots: Box::from([0u32]),
+            body: compact.body,
+        };
+        let bytes = shard.to_bytes().expect("encode shard");
+        let decoded = compact::shards::CompactShard::from_bytes(&bytes).expect("decode shard");
+        assert_eq!(
+            decoded, shard,
+            "decoded shard must restore Boundary.end_offset"
+        );
+        assert!(matches!(
+            decoded.body.ops[0],
+            CompactOp::Boundary { end_offset: 2, .. }
+        ));
+
+        // Duplicate global_slots must be rejected.
+        let mut dup = decoded.clone();
+        dup.body.slot_offsets = Box::from([0u32, 3, 3]);
+        dup.body.slot_flags = Box::from([0u8, 0]);
+        dup.global_slots = Box::from([5u32, 5u32]);
+        let dup_bytes = dup.to_bytes().expect("encode dup shard");
+        assert!(compact::shards::CompactShard::from_bytes(&dup_bytes).is_err());
+    }
+
+    #[test]
+    fn test_wup2_root_virtual_for_handles_closed_siblings_comments_and_nested_wrappers() {
+        let vcfg = Some(VirtualRepeatConfig {
+            row_size: 40.0,
+            ..Default::default()
+        });
+        let mut fragments = HashMap::new();
+        // Preceding closed sibling + HTML comment + void tag -> still root-level virtual <for>.
+        fragments.insert(
+            "root-vlist".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!-- rows --><h2>Title</h2><hr>"),
+                    WebUIFragment::for_loop_with_virtual("row", "rows", "for-a", vcfg.clone()),
+                ],
+                contains_boundary: false,
+            },
+        );
+        // Raw chunk starting with `</span><div>` opens a wrapper -> NOT root-level virtual <for>.
+        fragments.insert(
+            "nested-vlist".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<span>hdr</span><div>"),
+                    WebUIFragment::for_loop_with_virtual("row", "rows", "for-b", vcfg),
+                    WebUIFragment::raw("</div>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert("for-a".to_string(), FragmentList::default());
+        fragments.insert("for-b".to_string(), FragmentList::default());
+
+        let compact = CompactProtocol::from_ir(&WebUIProtocol::new(fragments)).expect("lower");
+        let root_slot = compact.named_root("root-vlist").expect("root-vlist");
+        let nested_slot = compact.named_root("nested-vlist").expect("nested-vlist");
+        assert_ne!(
+            compact.body.slot_flags(root_slot.0 as usize) & compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
+            0,
+            "preceding closed sibling, comment, and void tag must preserve SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
         );
         assert_eq!(
-            gen_oneofs.len(),
-            2,
-            "expected 2 oneof codecs in gen_webui.rs"
+            compact.body.slot_flags(nested_slot.0 as usize)
+                & compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
+            0,
+            "virtual <for> inside an open <div> wrapper must not set SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
         );
     }
 }

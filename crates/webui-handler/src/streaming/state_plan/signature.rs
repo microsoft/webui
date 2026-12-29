@@ -6,9 +6,10 @@
 
 use std::sync::Arc;
 
-use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentRoute};
+use webui_protocol::compact::{CompactRoute, SLOT_FLAG_HAS_ROUTES};
+use webui_protocol::CompactOp;
 
-use super::{bit_is_set, route_descends_into_routes, static_child_fragment_id};
+use super::{bit_is_set, route_descends_into_routes, static_child_fragment_slot};
 use crate::route_handler::Protocol;
 use crate::route_renderer;
 use crate::streaming::session::MAX_CONTINUATION_DEPTH;
@@ -264,18 +265,12 @@ pub(super) fn match_route_signature(
         if visits > MAX_ROUTE_SIGNATURE_VISITS {
             return false;
         }
-        let Some(id) = protocol.fragment_id(slot) else {
-            continue;
-        };
-        let Some(list) = raw.fragments.get(id) else {
-            continue;
-        };
-        let has_routes = usize::try_from(slot)
-            .ok()
-            .is_some_and(|idx| protocol.render_fragments().has_routes(idx, protocol));
+        let ops = raw.body.slot_ops(slot as usize);
+        let has_routes = (raw.body.slot_flags(slot as usize) & SLOT_FLAG_HAS_ROUTES) != 0;
         let best_route = if has_routes {
             route_renderer::find_best_route_shape_with_segments(
-                &list.fragments,
+                raw,
+                ops,
                 request_segments,
                 base_segments,
                 route_index,
@@ -284,15 +279,18 @@ pub(super) fn match_route_signature(
             None
         };
 
-        for (frag_idx, fragment) in list.fragments.iter().enumerate() {
-            if let Some(Fragment::Route(route)) = fragment.fragment.as_ref() {
+        for (frag_idx, &op) in ops.iter().enumerate() {
+            if let CompactOp::Route(route_idx) = op {
+                let Some(route) = raw.routes.get(route_idx as usize) else {
+                    continue;
+                };
                 if let Some((best_idx, route_match)) = best_route {
                     if best_idx == frag_idx {
                         let next_depth = route_depth + 1;
                         if next_depth > MAX_CONTINUATION_DEPTH {
                             return false;
                         }
-                        let descends = route_descends_into_routes(protocol, route, can_reach_route);
+                        let descends = route_descends_into_routes(route, can_reach_route);
                         let child_base = if descends {
                             route_match.consumed_segments
                         } else {
@@ -310,7 +308,6 @@ pub(super) fn match_route_signature(
                         }
                         if descends {
                             push_route_targets_for_signature(
-                                protocol,
                                 route,
                                 (child_base, next_depth),
                                 can_reach_route,
@@ -322,7 +319,7 @@ pub(super) fn match_route_signature(
                                     request_segments,
                                     can_reach_route,
                                 },
-                                &route.children,
+                                raw.route_child_indices(route),
                                 (child_base, next_depth),
                                 (signature, &mut stack),
                             ) {
@@ -333,11 +330,9 @@ pub(super) fn match_route_signature(
                 }
                 continue;
             }
-            if let Some(child_id) = static_child_fragment_id(fragment) {
-                if let Some(child_slot) = protocol.fragment_slot(child_id) {
-                    if bit_is_set(can_reach_route, child_slot) {
-                        stack.push((child_slot, base_segments, route_depth));
-                    }
+            if let Some(child_slot) = static_child_fragment_slot(raw, op) {
+                if bit_is_set(can_reach_route, child_slot.0) {
+                    stack.push((child_slot.0, base_segments, route_depth));
                 }
             }
         }
@@ -347,24 +342,18 @@ pub(super) fn match_route_signature(
 }
 
 fn push_route_targets_for_signature(
-    protocol: &Protocol,
-    route: &WebUiFragmentRoute,
+    route: &CompactRoute,
     child_pos: (usize, usize),
     can_reach_route: &[u8],
     stack: &mut SignatureStack,
 ) {
     let (child_base, child_depth) = child_pos;
-    for target_id in [
-        route.content_fragment_id.as_str(),
-        route.fragment_id.as_str(),
-    ] {
-        if target_id.is_empty() {
+    for target_slot in [route.content_frag, route.target_frag] {
+        if target_slot.is_none() {
             continue;
         }
-        if let Some(target_slot) = protocol.fragment_slot(target_id) {
-            if bit_is_set(can_reach_route, target_slot) {
-                stack.push((target_slot, child_base, child_depth));
-            }
+        if bit_is_set(can_reach_route, target_slot.0) {
+            stack.push((target_slot.0, child_base, child_depth));
         }
     }
 }
@@ -375,16 +364,18 @@ struct NestedSignatureCtx<'a> {
     can_reach_route: &'a [u8],
 }
 
-fn match_nested_route_children_signature(
-    ctx: NestedSignatureCtx<'_>,
-    mut current: &[WebUiFragmentRoute],
+fn match_nested_route_children_signature<'a>(
+    ctx: NestedSignatureCtx<'a>,
+    mut current: &'a [u32],
     pos: (usize, usize),
     state: (&mut RouteSignatureBuf, &mut SignatureStack),
 ) -> bool {
+    let raw = ctx.protocol.protocol();
     let (mut base_segments, mut route_depth) = pos;
     let (signature, stack) = state;
     while !current.is_empty() {
         let Some((idx, route_match)) = route_renderer::select_best_child_route_shape_with_segments(
+            raw,
             current,
             ctx.request_segments,
             base_segments,
@@ -392,16 +383,17 @@ fn match_nested_route_children_signature(
         ) else {
             break;
         };
-        let Some(matched) = current.get(idx) else {
+        let Some(&route_idx) = current.get(idx) else {
+            break;
+        };
+        let Some(matched) = raw.routes.get(route_idx as usize) else {
             break;
         };
         route_depth += 1;
         if route_depth > MAX_CONTINUATION_DEPTH {
             return false;
         }
-        let descends = route_descends_into_routes(ctx.protocol, matched, ctx.can_reach_route);
-        // Match `process_outlet` / `step_outlet`: an absolute `/` child that
-        // consumes zero segments preserves its enclosing outlet's route base.
+        let descends = route_descends_into_routes(matched, ctx.can_reach_route);
         let next_base = if !descends {
             0
         } else if route_match.consumed_segments > 0 {
@@ -423,13 +415,12 @@ fn match_nested_route_children_signature(
             break;
         }
         push_route_targets_for_signature(
-            ctx.protocol,
             matched,
             (next_base, route_depth),
             ctx.can_reach_route,
             stack,
         );
-        current = &matched.children;
+        current = raw.route_child_indices(matched);
         base_segments = next_base;
     }
     true

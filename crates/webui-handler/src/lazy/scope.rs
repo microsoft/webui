@@ -6,8 +6,12 @@ use crate::{
     resolve_value_from_sources, BorrowedScope, BorrowedScopeValue, HandlerError, LocalValueSources,
     LoopBinding, Result, ScalarBuffer, ScopeEntry, ScopeMap, VisibleLoopScope,
 };
-use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
-use webui_protocol::{web_ui_fragment::Fragment, ConditionExpr, WebUIFragmentAttribute};
+use webui_expressions::{evaluate_bytecode_with_state_resolver, ExpressionError};
+use webui_protocol::compact::{
+    ATTR_FLAG_COMPLEX, ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_KIND_COND, ATTR_KIND_MASK,
+    ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE,
+};
+use webui_protocol::{CompactBodyBlock, CompactOp, CompactProtocol, CondId, FragId, StrId};
 use webui_state::{write_state_ref_json, OwnedValue, StateArrayRef, StateKind, StateRef};
 
 pub(super) struct Scope<'protocol, 'state> {
@@ -53,8 +57,14 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         )
     }
 
-    pub(super) fn condition(&self, condition: &ConditionExpr) -> Result<bool> {
-        match evaluate_with_state_resolver(condition, |path| self.resolve(path)) {
+    pub(super) fn condition(&self, body: &CompactBodyBlock, cond: CondId) -> Result<bool> {
+        let Some(tape) = body.cond_slice(cond) else {
+            return Err(HandlerError::Evaluation(
+                "Empty condition expression".to_owned(),
+            ));
+        };
+        match evaluate_bytecode_with_state_resolver(tape, &body.strings, |path| self.resolve(path))
+        {
             Ok(value) => Ok(value),
             Err(ExpressionError::MissingValue(_)) => Ok(false),
             Err(error) => Err(HandlerError::Evaluation(error.to_string())),
@@ -77,71 +87,141 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         }
     }
 
-    pub(super) fn attribute(
+    pub(super) fn attribute_op(
         &self,
-        attribute: &'protocol WebUIFragmentAttribute,
-        name: &'protocol str,
-        render: &crate::ResolvedRenderFragmentIndex<'protocol>,
+        source: (
+            &'protocol CompactProtocol,
+            &'protocol CompactBodyBlock,
+            CompactOp,
+        ),
+        #[cfg(feature = "shards")] resident: Option<
+            &'protocol crate::shards::store::ResidentSnapshot,
+        >,
         target: &mut Scope<'protocol, 'state>,
     ) -> Result<()> {
-        if attribute.attr_skip {
+        let (protocol, body, op) = source;
+        let (raw_name, value_id, template_slot, cond_id, flags) = match op {
+            CompactOp::Attribute {
+                name,
+                operand,
+                flags,
+            } => {
+                let (v, t, c) = match flags & ATTR_KIND_MASK {
+                    ATTR_KIND_VALUE => (StrId(operand), FragId::NONE, CondId::NONE),
+                    ATTR_KIND_TEMPLATE => (StrId::EMPTY, FragId(operand), CondId::NONE),
+                    ATTR_KIND_COND => (StrId::EMPTY, FragId::NONE, CondId(operand)),
+                    _ => (StrId::EMPTY, FragId::NONE, CondId::NONE),
+                };
+                (name, v, t, c, flags)
+            }
+            CompactOp::AttributeExt(idx) => {
+                let Some(&ext) = body.attr_ext.get(idx as usize) else {
+                    return Ok(());
+                };
+                (ext.name, ext.value, ext.template, ext.cond, ext.flags)
+            }
+            _ => return Ok(()),
+        };
+        if (flags & ATTR_FLAG_SKIP) != 0 {
             return Ok(());
         }
-        let owned = if let Some(condition) = &attribute.condition_tree {
-            Some(OwnedValue::Bool(self.condition(condition)?))
-        } else if !attribute.template.is_empty() {
-            Some(OwnedValue::from(
-                self.template_attribute(render, &attribute.template)?,
+        let raw_name_str = body.str(raw_name);
+        let complex_double_colon = cond_id.is_none()
+            && template_slot.is_none()
+            && (flags & ATTR_FLAG_RAW_VALUE) == 0
+            && (flags & ATTR_FLAG_COMPLEX) != 0
+            && !body.str(value_id).is_empty()
+            && raw_name_str.starts_with("::");
+        let prop_cow: std::borrow::Cow<'protocol, str> = if complex_double_colon {
+            std::borrow::Cow::Owned(webui_protocol::attrs::attribute_to_camel(
+                raw_name_str.trim_prefix(':').trim_prefix(':'),
             ))
-        } else if attribute.raw_value {
-            Some(OwnedValue::from(attribute.value.as_str()))
-        } else if attribute.value.is_empty() {
+        } else {
+            std::borrow::Cow::Borrowed(body.prop_name(raw_name))
+        };
+        let value_str = body.str(value_id);
+        let owned = if !cond_id.is_none() {
+            Some(OwnedValue::Bool(self.condition(body, cond_id)?))
+        } else if !template_slot.is_none() {
+            #[cfg(feature = "shards")]
+            let rendered = self.template_attribute(protocol, resident, template_slot)?;
+            #[cfg(not(feature = "shards"))]
+            let rendered = self.template_attribute(protocol, template_slot)?;
+            Some(OwnedValue::from(rendered))
+        } else if (flags & ATTR_FLAG_RAW_VALUE) != 0 {
+            Some(OwnedValue::from(value_str))
+        } else if value_str.is_empty() {
             None
         } else if let Some(value) = resolve_state_backed_value(
-            &attribute.value,
+            value_str,
             self.loops,
             self.scope.visible,
             self.locals(),
             self.state,
         ) {
-            target.owned.remove(name);
-            target
-                .borrowed
-                .insert(name, BorrowedScopeValue::Present(value));
+            match prop_cow {
+                std::borrow::Cow::Borrowed(name) => {
+                    target.owned.remove(name);
+                    target
+                        .borrowed
+                        .insert(name, BorrowedScopeValue::Present(value));
+                }
+                std::borrow::Cow::Owned(name) => {
+                    target.borrowed.remove(&name);
+                    target
+                        .owned
+                        .insert(name, ScopeEntry::Present(value.to_owned_value()));
+                }
+            }
             return Ok(());
-        } else if let Some(value) = self.resolve(&attribute.value) {
+        } else if let Some(value) = self.resolve(value_str) {
             Some(value.to_owned_value())
         } else {
-            target.owned.remove(name);
-            target.borrowed.insert(name, BorrowedScopeValue::Absent);
+            match prop_cow {
+                std::borrow::Cow::Borrowed(name) => {
+                    target.owned.remove(name);
+                    target.borrowed.insert(name, BorrowedScopeValue::Absent);
+                }
+                std::borrow::Cow::Owned(name) => {
+                    target.borrowed.remove(&name);
+                    target.owned.insert(name, ScopeEntry::Absent);
+                }
+            }
             return Ok(());
         };
         if let Some(value) = owned {
-            target.borrowed.remove(name);
+            target.borrowed.remove(prop_cow.as_ref());
             target
                 .owned
-                .insert(name.to_owned(), ScopeEntry::Present(value));
+                .insert(prop_cow.into_owned(), ScopeEntry::Present(value));
         }
         Ok(())
     }
 
     fn template_attribute(
         &self,
-        render: &crate::ResolvedRenderFragmentIndex<'protocol>,
-        id: &str,
+        protocol: &CompactProtocol,
+        #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
+        slot: FragId,
     ) -> Result<String> {
-        let slot = render
-            .index(id)
-            .ok_or_else(|| HandlerError::MissingFragment(id.to_owned()))?;
-        let list = render
-            .list(slot)
-            .ok_or_else(|| HandlerError::MissingFragment(id.to_owned()))?;
-        let mut value = String::with_capacity(crate::template_attr_capacity(list.fragments));
-        for fragment in list.fragments {
-            match fragment.fragment.as_ref() {
-                Some(Fragment::Raw(raw)) => value.push_str(&raw.value),
-                Some(Fragment::Signal(signal)) => {
-                    if let Some(resolved) = self.resolve(&signal.value) {
+        #[cfg(feature = "shards")]
+        let resolved = crate::resolve_slot_body(protocol, resident, slot)?;
+        #[cfg(not(feature = "shards"))]
+        let resolved = crate::resolve_slot_body(protocol, slot)?;
+        let Some((tpl_body, local_slot)) = resolved else {
+            #[cfg(feature = "shards")]
+            let name = crate::resolve_slot_name(protocol, resident, slot);
+            #[cfg(not(feature = "shards"))]
+            let name = crate::resolve_slot_name(protocol, slot);
+            return Err(HandlerError::MissingFragment(name.unwrap_or("").to_owned()));
+        };
+        let ops = tpl_body.slot_ops(local_slot);
+        let mut value = String::with_capacity(crate::template_attr_capacity_body(tpl_body, ops));
+        for &op in ops {
+            match op {
+                CompactOp::Raw(id) => value.push_str(tpl_body.str(id)),
+                CompactOp::Signal { value: id, .. } => {
+                    if let Some(resolved) = self.resolve(tpl_body.str(id)) {
                         match resolved.kind() {
                             StateKind::Str(text) => value.push_str(text),
                             _ => {

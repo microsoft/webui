@@ -8,8 +8,9 @@ use super::{
     invalid_state_json, partial_serialize_error, raw_json, HandlerError, PartialResponseBody,
     ReadSelection, SelectedRawState,
 };
+use crate::hydration_reads::ReadFieldView;
 use raw_json::{RawJsonError, RawJsonResult as Result};
-use webui_protocol::HydrationReadField;
+use webui_protocol::CompactProtocol;
 use webui_state::{write_json_str, write_json_u64};
 
 // Write into the final response buffer: even a whole object/string selected
@@ -40,13 +41,19 @@ pub(super) fn serialize(
         write_json_str(&mut out, &key);
         out.push(b':');
         match events
-            .map(|reads| reads.paths_for(&key))
+            .map(|reads| reads.paths_for(&key).map(|plan| (reads.protocol, plan)))
             .transpose()?
-            .flatten()
+            .and_then(|(proto, plan)| plan.map(|p| (proto, p)))
         {
-            Some(plan) if !plan.paths.is_empty() => {
-                project(raw, &plan.paths, plan.compact_lengths, &mut out)
-                    .map_err(|error| invalid_state_json(&error.to_string()))?;
+            Some((proto, plan)) if !plan.paths.is_empty() => {
+                project(
+                    Some(proto),
+                    raw,
+                    &plan.paths,
+                    plan.compact_lengths,
+                    &mut out,
+                )
+                .map_err(|error| invalid_state_json(&error.to_string()))?;
             }
             _ => out.extend_from_slice(raw.as_bytes()),
         }
@@ -115,9 +122,10 @@ enum Shape<'de> {
     Array(usize),
 }
 
-fn project(
+fn project<'plan, F: ReadFieldView>(
+    protocol: Option<&'plan CompactProtocol>,
     raw: &str,
-    paths: &[&[HydrationReadField]],
+    paths: &[&'plan [F]],
     compact: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
@@ -125,14 +133,15 @@ fn project(
     for &path in paths {
         let mut parent = 0;
         for field in path {
+            let key = field.key(protocol);
             let next = slots.len();
             // Even a Unicode-escaped key takes at most six bytes per original
             // UTF-8 byte. Don't decode an arbitrarily large discarded key.
             slots[parent].max_encoded_key = slots[parent]
                 .max_encoded_key
-                .max(field.key.len().saturating_mul(6).saturating_add(2));
-            let child = slots[parent].field_or_insert(&field.key, next);
-            if let Some(i) = field.array_index {
+                .max(key.len().saturating_mul(6).saturating_add(2));
+            let child = slots[parent].field_or_insert(key, next);
+            if let Some(i) = field.array_index() {
                 slots[parent].insert_index(i as usize, child);
             }
             if child == next {
@@ -326,23 +335,24 @@ fn emit(slots: &[Slot<'_, '_>], out: &mut Vec<u8>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hydration_reads::OwnedReadField;
 
     #[test]
     fn raw_length_compacts_decoded_bytes_only_for_a_sole_terminal_read() -> Result<()> {
-        let length = HydrationReadField {
+        let length = OwnedReadField {
             key: "length".into(),
             array_index: None,
         };
-        let other = HydrationReadField {
+        let other = OwnedReadField {
             key: "other".into(),
             array_index: None,
         };
         let length_path = std::slice::from_ref(&length);
         let other_path = std::slice::from_ref(&other);
-        let render = |text: &str, paths: &[&[HydrationReadField]], compact| -> Result<Vec<u8>> {
+        let render = |text: &str, paths: &[&[OwnedReadField]], compact| -> Result<Vec<u8>> {
             raw_json::validate_json(text)?;
             let mut out = Vec::new();
-            project(text, paths, compact, &mut out)?;
+            project(None, text, paths, compact, &mut out)?;
             Ok(out)
         };
         let long = format!(r#""{}""#, r#"\ud83d\ude42"#.repeat(1024));

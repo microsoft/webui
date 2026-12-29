@@ -7,18 +7,7 @@
 pub mod planner;
 pub(crate) mod store;
 
-use std::collections::HashMap;
 use std::fmt;
-
-use webui_protocol::shards::{
-    SHARD_FLAG_CONTAINS_BOUNDARY, SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_HAS_LAZY,
-    SHARD_FLAG_HAS_OUTLET, SHARD_FLAG_REACHES_ROUTE, SHARD_FLAG_ROOT_VIRTUAL_REPEAT,
-};
-use webui_protocol::{
-    web_ui_fragment::Fragment, CssStrategy, ShardBoundaryClass, ShardBoundaryInfo, WebUIProtocol,
-};
-
-use crate::route_handler::{analyze_boundary_body, BoundaryHydrationClass};
 
 pub use planner::{
     plan_route_shards, FragmentLocation, GraphRecord, RouteShardPlan, ShardDirectory, ShardPlanMode,
@@ -71,7 +60,8 @@ impl fmt::Display for MissingShardError {
 impl std::error::Error for MissingShardError {}
 
 /// Precomputed global protocol facts derived from a finalized monolithic
-/// [`WebUIProtocol`] before partitioning into shell + shards.
+/// [`webui_protocol::WebUIProtocol`] before partitioning into shell + shards.
+#[cfg(feature = "compiler-ir")]
 #[derive(Debug, Clone)]
 pub struct GlobalShellFacts {
     /// Sorted global fragment IDs (index == dense global slot).
@@ -79,7 +69,7 @@ pub struct GlobalShellFacts {
     /// Per-slot bitmask using `webui_protocol::shards::SHARD_FLAG_*`.
     pub slot_flags: Vec<u32>,
     /// Precomputed global streaming boundary summaries sorted by `declaration_id`.
-    pub boundaries: Vec<ShardBoundaryInfo>,
+    pub boundaries: Vec<webui_protocol::ShardBoundaryInfo>,
     /// True when any fragment list contains a virtualized `<for>`.
     pub has_virtual_repeats: bool,
     /// True when any fragment list has a misplaced streaming root opening.
@@ -87,9 +77,24 @@ pub struct GlobalShellFacts {
 }
 
 /// Derive all immutable global handler facts from a finalized monolithic
-/// [`WebUIProtocol`] using the exact same algorithms as runtime indexing.
+/// [`webui_protocol::WebUIProtocol`] using the exact same algorithms as runtime indexing.
+#[cfg(feature = "compiler-ir")]
 #[must_use]
-pub fn extract_global_shell_facts(protocol: &WebUIProtocol) -> GlobalShellFacts {
+pub fn extract_global_shell_facts(protocol: &webui_protocol::WebUIProtocol) -> GlobalShellFacts {
+    use std::collections::HashMap;
+    use webui_protocol::compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR;
+    use webui_protocol::shards::{
+        SHARD_FLAG_CONTAINS_BOUNDARY, SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_HAS_LAZY,
+        SHARD_FLAG_HAS_OUTLET, SHARD_FLAG_REACHES_ROUTE, SHARD_FLAG_ROOT_VIRTUAL_REPEAT,
+    };
+    use webui_protocol::{
+        web_ui_fragment::Fragment, CompactOp, CompactProtocol, ShardBoundaryClass,
+        ShardBoundaryInfo,
+    };
+
+    use crate::route_handler::{analyze_boundary_body, BoundaryHydrationClass};
+
+    let compact = CompactProtocol::from_ir(protocol).unwrap_or_default();
     let mut sorted_ids: Vec<String> = protocol.fragments.keys().cloned().collect();
     crate::small_sort::sort(&mut sorted_ids);
 
@@ -114,8 +119,14 @@ pub fn extract_global_shell_facts(protocol: &WebUIProtocol) -> GlobalShellFacts 
         if list.contains_boundary {
             slot_flags[slot] |= SHARD_FLAG_CONTAINS_BOUNDARY;
         }
+        let compact_slot = compact.named_root(id.as_str());
+        if let Some(cs) = compact_slot {
+            if (compact.body.slot_flags[cs.0 as usize] & SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR) != 0 {
+                slot_flags[slot] |= SHARD_FLAG_ROOT_VIRTUAL_REPEAT;
+            }
+        }
         let frags = &list.fragments;
-        for (idx, fragment) in frags.iter().enumerate() {
+        for fragment in frags {
             match fragment.fragment.as_ref() {
                 Some(Fragment::Component(comp)) => {
                     push_rev(&slot_by_id, &comp.fragment_id, slot, &mut reverse_lazy);
@@ -154,20 +165,15 @@ pub fn extract_global_shell_facts(protocol: &WebUIProtocol) -> GlobalShellFacts 
                             &mut reverse_route,
                         );
                     }
-                    let end_idx = frags[idx + 1..]
-                        .iter()
-                        .position(|f| {
-                            matches!(
-                                f.fragment.as_ref(),
-                                Some(Fragment::BoundaryEnd(bid)) if *bid == boundary.declaration_id
-                            )
-                        })
-                        .map_or(frags.len(), |off| idx + 1 + off);
-                    let (may_emit_link, class) = analyze_boundary_body(
-                        protocol,
+                    let (may_emit_link, class) = find_compact_boundary_body(
+                        &compact,
+                        boundary.declaration_id,
                         uses_link_strategy,
-                        &frags[idx + 1..end_idx],
-                    );
+                    )
+                    .unwrap_or_else(|| {
+                        let empty: &[CompactOp] = &[];
+                        analyze_boundary_body(&compact, uses_link_strategy, empty)
+                    });
                     let owner_slot = slot_by_id
                         .get(boundary.owner_fragment_id.as_str())
                         .copied()
@@ -203,17 +209,9 @@ pub fn extract_global_shell_facts(protocol: &WebUIProtocol) -> GlobalShellFacts 
     );
     propagate_flag_bits(&mut slot_flags, &reverse_route, SHARD_FLAG_REACHES_ROUTE);
 
-    if has_virtual_repeats {
-        for (slot, id) in sorted_ids.iter().enumerate() {
-            if crate::component_has_root_virtual_for(protocol, id.as_str()) {
-                slot_flags[slot] |= SHARD_FLAG_ROOT_VIRTUAL_REPEAT;
-            }
-        }
-    }
-
     boundaries.sort_unstable_by_key(|b| b.declaration_id);
     let misplaced_streaming_root_openings =
-        crate::streaming::has_misplaced_streaming_root_openings(protocol);
+        crate::streaming::has_misplaced_streaming_root_openings(&compact);
 
     GlobalShellFacts {
         sorted_ids,
@@ -224,7 +222,36 @@ pub fn extract_global_shell_facts(protocol: &WebUIProtocol) -> GlobalShellFacts 
     }
 }
 
-fn protocol_uses_link_strategy(protocol: &WebUIProtocol) -> bool {
+#[cfg(feature = "compiler-ir")]
+fn find_compact_boundary_body(
+    compact: &webui_protocol::CompactProtocol,
+    declaration_id: u32,
+    uses_link_strategy: bool,
+) -> Option<(bool, crate::route_handler::BoundaryHydrationClass)> {
+    use webui_protocol::CompactOp;
+    for slot in 0..compact.body.slot_count() {
+        let ops = compact.body.slot_ops(slot);
+        for (pos, &op) in ops.iter().enumerate() {
+            if let CompactOp::Boundary { idx, end_offset } = op {
+                let b = compact.boundaries.get(idx as usize)?;
+                if b.declaration_id == declaration_id {
+                    let end = (end_offset as usize).min(ops.len());
+                    let slice = if pos < end { &ops[pos + 1..end] } else { &[] };
+                    return Some(crate::route_handler::analyze_boundary_body(
+                        compact,
+                        uses_link_strategy,
+                        slice,
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "compiler-ir")]
+fn protocol_uses_link_strategy(protocol: &webui_protocol::WebUIProtocol) -> bool {
+    use webui_protocol::CssStrategy;
     protocol.css_strategy() == CssStrategy::Link
         || protocol
             .components
@@ -236,8 +263,9 @@ fn protocol_uses_link_strategy(protocol: &WebUIProtocol) -> bool {
             .any(|c| protocol.style_chunk_css_strategy(c) == CssStrategy::Link)
 }
 
+#[cfg(feature = "compiler-ir")]
 fn push_rev(
-    slot_by_id: &HashMap<&str, usize>,
+    slot_by_id: &std::collections::HashMap<&str, usize>,
     child_id: &str,
     parent_slot: usize,
     reverse: &mut [Vec<usize>],
@@ -247,8 +275,9 @@ fn push_rev(
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 fn push_route_targets_rev(
-    slot_by_id: &HashMap<&str, usize>,
+    slot_by_id: &std::collections::HashMap<&str, usize>,
     root: &webui_protocol::WebUIFragmentRoute,
     parent_slot: usize,
     reverse: &mut [Vec<usize>],
@@ -265,6 +294,7 @@ fn push_route_targets_rev(
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 fn propagate_flag_bits(flags: &mut [u32], reverse: &[Vec<usize>], mask: u32) {
     let mut work: Vec<usize> = flags
         .iter()

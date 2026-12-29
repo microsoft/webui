@@ -183,7 +183,7 @@ Return the last error message for the current thread, or `NULL` if no error has 
 void *webui_handler_create();
 ```
 
-Create a reusable handler instance. Returns an opaque pointer that must eventually be freed with `webui_handler_destroy`. Use this with `webui_handler_render` when rendering pre-compiled protobuf protocols.
+Create a reusable handler instance. Returns an opaque pointer that must eventually be freed with `webui_handler_destroy`. Use this with `webui_handler_render` when rendering pre-compiled `WUP2` binary protocols (`protocol.bin`; rebuild stale v1 artifacts with `webui build`).
 
 ### webui_handler_create_with_plugin
 
@@ -255,10 +255,10 @@ webui_protocol_t *webui_protocol_create(const uint8_t *protocol_data,
 void webui_protocol_destroy(webui_protocol_t *protocol_ptr);
 ```
 
-Decode protobuf bytes and build reusable component and route indices. The
+Decode `WUP2` binary protocol bytes (`protocol.bin`) and build reusable component and route indices. The
 returned handle is thread-safe and can be shared across requests. Destroy it
 after every render using it has completed. Passing `NULL` to
-`webui_protocol_destroy` is a safe no-op.
+`webui_protocol_destroy` is a safe no-op. Stale v1 artifacts fail fast with a rebuild message.
 
 ### Sharded protocol lifecycle (`webui_protocol_create_from_shell`)
 

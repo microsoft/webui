@@ -15,7 +15,7 @@ pub mod fast_v3;
 pub mod webui;
 
 use crate::{ResponseWriter, Result};
-use webui_protocol::WebUIProtocol;
+use webui_protocol::CompactProtocol;
 
 /// Split WebUI component bootstrap payload used by SSR `#webui-data` emission.
 pub struct WebUiTemplatePayload<'a> {
@@ -28,8 +28,8 @@ pub struct WebUiTemplatePayload<'a> {
 
 /// Context passed to plugin-specific SSR bootstrap extension hooks.
 pub struct BootstrapExtensionContext<'a> {
-    /// Full protocol for plugins that need additional component metadata.
-    pub protocol: &'a WebUIProtocol,
+    /// Full compact protocol for plugins that need additional component metadata.
+    pub protocol: &'a CompactProtocol,
     /// Route-reachable component tags for this render, in deterministic
     /// traversal order (not a `HashSet`, whose iteration order varies with
     /// the process's randomized hash seed).
@@ -194,7 +194,7 @@ pub trait HandlerPlugin: Send {
     /// instead.
     fn emit_templates(
         &self,
-        protocol: &WebUIProtocol,
+        protocol: &CompactProtocol,
         components: &[String],
         _nonce: Option<&str>,
         writer: &mut dyn ResponseWriter,
@@ -209,7 +209,7 @@ pub trait HandlerPlugin: Send {
     /// `<f-template>` tags).
     fn collect_template_payloads<'a>(
         &self,
-        _protocol: &'a WebUIProtocol,
+        _protocol: &'a CompactProtocol,
         _components: &[String],
     ) -> Option<Vec<WebUiTemplatePayload<'a>>> {
         None
@@ -224,7 +224,7 @@ pub trait HandlerPlugin: Send {
     /// emission).
     fn emit_templates_slice(
         &self,
-        protocol: &WebUIProtocol,
+        protocol: &CompactProtocol,
         tags: &[&str],
         _nonce: Option<&str>,
         writer: &mut dyn ResponseWriter,
@@ -239,7 +239,7 @@ pub trait HandlerPlugin: Send {
     /// default returns `None`.
     fn collect_template_payloads_slice<'a>(
         &self,
-        _protocol: &'a WebUIProtocol,
+        _protocol: &'a CompactProtocol,
         _tags: &[&str],
     ) -> Option<Vec<WebUiTemplatePayload<'a>>> {
         None
@@ -311,18 +311,15 @@ pub(crate) fn dispatch_route_component_state(
 /// Default template emission: write each non-empty template verbatim.
 /// Used by FAST parser plugins for `<f-template>` tags.
 pub(crate) fn emit_component_templates(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     components: &[String],
     writer: &mut dyn ResponseWriter,
 ) -> Result<()> {
     for name in components {
-        if let Some(template) = protocol
-            .components
-            .get(name)
-            .map(|component| component.template.as_str())
-            .filter(|template| !template.is_empty())
-        {
-            writer.write(template)?;
+        if let Some(comp) = protocol.component_by_tag(name) {
+            if !comp.template.is_empty() {
+                writer.write(protocol.str(comp.template))?;
+            }
         }
     }
     Ok(())
@@ -333,18 +330,15 @@ pub(crate) fn emit_component_templates(
 /// Writes each non-empty template verbatim for the borrowed component tags,
 /// used by the streaming checkpoint fallback path.
 pub(crate) fn emit_component_templates_slice(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     tags: &[&str],
     writer: &mut dyn ResponseWriter,
 ) -> Result<()> {
     for &name in tags {
-        if let Some(template) = protocol
-            .components
-            .get(name)
-            .map(|component| component.template.as_str())
-            .filter(|template| !template.is_empty())
-        {
-            writer.write(template)?;
+        if let Some(comp) = protocol.component_by_tag(name) {
+            if !comp.template.is_empty() {
+                writer.write(protocol.str(comp.template))?;
+            }
         }
     }
     Ok(())

@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use webui_protocol::{web_ui_fragment::Fragment, WebUIProtocol};
+use webui_protocol::CompactProtocol;
 
 /// Result of matching a request path against a route path template.
 #[derive(Debug, Clone)]
@@ -50,25 +50,14 @@ pub(crate) struct CompiledRouteIndex {
 }
 
 impl CompiledRouteIndex {
-    /// Compile every authored route path in the protocol.
+    /// Compile every authored route path in the compact protocol.
     #[must_use]
-    pub(crate) fn new(protocol: &WebUIProtocol) -> Self {
-        let mut raw_paths: Vec<&str> = Vec::new();
-        let mut pending = Vec::new();
-
-        for fragment_list in protocol.fragments.values() {
-            for fragment in &fragment_list.fragments {
-                if let Some(Fragment::Route(route)) = fragment.fragment.as_ref() {
-                    pending.push(route.as_ref());
-                }
-            }
-        }
-
-        while let Some(route) = pending.pop() {
-            raw_paths.push(route.path.as_str());
-            pending.extend(route.children.iter());
-        }
-
+    pub(crate) fn new(protocol: &CompactProtocol) -> Self {
+        let mut raw_paths: Vec<&str> = protocol
+            .routes
+            .iter()
+            .map(|route| protocol.str(route.path))
+            .collect();
         crate::small_sort::sort(&mut raw_paths);
         raw_paths.dedup();
         let patterns = raw_paths
@@ -76,7 +65,6 @@ impl CompiledRouteIndex {
             .map(|path| (Box::from(path), parse_template(path).into_boxed_slice()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-
         Self { patterns }
     }
 
@@ -85,30 +73,6 @@ impl CompiledRouteIndex {
         Self {
             patterns: Box::new([]),
         }
-    }
-
-    #[cfg(feature = "shards")]
-    #[must_use]
-    pub(crate) fn from_route_records(records: &[webui_protocol::ShardRouteRecord]) -> Self {
-        let mut raw_paths: Vec<&str> = Vec::new();
-        let mut pending = Vec::new();
-        for rec in records {
-            if let Some(route) = rec.route.as_ref() {
-                pending.push(route);
-            }
-        }
-        while let Some(route) = pending.pop() {
-            raw_paths.push(route.path.as_str());
-            pending.extend(route.children.iter());
-        }
-        crate::small_sort::sort(&mut raw_paths);
-        raw_paths.dedup();
-        let patterns = raw_paths
-            .into_iter()
-            .map(|path| (Box::from(path), parse_template(path).into_boxed_slice()))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self { patterns }
     }
 
     pub(crate) fn has_routes(&self) -> bool {
@@ -817,14 +781,15 @@ mod tests {
             children: vec![child],
             ..Default::default()
         };
-        let protocol = WebUIProtocol::new(HashMap::from([(
+        let protocol = webui_protocol::WebUIProtocol::new(HashMap::from([(
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment::route_from(parent)],
                 contains_boundary: false,
             },
         )]));
-        let index = CompiledRouteIndex::new(&protocol);
+        let compact = CompactProtocol::from_ir(&protocol).unwrap();
+        let index = CompiledRouteIndex::new(&compact);
         let request_segments = split_request_path("/sections/1/topics/react");
 
         let route_match = match_route_indexed_with_segments(
@@ -867,14 +832,15 @@ mod tests {
                 })
             })
             .collect();
-        let protocol = WebUIProtocol::new(HashMap::from([(
+        let protocol = webui_protocol::WebUIProtocol::new(HashMap::from([(
             "index.html".to_string(),
             FragmentList {
                 fragments,
                 contains_boundary: false,
             },
         )]));
-        let index = CompiledRouteIndex::new(&protocol);
+        let compact = CompactProtocol::from_ir(&protocol).unwrap();
+        let index = CompiledRouteIndex::new(&compact);
 
         let bases = ["/", "/sections", "/sections/1", "/a/b/c"];
         let paths = [

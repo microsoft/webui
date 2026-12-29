@@ -5,17 +5,25 @@
 //!
 //! This module handles the evaluation of condition expressions in WebUI templates.
 
-#[cfg(feature = "serde-json")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 use std::borrow::Cow;
 use std::fmt;
 
-#[cfg(feature = "serde-json")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 use serde_json::Value;
-use webui_protocol::{
-    condition_expr, ComparisonOperator, CompoundCondition, ConditionExpr, LogicalOperator,
-    Predicate, PredicateOperand,
+use webui_protocol::compact::cond_bytecode::{
+    COND_OP_AND_SKIP, COND_OP_ERR_INVALID, COND_OP_ERR_MIXED, COND_OP_ERR_TOO_MANY, COND_OP_IDENT,
+    COND_OP_LIT_FALSE, COND_OP_LIT_TRUE, COND_OP_NOT, COND_OP_OR_SKIP, COND_OP_PRED_EQ,
+    COND_OP_PRED_GE, COND_OP_PRED_GT, COND_OP_PRED_LE, COND_OP_PRED_LT, COND_OP_PRED_NE,
 };
-use webui_state::{find_state_by_dotted_path, StateRef, StateSource};
+#[cfg(feature = "compiler-ir")]
+use webui_protocol::{
+    condition_expr, CompoundCondition, ConditionExpr, LogicalOperator, Predicate,
+};
+use webui_protocol::{ComparisonOperator, PredicateOperand, StrId, StringPool};
+use webui_state::StateRef;
+#[cfg(feature = "compiler-ir")]
+use webui_state::{find_state_by_dotted_path, StateSource};
 
 /// Error types for expression evaluation.
 #[derive(Debug)]
@@ -56,7 +64,7 @@ pub type Result<T> = std::result::Result<T, ExpressionError>;
 ///
 /// Missing identifier paths are falsy operands. Missing values used by
 /// comparison predicates remain evaluation errors.
-#[cfg(feature = "serde-json")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 pub fn evaluate(condition: &ConditionExpr, state: &Value) -> Result<bool> {
     evaluate_state(condition, state)
 }
@@ -65,6 +73,7 @@ pub fn evaluate(condition: &ConditionExpr, state: &Value) -> Result<bool> {
 ///
 /// Missing identifier paths are falsy operands. Missing values used by
 /// comparison predicates remain evaluation errors.
+#[cfg(feature = "compiler-ir")]
 pub fn evaluate_state<S: StateSource + ?Sized>(
     condition: &ConditionExpr,
     state: &S,
@@ -77,11 +86,154 @@ pub fn evaluate_state<S: StateSource + ?Sized>(
 /// The `resolver` closure takes a dotted path (e.g., `"contact.name"`) and
 /// returns a borrowed [`StateRef`]. This avoids cloning state trees and avoids
 /// wrapping synthetic `.length` values in owned `serde_json::Value` allocations.
+#[cfg(feature = "compiler-ir")]
 pub fn evaluate_with_state_resolver<'a, F>(condition: &ConditionExpr, resolver: F) -> Result<bool>
 where
     F: Fn(&str) -> Option<StateRef<'a>>,
 {
     evaluate_with_impl(condition, &StateRefResolver(resolver))
+}
+
+/// Evaluate a compiled `WUP2` condition bytecode slice against a zero-copy
+/// [`StateRef`] resolver closure using a single `bool` accumulator register
+/// (zero heap allocations, zero recursion, exact short-circuiting).
+pub fn evaluate_bytecode_with_state_resolver<'a, F>(
+    tape: &[u8],
+    strings: &StringPool,
+    resolver: F,
+) -> Result<bool>
+where
+    F: Fn(&str) -> Option<StateRef<'a>>,
+{
+    eval_bytecode_impl(tape, strings, &StateRefResolver(resolver))
+}
+
+#[inline]
+fn read_cond_varint(tape: &[u8], pc: &mut usize) -> Result<u32> {
+    let &first = tape.get(*pc).ok_or_else(malformed_bytecode_error)?;
+    *pc += 1;
+    if first < 0x80 {
+        return Ok(u32::from(first));
+    }
+    let mut val = u32::from(first & 0x7f);
+    let mut shift = 7u32;
+    loop {
+        let &b = tape.get(*pc).ok_or_else(malformed_bytecode_error)?;
+        *pc += 1;
+        if shift == 28 && b > 0x0f {
+            return Err(malformed_bytecode_error());
+        }
+        val |= u32::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn malformed_bytecode_error() -> ExpressionError {
+    ExpressionError::Evaluation("Invalid condition bytecode".to_string())
+}
+
+fn eval_bytecode_impl<R: ValueResolver>(
+    tape: &[u8],
+    strings: &StringPool,
+    resolver: &R,
+) -> Result<bool> {
+    if tape.is_empty() {
+        return Err(ExpressionError::Evaluation(
+            "Empty condition expression".to_string(),
+        ));
+    }
+    let mut acc = false;
+    let mut pc = 0usize;
+    while pc < tape.len() {
+        let op = tape[pc];
+        pc += 1;
+        match op {
+            COND_OP_LIT_TRUE => acc = true,
+            COND_OP_LIT_FALSE => acc = false,
+            COND_OP_IDENT => {
+                let id = StrId(read_cond_varint(tape, &mut pc)?);
+                let path = strings.get(id);
+                acc = resolver.with_value(path, |val| val.is_some_and(StateRef::is_truthy));
+            }
+            COND_OP_PRED_GT..=COND_OP_PRED_LE => {
+                let left_id = StrId(read_cond_varint(tape, &mut pc)?);
+                let right_id = StrId(read_cond_varint(tape, &mut pc)?);
+                let cmp = match op {
+                    COND_OP_PRED_GT => ComparisonOperator::GreaterThan,
+                    COND_OP_PRED_LT => ComparisonOperator::LessThan,
+                    COND_OP_PRED_EQ => ComparisonOperator::Equal,
+                    COND_OP_PRED_NE => ComparisonOperator::NotEqual,
+                    COND_OP_PRED_GE => ComparisonOperator::GreaterThanOrEqual,
+                    _ => ComparisonOperator::LessThanOrEqual,
+                };
+                acc = eval_predicate_strs(
+                    strings.get(left_id),
+                    cmp,
+                    strings.get(right_id),
+                    resolver,
+                )?;
+            }
+            COND_OP_NOT => acc = !acc,
+            COND_OP_AND_SKIP => {
+                let skip = read_cond_varint(tape, &mut pc)? as usize;
+                let target = pc.checked_add(skip).ok_or_else(malformed_bytecode_error)?;
+                if skip == 0 || target > tape.len() {
+                    return Err(malformed_bytecode_error());
+                }
+                if !acc {
+                    pc = target;
+                }
+            }
+            COND_OP_OR_SKIP => {
+                let skip = read_cond_varint(tape, &mut pc)? as usize;
+                let target = pc.checked_add(skip).ok_or_else(malformed_bytecode_error)?;
+                if skip == 0 || target > tape.len() {
+                    return Err(malformed_bytecode_error());
+                }
+                if acc {
+                    pc = target;
+                }
+            }
+            COND_OP_ERR_MIXED => return Err(ExpressionError::MixedOperators),
+            COND_OP_ERR_TOO_MANY => {
+                let count = read_cond_varint(tape, &mut pc)? as usize;
+                return Err(ExpressionError::TooManyOperators(count));
+            }
+            COND_OP_ERR_INVALID => return Err(malformed_bytecode_error()),
+            _ => return Err(malformed_bytecode_error()),
+        }
+    }
+    Ok(acc)
+}
+
+fn eval_predicate_strs<R: ValueResolver>(
+    left: &str,
+    op: ComparisonOperator,
+    right: &str,
+    resolver: &R,
+) -> Result<bool> {
+    resolver.with_value(left, |left_opt| {
+        let Some(left_val) = left_opt else {
+            return Err(ExpressionError::MissingValue(left.to_owned()));
+        };
+        match PredicateOperand::classify(right) {
+            PredicateOperand::Path(path) => resolver.with_value(path, |right_opt| {
+                let Some(right_val) = right_opt else {
+                    return Err(ExpressionError::MissingValue(right.to_owned()));
+                };
+                compare_values(left_val, &op, right_val)
+            }),
+            literal => {
+                let right_val = parse_literal(literal, right)?;
+                compare_values(left_val, &op, right_val)
+            }
+        }
+    })
 }
 
 /// Evaluate a condition expression using a custom resolver for value lookups.
@@ -90,7 +242,7 @@ where
 /// returns the resolved value. This allows callers to provide merged views
 /// (e.g., local variables overlaid on global state) without cloning the
 /// entire state tree.
-#[cfg(feature = "serde-json")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 pub fn evaluate_with_resolver<'a, F>(condition: &ConditionExpr, resolver: F) -> Result<bool>
 where
     F: Fn(&str) -> Option<Cow<'a, Value>>,
@@ -114,10 +266,10 @@ where
     }
 }
 
-#[cfg(feature = "serde-json")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 struct CowValueResolver<F>(F);
 
-#[cfg(feature = "serde-json")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 impl<'a, F> ValueResolver for CowValueResolver<F>
 where
     F: Fn(&str) -> Option<Cow<'a, Value>>,
@@ -129,6 +281,7 @@ where
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 fn evaluate_with_impl<R: ValueResolver>(condition: &ConditionExpr, resolver: &R) -> Result<bool> {
     // Single-term conditions carry no logical operators, so the traversal in
     // `count_logical_operators` is pure overhead for the most common template
@@ -158,18 +311,21 @@ fn evaluate_with_impl<R: ValueResolver>(condition: &ConditionExpr, resolver: &R)
 /// The depth-first walk keeps at most one pending node per open compound plus
 /// the node being visited, so any condition within the five-operator limit
 /// fits inline and only trees that will be rejected anyway reach the heap.
+#[cfg(feature = "compiler-ir")]
 const INLINE_PENDING_EXPRS: usize = 8;
 
 /// LIFO stack of sub-expressions still to visit, kept on the call stack.
 ///
 /// Compound conditions are evaluated on every render of every `<if>` and
 /// boolean attribute, so the operator check must not allocate per call.
+#[cfg(feature = "compiler-ir")]
 struct PendingExprs<'a> {
     inline: [Option<&'a ConditionExpr>; INLINE_PENDING_EXPRS],
     inline_len: usize,
     overflow: Vec<&'a ConditionExpr>,
 }
 
+#[cfg(feature = "compiler-ir")]
 impl<'a> PendingExprs<'a> {
     fn new(root: &'a ConditionExpr) -> Self {
         let mut inline = [None; INLINE_PENDING_EXPRS];
@@ -203,6 +359,7 @@ impl<'a> PendingExprs<'a> {
 }
 
 // Helper function to count logical operators and check if they're mixed
+#[cfg(feature = "compiler-ir")]
 fn count_logical_operators(condition: &ConditionExpr) -> (usize, bool) {
     let mut count = 0;
     let mut last_op: Option<i32> = None;
@@ -246,6 +403,7 @@ fn count_logical_operators(condition: &ConditionExpr) -> (usize, bool) {
 }
 
 // Iterative evaluation of expressions using a resolver
+#[cfg(feature = "compiler-ir")]
 fn evaluate_expr<R: ValueResolver>(condition: &ConditionExpr, resolver: &R) -> Result<bool> {
     match &condition.expr {
         Some(condition_expr::Expr::Predicate(pred)) => evaluate_predicate(pred, resolver),
@@ -268,6 +426,7 @@ fn evaluate_expr<R: ValueResolver>(condition: &ConditionExpr, resolver: &R) -> R
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 fn evaluate_compound<R: ValueResolver>(compound: &CompoundCondition, resolver: &R) -> Result<bool> {
     let left = compound.left.as_ref().ok_or_else(|| {
         ExpressionError::Evaluation("Compound missing left expression".to_string())
@@ -300,6 +459,7 @@ fn evaluate_compound<R: ValueResolver>(compound: &CompoundCondition, resolver: &
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 fn evaluate_predicate<R: ValueResolver>(predicate: &Predicate, resolver: &R) -> Result<bool> {
     resolver.with_value(&predicate.left, |left_opt| {
         let Some(left_val) = left_opt else {
@@ -323,6 +483,7 @@ fn evaluate_predicate<R: ValueResolver>(predicate: &Predicate, resolver: &R) -> 
     })
 }
 
+#[cfg(feature = "compiler-ir")]
 fn decode_comparison_op(raw: i32) -> Result<ComparisonOperator> {
     ComparisonOperator::try_from(raw)
         .map_err(|_| ExpressionError::Evaluation(format!("Invalid comparison operator: {raw}")))
@@ -421,7 +582,7 @@ fn string_number_error(s: &str) -> ExpressionError {
     ExpressionError::TypeError(format!("Cannot convert string to number: {s}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler-ir"))]
 mod tests {
     use super::*;
     use std::borrow::Cow;
@@ -1350,5 +1511,128 @@ mod tests {
             ),
             Err(ExpressionError::TypeError(_))
         ));
+    }
+
+    #[test]
+    fn test_bytecode_short_circuit_and_parity() {
+        use std::collections::HashMap;
+        use webui_protocol::{
+            CompactOp, CompactProtocol, FragmentList, WebUIFragment, WebUIProtocol,
+        };
+
+        let eval_via_wup2 = |cond: &ConditionExpr, state: &Value| -> Result<bool> {
+            let mut frags = HashMap::new();
+            frags.insert(
+                "entry".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::if_cond(cond.clone(), "body")],
+                    contains_boundary: false,
+                },
+            );
+            frags.insert(
+                "body".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("ok")],
+                    contains_boundary: false,
+                },
+            );
+            let compact = CompactProtocol::from_ir(&WebUIProtocol::new(frags)).expect("lower");
+            let slot = compact.named_root("entry").expect("entry");
+            let CompactOp::IfCond { cond: cid, .. } = compact.body.slot_ops(slot.0 as usize)[0]
+            else {
+                panic!("expected IfCond");
+            };
+            let tape = compact.body.cond_slice(cid).expect("cond tape");
+            evaluate_bytecode_with_state_resolver(tape, &compact.body.strings, |p| {
+                find_state_by_dotted_path(p, state)
+            })
+        };
+
+        let states = [
+            test_json!({}),
+            test_json!({ "item": { "count": 3 }, "a": true, "b": false, "c": true, "true": false }),
+            test_json!({ "item": { "count": 0 }, "a": false, "b": true, "c": false }),
+        ];
+        let cases = [
+            // Short-circuit AND: missing `item.count` must NOT fail when `item` is missing/falsy!
+            ConditionExpr::compound(
+                ConditionExpr::identifier("item"),
+                LogicalOperator::And,
+                ConditionExpr::predicate("item.count", ComparisonOperator::GreaterThan, "0"),
+            ),
+            // Short-circuit OR: missing `item.count` must NOT fail when `a` is truthy!
+            ConditionExpr::compound(
+                ConditionExpr::identifier("a"),
+                LogicalOperator::Or,
+                ConditionExpr::predicate("item.count", ComparisonOperator::Equal, "3"),
+            ),
+            // Nested negation over compound: !(a && b)
+            ConditionExpr::negated(ConditionExpr::compound(
+                ConditionExpr::identifier("a"),
+                LogicalOperator::And,
+                ConditionExpr::identifier("b"),
+            )),
+            // Right-nested compound: a && (b && c)
+            ConditionExpr::compound(
+                ConditionExpr::identifier("a"),
+                LogicalOperator::And,
+                ConditionExpr::compound(
+                    ConditionExpr::identifier("b"),
+                    LogicalOperator::And,
+                    ConditionExpr::identifier("c"),
+                ),
+            ),
+            // Boolean literal `true` does not resolve state key "true"
+            ConditionExpr::identifier("true"),
+            ConditionExpr::identifier("false"),
+            // Mixed operators error
+            ConditionExpr::compound(
+                ConditionExpr::compound(
+                    ConditionExpr::identifier("a"),
+                    LogicalOperator::And,
+                    ConditionExpr::identifier("b"),
+                ),
+                LogicalOperator::Or,
+                ConditionExpr::identifier("c"),
+            ),
+        ];
+
+        for state in &states {
+            for cond in &cases {
+                let expected = evaluate(cond, state);
+                let actual = eval_via_wup2(cond, state);
+                assert_eq!(
+                    actual.as_ref().ok(),
+                    expected.as_ref().ok(),
+                    "ok mismatch for {cond:?} on {state}"
+                );
+                assert_eq!(
+                    actual.as_ref().err().map(ToString::to_string),
+                    expected.as_ref().err().map(ToString::to_string),
+                    "err mismatch for {cond:?} on {state}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_bytecode_rejects_malformed_zero_and_oob_skip_jumps() {
+        let strings = StringPool::default();
+        let bad_tapes: &[&[u8]] = &[
+            &[COND_OP_LIT_FALSE, COND_OP_AND_SKIP, 50],
+            &[COND_OP_LIT_TRUE, COND_OP_AND_SKIP, 50],
+            &[COND_OP_LIT_FALSE, COND_OP_AND_SKIP, 0],
+            &[COND_OP_LIT_TRUE, COND_OP_OR_SKIP, 50],
+            &[COND_OP_LIT_FALSE, COND_OP_OR_SKIP, 0],
+        ];
+        for tape in bad_tapes {
+            assert!(
+                matches!(
+                    evaluate_bytecode_with_state_resolver(tape, &strings, |_| None),
+                    Err(ExpressionError::Evaluation(_))
+                ),
+                "malformed jump tape {tape:?} must return Evaluation error"
+            );
+        }
     }
 }

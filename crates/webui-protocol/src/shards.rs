@@ -1,34 +1,37 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Versioned binary envelopes, deterministic serialization, integrity digests,
-//! and strict structural validation for opt-in route-split protocol sharding.
+//! Versioned `WUP2` binary envelopes (`\x00WUSHL02` / `\x00WUSHD02`),
+//! deterministic serialization, SHA-256 integrity verification, and strict
+//! structural validation for opt-in route-split protocol sharding.
 
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 
-use crate::wire::{self, WireMessage};
-use crate::{
-    web_ui_fragment::Fragment, FragmentList, ProtocolError, ProtocolShard, ProtocolShardDescriptor,
-    ProtocolShell, Result, ShardBoundaryClass, ShardEdgeKind, ShardFragmentBody, ShardFragmentInfo,
-    WebUIFragmentRoute,
+use crate::compact::decode::{
+    check_header, decode_protocol_sections_inner, validate_cross_section_refs_with_bound,
 };
+#[cfg(feature = "compiler-ir")]
+use crate::compact::encode::{encode_protocol_sections, lower_sharded_protocol};
+use crate::compact::varint::{read_len_str, read_u32_vec, read_u8, read_varint, WupError};
+#[cfg(feature = "compiler-ir")]
+use crate::compact::varint::{write_bytes_with_len, write_section, write_u32_slice, write_varint};
+use crate::compact::{
+    CompactBodyBlock, CompactOp, CompactProtocol, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE,
+    PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_V2_VERSION, SEC_SHELL_META,
+    SLOT_FLAG_CONTAINS_BOUNDARY,
+};
+use crate::{ProtocolError, Result};
 
 /// Current wire schema version for [`ProtocolShell`] and [`ProtocolShard`].
-pub const PROTOCOL_SHARD_SCHEMA_VERSION: u32 = 1;
+pub const PROTOCOL_SHARD_SCHEMA_VERSION: u32 = PROTOCOL_V2_VERSION as u32;
 
-/// Fixed 8-byte magic prefix for `shell.<64-hex>.bin`.
-///
-/// The leading `0x00` byte is an invalid Protobuf 3 field tag (field 0), so
-/// monolithic [`WebUIProtocol::from_protobuf`] rejects shell files immediately.
-pub const PROTOCOL_SHELL_MAGIC: [u8; 8] = *b"\x00WUSHL01";
+/// Fixed 8-byte magic prefix for `shell.<64-hex>.bin` (`WUSHL02`).
+pub const PROTOCOL_SHELL_MAGIC: [u8; 8] = PROTOCOL_SHELL_V2_MAGIC;
 
-/// Fixed 8-byte magic prefix for `shard.<name>.<64-hex>.bin`.
-///
-/// The leading `0x00` byte is an invalid Protobuf 3 field tag (field 0), so
-/// monolithic [`WebUIProtocol::from_protobuf`] rejects shard files immediately.
-pub const PROTOCOL_SHARD_MAGIC: [u8; 8] = *b"\x00WUSHD01";
+/// Fixed 8-byte magic prefix for `shard.<name>.<64-hex>.bin` (`WUSHD02`).
+pub const PROTOCOL_SHARD_MAGIC: [u8; 8] = PROTOCOL_SHARD_V2_MAGIC;
 
 /// Fragment record directly or transitively reaches `<if lazy>`.
 pub const SHARD_FLAG_HAS_LAZY: u32 = 1 << 0;
@@ -42,13 +45,128 @@ pub const SHARD_FLAG_ROOT_VIRTUAL_REPEAT: u32 = 1 << 3;
 pub const SHARD_FLAG_REACHES_ROUTE: u32 = 1 << 4;
 /// Fragment record directly contains a `<route>` operation.
 pub const SHARD_FLAG_HAS_DIRECT_ROUTE: u32 = 1 << 5;
-/// Bitmask of all v1 recognized `ShardFragmentInfo.flags` bits.
+/// Bitmask of all recognized `ShardFragmentInfo.flags` bits.
 pub const SHARD_FLAGS_KNOWN_MASK: u32 = SHARD_FLAG_HAS_LAZY
     | SHARD_FLAG_HAS_OUTLET
     | SHARD_FLAG_CONTAINS_BOUNDARY
     | SHARD_FLAG_ROOT_VIRTUAL_REPEAT
     | SHARD_FLAG_REACHES_ROUTE
     | SHARD_FLAG_HAS_DIRECT_ROUTE;
+
+const SHELL_FLAG_HAS_VIRTUAL_REPEATS: u8 = 1 << 0;
+const SHELL_FLAG_MISPLACED_STREAMING_ROOT: u8 = 1 << 1;
+const SHELL_FLAGS_KNOWN_MASK: u8 =
+    SHELL_FLAG_HAS_VIRTUAL_REPEATS | SHELL_FLAG_MISPLACED_STREAMING_ROOT;
+
+/// Self-contained `WUSHD02` shard payload (`CompactShard`).
+pub type ProtocolShard = crate::compact::shards::CompactShard;
+
+/// Directed edge kind recorded in [`ShardFragmentInfo::edge_words`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum ShardEdgeKind {
+    Unspecified = 0,
+    Component = 1,
+    If = 2,
+    LazyIf = 3,
+    For = 4,
+    Attribute = 5,
+    Route = 6,
+    Outlet = 7,
+    BoundaryFallback = 8,
+}
+
+impl TryFrom<i32> for ShardEdgeKind {
+    type Error = ();
+
+    fn try_from(value: i32) -> std::result::Result<Self, ()> {
+        match value {
+            0 => Ok(Self::Unspecified),
+            1 => Ok(Self::Component),
+            2 => Ok(Self::If),
+            3 => Ok(Self::LazyIf),
+            4 => Ok(Self::For),
+            5 => Ok(Self::Attribute),
+            6 => Ok(Self::Route),
+            7 => Ok(Self::Outlet),
+            8 => Ok(Self::BoundaryFallback),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Precomputed streaming boundary hydration classification in [`ShardBoundaryInfo`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum ShardBoundaryClass {
+    StaticScriptless = 0,
+    StaticInteractive = 1,
+    Conditional = 2,
+}
+
+impl TryFrom<i32> for ShardBoundaryClass {
+    type Error = ();
+
+    fn try_from(value: i32) -> std::result::Result<Self, ()> {
+        match value {
+            0 => Ok(Self::StaticScriptless),
+            1 => Ok(Self::StaticInteractive),
+            2 => Ok(Self::Conditional),
+            _ => Err(()),
+        }
+    }
+}
+
+/// Descriptor for one independently loadable `WUSHD02` shard binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtocolShardDescriptor {
+    pub shard_id: u32,
+    pub name: String,
+    pub href: String,
+    pub content_hash: String,
+    pub byte_length: u32,
+    pub depends_on: Vec<u32>,
+    pub record_count: u32,
+}
+
+/// Precomputed global streaming boundary summary stored in [`ProtocolShell`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardBoundaryInfo {
+    pub declaration_id: u32,
+    pub record_slot: u32,
+    pub owner_slot: u32,
+    pub name: String,
+    pub may_emit_link: bool,
+    pub hydration_class: i32,
+}
+
+/// Global fragment directory entry stored in [`ProtocolShell`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardFragmentInfo {
+    pub fragment_id: String,
+    pub owner_shard: u32,
+    pub local_slot: u32,
+    pub edge_words: Vec<u32>,
+    pub flags: u32,
+    pub fragment_count: u32,
+}
+
+/// Decoded `WUSHL02` global protocol shell containing the compact catalog,
+/// shell-owned fragment [`CompactBodyBlock`] (inside `catalog.body`), global
+/// routes (`catalog.routes`), global boundaries (`catalog.boundaries`), shard
+/// descriptors, and the global fragment directory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProtocolShell {
+    pub schema_version: u32,
+    pub catalog: CompactProtocol,
+    pub entry_id: String,
+    pub shell_global_slots: Vec<u32>,
+    pub directory: Vec<ShardFragmentInfo>,
+    pub shards: Vec<ProtocolShardDescriptor>,
+    pub boundaries: Vec<ShardBoundaryInfo>,
+    pub has_virtual_repeats: bool,
+    pub misplaced_streaming_root_openings: bool,
+}
 
 /// Compute `"sha256:<64-lowercase-hex>"` over `bytes`.
 #[must_use]
@@ -67,48 +185,284 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+/// Result of build-time sharded IR lowering.
+#[cfg(feature = "compiler-ir")]
+pub struct LoweredShardedIr {
+    /// Shell [`CompactProtocol`] (global catalog + routes + boundaries + shell body).
+    pub catalog: CompactProtocol,
+    /// Global slot IDs corresponding to `catalog.body` local slots `0..N`.
+    pub shell_global_slots: Vec<u32>,
+    /// Per non-shell shard (`shard_id - 1`) `(global_slots, CompactBodyBlock)`.
+    pub shard_bodies: Vec<(Vec<u32>, CompactBodyBlock)>,
+    /// Maps `(global_slot, op_pos)` of every `Fragment::Route` to its root index in `catalog.routes`.
+    pub route_idx_by_pos: HashMap<(usize, usize), u32>,
+}
+
+/// Lower a finalized monolithic [`crate::WebUIProtocol`] into a shell
+/// [`CompactProtocol`] and per-shard [`CompactBodyBlock`]s preserving global
+/// `FragId`, `CompId`, `Route`, and `Boundary` indices.
+#[cfg(feature = "compiler-ir")]
+pub fn lower_sharded_ir(
+    ir: &crate::WebUIProtocol,
+    sorted_ids: &[String],
+    owner_shard_id: &[u32],
+    shard_count: usize,
+) -> Result<LoweredShardedIr> {
+    let lowered = lower_sharded_protocol(ir, sorted_ids, owner_shard_id, shard_count)
+        .map_err(|e| shard_validation_error(format!("WUSHL02 lower error: {e}")))?;
+    Ok(LoweredShardedIr {
+        catalog: lowered.catalog,
+        shell_global_slots: lowered.shell_global_slots,
+        shard_bodies: lowered.shard_bodies,
+        route_idx_by_pos: lowered.route_idx_by_pos,
+    })
+}
+
 /// Encode a [`ProtocolShell`] deterministically with [`PROTOCOL_SHELL_MAGIC`].
-///
-/// The embedded `catalog` map fields are written in ascending key order so
-/// identical build inputs produce bit-for-bit identical shell bytes and digests.
+#[cfg(feature = "compiler-ir")]
 pub fn encode_protocol_shell_deterministic(shell: &ProtocolShell) -> Result<Vec<u8>> {
     validate_protocol_shell(shell)?;
-    let mut buf = Vec::with_capacity(4096);
+    encode_shell_v2(shell).map_err(|e| shard_validation_error(format!("WUSHL02 encode error: {e}")))
+}
+
+/// Measure deterministic `WUP2` catalog section size (excluding `SEC_SHELL_META`)
+/// and shell body block size for build-time budget reporting.
+#[cfg(feature = "compiler-ir")]
+pub fn measure_shell_section_bytes(shell: &ProtocolShell) -> Result<(usize, usize)> {
+    let mut body_buf = Vec::new();
+    crate::compact::encode::encode_body_block(&shell.catalog.body, &mut body_buf)
+        .map_err(|e| shard_validation_error(format!("WUSHL02 measure error: {e}")))?;
+    let mut sections_buf = Vec::new();
+    encode_protocol_sections(&shell.catalog, &mut sections_buf)
+        .map_err(|e| shard_validation_error(format!("WUSHL02 measure error: {e}")))?;
+    let bodies_bytes = body_buf.len();
+    let catalog_bytes = sections_buf.len().saturating_sub(bodies_bytes);
+    Ok((catalog_bytes, bodies_bytes))
+}
+
+#[cfg(feature = "compiler-ir")]
+fn encode_shell_v2(shell: &ProtocolShell) -> std::result::Result<Vec<u8>, WupError> {
+    let mut buf = Vec::with_capacity(
+        shell.catalog.body.strings.blob_len() + shell.catalog.body.ops.len() * 4 + 1024,
+    );
     buf.extend_from_slice(&PROTOCOL_SHELL_MAGIC);
-    wire::encode_u32(1, shell.schema_version, &mut buf);
-    if let Some(catalog) = shell.catalog.as_ref() {
-        let catalog_bytes = catalog.to_protobuf_deterministic()?;
-        wire::encode_bytes(2, &catalog_bytes, &mut buf);
-    }
-    wire::encode_string(3, &shell.entry_id, &mut buf);
-    wire::encode_message_repeated(4, &shell.directory, &mut buf);
-    wire::encode_message_repeated(5, &shell.shell_bodies, &mut buf);
-    wire::encode_message_repeated(6, &shell.shards, &mut buf);
-    wire::encode_message_repeated(7, &shell.boundaries, &mut buf);
-    wire::encode_bool(8, shell.has_virtual_repeats, &mut buf);
-    wire::encode_bool(9, shell.misplaced_streaming_root_openings, &mut buf);
-    wire::encode_message_repeated(10, &shell.routes, &mut buf);
+    buf.extend_from_slice(&PROTOCOL_V2_VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    encode_protocol_sections(&shell.catalog, &mut buf)?;
+    write_section(SEC_SHELL_META, &mut buf, |out| {
+        encode_shell_meta(shell, out)
+    })?;
     Ok(buf)
 }
 
-/// Decode and strictly validate a magic-prefixed [`ProtocolShell`] binary.
+#[cfg(feature = "compiler-ir")]
+fn encode_shell_meta(
+    shell: &ProtocolShell,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), WupError> {
+    write_varint(shell.schema_version, out);
+    let mut sflags = 0u8;
+    if shell.has_virtual_repeats {
+        sflags |= SHELL_FLAG_HAS_VIRTUAL_REPEATS;
+    }
+    if shell.misplaced_streaming_root_openings {
+        sflags |= SHELL_FLAG_MISPLACED_STREAMING_ROOT;
+    }
+    out.push(sflags);
+    write_bytes_with_len(shell.entry_id.as_bytes(), out)?;
+
+    let sg_len =
+        u32::try_from(shell.shell_global_slots.len()).map_err(|_| WupError::VarintOverflow)?;
+    write_varint(sg_len, out);
+    write_u32_slice(&shell.shell_global_slots, out);
+
+    let shard_len = u32::try_from(shell.shards.len()).map_err(|_| WupError::VarintOverflow)?;
+    write_varint(shard_len, out);
+    for desc in &shell.shards {
+        write_varint(desc.shard_id, out);
+        write_bytes_with_len(desc.name.as_bytes(), out)?;
+        write_bytes_with_len(desc.href.as_bytes(), out)?;
+        write_bytes_with_len(desc.content_hash.as_bytes(), out)?;
+        write_varint(desc.byte_length, out);
+        write_varint(desc.record_count, out);
+        let dep_n = u32::try_from(desc.depends_on.len()).map_err(|_| WupError::VarintOverflow)?;
+        write_varint(dep_n, out);
+        write_u32_slice(&desc.depends_on, out);
+    }
+
+    let dir_len = u32::try_from(shell.directory.len()).map_err(|_| WupError::VarintOverflow)?;
+    write_varint(dir_len, out);
+    for info in &shell.directory {
+        write_bytes_with_len(info.fragment_id.as_bytes(), out)?;
+        write_varint(info.owner_shard, out);
+        write_varint(info.local_slot, out);
+        write_varint(info.flags, out);
+        write_varint(info.fragment_count, out);
+        let ew_n = u32::try_from(info.edge_words.len()).map_err(|_| WupError::VarintOverflow)?;
+        write_varint(ew_n, out);
+        write_u32_slice(&info.edge_words, out);
+    }
+
+    let b_len = u32::try_from(shell.boundaries.len()).map_err(|_| WupError::VarintOverflow)?;
+    write_varint(b_len, out);
+    for b in &shell.boundaries {
+        write_varint(b.declaration_id, out);
+        write_varint(b.record_slot, out);
+        write_varint(b.owner_slot, out);
+        write_bytes_with_len(b.name.as_bytes(), out)?;
+        let cls = u8::try_from(b.hydration_class).map_err(|_| WupError::InvalidFlag)?;
+        out.push((cls & 0x03) | if b.may_emit_link { 0x04 } else { 0 });
+    }
+    Ok(())
+}
+
+struct ShellMetaFields {
+    schema_version: u32,
+    entry_id: String,
+    shell_global_slots: Vec<u32>,
+    shards: Vec<ProtocolShardDescriptor>,
+    directory: Vec<ShardFragmentInfo>,
+    boundaries: Vec<ShardBoundaryInfo>,
+    has_virtual_repeats: bool,
+    misplaced_streaming_root_openings: bool,
+}
+
+fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, WupError> {
+    let schema_version = read_varint(input)?;
+    let sflags = read_u8(input)?;
+    if (sflags & !SHELL_FLAGS_KNOWN_MASK) != 0 {
+        return Err(WupError::InvalidFlag);
+    }
+    let entry_id = read_len_str(input)?.to_owned();
+
+    let sg_len = read_varint(input)? as usize;
+    let shell_global_slots = read_u32_vec(input, sg_len)?;
+
+    let shard_len = read_varint(input)? as usize;
+    if shard_len > input.len() {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut shards = Vec::with_capacity(shard_len);
+    for _ in 0..shard_len {
+        let shard_id = read_varint(input)?;
+        let name = read_len_str(input)?.to_owned();
+        let href = read_len_str(input)?.to_owned();
+        let content_hash = read_len_str(input)?.to_owned();
+        let byte_length = read_varint(input)?;
+        let record_count = read_varint(input)?;
+        let dep_n = read_varint(input)? as usize;
+        let depends_on = read_u32_vec(input, dep_n)?;
+        shards.push(ProtocolShardDescriptor {
+            shard_id,
+            name,
+            href,
+            content_hash,
+            byte_length,
+            depends_on,
+            record_count,
+        });
+    }
+
+    let dir_len = read_varint(input)? as usize;
+    if dir_len > input.len() {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut directory = Vec::with_capacity(dir_len);
+    for _ in 0..dir_len {
+        let fragment_id = read_len_str(input)?.to_owned();
+        let owner_shard = read_varint(input)?;
+        let local_slot = read_varint(input)?;
+        let flags = read_varint(input)?;
+        let fragment_count = read_varint(input)?;
+        let ew_n = read_varint(input)? as usize;
+        let edge_words = read_u32_vec(input, ew_n)?;
+        directory.push(ShardFragmentInfo {
+            fragment_id,
+            owner_shard,
+            local_slot,
+            edge_words,
+            flags,
+            fragment_count,
+        });
+    }
+
+    let b_len = read_varint(input)? as usize;
+    if b_len > input.len() {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut boundaries = Vec::with_capacity(b_len);
+    for _ in 0..b_len {
+        let declaration_id = read_varint(input)?;
+        let record_slot = read_varint(input)?;
+        let owner_slot = read_varint(input)?;
+        let name = read_len_str(input)?.to_owned();
+        let bflags = read_u8(input)?;
+        if (bflags & !0x07) != 0 {
+            return Err(WupError::InvalidFlag);
+        }
+        boundaries.push(ShardBoundaryInfo {
+            declaration_id,
+            record_slot,
+            owner_slot,
+            name,
+            may_emit_link: (bflags & 0x04) != 0,
+            hydration_class: i32::from(bflags & 0x03),
+        });
+    }
+
+    Ok(ShellMetaFields {
+        schema_version,
+        entry_id,
+        shell_global_slots,
+        shards,
+        directory,
+        boundaries,
+        has_virtual_repeats: (sflags & SHELL_FLAG_HAS_VIRTUAL_REPEATS) != 0,
+        misplaced_streaming_root_openings: (sflags & SHELL_FLAG_MISPLACED_STREAMING_ROOT) != 0,
+    })
+}
+
+/// Decode and strictly validate a `WUSHL02` [`ProtocolShell`] binary.
 pub fn decode_protocol_shell(bytes: &[u8]) -> Result<ProtocolShell> {
-    let Some(payload) = bytes.strip_prefix(&PROTOCOL_SHELL_MAGIC) else {
-        return Err(invalid_magic_error("ProtocolShell"));
+    let mut cursor = check_header(bytes, &PROTOCOL_SHELL_MAGIC)?;
+    let mut meta: Option<ShellMetaFields> = None;
+    let mut catalog = decode_protocol_sections_inner(&mut cursor, true, |sec_id, payload| {
+        if sec_id == SEC_SHELL_META {
+            meta = Some(decode_shell_meta(payload)?);
+            Ok(())
+        } else {
+            Err(WupError::UnknownSection)
+        }
+    })
+    .map_err(|e| shard_validation_error(format!("ProtocolShell decode error: {e}")))?;
+
+    let meta = meta.ok_or_else(|| {
+        shard_validation_error("ProtocolShell is missing SEC_SHELL_META section".to_string())
+    })?;
+    validate_cross_section_refs_with_bound(&mut catalog, meta.directory.len(), true)
+        .map_err(|e| shard_validation_error(format!("ProtocolShell decode error: {e}")))?;
+
+    let shell = ProtocolShell {
+        schema_version: meta.schema_version,
+        catalog,
+        entry_id: meta.entry_id,
+        shell_global_slots: meta.shell_global_slots,
+        directory: meta.directory,
+        shards: meta.shards,
+        boundaries: meta.boundaries,
+        has_virtual_repeats: meta.has_virtual_repeats,
+        misplaced_streaming_root_openings: meta.misplaced_streaming_root_openings,
     };
-    let shell = ProtocolShell::decode_wire(payload, 0)
-        .map_err(|e| ProtocolError::Validation(format!("ProtocolShell decode error: {e}")))?;
     validate_protocol_shell(&shell)?;
     Ok(shell)
 }
 
 /// Encode a [`ProtocolShard`] deterministically with [`PROTOCOL_SHARD_MAGIC`].
+#[cfg(feature = "compiler-ir")]
 pub fn encode_protocol_shard_deterministic(shard: &ProtocolShard) -> Result<Vec<u8>> {
     validate_shard_header(shard)?;
-    let mut buf = Vec::with_capacity(2048);
-    buf.extend_from_slice(&PROTOCOL_SHARD_MAGIC);
-    shard.encode_wire(&mut buf);
-    Ok(buf)
+    shard.to_bytes()
 }
 
 /// Borrowed metadata for one global fragment slot during zero-copy shard validation.
@@ -117,19 +471,25 @@ pub struct BorrowedShardFragmentInfo<'a> {
     pub fragment_id: &'a str,
     /// Owning shard ID (`0` = shell, `1..=N` = loadable shard).
     pub owner_shard: u32,
-    /// Dense 0-based slot inside the owning shard's body slice.
+    /// Dense 0-based slot inside the owning shard's body block.
     pub local_slot: u32,
     /// Packed `(pos, edge_kind, operand)` triples.
     pub edge_words: &'a [u32],
     /// Precomputed `SHARD_FLAG_*` bitmask.
     pub flags: u32,
-    /// Expected `FragmentList::fragments.len()`.
+    /// Expected number of `CompactOp`s in the fragment body.
     pub fragment_count: u32,
 }
 
 /// Borrowed global shard directory view avoiding O(all-fragments) cloning and
 /// `HashMap` allocation on every `load_shard()` call.
 pub trait ShardDirectoryView {
+    /// Total number of global fragment slots in the shell directory.
+    fn len(&self) -> usize;
+    /// Whether the directory has zero entries.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     /// Look up the dense global slot for `id`.
     fn slot_by_id(&self, id: &str) -> Option<u32>;
     /// Borrow metadata for global `slot`.
@@ -142,6 +502,10 @@ struct SliceDirectoryView<'a> {
 }
 
 impl ShardDirectoryView for SliceDirectoryView<'_> {
+    fn len(&self) -> usize {
+        self.directory.len()
+    }
+
     fn slot_by_id(&self, id: &str) -> Option<u32> {
         self.slot_by_id.get(id).copied()
     }
@@ -160,13 +524,13 @@ impl ShardDirectoryView for SliceDirectoryView<'_> {
 }
 
 /// Decode, verify SHA-256 + byte length, and strictly validate a [`ProtocolShard`]
-/// against the shell's build identity, descriptor, directory, and route table.
+/// against the shell's build identity, descriptor, directory, and catalog bounds.
 pub fn decode_protocol_shard(
     bytes: &[u8],
     expected_build_id: &str,
     descriptor: &ProtocolShardDescriptor,
     directory: &[ShardFragmentInfo],
-    routes: &[crate::ShardRouteRecord],
+    catalog: &CompactProtocol,
 ) -> Result<ProtocolShard> {
     let mut slot_by_id = HashMap::with_capacity(directory.len());
     for (idx, info) in directory.iter().enumerate() {
@@ -178,7 +542,7 @@ pub fn decode_protocol_shard(
         directory,
         slot_by_id: &slot_by_id,
     };
-    decode_protocol_shard_with_view(bytes, expected_build_id, descriptor, &view, routes)
+    decode_protocol_shard_with_view(bytes, expected_build_id, descriptor, &view, catalog)
 }
 
 /// Decode, verify SHA-256 + byte length, and strictly validate a [`ProtocolShard`]
@@ -188,15 +552,11 @@ pub fn decode_protocol_shard_with_view<D: ShardDirectoryView>(
     expected_build_id: &str,
     descriptor: &ProtocolShardDescriptor,
     directory: &D,
-    routes: &[crate::ShardRouteRecord],
+    catalog: &CompactProtocol,
 ) -> Result<ProtocolShard> {
     verify_shard_integrity(bytes, descriptor)?;
-    let Some(payload) = bytes.strip_prefix(&PROTOCOL_SHARD_MAGIC) else {
-        return Err(invalid_magic_error("ProtocolShard"));
-    };
-    let shard = ProtocolShard::decode_wire(payload, 0)
-        .map_err(|e| ProtocolError::Validation(format!("ProtocolShard decode error: {e}")))?;
-    validate_protocol_shard_with_view(&shard, expected_build_id, descriptor, directory, routes)?;
+    let shard = ProtocolShard::from_bytes(bytes)?;
+    validate_protocol_shard_with_view(&shard, expected_build_id, descriptor, directory, catalog)?;
     Ok(shard)
 }
 
@@ -231,16 +591,7 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
             shell.schema_version
         )));
     }
-    let catalog = shell
-        .catalog
-        .as_ref()
-        .ok_or_else(|| shard_validation_error("ProtocolShell is missing catalog".to_string()))?;
-    if !catalog.fragments.is_empty() {
-        return Err(shard_validation_error(
-            "ProtocolShell catalog.fragments must be empty".to_string(),
-        ));
-    }
-    if catalog.build_id.is_empty() {
+    if shell.catalog.build_id.is_empty() {
         return Err(shard_validation_error(
             "ProtocolShell catalog.build_id must be non-empty".to_string(),
         ));
@@ -250,37 +601,45 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
             "ProtocolShell entry_id must be non-empty".to_string(),
         ));
     }
-    catalog.validate_catalog()?;
 
     validate_descriptors(&shell.shards)?;
     let max_shard_id = u32::try_from(shell.shards.len()).unwrap_or(u32::MAX);
-    let slot_by_id = validate_directory(&shell.directory, max_shard_id, shell.routes.len())?;
+    let slot_by_id =
+        validate_directory(&shell.directory, max_shard_id, shell.catalog.routes.len())?;
     if !slot_by_id.contains_key(shell.entry_id.as_str()) {
         return Err(shard_validation_error(format!(
             "ProtocolShell entry_id `{}` is absent from directory",
             shell.entry_id
         )));
     }
-    validate_routes(&shell.routes, &slot_by_id)?;
     validate_boundaries(&shell.boundaries, shell.directory.len())?;
     validate_shard_record_counts(&shell.directory, &shell.shards)?;
-    let shell_view = SliceDirectoryView {
-        directory: &shell.directory,
-        slot_by_id: &slot_by_id,
-    };
-    validate_bodies_against_directory(0, &shell.shell_bodies, &shell_view, &shell.routes)?;
+
     let expected_shell_records = shell
         .directory
         .iter()
         .filter(|info| info.owner_shard == 0)
         .count();
-    if shell.shell_bodies.len() != expected_shell_records {
+    if shell.shell_global_slots.len() != expected_shell_records
+        || shell.catalog.body.slot_count() != expected_shell_records
+    {
         return Err(shard_validation_error(format!(
-            "ProtocolShell shell_bodies count {} does not match directory shell record count {expected_shell_records}",
-            shell.shell_bodies.len()
+            "ProtocolShell shell_bodies count {} (global_slots {}) does not match directory shell record count {expected_shell_records}",
+            shell.catalog.body.slot_count(),
+            shell.shell_global_slots.len(),
         )));
     }
-    Ok(())
+    let shell_view = SliceDirectoryView {
+        directory: &shell.directory,
+        slot_by_id: &slot_by_id,
+    };
+    validate_body_block_against_directory(
+        0,
+        &shell.shell_global_slots,
+        &shell.catalog.body,
+        &shell_view,
+        &shell.catalog,
+    )
 }
 
 fn validate_descriptors(shards: &[ProtocolShardDescriptor]) -> Result<()> {
@@ -460,36 +819,7 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
     Ok(())
 }
 
-fn validate_routes(
-    routes: &[crate::ShardRouteRecord],
-    slot_by_id: &HashMap<&str, u32>,
-) -> Result<()> {
-    let mut stack: Vec<&WebUIFragmentRoute> = Vec::new();
-    for (idx, record) in routes.iter().enumerate() {
-        let Some(root) = record.route.as_ref() else {
-            return Err(shard_validation_error(format!(
-                "ProtocolShell route record {idx} is empty"
-            )));
-        };
-        stack.push(root);
-        while let Some(route) = stack.pop() {
-            for (kind, id) in [
-                ("component", route.fragment_id.as_str()),
-                ("content", route.content_fragment_id.as_str()),
-            ] {
-                if !id.is_empty() && !slot_by_id.contains_key(id) {
-                    return Err(shard_validation_error(format!(
-                        "ProtocolShell route {kind} references unknown fragment `{id}`"
-                    )));
-                }
-            }
-            stack.extend(route.children.iter());
-        }
-    }
-    Ok(())
-}
-
-fn validate_boundaries(boundaries: &[crate::ShardBoundaryInfo], dir_len: usize) -> Result<()> {
+fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Result<()> {
     let mut seen_ids = HashSet::with_capacity(boundaries.len());
     let mut seen_owner_names = HashSet::with_capacity(boundaries.len());
     for info in boundaries {
@@ -554,12 +884,6 @@ fn validate_shard_record_counts(
 }
 
 fn validate_shard_header(shard: &ProtocolShard) -> Result<()> {
-    if shard.schema_version != PROTOCOL_SHARD_SCHEMA_VERSION {
-        return Err(shard_validation_error(format!(
-            "unsupported ProtocolShard schema_version {} (expected {PROTOCOL_SHARD_SCHEMA_VERSION})",
-            shard.schema_version
-        )));
-    }
     if shard.build_id.is_empty() || shard.shard_id == 0 || shard.name.is_empty() {
         return Err(shard_validation_error(
             "ProtocolShard requires non-empty build_id, non-zero shard_id, and non-empty name"
@@ -575,50 +899,58 @@ pub fn validate_protocol_shard_with_view<D: ShardDirectoryView>(
     expected_build_id: &str,
     descriptor: &ProtocolShardDescriptor,
     directory: &D,
-    routes: &[crate::ShardRouteRecord],
+    catalog: &CompactProtocol,
 ) -> Result<()> {
     validate_shard_header(shard)?;
-    if shard.build_id != expected_build_id {
+    if shard.build_id.as_ref() != expected_build_id {
         return Err(shard_validation_error(format!(
             "shard {} build_id mismatch: expected `{expected_build_id}`, got `{}`",
             descriptor.shard_id, shard.build_id
         )));
     }
-    if shard.shard_id != descriptor.shard_id || shard.name != descriptor.name {
+    if shard.shard_id != descriptor.shard_id || shard.name.as_ref() != descriptor.name.as_str() {
         return Err(shard_validation_error(format!(
             "shard identity mismatch: expected {} (`{}`), got {} (`{}`)",
             descriptor.shard_id, descriptor.name, shard.shard_id, shard.name
         )));
     }
-    if shard.depends_on != descriptor.depends_on {
+    if shard.depends_on.as_ref() != descriptor.depends_on.as_slice() {
         return Err(shard_validation_error(format!(
             "shard {} (`{}`) depends_on mismatch against shell descriptor",
             shard.shard_id, shard.name
         )));
     }
     let expected_records = usize::try_from(descriptor.record_count).unwrap_or(usize::MAX);
-    if shard.bodies.len() != expected_records {
+    if shard.body.slot_count() != expected_records || shard.global_slots.len() != expected_records {
         return Err(shard_validation_error(format!(
             "shard {} (`{}`) body count {} != descriptor record_count {}",
             shard.shard_id,
             shard.name,
-            shard.bodies.len(),
+            shard.body.slot_count(),
             descriptor.record_count
         )));
     }
-    validate_bodies_against_directory(shard.shard_id, &shard.bodies, directory, routes)
+    validate_body_block_against_directory(
+        shard.shard_id,
+        &shard.global_slots,
+        &shard.body,
+        directory,
+        catalog,
+    )
 }
 
-fn validate_bodies_against_directory<D: ShardDirectoryView>(
+fn validate_body_block_against_directory<D: ShardDirectoryView>(
     owner_shard: u32,
-    bodies: &[ShardFragmentBody],
+    global_slots: &[u32],
+    body: &CompactBodyBlock,
     directory: &D,
-    routes: &[crate::ShardRouteRecord],
+    catalog: &CompactProtocol,
 ) -> Result<()> {
-    let mut expected_local = 0u32;
+    let dir_len = directory.len();
     let mut prev_global: Option<u32> = None;
-    for entry in bodies {
-        let global_slot = entry.global_slot;
+    for (local_idx, &global_slot) in global_slots.iter().enumerate() {
+        let expected_local = u32::try_from(local_idx)
+            .map_err(|_| shard_validation_error("local_slot overflow".to_string()))?;
         if let Some(prev) = prev_global {
             if global_slot <= prev {
                 return Err(shard_validation_error(format!(
@@ -634,85 +966,103 @@ fn validate_bodies_against_directory<D: ShardDirectoryView>(
         })?;
         if info.owner_shard != owner_shard || info.local_slot != expected_local {
             return Err(shard_validation_error(format!(
-                "shard {owner_shard} body global_slot {global_slot} (`{}`) ownership/local_slot mismatch (expected owner={owner_shard}, local={expected_local}; directory has owner={}, local={})",
-                info.fragment_id, info.owner_shard, info.local_slot
+                "shard {owner_shard} body global_slot {global_slot} (`{}`) ownership/local_slot mismatch",
+                info.fragment_id
             )));
         }
-        expected_local = expected_local
-            .checked_add(1)
-            .ok_or_else(|| shard_validation_error("local_slot overflow".to_string()))?;
-
-        let body = entry.body.as_ref().ok_or_else(|| {
-            shard_validation_error(format!(
-                "shard {owner_shard} body global_slot {global_slot} is missing FragmentList"
-            ))
-        })?;
-        validate_single_body(&info, body, directory, routes)?;
+        validate_single_compact_slot(&info, body, local_idx, dir_len, catalog)?;
     }
     Ok(())
 }
 
-fn validate_single_body<D: ShardDirectoryView>(
+fn validate_single_compact_slot(
     info: &BorrowedShardFragmentInfo<'_>,
-    body: &FragmentList,
-    directory: &D,
-    routes: &[crate::ShardRouteRecord],
+    body: &CompactBodyBlock,
+    local_slot: usize,
+    dir_len: usize,
+    catalog: &CompactProtocol,
 ) -> Result<()> {
+    let ops = body.slot_ops(local_slot);
     let expected_count = usize::try_from(info.fragment_count).unwrap_or(usize::MAX);
-    if body.fragments.len() != expected_count {
+    if ops.len() != expected_count {
         return Err(shard_validation_error(format!(
             "fragment `{}` body length {} != directory fragment_count {}",
             info.fragment_id,
-            body.fragments.len(),
+            ops.len(),
             info.fragment_count
         )));
     }
-    let dir_contains_boundary = info.flags & SHARD_FLAG_CONTAINS_BOUNDARY != 0;
-    if body.contains_boundary != dir_contains_boundary {
+    let dir_contains_boundary = (info.flags & SHARD_FLAG_CONTAINS_BOUNDARY) != 0;
+    let body_contains_boundary =
+        (body.slot_flags.get(local_slot).copied().unwrap_or(0) & SLOT_FLAG_CONTAINS_BOUNDARY) != 0;
+    if body_contains_boundary != dir_contains_boundary {
         return Err(shard_validation_error(format!(
             "fragment `{}` contains_boundary mismatch with directory flags",
             info.fragment_id
         )));
     }
+
+    let comp_count = catalog.components.len();
+    let route_count = catalog.routes.len();
+    let boundary_count = catalog.boundaries.len();
     let mut open_boundary: Option<u32> = None;
-    let mut cursor = BodyEdgeCursor {
-        info,
-        offset: 0,
-        directory,
-    };
-    for (pos, frag) in body.fragments.iter().enumerate() {
+    let mut cursor = BodyEdgeCursor { info, offset: 0 };
+
+    for (pos, &op) in ops.iter().enumerate() {
         let pos_u32 = u32::try_from(pos)
             .map_err(|_| shard_validation_error("fragment index exceeds u32".to_string()))?;
-        match frag.fragment.as_ref() {
-            Some(Fragment::Component(comp)) => {
-                cursor.expect_slot(pos_u32, ShardEdgeKind::Component, &comp.fragment_id)?;
+        match op {
+            CompactOp::Component { target, comp, .. } => {
+                if !comp.is_none() && (comp.0 as usize) >= comp_count {
+                    return Err(shard_validation_error(format!(
+                        "fragment `{}` references out-of-range CompId {}",
+                        info.fragment_id, comp.0
+                    )));
+                }
+                cursor.expect_operand(pos_u32, ShardEdgeKind::Component, target.0, dir_len)?;
             }
-            Some(Fragment::IfCond(ic)) => {
-                let kind = if ic.lazy {
+            CompactOp::IfCond { target, lazy, .. } => {
+                let kind = if lazy {
                     ShardEdgeKind::LazyIf
                 } else {
                     ShardEdgeKind::If
                 };
-                cursor.expect_slot(pos_u32, kind, &ic.fragment_id)?;
+                cursor.expect_operand(pos_u32, kind, target.0, dir_len)?;
             }
-            Some(Fragment::ForLoop(fl)) => {
-                cursor.expect_slot(pos_u32, ShardEdgeKind::For, &fl.fragment_id)?;
-            }
-            Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                cursor.expect_slot(pos_u32, ShardEdgeKind::Attribute, &attr.template)?;
-            }
-            Some(Fragment::Route(route)) => {
-                let operand = cursor.next_operand(pos_u32, ShardEdgeKind::Route)?;
-                let route_idx = usize::try_from(operand).unwrap_or(usize::MAX);
-                let expected_route = routes.get(route_idx).and_then(|r| r.route.as_ref());
-                if expected_route != Some(route) {
-                    return Err(shard_validation_error(format!(
-                        "fragment `{}` route at pos {pos} does not match shell routes[{operand}]",
+            CompactOp::ForLoop(fl_idx) => {
+                let fl = body.for_loops.get(fl_idx as usize).ok_or_else(|| {
+                    shard_validation_error(format!(
+                        "fragment `{}` bad for_loop idx",
                         info.fragment_id
-                    )));
+                    ))
+                })?;
+                cursor.expect_operand(pos_u32, ShardEdgeKind::For, fl.target.0, dir_len)?;
+            }
+            CompactOp::Attribute { operand, flags, .. }
+                if (flags & ATTR_KIND_MASK) == ATTR_KIND_TEMPLATE =>
+            {
+                cursor.expect_operand(pos_u32, ShardEdgeKind::Attribute, operand, dir_len)?;
+            }
+            CompactOp::AttributeExt(ext_idx) => {
+                let ext = body.attr_ext.get(ext_idx as usize).ok_or_else(|| {
+                    shard_validation_error(format!(
+                        "fragment `{}` bad attr_ext idx",
+                        info.fragment_id
+                    ))
+                })?;
+                if !ext.template.is_none() {
+                    cursor.expect_operand(
+                        pos_u32,
+                        ShardEdgeKind::Attribute,
+                        ext.template.0,
+                        dir_len,
+                    )?;
                 }
             }
-            Some(Fragment::Outlet(_)) => {
+            CompactOp::Route(r_idx) => {
+                cursor.expect_operand(pos_u32, ShardEdgeKind::Route, r_idx, route_count)?;
+            }
+            CompactOp::Outlet { .. } => {
                 let operand = cursor.next_operand(pos_u32, ShardEdgeKind::Outlet)?;
                 if operand != 0 {
                     return Err(shard_validation_error(format!(
@@ -721,33 +1071,31 @@ fn validate_single_body<D: ShardDirectoryView>(
                     )));
                 }
             }
-            Some(Fragment::Boundary(boundary)) => {
+            CompactOp::Boundary { idx, .. } => {
+                let b = catalog.boundaries.get(idx as usize).ok_or_else(|| {
+                    shard_validation_error(format!(
+                        "fragment `{}` boundary idx {idx} >= {boundary_count}",
+                        info.fragment_id
+                    ))
+                })?;
                 if open_boundary.is_some() {
                     return Err(shard_validation_error(format!(
                         "fragment `{}` has nested/unbalanced boundary {}",
-                        info.fragment_id, boundary.declaration_id
+                        info.fragment_id, b.declaration_id
                     )));
                 }
-                open_boundary = Some(boundary.declaration_id);
-                if directory
-                    .slot_by_id(boundary.owner_fragment_id.as_str())
-                    .is_none()
-                {
-                    return Err(shard_validation_error(format!(
-                        "fragment `{}` boundary {} references unknown owner `{}`",
-                        info.fragment_id, boundary.declaration_id, boundary.owner_fragment_id
-                    )));
-                }
-                if !boundary.fallback_fragment_id.is_empty() {
-                    cursor.expect_slot(
+                open_boundary = Some(b.declaration_id);
+                if !b.fallback_frag.is_none() {
+                    cursor.expect_operand(
                         pos_u32,
                         ShardEdgeKind::BoundaryFallback,
-                        &boundary.fallback_fragment_id,
+                        b.fallback_frag.0,
+                        dir_len,
                     )?;
                 }
             }
-            Some(Fragment::BoundaryEnd(decl_id)) => match open_boundary.take() {
-                Some(open_id) if open_id == *decl_id => {}
+            CompactOp::BoundaryEnd(decl_id) => match open_boundary.take() {
+                Some(open_id) if open_id == decl_id => {}
                 _ => {
                     return Err(shard_validation_error(format!(
                         "fragment `{}` has unbalanced boundary_end {decl_id}",
@@ -775,24 +1123,29 @@ fn validate_single_body<D: ShardDirectoryView>(
     Ok(())
 }
 
-struct BodyEdgeCursor<'a, D: ShardDirectoryView> {
+struct BodyEdgeCursor<'a> {
     info: &'a BorrowedShardFragmentInfo<'a>,
     offset: usize,
-    directory: &'a D,
 }
 
-impl<D: ShardDirectoryView> BodyEdgeCursor<'_, D> {
-    fn expect_slot(&mut self, pos: u32, kind: ShardEdgeKind, target_id: &str) -> Result<()> {
-        let expected_slot = self.directory.slot_by_id(target_id).ok_or_else(|| {
-            shard_validation_error(format!(
-                "fragment `{}` references unknown target `{target_id}`",
-                self.info.fragment_id
-            ))
-        })?;
-        let actual_slot = self.next_operand(pos, kind)?;
-        if actual_slot != expected_slot {
+impl BodyEdgeCursor<'_> {
+    fn expect_operand(
+        &mut self,
+        pos: u32,
+        kind: ShardEdgeKind,
+        body_operand: u32,
+        upper_bound: usize,
+    ) -> Result<()> {
+        if (body_operand as usize) >= upper_bound {
             return Err(shard_validation_error(format!(
-                "fragment `{}` edge at pos {pos} target mismatch: directory has slot {actual_slot}, body targets `{target_id}` (slot {expected_slot})",
+                "fragment `{}` edge operand {body_operand} out of range (bound={upper_bound})",
+                self.info.fragment_id
+            )));
+        }
+        let dir_operand = self.next_operand(pos, kind)?;
+        if dir_operand != body_operand {
+            return Err(shard_validation_error(format!(
+                "fragment `{}` edge at pos {pos} target mismatch: directory has {dir_operand}, body has {body_operand}",
                 self.info.fragment_id
             )));
         }
@@ -820,67 +1173,71 @@ impl<D: ShardDirectoryView> BodyEdgeCursor<'_, D> {
 
 #[cold]
 #[inline(never)]
-fn invalid_magic_error(kind: &str) -> ProtocolError {
-    ProtocolError::Validation(format!("{kind} binary is missing expected magic prefix"))
-}
-
-#[cold]
-#[inline(never)]
 fn shard_validation_error(message: String) -> ProtocolError {
     ProtocolError::Validation(message)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler-ir"))]
 mod tests {
     use super::*;
-    use crate::{ShardRouteRecord, WebUIFragment, WebUIProtocol};
+    use crate::{FragmentList, WebUIFragment, WebUIFragmentRoute, WebUIProtocol};
 
     fn sample_shell_and_shard() -> (ProtocolShell, Vec<u8>, ProtocolShard, Vec<u8>) {
-        let mut catalog = WebUIProtocol::new(HashMap::new());
-        catalog.build_id =
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(crate::web_ui_fragment::Fragment::Route(Box::new(
+                        WebUIFragmentRoute {
+                            path: "/mail".to_string(),
+                            fragment_id: "mail-page".to_string(),
+                            ..Default::default()
+                        },
+                    ))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "mail-page".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<main>Mail</main>")],
+                contains_boundary: false,
+            },
+        );
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.build_id =
             "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
 
-        let route = WebUIFragmentRoute {
-            path: "/mail".to_string(),
-            fragment_id: "mail-page".to_string(),
-            ..Default::default()
-        };
-
-        let entry_body = FragmentList {
-            fragments: vec![WebUIFragment {
-                fragment: Some(Fragment::Route(Box::new(route.clone()))),
-            }],
-            contains_boundary: false,
-        };
-        let mail_body = FragmentList {
-            fragments: vec![WebUIFragment::raw("<main>Mail</main>")],
-            contains_boundary: false,
-        };
+        let sorted_ids = vec!["index.html".to_string(), "mail-page".to_string()];
+        let owners = vec![0u32, 1u32];
+        let mut lowered = lower_sharded_ir(&ir, &sorted_ids, &owners, 1).expect("lower");
+        let (mail_slots, mail_body) = lowered.shard_bodies.remove(0);
 
         let shard = ProtocolShard {
-            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
-            build_id: catalog.build_id.clone(),
+            build_id: ir.build_id.as_str().into(),
             shard_id: 1,
-            name: "mail".to_string(),
-            depends_on: Vec::new(),
-            bodies: vec![ShardFragmentBody {
-                global_slot: 1,
-                body: Some(mail_body),
-            }],
+            name: "mail".into(),
+            depends_on: Box::default(),
+            global_slots: mail_slots.into_boxed_slice(),
+            body: mail_body,
         };
         let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
         let shard_hash = sha256_prefixed(&shard_bytes);
 
+        let route_idx = lowered.route_idx_by_pos[&(0, 0)];
         let shell = ProtocolShell {
             schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
-            catalog: Some(catalog),
+            catalog: lowered.catalog,
             entry_id: "index.html".to_string(),
+            shell_global_slots: lowered.shell_global_slots,
             directory: vec![
                 ShardFragmentInfo {
                     fragment_id: "index.html".to_string(),
                     owner_shard: 0,
                     local_slot: 0,
-                    edge_words: vec![0, ShardEdgeKind::Route as u32, 0],
+                    edge_words: vec![0, ShardEdgeKind::Route as u32, route_idx],
                     flags: SHARD_FLAG_REACHES_ROUTE | SHARD_FLAG_HAS_DIRECT_ROUTE,
                     fragment_count: 1,
                 },
@@ -893,10 +1250,6 @@ mod tests {
                     fragment_count: 1,
                 },
             ],
-            shell_bodies: vec![ShardFragmentBody {
-                global_slot: 0,
-                body: Some(entry_body),
-            }],
             shards: vec![ProtocolShardDescriptor {
                 shard_id: 1,
                 name: "mail".to_string(),
@@ -912,7 +1265,6 @@ mod tests {
             boundaries: Vec::new(),
             has_virtual_repeats: false,
             misplaced_streaming_root_openings: false,
-            routes: vec![ShardRouteRecord { route: Some(route) }],
         };
         let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
         (shell, shell_bytes, shard, shard_bytes)
@@ -923,19 +1275,18 @@ mod tests {
         let (shell, shell_bytes, shard, shard_bytes) = sample_shell_and_shard();
 
         // Monolithic decoder MUST reject shell & shard magic envelopes immediately.
-        assert!(WebUIProtocol::from_protobuf(&shell_bytes).is_err());
-        assert!(WebUIProtocol::from_protobuf(&shard_bytes).is_err());
+        assert!(CompactProtocol::from_bytes(&shell_bytes).is_err());
+        assert!(CompactProtocol::from_bytes(&shard_bytes).is_err());
 
         let decoded_shell = decode_protocol_shell(&shell_bytes).expect("decode shell");
         assert_eq!(decoded_shell, shell);
 
-        let build_id = &decoded_shell.catalog.as_ref().expect("catalog").build_id;
         let decoded_shard = decode_protocol_shard(
             &shard_bytes,
-            build_id,
+            &decoded_shell.catalog.build_id,
             &decoded_shell.shards[0],
             &decoded_shell.directory,
-            &decoded_shell.routes,
+            &decoded_shell.catalog,
         )
         .expect("decode shard");
         assert_eq!(decoded_shard, shard);
@@ -944,17 +1295,16 @@ mod tests {
     #[test]
     fn tampered_shard_digest_and_mismatched_edges_are_rejected() {
         let (shell, _, _, mut shard_bytes) = sample_shell_and_shard();
-        let build_id = &shell.catalog.as_ref().expect("catalog").build_id;
 
         // Flip a payload byte -> SHA-256 verification fails.
         let last = shard_bytes.len() - 1;
         shard_bytes[last] ^= 0xff;
         assert!(decode_protocol_shard(
             &shard_bytes,
-            build_id,
+            &shell.catalog.build_id,
             &shell.shards[0],
             &shell.directory,
-            &shell.routes,
+            &shell.catalog,
         )
         .is_err());
     }

@@ -410,4 +410,105 @@ mod tests {
         plugin.on_element_data(&data, &mut writer).unwrap();
         assert_eq!(writer.output, "");
     }
+
+    #[test]
+    fn test_fast_v2_for_and_if_emit_nonempty_deterministic_binding_markers() {
+        use crate::{RenderOptions, WebUIHandler};
+        use webui_parser::{
+            plugin::fast_v2::FastV2ParserPlugin, ComponentRegistration, HtmlParser,
+        };
+        use webui_protocol::WebUIProtocol;
+
+        let mut parser = HtmlParser::with_plugin(Box::new(FastV2ParserPlugin::new()));
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "list-view",
+                concat!(
+                    r#"<f-template name="list-view" shadowrootmode="open"><template>"#,
+                    r#"<f-when value="{{show}}"><span>shown</span></f-when>"#,
+                    r#"<f-repeat value="{{item in items}}"><li>{{item}}</li></f-repeat>"#,
+                    r#"</template></f-template>"#,
+                ),
+                None,
+                true,
+            ))
+            .unwrap();
+        parser
+            .parse("index.html", "<list-view></list-view>")
+            .unwrap();
+        let mut protocol = WebUIProtocol::new(parser.into_fragment_records());
+        protocol
+            .components
+            .entry("list-view".to_string())
+            .or_default()
+            .uses_shadow_dom = true;
+        protocol.populate_style_closures(&["index.html"]);
+        let handler = WebUIHandler::with_plugin(|| Box::new(FastV2HydrationPlugin::new()));
+        let mut writer = TestWriter::new();
+        handler
+            .handle(
+                &protocol,
+                &serde_json::json!({ "show": true, "items": ["a", "b"] }),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .unwrap();
+
+        // Neither `<if>` nor `<for>` markers may carry an empty binding name (`$$$$fe-b-->`),
+        // and each start marker must pair with a matching end marker carrying the same name.
+        assert!(
+            !writer.output.contains("$$$$fe-b-->"),
+            "FAST v2 markers must carry non-empty names: {}",
+            writer.output
+        );
+        let starts: Vec<&str> = writer
+            .output
+            .match_indices("<!--fe-b$$start$$")
+            .map(|(i, _)| {
+                let tail = &writer.output[i + "<!--fe-b$$start$$".len()..];
+                let end = tail.find("$$fe-b-->").unwrap();
+                &tail[..end]
+            })
+            .collect();
+        let ends: Vec<&str> = writer
+            .output
+            .match_indices("<!--fe-b$$end$$")
+            .map(|(i, _)| {
+                let tail = &writer.output[i + "<!--fe-b$$end$$".len()..];
+                let end = tail.find("$$fe-b-->").unwrap();
+                &tail[..end]
+            })
+            .collect();
+        assert_eq!(
+            starts.len(),
+            4,
+            "expected markers for <if>, <for>, and 2 item bindings: {}",
+            writer.output
+        );
+        // Every start payload must have a matching end payload (nesting reverses the inner ones).
+        let mut sorted_starts = starts.clone();
+        let mut sorted_ends = ends.clone();
+        sorted_starts.sort_unstable();
+        sorted_ends.sort_unstable();
+        assert_eq!(
+            sorted_starts, sorted_ends,
+            "start/end marker payloads must match: {}",
+            writer.output
+        );
+        assert!(
+            starts.iter().any(|p| p.starts_with("0$$~f"))
+                && starts.iter().any(|p| p.starts_with("1$$~f")),
+            "expected deterministic synthetic IDs for <if> and <for>: {starts:?}"
+        );
+        for payload in &starts {
+            let mut parts = payload.split("$$");
+            let idx = parts.next().unwrap();
+            let name = parts.next().unwrap();
+            assert!(
+                !idx.is_empty() && !name.is_empty(),
+                "bad marker payload: {payload}"
+            );
+        }
+    }
 }

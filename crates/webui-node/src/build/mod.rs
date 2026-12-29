@@ -257,8 +257,8 @@ pub(super) fn js_build_result(
 ) -> napi::Result<JsBuildResult> {
     let (js_ssr, js_ssr_declaration) = if emit_cfg.emit_ssr {
         let ssr_plugin = resolve_build_js_ssr_plugin(plugin)?;
-        let code = webui::emit_js_ssr(
-            &result.protocol,
+        let code = webui::emit_js_ssr_from_protobuf(
+            &result.protocol_bytes,
             &webui::JsSsrOptions {
                 default_entry: default_entry.to_string(),
                 plugin: ssr_plugin,

@@ -12,7 +12,8 @@ use std::collections::HashSet;
 
 #[cfg(feature = "serde-json")]
 use serde_json::{Map, Value};
-use webui_protocol::{HydrationReadField, HydrationReadPlan, HydrationReadScope, WebUIProtocol};
+use webui_protocol::compact::{CompactReadField, CompactReadPlan, CompactReadScope};
+use webui_protocol::CompactProtocol;
 #[cfg(feature = "streaming-tape")]
 use webui_state::{OwnedObject, OwnedValue, StateKind, StateRef};
 
@@ -24,13 +25,50 @@ pub(crate) fn compact_string_length(byte_len: usize) -> bool {
     byte_len >= 1024
 }
 
+/// Owned field segment stored in `'static` [`FrozenEventRoot`] continuations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedReadField {
+    pub(crate) key: Box<str>,
+    pub(crate) array_index: Option<u32>,
+}
+
+/// Read-path view abstraction unifying borrowed compact field slices and owned
+/// frozen field slices.
+pub(crate) trait ReadFieldView {
+    fn key<'a>(&'a self, protocol: Option<&'a CompactProtocol>) -> &'a str;
+    fn array_index(&self) -> Option<u32>;
+}
+
+impl ReadFieldView for OwnedReadField {
+    #[inline]
+    fn key<'a>(&'a self, _protocol: Option<&'a CompactProtocol>) -> &'a str {
+        &self.key
+    }
+    #[inline]
+    fn array_index(&self) -> Option<u32> {
+        self.array_index
+    }
+}
+
+impl ReadFieldView for CompactReadField {
+    #[inline]
+    fn key<'a>(&'a self, protocol: Option<&'a CompactProtocol>) -> &'a str {
+        protocol.map_or("", |p| p.str(self.key))
+    }
+    #[inline]
+    fn array_index(&self) -> Option<u32> {
+        self.array_index_opt()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Selector<'a> {
-    plan: &'a HydrationReadPlan,
+    plan: &'a CompactReadPlan,
     node: u32,
 }
 
 pub(crate) struct ReadSelection<'a> {
+    pub(crate) protocol: &'a CompactProtocol,
     // Sorted by root key name; avoids BTreeMap<&str, Vec<Selector>> monomorphization bloat.
     roots: Vec<(&'a str, Vec<Selector<'a>>)>,
     active_lazy: Option<HashSet<&'a str>>,
@@ -42,34 +80,38 @@ pub(crate) struct ReadSelection<'a> {
 // closed lazy regions) keep the same input and never expand a repeat callsite.
 pub(crate) struct FrozenEventRoot {
     pub(crate) key: Box<str>,
-    paths: Box<[Box<[HydrationReadField]>]>,
+    paths: Box<[Box<[OwnedReadField]>]>,
     compact_lengths: bool,
 }
 
 fn event_paths<'a>(
+    protocol: &'a CompactProtocol,
     selectors: &[Selector<'a>],
     active_lazy: Option<&HashSet<&str>>,
     mut compact_lengths: bool,
 ) -> Result<EventPaths<'a>> {
-    let mut paths = Vec::new();
+    let hr = &protocol.hydration_reads;
+    let mut paths: Vec<&'a [CompactReadField]> = Vec::new();
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
     for &Selector { plan, node } in selectors {
+        let plan_nodes = hr.plan_nodes(plan);
         pending.push(node);
         seen.clear();
         while let Some(id) = pending.pop() {
             if !seen.insert(id) {
                 continue;
             }
-            let node = plan.nodes.get(id as usize).ok_or_else(invalid_plan)?;
-            // Keep the actual value at a structural read, never a wire
-            // truthiness placeholder. A repeat observes its collection;
-            // there is no need to expand paths across all its items.
-            for path in node
-                .values
+            let node = plan_nodes.get(id as usize).ok_or_else(invalid_plan)?;
+            for path in hr
+                .node_values(node)
                 .iter()
-                .map(|p| p.path.as_slice())
-                .chain(node.repeats.iter().map(|edge| edge.collection.as_slice()))
+                .map(|p| hr.path_fields(p))
+                .chain(
+                    hr.node_repeats(node)
+                        .iter()
+                        .map(|edge| hr.repeat_fields(edge)),
+                )
             {
                 if path.is_empty() {
                     return Ok(EventPaths {
@@ -80,26 +122,29 @@ fn event_paths<'a>(
                 paths.push(path);
             }
             pending.extend(
-                node.scopes
+                hr.node_scopes(node)
                     .iter()
-                    .filter(|edge| scope_is_active(edge, active_lazy))
+                    .filter(|edge| scope_is_active(protocol, edge, active_lazy))
                     .map(|edge| edge.node),
             );
         }
     }
     crate::small_sort::sort_by(&mut paths, |a, b| {
-        a.iter().map(|f| &f.key).cmp(b.iter().map(|f| &f.key))
+        a.iter()
+            .map(|f| protocol.str(f.key))
+            .cmp(b.iter().map(|f| protocol.str(f.key)))
     });
-    // Compare each candidate with the last retained prefix. An owned
-    // argument must be moved just once even if a descendant is also read.
     paths.dedup_by(|candidate, prefix| {
-        let covered = candidate.starts_with(prefix);
-        // A whole `.length` includes `.length.child` for an object. Dropping
-        // that redundant path must not turn a mixed string read into proof
-        // that its length was the only argument.
+        let covered = candidate.len() >= prefix.len()
+            && candidate
+                .iter()
+                .zip(prefix.iter())
+                .all(|(a, b)| a.key == b.key && a.array_index == b.array_index);
         if covered
             && candidate.len() > prefix.len()
-            && prefix.last().is_some_and(|f| f.key == "length")
+            && prefix
+                .last()
+                .is_some_and(|f| protocol.str(f.key) == "length")
         {
             compact_lengths = false;
         }
@@ -112,7 +157,7 @@ fn event_paths<'a>(
 }
 
 pub(crate) struct EventPaths<'a> {
-    pub(crate) paths: Vec<&'a [HydrationReadField]>,
+    pub(crate) paths: Vec<&'a [CompactReadField]>,
     pub(crate) compact_lengths: bool,
 }
 
@@ -123,7 +168,7 @@ impl FrozenEventRoot {
 
     #[cfg(feature = "serde-json")]
     pub(crate) fn snapshot(&self, input: SnapshotInput<'_>) -> Value {
-        snapshot_paths(&self.paths, input, self.compact_lengths)
+        snapshot_paths(None, &self.paths, input, self.compact_lengths)
     }
 
     #[cfg(feature = "serde-json")]
@@ -133,10 +178,11 @@ impl FrozenEventRoot {
         }
         self.paths.iter().enumerate().all(|(index, path)| {
             path_matches(
+                None,
                 input,
                 frozen,
                 path,
-                self.compact_lengths && sole_length_path(&self.paths, index),
+                self.compact_lengths && sole_length_path(None, &self.paths, index),
             )
         })
     }
@@ -148,10 +194,11 @@ impl FrozenEventRoot {
         }
         self.paths.iter().enumerate().all(|(index, path)| {
             path_matches_state_ref(
+                None,
                 input,
                 frozen,
                 path,
-                self.compact_lengths && sole_length_path(&self.paths, index),
+                self.compact_lengths && sole_length_path(None, &self.paths, index),
             )
         })
     }
@@ -164,10 +211,11 @@ impl FrozenEventRoot {
         let mut projected = OwnedValue::Null;
         for (index, path) in self.paths.iter().enumerate() {
             copy_state_ref_path_owned(
+                None,
                 input,
                 path,
                 &mut projected,
-                self.compact_lengths && sole_length_path(&self.paths, index),
+                self.compact_lengths && sole_length_path(None, &self.paths, index),
             );
         }
         projected
@@ -180,13 +228,14 @@ impl FrozenEventRoot {
 }
 
 #[cfg(feature = "serde-json")]
-pub(crate) fn snapshot_paths<P: AsRef<[HydrationReadField]>>(
+pub(crate) fn snapshot_paths<F: ReadFieldView, P: AsRef<[F]>>(
+    protocol: Option<&CompactProtocol>,
     paths: &[P],
     mut input: SnapshotInput<'_>,
     compact_lengths: bool,
 ) -> Value {
     if let SnapshotInput::Owned(value) = input {
-        project_owned_paths(value, paths, compact_lengths);
+        project_owned_paths(protocol, value, paths, compact_lengths);
         return value.take();
     }
     let mut projected = Value::Null;
@@ -195,9 +244,10 @@ pub(crate) fn snapshot_paths<P: AsRef<[HydrationReadField]>>(
     } else {
         for (index, path) in paths.iter().enumerate() {
             input.reborrow().copy_path(
+                protocol,
                 path.as_ref(),
                 &mut projected,
-                compact_lengths && sole_length_path(paths, index),
+                compact_lengths && sole_length_path(protocol, paths, index),
             );
         }
     }
@@ -206,15 +256,25 @@ pub(crate) fn snapshot_paths<P: AsRef<[HydrationReadField]>>(
 
 // Canonical paths are sorted and prefix-free. A length leaf is exclusive
 // exactly when neither neighbor reads the same parent.
-fn sole_length_path<P: AsRef<[HydrationReadField]>>(paths: &[P], index: usize) -> bool {
+fn sole_length_path<F: ReadFieldView, P: AsRef<[F]>>(
+    protocol: Option<&CompactProtocol>,
+    paths: &[P],
+    index: usize,
+) -> bool {
     let Some((last, parent)) = paths[index].as_ref().split_last() else {
         return false;
     };
-    last.key == "length"
-        && (index == 0 || !paths[index - 1].as_ref().starts_with(parent))
+    let same_parent = |other: &[F]| {
+        other.len() >= parent.len()
+            && other.iter().zip(parent.iter()).all(|(a, b)| {
+                a.key(protocol) == b.key(protocol) && a.array_index() == b.array_index()
+            })
+    };
+    last.key(protocol) == "length"
+        && (index == 0 || !same_parent(paths[index - 1].as_ref()))
         && paths
             .get(index + 1)
-            .is_none_or(|next| !next.as_ref().starts_with(parent))
+            .is_none_or(|next| !same_parent(next.as_ref()))
 }
 
 #[cfg(feature = "serde-json")]
@@ -270,6 +330,7 @@ impl<'a> ReadSelection<'a> {
 
     fn prepare_paths(&self, key: &str, selectors: &[Selector<'a>]) -> Result<EventPaths<'a>> {
         event_paths(
+            self.protocol,
             selectors,
             self.active_lazy.as_ref(),
             self.can_compact_strings(key),
@@ -291,6 +352,7 @@ impl<'a> ReadSelection<'a> {
                 projected.insert(
                     key,
                     snapshot_paths(
+                        Some(self.protocol),
                         &reads.paths,
                         SnapshotInput::Owned(&mut value),
                         reads.compact_lengths,
@@ -308,7 +370,18 @@ impl<'a> ReadSelection<'a> {
                 let reads = self.prepare_paths(key, selectors)?;
                 Ok(FrozenEventRoot {
                     key: key.into(),
-                    paths: reads.paths.into_iter().map(Box::from).collect(),
+                    paths: reads
+                        .paths
+                        .into_iter()
+                        .map(|path| {
+                            path.iter()
+                                .map(|f| OwnedReadField {
+                                    key: self.protocol.str(f.key).into(),
+                                    array_index: f.array_index_opt(),
+                                })
+                                .collect::<Box<[_]>>()
+                        })
+                        .collect(),
                     compact_lengths: reads.compact_lengths,
                 })
             })
@@ -360,24 +433,31 @@ impl SnapshotInput<'_> {
         }
     }
 
-    fn copy_path(mut self, path: &[HydrationReadField], mut target: &mut Value, compact: bool) {
+    fn copy_path<F: ReadFieldView>(
+        mut self,
+        protocol: Option<&CompactProtocol>,
+        path: &[F],
+        mut target: &mut Value,
+        compact: bool,
+    ) {
         for (position, field) in path.iter().enumerate() {
+            let key = field.key(protocol);
             match self.value() {
                 Value::Object(_) => {
                     if target.is_null() {
                         *target = Value::Object(Map::new());
                     }
-                    let Some(child) = self.child(field.key.as_str()) else {
+                    let Some(child) = self.child(key) else {
                         return;
                     };
                     self = child;
-                    target = &mut target[field.key.as_str()];
+                    target = &mut target[key];
                 }
                 Value::Array(items) => {
                     if target.is_null() {
                         *target = Value::Array(vec![Value::Null; items.len()]);
                     }
-                    let Some(index) = field.array_index.map(|i| i as usize) else {
+                    let Some(index) = field.array_index().map(|i| i as usize) else {
                         return;
                     };
                     let Some(child) = self.child(index) else {
@@ -386,7 +466,7 @@ impl SnapshotInput<'_> {
                     self = child;
                     target = &mut target[index];
                 }
-                Value::String(text) if field.key == "length" && position + 1 == path.len() => {
+                Value::String(text) if key == "length" && position + 1 == path.len() => {
                     if compact && compact_string_length(text.len()) {
                         *target = string_length_shape(text.len());
                     } else {
@@ -404,23 +484,25 @@ impl SnapshotInput<'_> {
 // Compare the same structure we would copy. Do not clone a large authored
 // leaf (or walk any unused sibling) to discover that a resume changed nothing.
 #[cfg(feature = "serde-json")]
-fn path_matches(
+fn path_matches<F: ReadFieldView>(
+    protocol: Option<&CompactProtocol>,
     mut input: &Value,
     mut frozen: &Value,
-    path: &[HydrationReadField],
+    path: &[F],
     compact: bool,
 ) -> bool {
     for (position, field) in path.iter().enumerate() {
+        let key = field.key(protocol);
         let (next, prior) = match (input, frozen) {
-            (Value::Object(a), Value::Object(b)) => (a.get(&field.key), b.get(&field.key)),
+            (Value::Object(a), Value::Object(b)) => (a.get(key), b.get(key)),
             (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
-                let Some(index) = field.array_index else {
+                let Some(index) = field.array_index() else {
                     return true;
                 };
                 (a.get(index as usize), b.get(index as usize))
             }
             (Value::Array(_) | Value::Object(_), _) => return false,
-            (Value::String(text), _) if field.key == "length" && position + 1 == path.len() => {
+            (Value::String(text), _) if key == "length" && position + 1 == path.len() => {
                 if compact && compact_string_length(text.len()) {
                     return frozen.get("length") == Some(&Value::from(text.len()));
                 }
@@ -438,29 +520,31 @@ fn path_matches(
 }
 
 #[cfg(feature = "streaming-tape")]
-fn copy_state_ref_path_owned(
+fn copy_state_ref_path_owned<F: ReadFieldView>(
+    protocol: Option<&CompactProtocol>,
     mut current: StateRef<'_>,
-    path: &[HydrationReadField],
+    path: &[F],
     mut target: &mut OwnedValue,
     compact: bool,
 ) {
     for (position, field) in path.iter().enumerate() {
+        let key = field.key(protocol);
         match current.kind() {
             StateKind::Object(obj) => {
                 if matches!(target, OwnedValue::Null) {
                     *target = OwnedValue::Object(OwnedObject::new());
                 }
-                let Some(child) = obj.get(&field.key) else {
+                let Some(child) = obj.get(key) else {
                     return;
                 };
                 current = child;
                 let Some(target_obj) = target.as_object_mut() else {
                     return;
                 };
-                if !target_obj.contains_key(&field.key) {
-                    target_obj.insert(field.key.as_str(), OwnedValue::Null);
+                if !target_obj.contains_key(key) {
+                    target_obj.insert(key, OwnedValue::Null);
                 }
-                let Some(next) = target_obj.get_mut(&field.key) else {
+                let Some(next) = target_obj.get_mut(key) else {
                     return;
                 };
                 target = next;
@@ -469,7 +553,7 @@ fn copy_state_ref_path_owned(
                 if matches!(target, OwnedValue::Null) {
                     *target = OwnedValue::Array(vec![OwnedValue::Null; items.len()]);
                 }
-                let Some(index) = field.array_index.map(|i| i as usize) else {
+                let Some(index) = field.array_index().map(|i| i as usize) else {
                     return;
                 };
                 let Some(child) = items.get(index) else {
@@ -481,7 +565,7 @@ fn copy_state_ref_path_owned(
                 };
                 target = next;
             }
-            StateKind::Str(text) if field.key == "length" && position + 1 == path.len() => {
+            StateKind::Str(text) if key == "length" && position + 1 == path.len() => {
                 if compact && compact_string_length(text.len()) {
                     *target = owned_string_length_shape(text.len());
                 } else {
@@ -496,23 +580,25 @@ fn copy_state_ref_path_owned(
 }
 
 #[cfg(feature = "streaming-tape")]
-fn path_matches_state_ref(
+fn path_matches_state_ref<F: ReadFieldView>(
+    protocol: Option<&CompactProtocol>,
     mut input: StateRef<'_>,
     mut frozen: StateRef<'_>,
-    path: &[HydrationReadField],
+    path: &[F],
     compact: bool,
 ) -> bool {
     for (position, field) in path.iter().enumerate() {
+        let key = field.key(protocol);
         let (next, prior) = match (input.kind(), frozen.kind()) {
-            (StateKind::Object(a), StateKind::Object(b)) => (a.get(&field.key), b.get(&field.key)),
+            (StateKind::Object(a), StateKind::Object(b)) => (a.get(key), b.get(key)),
             (StateKind::Array(a), StateKind::Array(b)) if a.len() == b.len() => {
-                let Some(index) = field.array_index else {
+                let Some(index) = field.array_index() else {
                     return true;
                 };
                 (a.get(index as usize), b.get(index as usize))
             }
             (StateKind::Array(_) | StateKind::Object(_), _) => return false,
-            (StateKind::Str(text), _) if field.key == "length" && position + 1 == path.len() => {
+            (StateKind::Str(text), _) if key == "length" && position + 1 == path.len() => {
                 if compact && compact_string_length(text.len()) {
                     return match frozen.kind() {
                         StateKind::Str(prior_text) => prior_text.len() == text.len(),
@@ -528,9 +614,7 @@ fn path_matches_state_ref(
             _ => {
                 return match frozen.kind() {
                     StateKind::Array(_) | StateKind::Object(_) => false,
-                    StateKind::Str(_) if field.key == "length" && position + 1 == path.len() => {
-                        false
-                    }
+                    StateKind::Str(_) if key == "length" && position + 1 == path.len() => false,
                     _ => true,
                 };
             }
@@ -545,26 +629,30 @@ fn path_matches_state_ref(
 }
 
 pub(crate) fn has_narrow_roots<'a>(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     mut tags: impl Iterator<Item = &'a str>,
     whole: KeyView<'_>,
 ) -> bool {
-    !protocol.hydration_reads.is_empty()
+    let hr = &protocol.hydration_reads;
+    !hr.plans.is_empty()
         && tags.any(|tag| {
             let owner = protocol
-                .client_fragments
-                .get(tag)
-                .map_or(tag, |frag| frag.owner.as_str());
-            protocol.hydration_reads.get(owner).is_some_and(|plan| {
-                plan.roots.iter().any(|root| {
-                    root.reaches_event && root.key != STATE_INJECT_KEY && !whole.contains(&root.key)
+                .client_fragment(tag)
+                .map_or(tag, |frag| protocol.str(frag.owner));
+            protocol
+                .component_id(owner)
+                .and_then(|cid| protocol.hydration_read_plan(cid))
+                .is_some_and(|plan| {
+                    hr.plan_roots(plan).iter().any(|root| {
+                        let key = protocol.str(root.key);
+                        root.reaches_event && key != STATE_INJECT_KEY && !whole.contains(key)
+                    })
                 })
-            })
         })
 }
 
 pub(crate) fn select<'a, 'b>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     tags: impl Iterator<Item = &'b str> + Clone,
     whole: KeyView<'_>,
     allow_lazy_updates: bool,
@@ -573,7 +661,7 @@ pub(crate) fn select<'a, 'b>(
 }
 
 pub(crate) fn select_checked<'a, 'b>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     tags: impl Iterator<Item = &'b str> + Clone,
     whole: KeyView<'_>,
     allow_lazy_updates: bool,
@@ -582,41 +670,43 @@ pub(crate) fn select_checked<'a, 'b>(
     if !has_narrow_roots(protocol, tags.clone(), whole) {
         return Ok(None);
     }
+    let hr = &protocol.hydration_reads;
     let mut plans = Vec::new();
     let mut owners = HashSet::new();
-    // Updates may open a lazy region not present at its checkpoint.
     let mut active_lazy = (!allow_lazy_updates).then(HashSet::new);
     for tag in tags {
-        let owner = match protocol.client_fragments.get_key_value(tag) {
-            Some((id, fragment)) => {
+        let owner = match protocol.client_fragment(tag) {
+            Some(fragment) => {
                 if fragment.entry {
                     if let Some(active) = &mut active_lazy {
-                        active.insert(id.as_str());
+                        active.insert(protocol.str(fragment.id));
                     }
                 }
-                fragment.owner.as_str()
+                protocol.str(fragment.owner)
             }
             None => tag,
         };
-        if let Some((owner, plan)) = protocol.hydration_reads.get_key_value(owner) {
-            if owners.insert(owner.as_str()) {
-                plans.push(plan);
+        if let Some(cid) = protocol.component_id(owner) {
+            if let Some(plan) = protocol.hydration_read_plan(cid) {
+                if owners.insert(cid) {
+                    plans.push(plan);
+                }
             }
         }
     }
 
     let mut roots: Vec<(&str, Vec<Selector<'_>>)> = Vec::new();
     let mut search = EventSearch::default();
-    for plan in &plans {
-        for root in &plan.roots {
+    for &plan in &plans {
+        for root in hr.plan_roots(plan) {
+            let key = protocol.str(root.key);
             if root.reaches_event
-                && root.key != STATE_INJECT_KEY
-                && !whole.contains(&root.key)
+                && key != STATE_INJECT_KEY
+                && !whole.contains(key)
                 && (!plan.has_lazy_edges
                     || active_lazy.is_none()
-                    || search.reaches_event(plan, root.node, active_lazy.as_ref())?)
+                    || search.reaches_event(protocol, plan, root.node, active_lazy.as_ref())?)
             {
-                let key = root.key.as_str();
                 if let Err(pos) = roots.binary_search_by(|(k, _)| k.cmp(&key)) {
                     roots.insert(pos, (key, Vec::new()));
                     check_root_count(roots.len())?;
@@ -627,10 +717,9 @@ pub(crate) fn select_checked<'a, 'b>(
     if roots.is_empty() {
         return Ok(None);
     }
-    // Once a startup key is present, all reachable readers must see their paths.
     for plan in plans {
-        for root in &plan.roots {
-            let key = root.key.as_str();
+        for root in hr.plan_roots(plan) {
+            let key = protocol.str(root.key);
             if let Ok(pos) = roots.binary_search_by(|(k, _)| k.cmp(&key)) {
                 roots[pos].1.push(Selector {
                     plan,
@@ -639,7 +728,11 @@ pub(crate) fn select_checked<'a, 'b>(
             }
         }
     }
-    Ok(Some(ReadSelection { roots, active_lazy }))
+    Ok(Some(ReadSelection {
+        protocol,
+        roots,
+        active_lazy,
+    }))
 }
 
 #[derive(Default)]
@@ -651,10 +744,13 @@ struct EventSearch {
 impl EventSearch {
     fn reaches_event(
         &mut self,
-        plan: &HydrationReadPlan,
+        protocol: &CompactProtocol,
+        plan: &CompactReadPlan,
         node: u32,
         active_lazy: Option<&HashSet<&str>>,
     ) -> Result<bool> {
+        let hr = &protocol.hydration_reads;
+        let plan_nodes = hr.plan_nodes(plan);
         self.pending.clear();
         self.seen.clear();
         self.pending.push(node);
@@ -663,26 +759,30 @@ impl EventSearch {
                 Ok(_) => continue,
                 Err(pos) => self.seen.insert(pos, id),
             }
-            let node = plan.nodes.get(id as usize).ok_or_else(invalid_plan)?;
+            let node = plan_nodes.get(id as usize).ok_or_else(invalid_plan)?;
             if node.reads_event {
                 return Ok(true);
             }
             self.pending.extend(
-                node.scopes
+                hr.node_scopes(node)
                     .iter()
-                    .filter(|edge| scope_is_active(edge, active_lazy))
+                    .filter(|edge| scope_is_active(protocol, edge, active_lazy))
                     .map(|edge| edge.node),
             );
             self.pending
-                .extend(node.repeats.iter().map(|edge| edge.item));
+                .extend(hr.node_repeats(node).iter().map(|edge| edge.item));
         }
         Ok(false)
     }
 }
 
-fn scope_is_active(edge: &HydrationReadScope, active_lazy: Option<&HashSet<&str>>) -> bool {
+fn scope_is_active(
+    protocol: &CompactProtocol,
+    edge: &CompactReadScope,
+    active_lazy: Option<&HashSet<&str>>,
+) -> bool {
     edge.lazy_fragment.is_empty()
-        || active_lazy.is_none_or(|ids| ids.contains(edge.lazy_fragment.as_str()))
+        || active_lazy.is_none_or(|ids| ids.contains(protocol.str(edge.lazy_fragment)))
 }
 
 #[cold]

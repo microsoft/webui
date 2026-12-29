@@ -1189,7 +1189,7 @@ fn dense_plan_small_patch_parity_across_json_and_tape_paths() -> Result<()> {
         ),
         r#"<p>{{shown}}</p><button @click="{open(selection.id)}">Go</button>"#,
     );
-    let mut raw = protocol.protocol().clone();
+    let mut raw = protocol.protocol().to_ir();
     if let Some(comp) = raw.components.get_mut("state-island") {
         comp.hydration_mode = webui_protocol::StateProjectionMode::Keys as i32;
         comp.hydration_keys = (0..2_048)

@@ -4,15 +4,16 @@
 //! Compact contiguous shell directory and route-dependency planner.
 //!
 //! Uses the existing [`CompiledRouteIndex`] and
-//! [`crate::route_matcher::match_route_shape_with_segments`] so build-time
-//! `offlineRoutes` recipes and runtime shard preparation always agree on route
-//! specificity, declaration order, relative/absolute paths, and nested outlets.
+//! [`crate::route_matcher::match_route_shape_with_segments`] directly over
+//! [`CompactProtocol::routes`] with zero `compiler-ir` runtime dependency.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use webui_protocol::shards::SHARD_FLAG_CONTAINS_BOUNDARY;
-use webui_protocol::{ProtocolShardDescriptor, ProtocolShell, ShardEdgeKind, WebUIFragmentRoute};
+use webui_protocol::{
+    CompactProtocol, FragId, ProtocolShardDescriptor, ProtocolShell, ShardEdgeKind,
+};
 
 use crate::route_matcher::{
     match_route_shape_with_segments, split_request_path, CompiledRouteIndex,
@@ -28,10 +29,7 @@ pub enum ShardPlanMode {
     Buffered,
     /// Progressive streaming (`StreamingSession`): preflights the active route
     /// closure plus local, shared, overlay, and boundary-bearing `<if lazy>`
-    /// targets without eagerly pulling unrelated workspace shards. If an
-    /// unrelated cross-workspace `<if lazy>` target becomes active at render
-    /// time, hosts must preload that shard before starting the stream or handle
-    /// `HandlerError::MissingShard` (or use `Buffered` mode with retry).
+    /// targets without eagerly pulling unrelated workspace shards.
     Streaming,
 }
 
@@ -40,7 +38,7 @@ pub enum ShardPlanMode {
 pub struct FragmentLocation {
     /// Owning shard ID (`0` = shell, `1..=N` = loadable shard).
     pub owner: u32,
-    /// Dense 0-based slot inside the owning shard's `bodies` slice.
+    /// Dense 0-based slot inside the owning shard's [`webui_protocol::CompactBodyBlock`].
     pub local_slot: u32,
 }
 
@@ -58,7 +56,7 @@ pub struct GraphRecord {
 }
 
 /// Contiguous, zero-per-record-`Vec` decoded representation of a
-/// [`ProtocolShell`]'s logical directory and route table.
+/// [`ProtocolShell`]'s logical directory.
 pub struct ShardDirectory {
     /// Global fragment IDs sorted lexicographically (index == global slot).
     pub fragment_ids: Box<[Arc<str>]>,
@@ -70,9 +68,7 @@ pub struct ShardDirectory {
     pub records: Box<[GraphRecord]>,
     /// Single contiguous buffer of packed `[position, edge_kind, operand]` triples.
     pub edge_words: Box<[u32]>,
-    /// Separate route declaration table referenced by `SHARD_EDGE_ROUTE` operands.
-    pub routes: Box<[WebUIFragmentRoute]>,
-    /// Precompiled matcher covering every authored route pattern in [`Self::routes`].
+    /// Precompiled matcher covering every authored route pattern in `shell.catalog.routes`.
     pub(crate) route_index: CompiledRouteIndex,
     /// Ordered shard descriptors (`shard_id` 1..=N).
     pub descriptors: Box<[ProtocolShardDescriptor]>,
@@ -118,12 +114,7 @@ impl ShardDirectory {
             });
         }
 
-        let route_index = CompiledRouteIndex::from_route_records(&shell.routes);
-        let routes: Vec<WebUIFragmentRoute> = shell
-            .routes
-            .iter()
-            .filter_map(|r| r.route.clone())
-            .collect();
+        let route_index = CompiledRouteIndex::new(&shell.catalog);
 
         Self {
             fragment_ids: fragment_ids.into_boxed_slice(),
@@ -131,7 +122,6 @@ impl ShardDirectory {
             locations: locations.into_boxed_slice(),
             records: records.into_boxed_slice(),
             edge_words: edge_words.into_boxed_slice(),
-            routes: routes.into_boxed_slice(),
             route_index,
             descriptors: shell.shards.clone().into_boxed_slice(),
         }
@@ -142,6 +132,13 @@ impl ShardDirectory {
     #[must_use]
     pub fn slot(&self, id: &str) -> Option<u32> {
         self.fragment_slots.get(id).copied()
+    }
+
+    /// Borrow the fragment ID string for a dense global slot.
+    #[inline]
+    #[must_use]
+    pub fn slot_name(&self, slot: FragId) -> Option<&str> {
+        self.fragment_ids.get(slot.0 as usize).map(Arc::as_ref)
     }
 
     /// Borrow packed edge triples `[position, kind, operand]` for `slot`.
@@ -171,10 +168,11 @@ pub struct RouteShardPlan {
 }
 
 /// Frame for iterative route-aware shard dependency planning.
-struct PlanFrame<'a> {
+struct PlanFrame {
     slot: u32,
     base_segments: usize,
-    outlet_children: Option<(&'a [WebUIFragmentRoute], usize)>,
+    /// `(children_start, children_len, consumed_segments)` into `catalog.route_children`.
+    outlet_children: Option<(u32, u32, usize)>,
 }
 
 /// Plan the exact non-shell shard IDs required to render `(entry_slot, request_path)`
@@ -182,6 +180,7 @@ struct PlanFrame<'a> {
 #[must_use]
 pub fn plan_route_shards(
     dir: &ShardDirectory,
+    catalog: &CompactProtocol,
     entry_slot: u32,
     request_path: &str,
     mode: ShardPlanMode,
@@ -195,6 +194,7 @@ pub fn plan_route_shards(
     let mut deferred_streaming_lazy: Vec<(u32, usize)> = Vec::new();
     let mut planner = RoutePlannerState {
         dir,
+        catalog,
         segments: &segments,
         signature: Vec::new(),
         stack: vec![PlanFrame {
@@ -212,8 +212,6 @@ pub fn plan_route_shards(
         if let Some(flag) = shard_needed.get_mut(loc.owner as usize) {
             *flag = true;
         }
-        // Only deduplicate slots without active outlet child context so a shared
-        // layout component hosting different nested outlets still visits them.
         if frame.outlet_children.is_none() {
             if visited_slots[slot_idx] {
                 continue;
@@ -229,8 +227,6 @@ pub fn plan_route_shards(
                 .unwrap_or(ShardEdgeKind::Unspecified);
             match kind {
                 ShardEdgeKind::Route => {
-                    // Collect contiguous sibling route declarations starting at `pos`
-                    // (consecutive fragment positions belong to the same sibling group).
                     let mut group_end = idx + 1;
                     let mut prev_pos = pos;
                     while group_end < edges.len() {
@@ -247,15 +243,12 @@ pub fn plan_route_shards(
                     continue;
                 }
                 ShardEdgeKind::Outlet => {
-                    if let Some((children, child_base)) = frame.outlet_children {
-                        planner.select_from_child_routes(children, child_base);
+                    if let Some((start, len, child_base)) = frame.outlet_children {
+                        planner.select_from_child_routes(start, len, child_base);
                     }
                 }
                 ShardEdgeKind::LazyIf => {
                     if mode == ShardPlanMode::Streaming {
-                        // Record for second-pass filtering once active route owners are known
-                        // so shell-level `<if lazy>` edges pointing into unrelated workspaces
-                        // (e.g. Calendar/People/Settings from `mail-app`) do not defeat sharding.
                         deferred_streaming_lazy.push((operand, frame.base_segments));
                     }
                 }
@@ -276,78 +269,17 @@ pub fn plan_route_shards(
         }
     }
 
-    // Second pass (Streaming only): follow deferred `<if lazy>` edges ONLY when
-    // the lazy target either contains a `<boundary>` (required for conservative
-    // streaming continuation) OR belongs to the already-active route's shard /
-    // shell / common / overlays — never pulling unrelated workspace route shards.
     if mode == ShardPlanMode::Streaming && !deferred_streaming_lazy.is_empty() {
-        let overlays_id = dir
-            .descriptors
-            .iter()
-            .find(|d| d.name == "overlays")
-            .map(|d| d.shard_id);
-        let common_id = dir
-            .descriptors
-            .iter()
-            .find(|d| d.name == "common")
-            .map(|d| d.shard_id);
-        for (target_slot, base_segments) in deferred_streaming_lazy {
-            let target_idx = target_slot as usize;
-            let Some(loc) = dir.locations.get(target_idx) else {
-                continue;
-            };
-            let has_boundary = dir
-                .records
-                .get(target_idx)
-                .is_some_and(|r| (r.flags & SHARD_FLAG_CONTAINS_BOUNDARY) != 0);
-            let owner = loc.owner;
-            let is_active_or_overlay = owner == 0
-                || Some(owner) == common_id
-                || Some(owner) == overlays_id
-                || shard_needed.get(owner as usize).copied().unwrap_or(false);
-            if has_boundary || is_active_or_overlay {
-                planner.stack.push(PlanFrame {
-                    slot: target_slot,
-                    base_segments,
-                    outlet_children: None,
-                });
-            }
-        }
-        while let Some(frame) = planner.stack.pop() {
-            let slot_idx = frame.slot as usize;
-            let Some(loc) = dir.locations.get(slot_idx) else {
-                continue;
-            };
-            if let Some(flag) = shard_needed.get_mut(loc.owner as usize) {
-                *flag = true;
-            }
-            if visited_slots[slot_idx] {
-                continue;
-            }
-            visited_slots[slot_idx] = true;
-            for &[_, kind_u32, operand] in dir.edges(frame.slot) {
-                let kind = ShardEdgeKind::try_from(i32::try_from(kind_u32).unwrap_or(0))
-                    .unwrap_or(ShardEdgeKind::Unspecified);
-                match kind {
-                    ShardEdgeKind::Component
-                    | ShardEdgeKind::If
-                    | ShardEdgeKind::For
-                    | ShardEdgeKind::Attribute
-                    | ShardEdgeKind::BoundaryFallback => {
-                        planner.stack.push(PlanFrame {
-                            slot: operand,
-                            base_segments: frame.base_segments,
-                            outlet_children: None,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
+        expand_streaming_lazy_shards(
+            dir,
+            &deferred_streaming_lazy,
+            &mut shard_needed,
+            &mut visited_slots,
+            &mut planner.stack,
+        );
     }
 
-    // Close over transitive `depends_on` prerequisites (descriptors are ordered
-    // topologically so a reverse pass visits every dependency cleanly).
+    // Close over transitive `depends_on` prerequisites.
     for shard_id in (1..=shard_count).rev() {
         if shard_needed[shard_id] {
             if let Some(desc) = dir.descriptors.get(shard_id - 1) {
@@ -371,98 +303,176 @@ pub fn plan_route_shards(
     }
 }
 
-struct RoutePlannerState<'a, 's> {
-    dir: &'a ShardDirectory,
-    segments: &'s [&'s str],
-    signature: Vec<u32>,
-    stack: Vec<PlanFrame<'a>>,
+fn expand_streaming_lazy_shards(
+    dir: &ShardDirectory,
+    deferred: &[(u32, usize)],
+    shard_needed: &mut [bool],
+    visited_slots: &mut [bool],
+    stack: &mut Vec<PlanFrame>,
+) {
+    let overlays_id = dir
+        .descriptors
+        .iter()
+        .find(|d| d.name == "overlays")
+        .map(|d| d.shard_id);
+    let common_id = dir
+        .descriptors
+        .iter()
+        .find(|d| d.name == "common")
+        .map(|d| d.shard_id);
+    for &(target_slot, base_segments) in deferred {
+        let target_idx = target_slot as usize;
+        let Some(loc) = dir.locations.get(target_idx) else {
+            continue;
+        };
+        let has_boundary = dir
+            .records
+            .get(target_idx)
+            .is_some_and(|r| (r.flags & SHARD_FLAG_CONTAINS_BOUNDARY) != 0);
+        let owner = loc.owner;
+        let is_active_or_overlay = owner == 0
+            || Some(owner) == common_id
+            || Some(owner) == overlays_id
+            || shard_needed.get(owner as usize).copied().unwrap_or(false);
+        if has_boundary || is_active_or_overlay {
+            stack.push(PlanFrame {
+                slot: target_slot,
+                base_segments,
+                outlet_children: None,
+            });
+        }
+    }
+    while let Some(frame) = stack.pop() {
+        let slot_idx = frame.slot as usize;
+        let Some(loc) = dir.locations.get(slot_idx) else {
+            continue;
+        };
+        if let Some(flag) = shard_needed.get_mut(loc.owner as usize) {
+            *flag = true;
+        }
+        if visited_slots[slot_idx] {
+            continue;
+        }
+        visited_slots[slot_idx] = true;
+        for &[_, kind_u32, operand] in dir.edges(frame.slot) {
+            let kind = ShardEdgeKind::try_from(i32::try_from(kind_u32).unwrap_or(0))
+                .unwrap_or(ShardEdgeKind::Unspecified);
+            match kind {
+                ShardEdgeKind::Component
+                | ShardEdgeKind::If
+                | ShardEdgeKind::For
+                | ShardEdgeKind::Attribute
+                | ShardEdgeKind::BoundaryFallback => {
+                    stack.push(PlanFrame {
+                        slot: operand,
+                        base_segments: frame.base_segments,
+                        outlet_children: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
-impl<'a> RoutePlannerState<'a, '_> {
+struct RoutePlannerState<'a, 's> {
+    dir: &'a ShardDirectory,
+    catalog: &'a CompactProtocol,
+    segments: &'s [&'s str],
+    signature: Vec<u32>,
+    stack: Vec<PlanFrame>,
+}
+
+impl RoutePlannerState<'_, '_> {
     fn select_from_route_edges(&mut self, group: &[[u32; 3]], base_segments: usize) {
-        let mut best: Option<(usize, usize, &'a WebUIFragmentRoute, u32)> = None;
+        let mut best: Option<(usize, usize, u32)> = None;
         for &[_, _, route_idx] in group {
-            let Some(route) = self.dir.routes.get(route_idx as usize) else {
+            let Some(route) = self.catalog.routes.get(route_idx as usize) else {
                 continue;
             };
+            let path = self.catalog.str(route.path);
             if let Some(shape) = match_route_shape_with_segments(
                 &self.dir.route_index,
-                &route.path,
+                path,
                 base_segments,
                 self.segments,
-                route.exact,
+                route.exact(),
             ) {
-                let wins = best.is_none_or(|(best_spec, _, _, _)| shape.specificity > best_spec);
+                let wins = best.is_none_or(|(best_spec, _, _)| shape.specificity > best_spec);
                 if wins {
-                    best = Some((shape.specificity, shape.consumed_segments, route, route_idx));
+                    best = Some((shape.specificity, shape.consumed_segments, route_idx));
                 }
             }
         }
-        if let Some((_, consumed, winner, route_idx)) = best {
+        if let Some((_, consumed, route_idx)) = best {
             self.signature.push(route_idx);
-            self.push_matched_route(winner, consumed);
+            self.push_matched_route(route_idx, consumed);
         }
     }
 
-    fn select_from_child_routes(
-        &mut self,
-        children: &'a [WebUIFragmentRoute],
-        base_segments: usize,
-    ) {
-        let mut best: Option<(usize, usize, &'a WebUIFragmentRoute, usize)> = None;
-        for (child_idx, child) in children.iter().enumerate() {
+    fn select_from_child_routes(&mut self, start: u32, len: u32, base_segments: usize) {
+        let s = start as usize;
+        let e = s.saturating_add(len as usize);
+        let Some(children) = self.catalog.route_children.get(s..e) else {
+            return;
+        };
+        let mut best: Option<(usize, usize, u32, usize)> = None;
+        for (ord, &child_idx) in children.iter().enumerate() {
+            let Some(child) = self.catalog.routes.get(child_idx as usize) else {
+                continue;
+            };
+            let path = self.catalog.str(child.path);
             if let Some(shape) = match_route_shape_with_segments(
                 &self.dir.route_index,
-                &child.path,
+                path,
                 base_segments,
                 self.segments,
-                child.exact,
+                child.exact(),
             ) {
                 let wins = best.is_none_or(|(best_spec, _, _, _)| shape.specificity > best_spec);
                 if wins {
-                    best = Some((shape.specificity, shape.consumed_segments, child, child_idx));
+                    best = Some((shape.specificity, shape.consumed_segments, child_idx, ord));
                 }
             }
         }
-        if let Some((_, consumed, winner, child_idx)) = best {
-            // Encode child ordinal with high bit set to distinguish from top-level route_idx.
-            if let Ok(ord) = u32::try_from(child_idx) {
-                self.signature.push(ord | 0x8000_0000);
+        if let Some((_, consumed, child_idx, ord)) = best {
+            if let Ok(ord_u32) = u32::try_from(ord) {
+                self.signature.push(ord_u32 | 0x8000_0000);
             }
-            self.push_matched_route(winner, consumed);
+            self.push_matched_route(child_idx, consumed);
         }
     }
 
-    fn push_matched_route(&mut self, route: &'a WebUIFragmentRoute, consumed_segments: usize) {
-        let child_ctx =
-            (!route.children.is_empty()).then_some((route.children.as_slice(), consumed_segments));
-        if !route.fragment_id.is_empty() {
-            if let Some(slot) = self.dir.slot(&route.fragment_id) {
-                self.stack.push(PlanFrame {
-                    slot,
-                    base_segments: consumed_segments,
-                    outlet_children: child_ctx,
-                });
-            }
+    fn push_matched_route(&mut self, route_idx: u32, consumed_segments: usize) {
+        let Some(route) = self.catalog.routes.get(route_idx as usize) else {
+            return;
+        };
+        let child_ctx = (route.children_len > 0).then_some((
+            route.children_start,
+            route.children_len,
+            consumed_segments,
+        ));
+        if !route.target_frag.is_none() {
+            self.stack.push(PlanFrame {
+                slot: route.target_frag.0,
+                base_segments: consumed_segments,
+                outlet_children: child_ctx,
+            });
         }
-        if !route.content_fragment_id.is_empty() {
-            if let Some(slot) = self.dir.slot(&route.content_fragment_id) {
-                self.stack.push(PlanFrame {
-                    slot,
-                    base_segments: consumed_segments,
-                    outlet_children: if route.fragment_id.is_empty() {
-                        child_ctx
-                    } else {
-                        None
-                    },
-                });
-            }
+        if !route.content_frag.is_none() {
+            self.stack.push(PlanFrame {
+                slot: route.content_frag.0,
+                base_segments: consumed_segments,
+                outlet_children: if route.target_frag.is_none() {
+                    child_ctx
+                } else {
+                    None
+                },
+            });
         }
-        // Pending/error boundaries are shell-owned, but include them explicitly in
-        // case a custom layout ever needs their dependency verification.
-        for boundary_tag in [&route.pending_component, &route.error_component] {
-            if !boundary_tag.is_empty() {
-                if let Some(slot) = self.dir.slot(boundary_tag) {
+        for boundary_str in [route.pending_component, route.error_component] {
+            if !boundary_str.is_empty() {
+                if let Some(slot) = self.dir.slot(self.catalog.str(boundary_str)) {
                     self.stack.push(PlanFrame {
                         slot,
                         base_segments: consumed_segments,

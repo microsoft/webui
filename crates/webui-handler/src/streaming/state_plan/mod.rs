@@ -23,10 +23,10 @@ mod tests;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use webui_protocol::{
-    web_ui_fragment::Fragment, InitialStateStrategy, WebUIFragment, WebUIProtocol,
-    WebUiFragmentRoute,
+use webui_protocol::compact::{
+    CompactRoute, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE, SLOT_FLAG_HAS_ROUTES,
 };
+use webui_protocol::{CompactOp, CompactProtocol, FragId, InitialStateStrategy};
 
 use super::session::MAX_FROZEN_STATE_KEYS;
 use crate::route_handler::Protocol;
@@ -141,7 +141,7 @@ enum ContinuationStatePlanError {
 }
 
 impl PreparedContinuationStatePlan {
-    pub(crate) fn new_static(protocol: &WebUIProtocol, entry_id: &str) -> Self {
+    pub(crate) fn new_static(protocol: &CompactProtocol, entry_id: &str) -> Self {
         let empty_routes = CompiledRouteIndex::empty();
         Self::from_result(collect_state_keys_for_request(
             protocol,
@@ -249,7 +249,7 @@ pub(crate) enum EntryContinuationPlan {
 
 impl EntryContinuationPlan {
     pub(crate) fn new(protocol: &Protocol, entry_id: &str, entry_slot: u32) -> Self {
-        if protocol.protocol().initial_state_strategy != InitialStateStrategy::Components as i32
+        if protocol.protocol().initial_state_strategy != InitialStateStrategy::Components
             || !protocol.route_index().has_routes()
         {
             return Self::Static(PreparedContinuationStatePlan::new_static(
@@ -463,35 +463,23 @@ fn set_bit(bits: &mut [u8], slot: u32) -> bool {
 /// static non-route edges (`Component`, `IfCond`, `ForLoop`, `Attribute.template`,
 /// `Boundary.fallback`).
 pub(crate) fn build_route_reachability_bits(protocol: &Protocol) -> Box<[u8]> {
-    let count = protocol.fragment_count();
+    let raw = protocol.protocol();
+    let count = raw.body.slot_count();
     let mut bits = vec![0u8; count.div_ceil(8)];
     let mut reverse: Vec<Vec<u32>> = vec![Vec::new(); count];
     let mut work = Vec::new();
-    let raw = protocol.protocol();
 
     for slot_idx in 0..count {
         let Ok(slot) = u32::try_from(slot_idx) else {
             break;
         };
-        let Some(id) = protocol.fragment_id(slot) else {
-            continue;
-        };
-        let Some(list) = raw.fragments.get(id) else {
-            continue;
-        };
-        for fragment in &list.fragments {
-            if matches!(fragment.fragment.as_ref(), Some(Fragment::Route(_)))
-                && set_bit(&mut bits, slot)
-            {
-                work.push(slot);
-            }
-            if let Some(child_id) = static_child_fragment_id(fragment) {
-                if let Some(child_slot) = protocol.fragment_slot(child_id) {
-                    if let Ok(child_idx) = usize::try_from(child_slot) {
-                        if let Some(parents) = reverse.get_mut(child_idx) {
-                            parents.push(slot);
-                        }
-                    }
+        if (raw.body.slot_flags(slot_idx) & SLOT_FLAG_HAS_ROUTES) != 0 && set_bit(&mut bits, slot) {
+            work.push(slot);
+        }
+        for &op in raw.body.slot_ops(slot_idx) {
+            if let Some(child_slot) = static_child_fragment_slot(raw, op) {
+                if let Some(parents) = reverse.get_mut(child_slot.0 as usize) {
+                    parents.push(slot);
                 }
             }
         }
@@ -513,44 +501,43 @@ pub(crate) fn build_route_reachability_bits(protocol: &Protocol) -> Box<[u8]> {
     bits.into_boxed_slice()
 }
 
-pub(super) fn static_child_fragment_id(fragment: &WebUIFragment) -> Option<&str> {
-    match fragment.fragment.as_ref() {
-        Some(Fragment::Component(component)) => Some(&component.fragment_id),
-        Some(Fragment::ForLoop(for_loop)) => Some(&for_loop.fragment_id),
-        Some(Fragment::IfCond(if_cond)) => Some(&if_cond.fragment_id),
-        Some(Fragment::Attribute(attribute)) if !attribute.template.is_empty() => {
-            Some(&attribute.template)
+pub(super) fn static_child_fragment_slot(
+    protocol: &CompactProtocol,
+    op: CompactOp,
+) -> Option<FragId> {
+    match op {
+        CompactOp::Component { target, .. } | CompactOp::IfCond { target, .. } => Some(target),
+        CompactOp::ForLoop(idx) => protocol
+            .body
+            .for_loops
+            .get(idx as usize)
+            .map(|fl| fl.target),
+        CompactOp::Attribute { operand, flags, .. }
+            if (flags & ATTR_KIND_MASK) == ATTR_KIND_TEMPLATE =>
+        {
+            Some(FragId(operand))
         }
-        Some(Fragment::Boundary(boundary)) if !boundary.fallback_fragment_id.is_empty() => {
-            Some(&boundary.fallback_fragment_id)
-        }
+        CompactOp::AttributeExt(idx) => protocol
+            .body
+            .attr_ext
+            .get(idx as usize)
+            .filter(|ext| !ext.template.is_none())
+            .map(|ext| ext.template),
+        CompactOp::Boundary { idx, .. } => protocol
+            .boundaries
+            .get(idx as usize)
+            .filter(|b| !b.fallback_frag.is_none())
+            .map(|b| b.fallback_frag),
         _ => None,
     }
 }
 
-/// Whether a matched route can reach any descendant `<route>` through nested
-/// children or its server targets.
-///
-/// Leaf routes that cannot reach any descendant route have no sensitivity to
-/// `next_base_segments`, so canonicalizing their outgoing base to `0` lets
-/// depth-varying splat paths (`/files/a`, `/files/a/b/c`) share one cached plan.
-pub(super) fn route_descends_into_routes(
-    protocol: &Protocol,
-    route: &WebUiFragmentRoute,
-    can_reach_route: &[u8],
-) -> bool {
-    if !route.children.is_empty() {
+pub(super) fn route_descends_into_routes(route: &CompactRoute, can_reach_route: &[u8]) -> bool {
+    if route.children_len > 0 {
         return true;
     }
-    [
-        route.content_fragment_id.as_str(),
-        route.fragment_id.as_str(),
-    ]
-    .into_iter()
-    .filter(|id| !id.is_empty())
-    .any(|id| {
-        protocol
-            .fragment_slot(id)
-            .is_some_and(|slot| bit_is_set(can_reach_route, slot))
-    })
+    [route.content_frag, route.target_frag]
+        .into_iter()
+        .filter(|id| !id.is_none())
+        .any(|slot| bit_is_set(can_reach_route, slot.0))
 }

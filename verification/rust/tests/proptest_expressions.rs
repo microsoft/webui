@@ -3,12 +3,37 @@
 
 use proptest::prelude::*;
 use serde_json::{json, Map, Value};
-use webui_expressions::{evaluate, evaluate_state, ExpressionError};
+use std::collections::HashMap;
+use webui_expressions::{
+    evaluate, evaluate_bytecode_with_state_resolver, evaluate_state, ExpressionError,
+};
 use webui_protocol::{
-    condition_expr, ComparisonOperator, CompoundCondition, ConditionExpr, IdentifierCondition,
-    LogicalOperator, NotCondition, Predicate, PredicateOperand,
+    condition_expr, CompactProtocol, ComparisonOperator, CompoundCondition, CondId, ConditionExpr,
+    FragmentList, IdentifierCondition, LogicalOperator, NotCondition, Predicate, PredicateOperand,
+    WebUIFragment, WebUIProtocol,
 };
 use webui_state::{find_state_by_dotted_path, JsonTapeBuf, StateRef};
+
+fn eval_via_bytecode(expr: &ConditionExpr, state: &Value) -> webui_expressions::Result<bool> {
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::if_cond(expr.clone(), "then")],
+            contains_boundary: false,
+        },
+    );
+    fragments.insert("then".to_string(), FragmentList::default());
+    let compact = CompactProtocol::from_ir(&WebUIProtocol::new(fragments))
+        .expect("lower condition to WUP2 bytecode");
+    let bytecode = compact
+        .body
+        .cond_slice(CondId(0))
+        .expect("compiled cond bytecode");
+    evaluate_bytecode_with_state_resolver(bytecode, &compact.body.strings, |path| {
+        find_state_by_dotted_path(path, state)
+    })
+}
 
 const KEYS: &[&str] = &["a", "b", "c", "str_num", "emoji", "arr", "obj", "missing"];
 
@@ -288,10 +313,13 @@ proptest! {
             Err(err) => return Err(TestCaseError::fail(format!("tape parse failed: {err}"))),
         };
         let actual_tape = evaluate_state(&expr, &tape);
+        let actual_bytecode = eval_via_bytecode(&expr, &state);
 
-        // Value and JsonTape backends must always produce identical Ok/Err results.
+        // Value, JsonTape, and WUP2 condition bytecode must produce identical results.
         prop_assert_eq!(actual_val.as_ref().ok(), actual_tape.as_ref().ok());
         prop_assert_eq!(actual_val.is_err(), actual_tape.is_err());
+        prop_assert_eq!(actual_val.as_ref().ok(), actual_bytecode.as_ref().ok());
+        prop_assert_eq!(actual_val.is_err(), actual_bytecode.is_err());
 
         match (expected, actual_val) {
             (Ok(e), Ok(a)) => prop_assert_eq!(a, e),
@@ -328,6 +356,10 @@ proptest! {
             }))),
         };
         prop_assert!(matches!(evaluate(&mixed, &state), Err(ExpressionError::MixedOperators)));
+        prop_assert!(matches!(
+            eval_via_bytecode(&mixed, &state),
+            Err(ExpressionError::MixedOperators)
+        ));
     }
 
     #[test]
@@ -336,6 +368,7 @@ proptest! {
         state in arb_state(),
     ) {
         let res = evaluate(&expr, &state);
+        let bc_res = eval_via_bytecode(&expr, &state);
         let mut count = 0usize;
         let mut cur = &expr;
         while let Some(condition_expr::Expr::Compound(c)) = cur.expr.as_ref() {
@@ -348,6 +381,7 @@ proptest! {
         }
         if count > 5 {
             prop_assert!(matches!(res, Err(ExpressionError::TooManyOperators(_))));
+            prop_assert!(matches!(bc_res, Err(ExpressionError::TooManyOperators(_))));
         }
     }
 }

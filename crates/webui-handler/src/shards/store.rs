@@ -1,8 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Zero-clone sharded [`Protocol`] store, per-shard compiled execution slices,
-//! lightweight 32-byte [`ResidentSnapshot`] pinning, and bounded LRU eviction.
+//! Zero-clone `WUP2` sharded [`Protocol`] store, direct [`CompactBodyBlock`]
+//! residency, lightweight [`ResidentSnapshot`] pinning, and bounded LRU eviction.
 
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::Value;
 use webui_protocol::shards::{
     decode_protocol_shard_with_view, decode_protocol_shell, BorrowedShardFragmentInfo,
-    ShardDirectoryView, SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_HAS_LAZY, SHARD_FLAG_HAS_OUTLET,
-    SHARD_FLAG_REACHES_ROUTE, SHARD_FLAG_ROOT_VIRTUAL_REPEAT,
+    ShardDirectoryView, SHARD_FLAG_HAS_LAZY, SHARD_FLAG_HAS_OUTLET, SHARD_FLAG_REACHES_ROUTE,
+    SHARD_FLAG_ROOT_VIRTUAL_REPEAT,
 };
 use webui_protocol::{
-    FragmentList, ProtocolShardDescriptor, ProtocolShell, ShardBoundaryClass, ShardBoundaryInfo,
-    ShardRouteRecord,
+    CompactBodyBlock, CompactProtocol, FragId, ProtocolShardDescriptor, ProtocolShell,
+    ShardBoundaryClass, ShardBoundaryInfo,
 };
 use webui_state::StateSource;
 
@@ -25,105 +25,75 @@ use crate::route_matcher::CompiledRouteIndex;
 use crate::shards::planner::{plan_route_shards, RouteShardPlan, ShardDirectory, ShardPlanMode};
 use crate::shards::{MissingShardError, ShardRef};
 use crate::streaming::{SessionOptions, StreamingSession};
-use crate::{
-    compile_fragment_slot, HandlerError, PreparedFragmentSlot, Protocol, RenderOptions,
-    ResponseWriter, Result, WebUIHandler,
-};
+use crate::{HandlerError, Protocol, RenderOptions, ResponseWriter, Result, WebUIHandler};
 
-/// Immutable decoded bodies and lazy per-slot render plans for ONE shard
-/// (including shell shard 0). Owned once behind `Arc<LoadedShard>` and never
-/// cloned; unvisited fragments pay zero metadata RAM and eviction frees every
-/// compiled slot back to the allocator.
-pub(crate) struct LoadedShard {
-    pub(crate) bodies: Box<[FragmentList]>,
-    pub(crate) prepared: Box<[OnceLock<Box<PreparedFragmentSlot>>]>,
-}
-
-impl LoadedShard {
-    pub(crate) fn new(bodies: Vec<FragmentList>) -> Self {
-        let prepared = (0..bodies.len()).map(|_| OnceLock::new()).collect();
-        Self {
-            bodies: bodies.into_boxed_slice(),
-            prepared,
-        }
-    }
-}
-
-/// Tiny (~32 bytes on `wasm32`) immutable per-request snapshot of currently
-/// resident `Arc<LoadedShard>` handles (index `0` = shell, `1..=N` = loaded shards).
+/// Tiny immutable per-request snapshot of currently resident
+/// `Arc<CompactBodyBlock>` handles (`0` = shell body owned directly by
+/// `protocol.protocol().body`, `1..=N` = loaded non-shell shards).
 ///
 /// Captures ALL currently resident shards so dynamically loaded retry shards
 /// (e.g. `overlays` loaded on `WEBUI_MISSING_SHARD`) are visible immediately,
-/// while pinning every active `Arc<LoadedShard>` against concurrent `evict_shard`.
+/// while pinning every active `Arc<CompactBodyBlock>` against concurrent
+/// `evict_shard`.
 pub(crate) struct ResidentSnapshot {
     pub(crate) directory: Arc<ShardDirectory>,
-    pub(crate) loaded: Box<[Option<Arc<LoadedShard>>]>,
+    pub(crate) loaded: Box<[Option<Arc<CompactBodyBlock>>]>,
 }
 
 impl ResidentSnapshot {
-    /// O(1) zero-hash direct fragment + lazy per-slot metadata lookup by dense global slot.
+    /// O(1) direct `CompactBodyBlock` + local-slot lookup by dense global [`FragId`].
+    ///
+    /// Distinguishes unknown slots (`Ok(None)`), declared-but-unloaded shards
+    /// (`Err(MissingShard)`), and resident bodies (`Ok(Some((body, local_slot)))`).
     #[inline]
-    pub(crate) fn resolve_entry<'a>(
+    pub(crate) fn resolve_slot<'a>(
         &'a self,
-        global_slot: usize,
-        id: &str,
-        protocol: &Protocol,
-    ) -> Option<(&'a FragmentList, &'a PreparedFragmentSlot)> {
-        let loc = *self.directory.locations.get(global_slot)?;
-        let shard = self.loaded.get(loc.owner as usize)?.as_ref()?;
-        let local = loc.local_slot as usize;
-        let body = shard.bodies.get(local)?;
-        let cell = shard.prepared.get(local)?;
-        let prepared = if let Some(prepared) = cell.get() {
-            prepared.as_ref()
-        } else {
-            let has_root_virtual_for = self
-                .directory
-                .records
-                .get(global_slot)
-                .is_some_and(|r| (r.flags & SHARD_FLAG_ROOT_VIRTUAL_REPEAT) != 0);
-            Self::init_slot_cold(cell, id, body, protocol, has_root_virtual_for)
+        protocol: &'a CompactProtocol,
+        global_slot: FragId,
+    ) -> Result<Option<(&'a CompactBodyBlock, usize)>> {
+        let Some(&loc) = self.directory.locations.get(global_slot.0 as usize) else {
+            return Ok(None);
         };
-        Some((body, prepared))
+        if loc.owner == 0 {
+            return Ok(Some((&protocol.body, loc.local_slot as usize)));
+        }
+        let Some(body) = self.loaded.get(loc.owner as usize).and_then(Option::as_ref) else {
+            let name = self.directory.slot_name(global_slot).unwrap_or("");
+            return Err(self.missing_shard_error(loc.owner, name));
+        };
+        Ok(Some((body.as_ref(), loc.local_slot as usize)))
     }
 
-    #[cold]
-    #[inline(never)]
-    fn init_slot_cold<'a>(
-        cell: &'a OnceLock<Box<PreparedFragmentSlot>>,
+    /// Look up a fragment body by ID, returning `(global_slot, body, local_slot)`.
+    #[inline]
+    pub(crate) fn resolve_by_id<'a>(
+        &'a self,
+        protocol: &'a CompactProtocol,
         id: &str,
-        body: &FragmentList,
-        protocol: &Protocol,
-        has_root_virtual_for: bool,
-    ) -> &'a PreparedFragmentSlot {
-        cell.get_or_init(|| {
-            let mut slot = compile_fragment_slot(id, body, protocol);
-            slot.has_root_virtual_for = has_root_virtual_for;
-            Box::new(slot)
-        })
-        .as_ref()
-    }
-
-    /// O(1) direct fragment body lookup by dense global slot.
-    #[inline]
-    pub(crate) fn fragment_by_slot(&self, global_slot: usize) -> Option<&FragmentList> {
-        let loc = *self.directory.locations.get(global_slot)?;
-        let shard = self.loaded.get(loc.owner as usize)?.as_ref()?;
-        shard.bodies.get(loc.local_slot as usize)
-    }
-
-    /// Look up a fragment body by ID, distinguishing unknown IDs (`Ok(None)`),
-    /// declared-but-unloaded shards (`Err(MissingShard)`), and resident bodies (`Ok(Some)`).
-    #[inline]
-    pub(crate) fn fragment_by_id(&self, id: &str) -> Result<Option<&FragmentList>> {
+    ) -> Result<Option<(FragId, &'a CompactBodyBlock, usize)>> {
         let Some(slot) = self.directory.slot(id) else {
             return Ok(None);
         };
-        let loc = self.directory.locations[slot as usize];
-        let Some(shard) = self.loaded.get(loc.owner as usize).and_then(Option::as_ref) else {
-            return Err(self.missing_shard_error(loc.owner, id));
+        let fid = FragId(slot);
+        let Some((body, local)) = self.resolve_slot(protocol, fid)? else {
+            return Ok(None);
         };
-        Ok(shard.bodies.get(loc.local_slot as usize))
+        Ok(Some((fid, body, local)))
+    }
+
+    /// Borrow the fragment ID string for a dense global [`FragId`].
+    #[inline]
+    pub(crate) fn slot_name(&self, global_slot: FragId) -> Option<&str> {
+        self.directory.slot_name(global_slot)
+    }
+
+    /// Whether a global slot directly hosts a root-level virtualized `<for>`.
+    #[inline]
+    pub(crate) fn has_root_virtual_for(&self, global_slot: FragId) -> bool {
+        self.directory
+            .records
+            .get(global_slot.0 as usize)
+            .is_some_and(|r| (r.flags & SHARD_FLAG_ROOT_VIRTUAL_REPEAT) != 0)
     }
 
     #[cold]
@@ -146,7 +116,7 @@ impl ResidentSnapshot {
 }
 
 struct ShardRegistry {
-    loaded: Box<[Option<Arc<LoadedShard>>]>,
+    loaded: Box<[Option<Arc<CompactBodyBlock>>]>,
     reservations: Box<[u32]>,
     /// Most-recently-used at the back; updated only at route acquisition / load.
     lru: Vec<u32>,
@@ -222,13 +192,9 @@ impl ShardRegistry {
         }
     }
 
-    fn snapshot(
-        &self,
-        directory: &Arc<ShardDirectory>,
-        shell: &Arc<LoadedShard>,
-    ) -> ResidentSnapshot {
+    fn snapshot(&self, directory: &Arc<ShardDirectory>) -> ResidentSnapshot {
         let mut loaded = Vec::with_capacity(self.loaded.len());
-        loaded.push(Some(Arc::clone(shell)));
+        loaded.push(None);
         for slot in self.loaded.iter().skip(1) {
             loaded.push(slot.as_ref().map(Arc::clone));
         }
@@ -240,24 +206,12 @@ impl ShardRegistry {
 }
 
 /// Core runtime shard registry owned directly by the SINGLE shell [`Protocol`].
-///
-/// Stores zero duplicate `catalog`s and zero cached cloned `Protocol` views.
 pub(crate) struct ShardedStore {
     pub(crate) directory: Arc<ShardDirectory>,
-    pub(crate) routes: Box<[ShardRouteRecord]>,
-    pub(crate) shell: Arc<LoadedShard>,
     registry: Mutex<ShardRegistry>,
 }
 
 impl ShardedStore {
-    #[inline]
-    pub(crate) fn has_direct_route(&self, global_slot: usize) -> bool {
-        self.directory
-            .records
-            .get(global_slot)
-            .is_some_and(|r| (r.flags & SHARD_FLAG_HAS_DIRECT_ROUTE) != 0)
-    }
-
     pub(crate) fn descriptor(&self, shard_id: u32) -> Option<&ProtocolShardDescriptor> {
         shard_id
             .checked_sub(1)
@@ -274,6 +228,7 @@ impl ShardedStore {
 
     pub(crate) fn plan_for_route(
         &self,
+        catalog: &CompactProtocol,
         entry_id: &str,
         request_path: &str,
         mode: ShardPlanMode,
@@ -284,6 +239,7 @@ impl ShardedStore {
             .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
         Ok(plan_route_shards(
             &self.directory,
+            catalog,
             entry_slot,
             request_path,
             mode,
@@ -292,11 +248,12 @@ impl ShardedStore {
 
     pub(crate) fn missing_shards_for_route(
         &self,
+        catalog: &CompactProtocol,
         entry_id: &str,
         request_path: &str,
         mode: ShardPlanMode,
     ) -> Result<Vec<ShardRef<'_>>> {
-        let plan = self.plan_for_route(entry_id, request_path, mode)?;
+        let plan = self.plan_for_route(catalog, entry_id, request_path, mode)?;
         let reg = lock_registry(&self.registry)?;
         let mut missing = Vec::new();
         for &id in &plan.required_shards {
@@ -331,8 +288,6 @@ impl ShardedStore {
                 reg.touch_lru(shard_id);
                 return Ok(());
             }
-            // Evict obsolete unreserved shards BEFORE decoding incoming bytes
-            // so `dlmalloc` reuses freed blocks instead of growing WASM pages!
             reg.evict_to_budget(shard_id, &desc.depends_on);
         }
 
@@ -341,20 +296,9 @@ impl ShardedStore {
             &protocol.protocol().build_id,
             desc,
             &*self.directory,
-            &self.routes,
+            protocol.protocol(),
         )?;
-        let mut bodies = Vec::with_capacity(shard.bodies.len());
-        for entry in shard.bodies {
-            let Some(body) = entry.body else {
-                return Err(HandlerError::Protocol(
-                    webui_protocol::ProtocolError::Validation(
-                        "ProtocolShard body missing FragmentList".to_string(),
-                    ),
-                ));
-            };
-            bodies.push(body);
-        }
-        let loaded = Arc::new(LoadedShard::new(bodies));
+        let loaded = Arc::new(shard.body);
 
         let mut reg = lock_registry(&self.registry)?;
         reg.evict_to_budget(shard_id, &desc.depends_on);
@@ -396,7 +340,6 @@ impl ShardedStore {
     }
 
     pub(crate) fn set_max_loaded_shards(&self, cap: Option<usize>) {
-        // Normalize `Some(0)` to `None` (unlimited) consistently with `evict_to_budget`.
         let cap = cap.filter(|&n| n > 0);
         if let Ok(mut reg) = lock_registry(&self.registry) {
             reg.max_loaded = cap;
@@ -412,16 +355,14 @@ impl ShardedStore {
         }
     }
 
-    /// Verify all shards required by `(entry_id, request_path, mode)` are
-    /// resident and capture a tiny 32-byte [`ResidentSnapshot`] containing ALL
-    /// currently loaded shards (zero `Protocol` / `FragmentList` cloning).
     pub(crate) fn snapshot_for_route(
         &self,
+        catalog: &CompactProtocol,
         entry_id: &str,
         request_path: &str,
         mode: ShardPlanMode,
     ) -> Result<ResidentSnapshot> {
-        let plan = self.plan_for_route(entry_id, request_path, mode)?;
+        let plan = self.plan_for_route(catalog, entry_id, request_path, mode)?;
         let mut reg = lock_registry(&self.registry)?;
         for &id in &plan.required_shards {
             if reg.loaded.get(id as usize).is_none_or(Option::is_none) {
@@ -429,7 +370,7 @@ impl ShardedStore {
             }
             reg.touch_lru(id);
         }
-        Ok(reg.snapshot(&self.directory, &self.shell))
+        Ok(reg.snapshot(&self.directory))
     }
 
     pub(crate) fn prepare_route(
@@ -439,7 +380,7 @@ impl ShardedStore {
         request_path: &str,
         mode: ShardPlanMode,
     ) -> Result<PreparedShardRoute> {
-        let plan = self.plan_for_route(entry_id, request_path, mode)?;
+        let plan = self.plan_for_route(protocol.protocol(), entry_id, request_path, mode)?;
         let (missing, snapshot) = {
             let mut reg = lock_registry(&self.registry)?;
             let mut missing = Vec::new();
@@ -453,7 +394,7 @@ impl ShardedStore {
                 }
             }
             let snap = if missing.is_empty() {
-                Some(Arc::new(reg.snapshot(&self.directory, &self.shell)))
+                Some(Arc::new(reg.snapshot(&self.directory)))
             } else {
                 None
             };
@@ -498,6 +439,10 @@ impl ShardedStore {
 }
 
 impl ShardDirectoryView for ShardDirectory {
+    fn len(&self) -> usize {
+        self.locations.len()
+    }
+
     fn slot_by_id(&self, id: &str) -> Option<u32> {
         self.slot(id)
     }
@@ -523,10 +468,6 @@ impl ShardDirectoryView for ShardDirectory {
 
 /// Prepared, reservation-holding route handle returned by
 /// [`Protocol::prepare_shard_route`].
-///
-/// Pins the single shell [`Protocol`] and a tiny 32-byte [`ResidentSnapshot`]
-/// (zero protocol/catalog/fragment cloning), automatically exposing any
-/// dynamically loaded retry shards on `refresh()`. Releases reservations on `Drop`.
 pub struct PreparedShardRoute {
     protocol: Arc<Protocol>,
     entry_id: String,
@@ -562,9 +503,7 @@ impl PreparedShardRoute {
         self.mode
     }
 
-    /// Re-check residency after calling [`Protocol::load_shard`], capturing ALL
-    /// currently resident shards (including dynamically loaded retry shards)
-    /// without rematching the route path or cloning any protocol data.
+    /// Re-check residency after calling [`Protocol::load_shard`].
     pub fn refresh(&mut self) -> Result<bool> {
         let Some(store) = self.protocol.sharded_store() else {
             return Err(HandlerError::Invariant(
@@ -580,7 +519,7 @@ impl PreparedShardRoute {
                 }
             }
             let snap = if list.is_empty() {
-                Some(Arc::new(reg.snapshot(&store.directory, &store.shell)))
+                Some(Arc::new(reg.snapshot(&store.directory)))
             } else {
                 None
             };
@@ -688,7 +627,6 @@ fn lock_registry(mutex: &Mutex<ShardRegistry>) -> Result<std::sync::MutexGuard<'
 }
 
 pub(crate) struct ShardedShellParts {
-    pub(crate) global_ids: Vec<Arc<str>>,
     pub(crate) route_index: CompiledRouteIndex,
     pub(crate) lazy_index: Option<LazyIndex>,
     pub(crate) boundary_index: BoundaryDeclarationIndex,
@@ -789,7 +727,7 @@ fn build_sharded_route_reachability_bits(dir: &ShardDirectory) -> Box<[u8]> {
     bits.into_boxed_slice()
 }
 
-/// Decode and construct a zero-clone sharded [`Protocol`] from shell bytes.
+/// Decode and construct a zero-clone sharded [`Protocol`] from `WUSHL02` shell bytes.
 pub(crate) fn protocol_from_shell_bytes(
     bytes: &[u8],
 ) -> std::result::Result<Protocol, webui_protocol::ProtocolError> {
@@ -798,35 +736,19 @@ pub(crate) fn protocol_from_shell_bytes(
 }
 
 /// Construct a zero-clone sharded [`Protocol`] from an already decoded
-/// [`ProtocolShell`] (allocating `catalog`, `route_index`, `directory`, and
-/// shell `LoadedShard` **exactly once**).
+/// [`ProtocolShell`] (allocating `catalog`, `route_index`, and `directory` once).
 pub(crate) fn protocol_from_decoded_shell(
     shell: ProtocolShell,
 ) -> std::result::Result<Protocol, webui_protocol::ProtocolError> {
     let directory = Arc::new(ShardDirectory::from_shell(&shell));
-    let catalog = shell.catalog.ok_or_else(|| {
-        webui_protocol::ProtocolError::Validation("ProtocolShell missing catalog".to_string())
-    })?;
-    let mut shell_bodies = Vec::with_capacity(shell.shell_bodies.len());
-    for entry in shell.shell_bodies {
-        let body = entry.body.ok_or_else(|| {
-            webui_protocol::ProtocolError::Validation(
-                "ProtocolShell shell_body missing FragmentList".to_string(),
-            )
-        })?;
-        shell_bodies.push(body);
-    }
-
-    let route_index = CompiledRouteIndex::from_route_records(&shell.routes);
-    let global_ids: Vec<Arc<str>> = directory.fragment_ids.to_vec();
+    let route_index = CompiledRouteIndex::new(&shell.catalog);
     let lazy_index = build_sharded_lazy_index(&directory);
     let boundary_index = build_sharded_boundary_index(&shell.boundaries, &directory.fragment_ids);
     let route_reach_bits = build_sharded_route_reachability_bits(&directory);
 
     let mut protocol = Protocol::from_sharded_shell(
-        catalog,
+        shell.catalog,
         ShardedShellParts {
-            global_ids,
             route_index,
             lazy_index,
             boundary_index,
@@ -837,12 +759,9 @@ pub(crate) fn protocol_from_decoded_shell(
         },
     );
 
-    let shell_shard = Arc::new(LoadedShard::new(shell_bodies));
     let shard_count = directory.descriptors.len();
     let store = Arc::new(ShardedStore {
         directory,
-        routes: shell.routes.into_boxed_slice(),
-        shell: shell_shard,
         registry: Mutex::new(ShardRegistry::new(shard_count)),
     });
     protocol.attach_sharded_store(store);

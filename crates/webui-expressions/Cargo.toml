@@ -16,7 +16,8 @@ categories = ["web-programming", "parser-implementations"]
 name = "webui_expressions"
 
 [features]
-default = ["serde-json"]
+default = ["compiler-ir", "serde-json"]
+compiler-ir = ["microsoft-webui-protocol/compiler-ir"]
 serde-json = ["dep:serde_json", "microsoft-webui-state/serde-json"]
 
 [dependencies]

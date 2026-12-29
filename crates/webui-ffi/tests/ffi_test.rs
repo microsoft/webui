@@ -814,16 +814,30 @@ fn protocol_tokens_null_handle_returns_null() {
 }
 
 #[test]
-fn protocol_tokens_zero_length_returns_empty_string() {
-    // A non-null pointer with len 0 should decode as an empty protocol (no tokens).
+fn protocol_tokens_empty_wup2_returns_empty_string_and_zero_length_fails_cleanly() {
+    // A non-null pointer with len 0 lacks the 12-byte WUP2 magic header and must fail cleanly.
     let dummy: u8 = 0;
     unsafe {
-        let prepared = webui_protocol_create(&dummy as *const u8, 0);
+        let rejected = webui_protocol_create(&dummy as *const u8, 0);
+        assert!(rejected.is_null(), "zero-length bytes lack WUP2 header");
+        let err = last_error_string().expect("error should be set for zero-length input");
+        assert!(
+            err.contains("WUP2") || err.contains("webui build"),
+            "expected actionable WUP2 rebuild error, got: {err}"
+        );
+    }
+
+    // A valid empty WUP2 protocol has zero tokens and returns an empty string.
+    let empty_bytes = WebUIProtocol::default()
+        .to_protobuf()
+        .expect("encode empty WUP2 protocol");
+    unsafe {
+        let prepared = webui_protocol_create(empty_bytes.as_ptr(), empty_bytes.len());
         assert!(!prepared.is_null());
         let ptr = webui_protocol_tokens(prepared);
         assert!(
             !ptr.is_null(),
-            "zero-length input should succeed, not return null"
+            "empty WUP2 protocol should succeed, not return null"
         );
         let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
         assert_eq!(result, "");
@@ -2082,7 +2096,7 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
         use std::hash::BuildHasher;
         format!("{:016x}", RandomState::new().hash_one(std::process::id()))
     };
-    let prepared_rust = webui_handler::Protocol::new(protocol);
+    let prepared_rust = webui_handler::Protocol::from_protobuf(&proto_bytes).unwrap();
     rust_handler
         .render(
             &prepared_rust,
@@ -2275,55 +2289,66 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
         webui_protocol_missing_shards_for_route,
     };
     use webui_protocol::shards::{
-        encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, sha256_hex,
-        sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION, SHARD_FLAG_HAS_DIRECT_ROUTE,
+        encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, lower_sharded_ir,
+        sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION, SHARD_FLAG_HAS_DIRECT_ROUTE,
         SHARD_FLAG_REACHES_ROUTE,
     };
     use webui_protocol::{
         web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
-        ShardEdgeKind, ShardFragmentBody, ShardFragmentInfo, ShardRouteRecord, WebUIFragmentRoute,
+        ShardEdgeKind, ShardFragmentInfo, WebUIFragmentRoute,
     };
 
-    let mut catalog = WebUIProtocol::new(HashMap::new());
-    catalog.build_id =
-        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
     let route = WebUIFragmentRoute {
         path: "/mail".to_string(),
         fragment_id: "mail-page".to_string(),
         ..Default::default()
     };
-    let entry_body = FragmentList {
-        fragments: vec![WebUIFragment {
-            fragment: Some(Fragment::Route(Box::new(route.clone()))),
-        }],
-        contains_boundary: false,
-    };
-    let mail_body = FragmentList {
-        fragments: vec![WebUIFragment::raw("<main>Mail FFI</main>")],
-        contains_boundary: false,
-    };
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment {
+                fragment: Some(Fragment::Route(Box::new(route))),
+            }],
+            contains_boundary: false,
+        },
+    );
+    fragments.insert(
+        "mail-page".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("<main>Mail FFI</main>")],
+            contains_boundary: false,
+        },
+    );
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.build_id =
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+    let sorted_ids = vec!["index.html".to_string(), "mail-page".to_string()];
+    let owners = vec![0u32, 1u32];
+    let mut lowered = lower_sharded_ir(&ir, &sorted_ids, &owners, 1).expect("lower");
+    let (mail_slots, mail_body) = lowered.shard_bodies.remove(0);
+
     let shard = ProtocolShard {
-        schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
-        build_id: catalog.build_id.clone(),
+        build_id: ir.build_id.as_str().into(),
         shard_id: 1,
-        name: "mail".to_string(),
-        depends_on: Vec::new(),
-        bodies: vec![ShardFragmentBody {
-            global_slot: 1,
-            body: Some(mail_body),
-        }],
+        name: "mail".into(),
+        depends_on: Box::default(),
+        global_slots: mail_slots.into_boxed_slice(),
+        body: mail_body,
     };
     let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
+    let route_idx = lowered.route_idx_by_pos[&(0, 0)];
     let shell = ProtocolShell {
         schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
-        catalog: Some(catalog),
+        catalog: lowered.catalog,
         entry_id: "index.html".to_string(),
+        shell_global_slots: lowered.shell_global_slots,
         directory: vec![
             ShardFragmentInfo {
                 fragment_id: "index.html".to_string(),
                 owner_shard: 0,
                 local_slot: 0,
-                edge_words: vec![0, ShardEdgeKind::Route as u32, 0],
+                edge_words: vec![0, ShardEdgeKind::Route as u32, route_idx],
                 flags: SHARD_FLAG_REACHES_ROUTE | SHARD_FLAG_HAS_DIRECT_ROUTE,
                 fragment_count: 1,
             },
@@ -2336,10 +2361,6 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
                 fragment_count: 1,
             },
         ],
-        shell_bodies: vec![ShardFragmentBody {
-            global_slot: 0,
-            body: Some(entry_body),
-        }],
         shards: vec![ProtocolShardDescriptor {
             shard_id: 1,
             name: "mail".to_string(),
@@ -2355,7 +2376,6 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
         boundaries: Vec::new(),
         has_virtual_repeats: false,
         misplaced_streaming_root_openings: false,
-        routes: vec![ShardRouteRecord { route: Some(route) }],
     };
     let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
 

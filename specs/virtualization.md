@@ -431,9 +431,9 @@ at build time with source-located diagnostics and actionable `help:` lines
 
 ## Protocol, additive metadata, and SSR seed
 
-### Protobuf schema (`crates/webui-protocol/proto/webui.proto`)
+### Binary protocol (`specs/protocol-wire.md`)
 
-`WebUIFragmentFor` gains one additive optional field (`optional VirtualRepeatConfig virtual_config = 4;`). Ordinary `<for>` fragments leave it unset (0 wire bytes). `WebUIProtocol` carries no mandatory virtualizer manifest or generated installer script—applications explicitly opt into the browser subpaths they need via static ESM imports before `startRuntime()`.
+`CompactForLoop` carries an optional index into `CompactBodyBlock.virtual_configs` (`u32::MAX` for ordinary `<for>` loops; `OP_FOR` vs `OP_FOR_VIRTUAL` in `op_tape`, so ordinary `<for>` loops pay 0 extra wire bytes). `CompactProtocol` carries no mandatory virtualizer manifest or generated installer script—applications explicitly opt into the browser subpaths they need via static ESM imports before `startRuntime()`.
 
 ### Additive client side table (`VirtualPlanV1`)
 
@@ -1208,7 +1208,7 @@ Measured and gated separately (never combined into one opaque memory number):
 | Subsystem | Existing anchors & planned defining sources |
 | --- | --- |
 | Authoring parser, validation, proofs, diagnostics | `crates/webui-parser/src/diagnostic.rs`, `crates/webui-parser/src/plugin/webui.rs` (planned `virtual` lowering & `PURE_FLAT_ROW` proof) |
-| Binary protocol | `crates/webui-protocol/proto/webui.proto` (`WebUIFragmentFor.virtual_config`) |
+| Binary protocol | [`specs/protocol-wire.md`](protocol-wire.md) (`CompactForLoop.virtual_config` / `CompactVirtualConfig`) |
 | Field & range projection | `crates/webui-projection/src/lib.rs`, [specs/projection.md](projection.md) |
 | Windowed SSR, nonce spacer styles, `VirtualSeedV1` | `crates/webui-handler/src/plugin/webui.rs`, [specs/hydration.md](hydration.md) |
 | Tree-shakeable browser virtualizer runtime | `packages/webui-framework/src/template-types.ts`, `packages/webui-framework/src/element/diff.ts`, `packages/webui-framework/src/virtual.ts` |

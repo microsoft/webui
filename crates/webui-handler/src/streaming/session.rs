@@ -631,32 +631,19 @@ impl SessionCore {
         entry_id: &str,
         request_path: &str,
     ) -> Result<Self> {
-        #[cfg(feature = "shards")]
-        {
-            let resident = protocol.snapshot_for_route(
-                entry_id,
-                request_path,
-                crate::shards::ShardPlanMode::Streaming,
-            )?;
-            Self::new_with_resident(handler, protocol, entry_id, request_path, resident.as_ref())
+        if !protocol.has_fragment(entry_id) {
+            return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
-        #[cfg(not(feature = "shards"))]
-        {
-            if !protocol.has_fragment(entry_id) {
-                return Err(HandlerError::MissingFragment(entry_id.to_string()));
-            }
-            let render =
-                PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
-            let reads_route_state = render
-                .plugin
-                .as_ref()
-                .is_some_and(|p| p.reads_route_component_state());
-            let mut state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
-            if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
-                state_plan = ContinuationStatePlan::full_state_for_route_plugin();
-            }
-            Self::from_parts(protocol, entry_id, render, Some(state_plan))
+        let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
+        let reads_route_state = render
+            .plugin
+            .as_ref()
+            .is_some_and(|p| p.reads_route_component_state());
+        let mut state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
+        if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
+            state_plan = ContinuationStatePlan::full_state_for_route_plugin();
         }
+        Self::from_parts(protocol, entry_id, render, Some(state_plan))
     }
 
     #[cfg(feature = "shards")]
@@ -1257,13 +1244,11 @@ impl SessionCore {
         let plugin = render.plugin.take();
         let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
+            prepared_protocol: protocol,
             protocol: protocol.protocol(),
+            body: &protocol.protocol().body,
             #[cfg(feature = "shards")]
-            render_fragments: protocol
-                .render_fragments()
-                .resolve_with_resident(protocol, resident),
-            #[cfg(not(feature = "shards"))]
-            render_fragments: protocol.render_fragments().resolve(protocol),
+            resident_shards: resident,
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
@@ -1297,7 +1282,7 @@ impl SessionCore {
             style_resources_requiring_escape: protocol.style_resources_requiring_escape(),
             inline_style_source_ineligible: protocol.inline_style_source_ineligible(),
             prepared_shadow_styles: protocol.prepared_shadow_styles(),
-            style_chunk_index: protocol.protocol().style_chunk_index(),
+            style_chunk_index: protocol.style_chunk_index(),
             css_strategy_mask: protocol.css_strategy_mask(),
             head_inject: options.head_inject.filter(|html| !html.is_empty()),
             body_inject: options.body_inject.filter(|html| !html.is_empty()),
@@ -2177,7 +2162,7 @@ mod tests {
             &[],
         )
         .protocol()
-        .clone();
+        .to_ir();
         // Also test a numeric-root signal key directly in the IR (rejected by
         // the parser, still treated as a state lookup rather than a literal by
         // both buffered and streaming renderers).
@@ -2390,7 +2375,7 @@ mod tests {
             r#"<boundary name="a"><button @click="{open(selection.id)}">Select</button></boundary>"#,
             &[],
         );
-        let mut document = protocol.protocol().clone();
+        let mut document = protocol.protocol().to_ir();
         let parent = document
             .fragments
             .get_mut("index.html")

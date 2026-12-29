@@ -80,7 +80,7 @@ impl WebUIHandler {
             let request_path = context.request_path;
             let route_index = context.route_index;
             #[cfg(feature = "shards")]
-            let resident = context.render_fragments.resident();
+            let resident = context.resident_shards;
             let reachable = {
                 let streaming = streaming_state(context)?;
                 #[cfg(feature = "shards")]
@@ -230,15 +230,14 @@ impl WebUIHandler {
         );
         if has_link_strategy || has_module_strategy {
             for &name in &new_template_tags {
-                let Some(component) = context.protocol.components.get(name) else {
+                let Some(component) = context.protocol.component_by_tag(name) else {
                     continue;
                 };
-                match context.protocol.component_data_css_strategy(component) {
+                match context.protocol.component_css_strategy(component) {
                     CssStrategy::Style => {}
                     CssStrategy::Link => {
-                        let href = component.css_href.as_str();
-                        if !href.is_empty() {
-                            css_hrefs.push(href);
+                        if !component.css_href.is_empty() {
+                            css_hrefs.push(context.protocol.str(component.css_href));
                         }
                     }
                     CssStrategy::Module => {
@@ -246,7 +245,8 @@ impl WebUIHandler {
                             style_specs.push(name);
                             // Rendered components already emitted their own import maps.
                             if !context.rendered_components.contains(name) {
-                                deferred_css_modules.push((name, component.css.as_str()));
+                                deferred_css_modules
+                                    .push((name, context.protocol.str(component.css)));
                             }
                         }
                     }
@@ -269,7 +269,7 @@ impl WebUIHandler {
                 style_roots,
                 style_inventory,
                 context.style_resource_index,
-                &context.style_chunk_index,
+                context.style_chunk_index,
             )?
         };
         {
@@ -282,7 +282,9 @@ impl WebUIHandler {
         }
         if context.has_style_only_inlined && (has_link_strategy || has_module_strategy) {
             crate::collect_style_only_inlined_assets(
-                (context.protocol, &context.render_fragments),
+                context.protocol,
+                #[cfg(feature = "shards")]
+                context.resident_shards,
                 &context.rendered_components,
                 &component_styles,
                 (&mut css_hrefs, &mut style_specs, &mut deferred_css_modules),
