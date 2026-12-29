@@ -776,10 +776,10 @@ fn encode_hydration_reads_subset(protocol: &WebUIProtocol) -> Result<Vec<u8>> {
             },
         );
     }
-    let bytes = subset.to_protobuf_deterministic()?;
+    let bytes = subset.to_bytes()?;
     // Validate the compact subset at codegen time so a schema/owner mismatch
     // can never defer into a runtime decode error in generated code.
-    let _ = WebUIProtocol::from_protobuf(&bytes)?;
+    let _ = WebUIProtocol::from_bytes(&bytes)?;
     Ok(bytes)
 }
 

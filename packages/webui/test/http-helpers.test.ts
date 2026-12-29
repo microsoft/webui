@@ -549,7 +549,7 @@ describe("end-to-end HTTP compression wire-byte verification", () => {
     ): void {
       res.setHeader("Content-Type", contentType);
       res.setHeader("Cache-Control", "no-store");
-      res.setHeader("Vary", "Accept, X-WebUI-Inventory, Accept-Encoding");
+      res.setHeader("Vary", "Accept, X-WebUI-Style-Inventory, Accept-Encoding");
       const raw = Buffer.from(payload, "utf8");
       const acceptsGzip = String(req.headers["accept-encoding"] ?? "").includes("gzip");
       if (acceptsGzip && filter(req, res)) {

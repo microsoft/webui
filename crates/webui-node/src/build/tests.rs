@@ -124,7 +124,7 @@ fn prepared_build_validates_projection_and_consumes_failed_finish(
 
     let mut prepared = prepare_build(projection_build_options(dir.path()))?;
     let result = prepared.finish(options())?;
-    let protocol = WebUIProtocol::from_protobuf(&result.protocol)?;
+    let protocol = WebUIProtocol::from_bytes(&result.protocol)?;
     assert_eq!(protocol.components["demo-card"].hydration_keys, ["name"]);
     assert_eq!(
         protocol.components["demo-card"].navigation_keys,
@@ -157,7 +157,7 @@ fn test_build_accepts_projection_paths_and_inline_objects() {
     let mut path_options = projection_build_options(dir.path());
     path_options.projection_manifests = Some(vec![manifest_path.to_string_lossy().to_string()]);
     let path_result = build(path_options).unwrap();
-    let path_protocol = WebUIProtocol::from_protobuf(&path_result.protocol).unwrap();
+    let path_protocol = WebUIProtocol::from_bytes(&path_result.protocol).unwrap();
     assert_eq!(
         path_protocol.components["demo-card"].hydration_keys,
         ["name"]
@@ -170,7 +170,7 @@ fn test_build_accepts_projection_paths_and_inline_objects() {
         json,
     }]);
     let inline_result = build(inline_options).unwrap();
-    let inline_protocol = WebUIProtocol::from_protobuf(&inline_result.protocol).unwrap();
+    let inline_protocol = WebUIProtocol::from_bytes(&inline_result.protocol).unwrap();
     assert_eq!(
         inline_protocol.components["demo-card"].navigation_keys,
         ["label", "name"]
@@ -802,7 +802,7 @@ fn build_prepared_build_and_standalone_emit_js_client_match_by_default(
     assert!(entry_decl.contains("registerAotClient"));
 
     // protocol.bin retains boolean `has_client_template` (template_json is not serialized in WUP2).
-    let decoded = WebUIProtocol::from_protobuf(&built.protocol)?;
+    let decoded = WebUIProtocol::from_bytes(&built.protocol)?;
     assert!(decoded.components["item-list"].has_client_template);
 
     // PreparedBuild exposes split AOT client files before bundling and emits identical output on finish().

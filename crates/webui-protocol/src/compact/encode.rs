@@ -39,20 +39,20 @@ use crate::enums::{
     CssStrategy, InitialStateStrategy, VirtualAnchor, VirtualContainerKind, VirtualMode,
 };
 use crate::ir::{
-    web_ui_fragment::Fragment, FragmentList, VirtualRepeatConfig, WebUiFragmentAttribute,
-    WebUiFragmentRoute, WebUiProtocol,
+    web_ui_fragment::Fragment, FragmentList, VirtualRepeatConfig, WebUIProtocol,
+    WebUiFragmentAttribute, WebUiFragmentRoute,
 };
 use crate::{ProtocolError, Result};
 
 impl CompactProtocol {
-    /// Lower a build-time [`WebUiProtocol`] IR into an immutable, deterministic
+    /// Lower a build-time [`WebUIProtocol`] IR into an immutable, deterministic
     /// [`CompactProtocol`] arena.
     ///
-    /// Does not run full semantic [`WebUiProtocol::validate`] so runtime error-path
+    /// Does not run full semantic [`WebUIProtocol::validate`] so runtime error-path
     /// tests (dangling fragment targets, unbalanced streaming boundaries) lower
-    /// faithfully via [`SLOT_FLAG_MISSING`] / sentinel offsets; [`WebUiProtocol::to_protobuf`]
+    /// faithfully via [`SLOT_FLAG_MISSING`] / sentinel offsets; [`WebUIProtocol::to_bytes`]
     /// validates before emitting wire bytes.
-    pub fn from_ir(ir: &WebUiProtocol) -> Result<Self> {
+    pub fn from_ir(ir: &WebUIProtocol) -> Result<Self> {
         lower_protocol(ir).map_err(wup_encode_error)
     }
 
@@ -76,7 +76,7 @@ pub(crate) fn sid(ids: &HashMap<String, StrId>, value: &str) -> StrId {
     }
 }
 
-fn lower_protocol(ir: &WebUiProtocol) -> std::result::Result<CompactProtocol, WupError> {
+fn lower_protocol(ir: &WebUIProtocol) -> std::result::Result<CompactProtocol, WupError> {
     let mut frag_keys: Vec<&str> = ir.fragments.keys().map(String::as_str).collect();
     let (mut named_set, dangling) = collect_named_root_ids(ir, &frag_keys);
     for missing in dangling {
@@ -221,7 +221,7 @@ fn lower_protocol(ir: &WebUiProtocol) -> std::result::Result<CompactProtocol, Wu
 /// `SEC_NAMED_ROOTS`. All internal synthetic IDs (`if-*`, `for-*`, `attr-*`,
 /// route content, boundary fallbacks) are omitted from the wire and string pool.
 fn collect_named_root_ids<'a>(
-    ir: &'a WebUiProtocol,
+    ir: &'a WebUIProtocol,
     frag_keys: &[&'a str],
 ) -> (HashSet<&'a str>, HashSet<&'a str>) {
     let mut named: HashSet<&'a str> = HashSet::new();
@@ -357,7 +357,7 @@ fn count_route_strings(root: &WebUiFragmentRoute, spb: &mut StringPoolBuilder) {
 }
 
 struct LowerBodyCtx<'a> {
-    ir: &'a WebUiProtocol,
+    ir: &'a WebUIProtocol,
     frag_slots: &'a HashMap<&'a str, FragId>,
     comp_ids: &'a HashMap<&'a str, CompId>,
     str_ids: &'a HashMap<String, StrId>,
@@ -803,13 +803,13 @@ pub(crate) struct LoweredShardedProtocol {
     pub(crate) route_idx_by_pos: HashMap<(usize, usize), u32>,
 }
 
-/// Lower a finalized monolithic [`WebUiProtocol`] into a shell [`CompactProtocol`]
+/// Lower a finalized monolithic [`WebUIProtocol`] into a shell [`CompactProtocol`]
 /// (catalog + shell-owned fragments) and one self-contained [`CompactBodyBlock`]
 /// per non-shell shard, preserving global `FragId`, `CompId`, `Route`, and
 /// `Boundary` indices across all shards.
 #[cfg(feature = "shards")]
 pub(crate) fn lower_sharded_protocol(
-    ir: &WebUiProtocol,
+    ir: &WebUIProtocol,
     sorted_ids: &[String],
     owner_shard_id: &[u32],
     shard_count: usize,
@@ -1198,7 +1198,7 @@ impl TagDepthScanner {
     }
 }
 
-fn component_has_root_virtual_for(protocol: &WebUiProtocol, root_id: &str) -> bool {
+fn component_has_root_virtual_for(protocol: &WebUIProtocol, root_id: &str) -> bool {
     let Some(root_list) = protocol.fragments.get(root_id) else {
         return false;
     };

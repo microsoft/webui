@@ -73,7 +73,7 @@ void main() {
       expect(() => WebUIRenderer.fromBytes(Uint8List(0)), throwsArgumentError);
     });
 
-    test('rejects corrupted protobuf bytes with WebUIException', () {
+    test('rejects corrupted protocol bytes with WebUIException', () {
       expect(
         () => WebUIRenderer.fromBytes(
           Uint8List.fromList(<int>[0xff, 0xfe, 0xfd]),

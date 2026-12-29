@@ -144,8 +144,8 @@ fn full_ssr_partial_nav_hybrid_handoff_lazy_and_streaming_match_monolith_byte_fo
     let handler = Arc::new(WebUIHandler::with_plugin(|| {
         Box::new(WebUIHydrationPlugin::new())
     }));
-    let mono = Arc::new(Protocol::from_protobuf(&built.protocol_bytes).expect("monolithic"));
-    let sharded = Arc::new(Protocol::from_shell_protobuf(&shards_out.shell.bytes).expect("shell"));
+    let mono = Arc::new(Protocol::from_bytes(&built.protocol_bytes).expect("monolithic"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("shell"));
     assert!(sharded.is_sharded());
     assert_eq!(sharded.build_id(), mono.build_id());
 
@@ -568,9 +568,8 @@ fn non_shell_shard_dashed_and_complex_props_match_monolith() {
     .expect("build sharded props fixture");
     let shards_out = built.protocol_shards.as_ref().expect("shards output");
 
-    let mono = Arc::new(Protocol::from_protobuf(&built.protocol_bytes).expect("mono"));
-    let sharded =
-        Arc::new(Protocol::from_shell_protobuf(&shards_out.shell.bytes).expect("sharded"));
+    let mono = Arc::new(Protocol::from_bytes(&built.protocol_bytes).expect("mono"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("sharded"));
     let mut route = sharded
         .prepare_shard_route("index.html", "/mail", ShardPlanMode::Buffered)
         .expect("prepare /mail");
@@ -654,8 +653,7 @@ fn sharded_streaming_fast_v2_if_with_boundary_pairs_start_and_end_markers() {
     .expect("build sharded fast-v2 fixture");
     let shards_out = built.protocol_shards.as_ref().expect("shards output");
 
-    let sharded =
-        Arc::new(Protocol::from_shell_protobuf(&shards_out.shell.bytes).expect("sharded"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("sharded"));
     let mut route = sharded
         .prepare_shard_route("index.html", "/mail", ShardPlanMode::Streaming)
         .expect("prepare streaming /mail");
@@ -800,8 +798,8 @@ fn shadow_dom_sharded_ssr_partial_nav_and_parameterized_route_hints_match_monoli
     );
 
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
-    let mono = Arc::new(Protocol::from_protobuf(&built.protocol_bytes).expect("monolithic"));
-    let sharded = Arc::new(Protocol::from_shell_protobuf(&shards_out.shell.bytes).expect("shell"));
+    let mono = Arc::new(Protocol::from_bytes(&built.protocol_bytes).expect("monolithic"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("shell"));
 
     let state = json!({
         "brand": "Contoso",

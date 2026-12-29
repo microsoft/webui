@@ -103,7 +103,7 @@ impl PreparedCodegenProtocol {
     }
 }
 
-/// Validate protocol style closures and template JSON identically to `Protocol::from_protobuf`.
+/// Validate protocol style closures and template JSON identically to `Protocol::from_bytes`.
 pub fn validate_protocol(protocol: &WebUIProtocol) -> Result<()> {
     Protocol::new(protocol.clone()).ensure_style_metadata()
 }

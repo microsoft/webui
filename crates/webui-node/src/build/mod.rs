@@ -62,7 +62,7 @@ pub fn emit_js_ssr(protocol: Buffer, options: Option<JsSsrOptions>) -> napi::Res
             )));
         }
     };
-    let code = webui::emit_js_ssr_from_protobuf(
+    let code = webui::emit_js_ssr_from_bytes(
         &protocol,
         &webui::JsSsrOptions {
             default_entry,
@@ -257,7 +257,7 @@ pub(super) fn js_build_result(
 ) -> napi::Result<JsBuildResult> {
     let (js_ssr, js_ssr_declaration) = if emit_cfg.emit_ssr {
         let ssr_plugin = resolve_build_js_ssr_plugin(plugin)?;
-        let code = webui::emit_js_ssr_from_protobuf(
+        let code = webui::emit_js_ssr_from_bytes(
             &result.protocol_bytes,
             &webui::JsSsrOptions {
                 default_entry: default_entry.to_string(),

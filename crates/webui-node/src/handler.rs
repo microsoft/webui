@@ -553,7 +553,7 @@ unsafe fn read_napi_string_into_scratch(
 /// Inspect protocol bytes and return a JSON representation.
 #[napi]
 pub fn inspect(protocol_data: Buffer) -> napi::Result<String> {
-    let protocol = WebUIProtocol::from_protobuf(&protocol_data)
+    let protocol = WebUIProtocol::from_bytes(&protocol_data)
         .map_err(|_| NapiError::from_reason("Inspect error: protocol error"))?;
     protocol
         .to_json_pretty()
@@ -619,7 +619,7 @@ impl Protocol {
     #[napi(factory)]
     pub fn from_shell(shell_data: Buffer, plugin: Option<String>) -> napi::Result<Self> {
         let inner = Arc::new(
-            HandlerProtocol::from_shell_protobuf(&shell_data)
+            HandlerProtocol::from_shell_bytes(&shell_data)
                 .map_err(|e| NapiError::from_reason(format!("Protocol shell error: {e}")))?,
         );
         let handler = Arc::new(create_handler(plugin)?);
@@ -1309,7 +1309,7 @@ fn streaming_error(error: HandlerError) -> NapiError {
 }
 
 fn decode_protocol(protocol_data: &[u8]) -> napi::Result<HandlerProtocol> {
-    HandlerProtocol::from_protobuf(protocol_data)
+    HandlerProtocol::from_bytes(protocol_data)
         .map_err(|e| NapiError::from_reason(format!("Protocol decode error: {e}")))
 }
 
@@ -1790,18 +1790,18 @@ mod tests {
         Ok(())
     }
 
-    /// Helper: parse HTML into protobuf bytes for testing.
+    /// Helper: parse HTML into WUP2 bytes for testing.
     fn build_protocol(html: &str) -> Vec<u8> {
         let mut parser = HtmlParser::new();
         parser.parse("index.html", html).expect("parse failed");
         let tokens = parser.take_tokens();
         let protocol = WebUIProtocol::with_tokens(parser.into_fragment_records(), tokens);
-        protocol.to_protobuf().expect("protobuf encode failed")
+        protocol.to_bytes().expect("WUP2 encode failed")
     }
 
     /// Helper: render protocol bytes + state, collecting output into a String.
     fn render_to_string(protocol_bytes: &[u8], state_json: &str) -> Result<String, String> {
-        let protocol = HandlerProtocol::from_protobuf(protocol_bytes).map_err(|e| e.to_string())?;
+        let protocol = HandlerProtocol::from_bytes(protocol_bytes).map_err(|e| e.to_string())?;
         let state: Value = serde_json::from_str(state_json).map_err(|e| e.to_string())?;
 
         let mut output = String::with_capacity(1024);
@@ -1872,7 +1872,7 @@ mod tests {
 
         let source = format!("<main>{}</main>", "<p>capacity</p>".repeat(1024));
         let protocol =
-            HandlerProtocol::from_protobuf(&build_protocol(&source)).expect("protocol should load");
+            HandlerProtocol::from_bytes(&build_protocol(&source)).expect("protocol should load");
         let (cold_output, cold_reallocations) = render_with_capacity(
             &protocol,
             RenderCapacityHints::new().load("index.html", "/"),
@@ -2198,7 +2198,7 @@ mod tests {
                 },
             );
         }
-        let bytes = raw_proto.to_protobuf().unwrap();
+        let bytes = raw_proto.to_bytes().unwrap();
 
         // Run Node binding session
         let node_proto = Protocol::new(Buffer::from(bytes.clone()), None).unwrap();
@@ -2260,7 +2260,7 @@ mod tests {
         node_out.push(ndone.bytes.to_vec());
 
         // Run direct Rust handler session and assert byte-for-byte parity on every step
-        let rust_proto = Arc::new(HandlerProtocol::from_protobuf(&bytes).unwrap());
+        let rust_proto = Arc::new(HandlerProtocol::from_bytes(&bytes).unwrap());
         let handler = Arc::new(WebUIHandler::new());
         let mut rust_sess = HandlerStreamingSession::new(
             handler,
@@ -2453,7 +2453,7 @@ mod tests {
             );
         }
         doc.populate_style_closures(&["index.html"]);
-        let bytes = doc.to_protobuf().expect("protobuf encode");
+        let bytes = doc.to_bytes().expect("WUP2 encode");
         let protocol = Protocol::new(Buffer::from(bytes), None).expect("node protocol load");
 
         let mut session = protocol
@@ -2514,12 +2514,12 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_protobuf() {
+    fn test_invalid_wup2() {
         let result = render_to_string(&[0xFF, 0xFF, 0xFF], "{}");
         assert!(result.is_err());
     }
 
-    /// Parse `html`, attach a sorted hydration `schema`, and encode to protobuf.
+    /// Parse `html`, attach a sorted hydration `schema`, and encode to WUP2.
     fn build_projected_protocol(html: &str, schema: &[&str]) -> Vec<u8> {
         let mut parser = HtmlParser::new();
         parser.parse("index.html", html).expect("parse failed");
@@ -2547,14 +2547,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        protocol.to_protobuf().expect("protobuf encode failed")
+        protocol.to_bytes().expect("WUP2 encode failed")
     }
 
     /// Render protocol bytes with the WebUI hydration plugin so the `#webui-data`
     /// bootstrap block (and its projected state) is emitted — this mirrors the
     /// production `render(..., plugin = "webui")` path.
     fn render_with_webui_plugin(protocol_bytes: &[u8], state_json: &str) -> Result<String, String> {
-        let protocol = HandlerProtocol::from_protobuf(protocol_bytes).map_err(|e| e.to_string())?;
+        let protocol = HandlerProtocol::from_bytes(protocol_bytes).map_err(|e| e.to_string())?;
         let state: Value = serde_json::from_str(state_json).map_err(|e| e.to_string())?;
 
         let mut output = String::with_capacity(1024);
@@ -2655,14 +2655,14 @@ mod tests {
                 "fontSizeBase300".to_string(),
             ],
         );
-        let proto = protocol.to_protobuf().expect("encode");
+        let proto = protocol.to_bytes().expect("encode");
         let protocol = Protocol::new(Buffer::from(proto), None).unwrap();
         let tokens = protocol.tokens();
         assert_eq!(tokens, vec!["colorBrandBackground", "fontSizeBase300"]);
     }
 
     #[test]
-    fn test_protocol_tokens_invalid_protobuf() {
+    fn test_protocol_tokens_invalid_wup2() {
         let result = Protocol::new(Buffer::from(vec![0xFF, 0xFF]), None);
         assert!(result.is_err());
     }

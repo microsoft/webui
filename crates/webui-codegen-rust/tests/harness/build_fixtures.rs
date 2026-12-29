@@ -68,7 +68,7 @@ fn compile_fixture(
     let proto_bytes = if spec.name == "plain_subfrags" {
         let mut proto = result.protocol;
         proto.style_closures.clear();
-        proto.to_protobuf_deterministic()?
+        proto.to_bytes()?
     } else if spec.name == "route_content_in_loop" {
         // Relocate the component's parsed `<route>` (with `content_fragment_id`) into the
         // enclosing `<for>` body so both enclosing component props and enclosing `<for>` loop
@@ -96,7 +96,7 @@ fn compile_fixture(
             .ok_or("missing for-* target")?
             .fragments
             .push(route_frag);
-        proto.to_protobuf_deterministic()?
+        proto.to_bytes()?
     } else {
         result.protocol_bytes
     };

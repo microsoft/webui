@@ -22,7 +22,7 @@ use std::process::Command;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use webui::{
-    build, emit_js_ssr_from_protobuf, prepare_build, BuildOptions, CssStrategy, DomStrategy,
+    build, emit_js_ssr_from_bytes, prepare_build, BuildOptions, CssStrategy, DomStrategy,
     JsSsrOptions, JsSsrPlugin, Plugin,
 };
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
@@ -66,7 +66,7 @@ fn light_options(app_dir: &Path) -> BuildOptions {
 }
 
 fn render_rust_ssr(protocol_bytes: &[u8], state: &Value) -> String {
-    let protocol = Protocol::from_protobuf(protocol_bytes).unwrap();
+    let protocol = Protocol::from_bytes(protocol_bytes).unwrap();
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let mut writer = StringWriter::default();
     let opts = RenderOptions::new("index.html", "/");
@@ -421,7 +421,7 @@ fn rust_and_aot_js_ssr_produce_byte_identical_output_for_fragments_and_root_even
     })
     .unwrap();
 
-    let js_code = emit_js_ssr_from_protobuf(
+    let js_code = emit_js_ssr_from_bytes(
         &built.protocol_bytes,
         &JsSsrOptions {
             plugin: JsSsrPlugin::WebUI,

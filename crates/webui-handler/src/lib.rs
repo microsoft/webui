@@ -7050,7 +7050,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_protocol_supports_concurrent_ssr_and_from_protobuf_owned() {
+    fn compact_protocol_supports_concurrent_ssr_and_from_owned_bytes() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "index.html".to_string(),
@@ -7112,13 +7112,12 @@ mod tests {
         );
 
         let raw_proto = WebUIProtocol::new(fragments);
-        let bytes = raw_proto.to_protobuf().expect("encode protocol");
+        let bytes = raw_proto.to_bytes().expect("encode protocol");
 
-        assert!(Protocol::from_protobuf_owned(vec![0xff, 0xff, 0xff]).is_err());
+        assert!(Protocol::from_owned_bytes(vec![0xff, 0xff, 0xff]).is_err());
 
-        let protocol_owned =
-            Protocol::from_protobuf_owned(bytes.clone()).expect("from_protobuf_owned");
-        let protocol_borrowed = Protocol::from_protobuf(&bytes).expect("from_protobuf");
+        let protocol_owned = Protocol::from_owned_bytes(bytes.clone()).expect("from_owned_bytes");
+        let protocol_borrowed = Protocol::from_bytes(&bytes).expect("from_bytes");
 
         let handler = WebUIHandler::with_plugin(|| {
             Box::new(crate::plugin::webui::WebUIHydrationPlugin::new())

@@ -79,20 +79,20 @@ fn create_simple_protocol() -> WebUIProtocol {
     WebUIProtocol::new(fragments)
 }
 
-fn serialize_protobuf_benchmark(c: &mut Criterion) {
+fn serialize_wup2_benchmark(c: &mut Criterion) {
     let protocol = create_simple_protocol();
 
-    c.bench_function("serialize_protobuf", |b| {
-        b.iter(|| black_box(&protocol).to_protobuf())
+    c.bench_function("serialize_wup2", |b| {
+        b.iter(|| black_box(&protocol).to_bytes())
     });
 }
 
-fn deserialize_protobuf_benchmark(c: &mut Criterion) {
+fn deserialize_wup2_benchmark(c: &mut Criterion) {
     let protocol = create_simple_protocol();
-    let bytes = protocol.to_protobuf().expect("encode failed");
+    let bytes = protocol.to_bytes().expect("encode failed");
 
-    c.bench_function("deserialize_protobuf", |b| {
-        b.iter(|| WebUIProtocol::from_protobuf(black_box(&bytes)))
+    c.bench_function("deserialize_wup2", |b| {
+        b.iter(|| WebUIProtocol::from_bytes(black_box(&bytes)))
     });
 }
 
@@ -123,10 +123,10 @@ fn complex_condition_benchmark(c: &mut Criterion) {
         },
     );
     let protocol = WebUIProtocol::new(fragments);
-    let bytes = protocol.to_protobuf().expect("encode failed");
+    let bytes = protocol.to_bytes().expect("encode failed");
 
     c.bench_function("deserialize_complex_condition", |b| {
-        b.iter(|| WebUIProtocol::from_protobuf(black_box(&bytes)))
+        b.iter(|| WebUIProtocol::from_bytes(black_box(&bytes)))
     });
 }
 
@@ -325,16 +325,16 @@ fn create_large_protocol(component_count: usize) -> WebUIProtocol {
 
 fn serialize_medium_benchmark(c: &mut Criterion) {
     let protocol = create_medium_protocol();
-    c.bench_function("serialize_medium_protobuf", |b| {
-        b.iter(|| black_box(&protocol).to_protobuf())
+    c.bench_function("serialize_medium_wup2", |b| {
+        b.iter(|| black_box(&protocol).to_bytes())
     });
 }
 
 fn deserialize_medium_benchmark(c: &mut Criterion) {
     let protocol = create_medium_protocol();
-    let bytes = protocol.to_protobuf().expect("encode failed");
-    c.bench_function("deserialize_medium_protobuf", |b| {
-        b.iter(|| WebUIProtocol::from_protobuf(black_box(&bytes)))
+    let bytes = protocol.to_bytes().expect("encode failed");
+    c.bench_function("deserialize_medium_wup2", |b| {
+        b.iter(|| WebUIProtocol::from_bytes(black_box(&bytes)))
     });
 }
 
@@ -343,19 +343,19 @@ fn protocol_size_sweep_bench(c: &mut Criterion) {
 
     for &count in &[5usize, 15, 30, 50] {
         let protocol = create_large_protocol(count);
-        let bytes = protocol.to_protobuf().expect("encode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
         group.throughput(Throughput::Bytes(bytes.len() as u64));
 
         group.bench_with_input(
             BenchmarkId::new("serialize", count),
             &protocol,
             |b, proto| {
-                b.iter(|| black_box(proto).to_protobuf());
+                b.iter(|| black_box(proto).to_bytes());
             },
         );
 
         group.bench_with_input(BenchmarkId::new("deserialize", count), &bytes, |b, data| {
-            b.iter(|| WebUIProtocol::from_protobuf(black_box(data)));
+            b.iter(|| WebUIProtocol::from_bytes(black_box(data)));
         });
     }
 
@@ -364,8 +364,8 @@ fn protocol_size_sweep_bench(c: &mut Criterion) {
 
 criterion_group!(
     benches,
-    serialize_protobuf_benchmark,
-    deserialize_protobuf_benchmark,
+    serialize_wup2_benchmark,
+    deserialize_wup2_benchmark,
     complex_condition_benchmark,
     serialize_medium_benchmark,
     deserialize_medium_benchmark,

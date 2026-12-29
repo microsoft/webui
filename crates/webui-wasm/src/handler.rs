@@ -180,7 +180,7 @@ impl Protocol {
     pub fn new(protocol_bytes: Vec<u8>, plugin: Option<String>) -> Result<Protocol, JsValue> {
         let plugin = parse_optional_plugin(plugin.as_deref())
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
-        let inner = HandlerProtocol::from_protobuf_owned(protocol_bytes)
+        let inner = HandlerProtocol::from_owned_bytes(protocol_bytes)
             .map_err(|error| JsValue::from_str(&format!("Protocol error: {error}")))?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -925,7 +925,7 @@ mod tests {
             },
         );
         let bytes = WebUIProtocol::new(fragments)
-            .to_protobuf()
+            .to_bytes()
             .expect("protocol should serialize");
         let protocol = Protocol::new(bytes, None).expect("protocol should load");
         let cold_capacity = protocol.output_capacity_hints.load("index.html", "/");
@@ -1262,9 +1262,9 @@ mod tests {
                     },
                 );
             }
-            let bytes = raw_proto.to_protobuf().unwrap();
+            let bytes = raw_proto.to_bytes().unwrap();
 
-            let handler_proto = Arc::new(HandlerProtocol::from_protobuf(&bytes).unwrap());
+            let handler_proto = Arc::new(HandlerProtocol::from_bytes(&bytes).unwrap());
             let handler = Arc::new(WebUIHandler::new());
             let mut session = HandlerStreamingSession::new(
                 Arc::clone(&handler),

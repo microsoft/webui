@@ -1148,7 +1148,7 @@ pub(crate) fn count_table_header_cols(table_inner: &str) -> u32 {
     cols
 }
 
-/// Build the protobuf [`VirtualRepeatConfig`] carried on `WebUIFragmentFor`.
+/// Build the [`VirtualRepeatConfig`] carried on `WebUIFragmentFor`.
 pub(crate) fn build_virtual_proto_config(
     attrs: &ParsedVirtualAttrs,
     analysis: &VirtualBodyAnalysis,

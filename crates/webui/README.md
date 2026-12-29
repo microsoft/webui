@@ -20,7 +20,7 @@ let result = build(BuildOptions {
     ..Default::default()
 })?;
 
-// result.protocol_bytes — serialized protocol (protobuf binary)
+// result.protocol_bytes - serialized WUP2 protocol
 // result.css_files — extracted component CSS files
 // result.component_asset_files — root/chunk `.webui.js` assets
 // result.lazy_pack_files — lazy template packs with their region cost data
@@ -123,7 +123,7 @@ containing `@license` or `@preserve`, or starting with `/*!` or `//!`. Use
 ```rust
 use webui::{Protocol, RenderOptions, ResponseWriter, WebUIHandler};
 
-let protocol = Protocol::from_protobuf(&protocol_bytes)?;
+let protocol = Protocol::from_bytes(&protocol_bytes)?;
 let state: serde_json::Value = serde_json::json!({"name": "WebUI"});
 
 let handler = WebUIHandler::new();

@@ -158,7 +158,7 @@ fn plain_webui_build_projects_the_active_route_without_touching_browser_code() -
     assert!(dist.join("aot/entry.client.mjs").is_file());
 
     let bytes = fs::read(dist.join("protocol.bin"))?;
-    let compiled = WebUIProtocol::from_protobuf(&bytes)?;
+    let compiled = WebUIProtocol::from_bytes(&bytes)?;
     assert_eq!(
         compiled.initial_state_strategy(),
         InitialStateStrategy::Components
@@ -284,7 +284,7 @@ fn ambiguous_decorators_keep_full_state_even_with_framework_fields() -> Result<(
                 .to_owned(),
         );
     }
-    let protocol = WebUIProtocol::from_protobuf(&fs::read(root.join("dist/protocol.bin"))?)?;
+    let protocol = WebUIProtocol::from_bytes(&fs::read(root.join("dist/protocol.bin"))?)?;
     for (tag, _, _) in diagnostics {
         assert!(warned.remove(tag), "{tag} must warn");
         let component = &protocol.components[tag];
@@ -416,7 +416,7 @@ fn unproven_registration_effects_keep_full_state() -> Result<()> {
         ],
     )?;
     let warnings = String::from_utf8(output.stdout)?;
-    let protocol = WebUIProtocol::from_protobuf(&fs::read(root.join("dist/protocol.bin"))?)?;
+    let protocol = WebUIProtocol::from_bytes(&fs::read(root.join("dist/protocol.bin"))?)?;
     for (tag, _, _, _, _) in cases {
         let component = &protocol.components[tag];
         assert_eq!(
@@ -501,7 +501,7 @@ fn runtime_decorator_member_calls_preserve_hydration_state() -> Result<()> {
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    let protocol = Protocol::new(WebUIProtocol::from_protobuf(&fs::read(
+    let protocol = Protocol::new(WebUIProtocol::from_bytes(&fs::read(
         root.join("dist/protocol.bin"),
     )?)?);
     for (tag, path) in [("direct-card", "/"), ("alias-card", "/alias")] {
@@ -576,7 +576,7 @@ fn source_guards_report_shared_failures_and_keep_independent_components_projecte
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    let protocol = WebUIProtocol::from_protobuf(&fs::read(src.join("dist/protocol.bin"))?)?;
+    let protocol = WebUIProtocol::from_bytes(&fs::read(src.join("dist/protocol.bin"))?)?;
     for (tag, _, code) in cases {
         let component = &protocol.components[tag];
         let warning = warnings.iter().find(|warning| warning["file"] == tag);
@@ -626,7 +626,7 @@ fn stream_updates_keep_template_keys_out_of_initial_hydration() -> Result<()> {
          Card.define('script-card');",
     )?;
     cli(root, &["build", "--plugin=webui", "--out", "dist"])?;
-    let protocol = Protocol::new(WebUIProtocol::from_protobuf(&fs::read(
+    let protocol = Protocol::new(WebUIProtocol::from_bytes(&fs::read(
         root.join("dist/protocol.bin"),
     )?)?);
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
@@ -820,7 +820,7 @@ fn supplied_bundle_proof_still_supplies_static_preloads() -> Result<()> {
     )?;
     cli(root, &["build", "src", "--plugin=webui", "--out", "dist"])?;
     let read_protocol = || -> Result<WebUIProtocol> {
-        Ok(WebUIProtocol::from_protobuf(&fs::read(
+        Ok(WebUIProtocol::from_bytes(&fs::read(
             root.join("dist/protocol.bin"),
         )?)?)
     };

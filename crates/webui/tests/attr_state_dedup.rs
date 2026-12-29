@@ -87,7 +87,7 @@ fn always_passed_attr_keys_are_omitted_from_initial_state_while_nullable_dynamic
         vec!["ctaHref", "featured", "heading", "subtitle", "summary"]
     );
 
-    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let protocol = Protocol::from_bytes(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let state = serde_json::json!({
         "heading": "State heading that must not duplicate static attribute",
@@ -169,7 +169,7 @@ fn pure_attr_component_omits_webui_data_state_object_completely() -> TestResult 
         webui_protocol::StateProjectionMode::None as i32
     );
 
-    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let protocol = Protocol::from_bytes(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let state = serde_json::json!({ "label": "Throughput", "value": "1.8 GiB/s", "rate": "1.8" });
     let mut writer = CaptureWriter::default();
@@ -243,7 +243,7 @@ fn attr_dedup_preserves_reactive_if_branch_template_reads_and_leading_uppercase_
 
     // Rendering proves `message` (inside the closed `<if condition="expanded">` branch)
     // survived in the hydration read plan because `finalize_hydration_reads` ran BEFORE `attr_dedup`!
-    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let protocol = Protocol::from_bytes(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let state = serde_json::json!({
         "expanded": "",

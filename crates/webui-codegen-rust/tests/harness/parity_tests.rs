@@ -59,7 +59,7 @@ fn render_runtime<S: StateSource + ?Sized>(
     state: &S,
     options: &RenderOptions<'_>,
 ) -> webui_handler::Result<Vec<u8>> {
-    let proto = Protocol::from_protobuf(proto_bytes)?;
+    let proto = Protocol::from_bytes(proto_bytes)?;
     let handler = if with_plugin {
         WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()))
     } else {
@@ -316,7 +316,7 @@ fn parity_routes_outlets_mpa_and_partials() {
         "formTitle": "Add Contact",
         "contactName": "Ada Lovelace"
     });
-    let runtime_proto = Protocol::from_protobuf(fx::ROUTING_PROTO).unwrap();
+    let runtime_proto = Protocol::from_bytes(fx::ROUTING_PROTO).unwrap();
 
     for path in [
         "/",
@@ -394,7 +394,7 @@ fn parity_streaming_boundaries_and_ordinary_render() {
     assert_bytes_eq("streaming/ordinary", &aot, &rt);
 
     // 2. render_streaming byte-for-byte parity
-    let proto = Protocol::from_protobuf(fx::STREAMING_PROTO).unwrap();
+    let proto = Protocol::from_bytes(fx::STREAMING_PROTO).unwrap();
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let mut rt_stream = VecWriter::new();
     handler
@@ -544,7 +544,7 @@ fn parity_todo_100_all_state_sources() {
     );
 
     // Tokens parity against runtime Protocol.
-    let runtime_proto = Protocol::from_protobuf(fx::TODO_100_PROTO).unwrap();
+    let runtime_proto = Protocol::from_bytes(fx::TODO_100_PROTO).unwrap();
     let expected_tokens: Vec<&str> = runtime_proto.tokens().iter().map(String::as_str).collect();
     assert_eq!(fx::todo_100::tokens(), expected_tokens.as_slice());
 }
@@ -572,7 +572,7 @@ fn parity_render_partial_across_all_state_sources() {
     let mut tape_buf = JsonTapeBuf::new();
     let tape = tape_buf.parse(&json_str).unwrap();
 
-    let runtime_proto = Protocol::from_protobuf(fx::ROUTING_PROTO).unwrap();
+    let runtime_proto = Protocol::from_bytes(fx::ROUTING_PROTO).unwrap();
     for path in ["/", "/contacts/42"] {
         let rt_partial = runtime_proto
             .render_partial(val.clone(), "index.html", path, "")
@@ -644,7 +644,7 @@ fn parity_hydration_reads_static_and_routed_and_partial() {
     let aot_routed = fx::tri_check_routed::render_to_bytes(&native, &routed_opts).unwrap();
     assert_bytes_eq("tri_check_routed/html", &aot_routed, &rt_routed);
 
-    let rt_proto = Protocol::from_protobuf(fx::TRI_CHECK_ROUTED_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::TRI_CHECK_ROUTED_PROTO).unwrap();
     let rt_partial = rt_proto
         .render_partial(val.clone(), "index.html", "/check", "")
         .unwrap();
@@ -684,7 +684,7 @@ fn parity_route_boundary_content_fragment_reachability() {
         "expected rb-only-in-boundary template in #webui-data: {html}"
     );
 
-    let rt_proto = Protocol::from_protobuf(fx::ROUTE_BOUNDARY_CONTENT_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::ROUTE_BOUNDARY_CONTENT_PROTO).unwrap();
     let rt_partial = rt_proto
         .render_partial(state.clone(), "index.html", "/feed", "")
         .unwrap();
@@ -740,7 +740,7 @@ fn parity_shared_named_repeat_inner_loop_scope() {
 #[test]
 fn parity_nested_lazy_descendant_hydration_reads_owner_stubs() {
     let raw_proto =
-        webui_protocol::WebUIProtocol::from_protobuf(fx::NESTED_LAZY_READS_PROTO).unwrap();
+        webui_protocol::WebUIProtocol::from_bytes(fx::NESTED_LAZY_READS_PROTO).unwrap();
     assert!(
         raw_proto.hydration_reads.contains_key("outer-host"),
         "precondition: outer-host must have a hydration_reads plan"
@@ -757,7 +757,7 @@ fn parity_nested_lazy_descendant_hydration_reads_owner_stubs() {
         "precondition: middle-box must own an entry lazy client fragment"
     );
 
-    let rt_proto = Protocol::from_protobuf(fx::NESTED_LAZY_READS_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::NESTED_LAZY_READS_PROTO).unwrap();
     let opts = RenderOptions::new("index.html", "/");
 
     for (visible, show_inner) in [(false, false), (true, false), (true, true)] {
@@ -810,7 +810,7 @@ fn parity_nested_lazy_descendant_hydration_reads_owner_stubs() {
 
 #[test]
 fn parity_partial_lazy_discovery_prunes_ssr_only_branches() {
-    let rt_proto = Protocol::from_protobuf(fx::PARTIAL_LAZY_PRUNING_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::PARTIAL_LAZY_PRUNING_PROTO).unwrap();
 
     // 1. Matched route + open lazy gate + SSR-only sibling repeats (`rows: 0`, `pageRows: 0`):
     // both runtime and AOT skip the SSR-only repeats and produce byte-identical partial JSON.
@@ -1016,7 +1016,7 @@ fn parity_direct_subfragment_entry_dispatch() {
     // 1. Plain protocol (empty style_closures): every ordinary subfragment (`if`, `for`, attr
     // template) renders real HTML bytes directly and matches runtime byte-for-byte.
     let plain_proto =
-        webui_protocol::WebUIProtocol::from_protobuf(fx::PLAIN_SUBFRAGS_PROTO).unwrap();
+        webui_protocol::WebUIProtocol::from_bytes(fx::PLAIN_SUBFRAGS_PROTO).unwrap();
     assert!(
         plain_proto.style_closures.is_empty(),
         "precondition: plain_subfrags must have empty style_closures"
@@ -1051,7 +1051,7 @@ fn parity_direct_subfragment_entry_dispatch() {
         "group": { "name": "DirectGroup", "items": [{ "label": "DirectItem", "active": true }] },
         "item": { "label": "Leaf", "active": true }
     });
-    let webui_proto = webui_protocol::WebUIProtocol::from_protobuf(fx::CONTROL_FLOW_PROTO).unwrap();
+    let webui_proto = webui_protocol::WebUIProtocol::from_bytes(fx::CONTROL_FLOW_PROTO).unwrap();
     for sub_id in webui_proto
         .fragments
         .keys()
@@ -1085,7 +1085,7 @@ fn parity_direct_subfragment_entry_dispatch() {
 
 #[test]
 fn parity_shared_recursive_repeat_over_prop_scope_and_lazy() {
-    let rt_proto = Protocol::from_protobuf(fx::SHARED_REPEAT_PROPS_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::SHARED_REPEAT_PROPS_PROTO).unwrap();
     let opts = RenderOptions::new("index.html", "/");
 
     for show_extra in [false, true] {
@@ -1211,7 +1211,7 @@ fn parity_lazy_link_shadow_preloads_and_source_order() {
 #[test]
 fn parity_routed_lazy_preloads_nested_child_route_chain_and_client_deps() {
     let raw_proto =
-        webui_protocol::WebUIProtocol::from_protobuf(fx::ROUTED_LAZY_DEPS_PROTO).unwrap();
+        webui_protocol::WebUIProtocol::from_bytes(fx::ROUTED_LAZY_DEPS_PROTO).unwrap();
     assert!(
         raw_proto
             .client_fragments
@@ -1220,7 +1220,7 @@ fn parity_routed_lazy_preloads_nested_child_route_chain_and_client_deps() {
         "precondition: deps-host must produce client_fragments with dependencies"
     );
 
-    let rt_proto = Protocol::from_protobuf(fx::ROUTED_LAZY_DEPS_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::ROUTED_LAZY_DEPS_PROTO).unwrap();
 
     // 1. Nested child-route component (`b-panel`) declaring another `<route>` (`c-leaf`)
     // plus active lazy Shadow Link preload inside `c-leaf`.
@@ -1293,13 +1293,13 @@ fn parity_routed_lazy_preloads_nested_child_route_chain_and_client_deps() {
 #[test]
 fn parity_routed_bundled_chunk_covered_closure_pruning() {
     let raw_proto =
-        webui_protocol::WebUIProtocol::from_protobuf(fx::ROUTED_BUNDLED_CHUNKS_PROTO).unwrap();
+        webui_protocol::WebUIProtocol::from_bytes(fx::ROUTED_BUNDLED_CHUNKS_PROTO).unwrap();
     assert!(
         !raw_proto.style_chunks.is_empty(),
         "precondition: routed_bundled_chunks must emit bundled style_chunks"
     );
 
-    let rt_proto = Protocol::from_protobuf(fx::ROUTED_BUNDLED_CHUNKS_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::ROUTED_BUNDLED_CHUNKS_PROTO).unwrap();
     let state = json!({});
     let opts = RenderOptions::new("index.html", "/view");
 
@@ -1380,8 +1380,8 @@ fn parity_headless_link_omits_reachable_shadow_preloads_while_keeping_route_prel
 
 #[test]
 fn parity_component_route_boundary_content_preserves_props_and_loops() {
-    let rt_proto = Protocol::from_protobuf(fx::COMPONENT_ROUTE_BOUNDARY_SCOPE_PROTO).unwrap();
-    let rt_loop_proto = Protocol::from_protobuf(fx::ROUTE_CONTENT_IN_LOOP_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::COMPONENT_ROUTE_BOUNDARY_SCOPE_PROTO).unwrap();
+    let rt_loop_proto = Protocol::from_bytes(fx::ROUTE_CONTENT_IN_LOOP_PROTO).unwrap();
     let opts = RenderOptions::new("index.html", "/scoped");
     let loop_opts = RenderOptions::new("index.html", "/loop-scoped");
 
@@ -1523,7 +1523,7 @@ fn parity_warm_inventory_and_style_inventory_static_and_routed() {
             fx::dom_css_module::render_to_bytes,
         ),
     ] {
-        let raw_proto = webui_protocol::WebUIProtocol::from_protobuf(proto_bytes).unwrap();
+        let raw_proto = webui_protocol::WebUIProtocol::from_bytes(proto_bytes).unwrap();
         let bid = &raw_proto.build_id;
         for (inv, sinv) in [
             (Some(format!("{bid}:01")), None),
@@ -1545,7 +1545,7 @@ fn parity_warm_inventory_and_style_inventory_static_and_routed() {
     }
 
     // Routed fixture (exercises dynamic write_dynamic_component_styles_filtered closure preservation).
-    let routing_raw = webui_protocol::WebUIProtocol::from_protobuf(fx::ROUTING_PROTO).unwrap();
+    let routing_raw = webui_protocol::WebUIProtocol::from_bytes(fx::ROUTING_PROTO).unwrap();
     let rbid = &routing_raw.build_id;
     let rtok = format!("{rbid}:01");
     for path in ["/", "/about"] {
@@ -1575,7 +1575,7 @@ fn parity_mixed_css_strategies_render_partial_and_stream() {
     }
 
     // 2. `render_partial` parity on `/detail` (cold + warm inventory).
-    let rt_proto = Protocol::from_protobuf(fx::MIXED_CSS_STRATEGIES_PROTO).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::MIXED_CSS_STRATEGIES_PROTO).unwrap();
     for inv in ["", "01"] {
         let rt_partial = rt_proto
             .render_partial(state.clone(), "index.html", "/detail", inv)

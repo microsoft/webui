@@ -819,6 +819,9 @@ that response by hand.
 | `Accept` | `application/json` (default) or `application/x-ndjson, application/json` (with `ndjson()`) | Requests a partial-navigation response instead of HTML |
 | `X-WebUI-Style-Inventory` | Opaque client token | Forward unchanged to `renderPartial()` so the server skips resending styles the client already has |
 
+Only the style inventory header is accepted. A request without it receives
+the styles needed for its route without inventory-based omissions.
+
 <webui-blockquote appearance="warning" title="Avoid the application/x-ndjson compression trap" icon="⚠️">
 
 `application/x-ndjson` is not in `mime-db`'s default compressible list. Standard
@@ -861,7 +864,7 @@ render state.
 For repeated Rust requests, load one `Protocol`:
 
 ```rust
-let protocol = Protocol::from_protobuf(&protocol_bytes)?;
+let protocol = Protocol::from_bytes(&protocol_bytes)?;
 let json = protocol.render_partial(
     state,
     "index.html",

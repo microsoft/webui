@@ -53,7 +53,7 @@ fn build_protocol(component_count: usize) -> Vec<u8> {
         .map(|index| format!("colorBenchToken{index:03}"))
         .collect();
     protocol
-        .to_protobuf()
+        .to_bytes()
         .unwrap_or_else(|error| panic!("benchmark protocol encode failed: {error}"))
 }
 

@@ -81,7 +81,7 @@ extern crate self as webui;
 pub use style_bundle::{CssBundleTier, CssManifest, CssManifestChunk};
 pub use webui_codegen_js::{
     emit as emit_js_ssr, emit_client as emit_js_client,
-    emit_declaration as emit_js_ssr_declaration, emit_from_protobuf as emit_js_ssr_from_protobuf,
+    emit_declaration as emit_js_ssr_declaration, emit_from_bytes as emit_js_ssr_from_bytes,
     CodegenError, JsClientFile, JsClientOptions, JsClientOutput, JsSsrOptions, JsSsrPlugin,
     AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
     DEFAULT_CLIENT_RUNTIME_SPECIFIER,
@@ -520,7 +520,7 @@ pub struct BuildStats {
 pub struct BuildResult {
     /// The compiled WebUI protocol.
     pub protocol: WebUIProtocol,
-    /// Serialized protocol bytes (protobuf binary).
+    /// Serialized WUP2 protocol bytes.
     pub protocol_bytes: Vec<u8>,
     /// Component CSS files: `(filename, content)` — only components referenced in the protocol.
     pub css_files: Vec<(String, String)>,
@@ -752,7 +752,7 @@ pub fn inspect(protocol_path: &Path) -> Result<String, WebUIError> {
 
 /// Inspect raw protocol bytes and return their JSON representation.
 pub fn inspect_bytes(protocol_bytes: &[u8]) -> Result<String, WebUIError> {
-    let protocol = WebUIProtocol::from_protobuf(protocol_bytes)?;
+    let protocol = WebUIProtocol::from_bytes(protocol_bytes)?;
     protocol
         .to_json_pretty()
         .map_err(|e| WebUIError::Serialization(e.to_string()))
@@ -2168,7 +2168,7 @@ mod tests {
                 pack.content
             );
         }
-        let decoded = WebUIProtocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let decoded = WebUIProtocol::from_bytes(&built.protocol_bytes).unwrap();
         assert_eq!(decoded.asset_base, "https://cdn.example.com/app/");
 
         for invalid in [
@@ -2607,7 +2607,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(boundary_names(&result.protocol), ["a", "b"]);
-        let decoded = WebUIProtocol::from_protobuf(&result.protocol_bytes).unwrap();
+        let decoded = WebUIProtocol::from_bytes(&result.protocol_bytes).unwrap();
         assert_eq!(boundary_names(&decoded), ["a", "b"]);
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
     }
@@ -3054,7 +3054,7 @@ mod tests {
         assert!(build.protocol.components["action-card"]
             .navigation_keys
             .is_empty());
-        let protocol = Protocol::from_protobuf(&build.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&build.protocol_bytes).unwrap();
         let input = r#"{
           "shell":{"id":0}, "s\u0068ell":{
             "id":1,"\u0069d":2,
@@ -3169,7 +3169,7 @@ mod tests {
         let build = build(options).unwrap();
         assert!(!build.protocol.hydration_reads.contains_key("read-card"));
         assert!(!build.protocol.hydration_reads.contains_key("other-card"));
-        let protocol = Protocol::from_protobuf(&build.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&build.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let render = |show| {
             let mut writer = StringWriter { buf: String::new() };
@@ -3283,7 +3283,7 @@ mod tests {
         options.plugin = Some(Plugin::WebUI);
         options.projection_manifests = vec![manifest.into()];
         let build = build(options).unwrap();
-        let protocol = Protocol::from_protobuf(&build.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&build.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let render = |unused: &str| {
             let mut writer = StringWriter { buf: String::new() };
@@ -3469,7 +3469,7 @@ mod tests {
             });
 
             for built in [&automatic, &managed] {
-                let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+                let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
                 let mut writer = StringWriter { buf: String::new() };
                 handler
                     .render(
@@ -3539,7 +3539,7 @@ mod tests {
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let long_text = "x".repeat(2048);
         let state = serde_json::json!({
@@ -3649,7 +3649,7 @@ mod tests {
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
 
         let extract_state = |show_lazy: bool, show_inner_lazy: bool| -> serde_json::Value {
@@ -3751,7 +3751,7 @@ mod tests {
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let mut writer = StringWriter { buf: String::new() };
         let opts = RenderOptions::new("index.html", "/");
@@ -3827,7 +3827,7 @@ mod tests {
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
 
         let modal_meta = built.component_template_json("modal-host").unwrap();
         let wrapper_meta = built.component_template_json("wrapper-box").unwrap();
@@ -3956,7 +3956,7 @@ mod tests {
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
 
         let extract = |route: &str| -> serde_json::Value {
@@ -4068,7 +4068,7 @@ mod tests {
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let long_body = "x".repeat(2048);
 
@@ -4154,7 +4154,7 @@ mod tests {
         let mut options = default_options(app.path());
         options.plugin = Some(Plugin::WebUI);
         let built = build(options).unwrap();
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
 
         let extract = |show_a: bool, show_b: bool| -> serde_json::Value {
@@ -4245,7 +4245,7 @@ mod tests {
             "middle-box must forward lazy child roots: {middle_meta}"
         );
 
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let extract = |visible: bool, show_inner: bool| -> serde_json::Value {
             let state = serde_json::json!({
@@ -4414,7 +4414,7 @@ mod tests {
             built.component_template_json("panel-x").unwrap()
         );
 
-        let protocol = Protocol::from_protobuf(&built.protocol_bytes).unwrap();
+        let protocol = Protocol::from_bytes(&built.protocol_bytes).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let state = serde_json::json!({
             "visible": false,
@@ -5452,7 +5452,7 @@ mod tests {
 
         // Cold partial navigation emits `styleInventory` and a compact 2-tier
         // `preload_link_header` (not 6 standalone component stylesheets).
-        let runtime_protocol = Protocol::from_protobuf(&result.protocol_bytes).unwrap();
+        let runtime_protocol = Protocol::from_bytes(&result.protocol_bytes).unwrap();
         let cold_nav = runtime_protocol
             .prepare_partial(serde_json::json!({}), "index.html", "/", "")
             .unwrap();
@@ -6797,7 +6797,7 @@ mod tests {
 
     #[test]
     fn test_inspect_bytes_invalid() {
-        let result = inspect_bytes(b"not a protobuf");
+        let result = inspect_bytes(b"not a WebUI protocol");
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), WebUIError::Protocol(_)));
     }

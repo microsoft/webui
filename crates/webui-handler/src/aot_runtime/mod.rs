@@ -890,7 +890,7 @@ pub struct AotHydrationReads {
 
 impl AotHydrationReads {
     /// Decode a compact WUP2 binary carrying only `hydration_reads` and `client_fragments`.
-    pub fn from_protobuf(bytes: &[u8]) -> Result<Self> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let protocol = webui_protocol::CompactProtocol::from_bytes(bytes)?;
         Ok(Self { protocol })
     }

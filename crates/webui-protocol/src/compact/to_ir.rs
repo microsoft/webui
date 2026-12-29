@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Reconstruct a [`WebUiProtocol`] IR from a decoded [`CompactProtocol`]
+//! Reconstruct a [`WebUIProtocol`] IR from a decoded [`CompactProtocol`]
 //! (used by `webui inspect`, `webui-codegen-rust`, `webui-codegen-js`, and
 //! round-trip tests).
 
@@ -18,18 +18,19 @@ use crate::ir::{
     web_ui_fragment::Fragment, ClientFragmentData, ComponentAssetStylePreload, ComponentData,
     ComponentStyleClosure, FragmentList, HydrationReadField, HydrationReadNode, HydrationReadPath,
     HydrationReadPlan, HydrationReadRepeat, HydrationReadRoot, HydrationReadScope, StyleChunk,
-    VirtualRepeatConfig, WebUiFragment, WebUiFragmentAttribute, WebUiFragmentBoundary,
-    WebUiFragmentComponent, WebUiFragmentFor, WebUiFragmentIf, WebUiFragmentOutlet,
-    WebUiFragmentPlugin, WebUiFragmentRaw, WebUiFragmentRoute, WebUiFragmentSignal, WebUiProtocol,
+    VirtualRepeatConfig, WebUIProtocol, WebUiFragment, WebUiFragmentAttribute,
+    WebUiFragmentBoundary, WebUiFragmentComponent, WebUiFragmentFor, WebUiFragmentIf,
+    WebUiFragmentOutlet, WebUiFragmentPlugin, WebUiFragmentRaw, WebUiFragmentRoute,
+    WebUiFragmentSignal,
 };
 
 impl CompactProtocol {
-    /// Reconstruct a semantically equivalent [`WebUiProtocol`] IR.
+    /// Reconstruct a semantically equivalent [`WebUIProtocol`] IR.
     ///
     /// Named roots keep their exact authored IDs; internal unnamed slots receive
     /// unique deterministic synthetic IDs (`__f<slot>`).
     #[must_use]
-    pub fn to_ir(&self) -> WebUiProtocol {
+    pub fn to_ir(&self) -> WebUIProtocol {
         let slot_names = assign_slot_names(self);
         let mut fragments = HashMap::with_capacity(slot_names.len());
 
@@ -159,7 +160,7 @@ impl CompactProtocol {
             })
             .collect();
 
-        WebUiProtocol {
+        WebUIProtocol {
             fragments,
             tokens: self
                 .tokens

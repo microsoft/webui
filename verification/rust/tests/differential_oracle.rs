@@ -28,7 +28,7 @@ use proptest::strategy::ValueTree;
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 use webui::{
-    build, emit_js_ssr_from_protobuf, BuildOptions, CssStrategy, DomStrategy, JsSsrOptions,
+    build, emit_js_ssr_from_bytes, BuildOptions, CssStrategy, DomStrategy, JsSsrOptions,
     JsSsrPlugin, Plugin,
 };
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
@@ -219,9 +219,9 @@ fn differential_oracle_rust_value_tape_and_aot_js_byte_parity() {
         })
         .expect("build protocol");
 
-        let proto_bytes = built.protocol.to_protobuf().expect("to_protobuf");
-        let protocol = Protocol::from_protobuf(&proto_bytes).expect("load protocol");
-        let js_src = emit_js_ssr_from_protobuf(
+        let proto_bytes = built.protocol.to_bytes().expect("to_bytes");
+        let protocol = Protocol::from_bytes(&proto_bytes).expect("load protocol");
+        let js_src = emit_js_ssr_from_bytes(
             &proto_bytes,
             &JsSsrOptions {
                 plugin: JsSsrPlugin::WebUI,
@@ -589,9 +589,9 @@ fn differential_oracle_whitespace_preserving_elements_and_shared_named_repeats()
     })
     .expect("build whitespace protocol");
 
-    let proto_bytes = built.protocol.to_protobuf().expect("to_protobuf");
-    let protocol = Protocol::from_protobuf(&proto_bytes).expect("load protocol");
-    let js_src = emit_js_ssr_from_protobuf(
+    let proto_bytes = built.protocol.to_bytes().expect("to_bytes");
+    let protocol = Protocol::from_bytes(&proto_bytes).expect("load protocol");
+    let js_src = emit_js_ssr_from_bytes(
         &proto_bytes,
         &JsSsrOptions {
             plugin: JsSsrPlugin::WebUI,

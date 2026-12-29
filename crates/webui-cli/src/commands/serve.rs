@@ -1688,11 +1688,7 @@ async fn spa_fallback(req: &HttpRequest, context: &web::Data<ServerContext>) -> 
     render_page_response(context, &paths.route_path, &paths.request_path).await
 }
 
-/// Handle a JSON partial render request for client-side navigation.
-///
-/// Returns `{ state, templates, inventory, path, chain }` where:
-/// - `templates` only includes f-templates the client doesn't already have
-/// - `inventory` is the updated hex bitmask including the new templates
+/// Render a navigation partial and preload any styles the client has not acknowledged.
 async fn handle_json_partial(
     req: &HttpRequest,
     context: &web::Data<ServerContext>,
@@ -1727,19 +1723,15 @@ async fn handle_json_partial(
         }
     }
 
-    // Get client style inventory header for partial style deduplication.
-    let client_inv_hex = req
+    let style_inventory = req
         .headers()
         .get("x-webui-style-inventory")
-        .or_else(|| req.headers().get("x-webui-inventory"))
         .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
+        .unwrap_or_default();
 
-    // Build the complete partial response (componentStyles, templates, inventory, path, chain)
     let (partial, preload_links) = if let Some(proto) = &protocol {
         let response =
-            match proto.prepare_partial(state_data, &entry, &paths.route_path, &client_inv_hex) {
+            match proto.prepare_partial(state_data, &entry, &paths.route_path, style_inventory) {
                 Ok(value) => value,
                 Err(error) => return partial_error_response(error),
             };
@@ -4687,7 +4679,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn test_partial_response_emits_link_preload_header_for_delta_css() {
+    async fn test_partial_preloads_css_unless_style_inventory_header_acknowledges_it() {
         let app_dir = create_app_dir(&[
             (
                 "index.html",
@@ -4782,6 +4774,30 @@ mod tests {
         let style_inv = parsed["styleInventory"]
             .as_str()
             .expect("styleInventory hex");
+
+        let legacy_req = actix_web::test::TestRequest::get()
+            .uri("/items")
+            .insert_header(("accept", "application/json"))
+            .insert_header(("x-webui-inventory", style_inv))
+            .to_http_request();
+        let legacy_resp = handle_json_partial(
+            &legacy_req,
+            &context,
+            RequestPaths {
+                route_path: "/items".to_string(),
+                request_path: "/items".to_string(),
+            },
+        )
+        .await;
+        assert_eq!(legacy_resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(
+            legacy_resp
+                .headers()
+                .get("link")
+                .and_then(|v| v.to_str().ok()),
+            Some(link_header.as_str()),
+            "retired template inventory must not suppress CSS"
+        );
 
         let warm_req = actix_web::test::TestRequest::get()
             .uri("/items")

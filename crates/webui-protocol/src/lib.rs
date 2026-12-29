@@ -109,8 +109,6 @@ pub const VIRTUAL_BASE_CSS: &str = concat!(
 
 // Type aliases preserving the `WebUI` naming convention.
 #[cfg(feature = "compiler-ir")]
-pub type WebUIProtocol = WebUiProtocol;
-#[cfg(feature = "compiler-ir")]
 pub type WebUIFragment = WebUiFragment;
 #[cfg(feature = "compiler-ir")]
 pub type WebUIFragmentRaw = WebUiFragmentRaw;
@@ -200,7 +198,7 @@ impl ClientFragmentData {
 }
 
 #[cfg(feature = "compiler-ir")]
-impl WebUiProtocol {
+impl WebUIProtocol {
     /// Discard build-time read plans that cannot contribute to projected hydration.
     /// Plans whose roots only constrain a root selected by another component are
     /// retained while any component selects that root; dead constrain-only roots
@@ -733,7 +731,7 @@ pub struct StyleClosureUnit<'a> {
 }
 
 #[cfg(feature = "compiler-ir")]
-impl WebUiProtocol {
+impl WebUIProtocol {
     /// Borrow a client template payload without assigning a component host to it.
     #[must_use]
     pub fn client_template(&self, id: &str) -> Option<ClientTemplatePayload<'_>> {
@@ -1319,7 +1317,7 @@ impl WebUiProtocol {
 // ── Serialization / deserialization / validation ────────────────────────
 
 #[cfg(feature = "compiler-ir")]
-impl WebUiProtocol {
+impl WebUIProtocol {
     /// Validate catalog-only invariants (CSS strategy, asset base, and
     /// hydration read plans). Used by both monolithic `validate()` and
     /// sharded `ProtocolShell` validation where `fragments` is intentionally empty.
@@ -1601,32 +1599,27 @@ impl WebUiProtocol {
     }
 
     /// Serialize protocol to compact `WUP2` binary format (inherently deterministic).
-    pub fn to_protobuf(&self) -> Result<Vec<u8>> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
         CompactProtocol::from_ir(self)?.to_bytes()
     }
 
-    /// Serialize protocol to deterministic compact `WUP2` binary format.
-    pub fn to_protobuf_deterministic(&self) -> Result<Vec<u8>> {
-        self.to_protobuf()
-    }
-
     /// Deserialize protocol from compact `WUP2` binary bytes with validation.
-    pub fn from_protobuf(bytes: &[u8]) -> Result<Self> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let compact = CompactProtocol::from_bytes(bytes)?;
         let protocol = compact.to_ir();
         Self::validate_protocol(protocol)
     }
 
     /// Read and deserialize a `WUP2` protocol file with validation.
-    pub fn from_protobuf_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
+    pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self> {
         let bytes = std::fs::read(path)?;
-        Self::from_protobuf(&bytes)
+        Self::from_bytes(&bytes)
     }
 
     /// Write protocol to a `WUP2` protocol file.
-    pub fn to_protobuf_file<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
-        let bytes = self.to_protobuf()?;
+    pub fn write_to_file<P: AsRef<std::path::Path>>(&self, path: P) -> Result<()> {
+        let bytes = self.to_bytes()?;
         std::fs::write(path, bytes)?;
         Ok(())
     }
@@ -2152,8 +2145,8 @@ mod tests {
         );
         protocol.populate_style_closures(&["index.html"]);
 
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
         assert_eq!(
             decoded.style_closure("index.html").expect("entry closure"),
             ["contact-card"]
@@ -2426,7 +2419,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_module_preloads_roundtrip_preserves_order() {
+    fn test_wup2_module_preloads_roundtrip_preserves_order() {
         // Order is load-bearing: preloads are issued in document order over one
         // connection, and a measured 125 ms swing separates largest-first from
         // smallest-first. A reordering encoder would silently erase the win.
@@ -2437,36 +2430,36 @@ mod tests {
             "/chunk-small.js".to_string(),
         ];
 
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
 
         assert_eq!(decoded.module_preloads, protocol.module_preloads);
         assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
-    fn test_protobuf_no_module_preloads_is_absent_from_the_wire() {
+    fn test_wup2_no_module_preloads_is_absent_from_the_wire() {
         // Builds without hints must not pay a byte for the field.
         let protocol = sample_protocol();
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
 
         assert!(decoded.module_preloads.is_empty());
         assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
-    fn test_protobuf_asset_base_roundtrips_and_is_free_when_unset() {
+    fn test_wup2_asset_base_roundtrips_and_is_free_when_unset() {
         let mut protocol = sample_protocol();
-        let without = protocol.to_protobuf().expect("encode failed");
-        assert!(WebUIProtocol::from_protobuf(&without)
+        let without = protocol.to_bytes().expect("encode failed");
+        assert!(WebUIProtocol::from_bytes(&without)
             .expect("decode failed")
             .asset_base
             .is_empty());
 
         protocol.asset_base = "https://cdn.example.com/app/".to_string();
-        let with = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&with).expect("decode failed");
+        let with = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&with).expect("decode failed");
         assert_eq!(decoded.asset_base, "https://cdn.example.com/app/");
         assert_wup2_roundtrip(&protocol, &decoded);
         // Header stores `asset_base` as length-prefixed UTF-8: unset costs only the 1-byte zero length.
@@ -2474,7 +2467,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_decode_rejects_an_invalid_asset_base() {
+    fn test_wup2_decode_rejects_an_invalid_asset_base() {
         for (base, rule) in [
             ("https://cdn.example.com/app", "must end with '/'"),
             ("/static\"><script>/", "must not contain"),
@@ -2482,7 +2475,7 @@ mod tests {
         ] {
             let mut protocol = sample_protocol();
             protocol.asset_base = base.to_string();
-            let error = protocol.to_protobuf().expect_err(base);
+            let error = protocol.to_bytes().expect_err(base);
             assert!(error.to_string().contains(rule), "{error}");
         }
     }
@@ -2498,8 +2491,8 @@ mod tests {
             ],
         }];
 
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
 
         assert_eq!(
             decoded.component_asset_style_preloads,
@@ -2509,7 +2502,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_boundary_fragment_roundtrip() {
+    fn test_wup2_boundary_fragment_roundtrip() {
         let mut protocol = sample_protocol();
         let main = protocol
             .fragments
@@ -2526,8 +2519,8 @@ mod tests {
         main.fragments.push(WebUIFragment::boundary_end(7));
         main.contains_boundary = true;
 
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
 
         let starts: Vec<&WebUiFragmentBoundary> = decoded.fragments["index.html"]
             .fragments
@@ -2559,7 +2552,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_boundary_deferrable_and_fallback_roundtrip() {
+    fn test_wup2_boundary_deferrable_and_fallback_roundtrip() {
         let mut protocol = sample_protocol();
         protocol.fragments.insert(
             "boundary_fallback_0".to_string(),
@@ -2589,8 +2582,8 @@ mod tests {
         main.fragments.push(WebUIFragment::boundary_end(2));
         main.contains_boundary = true;
 
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
         let Some(web_ui_fragment::Fragment::Boundary(boundary)) = decoded.fragments["index.html"]
             .fragments
             .iter()
@@ -2635,7 +2628,7 @@ mod tests {
         });
         main.fragments.push(WebUIFragment::boundary_end(0));
         let err = protocol
-            .to_protobuf()
+            .to_bytes()
             .expect_err("missing fallback fragment must fail validation");
         assert!(err.to_string().contains("missing_fallback"));
     }
@@ -2667,7 +2660,7 @@ mod tests {
                 },
             )]));
             let error = protocol
-                .to_protobuf()
+                .to_bytes()
                 .expect_err("unbalanced tape must be rejected");
             assert!(
                 error.to_string().contains("Boundary"),
@@ -2703,8 +2696,8 @@ mod tests {
             ..Default::default()
         });
 
-        let bytes = protocol.to_protobuf().expect("encode valid overrides");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode valid overrides");
+        let bytes = protocol.to_bytes().expect("encode valid overrides");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode valid overrides");
         assert_eq!(
             decoded.component_css_strategy("inline-badge"),
             CssStrategy::Style
@@ -2721,20 +2714,20 @@ mod tests {
             .expect("component exists")
             .css_strategy = Some(99);
         let comp_err = bad_comp
-            .to_protobuf()
+            .to_bytes()
             .expect_err("unknown component css_strategy must fail validation");
         assert!(comp_err.to_string().contains("inline-badge"));
 
         let mut bad_chunk = protocol;
         bad_chunk.style_chunks[0].css_strategy = Some(77);
         let chunk_err = bad_chunk
-            .to_protobuf()
+            .to_bytes()
             .expect_err("unknown style chunk css_strategy must fail validation");
         assert!(chunk_err.to_string().contains("chunk_style_0"));
     }
 
     #[test]
-    fn test_protobuf_all_fragment_types() {
+    fn test_wup2_all_fragment_types() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "main".to_string(),
@@ -2784,13 +2777,13 @@ mod tests {
         );
 
         let protocol = WebUIProtocol::new(fragments);
-        let bytes = protocol.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = protocol.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert_wup2_roundtrip(&protocol, &decoded);
     }
 
     #[test]
-    fn test_protobuf_all_comparison_operators() {
+    fn test_wup2_all_comparison_operators() {
         let ops = [
             ComparisonOperator::GreaterThan,
             ComparisonOperator::LessThan,
@@ -2819,14 +2812,14 @@ mod tests {
                 },
             );
             let p = WebUIProtocol::new(fragments);
-            let bytes = p.to_protobuf().unwrap();
-            let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+            let bytes = p.to_bytes().unwrap();
+            let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
             assert_wup2_roundtrip(&p, &decoded);
         }
     }
 
     #[test]
-    fn test_protobuf_nested_conditions() {
+    fn test_wup2_nested_conditions() {
         let nested = ConditionExpr::compound(
             ConditionExpr::predicate("user.role", ComparisonOperator::Equal, "admin"),
             LogicalOperator::And,
@@ -2853,8 +2846,8 @@ mod tests {
             },
         );
         let p = WebUIProtocol::new(fragments);
-        let bytes = p.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = p.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert_wup2_roundtrip(&p, &decoded);
         let Some(web_ui_fragment::Fragment::IfCond(ic)) =
             decoded.fragments["main"].fragments[0].fragment.as_ref()
@@ -2865,7 +2858,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_compound_or_condition() {
+    fn test_wup2_compound_or_condition() {
         let compound = ConditionExpr::compound(
             ConditionExpr::identifier("isAdmin"),
             LogicalOperator::Or,
@@ -2888,8 +2881,8 @@ mod tests {
             },
         );
         let p = WebUIProtocol::new(fragments);
-        let bytes = p.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = p.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert_wup2_roundtrip(&p, &decoded);
         let Some(web_ui_fragment::Fragment::IfCond(ic)) =
             decoded.fragments["main"].fragments[0].fragment.as_ref()
@@ -2900,34 +2893,34 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_invalid_bytes() {
-        let result = WebUIProtocol::from_protobuf(&[0xFF, 0xFF, 0xFF]);
+    fn test_wup2_invalid_bytes() {
+        let result = WebUIProtocol::from_bytes(&[0xFF, 0xFF, 0xFF]);
         assert!(result.is_err());
     }
 
     #[test]
-    fn test_protobuf_empty_bytes() {
+    fn test_wup2_empty_bytes() {
         // WUP2 requires the 12-byte magic+version header; empty bytes must fail fast.
-        let result = WebUIProtocol::from_protobuf(&[]);
+        let result = WebUIProtocol::from_bytes(&[]);
         assert!(result.is_err());
     }
 
     #[test]
-    fn test_protobuf_file_roundtrip() {
+    fn test_wup2_file_roundtrip() {
         let protocol = sample_protocol();
         let dir = std::env::temp_dir().join("webui-proto-test");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.bin");
 
-        protocol.to_protobuf_file(&path).unwrap();
-        let decoded = WebUIProtocol::from_protobuf_file(&path).unwrap();
+        protocol.write_to_file(&path).unwrap();
+        let decoded = WebUIProtocol::from_file(&path).unwrap();
         assert_wup2_roundtrip(&protocol, &decoded);
 
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn test_protobuf_validation_catches_missing_reference() {
+    fn test_wup2_validation_catches_missing_reference() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "main".to_string(),
@@ -2938,11 +2931,11 @@ mod tests {
         );
 
         let protocol = WebUIProtocol::new(fragments);
-        assert!(protocol.to_protobuf().is_err());
+        assert!(protocol.to_bytes().is_err());
     }
 
     #[test]
-    fn test_protobuf_validation_catches_missing_for_reference() {
+    fn test_wup2_validation_catches_missing_for_reference() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "main".to_string(),
@@ -2953,7 +2946,7 @@ mod tests {
         );
 
         let protocol = WebUIProtocol::new(fragments);
-        let result = protocol.to_protobuf();
+        let result = protocol.to_bytes();
         assert!(result.is_err());
         if let Err(ProtocolError::Validation(msg)) = result {
             assert!(msg.contains("missing-for"));
@@ -2961,7 +2954,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_validation_catches_missing_if_reference() {
+    fn test_wup2_validation_catches_missing_if_reference() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "main".to_string(),
@@ -2975,7 +2968,7 @@ mod tests {
         );
 
         let protocol = WebUIProtocol::new(fragments);
-        let result = protocol.to_protobuf();
+        let result = protocol.to_bytes();
         assert!(result.is_err());
         if let Err(ProtocolError::Validation(msg)) = result {
             assert!(msg.contains("missing-if"));
@@ -2983,7 +2976,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_signal_default_raw_false() {
+    fn test_wup2_signal_default_raw_false() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "main".to_string(),
@@ -2993,8 +2986,8 @@ mod tests {
             },
         );
         let p = WebUIProtocol::new(fragments);
-        let bytes = p.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = p.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         let frag = &decoded.fragments["main"].fragments[0];
         match frag.fragment.as_ref() {
             Some(web_ui_fragment::Fragment::Signal(s)) => {
@@ -3042,8 +3035,8 @@ mod tests {
             },
         );
 
-        let bytes = protocol.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = protocol.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert_eq!(
             decoded.initial_state_strategy,
             InitialStateStrategy::Components as i32
@@ -3095,8 +3088,8 @@ mod tests {
             protocol.assign_build_id().unwrap();
             assert_ne!(protocol.build_id, without_reads.build_id);
         }
-        let bytes = protocol.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = protocol.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.hydration_reads, protocol.hydration_reads);
         protocol.retain_projected_read_plans();
         assert!(protocol.hydration_reads.contains_key("my-card"));
@@ -3147,8 +3140,8 @@ mod tests {
         protocol
             .hydration_reads
             .insert("my-card".into(), valid_descendant_lazy);
-        let bytes = protocol.to_protobuf().unwrap();
-        assert!(WebUIProtocol::from_protobuf(&bytes).is_ok());
+        let bytes = protocol.to_bytes().unwrap();
+        assert!(WebUIProtocol::from_bytes(&bytes).is_ok());
 
         let mut invalid_non_entry = plan.clone();
         invalid_non_entry.has_lazy_edges = true;
@@ -3160,7 +3153,7 @@ mod tests {
             .hydration_reads
             .insert("my-card".into(), invalid_non_entry);
         assert!(matches!(
-            protocol.to_protobuf(),
+            protocol.to_bytes(),
             Err(ProtocolError::Validation(message)) if message.contains("invalid compiled hydration read plan")
         ));
 
@@ -3170,7 +3163,7 @@ mod tests {
         });
         protocol.hydration_reads.insert("my-card".into(), plan);
         assert!(matches!(
-            protocol.to_protobuf(),
+            protocol.to_bytes(),
             Err(ProtocolError::Validation(message)) if message.contains("invalid compiled hydration read plan")
         ));
     }
@@ -3186,14 +3179,14 @@ mod tests {
             },
         );
 
-        let bytes = protocol.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = protocol.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert!(decoded.component_uses_shadow_dom("my-card"));
         assert!(!decoded.component_uses_shadow_dom("missing-card"));
     }
 
     #[test]
-    fn test_protobuf_route_fragment_all_fields() {
+    fn test_wup2_route_fragment_all_fields() {
         let mut fragments = HashMap::new();
         let route_frag = WebUiFragment::route_from(WebUiFragmentRoute {
             path: "/users/:id/posts/:postId".to_string(),
@@ -3225,13 +3218,13 @@ mod tests {
         );
 
         let protocol = WebUIProtocol::new(fragments);
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
         assert_eq!(protocol, decoded);
     }
 
     #[test]
-    fn test_protobuf_route_validation_missing_fragment() {
+    fn test_wup2_route_validation_missing_fragment() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "main".to_string(),
@@ -3241,7 +3234,7 @@ mod tests {
             },
         );
         let protocol = WebUIProtocol::new(fragments);
-        let result = protocol.to_protobuf();
+        let result = protocol.to_bytes();
         assert!(result.is_err());
         if let Err(ProtocolError::Validation(msg)) = result {
             assert!(msg.contains("missing-fragment"));
@@ -3249,7 +3242,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_route_no_fragment_id_roundtrip() {
+    fn test_wup2_route_no_fragment_id_roundtrip() {
         let mut fragments = HashMap::new();
         let route_frag = WebUiFragment::route_from(WebUiFragmentRoute {
             path: "/old-path".to_string(),
@@ -3264,13 +3257,13 @@ mod tests {
             },
         );
         let protocol = WebUIProtocol::new(fragments);
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
         assert_eq!(protocol, decoded);
     }
 
     #[test]
-    fn test_protobuf_roundtrip_with_tokens() {
+    fn test_wup2_roundtrip_with_tokens() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "index.html".to_string(),
@@ -3282,8 +3275,8 @@ mod tests {
         let tokens = vec!["border-radius-m".to_string(), "color-primary".to_string()];
         let protocol = WebUIProtocol::with_tokens(fragments, tokens.clone());
 
-        let bytes = protocol.to_protobuf().expect("encode failed");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode failed");
+        let bytes = protocol.to_bytes().expect("encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode failed");
 
         assert_eq!(decoded.tokens, tokens);
         assert!(decoded.fragments.contains_key("index.html"));
@@ -3322,7 +3315,7 @@ mod tests {
     }
 
     #[test]
-    fn test_virtual_config_protobuf_and_json_roundtrip() {
+    fn test_virtual_config_wup2_and_json_roundtrip() {
         let vcfg = VirtualRepeatConfig {
             row_size: 48.0,
             table_cols: 3,
@@ -3381,12 +3374,12 @@ mod tests {
 
         let protocol = WebUIProtocol::new(fragments);
 
-        let bytes = protocol.to_protobuf().expect("protobuf encode failed");
-        let decoded_pb = WebUIProtocol::from_protobuf(&bytes).expect("protobuf decode failed");
-        assert_wup2_roundtrip(&protocol, &decoded_pb);
+        let bytes = protocol.to_bytes().expect("WUP2 encode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("WUP2 decode failed");
+        assert_wup2_roundtrip(&protocol, &decoded);
 
         // Verify `Some(0)` stays distinct from `None` and `None` costs 0 wire bytes.
-        let main_frags = &decoded_pb.fragments["main"].fragments;
+        let main_frags = &decoded.fragments["main"].fragments;
         let get_ssr_rows = |idx: usize| match main_frags[idx].fragment.as_ref() {
             Some(web_ui_fragment::Fragment::ForLoop(fl)) => {
                 fl.virtual_config.as_ref().and_then(|c| c.ssr_window_rows)
@@ -3422,7 +3415,7 @@ mod tests {
                     contains_boundary: false,
                 },
             );
-            WebUIProtocol::new(f).to_protobuf().expect("encode WUP2")
+            WebUIProtocol::new(f).to_bytes().expect("encode WUP2")
         };
         let zero_bytes = make_single(Some(0));
         let unset_bytes = make_single(None);
@@ -3451,7 +3444,7 @@ mod tests {
     }
 
     #[test]
-    fn test_to_protobuf_deterministic_roundtrip() {
+    fn test_to_bytes_roundtrip() {
         let mut protocol = WebUIProtocol::new(HashMap::from([
             (
                 "z.html".to_string(),
@@ -3476,15 +3469,11 @@ mod tests {
             .insert("x-a".to_string(), ComponentData::default());
         protocol.build_id = "det-test".to_string();
 
-        let bytes_first = protocol
-            .to_protobuf_deterministic()
-            .expect("deterministic encode failed");
-        let bytes_second = protocol
-            .to_protobuf_deterministic()
-            .expect("deterministic encode failed");
+        let bytes_first = protocol.to_bytes().expect("deterministic encode failed");
+        let bytes_second = protocol.to_bytes().expect("deterministic encode failed");
         assert_eq!(bytes_first, bytes_second);
 
-        let decoded = WebUIProtocol::from_protobuf(&bytes_first).expect("decode failed");
+        let decoded = WebUIProtocol::from_bytes(&bytes_first).expect("decode failed");
         assert_eq!(protocol, decoded);
     }
 
@@ -3510,7 +3499,7 @@ mod tests {
     }
 
     #[test]
-    fn test_protobuf_32_nested_negations_and_40_operand_compound_roundtrip() {
+    fn test_wup2_32_nested_negations_and_40_operand_compound_roundtrip() {
         let mut neg = ConditionExpr::identifier("flag");
         for _ in 0..32 {
             neg = ConditionExpr::negated(neg);
@@ -3542,8 +3531,8 @@ mod tests {
             },
         );
         let protocol = WebUIProtocol::new(fragments);
-        let bytes = protocol.to_protobuf().expect("encode deep conditions");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode deep conditions cleanly");
+        let bytes = protocol.to_bytes().expect("encode deep conditions");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode deep conditions cleanly");
         assert_wup2_roundtrip(&protocol, &decoded);
         let entry = &decoded.fragments["index.html"].fragments;
         let orig = &protocol.fragments["index.html"].fragments;

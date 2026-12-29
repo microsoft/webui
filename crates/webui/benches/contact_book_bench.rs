@@ -456,9 +456,9 @@ fn protocol_deserialization_bench(c: &mut Criterion) {
 
     group.throughput(Throughput::Bytes(fixture.protocol_bytes.len() as u64));
 
-    group.bench_function("from_protobuf", |b| {
+    group.bench_function("from_bytes", |b| {
         b.iter(|| {
-            let protocol = WebUIProtocol::from_protobuf(black_box(&fixture.protocol_bytes))
+            let protocol = WebUIProtocol::from_bytes(black_box(&fixture.protocol_bytes))
                 .expect("protocol deserialization failed");
             black_box(&protocol);
         });
@@ -466,7 +466,7 @@ fn protocol_deserialization_bench(c: &mut Criterion) {
 
     group.bench_function("runtime_protocol", |b| {
         b.iter(|| {
-            let protocol = Protocol::from_protobuf(black_box(&fixture.protocol_bytes))
+            let protocol = Protocol::from_bytes(black_box(&fixture.protocol_bytes))
                 .expect("runtime protocol preparation failed");
             black_box(&protocol);
         });
@@ -799,7 +799,7 @@ impl SummaryRow {
 
 fn collect_parse_samples(name: &str, bytes: &[u8]) -> SummaryRow {
     for _ in 0..PARSE_WARMUP_ITERATIONS {
-        let _ = WebUIProtocol::from_protobuf(black_box(bytes));
+        let _ = WebUIProtocol::from_bytes(black_box(bytes));
     }
 
     let mut samples = Vec::with_capacity(EXPECTED_SUMMARY_SAMPLES);
@@ -808,7 +808,7 @@ fn collect_parse_samples(name: &str, bytes: &[u8]) -> SummaryRow {
     while Instant::now() < deadline {
         let start = Instant::now();
         let protocol =
-            WebUIProtocol::from_protobuf(black_box(bytes)).expect("parse failed in summary pass");
+            WebUIProtocol::from_bytes(black_box(bytes)).expect("parse failed in summary pass");
         black_box(&protocol);
         samples.push(start.elapsed().as_secs_f64() * 1000.0);
     }

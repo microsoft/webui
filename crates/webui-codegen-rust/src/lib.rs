@@ -104,14 +104,14 @@ impl Codegen {
     pub fn from_protocol_file(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let bytes = fs::read(path)?;
-        let mut codegen = Self::from_protobuf_bytes(&bytes)?;
+        let mut codegen = Self::from_bytes(&bytes)?;
         codegen.source_path = Some(path.to_path_buf());
         Ok(codegen)
     }
 
     /// Decode a compiled `protocol.bin` byte slice.
-    pub fn from_protobuf_bytes(bytes: &[u8]) -> Result<Self> {
-        let protocol = WebUIProtocol::from_protobuf(bytes)?;
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let protocol = WebUIProtocol::from_bytes(bytes)?;
         Ok(Self {
             protocol,
             protocol_bytes: Some(bytes.to_vec()),
@@ -248,7 +248,7 @@ impl Codegen {
         let embedded_bytes = if include_streaming {
             match &self.protocol_bytes {
                 Some(bytes) => Some(bytes.clone()),
-                None => Some(self.protocol.to_protobuf_deterministic()?),
+                None => Some(self.protocol.to_bytes()?),
             }
         } else {
             None
@@ -377,17 +377,17 @@ mod tests {
     }
 
     #[test]
-    fn generates_from_protocol_and_protobuf_bytes(
+    fn generates_from_protocol_and_wup2_bytes(
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let proto = minimal_protocol();
-        let bytes = proto.to_protobuf()?;
+        let bytes = proto.to_bytes()?;
 
         let from_mem = Codegen::from_protocol(proto)
             .with_plugin(CodegenPlugin::None)
             .with_runtime_crate("::webui")
             .with_streaming(false)
             .generate_string()?;
-        let from_bytes = Codegen::from_protobuf_bytes(&bytes)?
+        let from_bytes = Codegen::from_bytes(&bytes)?
             .with_plugin(CodegenPlugin::None)
             .with_runtime_crate("::webui")
             .with_streaming(false)
@@ -406,7 +406,7 @@ mod tests {
         let dir = TempDir::new()?;
         let proto_path = dir.path().join("protocol.bin");
         let out_path = dir.path().join("nested").join("webui_aot.rs");
-        let bytes = minimal_protocol().to_protobuf()?;
+        let bytes = minimal_protocol().to_bytes()?;
         fs::write(&proto_path, bytes)?;
 
         let codegen = Codegen::from_protocol_file(&proto_path)?.emit_rerun_if_changed(false);
@@ -438,7 +438,7 @@ mod tests {
             Err(CodegenError::InvalidConfig(_))
         ));
         assert!(matches!(
-            Codegen::from_protobuf_bytes(&[0xff, 0xff, 0xff]),
+            Codegen::from_bytes(&[0xff, 0xff, 0xff]),
             Err(CodegenError::Protocol(_))
         ));
     }
@@ -613,7 +613,7 @@ mod tests {
             .generate_string()?;
 
         assert_eq!(first, second);
-        // Embedded protobuf blobs must use compact byte-string literals (`b"..."`),
+        // Embedded protocol blobs must use compact byte-string literals (`b"..."`),
         // not per-byte decimal array expressions (`&[...]`).
         assert!(first.contains("static STREAMING_PROTOCOL_BYTES: &[u8] = b\""));
         assert!(first.contains("static HYDRATION_READS_BYTES: &[u8] = b\""));

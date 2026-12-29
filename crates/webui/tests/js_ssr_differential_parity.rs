@@ -5,7 +5,7 @@
 //!
 //! Compiles each fixture through the real WebUI compiler (`webui::build`) into
 //! `protocol.bin`, emits the AOT JS ESM SSR module directly from the compiled
-//! `WebUIProtocol` IR (`webui_codegen_js::emit_from_protobuf`), runs BOTH Rust
+//! `WebUIProtocol` IR (`webui_codegen_js::emit_from_bytes`), runs BOTH Rust
 //! `webui-handler` AND the generated JS module in Node.js (and Bun when
 //! available), and asserts exact byte-for-byte equality across:
 //! - Escaping & XSS / script-breakout characters
@@ -31,7 +31,7 @@ use std::process::Command;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use webui::{
-    build, emit_js_ssr_from_protobuf as emit_from_protobuf, BuildOptions, CssStrategy, DomStrategy,
+    build, emit_js_ssr_from_bytes as emit_from_bytes, BuildOptions, CssStrategy, DomStrategy,
     JsSsrOptions, JsSsrPlugin, Plugin,
 };
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
@@ -104,14 +104,14 @@ impl CompiledFixture {
         };
 
         // Compile strictly from `protocol_bytes` (`protocol.bin`), never raw HTML.
-        let js_code = emit_from_protobuf(
+        let js_code = emit_from_bytes(
             &res.protocol_bytes,
             &JsSsrOptions {
                 default_entry: "index.html".to_owned(),
                 plugin: js_plugin,
             },
         )
-        .expect("emit_from_protobuf");
+        .expect("emit_from_bytes");
 
         // Zero eval / new Function invariant.
         assert!(
@@ -123,7 +123,7 @@ impl CompiledFixture {
         let js_path = dir.path().join("protocol.ssr.mjs");
         fs::write(&js_path, &js_code).expect("write ssr.mjs");
 
-        let protocol = Protocol::from_protobuf(&res.protocol_bytes).expect("decode protocol");
+        let protocol = Protocol::from_bytes(&res.protocol_bytes).expect("decode protocol");
 
         Self {
             _dir: dir,
@@ -838,7 +838,7 @@ fn parity_streaming_boundaries_spans_updates_and_nonces() {
     sess_opts.body_inject = Some("<!--end-->".to_owned());
 
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess =
         StreamingSession::new(handler_arc, protocol_arc, sess_opts).expect("new session");
@@ -1074,7 +1074,7 @@ customElements.define("extra-panel", ExtraPanel);"#,
     });
 
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess = StreamingSession::new(
         handler_arc,
@@ -1208,7 +1208,7 @@ customElements.define("box-b", BoxB);"#,
     });
 
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess = StreamingSession::new(
         handler_arc,
@@ -1492,8 +1492,8 @@ fn parity_ir_negated_predicate_missing_value_and_bun_runtime() {
         },
     );
 
-    let bytes = proto.to_protobuf().expect("encode proto");
-    let js_code = emit_from_protobuf(
+    let bytes = proto.to_bytes().expect("encode proto");
+    let js_code = emit_from_bytes(
         &bytes,
         &JsSsrOptions {
             default_entry: "index.html".to_owned(),
@@ -1512,7 +1512,7 @@ fn parity_ir_negated_predicate_missing_value_and_bun_runtime() {
         "numStr": "42.5",
         "status": "a"
     });
-    let rust_proto = Protocol::from_protobuf(&bytes).unwrap();
+    let rust_proto = Protocol::from_bytes(&bytes).unwrap();
     let mut writer = StringWriter::default();
     WebUIHandler::new()
         .render(
@@ -1645,7 +1645,7 @@ fn parity_streaming_boundary_with_conditional_recursive_repeat() {
     });
 
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess = StreamingSession::new(
         handler_arc,
@@ -1805,7 +1805,7 @@ customElements.define("st-card", StCard);"#,
     });
 
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess = StreamingSession::new(
         handler_arc,
@@ -2085,7 +2085,7 @@ customElements.define("proto-view", ProtoView);"#,
     .unwrap();
 
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess = StreamingSession::new(
         handler_arc,
@@ -2249,7 +2249,7 @@ customElements.define("int-card", IntCard);"#,
 
     // Streaming parity (verifies start, updatable resume, update, and revision bump 993 -> 992)
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess = StreamingSession::new(
         handler_arc,
@@ -3042,7 +3042,7 @@ fn parity_inlined_light_dom_leaf_css_across_strategies() {
                 asset_base: None,
             },
         );
-        let raw_proto = webui_protocol::WebUIProtocol::from_protobuf(&fx.protocol_bytes)
+        let raw_proto = webui_protocol::WebUIProtocol::from_bytes(&fx.protocol_bytes)
             .expect("decode raw proto");
         assert!(
             !raw_proto.fragments.contains_key("leaf-pill"),
@@ -3057,7 +3057,7 @@ fn parity_inlined_light_dom_leaf_css_across_strategies() {
         // Also run full progressive streaming (`start` -> `resumeCurrent` -> `advance`)
         // so module-scoped `_addStyleOnlyInlined` is exercised in Link/Style/Module checkpoints.
         let protocol_arc =
-            std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+            std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
         let handler_arc = std::sync::Arc::new(fx.handler());
         let mut rust_sess = StreamingSession::new(
             handler_arc,
@@ -3178,7 +3178,7 @@ customElements.define("hero-card", HeroCard);"#,
     sess_opts.body_inject = Some("<!--tail-inject-->".to_owned());
 
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess =
         StreamingSession::new(handler_arc, protocol_arc, sess_opts).expect("new session");
@@ -3387,7 +3387,7 @@ fn parity_mixed_css_strategy_overrides_render_partial_and_stream() {
 
     // 3. `streamResponse` parity with eager + deferred `<boundary defer>` mixed overrides.
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess = StreamingSession::new(
         handler_arc,
@@ -3736,7 +3736,7 @@ customElements.define("slot-card", SlotCard);"#,
     sess_opts.nonce = Some(stream_nonce.clone());
 
     let protocol_arc =
-        std::sync::Arc::new(Protocol::from_protobuf(&fx.protocol_bytes).expect("decode proto"));
+        std::sync::Arc::new(Protocol::from_bytes(&fx.protocol_bytes).expect("decode proto"));
     let handler_arc = std::sync::Arc::new(fx.handler());
     let mut rust_sess =
         StreamingSession::new(handler_arc, protocol_arc, sess_opts).expect("new session");

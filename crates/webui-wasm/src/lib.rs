@@ -239,8 +239,8 @@ mod tests {
     #[test]
     fn test_protocol_tokens_empty() {
         let protocol = WebUIProtocol::new(HashMap::new());
-        let bytes = protocol.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = protocol.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert!(decoded.tokens.is_empty());
     }
 
@@ -248,8 +248,8 @@ mod tests {
     fn test_protocol_tokens_preserves_order() {
         let tokens = vec!["zeta".to_string(), "alpha".to_string(), "zeta".to_string()];
         let protocol = WebUIProtocol::with_tokens(HashMap::new(), tokens.clone());
-        let bytes = protocol.to_protobuf().unwrap();
-        let decoded = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let bytes = protocol.to_bytes().unwrap();
+        let decoded = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.tokens, tokens);
     }
 
@@ -271,7 +271,7 @@ mod tests {
         );
 
         let unminified = parser::build_app_inner_for_test(&files, "index.html", false).unwrap();
-        let unminified_proto = WebUIProtocol::from_protobuf(&unminified.protocol).unwrap();
+        let unminified_proto = WebUIProtocol::from_bytes(&unminified.protocol).unwrap();
         assert!(unminified_proto
             .components
             .get("mini-card")
@@ -280,7 +280,7 @@ mod tests {
             .contains("color: #aabbcc;"));
 
         let minified = parser::build_app_inner_for_test(&files, "index.html", true).unwrap();
-        let minified_proto = WebUIProtocol::from_protobuf(&minified.protocol).unwrap();
+        let minified_proto = WebUIProtocol::from_bytes(&minified.protocol).unwrap();
         assert_eq!(
             minified_proto.components.get("mini-card").unwrap().css,
             ":host([size=small]){color:#abc}"

@@ -180,7 +180,7 @@ pub(crate) fn build_app_inner(
             None => (None, Vec::new()),
         };
     Ok(App {
-        protocol: protocol.to_protobuf().map_err(WasmError::Protocol)?,
+        protocol: protocol.to_bytes().map_err(WasmError::Protocol)?,
         lazy_scripts_module,
         lazy_scripts_sidecars,
         packs,
@@ -441,7 +441,7 @@ mod tests {
         assert!(module.contains(r#""settings-panel": () => import("./settings-panel.ts"),"#));
         assert!(module.contains(r#""theme-picker": () => import("./theme-picker.js"),"#));
 
-        let protocol = WebUIProtocol::from_protobuf(&app.protocol).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&app.protocol).unwrap();
         assert!(protocol.components["app-owner"].has_client_template);
         assert_eq!(protocol.asset_base, "https://cdn.example.com/app/");
         assert!(protocol.build_id.starts_with("sha256:"));

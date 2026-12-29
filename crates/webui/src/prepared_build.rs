@@ -418,7 +418,7 @@ impl PreparedBuild {
     ///
     /// These sources are merged with any supplied in the preparation options.
     /// Validation retains the one-shot build's input/output hashes and coverage
-    /// checks. Final identity and protobuf serialization happen only afterward.
+    /// checks. Final identity and protocol serialization happen only afterward.
     pub fn finish(
         mut self,
         projection_manifests: Vec<ProjectionManifestSource>,
@@ -506,7 +506,7 @@ impl PreparedBuild {
                 }
             }
         }
-        let protocol_bytes = self.raw.protocol.to_protobuf()?;
+        let protocol_bytes = self.raw.protocol.to_bytes()?;
         let protocol_shards = self
             .options
             .protocol_shards

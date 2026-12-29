@@ -1206,7 +1206,7 @@ mod hydration_reads_roundtrip_tests {
                 ..Default::default()
             },
         );
-        let bytes = proto.to_protobuf().expect("encode WUP2");
+        let bytes = proto.to_bytes().expect("encode WUP2");
         let compact = CompactProtocol::from_bytes(&bytes).expect("decode WUP2");
         assert_eq!(compact.hydration_reads.plans.len(), 1);
         let roundtripped = compact.to_ir();

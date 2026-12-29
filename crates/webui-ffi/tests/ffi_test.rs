@@ -235,7 +235,7 @@ fn render_partial_returns_templates_inventory_and_chain() {
         .template = "<f-template id=nav></f-template>".to_string();
 
     let protocol_bytes = protocol
-        .to_protobuf()
+        .to_bytes()
         .expect("protocol should serialize for ffi test");
 
     unsafe {
@@ -340,7 +340,7 @@ fn free_string_null_is_safe() {
 
 #[test]
 fn protocol_tokens_empty_vec_returns_empty_string() {
-    // A protocol needs at least one fragment to produce non-zero protobuf bytes.
+    // Include a fragment to exercise encoding a renderable protocol.
     let mut fragments = HashMap::new();
     fragments.insert(
         "index.html".to_string(),
@@ -350,11 +350,8 @@ fn protocol_tokens_empty_vec_returns_empty_string() {
         },
     );
     let protocol = WebUIProtocol::with_tokens(fragments, Vec::new());
-    let bytes = protocol.to_protobuf().expect("serialize");
-    assert!(
-        !bytes.is_empty(),
-        "protobuf with a fragment should be non-empty"
-    );
+    let bytes = protocol.to_bytes().expect("serialize");
+    assert!(!bytes.is_empty(), "WUP2 encoding should be non-empty");
 
     unsafe {
         assert_eq!(read_protocol_tokens(&bytes), "");
@@ -372,7 +369,7 @@ fn protocol_tokens_single_token() {
         },
     );
     let protocol = WebUIProtocol::with_tokens(fragments, vec!["colorBrandBackground".to_string()]);
-    let bytes = protocol.to_protobuf().expect("serialize");
+    let bytes = protocol.to_bytes().expect("serialize");
 
     unsafe {
         assert_eq!(read_protocol_tokens(&bytes), "colorBrandBackground");
@@ -397,7 +394,7 @@ fn protocol_tokens_multiple_tokens_newline_delimited() {
             "spacingHorizontalM".to_string(),
         ],
     );
-    let bytes = protocol.to_protobuf().expect("serialize");
+    let bytes = protocol.to_bytes().expect("serialize");
 
     unsafe {
         let result = read_protocol_tokens(&bytes);
@@ -434,7 +431,7 @@ fn build_protocol_with_body_end() -> Vec<u8> {
         fragments,
         ..Default::default()
     };
-    protocol.to_protobuf().expect("serialize test protocol")
+    protocol.to_bytes().expect("serialize test protocol")
 }
 
 /// The reserved `$webui` state channel must work end-to-end through the
@@ -570,9 +567,9 @@ fn handler_set_nonce_applies_to_render() {
 #[test]
 fn handler_render_request_nonce_overrides_without_changing_shared_configuration() {
     let mut protocol =
-        WebUIProtocol::from_protobuf(&build_protocol_with_body_end()).expect("test protocol");
+        WebUIProtocol::from_bytes(&build_protocol_with_body_end()).expect("test protocol");
     protocol.module_preloads = vec!["/app.js".to_owned()];
-    let bytes = protocol.to_protobuf().expect("serialize protocol");
+    let bytes = protocol.to_bytes().expect("serialize protocol");
     // SAFETY: All handles and C strings remain live through each call and are
     // released exactly once after rendering.
     unsafe {
@@ -793,7 +790,7 @@ fn protocol_tokens_preserves_order_and_duplicates() {
         fragments,
         vec!["zeta".to_string(), "alpha".to_string(), "zeta".to_string()],
     );
-    let bytes = protocol.to_protobuf().expect("serialize");
+    let bytes = protocol.to_bytes().expect("serialize");
 
     unsafe {
         assert_eq!(read_protocol_tokens(&bytes), "zeta\nalpha\nzeta");
@@ -829,7 +826,7 @@ fn protocol_tokens_empty_wup2_returns_empty_string_and_zero_length_fails_cleanly
 
     // A valid empty WUP2 protocol has zero tokens and returns an empty string.
     let empty_bytes = WebUIProtocol::default()
-        .to_protobuf()
+        .to_bytes()
         .expect("encode empty WUP2 protocol");
     unsafe {
         let prepared = webui_protocol_create(empty_bytes.as_ptr(), empty_bytes.len());
@@ -847,15 +844,15 @@ fn protocol_tokens_empty_wup2_returns_empty_string_and_zero_length_fails_cleanly
 }
 
 #[test]
-fn protocol_create_invalid_protobuf_returns_null() {
+fn protocol_create_invalid_wup2_returns_null() {
     let garbage: &[u8] = &[0xFF, 0xFE, 0xFD];
     unsafe {
         let prepared = webui_protocol_create(garbage.as_ptr(), garbage.len());
         assert!(prepared.is_null());
-        let err = last_error_string().expect("error should be set for bad protobuf");
+        let err = last_error_string().expect("error should be set for invalid WUP2 bytes");
         assert!(
-            err.contains("protobuf") || err.contains("parse"),
-            "error should mention parse failure, got: {err}"
+            err.contains("failed to decode WUP2 protocol"),
+            "error should identify the expected protocol format, got: {err}"
         );
     }
 }
@@ -902,7 +899,7 @@ fn build_protocol_with_hydration_keys(hydration_keys: &[&str]) -> Vec<u8> {
             ..Default::default()
         },
     );
-    protocol.to_protobuf().expect("serialize test protocol")
+    protocol.to_bytes().expect("serialize test protocol")
 }
 
 #[test]
@@ -974,7 +971,7 @@ fn handler_render_emits_module_preloads_through_the_c_abi() {
     );
     let mut protocol = WebUIProtocol::new(fragments);
     protocol.module_preloads = vec!["/chunk-big.js".to_string(), "/chunk-small.js".to_string()];
-    let proto_bytes = protocol.to_protobuf().expect("serialize test protocol");
+    let proto_bytes = protocol.to_bytes().expect("serialize test protocol");
 
     unsafe {
         let plugin_id = CString::new("webui").expect("static string");
@@ -1062,7 +1059,7 @@ fn handler_render_preserves_exact_bytes_as_output_size_changes() {
             contains_boundary: false,
         },
     )]))
-    .to_protobuf()
+    .to_bytes()
     .expect("serialize test protocol");
 
     unsafe {
@@ -1114,7 +1111,7 @@ fn handler_render_result_preserves_nul_and_outlives_its_inputs() {
             contains_boundary: false,
         },
     )]))
-    .to_protobuf()
+    .to_bytes()
     .expect("serialize test protocol");
 
     // SAFETY: All input pointers stay live through render; the result owns its bytes.
@@ -1230,7 +1227,7 @@ fn protocol_exposes_tokens() {
         HashMap::new(),
         vec!["alpha".to_string(), "beta".to_string()],
     );
-    let bytes = protocol.to_protobuf().expect("serialize protocol");
+    let bytes = protocol.to_bytes().expect("serialize protocol");
 
     unsafe {
         let prepared = webui_protocol_create(bytes.as_ptr(), bytes.len());
@@ -1299,7 +1296,7 @@ fn build_streaming_protocol() -> Vec<u8> {
         },
     )]);
     WebUIProtocol::new(fragments)
-        .to_protobuf()
+        .to_bytes()
         .expect("streaming protocol must serialize")
 }
 
@@ -1323,7 +1320,7 @@ fn build_unkeyed_streaming_protocol() -> Vec<u8> {
         },
     )]);
     WebUIProtocol::new(fragments)
-        .to_protobuf()
+        .to_bytes()
         .expect("unkeyed streaming protocol must serialize")
 }
 
@@ -1344,7 +1341,7 @@ fn build_boundary_free_protocol() -> Vec<u8> {
             contains_boundary: false,
         },
     )]))
-    .to_protobuf()
+    .to_bytes()
     .expect("boundary-free protocol must serialize")
 }
 
@@ -1972,7 +1969,7 @@ fn streaming_session_defers_and_resumes_out_of_order_across_ffi() {
         ),
     ]);
     let proto_bytes = WebUIProtocol::new(fragments)
-        .to_protobuf()
+        .to_bytes()
         .expect("dpu protocol must serialize");
     unsafe {
         let handler = webui_handler_create();
@@ -2073,7 +2070,7 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
         },
     );
     let protocol = WebUIProtocol::new(fragments);
-    let proto_bytes = protocol.to_protobuf().unwrap();
+    let proto_bytes = protocol.to_bytes().unwrap();
     let state_json = r#"{"total":100000,"offset":250,"rows":[{"id":250,"name":"Row 250"},{"id":251,"name":"Row 251"}]}"#;
 
     let mut rust_out = String::new();
@@ -2096,7 +2093,7 @@ fn virtual_repeat_ssr_matches_rust_handler_byte_for_byte_across_ffi() {
         use std::hash::BuildHasher;
         format!("{:016x}", RandomState::new().hash_one(std::process::id()))
     };
-    let prepared_rust = webui_handler::Protocol::from_protobuf(&proto_bytes).unwrap();
+    let prepared_rust = webui_handler::Protocol::from_bytes(&proto_bytes).unwrap();
     rust_handler
         .render(
             &prepared_rust,
@@ -2203,7 +2200,7 @@ fn shared_protocol_and_handler_support_concurrent_renders_before_destroy() {
             contains_boundary: false,
         },
     );
-    let proto_bytes = WebUIProtocol::new(fragments).to_protobuf().unwrap();
+    let proto_bytes = WebUIProtocol::new(fragments).to_bytes().unwrap();
 
     struct SendPtr<T>(*mut T);
     impl<T> Copy for SendPtr<T> {}

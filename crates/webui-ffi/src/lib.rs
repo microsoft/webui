@@ -244,12 +244,12 @@ pub unsafe extern "C" fn webui_protocol_create(
     match std::panic::catch_unwind(|| {
         // SAFETY: The caller guarantees that the input range is readable.
         let bytes = unsafe { std::slice::from_raw_parts(protocol_data, protocol_len) };
-        match Protocol::from_protobuf(bytes) {
+        match Protocol::from_bytes(bytes) {
             Ok(protocol) => {
                 Box::into_raw(Box::new(ProtocolContext::new(protocol))) as *mut webui_protocol_t
             }
             Err(error) => {
-                set_last_error(format!("failed to parse protobuf protocol: {error}"));
+                set_last_error(format!("failed to decode WUP2 protocol: {error}"));
                 std::ptr::null_mut()
             }
         }
@@ -300,7 +300,7 @@ pub unsafe extern "C" fn webui_protocol_create_from_shell(
     match std::panic::catch_unwind(|| {
         // SAFETY: The caller guarantees that `shell_data..shell_data+shell_len` is readable.
         let bytes = unsafe { std::slice::from_raw_parts(shell_data, shell_len) };
-        match Protocol::from_shell_protobuf(bytes) {
+        match Protocol::from_shell_bytes(bytes) {
             Ok(protocol) => {
                 Box::into_raw(Box::new(ProtocolContext::new(protocol))) as *mut webui_protocol_t
             }

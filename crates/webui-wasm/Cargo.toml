@@ -37,9 +37,9 @@ handler-shards = ["handler-lite", "microsoft-webui-handler/shards", "microsoft-w
 parser = ["dep:microsoft-webui-parser", "dep:js-sys", "dep:serde-wasm-bindgen", "dep:serde_json", "microsoft-webui-protocol/serde", "microsoft-webui-protocol/projection-manifest", "microsoft-webui-protocol/content-identity"]
 
 [dependencies]
-microsoft-webui-parser = { path = "../webui-parser", version = "3.6.2", default-features = false, optional = true }
-microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2", default-features = false, optional = true }
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
+microsoft-webui-parser = { path = "../webui-parser", version = "3.7.0", default-features = false, optional = true }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.7.0", default-features = false, optional = true }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.7.0", default-features = false }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true }
@@ -47,8 +47,8 @@ js-sys = { workspace = true, optional = true }
 serde-wasm-bindgen = { workspace = true, optional = true }
 
 [dev-dependencies]
-microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2", default-features = false, features = ["compiler-ir"] }
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false, features = ["compiler-ir"] }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.7.0", default-features = false, features = ["compiler-ir"] }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.7.0", default-features = false, features = ["compiler-ir"] }
 
 [lints]
 workspace = true

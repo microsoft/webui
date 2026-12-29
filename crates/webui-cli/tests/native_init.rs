@@ -149,8 +149,8 @@ fn interactive_native_build_needs_no_node_and_failed_rebuild_preserves_the_gener
         String::from_utf8_lossy(&rebuilt.stderr)
     );
     assert_eq!(
-        webui_protocol::WebUIProtocol::from_protobuf(&protocol)?,
-        webui_protocol::WebUIProtocol::from_protobuf(&fs::read(root.join("dist/protocol.bin"))?)?
+        webui_protocol::WebUIProtocol::from_bytes(&protocol)?,
+        webui_protocol::WebUIProtocol::from_bytes(&fs::read(root.join("dist/protocol.bin"))?)?
     );
     assert_eq!(javascript, fs::read(root.join("dist/public/index.js"))?);
     Ok(())

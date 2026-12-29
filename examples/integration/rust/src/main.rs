@@ -64,7 +64,7 @@ fn main() -> Result<()> {
 
     let protocol_bytes = fs::read(protocol_path)
         .with_context(|| format!("Failed to load protocol: {protocol_path}"))?;
-    let protocol = Protocol::from_protobuf(&protocol_bytes)
+    let protocol = Protocol::from_bytes(&protocol_bytes)
         .with_context(|| format!("Failed to decode protocol: {protocol_path}"))?;
 
     let state_json = fs::read_to_string(state_path)
