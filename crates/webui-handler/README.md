@@ -73,6 +73,27 @@ a single region. Boundaries before and after a `<for>` are also valid. A
 component-owned declaration reached from multiple static callsites in one entry
 traversal still requires a unique string or numeric `key`.
 
+## Cargo features
+
+By default, `microsoft-webui-handler` enables `streaming-tape`, `fast-plugins`,
+`derive`, and `serde-json`.
+
+- `serde-json` *(default)*: Enables `serde` and `serde_json::Value` host APIs
+  (`Protocol::render_partial`, `Protocol::prepare_partial`, and `Value`-backed
+  streaming `start`/`resume`). Hosts that set `default-features = false` and
+  call those `Value`-typed APIs must add `features = ["serde-json"]` (or switch
+  to the zero-`serde` `render_partial_json` and `JsonTape` streaming methods).
+- `streaming-tape` *(default)*: Retains immutable `OwnedJsonTape` snapshots
+  across streaming steps.
+- `fast-plugins` *(default)*: Includes FAST v2/v3 hydration marker plugins.
+- `derive` *(default)*: Re-exports `#[derive(WebUIState)]`.
+- `shards`: Enables opt-in route-split protocol sharding (`Protocol::from_shell_protobuf`,
+  `prepare_shard_route`, `load_shard`, `evict_shard`).
+- `packs`: Build-time content-addressed lazy-region packs (implies `serde-json`).
+- `slim-core`: Opt-out size profile used by `microsoft-webui-wasm`'s
+  `handler-core` build; ordinary `default-features = false` hosts keep full SSR
+  features enabled unconditionally.
+
 ## Documentation
 
 See the [WebUI repository](https://github.com/microsoft/webui) for full usage guides and examples.
