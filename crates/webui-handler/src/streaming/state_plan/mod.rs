@@ -160,6 +160,30 @@ impl PreparedContinuationStatePlan {
             RouteWalkContext {
                 route_index: protocol.route_index(),
                 reachability: Some((protocol, protocol.route_reachability_bits())),
+                #[cfg(feature = "shards")]
+                resident: None,
+                #[cfg(not(feature = "shards"))]
+                _marker: std::marker::PhantomData,
+            },
+            MAX_FROZEN_STATE_KEYS,
+        ))
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn new_for_request_with_resident(
+        protocol: &Protocol,
+        entry_id: &str,
+        request_path: &str,
+        resident: &crate::shards::store::ResidentSnapshot,
+    ) -> Self {
+        Self::from_result(collect_state_keys_with_context(
+            protocol.protocol(),
+            entry_id,
+            Some(request_path),
+            RouteWalkContext {
+                route_index: protocol.route_index(),
+                reachability: Some((protocol, protocol.route_reachability_bits())),
+                resident: Some(resident),
             },
             MAX_FROZEN_STATE_KEYS,
         ))

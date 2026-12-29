@@ -89,7 +89,7 @@ pub(crate) fn validate_pending_streaming_root(
 
     match (pending.stage, op) {
         (StreamingRootStage::OpeningTagClose, CompactOp::Raw(id))
-            if matches!(context.protocol.str(id), ">" | "/>") =>
+            if matches!(context.body.str(id), ">" | "/>") =>
         {
             if let Some(root) = context
                 .streaming
@@ -137,13 +137,13 @@ fn raw_has_unclosed_opening_tag(raw: &str) -> bool {
 }
 
 fn misplaced_streaming_root_opening<'data>(
-    protocol: &'data CompactProtocol,
+    body: &'data webui_protocol::CompactBodyBlock,
     preceding: &[CompactOp],
     value: StrId,
     flags: u8,
 ) -> Option<&'data str> {
     let tag =
-        structural_signal_value(protocol.str(value), flags)?.strip_prefix(STREAMING_ROOT_PREFIX)?;
+        structural_signal_value(body.str(value), flags)?.strip_prefix(STREAMING_ROOT_PREFIX)?;
     if tag.is_empty() {
         return None;
     }
@@ -152,9 +152,9 @@ fn misplaced_streaming_root_opening<'data>(
         match candidate {
             CompactOp::Attribute { .. } | CompactOp::AttributeExt(_) | CompactOp::Plugin { .. } => {
             }
-            CompactOp::Raw(id) if raw_has_unclosed_opening_tag(protocol.str(id)) => return None,
+            CompactOp::Raw(id) if raw_has_unclosed_opening_tag(body.str(id)) => return None,
             CompactOp::Raw(id)
-                if protocol
+                if body
                     .str(id)
                     .as_bytes()
                     .first()
@@ -170,7 +170,8 @@ pub(crate) fn has_misplaced_streaming_root_openings(protocol: &CompactProtocol) 
         let ops = protocol.body.slot_ops(slot);
         for (index, &op) in ops.iter().enumerate() {
             if let CompactOp::Signal { value, flags } = op {
-                if misplaced_streaming_root_opening(protocol, &ops[..index], value, flags).is_some()
+                if misplaced_streaming_root_opening(&protocol.body, &ops[..index], value, flags)
+                    .is_some()
                 {
                     return true;
                 }
@@ -183,12 +184,12 @@ pub(crate) fn has_misplaced_streaming_root_openings(protocol: &CompactProtocol) 
 #[cold]
 #[inline(never)]
 pub(crate) fn validate_streaming_root_opening(
-    protocol: &CompactProtocol,
+    body: &webui_protocol::CompactBodyBlock,
     preceding: &[CompactOp],
     op: CompactOp,
 ) -> Result<()> {
     if let CompactOp::Signal { value, flags } = op {
-        if let Some(tag) = misplaced_streaming_root_opening(protocol, preceding, value, flags) {
+        if let Some(tag) = misplaced_streaming_root_opening(body, preceding, value, flags) {
             return Err(misplaced_streaming_root_error(
                 tag,
                 "the compiler-owned signal at an unclosed component opening-tag close",

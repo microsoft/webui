@@ -56,6 +56,8 @@ pub(crate) const SEC_CLIENT_FRAGS: u8 = 0x0B;
 pub(crate) const SEC_HYDRATION_READS: u8 = 0x0C;
 pub(crate) const SEC_ASSET_STYLE_PRELOADS: u8 = 0x0D;
 pub(crate) const SEC_SHARD_HEADER: u8 = 0x10;
+#[cfg(feature = "shards")]
+pub(crate) const SEC_SHELL_META: u8 = 0x11;
 
 // ── `op_tape` opcodes ───────────────────────────────────────────────────
 pub(crate) const OP_RAW: u8 = 0x01;

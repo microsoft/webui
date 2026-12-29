@@ -48,6 +48,7 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
 | `0x0C` | `SEC_HYDRATION_READS` | Monolithic / Shell | Flattened `CompactHydrationReads` arena (`plans`, `roots`, `nodes`, `paths`, `repeats`, `scopes`, `fields`) |
 | `0x0D` | `SEC_ASSET_STYLE_PRELOADS` | Monolithic / Shell | `CompactAssetStylePreload` records + flattened href `StrId` runs |
 | `0x10` | `SEC_SHARD_HEADER` | Shard (`WUSHD02`) | `build_id`, `shard_id`, `name`, `depends_on: [u32]`, `global_slots: [u32]` |
+| `0x11` | `SEC_SHELL_META` | Shell (`WUSHL02`) | `schema_version`, `shell_flags`, `entry_id`, `shell_global_slots`, `shards` descriptors, global `directory` (`ShardFragmentInfo` + packed `edge_words`), and `boundaries` summaries |
 
 ## `CompactBodyBlock` Layout (`SEC_BODY_BLOCK`)
 
@@ -73,7 +74,8 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
   - `0x01`–`0x0D`: monolithic/shell protocol sections (`SEC_HEADER`..`SEC_ASSET_STYLE_PRELOADS`).
   - `0x0E`–`0x0F`: reserved for future monolithic/shell sections (bumps `PROTOCOL_V2_VERSION` when allocated).
   - `0x10`: shard header (`SEC_SHARD_HEADER`, valid only in `WUSHD02`).
-  - `0x11`–`0x1F`: reserved for future shard/shell metadata sections.
+  - `0x11`: shell metadata (`SEC_SHELL_META`, valid only in `WUSHL02`).
+  - `0x12`–`0x1F`: reserved for future shard/shell metadata sections.
   - `0x20`–`0xFF`: unassigned / rejected.
 - **Upgrade workflow:** Existing v1 Protobuf `protocol.bin` artifacts are rejected immediately on the 12-byte magic header with an actionable error instructing callers to regenerate `protocol.bin` with the matching `webui build`.
 

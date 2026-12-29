@@ -356,6 +356,53 @@ When rendering throughput or server memory is the measured bottleneck:
 - prefer Light DOM (`--dom light`) on large repeated surfaces to avoid per-root Shadow markup and style overhead
 - render directly in Rust (`webui-handler`) to avoid host-to-native serialization and runtime GC overhead
 
+### Opt-in route-split protocol sharding (Service Workers & edge hosts)
+
+Long-lived Rust, Node, .NET, Go, and Dart servers should continue loading the
+single monolithic `protocol.bin` once at startup (zero I/O, zero locking, all
+routes resident). For memory-constrained Service Workers and edge WASM hosts,
+pass `--protocol-shards` (or `protocolShards: true` / `{ routeGroups, offlineRoutes }`
+in `@microsoft/webui/build.js`) to emit content-addressed route shards alongside
+`protocol.bin` from the exact same finalized build:
+
+```bash
+webui build ./src --out ./dist --plugin webui --protocol-shards
+```
+
+This writes `dist/protocol.bin` for servers plus `dist/protocol-shards/`
+(`shell.<sha256>.bin`, `shard.<group>.<sha256>.bin`, and `shards.json`). Both
+artifacts share the exact monolithic `buildId`, global component index, and
+global style inventory bit positions - so a page rendered by the server on first
+load hands off `X-WebUI-Style-Inventory` cleanly to Service Worker partial
+navigations with zero duplicate stylesheet delivery.
+
+In your Service Worker, import the standalone zero-import helper
+`@microsoft/webui-delivery/sw-shards.js` (0 bytes in main-thread bundles):
+
+```typescript
+import { createShardedProtocol, isPrefetchRequest } from '@microsoft/webui-delivery/sw-shards.js';
+import { Protocol } from './webui_wasm_handler.js';
+import manifest from './protocol-shards/shards.json' with { type: 'json' };
+
+const shards = createShardedProtocol({ Protocol, manifest, maxShards: 3 });
+
+// Idle offline-fallback precaching writes verified shards to Cache Storage
+// with 0 B WASM RAM; WASM boots lazily only on an offline miss.
+await shards.precacheToDisk({ mode: 'offline-routes' });
+
+// Cold document render uses `manifest.routeHints` to fetch shell + initial route
+// shards in 1 RTT and accepts optional `{ nonce, headInject, bodyInject }`.
+const html = await shards.renderBuffered('/mail', stateJson, { nonce });
+
+// Speculative hover/focus partial requests (`X-WebUI-Prefetch: 1`) warm
+// destination shards and produce navigation-ready cached partials before click.
+const partialJson = await shards.renderPartial('/calendar', stateJson, styleInventory);
+```
+
+When combining `sharedStrategy: 'common'` with `splitLazyOverlays: true`, set
+`maxShards >= 3` (`common` + active route + `overlays`) so active overlay shards
+stay resident across consecutive navigations without evicting shared components.
+
 Compare Rust/Actix against Bun and Node running the same Light DOM protocol on
 the live JSON-driven [benchmark page](/reference/benchmarks/): keeping
 rendering inside Rust removes host-boundary serialization and JS runtime heap

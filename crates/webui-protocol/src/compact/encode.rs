@@ -134,6 +134,8 @@ fn lower_protocol(ir: &WebUiProtocol) -> std::result::Result<CompactProtocol, Wu
         route_children: Vec::new(),
         route_tags: Vec::new(),
         boundaries: Vec::new(),
+        precomputed_routes: None,
+        precomputed_boundaries: None,
     };
     lower_ctx.lower_all_slots(&frag_keys)?;
 
@@ -383,12 +385,22 @@ struct LowerBodyCtx<'a> {
     route_children: Vec<u32>,
     route_tags: Vec<StrId>,
     boundaries: Vec<CompactBoundary>,
+    precomputed_routes: Option<&'a HashMap<(usize, usize), u32>>,
+    precomputed_boundaries: Option<&'a HashMap<u32, u32>>,
 }
 
 impl<'a> LowerBodyCtx<'a> {
     fn lower_all_slots(&mut self, frag_keys: &[&str]) -> std::result::Result<(), WupError> {
+        let indexed: Vec<(usize, &str)> = frag_keys.iter().copied().enumerate().collect();
+        self.lower_indexed_slots(&indexed)
+    }
+
+    fn lower_indexed_slots(
+        &mut self,
+        indexed_keys: &[(usize, &str)],
+    ) -> std::result::Result<(), WupError> {
         self.slot_offsets.push(0);
-        for &key in frag_keys {
+        for &(global_slot, key) in indexed_keys {
             let Some(list) = self.ir.fragments.get(key) else {
                 self.slot_flags.push(SLOT_FLAG_MISSING);
                 let end = u32::try_from(self.ops.len()).map_err(|_| WupError::VarintOverflow)?;
@@ -404,7 +416,7 @@ impl<'a> LowerBodyCtx<'a> {
             let mut open_boundary_op: Option<(u32, usize)> = None;
             let mut maybe_root_virtual = false;
 
-            for item in &list.fragments {
+            for (op_pos, item) in list.fragments.iter().enumerate() {
                 let Some(inner) = item.fragment.as_ref() else {
                     continue;
                 };
@@ -416,7 +428,11 @@ impl<'a> LowerBodyCtx<'a> {
                     Fragment::IfCond(_) => maybe_root_virtual = true,
                     _ => {}
                 }
-                self.lower_op(inner, slot_start, &mut open_boundary_op)?;
+                self.lower_op(
+                    inner,
+                    (global_slot, op_pos, slot_start),
+                    &mut open_boundary_op,
+                )?;
             }
             if maybe_root_virtual && component_has_root_virtual_for(self.ir, key) {
                 flags |= SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR;
@@ -431,9 +447,10 @@ impl<'a> LowerBodyCtx<'a> {
     fn lower_op(
         &mut self,
         frag: &Fragment,
-        slot_start: usize,
+        pos: (usize, usize, usize),
         open_boundary_op: &mut Option<(u32, usize)>,
     ) -> std::result::Result<(), WupError> {
+        let (global_slot, op_pos, slot_start) = pos;
         match frag {
             Fragment::Raw(r) => self.ops.push(CompactOp::Raw(sid(self.str_ids, &r.value))),
             Fragment::Signal(s) => {
@@ -511,47 +528,23 @@ impl<'a> LowerBodyCtx<'a> {
                 self.ops.push(CompactOp::Plugin { start, len });
             }
             Fragment::Route(r) => {
-                let idx = self.lower_route_tree(r)?;
+                let idx = if let Some(pre) = self.precomputed_routes {
+                    *pre.get(&(global_slot, op_pos))
+                        .ok_or(WupError::OutOfBoundsId)?
+                } else {
+                    self.lower_route_tree(r)?
+                };
                 self.ops.push(CompactOp::Route(idx));
             }
             Fragment::Outlet(o) => self.ops.push(CompactOp::Outlet {
                 streaming_style_source: o.streaming_style_source,
             }),
             Fragment::Boundary(b) => {
-                let owner_frag = self
-                    .frag_slots
-                    .get(b.owner_fragment_id.as_str())
-                    .copied()
-                    .ok_or(WupError::OutOfBoundsId)?;
-                let fallback_frag = if b.fallback_fragment_id.is_empty() {
-                    FragId::NONE
+                let b_idx = if let Some(pre) = self.precomputed_boundaries {
+                    *pre.get(&b.declaration_id).ok_or(WupError::OutOfBoundsId)?
                 } else {
-                    self.frag_slots
-                        .get(b.fallback_fragment_id.as_str())
-                        .copied()
-                        .ok_or(WupError::OutOfBoundsId)?
+                    self.lower_boundary_record(b)?
                 };
-                let mut flags = 0u8;
-                if b.may_repeat {
-                    flags |= BOUNDARY_FLAG_MAY_REPEAT;
-                }
-                if b.deferrable {
-                    flags |= BOUNDARY_FLAG_DEFERRABLE;
-                }
-                let b_idx =
-                    u32::try_from(self.boundaries.len()).map_err(|_| WupError::VarintOverflow)?;
-                self.boundaries.push(CompactBoundary {
-                    declaration_id: b.declaration_id,
-                    owner_frag,
-                    owner_name: sid(self.str_ids, &b.owner_fragment_id),
-                    fallback_frag,
-                    name: sid(self.str_ids, &b.name),
-                    key: b
-                        .key
-                        .as_deref()
-                        .map_or(StrId::EMPTY, |k| sid(self.str_ids, k)),
-                    flags,
-                });
                 let op_pos = self.ops.len();
                 *open_boundary_op = Some((b.declaration_id, op_pos));
                 self.ops.push(CompactOp::Boundary {
@@ -767,6 +760,355 @@ impl<'a> LowerBodyCtx<'a> {
 
         Ok(root_idx)
     }
+
+    fn lower_boundary_record(
+        &mut self,
+        b: &crate::ir::WebUiFragmentBoundary,
+    ) -> std::result::Result<u32, WupError> {
+        let owner_frag = self
+            .frag_slots
+            .get(b.owner_fragment_id.as_str())
+            .copied()
+            .ok_or(WupError::OutOfBoundsId)?;
+        let fallback_frag = if b.fallback_fragment_id.is_empty() {
+            FragId::NONE
+        } else {
+            self.frag_slots
+                .get(b.fallback_fragment_id.as_str())
+                .copied()
+                .ok_or(WupError::OutOfBoundsId)?
+        };
+        let mut flags = 0u8;
+        if b.may_repeat {
+            flags |= BOUNDARY_FLAG_MAY_REPEAT;
+        }
+        if b.deferrable {
+            flags |= BOUNDARY_FLAG_DEFERRABLE;
+        }
+        let b_idx = u32::try_from(self.boundaries.len()).map_err(|_| WupError::VarintOverflow)?;
+        self.boundaries.push(CompactBoundary {
+            declaration_id: b.declaration_id,
+            owner_frag,
+            owner_name: sid(self.str_ids, &b.owner_fragment_id),
+            fallback_frag,
+            name: sid(self.str_ids, &b.name),
+            key: b
+                .key
+                .as_deref()
+                .map_or(StrId::EMPTY, |k| sid(self.str_ids, k)),
+            flags,
+        });
+        Ok(b_idx)
+    }
+}
+
+/// Output of [`lower_sharded_protocol`]: the shell catalog+body, per-shard
+/// self-contained [`CompactBodyBlock`]s, and the exact global route index map.
+#[cfg(feature = "shards")]
+pub(crate) struct LoweredShardedProtocol {
+    pub(crate) catalog: CompactProtocol,
+    pub(crate) shell_global_slots: Vec<u32>,
+    /// Index `shard_id - 1` holds `(global_slots, body)` for shard `shard_id`.
+    pub(crate) shard_bodies: Vec<(Vec<u32>, CompactBodyBlock)>,
+    /// Maps `(global_slot, op_pos)` of every `Fragment::Route` to its root index
+    /// inside `catalog.routes`.
+    pub(crate) route_idx_by_pos: HashMap<(usize, usize), u32>,
+}
+
+/// Lower a finalized monolithic [`WebUiProtocol`] into a shell [`CompactProtocol`]
+/// (catalog + shell-owned fragments) and one self-contained [`CompactBodyBlock`]
+/// per non-shell shard, preserving global `FragId`, `CompId`, `Route`, and
+/// `Boundary` indices across all shards.
+#[cfg(feature = "shards")]
+pub(crate) fn lower_sharded_protocol(
+    ir: &WebUiProtocol,
+    sorted_ids: &[String],
+    owner_shard_id: &[u32],
+    shard_count: usize,
+) -> std::result::Result<LoweredShardedProtocol, WupError> {
+    let mut frag_slots: HashMap<&str, FragId> = HashMap::with_capacity(sorted_ids.len());
+    for (i, id) in sorted_ids.iter().enumerate() {
+        let slot = u32::try_from(i).map_err(|_| WupError::VarintOverflow)?;
+        frag_slots.insert(id.as_str(), FragId(slot));
+    }
+    let mut comp_keys: Vec<&str> = ir.components.keys().map(String::as_str).collect();
+    comp_keys.sort_unstable();
+    let mut comp_ids: HashMap<&str, CompId> = HashMap::with_capacity(comp_keys.len());
+    for (i, &k) in comp_keys.iter().enumerate() {
+        comp_ids.insert(
+            k,
+            CompId(u32::try_from(i).map_err(|_| WupError::VarintOverflow)?),
+        );
+    }
+
+    // Build shell StringPool: catalog + all global routes/boundaries + shell-owned fragments + named roots.
+    let frag_key_refs: Vec<&str> = sorted_ids.iter().map(String::as_str).collect();
+    let (named_set, _) = collect_named_root_ids(ir, &frag_key_refs);
+    let mut shell_spb = StringPoolBuilder::default();
+    collect_catalog_strings(ir, &mut shell_spb);
+    let mut shell_indexed: Vec<(usize, &str)> = Vec::new();
+    let mut shell_global_slots: Vec<u32> = Vec::new();
+
+    for (slot, id) in sorted_ids.iter().enumerate() {
+        if named_set.contains(id.as_str()) {
+            shell_spb.count(id);
+        }
+        let Some(list) = ir.fragments.get(id.as_str()) else {
+            continue;
+        };
+        if owner_shard_id[slot] == 0 {
+            count_fragment_list_strings(list, &mut shell_spb);
+            shell_indexed.push((slot, id.as_str()));
+            shell_global_slots.push(u32::try_from(slot).map_err(|_| WupError::VarintOverflow)?);
+        } else {
+            // Non-shell route and boundary metadata live in the shell's global tables.
+            for item in &list.fragments {
+                match item.fragment.as_ref() {
+                    Some(Fragment::Route(r)) => count_route_strings(r, &mut shell_spb),
+                    Some(Fragment::Boundary(b)) => {
+                        shell_spb.count(&b.owner_fragment_id);
+                        shell_spb.count(&b.name);
+                        if let Some(ref k) = b.key {
+                            shell_spb.count(k);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let (shell_strings, shell_str_ids, shell_prop_overrides) = shell_spb.finish()?;
+
+    // Lower ALL global routes and boundaries into the shell context first so every
+    // shard op references the exact same global `Route` / `Boundary` index.
+    let mut shell_ctx = LowerBodyCtx {
+        ir,
+        frag_slots: &frag_slots,
+        comp_ids: &comp_ids,
+        str_ids: &shell_str_ids,
+        conds: CondPoolBuilder::new(),
+        ops: Vec::new(),
+        slot_offsets: Vec::with_capacity(shell_indexed.len() + 1),
+        slot_flags: Vec::with_capacity(shell_indexed.len()),
+        for_loops: Vec::new(),
+        attr_ext: Vec::new(),
+        plugin_blob: Vec::new(),
+        virtual_configs: Vec::new(),
+        routes: Vec::new(),
+        route_children: Vec::new(),
+        route_tags: Vec::new(),
+        boundaries: Vec::new(),
+        precomputed_routes: None,
+        precomputed_boundaries: None,
+    };
+
+    let mut route_idx_by_pos: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut boundary_idx_by_decl: HashMap<u32, u32> = HashMap::new();
+    for (slot, id) in sorted_ids.iter().enumerate() {
+        let Some(list) = ir.fragments.get(id.as_str()) else {
+            continue;
+        };
+        for (op_pos, item) in list.fragments.iter().enumerate() {
+            match item.fragment.as_ref() {
+                Some(Fragment::Route(r)) => {
+                    let idx = shell_ctx.lower_route_tree(r)?;
+                    route_idx_by_pos.insert((slot, op_pos), idx);
+                }
+                Some(Fragment::Boundary(b)) => {
+                    let idx = shell_ctx.lower_boundary_record(b)?;
+                    boundary_idx_by_decl.insert(b.declaration_id, idx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Now lower shell-owned slots referencing the precomputed global routes & boundaries.
+    shell_ctx.precomputed_routes = Some(&route_idx_by_pos);
+    shell_ctx.precomputed_boundaries = Some(&boundary_idx_by_decl);
+    shell_ctx.lower_indexed_slots(&shell_indexed)?;
+    let (shell_cond_tape, shell_cond_offsets) = shell_ctx.conds.finish();
+
+    let mut named_roots: Vec<(StrId, FragId)> = sorted_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| named_set.contains(k.as_str()))
+        .map(|(i, k)| {
+            (
+                sid(&shell_str_ids, k),
+                FragId(u32::try_from(i).unwrap_or(0)),
+            )
+        })
+        .collect();
+    named_roots.sort_unstable_by(|a, b| shell_strings.get(a.0).cmp(shell_strings.get(b.0)));
+
+    let shell_body = CompactBodyBlock {
+        strings: shell_strings,
+        prop_name_overrides: shell_prop_overrides,
+        slot_offsets: if shell_indexed.is_empty() {
+            Box::default()
+        } else {
+            shell_ctx.slot_offsets.into_boxed_slice()
+        },
+        slot_flags: shell_ctx.slot_flags.into_boxed_slice(),
+        ops: shell_ctx.ops.into_boxed_slice(),
+        for_loops: shell_ctx.for_loops.into_boxed_slice(),
+        attr_ext: shell_ctx.attr_ext.into_boxed_slice(),
+        cond_tape: shell_cond_tape,
+        cond_offsets: shell_cond_offsets,
+        plugin_blob: shell_ctx.plugin_blob.into_boxed_slice(),
+        virtual_configs: shell_ctx.virtual_configs.into_boxed_slice(),
+    };
+
+    let (components, component_keys) = lower_components(ir, &comp_keys, &shell_str_ids)?;
+    let (style_closures, style_closure_tags, style_closure_chunks) =
+        lower_style_closures(ir, &shell_str_ids)?;
+    let (style_chunks, style_chunk_tags) = lower_style_chunks(ir, &shell_str_ids)?;
+    let (client_fragments, client_frag_deps, client_frag_state_keys) =
+        lower_client_fragments(ir, &shell_str_ids)?;
+    let hydration_reads = lower_hydration_reads(ir, &comp_ids, &shell_str_ids)?;
+    let (asset_style_preloads, asset_style_hrefs) = lower_asset_preloads(ir, &shell_str_ids)?;
+    let tokens: Box<[StrId]> = ir.tokens.iter().map(|t| sid(&shell_str_ids, t)).collect();
+    let module_preloads: Box<[StrId]> = ir
+        .module_preloads
+        .iter()
+        .map(|m| sid(&shell_str_ids, m))
+        .collect();
+
+    let catalog = CompactProtocol {
+        build_id: ir.build_id.as_str().into(),
+        asset_base: ir.asset_base.as_str().into(),
+        css_strategy: CssStrategy::try_from(ir.css_strategy).unwrap_or_default(),
+        initial_state_strategy: InitialStateStrategy::try_from(ir.initial_state_strategy)
+            .unwrap_or_default(),
+        component_render_css: sid(&shell_str_ids, &ir.component_render_css),
+        body: shell_body,
+        named_roots: named_roots.into_boxed_slice(),
+        components,
+        component_keys,
+        routes: shell_ctx.routes.into_boxed_slice(),
+        route_children: shell_ctx.route_children.into_boxed_slice(),
+        route_tags: shell_ctx.route_tags.into_boxed_slice(),
+        boundaries: shell_ctx.boundaries.into_boxed_slice(),
+        tokens,
+        module_preloads,
+        style_closures,
+        style_closure_tags,
+        style_closure_chunks,
+        style_chunks,
+        style_chunk_tags,
+        client_fragments,
+        client_frag_deps,
+        client_frag_state_keys,
+        hydration_reads,
+        asset_style_preloads,
+        asset_style_hrefs,
+    };
+
+    // Lower each non-shell shard into its own isolated StringPool + CompactBodyBlock.
+    let mut shard_bodies = Vec::with_capacity(shard_count);
+    for shard_id in 1..=shard_count {
+        let sid_u32 = u32::try_from(shard_id).map_err(|_| WupError::VarintOverflow)?;
+        let mut spb = StringPoolBuilder::default();
+        let mut indexed: Vec<(usize, &str)> = Vec::new();
+        let mut global_slots: Vec<u32> = Vec::new();
+        for (slot, id) in sorted_ids.iter().enumerate() {
+            if owner_shard_id[slot] == sid_u32 {
+                if let Some(list) = ir.fragments.get(id.as_str()) {
+                    count_fragment_list_strings_body_only(list, &mut spb);
+                }
+                indexed.push((slot, id.as_str()));
+                global_slots.push(u32::try_from(slot).map_err(|_| WupError::VarintOverflow)?);
+            }
+        }
+        let (strings, str_ids, prop_name_overrides) = spb.finish()?;
+        let mut ctx = LowerBodyCtx {
+            ir,
+            frag_slots: &frag_slots,
+            comp_ids: &comp_ids,
+            str_ids: &str_ids,
+            conds: CondPoolBuilder::new(),
+            ops: Vec::new(),
+            slot_offsets: Vec::with_capacity(indexed.len() + 1),
+            slot_flags: Vec::with_capacity(indexed.len()),
+            for_loops: Vec::new(),
+            attr_ext: Vec::new(),
+            plugin_blob: Vec::new(),
+            virtual_configs: Vec::new(),
+            routes: Vec::new(),
+            route_children: Vec::new(),
+            route_tags: Vec::new(),
+            boundaries: Vec::new(),
+            precomputed_routes: Some(&route_idx_by_pos),
+            precomputed_boundaries: Some(&boundary_idx_by_decl),
+        };
+        ctx.lower_indexed_slots(&indexed)?;
+        let (cond_tape, cond_offsets) = ctx.conds.finish();
+        let body = CompactBodyBlock {
+            strings,
+            prop_name_overrides,
+            slot_offsets: if indexed.is_empty() {
+                Box::default()
+            } else {
+                ctx.slot_offsets.into_boxed_slice()
+            },
+            slot_flags: ctx.slot_flags.into_boxed_slice(),
+            ops: ctx.ops.into_boxed_slice(),
+            for_loops: ctx.for_loops.into_boxed_slice(),
+            attr_ext: ctx.attr_ext.into_boxed_slice(),
+            cond_tape,
+            cond_offsets,
+            plugin_blob: ctx.plugin_blob.into_boxed_slice(),
+            virtual_configs: ctx.virtual_configs.into_boxed_slice(),
+        };
+        shard_bodies.push((global_slots, body));
+    }
+
+    Ok(LoweredShardedProtocol {
+        catalog,
+        shell_global_slots,
+        shard_bodies,
+        route_idx_by_pos,
+    })
+}
+
+/// Like `count_fragment_list_strings`, excluding `Route`/`Boundary` metadata
+/// strings which live in the shell's global `StringPool`.
+#[cfg(feature = "shards")]
+fn count_fragment_list_strings_body_only(list: &FragmentList, spb: &mut StringPoolBuilder) {
+    for item in &list.fragments {
+        match item.fragment.as_ref() {
+            Some(Fragment::Raw(r)) => spb.count(&r.value),
+            Some(Fragment::Signal(s)) => spb.count(&s.value),
+            Some(Fragment::ForLoop(fl)) => {
+                spb.count(&fl.item);
+                spb.count(&fl.collection);
+                if let Some(vc) = fl.virtual_config.as_deref() {
+                    spb.count(&vc.columns_path);
+                    spb.count(&vc.count_path);
+                    spb.count(&vc.start_path);
+                    spb.count(&vc.row_unit);
+                    spb.count(&vc.column_unit);
+                    if let Some(ref sc) = vc.sticky_condition {
+                        count_condition_strings(sc, |s| spb.count(s));
+                    }
+                }
+            }
+            Some(Fragment::IfCond(ic)) => {
+                if let Some(ref c) = ic.condition {
+                    count_condition_strings(c, |s| spb.count(s));
+                }
+            }
+            Some(Fragment::Attribute(attr)) => {
+                spb.count(&attr.name);
+                spb.count(&attr.value);
+                if let Some(ref ct) = attr.condition_tree {
+                    count_condition_strings(ct, |s| spb.count(s));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Compile-time check matching `webui-handler::component_has_root_virtual_for`:
@@ -918,8 +1260,16 @@ pub(crate) fn encode_protocol_v2(
     buf.extend_from_slice(&PROTOCOL_V2_MAGIC);
     buf.extend_from_slice(&PROTOCOL_V2_VERSION.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes()); // header flags
+    encode_protocol_sections(proto, &mut buf)?;
+    Ok(buf)
+}
 
-    write_section(SEC_HEADER, &mut buf, |out| {
+/// Write all `WUP2` protocol sections (`0x01`..`0x0D`) into `buf` (without magic header).
+pub(crate) fn encode_protocol_sections(
+    proto: &CompactProtocol,
+    buf: &mut Vec<u8>,
+) -> std::result::Result<(), WupError> {
+    write_section(SEC_HEADER, buf, |out| {
         let gflags = u8::try_from(proto.css_strategy as i32).unwrap_or(0)
             | (u8::try_from(proto.initial_state_strategy as i32).unwrap_or(0) << 2);
         out.push(gflags);
@@ -929,42 +1279,42 @@ pub(crate) fn encode_protocol_v2(
         Ok(())
     })?;
 
-    write_section(SEC_BODY_BLOCK, &mut buf, |out| {
+    write_section(SEC_BODY_BLOCK, buf, |out| {
         encode_body_block(&proto.body, out)
     })?;
 
     if !proto.named_roots.is_empty() {
-        write_section(SEC_NAMED_ROOTS, &mut buf, |out| {
+        write_section(SEC_NAMED_ROOTS, buf, |out| {
             encode_named_roots_sec(&proto.named_roots, out)
         })?;
     }
     if !proto.components.is_empty() {
-        write_section(SEC_COMPONENTS, &mut buf, |out| {
+        write_section(SEC_COMPONENTS, buf, |out| {
             encode_components_sec(&proto.components, &proto.component_keys, out)
         })?;
     }
     if !proto.routes.is_empty() {
-        write_section(SEC_ROUTES, &mut buf, |out| {
+        write_section(SEC_ROUTES, buf, |out| {
             encode_routes_sec(&proto.routes, &proto.route_children, &proto.route_tags, out)
         })?;
     }
     if !proto.boundaries.is_empty() {
-        write_section(SEC_BOUNDARIES, &mut buf, |out| {
+        write_section(SEC_BOUNDARIES, buf, |out| {
             encode_boundaries_sec(&proto.boundaries, out)
         })?;
     }
     if !proto.tokens.is_empty() {
-        write_section(SEC_TOKENS, &mut buf, |out| {
+        write_section(SEC_TOKENS, buf, |out| {
             encode_str_list_sec(&proto.tokens, out)
         })?;
     }
     if !proto.module_preloads.is_empty() {
-        write_section(SEC_MODULE_PRELOADS, &mut buf, |out| {
+        write_section(SEC_MODULE_PRELOADS, buf, |out| {
             encode_str_list_sec(&proto.module_preloads, out)
         })?;
     }
     if !proto.style_closures.is_empty() {
-        write_section(SEC_STYLE_CLOSURES, &mut buf, |out| {
+        write_section(SEC_STYLE_CLOSURES, buf, |out| {
             encode_style_closures_sec(
                 &proto.style_closures,
                 &proto.style_closure_tags,
@@ -974,12 +1324,12 @@ pub(crate) fn encode_protocol_v2(
         })?;
     }
     if !proto.style_chunks.is_empty() {
-        write_section(SEC_STYLE_CHUNKS, &mut buf, |out| {
+        write_section(SEC_STYLE_CHUNKS, buf, |out| {
             encode_style_chunks_sec(&proto.style_chunks, &proto.style_chunk_tags, out)
         })?;
     }
     if !proto.client_fragments.is_empty() {
-        write_section(SEC_CLIENT_FRAGS, &mut buf, |out| {
+        write_section(SEC_CLIENT_FRAGS, buf, |out| {
             encode_client_frags_sec(
                 &proto.client_fragments,
                 &proto.client_frag_deps,
@@ -989,16 +1339,16 @@ pub(crate) fn encode_protocol_v2(
         })?;
     }
     if !proto.hydration_reads.plans.is_empty() {
-        write_section(SEC_HYDRATION_READS, &mut buf, |out| {
+        write_section(SEC_HYDRATION_READS, buf, |out| {
             encode_hydration_reads_sec(&proto.hydration_reads, out)
         })?;
     }
     if !proto.asset_style_preloads.is_empty() {
-        write_section(SEC_ASSET_STYLE_PRELOADS, &mut buf, |out| {
+        write_section(SEC_ASSET_STYLE_PRELOADS, buf, |out| {
             encode_asset_preloads_sec(&proto.asset_style_preloads, &proto.asset_style_hrefs, out)
         })?;
     }
-    Ok(buf)
+    Ok(())
 }
 
 /// Encode a self-contained [`CompactBodyBlock`] (shared by monolithic, shell, and shards).

@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use webui_protocol::compact::ATTR_FLAG_START;
 use webui_protocol::{CompactOp, CompactProtocol};
 
-pub(super) const HAS_LAZY: u8 = 1;
-pub(super) const HAS_OUTLET: u8 = 2;
+pub(crate) const HAS_LAZY: u8 = 1;
+pub(crate) const HAS_OUTLET: u8 = 2;
 
 pub(crate) struct LazyIndex {
     pub(super) flags: Box<[u8]>,
@@ -98,6 +98,18 @@ impl LazyIndex {
             flags: flags.into_boxed_slice(),
             steps,
         })
+    }
+
+    /// Construct a [`LazyIndex`] from precomputed global `HAS_LAZY`/`HAS_OUTLET`
+    /// flags only (for zero-clone sharded protocols; per-slot steps compile lazily
+    /// on first visit from the resident shard's fragment body).
+    #[cfg(feature = "shards")]
+    pub(crate) fn from_flags_only(flags: &[u8]) -> Self {
+        let steps = (0..flags.len()).map(|_| OnceLock::new()).collect();
+        Self {
+            flags: flags.to_vec().into_boxed_slice(),
+            steps,
+        }
     }
 
     #[inline]

@@ -70,6 +70,7 @@ pub struct Protocol {
     style_resource_index: HashMap<String, u32>,
     style_chunk_index: HashMap<String, u32>,
     has_style_only_inlined: bool,
+    has_virtual_repeats: bool,
     style_resources_requiring_escape: HashSet<String>,
     inline_style_source_ineligible: Box<[u8]>,
     prepared_shadow_styles: Box<[PreparedShadowStyle]>,
@@ -80,6 +81,10 @@ pub struct Protocol {
     continuation_state_plans: OnceLock<Box<[OnceLock<EntryContinuationPlan>]>>,
     mpa_route_patterns: OnceLock<Box<[OnceLock<crate::mpa::MpaRoutePatterns>]>>,
     misplaced_streaming_root_openings: OnceLock<bool>,
+    #[cfg(feature = "shards")]
+    shards: Option<Arc<crate::shards::store::ShardedStore>>,
+    #[cfg(feature = "shards")]
+    unloaded_directory: Option<Arc<crate::shards::ShardDirectory>>,
 }
 
 /// Compile-time hydration classification for a streaming boundary body.
@@ -241,6 +246,7 @@ impl Protocol {
             })
             .collect();
         let style_chunk_index = protocol.style_chunk_index_owned();
+        let has_virtual_repeats = !protocol.body.virtual_configs.is_empty();
         Self {
             protocol,
             style_metadata_error,
@@ -255,6 +261,7 @@ impl Protocol {
             style_resource_index,
             style_chunk_index,
             has_style_only_inlined,
+            has_virtual_repeats,
             style_resources_requiring_escape,
             inline_style_source_ineligible,
             prepared_shadow_styles,
@@ -265,7 +272,295 @@ impl Protocol {
             continuation_state_plans: OnceLock::new(),
             mpa_route_patterns: OnceLock::new(),
             misplaced_streaming_root_openings: OnceLock::new(),
+            #[cfg(feature = "shards")]
+            shards: None,
+            #[cfg(feature = "shards")]
+            unloaded_directory: None,
         }
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn from_sharded_shell(
+        protocol: CompactProtocol,
+        parts: crate::shards::store::ShardedShellParts,
+    ) -> Self {
+        let style_metadata_error = Self::validate_component_style_metadata(&protocol);
+        let style_scan = scan_protocol_styles_with_declared(
+            &protocol,
+            !protocol.asset_style_preloads.is_empty(),
+            |tag| parts.directory.slot(tag).is_some(),
+        );
+        let css_strategy_mask = style_scan.css_strategy_mask;
+        let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
+        let has_style_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Style);
+        let (shadow_preloads, light_preloads) = partition_component_asset_style_preloads(&protocol);
+        let component_asset_style_hrefs = if has_link_strategy {
+            crate::collect_component_asset_style_hrefs(&protocol, &light_preloads)
+        } else {
+            Vec::new()
+        };
+        let component_asset_style_links =
+            crate::serialize_component_asset_style_links(&component_asset_style_hrefs);
+        let component_asset_style_manifest = if has_link_strategy {
+            crate::serialize_component_asset_style_manifest(&protocol, &shadow_preloads).map_err(
+                |error| format!("failed to serialize component asset style metadata: {error}"),
+            )
+        } else {
+            Ok(String::new())
+        };
+        let component_index =
+            build_component_index_with_ids(&parts.directory.fragment_ids, &protocol);
+        let comp_to_component_index: Box<[u32]> = protocol
+            .components
+            .iter()
+            .map(|c| {
+                component_index
+                    .get(protocol.str(c.tag))
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            })
+            .collect();
+        let has_style_only_inlined = style_scan.has_style_only_inlined;
+        let style_resource_index =
+            build_style_resource_index_with_inlined(&protocol, has_style_only_inlined);
+        let style_chunk_index = protocol.style_chunk_index_owned();
+        let effective_style_index = if style_resource_index.is_empty() {
+            &component_index
+        } else {
+            &style_resource_index
+        };
+        let style_resources_requiring_escape = style_scan.style_resources_requiring_escape;
+        let inline_style_source_ineligible = if style_scan.ineligible_names.is_empty() {
+            Box::default()
+        } else {
+            let mut ineligible = Vec::new();
+            for name in style_scan.ineligible_names {
+                if let Some(&index) = effective_style_index.get(name) {
+                    set_component(&mut ineligible, index);
+                }
+            }
+            ineligible.into_boxed_slice()
+        };
+        let prepared_shadow_styles = if style_metadata_error.is_none()
+            && (has_link_strategy || has_style_strategy)
+            && protocol.style_chunks.is_empty()
+        {
+            prepare_shadow_styles(
+                &protocol,
+                &component_index,
+                effective_style_index,
+                &style_resources_requiring_escape,
+                &inline_style_source_ineligible,
+            )
+        } else {
+            Box::default()
+        };
+        Self {
+            protocol,
+            style_metadata_error,
+            css_strategy_mask,
+            tokens_cache: OnceLock::new(),
+            lazy_index: crate::shards::store::initialized_once_lock(parts.lazy_index),
+            component_asset_style_manifest,
+            component_asset_style_links,
+            component_asset_style_hrefs,
+            component_index,
+            comp_to_component_index,
+            style_resource_index,
+            style_chunk_index,
+            has_style_only_inlined,
+            has_virtual_repeats: parts.has_virtual_repeats,
+            style_resources_requiring_escape,
+            inline_style_source_ineligible,
+            prepared_shadow_styles,
+            component_reachability: OnceLock::new(),
+            route_index: crate::shards::store::initialized_once_lock(parts.route_index),
+            route_reachability_bits: crate::shards::store::initialized_once_lock(
+                parts.route_reach_bits,
+            ),
+            boundary_declarations: crate::shards::store::initialized_once_lock(
+                parts.boundary_index,
+            ),
+            continuation_state_plans: OnceLock::new(),
+            mpa_route_patterns: OnceLock::new(),
+            misplaced_streaming_root_openings: crate::shards::store::initialized_once_lock(
+                parts.misplaced_streaming_root_openings,
+            ),
+            shards: None,
+            unloaded_directory: Some(parts.directory),
+        }
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn attach_sharded_store(&mut self, store: Arc<crate::shards::store::ShardedStore>) {
+        self.shards = Some(store);
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn sharded_store(&self) -> Option<&Arc<crate::shards::store::ShardedStore>> {
+        self.shards.as_ref()
+    }
+
+    /// Decode a route-split [`webui_protocol::ProtocolShell`] binary (`shell.<64-hex>.bin`).
+    #[cfg(feature = "shards")]
+    pub fn from_shell_protobuf(
+        bytes: &[u8],
+    ) -> std::result::Result<Self, webui_protocol::ProtocolError> {
+        crate::shards::store::protocol_from_shell_bytes(bytes)
+    }
+
+    /// Construct a sharded [`Protocol`] from an already decoded [`webui_protocol::ProtocolShell`]
+    /// (allowing WASM hosts to drop the input byte buffer before index construction).
+    #[cfg(feature = "shards")]
+    pub fn from_decoded_shell(
+        shell: webui_protocol::ProtocolShell,
+    ) -> std::result::Result<Self, webui_protocol::ProtocolError> {
+        crate::shards::store::protocol_from_decoded_shell(shell)
+    }
+
+    /// Whether this protocol was loaded from a route-split shell envelope.
+    #[cfg(feature = "shards")]
+    #[must_use]
+    pub fn is_sharded(&self) -> bool {
+        self.shards.is_some()
+    }
+
+    /// Opaque content build identity (`"sha256:..."`).
+    #[must_use]
+    pub fn build_id(&self) -> &str {
+        &self.protocol.build_id
+    }
+
+    /// Whether any fragment in this protocol contains a virtualized `<for>`.
+    #[inline]
+    pub(crate) fn has_virtual_repeats(&self) -> bool {
+        self.has_virtual_repeats
+    }
+
+    /// Borrow all shard descriptors declared by a sharded shell (empty for monolithic).
+    #[cfg(feature = "shards")]
+    #[must_use]
+    pub fn shard_descriptors(&self) -> Vec<crate::shards::ShardRef<'_>> {
+        self.shards
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.descriptors())
+    }
+
+    /// Determine which non-shell shard(s) are not yet resident for `(entry_id, request_path)`
+    /// under `mode`, returned in topological dependency order (zero I/O).
+    #[cfg(feature = "shards")]
+    pub fn missing_shards_for_route(
+        &self,
+        entry_id: &str,
+        request_path: &str,
+        mode: crate::shards::ShardPlanMode,
+    ) -> Result<Vec<crate::shards::ShardRef<'_>>, HandlerError> {
+        let Some(store) = self.shards.as_ref() else {
+            return Ok(Vec::new());
+        };
+        store.missing_shards_for_route(&self.protocol, entry_id, request_path, mode)
+    }
+
+    /// Prepare a route in one call: matches the route, atomically reserves its
+    /// required shard set, returns numeric missing shard IDs, and captures a
+    /// lightweight resident snapshot when ready (zero protocol cloning).
+    #[cfg(feature = "shards")]
+    pub fn prepare_shard_route(
+        self: &Arc<Self>,
+        entry_id: &str,
+        request_path: &str,
+        mode: crate::shards::ShardPlanMode,
+    ) -> Result<crate::shards::PreparedShardRoute, HandlerError> {
+        let Some(store) = self.shards.as_ref() else {
+            return Err(HandlerError::Invariant(
+                "prepare_shard_route() requires a Protocol loaded via from_shell_protobuf()"
+                    .to_string(),
+            ));
+        };
+        store.prepare_route(self, entry_id, request_path, mode)
+    }
+
+    /// Verify SHA-256 + directory integrity and load one shard binary (`idempotent`).
+    #[cfg(feature = "shards")]
+    pub fn load_shard(&self, shard_id: u32, bytes: &[u8]) -> Result<(), HandlerError> {
+        let Some(store) = self.shards.as_ref() else {
+            return Err(HandlerError::Invariant(
+                "load_shard() requires a Protocol loaded via from_shell_protobuf()".to_string(),
+            ));
+        };
+        store.load_shard(self, shard_id, bytes)
+    }
+
+    /// Evict a resident non-shell shard, returning `true` if it was loaded.
+    #[cfg(feature = "shards")]
+    pub fn evict_shard(&self, shard_id: u32) -> bool {
+        self.shards
+            .as_ref()
+            .is_some_and(|store| store.evict_shard(shard_id))
+    }
+
+    /// Currently resident non-shell shard IDs.
+    #[cfg(feature = "shards")]
+    #[must_use]
+    pub fn loaded_shards(&self) -> Vec<u32> {
+        self.shards
+            .as_ref()
+            .map_or_else(Vec::new, |store| store.loaded_shards())
+    }
+
+    /// Configure an optional automatic LRU residency cap on non-shell shards.
+    #[cfg(feature = "shards")]
+    pub fn set_max_loaded_shards(&self, cap: Option<usize>) {
+        if let Some(store) = self.shards.as_ref() {
+            store.set_max_loaded_shards(cap);
+        }
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn snapshot_for_route(
+        &self,
+        entry_id: &str,
+        request_path: &str,
+        mode: crate::shards::ShardPlanMode,
+    ) -> Result<Option<crate::shards::store::ResidentSnapshot>, HandlerError> {
+        let Some(store) = self.shards.as_ref() else {
+            return Ok(None);
+        };
+        store
+            .snapshot_for_route(&self.protocol, entry_id, request_path, mode)
+            .map(Some)
+    }
+
+    #[cfg(feature = "shards")]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn upgrade_missing_fragment_error(&self, err: HandlerError) -> HandlerError {
+        let HandlerError::MissingFragment(ref id) = err else {
+            return err;
+        };
+        let Some(dir) = self.unloaded_directory.as_ref() else {
+            return err;
+        };
+        let Some(slot) = dir.slot(id) else {
+            return err;
+        };
+        let owner = dir.locations[slot as usize].owner;
+        if owner == 0 {
+            return err;
+        }
+        let (shard_name, href) = owner
+            .checked_sub(1)
+            .and_then(|idx| dir.descriptors.get(idx as usize))
+            .map_or_else(
+                || (format!("shard-{owner}"), String::new()),
+                |d| (d.name.clone(), d.href.clone()),
+            );
+        HandlerError::MissingShard(Box::new(crate::shards::MissingShardError {
+            shard_id: owner,
+            shard_name,
+            href,
+            fragment_id: id.clone(),
+        }))
     }
 
     pub(crate) fn protocol(&self) -> &CompactProtocol {
@@ -361,8 +656,17 @@ impl Protocol {
     }
 
     pub(crate) fn component_reachability(&self) -> &ComponentReachabilityIndex {
-        self.component_reachability
-            .get_or_init(|| ComponentReachabilityIndex::new(&self.protocol, &self.component_index))
+        self.component_reachability.get_or_init(|| {
+            #[cfg(feature = "shards")]
+            if let Some(dir) = self.unloaded_directory.as_ref() {
+                return ComponentReachabilityIndex::new_from_directory(
+                    &self.protocol,
+                    dir,
+                    &self.component_index,
+                );
+            }
+            ComponentReachabilityIndex::new(&self.protocol, &self.component_index)
+        })
     }
 
     #[inline]
@@ -389,16 +693,28 @@ impl Protocol {
 
     /// Resolve a compiled named fragment root ID to its dense slot.
     pub(crate) fn fragment_slot(&self, id: &str) -> Option<u32> {
+        #[cfg(feature = "shards")]
+        if let Some(dir) = self.unloaded_directory.as_ref() {
+            return dir.slot(id);
+        }
         self.protocol.named_root(id).map(|fid| fid.0)
     }
 
     /// Borrow the compiled named fragment ID for a dense slot (when named).
     pub(crate) fn fragment_id(&self, slot: u32) -> Option<&str> {
+        #[cfg(feature = "shards")]
+        if let Some(dir) = self.unloaded_directory.as_ref() {
+            return dir.slot_name(FragId(slot));
+        }
         self.protocol.slot_name(FragId(slot))
     }
 
     /// Number of compiled fragment records in this protocol.
     pub(crate) fn fragment_count(&self) -> usize {
+        #[cfg(feature = "shards")]
+        if let Some(dir) = self.unloaded_directory.as_ref() {
+            return dir.locations.len();
+        }
         self.protocol.body.slot_count()
     }
 
@@ -437,7 +753,7 @@ impl Protocol {
             HandlerError::Invariant("continuation plan slot does not fit usize".to_string())
         })?;
         let plans = self.continuation_state_plans.get_or_init(|| {
-            (0..self.protocol.body.slot_count())
+            (0..self.fragment_count())
                 .map(|_| OnceLock::new())
                 .collect()
         });
@@ -467,6 +783,14 @@ impl Protocol {
         });
         let cell = table.get(index)?;
         Some(cell.get_or_init(|| {
+            #[cfg(feature = "shards")]
+            if let Some(store) = self.sharded_store() {
+                return crate::mpa::collect_mpa_route_patterns_from_directory(
+                    &store.directory,
+                    &self.protocol,
+                    entry_id,
+                );
+            }
             crate::mpa::collect_mpa_route_patterns_compact(&self.protocol, FragId(slot))
         }))
     }
@@ -502,6 +826,55 @@ impl Protocol {
         request_path: &str,
         inventory_hex: &str,
     ) -> Result<String, HandlerError> {
+        #[cfg(feature = "shards")]
+        if let Some(snap) = self.snapshot_for_route(
+            entry_id,
+            request_path,
+            crate::shards::ShardPlanMode::Buffered,
+        )? {
+            return self.render_partial_json_with_snapshot(
+                state_json,
+                (entry_id, request_path, inventory_hex),
+                &snap,
+            );
+        }
+        self.render_partial_json_inner(
+            state_json,
+            entry_id,
+            request_path,
+            inventory_hex,
+            #[cfg(feature = "shards")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn render_partial_json_with_snapshot(
+        &self,
+        state_json: &str,
+        target: (&str, &str, &str),
+        snapshot: &crate::shards::store::ResidentSnapshot,
+    ) -> Result<String, HandlerError> {
+        let (entry_id, request_path, inventory_hex) = target;
+        self.render_partial_json_inner(
+            state_json,
+            entry_id,
+            request_path,
+            inventory_hex,
+            Some(snapshot),
+        )
+        .map_err(|err| self.upgrade_missing_fragment_error(err))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_partial_json_inner(
+        &self,
+        state_json: &str,
+        entry_id: &str,
+        request_path: &str,
+        inventory_hex: &str,
+        #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
+    ) -> Result<String, HandlerError> {
         self.ensure_style_metadata()?;
         if self.lazy_index().is_some_and(|index| {
             self.fragment_slot(entry_id)
@@ -509,8 +882,19 @@ impl Protocol {
         }) {
             let state = serde_json::from_str(state_json)
                 .map_err(|error| invalid_state_json(&error.to_string()))?;
+            #[cfg(feature = "shards")]
+            if let Some(snap) = resident {
+                return self.render_partial_with_snapshot(
+                    state,
+                    (entry_id, request_path, inventory_hex),
+                    snap,
+                );
+            }
             return self.render_partial(state, entry_id, request_path, inventory_hex);
         }
+        #[cfg(feature = "shards")]
+        let mut index = self.request_index_with_resident(resident);
+        #[cfg(not(feature = "shards"))]
         let mut index = self.request_index();
         let (response, state_selection, _) = render_partial_indexed_with_state(
             self.protocol(),
@@ -539,6 +923,18 @@ impl Protocol {
             .map_err(|error| partial_serialize_error(&error.to_string()))
     }
 
+    #[cfg(feature = "shards")]
+    pub(crate) fn render_partial_with_snapshot(
+        &self,
+        state: Value,
+        target: (&str, &str, &str),
+        snapshot: &crate::shards::store::ResidentSnapshot,
+    ) -> Result<String, HandlerError> {
+        let response = self.prepare_partial_with_snapshot(state, target, snapshot)?;
+        serde_json::to_string(&response)
+            .map_err(|error| partial_serialize_error(&error.to_string()))
+    }
+
     /// Prepare a serializable partial-navigation response with projected state.
     ///
     /// Moves compiler-selected values from the caller's owned state without
@@ -558,20 +954,71 @@ impl Protocol {
         request_path: &str,
         inventory_hex: &str,
     ) -> Result<PartialNavigation, HandlerError> {
+        #[cfg(feature = "shards")]
+        if let Some(snap) = self.snapshot_for_route(
+            entry_id,
+            request_path,
+            crate::shards::ShardPlanMode::Buffered,
+        )? {
+            return self.prepare_partial_with_snapshot(
+                state,
+                (entry_id, request_path, inventory_hex),
+                &snap,
+            );
+        }
+        self.prepare_partial_inner(
+            state,
+            entry_id,
+            request_path,
+            inventory_hex,
+            #[cfg(feature = "shards")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn prepare_partial_with_snapshot(
+        &self,
+        state: Value,
+        target: (&str, &str, &str),
+        snapshot: &crate::shards::store::ResidentSnapshot,
+    ) -> Result<PartialNavigation, HandlerError> {
+        let (entry_id, request_path, inventory_hex) = target;
+        self.prepare_partial_inner(state, entry_id, request_path, inventory_hex, Some(snapshot))
+            .map_err(|err| self.upgrade_missing_fragment_error(err))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_partial_inner(
+        &self,
+        state: Value,
+        entry_id: &str,
+        request_path: &str,
+        inventory_hex: &str,
+        #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
+    ) -> Result<PartialNavigation, HandlerError> {
         self.ensure_style_metadata()?;
         let active = self
             .lazy_index()
             .map(|index| {
-                crate::lazy::select(crate::lazy::SelectionInput {
+                let res = crate::lazy::select(crate::lazy::SelectionInput {
                     protocol: self.protocol(),
+                    #[cfg(feature = "shards")]
+                    resident,
                     index,
                     state: webui_state::StateSource::as_state_ref(&state),
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),
-                })
+                });
+                #[cfg(feature = "shards")]
+                let res = res.map_err(|err| self.upgrade_missing_fragment_error(err));
+                res
             })
             .transpose()?;
+        #[cfg(feature = "shards")]
+        let mut index = self.request_index_with_resident(resident);
+        #[cfg(not(feature = "shards"))]
         let mut index = self.request_index();
         index.active_lazy = active.as_ref();
         let (response, state_selection, matched) = render_partial_indexed_with_state(
@@ -725,11 +1172,27 @@ impl Protocol {
         )
     }
 
+    #[cfg_attr(feature = "shards", allow(dead_code))]
     fn request_index(&self) -> RequestProtocolIndex<'_> {
         RequestProtocolIndex {
             style_resource_index: self.style_resource_index(),
             route_index: self.route_index(),
             active_lazy: None,
+            #[cfg(feature = "shards")]
+            resident: None,
+        }
+    }
+
+    #[cfg(feature = "shards")]
+    fn request_index_with_resident<'a>(
+        &'a self,
+        resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    ) -> RequestProtocolIndex<'a> {
+        RequestProtocolIndex {
+            style_resource_index: self.style_resource_index(),
+            route_index: self.route_index(),
+            active_lazy: None,
+            resident,
         }
     }
 }
@@ -1362,6 +1825,8 @@ impl ProtocolIndex {
             },
             route_index: &self.route_index,
             active_lazy: None,
+            #[cfg(feature = "shards")]
+            resident: None,
         }
     }
 }
@@ -1370,11 +1835,50 @@ struct RequestProtocolIndex<'a> {
     style_resource_index: &'a HashMap<String, u32>,
     route_index: &'a CompiledRouteIndex,
     active_lazy: Option<&'a crate::lazy::LazySelection<'a>>,
+    #[cfg(feature = "shards")]
+    resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+}
+
+impl<'a> RequestProtocolIndex<'a> {
+    #[inline]
+    fn resolve_slot<'p>(
+        &self,
+        protocol: &'p CompactProtocol,
+        slot: FragId,
+    ) -> Result<Option<(&'p webui_protocol::CompactBodyBlock, usize)>, HandlerError>
+    where
+        'a: 'p,
+    {
+        #[cfg(feature = "shards")]
+        return crate::resolve_slot_body(protocol, self.resident, slot);
+        #[cfg(not(feature = "shards"))]
+        crate::resolve_slot_body(protocol, slot)
+    }
+
+    #[inline]
+    fn lookup_slot(&self, protocol: &CompactProtocol, id: &str) -> FragId {
+        #[cfg(feature = "shards")]
+        if let Some(res) = self.resident {
+            return res.directory.slot(id).map_or(FragId::NONE, FragId);
+        }
+        protocol.named_root(id).unwrap_or(FragId::NONE)
+    }
+
+    #[inline]
+    fn slot_name<'p>(&self, protocol: &'p CompactProtocol, slot: FragId) -> Option<&'p str>
+    where
+        'a: 'p,
+    {
+        #[cfg(feature = "shards")]
+        return crate::resolve_slot_name(protocol, self.resident, slot);
+        #[cfg(not(feature = "shards"))]
+        crate::resolve_slot_name(protocol, slot)
+    }
 }
 
 // ── Component Inventory ─────────────────────────────────────────────────
 
-enum BoundaryDeclarationIndex {
+pub(crate) enum BoundaryDeclarationIndex {
     Dense(Box<[Option<BoundaryDeclaration>]>),
     Sparse(HashMap<u32, BoundaryDeclaration>),
 }
@@ -1451,7 +1955,7 @@ fn build_boundary_declarations(
     }
 }
 
-fn analyze_boundary_body(
+pub(crate) fn analyze_boundary_body(
     protocol: &CompactProtocol,
     uses_link_strategy: bool,
     direct_body: &[CompactOp],
@@ -1602,6 +2106,33 @@ pub(crate) fn build_component_index(protocol: &CompactProtocol) -> HashMap<Strin
     index
 }
 
+#[cfg(feature = "shards")]
+fn build_component_index_with_ids(
+    global_ids: &[Arc<str>],
+    protocol: &CompactProtocol,
+) -> HashMap<String, u32> {
+    let mut sorted: Vec<&str> = global_ids
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|key| key.contains('-'))
+        .chain(
+            protocol
+                .client_fragments
+                .iter()
+                .map(|cf| protocol.str(cf.id)),
+        )
+        .collect();
+    crate::small_sort::sort(&mut sorted);
+    sorted.dedup();
+    let mut index = HashMap::with_capacity(sorted.len());
+    for (i, name) in sorted.into_iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = i as u32;
+        index.insert(name.to_owned(), idx);
+    }
+    index
+}
+
 #[cfg(any(test, feature = "compiler-ir"))]
 fn has_style_only_inlined_components(protocol: &CompactProtocol) -> bool {
     protocol.components.iter().any(|component| {
@@ -1689,6 +2220,16 @@ fn scan_protocol_styles(
     protocol: &CompactProtocol,
     has_component_asset_preloads: bool,
 ) -> ProtocolStyleScan<'_> {
+    scan_protocol_styles_with_declared(protocol, has_component_asset_preloads, |tag| {
+        protocol.named_root(tag).is_some()
+    })
+}
+
+fn scan_protocol_styles_with_declared(
+    protocol: &CompactProtocol,
+    has_component_asset_preloads: bool,
+    has_declared_fragment: impl Fn(&str) -> bool,
+) -> ProtocolStyleScan<'_> {
     let mut css_strategy_mask = css_strategy_bit(protocol.css_strategy);
     if has_component_asset_preloads {
         css_strategy_mask |= CSS_STRATEGY_BIT_LINK;
@@ -1700,7 +2241,7 @@ fn scan_protocol_styles(
         let tag = protocol.str(component.tag);
         let (resource, strategy) = protocol.component_style_resource(component);
         css_strategy_mask |= css_strategy_bit(strategy);
-        if !has_style_only_inlined && resource.is_some() && protocol.named_root(tag).is_none() {
+        if !has_style_only_inlined && resource.is_some() && !has_declared_fragment(tag) {
             has_style_only_inlined = true;
         }
         if strategy != CssStrategy::Link {
@@ -1960,6 +2501,41 @@ impl ComponentReachabilityIndex {
         }
     }
 
+    #[cfg(feature = "shards")]
+    fn new_from_directory(
+        protocol: &CompactProtocol,
+        dir: &crate::shards::ShardDirectory,
+        component_index: &HashMap<String, u32>,
+    ) -> Self {
+        let mut names: Vec<String> = component_index.keys().cloned().collect();
+        crate::small_sort::sort(&mut names);
+
+        let mut dependencies = Vec::with_capacity(names.len());
+        let mut route_dependent = Vec::with_capacity(names.len());
+        for name in &names {
+            let (direct, has_route) = collect_direct_component_dependencies_from_directory(
+                protocol,
+                dir,
+                name,
+                component_index,
+            );
+            dependencies.push(direct.into_boxed_slice());
+            route_dependent.push(has_route);
+        }
+        propagate_route_dependencies(&dependencies, &mut route_dependent);
+        let (state_keys, hydration_key_ids, hydration_runs) =
+            intern_hydration_projections(protocol, &names);
+
+        Self {
+            names,
+            dependencies,
+            route_dependent,
+            state_keys,
+            hydration_key_ids,
+            hydration_runs,
+        }
+    }
+
     pub(crate) fn name(&self, index: u32) -> Option<&str> {
         self.names.get(index as usize).map(String::as_str)
     }
@@ -2149,6 +2725,65 @@ fn collect_direct_component_dependencies(
                         _ => {}
                     }
                 }
+            }
+        }
+    }
+
+    (dependencies, has_route)
+}
+
+#[cfg(feature = "shards")]
+fn collect_direct_component_dependencies_from_directory(
+    protocol: &CompactProtocol,
+    dir: &crate::shards::ShardDirectory,
+    root: &str,
+    component_index: &HashMap<String, u32>,
+) -> (Vec<u32>, bool) {
+    let mut dependencies = Vec::new();
+    let mut seen_components = HashSet::new();
+    let mut visited_slots = HashSet::new();
+    let mut has_route = false;
+    let mut work: Vec<u32> = Vec::new();
+
+    if let Some(fragment) = protocol.client_fragment(root) {
+        for &dep_id in protocol.client_fragment_deps(fragment) {
+            let dependency = protocol.str(dep_id);
+            if let Some(&index) = component_index.get(dependency) {
+                if seen_components.insert(index) {
+                    dependencies.push(index);
+                }
+            }
+        }
+    }
+    if let Some(root_slot) = dir.slot(root) {
+        work.push(root_slot);
+    }
+
+    while let Some(slot) = work.pop() {
+        if !visited_slots.insert(slot) {
+            continue;
+        }
+        for &[_, kind_u32, operand] in dir.edges(slot).iter().rev() {
+            let kind =
+                webui_protocol::ShardEdgeKind::try_from(i32::try_from(kind_u32).unwrap_or(0))
+                    .unwrap_or(webui_protocol::ShardEdgeKind::Unspecified);
+            match kind {
+                webui_protocol::ShardEdgeKind::Component => {
+                    if let Some(tag) = dir.fragment_ids.get(operand as usize) {
+                        if let Some(&index) = component_index.get(tag.as_ref()) {
+                            if seen_components.insert(index) {
+                                dependencies.push(index);
+                            }
+                        }
+                    }
+                }
+                webui_protocol::ShardEdgeKind::For
+                | webui_protocol::ShardEdgeKind::If
+                | webui_protocol::ShardEdgeKind::Attribute => {
+                    work.push(operand);
+                }
+                webui_protocol::ShardEdgeKind::Route => has_route = true,
+                _ => {}
             }
         }
     }
@@ -2678,6 +3313,7 @@ fn partial_response_not_object() -> HandlerError {
 }
 
 /// Collect request-reachable components in deterministic first-discovery order.
+#[cfg_attr(feature = "shards", allow(dead_code))]
 pub(crate) fn collect_reachable_component_order_for_request(
     protocol: &CompactProtocol,
     entry_id: &str,
@@ -2687,6 +3323,7 @@ pub(crate) fn collect_reachable_component_order_for_request(
     collect_inventoryable_components(protocol, entry_id, Some(request_path), false, route_index)
 }
 
+#[cfg_attr(feature = "shards", allow(dead_code))]
 pub(crate) fn collect_reachable_with_lazy<'protocol>(
     protocol: &'protocol CompactProtocol,
     entry_id: &'protocol str,
@@ -2703,6 +3340,40 @@ pub(crate) fn collect_reachable_with_lazy<'protocol>(
         ComponentWalk {
             request_path: Some(request_path),
             active_lazy: active,
+            #[cfg(feature = "shards")]
+            resident: None,
+        },
+        route_index,
+        vec![QueuedFragment {
+            slot,
+            name: Some(entry_id),
+            inventoryable: false,
+            route_base: RouteBaseArena::ROOT,
+        }],
+        &mut arena,
+    )
+}
+
+#[cfg(feature = "shards")]
+pub(crate) fn collect_reachable_with_lazy_and_resident<'protocol>(
+    protocol: &'protocol CompactProtocol,
+    target: (&'protocol str, &str),
+    route_index: &CompiledRouteIndex,
+    active: Option<&crate::lazy::LazySelection<'protocol>>,
+    resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
+) -> Vec<String> {
+    let (entry_id, request_path) = target;
+    let slot = resident.map_or_else(
+        || protocol.named_root(entry_id).unwrap_or(FragId::NONE),
+        |r| r.directory.slot(entry_id).map_or(FragId::NONE, FragId),
+    );
+    let mut arena = RouteBaseArena::new();
+    collect_inventoryable_components_from_stack(
+        protocol,
+        ComponentWalk {
+            request_path: Some(request_path),
+            active_lazy: active,
+            resident,
         },
         route_index,
         vec![QueuedFragment {
@@ -2867,6 +3538,7 @@ struct ChildWalkCtx<'protocol, 'call> {
     route_index: &'call CompiledRouteIndex,
 }
 
+#[cfg_attr(feature = "shards", allow(dead_code))]
 pub(crate) fn collect_inventoryable_components<'protocol>(
     protocol: &'protocol CompactProtocol,
     entry_id: &'protocol str,
@@ -2887,6 +3559,8 @@ pub(crate) fn collect_inventoryable_components<'protocol>(
         ComponentWalk {
             request_path,
             active_lazy: None,
+            #[cfg(feature = "shards")]
+            resident: None,
         },
         route_index,
         stack,
@@ -2894,6 +3568,14 @@ pub(crate) fn collect_inventoryable_components<'protocol>(
     )
 }
 
+/// Collect the transitive client component surface rooted in this checkpoint's
+/// rendered tags. Conditional and empty-repeat branches are followed
+/// conservatively so a later client-side state change already has its metadata.
+///
+/// Roots arrive as startup-built component indexes so the caller's capture stays
+/// free of any protocol borrow; names are resolved here, on the uncommon
+/// request-aware path that already converts every root to an owned string.
+#[cfg_attr(feature = "shards", allow(dead_code))]
 pub(crate) fn collect_reachable_components_from_roots<'protocol>(
     protocol: &'protocol CompactProtocol,
     roots: &[(u32, Option<Box<str>>)],
@@ -2923,6 +3605,54 @@ pub(crate) fn collect_reachable_components_from_roots<'protocol>(
         ComponentWalk {
             request_path: Some(request_path),
             active_lazy: None,
+            #[cfg(feature = "shards")]
+            resident: None,
+        },
+        route_index,
+        stack,
+        &mut arena,
+    )
+}
+
+#[cfg(feature = "shards")]
+pub(crate) fn collect_reachable_components_from_roots_with_resident<'protocol>(
+    target: (
+        &'protocol CompactProtocol,
+        Option<&'protocol crate::shards::store::ResidentSnapshot>,
+    ),
+    roots: &[(u32, Option<Box<str>>)],
+    reachability: &'protocol ComponentReachabilityIndex,
+    request_path: &str,
+    route_index: &CompiledRouteIndex,
+) -> Vec<String> {
+    let (protocol, resident) = target;
+    let mut arena = RouteBaseArena::new();
+    let mut stack = Vec::with_capacity(roots.len());
+    for (root, route_base) in roots.iter().rev() {
+        let Some(name) = reachability.name(*root) else {
+            continue;
+        };
+        let route_base = match route_base.as_deref() {
+            Some(base) => arena.intern(base),
+            None => RouteBaseArena::ROOT,
+        };
+        let slot = resident.map_or_else(
+            || protocol.named_root(name).unwrap_or(FragId::NONE),
+            |r| r.directory.slot(name).map_or(FragId::NONE, FragId),
+        );
+        stack.push(QueuedFragment {
+            slot,
+            name: Some(name),
+            inventoryable: true,
+            route_base,
+        });
+    }
+    collect_inventoryable_components_from_stack(
+        protocol,
+        ComponentWalk {
+            request_path: Some(request_path),
+            active_lazy: None,
+            resident,
         },
         route_index,
         stack,
@@ -2933,6 +3663,8 @@ pub(crate) fn collect_reachable_components_from_roots<'protocol>(
 struct ComponentWalk<'request, 'protocol> {
     request_path: Option<&'request str>,
     active_lazy: Option<&'request crate::lazy::LazySelection<'protocol>>,
+    #[cfg(feature = "shards")]
+    resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
 }
 
 fn collect_inventoryable_components_from_stack<'protocol>(
@@ -2978,8 +3710,19 @@ fn collect_inventoryable_components_from_stack<'protocol>(
         {
             continue;
         }
+        #[cfg(feature = "shards")]
+        let resolved = crate::resolve_slot_body(protocol, walk.resident, queued.slot)
+            .ok()
+            .flatten();
+        #[cfg(not(feature = "shards"))]
+        let resolved = crate::resolve_slot_body(protocol, queued.slot)
+            .ok()
+            .flatten();
+        let Some((body, local_slot)) = resolved else {
+            continue;
+        };
 
-        let ops = protocol.body.slot_ops(queued.slot.0 as usize);
+        let ops = body.slot_ops(local_slot);
         let matched_route = request_path.and_then(|path| {
             route_renderer::find_best_route_match(
                 protocol,
@@ -2993,15 +3736,19 @@ fn collect_inventoryable_components_from_stack<'protocol>(
         for (frag_idx, &op) in ops.iter().enumerate().rev() {
             match op {
                 CompactOp::Component { target, .. } => {
+                    #[cfg(feature = "shards")]
+                    let name = crate::resolve_slot_name(protocol, walk.resident, target);
+                    #[cfg(not(feature = "shards"))]
+                    let name = crate::resolve_slot_name(protocol, target);
                     stack.push(QueuedFragment {
                         slot: target,
-                        name: protocol.slot_name(target),
+                        name,
                         inventoryable: true,
                         route_base: queued.route_base,
                     });
                 }
                 CompactOp::ForLoop(fl_idx) => {
-                    let fl = protocol.body.for_loops[fl_idx as usize];
+                    let fl = body.for_loops[fl_idx as usize];
                     stack.push(QueuedFragment {
                         slot: fl.target,
                         name: None,
@@ -3012,14 +3759,20 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                 CompactOp::IfCond { target, lazy, .. }
                     if !lazy
                         || walk.active_lazy.is_some_and(|active| {
-                            protocol
-                                .slot_name(target)
-                                .is_some_and(|n| active.contains(n))
+                            #[cfg(feature = "shards")]
+                            let n = crate::resolve_slot_name(protocol, walk.resident, target);
+                            #[cfg(not(feature = "shards"))]
+                            let n = crate::resolve_slot_name(protocol, target);
+                            n.is_some_and(|n| active.contains(n))
                         }) =>
                 {
+                    #[cfg(feature = "shards")]
+                    let name = crate::resolve_slot_name(protocol, walk.resident, target);
+                    #[cfg(not(feature = "shards"))]
+                    let name = crate::resolve_slot_name(protocol, target);
                     stack.push(QueuedFragment {
                         slot: target,
-                        name: protocol.slot_name(target),
+                        name,
                         inventoryable: false,
                         route_base: queued.route_base,
                     });
@@ -3035,7 +3788,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                     });
                 }
                 CompactOp::AttributeExt(idx) => {
-                    let ext = protocol.body.attr_ext[idx as usize];
+                    let ext = body.attr_ext[idx as usize];
                     if !ext.template.is_none() {
                         stack.push(QueuedFragment {
                             slot: ext.template,
@@ -3443,12 +4196,12 @@ fn route_chain_entry_from_compact(
     }
 }
 
-fn collect_inventory_and_chain<'protocol>(
-    protocol: &'protocol CompactProtocol,
-    entry_id: &'protocol str,
+fn collect_inventory_and_chain<'a>(
+    protocol: &'a CompactProtocol,
+    entry_id: &'a str,
     request_path: &str,
-    index: &mut RequestProtocolIndex<'_>,
-) -> (Vec<String>, Vec<RouteChainEntry>) {
+    index: &mut RequestProtocolIndex<'a>,
+) -> Result<(Vec<String>, Vec<RouteChainEntry>), HandlerError> {
     let mut visited_fragments = HashSet::new();
     let mut seen_components = HashSet::new();
     let has_client_fragments = !protocol.client_fragments.is_empty();
@@ -3457,14 +4210,16 @@ fn collect_inventory_and_chain<'protocol>(
     let mut arena = RouteBaseArena::new();
     let mut visited_client_frags: HashSet<&str> = HashSet::new();
     let mut stack = vec![QueuedFragment {
-        slot: protocol.named_root(entry_id).unwrap_or(FragId::NONE),
+        slot: index.lookup_slot(protocol, entry_id),
         name: Some(entry_id),
         inventoryable: false,
         route_base: RouteBaseArena::ROOT,
     }];
 
     while let Some(queued) = stack.pop() {
-        let name = queued.name.or_else(|| protocol.slot_name(queued.slot));
+        let name = queued
+            .name
+            .or_else(|| index.slot_name(protocol, queued.slot));
         if let Some(id) = name.filter(|s| !s.is_empty()) {
             if (queued.inventoryable
                 || (has_client_fragments && protocol.client_fragment(id).is_some()))
@@ -3477,7 +4232,7 @@ fn collect_inventory_and_chain<'protocol>(
                     for &dep_id in protocol.client_fragment_deps(fragment) {
                         let dep = protocol.str(dep_id);
                         stack.push(QueuedFragment {
-                            slot: protocol.named_root(dep).unwrap_or(FragId::NONE),
+                            slot: index.lookup_slot(protocol, dep),
                             name: Some(dep),
                             inventoryable: true,
                             route_base: queued.route_base,
@@ -3490,8 +4245,11 @@ fn collect_inventory_and_chain<'protocol>(
         if queued.slot.is_none() || !mark_fragment_visited(&mut visited_fragments, &queued, true) {
             continue;
         }
+        let Some((body, local_slot)) = index.resolve_slot(protocol, queued.slot)? else {
+            continue;
+        };
 
-        let ops = protocol.body.slot_ops(queued.slot.0 as usize);
+        let ops = body.slot_ops(local_slot);
         let matched_route = route_renderer::find_best_route_match(
             protocol,
             ops,
@@ -3505,13 +4263,13 @@ fn collect_inventory_and_chain<'protocol>(
                 CompactOp::Component { target, .. } => {
                     stack.push(QueuedFragment {
                         slot: target,
-                        name: protocol.slot_name(target),
+                        name: index.slot_name(protocol, target),
                         inventoryable: true,
                         route_base: queued.route_base,
                     });
                 }
                 CompactOp::ForLoop(fl_idx) => {
-                    let fl = protocol.body.for_loops[fl_idx as usize];
+                    let fl = body.for_loops[fl_idx as usize];
                     stack.push(QueuedFragment {
                         slot: fl.target,
                         name: None,
@@ -3522,14 +4280,14 @@ fn collect_inventory_and_chain<'protocol>(
                 CompactOp::IfCond { target, lazy, .. }
                     if !lazy
                         || index.active_lazy.is_some_and(|active| {
-                            protocol
-                                .slot_name(target)
+                            index
+                                .slot_name(protocol, target)
                                 .is_some_and(|n| active.contains(n))
                         }) =>
                 {
                     stack.push(QueuedFragment {
                         slot: target,
-                        name: protocol.slot_name(target),
+                        name: index.slot_name(protocol, target),
                         inventoryable: false,
                         route_base: queued.route_base,
                     });
@@ -3545,7 +4303,7 @@ fn collect_inventory_and_chain<'protocol>(
                     });
                 }
                 CompactOp::AttributeExt(idx) => {
-                    let ext = protocol.body.attr_ext[idx as usize];
+                    let ext = body.attr_ext[idx as usize];
                     if !ext.template.is_none() {
                         stack.push(QueuedFragment {
                             slot: ext.template,
@@ -3565,7 +4323,7 @@ fn collect_inventory_and_chain<'protocol>(
                     if is_selected && !route_frag.content_frag.is_none() {
                         stack.push(QueuedFragment {
                             slot: route_frag.content_frag,
-                            name: protocol.slot_name(route_frag.content_frag),
+                            name: index.slot_name(protocol, route_frag.content_frag),
                             inventoryable: false,
                             route_base: queued.route_base,
                         });
@@ -3622,7 +4380,7 @@ fn collect_inventory_and_chain<'protocol>(
         }
     }
 
-    (component_ids, chain)
+    Ok((component_ids, chain))
 }
 
 struct ChainWalkSinks<'walk, 'protocol> {
@@ -3756,12 +4514,12 @@ fn render_partial(
 }
 
 #[cfg(test)]
-fn render_partial_indexed(
-    protocol: &CompactProtocol,
-    entry_id: &str,
+fn render_partial_indexed<'a>(
+    protocol: &'a CompactProtocol,
+    entry_id: &'a str,
     request_path: &str,
     inventory_hex: &str,
-    index: &mut RequestProtocolIndex<'_>,
+    index: &mut RequestProtocolIndex<'a>,
 ) -> Result<Value, HandlerError> {
     render_partial_indexed_with_state(protocol, entry_id, request_path, inventory_hex, index)
         .map(|(response, _, _)| response)
@@ -3774,13 +4532,13 @@ struct NavigationState<'a> {
 
 fn render_partial_indexed_with_state<'a>(
     protocol: &'a CompactProtocol,
-    entry_id: &str,
+    entry_id: &'a str,
     request_path: &str,
     inventory_hex: &str,
-    index: &mut RequestProtocolIndex<'_>,
+    index: &mut RequestProtocolIndex<'a>,
 ) -> Result<(Value, NavigationState<'a>, bool), HandlerError> {
     let (component_ids, mut chain) =
-        collect_inventory_and_chain(protocol, entry_id, request_path, index);
+        collect_inventory_and_chain(protocol, entry_id, request_path, index)?;
     let matched = route_chain_matches(&chain, request_path);
     let tags = component_ids.iter().map(String::as_str);
     let whole = crate::collect_navigation_state(protocol, tags.clone());
@@ -4263,9 +5021,47 @@ pub(crate) fn collect_route_chain_plan(
     request_path: &str,
     route_index: &CompiledRouteIndex,
 ) -> RouteChainPlan {
+    #[cfg(feature = "shards")]
+    return collect_route_chain_plan_with_resident(
+        protocol,
+        entry_id,
+        request_path,
+        route_index,
+        None,
+    );
+    #[cfg(not(feature = "shards"))]
+    collect_route_chain_plan_inner(protocol, entry_id, request_path, route_index)
+}
+
+#[cfg(feature = "shards")]
+pub(crate) fn collect_route_chain_plan_with_resident(
+    protocol: &CompactProtocol,
+    entry_id: &str,
+    request_path: &str,
+    route_index: &CompiledRouteIndex,
+    resident: Option<&crate::shards::store::ResidentSnapshot>,
+) -> RouteChainPlan {
+    collect_route_chain_plan_inner(protocol, entry_id, request_path, route_index, resident)
+}
+
+fn collect_route_chain_plan_inner(
+    protocol: &CompactProtocol,
+    entry_id: &str,
+    request_path: &str,
+    route_index: &CompiledRouteIndex,
+    #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
+) -> RouteChainPlan {
     let mut chain = Vec::new();
     let mut document_style_targets = Vec::new();
-    let Some(entry_slot) = protocol.named_root(entry_id) else {
+    #[cfg(feature = "shards")]
+    let entry_slot = if let Some(res) = resident {
+        res.directory.slot(entry_id).map(FragId)
+    } else {
+        protocol.named_root(entry_id)
+    };
+    #[cfg(not(feature = "shards"))]
+    let entry_slot = protocol.named_root(entry_id);
+    let Some(entry_slot) = entry_slot else {
         return RouteChainPlan {
             entries: chain,
             document_style_targets,
@@ -4285,7 +5081,19 @@ pub(crate) fn collect_route_chain_plan(
             continue;
         }
 
-        let ops = protocol.body.slot_ops(queued.slot.0 as usize);
+        #[cfg(feature = "shards")]
+        let resolved = crate::resolve_slot_body(protocol, resident, queued.slot)
+            .ok()
+            .flatten();
+        #[cfg(not(feature = "shards"))]
+        let resolved = crate::resolve_slot_body(protocol, queued.slot)
+            .ok()
+            .flatten();
+        let Some((body, local_slot)) = resolved else {
+            continue;
+        };
+        let ops = body.slot_ops(local_slot);
+
         let matched_route = route_renderer::find_best_route_match(
             protocol,
             ops,
@@ -4307,7 +5115,7 @@ pub(crate) fn collect_route_chain_plan(
                     });
                 }
                 CompactOp::ForLoop(fl_idx) => {
-                    let fl = protocol.body.for_loops[fl_idx as usize];
+                    let fl = body.for_loops[fl_idx as usize];
                     stack.push(RouteChainWork {
                         slot: fl.target,
                         route_base: queued.route_base.clone(),

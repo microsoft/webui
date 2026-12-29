@@ -29,6 +29,12 @@
         "types": "./dist/resources-entry.d.ts",
         "default": "./dist/resources-entry.js"
       }
+    },
+    "./sw-shards.js": {
+      "import": {
+        "types": "./dist/sw-shards.d.ts",
+        "default": "./dist/sw-shards.js"
+      }
     }
   },
   "files": [

@@ -260,6 +260,32 @@ returned handle is thread-safe and can be shared across requests. Destroy it
 after every render using it has completed. Passing `NULL` to
 `webui_protocol_destroy` is a safe no-op. Stale v1 artifacts fail fast with a rebuild message.
 
+### Sharded protocol lifecycle (`webui_protocol_create_from_shell`)
+
+```c
+webui_protocol_t *webui_protocol_create_from_shell(const uint8_t *shell_data,
+                                                   uintptr_t shell_len);
+int32_t webui_protocol_load_shard(const webui_protocol_t *protocol_ptr,
+                                  uint32_t shard_id,
+                                  const uint8_t *shard_data,
+                                  uintptr_t shard_len);
+int32_t webui_protocol_evict_shard(const webui_protocol_t *protocol_ptr,
+                                   uint32_t shard_id);
+char *webui_protocol_missing_shards_for_route(const webui_protocol_t *protocol_ptr,
+                                              const char *entry_id,
+                                              const char *request_path,
+                                              int32_t streaming);
+```
+
+Load a route-split `shell.<hash>.bin` envelope and dynamically load or evict
+route shards. `webui_protocol_load_shard` returns `0` on success or `-1` on
+error (inspect `webui_last_error`). `webui_protocol_evict_shard` returns `1`
+if evicted, `0` if not loaded, or `-1` on error.
+`webui_protocol_missing_shards_for_route` returns a JSON array of missing shard
+descriptors (`streaming != 0` for streaming preflight, `0` for buffered); free
+the returned string with `webui_free`. Destroy the protocol handle with
+`webui_protocol_destroy`.
+
 ### webui_handler_render
 
 ```c

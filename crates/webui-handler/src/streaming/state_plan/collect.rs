@@ -12,7 +12,7 @@ use webui_protocol::compact::cond_bytecode::{
 };
 use webui_protocol::compact::{
     CompactRoute, ATTR_FLAG_RAW_VALUE, ATTR_KIND_COND, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE,
-    ATTR_KIND_VALUE, SLOT_FLAG_HAS_ROUTES, SLOT_FLAG_MISSING,
+    ATTR_KIND_VALUE, SLOT_FLAG_HAS_ROUTES,
 };
 use webui_protocol::{
     CompactOp, CompactProtocol, CondId, FragId, InitialStateStrategy, PredicateOperand,
@@ -116,9 +116,13 @@ enum WalkItem<'a> {
     ClientOnlyFragment(FragId),
 }
 
-pub(super) struct RouteWalkContext<'req> {
+pub(super) struct RouteWalkContext<'a, 'req> {
     pub(super) route_index: &'req CompiledRouteIndex,
     pub(super) reachability: Option<(&'req Protocol, &'req [u8])>,
+    #[cfg(feature = "shards")]
+    pub(super) resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    #[cfg(not(feature = "shards"))]
+    pub(super) _marker: std::marker::PhantomData<&'a ()>,
 }
 
 const MAX_SCOPE_REFINEMENTS: u8 = 8;
@@ -132,7 +136,7 @@ struct KeyCollector<'a, 'req> {
     protocol: &'a CompactProtocol,
     entry_missing: Option<&'a str>,
     request_segments: Option<PathSegmentsBuf<'req>>,
-    routes: RouteWalkContext<'req>,
+    routes: RouteWalkContext<'a, 'req>,
     limit: usize,
     keys: HashSet<String>,
     pending: Vec<WalkItem<'a>>,
@@ -150,7 +154,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         protocol: &'a CompactProtocol,
         entry_id: &'a str,
         request_path: Option<&'req str>,
-        routes: RouteWalkContext<'req>,
+        routes: RouteWalkContext<'a, 'req>,
         limit: usize,
     ) -> Self {
         let requires_full_state =
@@ -159,7 +163,15 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         if !requires_full_state {
             keys.insert(STATE_INJECT_KEY.to_string());
         }
-        let (pending, entry_missing) = match protocol.named_root(entry_id) {
+        #[cfg(feature = "shards")]
+        let entry_slot = if let Some(res) = routes.resident {
+            res.directory.slot(entry_id).map(FragId)
+        } else {
+            protocol.named_root(entry_id)
+        };
+        #[cfg(not(feature = "shards"))]
+        let entry_slot = protocol.named_root(entry_id);
+        let (pending, entry_missing) = match entry_slot {
             Some(slot) => (
                 vec![WalkItem::ServerFragment {
                     slot,
@@ -223,11 +235,16 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         self.note_key_budget();
     }
 
-    fn collect_condition_keys(&mut self, cond: CondId, scope: &LoopScope<'a>) {
+    fn collect_condition_keys(
+        &mut self,
+        body: &'a webui_protocol::CompactBodyBlock,
+        cond: CondId,
+        scope: &LoopScope<'a>,
+    ) {
         if self.requires_full_state || self.key_limit_exceeded || cond.is_none() {
             return;
         }
-        let Some(tape) = self.protocol.body.cond_slice(cond) else {
+        let Some(tape) = body.cond_slice(cond) else {
             return;
         };
         let mut pc = 0usize;
@@ -242,7 +259,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 }
                 COND_OP_IDENT => {
                     let id = StrId(read_cond_varint_u32(tape, &mut pc));
-                    let path = self.protocol.str(id);
+                    let path = body.str(id);
                     if !matches!(path, "true" | "false") {
                         self.insert_path_key(path, scope);
                     }
@@ -250,9 +267,9 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 COND_OP_PRED_GT..=COND_OP_PRED_LE => {
                     let left = StrId(read_cond_varint_u32(tape, &mut pc));
                     let right = StrId(read_cond_varint_u32(tape, &mut pc));
-                    self.insert_path_key(self.protocol.str(left), scope);
+                    self.insert_path_key(body.str(left), scope);
                     if let PredicateOperand::Path(path) =
-                        PredicateOperand::classify(self.protocol.str(right))
+                        PredicateOperand::classify(body.str(right))
                     {
                         self.insert_path_key(path, scope);
                     }
@@ -322,22 +339,24 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 next_scope
             }
         };
-        if let Some(name) = self.protocol.slot_name(slot) {
+        #[cfg(feature = "shards")]
+        let slot_name = crate::resolve_slot_name(self.protocol, self.routes.resident, slot);
+        #[cfg(not(feature = "shards"))]
+        let slot_name = crate::resolve_slot_name(self.protocol, slot);
+        if let Some(name) = slot_name {
             self.visited_hydration_roots.insert(name);
         }
-        if slot.is_none()
-            || (slot.0 as usize) >= self.protocol.body.slot_count()
-            || (self.protocol.body.slot_flags(slot.0 as usize) & SLOT_FLAG_MISSING) != 0
-        {
+        #[cfg(feature = "shards")]
+        let resolved = crate::resolve_slot_body(self.protocol, self.routes.resident, slot)?;
+        #[cfg(not(feature = "shards"))]
+        let resolved = crate::resolve_slot_body(self.protocol, slot)?;
+        let Some((body, local_slot)) = resolved else {
             return Err(HandlerError::MissingFragment(
-                self.protocol
-                    .slot_name(slot)
-                    .map_or_else(|| format!("slot:{}", slot.0), str::to_owned),
+                slot_name.map_or_else(|| format!("slot:{}", slot.0), str::to_owned),
             ));
-        }
-        let ops = self.protocol.body.slot_ops(slot.0 as usize);
-        let has_route =
-            (self.protocol.body.slot_flags(slot.0 as usize) & SLOT_FLAG_HAS_ROUTES) != 0;
+        };
+        let ops = body.slot_ops(local_slot);
+        let has_route = (body.slot_flags(local_slot) & SLOT_FLAG_HAS_ROUTES) != 0;
         let best_route = if has_route {
             self.request_segments.as_ref().and_then(|segments| {
                 route_renderer::find_best_route_shape_with_segments(
@@ -357,7 +376,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 .filter(|(best_idx, _)| *best_idx == frag_idx)
                 .map(|(_, shape)| shape);
             self.visit_op(
-                op,
+                (body, op),
                 (base_segments, route_depth),
                 &effective_scope,
                 selected_route,
@@ -368,15 +387,16 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
 
     fn visit_op(
         &mut self,
-        op: CompactOp,
+        source: (&'a webui_protocol::CompactBodyBlock, CompactOp),
         pos: (usize, usize),
         scope: &LoopScope<'a>,
         selected_route: Option<route_matcher::RouteMatchShape>,
     ) {
+        let (body, op) = source;
         let (base_segments, route_depth) = pos;
         match op {
             CompactOp::Signal { value, flags } => {
-                let s = self.protocol.str(value);
+                let s = body.str(value);
                 if structural_signal_value(s, flags).is_none() {
                     self.insert_path_key(s, scope);
                 }
@@ -388,26 +408,30 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                     route_depth,
                     loop_scope: LoopScope::empty(),
                 });
-                if let Some(tag) = self.protocol.slot_name(target) {
+                #[cfg(feature = "shards")]
+                let tag = crate::resolve_slot_name(self.protocol, self.routes.resident, target);
+                #[cfg(not(feature = "shards"))]
+                let tag = crate::resolve_slot_name(self.protocol, target);
+                if let Some(tag) = tag {
                     self.collect_component_hydration_keys(tag);
                 }
             }
             CompactOp::ForLoop(idx) => {
-                let fl = self.protocol.body.for_loops[idx as usize];
-                self.insert_path_key(self.protocol.str(fl.collection), scope);
-                let child_scope = scope.with_item(self.protocol.str(fl.item));
+                let fl = body.for_loops[idx as usize];
+                self.insert_path_key(body.str(fl.collection), scope);
+                let child_scope = scope.with_item(body.str(fl.item));
                 if fl.virtual_config != u32::MAX {
-                    let vcfg = &self.protocol.body.virtual_configs[fl.virtual_config as usize];
+                    let vcfg = &body.virtual_configs[fl.virtual_config as usize];
                     if !vcfg.count_path.is_empty() {
-                        self.insert_path_key(self.protocol.str(vcfg.count_path), scope);
+                        self.insert_path_key(body.str(vcfg.count_path), scope);
                     }
                     if !vcfg.start_path.is_empty() {
-                        self.insert_path_key(self.protocol.str(vcfg.start_path), scope);
+                        self.insert_path_key(body.str(vcfg.start_path), scope);
                     }
                     if !vcfg.columns_path.is_empty() {
-                        self.insert_path_key(self.protocol.str(vcfg.columns_path), scope);
+                        self.insert_path_key(body.str(vcfg.columns_path), scope);
                     }
-                    self.collect_condition_keys(vcfg.sticky_condition, &child_scope);
+                    self.collect_condition_keys(body, vcfg.sticky_condition, &child_scope);
                 }
                 self.pending.push(WalkItem::ServerFragment {
                     slot: fl.target,
@@ -416,8 +440,35 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                     loop_scope: child_scope,
                 });
             }
-            CompactOp::IfCond { cond, target, .. } => {
-                self.collect_condition_keys(cond, scope);
+            CompactOp::IfCond { cond, target, lazy } => {
+                self.collect_condition_keys(body, cond, scope);
+                #[cfg(feature = "shards")]
+                if lazy {
+                    if let Some(res) = self.routes.resident {
+                        if res.resolve_slot(self.protocol, target).is_err() {
+                            if let Some(target_name) = res.slot_name(target) {
+                                if let Some(cf) = self.protocol.client_fragment(target_name) {
+                                    match cf.state_mode {
+                                        Some(StateProjectionMode::All) => {
+                                            self.requires_full_state = true;
+                                        }
+                                        Some(StateProjectionMode::Keys) => {
+                                            for &k in self.protocol.client_fragment_state_keys(cf) {
+                                                self.insert_path_key(
+                                                    self.protocol.str(k),
+                                                    &LoopScope::empty(),
+                                                );
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+                let _ = lazy;
                 self.pending.push(WalkItem::ServerFragment {
                     slot: target,
                     base_segments,
@@ -427,9 +478,9 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             }
             CompactOp::Attribute { operand, flags, .. } => match flags & ATTR_KIND_MASK {
                 ATTR_KIND_VALUE if (flags & ATTR_FLAG_RAW_VALUE) == 0 => {
-                    self.insert_path_key(self.protocol.str(StrId(operand)), scope);
+                    self.insert_path_key(body.str(StrId(operand)), scope);
                 }
-                ATTR_KIND_COND => self.collect_condition_keys(CondId(operand), scope),
+                ATTR_KIND_COND => self.collect_condition_keys(body, CondId(operand), scope),
                 ATTR_KIND_TEMPLATE => {
                     self.pending.push(WalkItem::ServerFragment {
                         slot: FragId(operand),
@@ -441,11 +492,11 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 _ => {}
             },
             CompactOp::AttributeExt(idx) => {
-                let ext = self.protocol.body.attr_ext[idx as usize];
+                let ext = body.attr_ext[idx as usize];
                 if (ext.flags & ATTR_FLAG_RAW_VALUE) == 0 && !ext.value.is_empty() {
-                    self.insert_path_key(self.protocol.str(ext.value), scope);
+                    self.insert_path_key(body.str(ext.value), scope);
                 }
-                self.collect_condition_keys(ext.cond, scope);
+                self.collect_condition_keys(body, ext.cond, scope);
                 if !ext.template.is_none() {
                     self.pending.push(WalkItem::ServerFragment {
                         slot: ext.template,
@@ -628,6 +679,13 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         if !self.visited_client_components.insert(id) {
             return Ok(());
         }
+        #[cfg(feature = "shards")]
+        let slot = if let Some(res) = self.routes.resident {
+            res.directory.slot(id).map(FragId)
+        } else {
+            self.protocol.named_root(id)
+        };
+        #[cfg(not(feature = "shards"))]
         let slot = self.protocol.named_root(id);
         let cf = self.protocol.client_fragment(id);
         if slot.is_none() && self.protocol.component_by_tag(id).is_none() && cf.is_none() {
@@ -650,15 +708,29 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         if !self.visited_client_fragments.insert(slot) {
             return;
         }
-        for &op in self.protocol.body.slot_ops(slot.0 as usize) {
+        #[cfg(feature = "shards")]
+        let resolved = crate::resolve_slot_body(self.protocol, self.routes.resident, slot)
+            .ok()
+            .flatten();
+        #[cfg(not(feature = "shards"))]
+        let resolved = crate::resolve_slot_body(self.protocol, slot).ok().flatten();
+        let Some((body, local_slot)) = resolved else {
+            return;
+        };
+        for &op in body.slot_ops(local_slot) {
             match op {
                 CompactOp::Component { target, .. } => {
-                    if let Some(name) = self.protocol.slot_name(target) {
+                    #[cfg(feature = "shards")]
+                    let name =
+                        crate::resolve_slot_name(self.protocol, self.routes.resident, target);
+                    #[cfg(not(feature = "shards"))]
+                    let name = crate::resolve_slot_name(self.protocol, target);
+                    if let Some(name) = name {
                         self.pending.push(WalkItem::ClientOnlyComponent(name));
                     }
                 }
                 CompactOp::ForLoop(idx) => {
-                    let fl = self.protocol.body.for_loops[idx as usize];
+                    let fl = body.for_loops[idx as usize];
                     self.pending.push(WalkItem::ClientOnlyFragment(fl.target));
                 }
                 CompactOp::IfCond { target, .. } => {
@@ -671,7 +743,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                         .push(WalkItem::ClientOnlyFragment(FragId(operand)));
                 }
                 CompactOp::AttributeExt(idx) => {
-                    let ext = self.protocol.body.attr_ext[idx as usize];
+                    let ext = body.attr_ext[idx as usize];
                     if !ext.template.is_none() {
                         self.pending
                             .push(WalkItem::ClientOnlyFragment(ext.template));
@@ -803,16 +875,20 @@ pub(super) fn collect_state_keys_for_request(
         RouteWalkContext {
             route_index,
             reachability: None,
+            #[cfg(feature = "shards")]
+            resident: None,
+            #[cfg(not(feature = "shards"))]
+            _marker: std::marker::PhantomData,
         },
         limit,
     )
 }
 
-pub(super) fn collect_state_keys_with_context(
-    protocol: &CompactProtocol,
-    entry_id: &str,
+pub(super) fn collect_state_keys_with_context<'a>(
+    protocol: &'a CompactProtocol,
+    entry_id: &'a str,
     request_path: Option<&str>,
-    routes: RouteWalkContext<'_>,
+    routes: RouteWalkContext<'a, '_>,
     limit: usize,
 ) -> Result<ContinuationStatePlan> {
     KeyCollector::new(protocol, entry_id, request_path, routes, limit).finish()

@@ -85,6 +85,26 @@ pub(crate) fn check_header<'a>(bytes: &'a [u8], expected_magic: &[u8; 8]) -> Res
 }
 
 fn decode_protocol_sections(input: &mut &[u8]) -> std::result::Result<CompactProtocol, WupError> {
+    let mut proto =
+        decode_protocol_sections_inner(input, false, |_, _| Err(WupError::UnknownSection))?;
+    let slot_count = proto.body.slot_count();
+    validate_cross_section_refs_with_bound(&mut proto, slot_count, false)?;
+    Ok(proto)
+}
+
+/// Shared `WUP2` section loop for both monolithic `WUPR002` and route-split `WUSHL02`.
+///
+/// When `is_shell` is true, `FragId` upper-bound validation is deferred until the
+/// caller finishes reading `SEC_SHELL_META` and invokes
+/// [`validate_cross_section_refs_with_bound`] with the full global directory size.
+pub(crate) fn decode_protocol_sections_inner<F>(
+    input: &mut &[u8],
+    is_shell: bool,
+    mut on_extra_section: F,
+) -> std::result::Result<CompactProtocol, WupError>
+where
+    F: FnMut(u8, &mut &[u8]) -> std::result::Result<(), WupError>,
+{
     let mut proto = CompactProtocol::default();
     let mut saw_header = false;
     let mut saw_body = false;
@@ -97,6 +117,11 @@ fn decode_protocol_sections(input: &mut &[u8]) -> std::result::Result<CompactPro
         }
         prev_sec = sec_id;
         let mut payload = read_len_bytes(input)?;
+        let frag_bound = if is_shell {
+            usize::MAX
+        } else {
+            proto.body.slot_count()
+        };
         match sec_id {
             SEC_HEADER => {
                 decode_header_sec(&mut payload, &mut proto)?;
@@ -110,11 +135,8 @@ fn decode_protocol_sections(input: &mut &[u8]) -> std::result::Result<CompactPro
                 if !saw_body {
                     return Err(WupError::InvalidSectionOrder);
                 }
-                proto.named_roots = decode_named_roots_sec(
-                    &mut payload,
-                    &proto.body.strings,
-                    proto.body.slot_count(),
-                )?;
+                proto.named_roots =
+                    decode_named_roots_sec(&mut payload, &proto.body.strings, frag_bound)?;
             }
             SEC_COMPONENTS => {
                 if !saw_body {
@@ -128,17 +150,14 @@ fn decode_protocol_sections(input: &mut &[u8]) -> std::result::Result<CompactPro
                     return Err(WupError::InvalidSectionOrder);
                 }
                 (proto.routes, proto.route_children, proto.route_tags) =
-                    decode_routes_sec(&mut payload, &proto.body.strings, proto.body.slot_count())?;
+                    decode_routes_sec(&mut payload, &proto.body.strings, frag_bound)?;
             }
             SEC_BOUNDARIES => {
                 if !saw_body {
                     return Err(WupError::InvalidSectionOrder);
                 }
-                proto.boundaries = decode_boundaries_sec(
-                    &mut payload,
-                    &proto.body.strings,
-                    proto.body.slot_count(),
-                )?;
+                proto.boundaries =
+                    decode_boundaries_sec(&mut payload, &proto.body.strings, frag_bound)?;
             }
             SEC_TOKENS => {
                 proto.tokens = decode_str_list_sec(&mut payload, &proto.body.strings)?;
@@ -175,7 +194,7 @@ fn decode_protocol_sections(input: &mut &[u8]) -> std::result::Result<CompactPro
                 (proto.asset_style_preloads, proto.asset_style_hrefs) =
                     decode_asset_preloads_sec(&mut payload, &proto.body.strings)?;
             }
-            _ => return Err(WupError::UnknownSection),
+            other => on_extra_section(other, &mut payload)?,
         }
         if !payload.is_empty() {
             return Err(WupError::TrailingBytes);
@@ -191,7 +210,6 @@ fn decode_protocol_sections(input: &mut &[u8]) -> std::result::Result<CompactPro
     if !proto.asset_base.is_empty() && validate_asset_base(&proto.asset_base).is_err() {
         return Err(WupError::InvalidStructure);
     }
-    validate_cross_section_refs(&mut proto)?;
     Ok(proto)
 }
 
@@ -609,19 +627,38 @@ fn decode_attr_op(
 /// Validate all cross-section indices (`FragId`, `CompId`, `Route`, `Boundary`,
 /// balanced boundary tapes + precomputed `end_offset`, `style_chunks`, and
 /// `hydration_reads`) in one non-recursive O(N) pass.
-fn validate_cross_section_refs(proto: &mut CompactProtocol) -> std::result::Result<(), WupError> {
-    let slot_count = proto.body.slot_count();
+pub(crate) fn validate_cross_section_refs_with_bound(
+    proto: &mut CompactProtocol,
+    global_slot_count: usize,
+    is_shell: bool,
+) -> std::result::Result<(), WupError> {
+    let local_slot_count = proto.body.slot_count();
     let comp_count = proto.components.len();
     let route_count = proto.routes.len();
     let boundary_count = proto.boundaries.len();
 
     for fl in &proto.body.for_loops {
-        if (fl.target.0 as usize) >= slot_count {
+        if (fl.target.0 as usize) >= global_slot_count {
             return Err(WupError::OutOfBoundsId);
         }
     }
     for ext in &proto.body.attr_ext {
-        if !ext.template.is_none() && (ext.template.0 as usize) >= slot_count {
+        if !ext.template.is_none() && (ext.template.0 as usize) >= global_slot_count {
+            return Err(WupError::OutOfBoundsId);
+        }
+    }
+
+    for r in &proto.routes {
+        if (!r.target_frag.is_none() && (r.target_frag.0 as usize) >= global_slot_count)
+            || (!r.content_frag.is_none() && (r.content_frag.0 as usize) >= global_slot_count)
+        {
+            return Err(WupError::OutOfBoundsId);
+        }
+    }
+    for b in &proto.boundaries {
+        if (b.owner_frag.0 as usize) >= global_slot_count
+            || (!b.fallback_frag.is_none() && (b.fallback_frag.0 as usize) >= global_slot_count)
+        {
             return Err(WupError::OutOfBoundsId);
         }
     }
@@ -631,21 +668,25 @@ fn validate_cross_section_refs(proto: &mut CompactProtocol) -> std::result::Resu
             return Err(WupError::OutOfBoundsId);
         }
     }
-    // Synchronize `SLOT_FLAG_NAMED` strictly from validated `named_roots`.
-    for flag in &mut proto.body.slot_flags {
-        *flag &= !super::SLOT_FLAG_NAMED;
+    if !is_shell {
+        // Synchronize `SLOT_FLAG_NAMED` strictly from validated `named_roots`.
+        for flag in &mut proto.body.slot_flags {
+            *flag &= !super::SLOT_FLAG_NAMED;
+        }
     }
     for &(_, fid) in &proto.named_roots {
-        if (fid.0 as usize) >= slot_count {
+        if (fid.0 as usize) >= global_slot_count {
             return Err(WupError::OutOfBoundsId);
         }
-        proto.body.slot_flags[fid.0 as usize] |= super::SLOT_FLAG_NAMED;
+        if !is_shell {
+            proto.body.slot_flags[fid.0 as usize] |= super::SLOT_FLAG_NAMED;
+        }
     }
 
     let mut seen_decl_ids: Option<HashSet<u32>> = None;
     let mut seen_owner_names: Option<HashSet<(u32, u32)>> = None;
 
-    for slot in 0..slot_count {
+    for slot in 0..local_slot_count {
         let start = proto.body.slot_offsets[slot] as usize;
         let end = proto.body.slot_offsets[slot + 1] as usize;
         let mut open: Option<(u32, usize)> = None;
@@ -653,7 +694,7 @@ fn validate_cross_section_refs(proto: &mut CompactProtocol) -> std::result::Resu
         for op_idx in start..end {
             match proto.body.ops[op_idx] {
                 CompactOp::Component { target, comp, .. } => {
-                    if (target.0 as usize) >= slot_count {
+                    if (target.0 as usize) >= global_slot_count {
                         return Err(WupError::OutOfBoundsId);
                     }
                     if !comp.is_none() && (comp.0 as usize) >= comp_count {
@@ -661,14 +702,14 @@ fn validate_cross_section_refs(proto: &mut CompactProtocol) -> std::result::Resu
                     }
                 }
                 CompactOp::IfCond { target, .. } => {
-                    if (target.0 as usize) >= slot_count {
+                    if (target.0 as usize) >= global_slot_count {
                         return Err(WupError::OutOfBoundsId);
                     }
                 }
                 CompactOp::Attribute { operand, flags, .. }
                     if (flags & super::ATTR_KIND_MASK) == ATTR_KIND_TEMPLATE =>
                 {
-                    if (operand as usize) >= slot_count {
+                    if (operand as usize) >= global_slot_count {
                         return Err(WupError::OutOfBoundsId);
                     }
                 }

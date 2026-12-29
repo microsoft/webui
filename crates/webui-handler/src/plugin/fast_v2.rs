@@ -503,7 +503,10 @@ mod tests {
             let mut parts = payload.split("$$");
             let idx = parts.next().unwrap();
             let name = parts.next().unwrap();
-            assert!(!idx.is_empty() && !name.is_empty(), "bad marker payload: {payload}");
+            assert!(
+                !idx.is_empty() && !name.is_empty(),
+                "bad marker payload: {payload}"
+            );
         }
     }
 }

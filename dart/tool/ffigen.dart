@@ -55,6 +55,16 @@ const Set<String> _nonLeafFunctions = <String>{
   'webui_streaming_session_update',
 };
 
+// Opt-in route-split sharded protocol APIs intended for memory-capped
+// Service Workers / edge hosts; long-lived Dart servers load monolithic
+// `protocol.bin` via `webui_protocol_create`.
+const Set<String> _excludedFunctions = <String>{
+  'webui_protocol_create_from_shell',
+  'webui_protocol_load_shard',
+  'webui_protocol_evict_shard',
+  'webui_protocol_missing_shards_for_route',
+};
+
 /// Generates `lib/src/third_party/webui_ffi.g.dart` from `webui_ffi.h`.
 Future<void> main(List<String> args) async {
   final packageRoot = p.normalize(p.fromUri(Platform.script.resolve('../')));
@@ -158,6 +168,9 @@ Future<void> main(List<String> args) async {
             node.isIncluded = true;
             node.isLeaf = false;
             visitedFunctions.add(name);
+          } else if (_excludedFunctions.contains(name)) {
+            node.isIncluded = false;
+            visitedFunctions.add(name);
           } else {
             uncategorizedFunctions.add(name);
           }
@@ -191,7 +204,11 @@ Future<void> main(List<String> args) async {
       '${uncategorizedFunctions.join(', ')}',
     );
   }
-  final expectedFunctions = <String>{..._leafFunctions, ..._nonLeafFunctions};
+  final expectedFunctions = <String>{
+    ..._leafFunctions,
+    ..._nonLeafFunctions,
+    ..._excludedFunctions,
+  };
   final missingFunctions = expectedFunctions.difference(visitedFunctions);
   if (missingFunctions.isNotEmpty) {
     throw StateError(

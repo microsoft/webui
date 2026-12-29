@@ -12,7 +12,7 @@ use webui_protocol::compact::{
     ATTR_FLAG_COMPLEX, ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_KIND_COND, ATTR_KIND_MASK,
     ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE,
 };
-use webui_protocol::{CompactOp, CompactProtocol, CondId, FragId, StrId};
+use webui_protocol::{CompactBodyBlock, CompactOp, CompactProtocol, CondId, FragId, StrId};
 use webui_state::{StateArrayRef, StateKind, StateRef};
 
 pub(super) struct Scope<'protocol, 'state> {
@@ -58,15 +58,14 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         )
     }
 
-    pub(super) fn condition(&self, protocol: &CompactProtocol, cond: CondId) -> Result<bool> {
-        let Some(tape) = protocol.body.cond_slice(cond) else {
+    pub(super) fn condition(&self, body: &CompactBodyBlock, cond: CondId) -> Result<bool> {
+        let Some(tape) = body.cond_slice(cond) else {
             return Err(HandlerError::Evaluation(
                 "Empty condition expression".to_owned(),
             ));
         };
-        match evaluate_bytecode_with_state_resolver(tape, &protocol.body.strings, |path| {
-            self.resolve(path)
-        }) {
+        match evaluate_bytecode_with_state_resolver(tape, &body.strings, |path| self.resolve(path))
+        {
             Ok(value) => Ok(value),
             Err(ExpressionError::MissingValue(_)) => Ok(false),
             Err(error) => Err(HandlerError::Evaluation(error.to_string())),
@@ -91,10 +90,17 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
 
     pub(super) fn attribute_op(
         &self,
-        op: CompactOp,
-        protocol: &'protocol CompactProtocol,
+        source: (
+            &'protocol CompactProtocol,
+            &'protocol CompactBodyBlock,
+            CompactOp,
+        ),
+        #[cfg(feature = "shards")] resident: Option<
+            &'protocol crate::shards::store::ResidentSnapshot,
+        >,
         target: &mut Scope<'protocol, 'state>,
     ) -> Result<()> {
+        let (protocol, body, op) = source;
         let (raw_name, value_id, template_slot, cond_id, flags) = match op {
             CompactOp::Attribute {
                 name,
@@ -110,7 +116,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
                 (name, v, t, c, flags)
             }
             CompactOp::AttributeExt(idx) => {
-                let Some(&ext) = protocol.body.attr_ext.get(idx as usize) else {
+                let Some(&ext) = body.attr_ext.get(idx as usize) else {
                     return Ok(());
                 };
                 (ext.name, ext.value, ext.template, ext.cond, ext.flags)
@@ -120,27 +126,29 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         if (flags & ATTR_FLAG_SKIP) != 0 {
             return Ok(());
         }
-        let raw_name_str = protocol.str(raw_name);
+        let raw_name_str = body.str(raw_name);
         let complex_double_colon = cond_id.is_none()
             && template_slot.is_none()
             && (flags & ATTR_FLAG_RAW_VALUE) == 0
             && (flags & ATTR_FLAG_COMPLEX) != 0
-            && !protocol.str(value_id).is_empty()
+            && !body.str(value_id).is_empty()
             && raw_name_str.starts_with("::");
         let prop_cow: std::borrow::Cow<'protocol, str> = if complex_double_colon {
             std::borrow::Cow::Owned(webui_protocol::attrs::attribute_to_camel(
                 raw_name_str.trim_prefix(':').trim_prefix(':'),
             ))
         } else {
-            std::borrow::Cow::Borrowed(protocol.body.prop_name(raw_name))
+            std::borrow::Cow::Borrowed(body.prop_name(raw_name))
         };
-        let value_str = protocol.str(value_id);
+        let value_str = body.str(value_id);
         let owned = if !cond_id.is_none() {
-            Some(Value::Bool(self.condition(protocol, cond_id)?))
+            Some(Value::Bool(self.condition(body, cond_id)?))
         } else if !template_slot.is_none() {
-            Some(Value::String(
-                self.template_attribute(protocol, template_slot)?,
-            ))
+            #[cfg(feature = "shards")]
+            let rendered = self.template_attribute(protocol, resident, template_slot)?;
+            #[cfg(not(feature = "shards"))]
+            let rendered = self.template_attribute(protocol, template_slot)?;
+            Some(Value::String(rendered))
         } else if (flags & ATTR_FLAG_RAW_VALUE) != 0 {
             Some(Value::String(value_str.to_owned()))
         } else if value_str.is_empty() {
@@ -191,24 +199,30 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         Ok(())
     }
 
-    fn template_attribute(&self, protocol: &CompactProtocol, slot: FragId) -> Result<String> {
-        if slot.is_none()
-            || (slot.0 as usize) >= protocol.body.slot_count()
-            || (protocol.body.slot_flags(slot.0 as usize)
-                & webui_protocol::compact::SLOT_FLAG_MISSING)
-                != 0
-        {
-            return Err(HandlerError::MissingFragment(
-                protocol.slot_name(slot).unwrap_or("").to_owned(),
-            ));
-        }
-        let ops = protocol.body.slot_ops(slot.0 as usize);
-        let mut value = String::with_capacity(crate::template_attr_capacity(protocol, ops));
+    fn template_attribute(
+        &self,
+        protocol: &CompactProtocol,
+        #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
+        slot: FragId,
+    ) -> Result<String> {
+        #[cfg(feature = "shards")]
+        let resolved = crate::resolve_slot_body(protocol, resident, slot)?;
+        #[cfg(not(feature = "shards"))]
+        let resolved = crate::resolve_slot_body(protocol, slot)?;
+        let Some((tpl_body, local_slot)) = resolved else {
+            #[cfg(feature = "shards")]
+            let name = crate::resolve_slot_name(protocol, resident, slot);
+            #[cfg(not(feature = "shards"))]
+            let name = crate::resolve_slot_name(protocol, slot);
+            return Err(HandlerError::MissingFragment(name.unwrap_or("").to_owned()));
+        };
+        let ops = tpl_body.slot_ops(local_slot);
+        let mut value = String::with_capacity(crate::template_attr_capacity_body(tpl_body, ops));
         for &op in ops {
             match op {
-                CompactOp::Raw(id) => value.push_str(protocol.str(id)),
+                CompactOp::Raw(id) => value.push_str(tpl_body.str(id)),
                 CompactOp::Signal { value: id, .. } => {
-                    if let Some(resolved) = self.resolve(protocol.str(id)) {
+                    if let Some(resolved) = self.resolve(tpl_body.str(id)) {
                         match resolved.kind() {
                             StateKind::Str(text) => value.push_str(text),
                             _ => {

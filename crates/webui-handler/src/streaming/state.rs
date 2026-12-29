@@ -6,7 +6,6 @@
 use crate::hydration_reads::SnapshotInput;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use webui_protocol::{CompactOp, CompactProtocol, FragId};
 
 use super::root::{ComponentHostOrigin, PendingStreamingRoot};
 use super::state_ref::{ChangedStateKeys, RangeStateHistory};
@@ -532,19 +531,4 @@ pub(crate) fn increment_state_revision(progress: &mut StreamingProgress) -> Resu
 #[inline(never)]
 fn state_revision_overflow_error() -> HandlerError {
     HandlerError::Invariant("streaming state revision overflowed the platform limit".to_string())
-}
-
-pub(crate) fn protocol_fragment(protocol: &CompactProtocol, slot: FragId) -> Result<&[CompactOp]> {
-    if slot.is_none()
-        || (slot.0 as usize) >= protocol.body.slot_count()
-        || (protocol.body.slot_flags(slot.0 as usize) & webui_protocol::compact::SLOT_FLAG_MISSING)
-            != 0
-    {
-        return Err(HandlerError::MissingFragment(
-            protocol
-                .slot_name(slot)
-                .map_or_else(|| format!("slot:{}", slot.0), str::to_owned),
-        ));
-    }
-    Ok(protocol.body.slot_ops(slot.0 as usize))
 }

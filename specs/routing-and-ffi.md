@@ -54,10 +54,24 @@ under Miri and cross-language Python/Go/C#/Dart test suites):
 | Handle | Constructor | Destructor | Thread safety |
 |---|---|---|---|
 | `webui_handler_t` (`*mut c_void`) | `webui_handler_create`, `webui_handler_create_with_plugin` | `webui_handler_destroy` (NULL-safe) | Immutable after setup; safe for concurrent renders once `webui_handler_set_nonce` is not mutating concurrently. |
-| `webui_protocol_t` | `webui_protocol_create(bytes, len)` | `webui_protocol_destroy` (NULL-safe) | Immutable `Arc<Protocol>`; safe to share across concurrent OS threads while alive; caller must join active renders before destroy. |
+| `webui_protocol_t` | `webui_protocol_create(bytes, len)`, `webui_protocol_create_from_shell(bytes, len)` | `webui_protocol_destroy` (NULL-safe) | Immutable `Arc<Protocol>` (or internally synchronized sharded store with immutable pinned working-set views); safe to share across concurrent OS threads while alive; caller must join active renders before destroy. |
 | `webui_render_t` | `webui_handler_render`, `webui_handler_render_with_options` | `webui_render_free` (NULL-safe) | Owned by caller; `webui_render_bytes` borrows UTF-8 bytes (preserving interior NULs) valid until `webui_render_free`. |
-| Returned `*mut c_char` | `webui_protocol_render_partial`, `webui_protocol_tokens` | `webui_free` (NULL-safe) | Owned NUL-terminated UTF-8 C string; caller must free with `webui_free` (never host `free()`). |
+| Returned `*mut c_char` | `webui_protocol_render_partial`, `webui_protocol_tokens`, `webui_protocol_missing_shards_for_route` | `webui_free` (NULL-safe) | Owned NUL-terminated UTF-8 C string; caller must free with `webui_free` (never host `free()`). |
 | `webui_streaming_session_t` | `webui_streaming_session_create` | `webui_streaming_session_destroy` (NULL-safe) | **Single-driver** per session; step byte buffers are owned/freed per header contract. |
+
+### Route-split protocol sharding (`webui_protocol_create_from_shell`)
+- Shell (`\x00WUSHL01` + `ProtocolShell`) and shard (`\x00WUSHD01` + `ProtocolShard`)
+  binaries use invalid-Protobuf-tag magic prefixes so monolithic
+  `webui_protocol_create` rejects them immediately.
+- `webui_protocol_missing_shards_for_route(proto, entry, path, streaming)` returns
+  a JSON array of unloaded shard descriptors in topological dependency order
+  (`streaming != 0` preflights the full conservative continuation/fallback closure).
+- `webui_protocol_load_shard(proto, shard_id, bytes, len)` verifies exact byte
+  length, full SHA-256 digest, `build_id`, and directory edges before making the
+  shard resident (idempotent; returns `0` on success, `-1` on error).
+- `webui_protocol_evict_shard(proto, shard_id)` removes shard `shard_id` (`> 0`)
+  from future requests without disrupting active renders or streaming sessions
+  (`1` evicted, `0` absent/shell, `-1` null handle).
 
 ### Error reporting & panic-freedom
 - **Never unwind or panic across `extern "C"`** (workspace release profile uses

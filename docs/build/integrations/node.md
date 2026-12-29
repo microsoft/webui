@@ -206,6 +206,7 @@ Bun.serve({
 | API | Description |
 |----------|-------------|
 | `new Protocol(protocol, options?)` | Decode and index protocol bytes once and bind the selected plugin |
+| `Protocol.fromShell(shellBytes, options?)` | Load an opt-in route-split `shell.<hash>.bin` protocol for on-demand shard loading (`prepareShardRoute`, `loadShard`, `evictShard`, `loadedShards`, `setMaxLoadedShards`, `isSharded`, `buildId`); call `route.free()` / `route.release()` (or `using route = ...`) on each `PreparedShardRoute` to release shard reservations deterministically |
 | `protocol.render(state, options?)` | Render into a UTF-8 `Buffer` for direct HTTP writes |
 | `protocol.prepareState(state)` | Parse an immutable, process-local native state snapshot once |
 | `protocol.renderPrepared(state, options?)` | Render a prepared snapshot without serializing or parsing it again |
@@ -229,7 +230,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 
 | API | Description |
 |----------|-------------|
-| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, cssFiles, cssManifest, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientRouteModules?, jsClientFiles?, metafile?, warnings, stats }` |
+| `build(options)` | Build templates into a protocol and (for `plugin: "webui"`) generated client ES modules. Returns `{ protocol, protocolShards?, cssFiles, cssManifest, componentAssetFiles, lazyPackFiles, lazyScriptsModule?, chunkGroups, runtimeFeatures, requiredCapabilities, jsSsr?, jsSsrDeclaration?, jsClientEntry?, jsClientRoutesEntry?, jsClientRouteModules?, jsClientFiles?, metafile?, warnings, stats }` |
 | `prepareBuild(options)` | Compile once before client bundling; returns a single-use `PreparedBuild` with `cssManifest`, `chunkGroups`, `runtimeFeatures`, `requiredCapabilities`, `lazyScriptsModule`, pre-projection `lazyPackFiles`, and generated client modules |
 | `emitJsSsr(protocolBytes, options?)` | Compile `protocol.bin` bytes (`Uint8Array` or `Buffer`) into `{ code, declaration }` (`.ssr.mjs` and `.ssr.d.mts`) |
 | `verifyRuntimeCapabilities(built, options)` | Verify client bundle evidence (`{ metafile }`, `{ modules }`, or `{ sources }`, plus optional `{ checkRuntime, checkHydrate, checkStreaming }`; `{ checkHydrate: false }` opts out when building a client-only bundle with `{ hydrate: false }`) against `built.requiredCapabilities` without throwing |
@@ -1084,6 +1085,7 @@ Import this type from `@microsoft/webui/build.js`.
 | `minify` | `boolean` | `false` | Minify component `.css` files and inline `<style>` tags during build |
 | `theme` | `string` | - | Design token theme JSON path or npm package name. Missing required CSS tokens fail the build (literal `var()` fallbacks are exempt) |
 | `emitJsSsr` | `boolean` | `false` | Also emit `result.jsSsr` (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) from the compiled protocol in memory without re-decoding `protocol.bin` |
+| `protocolShards` | `boolean \| ProtocolShardOptions` | `false` | Also emit route-split protocol shards (`result.protocolShards`: `outDir`, `shell`, `shards`, `offlineRoutes`, `routeHints`, `manifestJson`, `report`) alongside monolithic `protocol.bin`. Accepts `{ outDir?, sharedStrategy?, routeGroups?, lazyRegions?, offlineRoutes?, splitLazyOverlays? }` |
 
 Unwrapped components default to generated open Shadow roots. Set `dom: "light"`
 to make them global Light DOM; authored sole open Shadow roots remain Shadow.

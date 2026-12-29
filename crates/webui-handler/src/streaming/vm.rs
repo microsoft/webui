@@ -28,7 +28,7 @@ use super::session::{
     StreamStatus, MAX_BOUNDARY_OCCURRENCES, MAX_CONTINUATION_DEPTH, MAX_KEYED_INSTANCES,
     MAX_SPAN_NESTING, MAX_UPDATABLE_OCCURRENCES,
 };
-use super::state::{increment_streaming_record_sequence, protocol_fragment, RecordCapture};
+use super::state::{increment_streaming_record_sequence, RecordCapture};
 use super::state_plan::boundary_key_path;
 pub(crate) use super::state_plan::ContinuationStatePlan;
 use super::{
@@ -513,7 +513,13 @@ impl ContinuationVm {
                 "pending boundary lost its enclosing fragment frame".to_string(),
             ));
         };
-        let ops = slot_fragment(protocol, frame.slot)?;
+        let (body, local_slot) = slot_body(
+            protocol,
+            #[cfg(feature = "shards")]
+            context.resident_shards,
+            frame.slot,
+        )?;
+        let ops = body.slot_ops(local_slot);
         let start_index = frame.index.checked_sub(1).ok_or_else(|| {
             HandlerError::Invariant("pending boundary has invalid start index".to_string())
         })?;
@@ -624,15 +630,28 @@ impl ContinuationVm {
         while let Some(frame) = self.frames.pop() {
             match frame {
                 Frame::EnterFragment(slot) => {
-                    let ops = slot_fragment(protocol, slot)?;
-                    let frame = open_fragment(slot, ops, context);
-                    if let Some(status) = self.run_fragment(frame, ops, runtime, context)? {
+                    let (body, local_slot) = slot_body(
+                        protocol,
+                        #[cfg(feature = "shards")]
+                        context.resident_shards,
+                        slot,
+                    )?;
+                    let ops = body.slot_ops(local_slot);
+                    let has_routes = (body.slot_flags(local_slot) & SLOT_FLAG_HAS_ROUTES) != 0;
+                    let frame = open_fragment(slot, ops, has_routes, context);
+                    if let Some(status) = self.run_fragment(frame, (body, ops), runtime, context)? {
                         return Ok(status);
                     }
                 }
                 Frame::Fragment(frame) => {
-                    let ops = slot_fragment(protocol, frame.slot)?;
-                    if let Some(status) = self.run_fragment(frame, ops, runtime, context)? {
+                    let (body, local_slot) = slot_body(
+                        protocol,
+                        #[cfg(feature = "shards")]
+                        context.resident_shards,
+                        frame.slot,
+                    )?;
+                    let ops = body.slot_ops(local_slot);
+                    if let Some(status) = self.run_fragment(frame, (body, ops), runtime, context)? {
                         return Ok(status);
                     }
                 }
@@ -640,8 +659,11 @@ impl ContinuationVm {
                 Frame::IfEnd { slot } => {
                     if let Some(plugin) = context.plugin.as_mut() {
                         let mut id_buf = [0u8; 16];
-                        let fragment_id =
-                            crate::plugin_fragment_id(protocol.protocol(), FragId(slot), &mut id_buf);
+                        let fragment_id = crate::plugin_fragment_id(
+                            protocol.protocol(),
+                            FragId(slot),
+                            &mut id_buf,
+                        );
                         plugin.pop_scope();
                         plugin.on_if_end(fragment_id, context.writer)?;
                     }
@@ -722,16 +744,18 @@ impl ContinuationVm {
     fn run_fragment<'data>(
         &mut self,
         mut frame: FragmentFrame,
-        ops: &'data [CompactOp],
+        source: (&'data webui_protocol::CompactBodyBlock, &'data [CompactOp]),
         runtime: StepRuntime<'_, 'data>,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<Option<StreamStatus>> {
+        let (body, ops) = source;
         let StepRuntime {
             goal,
             handler,
             protocol,
         } = runtime;
         let compact = protocol.protocol();
+        context.body = body;
         let check_streaming_openings = streaming_state(context)?.check_root_openings;
         loop {
             let index = frame.index;
@@ -744,15 +768,15 @@ impl ContinuationVm {
             };
             super::validate_pending_streaming_root(op, context)?;
             if check_streaming_openings {
-                super::validate_streaming_root_opening(compact, &ops[..index], op)?;
+                super::validate_streaming_root_opening(body, &ops[..index], op)?;
             }
             frame.index = index + 1;
 
             match op {
-                CompactOp::Raw(id) => context.writer.write(compact.str(id))?,
+                CompactOp::Raw(id) => context.writer.write(body.str(id))?,
                 CompactOp::Signal { value, flags } => {
                     if self.deferred_count > 0
-                        && structural_signal_value(compact.str(value), flags) == Some("body_end")
+                        && structural_signal_value(body.str(value), flags) == Some("body_end")
                     {
                         self.pause_at_body_end(context)?;
                         frame.index = index;
@@ -770,10 +794,7 @@ impl ContinuationVm {
                 }
                 CompactOp::Plugin { start, len } => {
                     if let Some(active) = context.plugin.as_mut() {
-                        active.on_element_data(
-                            compact.body.plugin_bytes(start, len),
-                            context.writer,
-                        )?;
+                        active.on_element_data(body.plugin_bytes(start, len), context.writer)?;
                     }
                 }
                 CompactOp::BoundaryEnd(declaration_id) => {
@@ -804,12 +825,11 @@ impl ContinuationVm {
                     let origin = ComponentHostOrigin::ParserProduced {
                         style_source: streaming_style_source,
                     };
-                    if (compact.body.slot_flags(target.0 as usize) & SLOT_FLAG_CONTAINS_BOUNDARY)
-                        == 0
-                    {
+                    if !slot_contains_boundary(context, target) {
                         self.render_boundary_free(context, |context| {
                             handler.process_component(target, comp, origin, context)
                         })?;
+                        context.body = body;
                         continue;
                     }
                     self.push(Frame::Fragment(frame))?;
@@ -817,12 +837,11 @@ impl ContinuationVm {
                     return Ok(None);
                 }
                 CompactOp::IfCond { cond, target, lazy } => {
-                    if (compact.body.slot_flags(target.0 as usize) & SLOT_FLAG_CONTAINS_BOUNDARY)
-                        == 0
-                    {
+                    if !slot_contains_boundary(context, target) {
                         self.render_boundary_free(context, |context| {
                             handler.process_if(cond, target, lazy, context)
                         })?;
+                        context.body = body;
                         continue;
                     }
                     self.push(Frame::Fragment(frame))?;
@@ -830,14 +849,12 @@ impl ContinuationVm {
                     return Ok(None);
                 }
                 CompactOp::ForLoop(fl_idx) => {
-                    let for_loop = compact.body.for_loops[fl_idx as usize];
-                    if (compact.body.slot_flags(for_loop.target.0 as usize)
-                        & SLOT_FLAG_CONTAINS_BOUNDARY)
-                        == 0
-                    {
+                    let for_loop = body.for_loops[fl_idx as usize];
+                    if !slot_contains_boundary(context, for_loop.target) {
                         self.render_boundary_free(context, |context| {
                             handler.process_for_loop(for_loop, context)
                         })?;
+                        context.body = body;
                         continue;
                     }
                     self.push(Frame::Fragment(frame))?;
@@ -907,7 +924,7 @@ impl ContinuationVm {
         handler: &WebUIHandler,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
-        let signal_str = context.protocol.str(value_id);
+        let signal_str = context.body.str(value_id);
         if let Some(value) = structural_signal_value(signal_str, flags) {
             if let Some(tag) = value.strip_prefix(SPAN_START_PREFIX) {
                 if self.pending_span_candidate.is_some() {
@@ -958,11 +975,13 @@ impl ContinuationVm {
         let (target, comp) = target_comp;
         let (handler, protocol) = runtime;
         let compact = protocol.protocol();
-        let fragment_id = compact
-            .slot_name(target)
+        #[cfg(feature = "shards")]
+        let fragment_id = crate::resolve_slot_name(compact, context.resident_shards, target)
             .ok_or_else(|| unknown_fragment_slot_error(target.0))?;
-        let contains_boundary =
-            (compact.body.slot_flags(target.0 as usize) & SLOT_FLAG_CONTAINS_BOUNDARY) != 0;
+        #[cfg(not(feature = "shards"))]
+        let fragment_id = crate::resolve_slot_name(compact, target)
+            .ok_or_else(|| unknown_fragment_slot_error(target.0))?;
+        let contains_boundary = slot_contains_boundary(context, target);
         if let Some(candidate) = self.pending_span_candidate.take() {
             if candidate.as_ref() != fragment_id {
                 return Err(malformed_span_signal_error(
@@ -1091,12 +1110,21 @@ impl ContinuationVm {
             return Err(missing_if_condition_error());
         }
         let condition_met = handler.evaluate_condition(cond, context)?;
-        let lazy_name = protocol.protocol().slot_name(target).unwrap_or("");
+        #[cfg(feature = "shards")]
+        let lazy_name =
+            crate::resolve_slot_name(protocol.protocol(), context.resident_shards, target)
+                .unwrap_or("");
+        #[cfg(not(feature = "shards"))]
+        let lazy_name = crate::resolve_slot_name(protocol.protocol(), target).unwrap_or("");
         if condition_met && lazy && !lazy_name.is_empty() {
             record_checkpoint_tag(context, lazy_name);
         }
         let mut id_buf = [0u8; 16];
-        let frag_name = crate::plugin_fragment_id(protocol.protocol(), target, &mut id_buf);
+        let frag_name = if !lazy_name.is_empty() {
+            lazy_name
+        } else {
+            crate::plugin_fragment_id(protocol.protocol(), target, &mut id_buf)
+        };
         if let Some(plugin) = context.plugin.as_mut() {
             plugin.on_if_start(frag_name, context.writer)?;
         }
@@ -1128,8 +1156,8 @@ impl ContinuationVm {
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
         let compact = protocol.protocol();
-        let collection = compact.str(for_loop.collection);
-        let item_name = compact.str(for_loop.item);
+        let collection = context.body.str(for_loop.collection);
+        let item_name = context.body.str(for_loop.item);
         let items = match handler.resolve_value_owned(collection, context) {
             Some(Value::Array(items)) => items,
             Some(_) => return Err(non_array_collection_error(collection)),
@@ -1540,12 +1568,17 @@ impl ContinuationVm {
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
         let compact = protocol.protocol();
-        let target = compact
-            .named_root(&tag)
-            .ok_or_else(|| HandlerError::MissingFragment(tag.to_string()))?;
+        #[cfg(feature = "shards")]
+        let target = if let Some(res) = context.resident_shards {
+            res.directory.slot(&tag).map(FragId)
+        } else {
+            compact.named_root(&tag)
+        };
+        #[cfg(not(feature = "shards"))]
+        let target = compact.named_root(&tag);
+        let target = target.ok_or_else(|| HandlerError::MissingFragment(tag.to_string()))?;
         let comp = compact.component_id(&tag).unwrap_or(CompId::NONE);
-        let spanning =
-            (compact.body.slot_flags(target.0 as usize) & SLOT_FLAG_CONTAINS_BOUNDARY) != 0;
+        let spanning = slot_contains_boundary(context, target);
         let enclosed = context.streaming.as_ref().is_some_and(|streaming| {
             streaming.active_boundary.is_some() || streaming.current_span.is_some()
         });
@@ -1722,9 +1755,9 @@ impl ContinuationVm {
 fn open_fragment(
     slot: u32,
     ops: &[CompactOp],
+    has_routes: bool,
     context: &WebUIProcessContext<'_, '_, '_>,
 ) -> FragmentFrame {
-    let has_routes = (context.protocol.body.slot_flags(slot as usize) & SLOT_FLAG_HAS_ROUTES) != 0;
     let best_route = if has_routes {
         crate::route_renderer::find_best_route_match(
             context.protocol,
@@ -1744,9 +1777,35 @@ fn open_fragment(
     }
 }
 
-/// Borrow the record a continuation frame is walking.
-fn slot_fragment(protocol: &crate::Protocol, slot: u32) -> Result<&[CompactOp]> {
-    protocol_fragment(protocol.protocol(), FragId(slot))
+#[inline]
+fn slot_contains_boundary(context: &WebUIProcessContext<'_, '_, '_>, target: FragId) -> bool {
+    #[cfg(feature = "shards")]
+    if let Some(res) = context.resident_shards {
+        return res
+            .directory
+            .records
+            .get(target.0 as usize)
+            .is_some_and(|r| {
+                (r.flags & webui_protocol::shards::SHARD_FLAG_CONTAINS_BOUNDARY) != 0
+            });
+    }
+    (context.protocol.body.slot_flags(target.0 as usize) & SLOT_FLAG_CONTAINS_BOUNDARY) != 0
+}
+
+/// Borrow the owning [`webui_protocol::CompactBodyBlock`] and dense local slot
+/// for a continuation frame.
+#[allow(clippy::needless_lifetimes)]
+fn slot_body<'a>(
+    protocol: &'a crate::Protocol,
+    #[cfg(feature = "shards")] resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    slot: u32,
+) -> Result<(&'a webui_protocol::CompactBodyBlock, usize)> {
+    let fid = FragId(slot);
+    #[cfg(feature = "shards")]
+    let resolved = crate::resolve_slot_body(protocol.protocol(), resident, fid)?;
+    #[cfg(not(feature = "shards"))]
+    let resolved = crate::resolve_slot_body(protocol.protocol(), fid)?;
+    resolved.ok_or_else(|| unknown_fragment_slot_error(slot))
 }
 
 #[cold]

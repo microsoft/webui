@@ -391,7 +391,7 @@ hosts use their matching NuGet runtime packages.
 Build a WebUI application from an app folder.
 
 ```bash
-webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--css-bundle] [--minify] [--plugin <NAME>] [--components <SOURCE>]... [--projection-manifest <PATH>]... [--emit-component-assets <TAGS>] [--emit-js-ssr] [--modules-out <DIR>] [--component-module <TAG=SPECIFIER>]... [--metafile <PATH>] [--theme <VALUE>] [--asset-file-name-template <TEMPLATE>] [--asset-base <BASE>] [--legal-comments <MODE>]
+webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--css-bundle] [--minify] [--plugin <NAME>] [--components <SOURCE>]... [--projection-manifest <PATH>]... [--emit-component-assets <TAGS>] [--emit-js-ssr] [--protocol-shards[=<MODE>] | --protocol-shard-config <PATH>] [--protocol-shards-dir <DIR>] [--modules-out <DIR>] [--component-module <TAG=SPECIFIER>]... [--metafile <PATH>] [--theme <VALUE>] [--asset-file-name-template <TEMPLATE>] [--asset-base <BASE>] [--legal-comments <MODE>]
 ```
 
 **Arguments:**
@@ -409,6 +409,9 @@ webui build [APP] --out <OUT> [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--
 | `--projection-manifest <PATH>` | Optional proof from a completed browser build, repeatable and WebUI plugin only. | derive state from component source |
 | `--emit-component-assets <TAGS>` | Comma-separated root component tags to compile as stable ESM inputs for the application bundler | *(none)* |
 | `--emit-js-ssr` | Emit a self-contained JavaScript ESM SSR module (`<protocol>.ssr.mjs` and `<protocol>.ssr.d.mts`) for Node, Bun, Deno, and edge runtimes with no native addon. Supported for plain SSR and `--plugin webui`; aborts the build before writing outputs if the protocol contains `<if lazy>` or a virtualized `<for>` repeat (omit `--emit-js-ssr` and use native SSR for those templates). | *(off)* |
+| `--protocol-shards[=<MODE>]` | Emit opt-in route-split protocol shards (`shell.<hash>.bin`, `shard.<group>.<hash>.bin`, and `shards.json`) alongside monolithic `protocol.bin` for Service Workers and edge WASM hosts. `MODE` is `auto` (default, places shared eager components in a `common` shard) or `shell-shared` (places shared components in `shell`). Cannot be combined with `--protocol-shard-config`. | *(off)* |
+| `--protocol-shard-config <PATH>` | Path to a JSON configuration file specifying explicit `routeGroups`, `lazyRegions`, `sharedStrategy`, `splitLazyOverlays`, `offlineRoutes`, and `outDir` for route-split protocol shards. Cannot be combined with `--protocol-shards`. | *(none)* |
+| `--protocol-shards-dir <DIR>` | Output-relative directory for emitted protocol shards. Requires `--protocol-shards` or `--protocol-shard-config`. | `protocol-shards` |
 | `--modules-out <DIR>` | Directory for generated bundler inputs (compiled client ES modules for `--plugin webui` and component assets) | `--out` |
 | `--component-module <TAG=SPECIFIER>` | Module that defines the custom element `TAG`, for components without a usable `.ts` or `.js` sibling. Generated client modules import `SPECIFIER` verbatim, overriding a discovered sibling. Repeatable. | *(none)* |
 | `--metafile <PATH>` | Write the build metafile: the component asset graph in esbuild's format, `lazyPacks` summary metadata, and bundler-agnostic `chunkGroups`. | *(none)* |

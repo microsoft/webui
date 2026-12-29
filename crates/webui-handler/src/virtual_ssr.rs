@@ -9,9 +9,7 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use serde_json::Value;
 use webui_protocol::compact::{CompactForLoop, CompactVirtualConfig};
-use webui_protocol::{
-    CompactProtocol, CondId, VirtualAnchor, VirtualContainerKind, VirtualMode, VIRTUAL_BASE_CSS,
-};
+use webui_protocol::{CondId, VirtualAnchor, VirtualContainerKind, VirtualMode, VIRTUAL_BASE_CSS};
 
 use crate::{
     resolve_borrowed_collection, resolve_value_from_sources, HandlerError, LocalValueSources,
@@ -197,7 +195,7 @@ impl VirtualSsrState {
     fn append_grid_ssr_styles(
         &mut self,
         ids: GridSsrStyleIds,
-        protocol: &CompactProtocol,
+        body: &webui_protocol::CompactBodyBlock,
         config: &CompactVirtualConfig,
         window: &ComputedVirtualWindow,
     ) {
@@ -206,8 +204,8 @@ impl VirtualSsrState {
         };
         let row_size = positive_px(config.row_size);
         let col_size = positive_px(config.column_size);
-        let row_unit = css_length_unit(protocol.str(config.row_unit));
-        let col_unit = css_length_unit(protocol.str(config.column_unit));
+        let row_unit = css_length_unit(body.str(config.row_unit));
+        let col_unit = css_length_unit(body.str(config.column_unit));
         let full_inline = (total_cols as f64) * col_size;
 
         let buf = self.active_style_buffer();
@@ -595,7 +593,7 @@ impl WebUIHandler {
         spec: VirtualForSpec<'protocol>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        let collection = context.protocol.str(spec.for_loop.collection);
+        let collection = context.body.str(spec.for_loop.collection);
         let source = if let Some(items) = resolve_borrowed_collection(
             collection,
             &context.loop_vars,
@@ -651,10 +649,10 @@ impl WebUIHandler {
     ) -> Result<()> {
         context.virtual_ssr.mark_active_shadow_virtual();
         let vcfg = spec.config;
-        let protocol = context.protocol;
-        let sparse_count = self.resolve_virtual_usize(protocol.str(vcfg.count_path), context);
-        let sparse_start = self.resolve_virtual_usize(protocol.str(vcfg.start_path), context);
-        let resolved_columns = self.resolve_virtual_usize(protocol.str(vcfg.columns_path), context);
+        let body = context.body;
+        let sparse_count = self.resolve_virtual_usize(body.str(vcfg.count_path), context);
+        let sparse_start = self.resolve_virtual_usize(body.str(vcfg.start_path), context);
+        let resolved_columns = self.resolve_virtual_usize(body.str(vcfg.columns_path), context);
         let window = compute_virtual_window(
             vcfg,
             source.len(),
@@ -665,7 +663,7 @@ impl WebUIHandler {
         let container_kind = vcfg.container_kind;
         let is_grid = container_kind == VirtualContainerKind::VirtualContainerGrid2d;
         let seed_id = context.virtual_ssr.alloc_seed_id();
-        let item_name = protocol.str(spec.for_loop.item);
+        let item_name = body.str(spec.for_loop.item);
 
         let saved_value = context.local_vars.remove(item_name);
         let saved_borrowed = context.local_borrowed_vars.remove(item_name);
@@ -760,7 +758,7 @@ impl WebUIHandler {
         } else {
             ""
         };
-        let row_unit = context.protocol.str(spec.config.row_unit);
+        let row_unit = context.body.str(spec.config.row_unit);
 
         if let Some(plugin) = &mut context.plugin {
             plugin.on_for_start(for_name, context.writer)?;
@@ -807,7 +805,7 @@ impl WebUIHandler {
                     end_spacer_id: flat_grid_end_id,
                     seed_id,
                 },
-                context.protocol,
+                context.body,
                 spec.config,
                 window,
             );
@@ -951,7 +949,7 @@ impl WebUIHandler {
         index: usize,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        let item_name = context.protocol.str(spec.for_loop.item);
+        let item_name = context.body.str(spec.for_loop.item);
         match source {
             VirtualItemSource::Borrowed(items) => {
                 let Some(item) = items.get(index) else {
