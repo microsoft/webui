@@ -2417,6 +2417,43 @@ fn aot_client_opts_if_for_fusion_anchorless_bitmask_and_cold_leaf_key_slots() {
 }
 
 #[test]
+fn bitmask_multi_descent_lazy_cond_cascades_pending_slot_and_keeps_per_key_dc_when_mounted() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><lazy-pair></lazy-pair></body></html>",
+        ),
+        (
+            "lazy-pair/lazy-pair.html",
+            r#"<div><if condition="a && b" lazy><span>{{a}} - {{b}}</span></if></div>"#,
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy-pair build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+    let comp = out
+        .file("aot/components/lazy-pair.client.mjs")
+        .expect("lazy-pair");
+    assert!(
+        comp.contains(",bm:1,")
+            && comp.contains("{const _wa=v.cd[0]?.up;")
+            && comp.contains("(_f||fl||(!_wa&&(_m&3)))?1:0")
+            && comp.contains("if(_wa&&!_f){")
+            && comp.contains("_dc(h,v,0,\"a\",rk,fl);")
+            && comp.contains("_dc(h,v,0,\"b\",rk,fl);"),
+        "expected pending lazy slot cascade on !_wa && (_m & 3) plus per-key _dc when mounted:\n{comp}"
+    );
+}
+
+#[test]
 fn owner_block_lazy_export_does_not_collide_with_runtime_ob_import() {
     let app = write_files(&[
         (

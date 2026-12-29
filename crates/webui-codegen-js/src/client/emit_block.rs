@@ -3960,6 +3960,10 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let rt_ci = self.fusion.cond_to_runtime[idx].unwrap_or(idx);
         let c = &self.block.conds[idx];
         let is_bm = self.is_bitmask();
+        let is_lazy_cond = matches!(
+            &c.target,
+            BlockRef::External(id) if !self.ctx.external_blocks.contains_key(id)
+        );
         let multi_bm_desc = match mode {
             CondPatchMode::Unified(desc_keys) if is_bm && desc_keys.len() >= 2 => Some(desc_keys),
             _ => None,
@@ -3978,7 +3982,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             CondPatchMode::Toggle => out.push_str(",rk,fl?1:0,void 0,fl);"),
             CondPatchMode::Cascade => out.push_str(",rk,1,void 0,true);"),
             CondPatchMode::Unified(desc_keys) => {
-                out.push_str(",rk,_f||fl?1:0,");
+                if let Some(dks) = multi_bm_desc.filter(|_| is_lazy_cond) {
+                    let desc_mask = self.keys_mask(dks);
+                    let _ = write!(out, ",rk,(_f||fl||(!_wa&&(_m&{desc_mask})))?1:0,");
+                } else {
+                    out.push_str(",rk,_f||fl?1:0,");
+                }
                 if desc_keys.is_empty() || multi_bm_desc.is_some() {
                     out.push_str("void 0");
                 } else if is_bm {
