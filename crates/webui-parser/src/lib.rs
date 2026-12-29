@@ -92,7 +92,7 @@ const MAX_TEMPLATE_DEPTH: usize = 512;
 ///
 /// `}}}` cannot occur in a parsed double- or triple-brace expression: it closes
 /// the binding first. This keeps transport structure distinct from every
-/// authored state key without changing the protobuf schema.
+/// authored state key without changing the protocol schema.
 const STRUCTURAL_SIGNAL_PREFIX: &str = "}}}webui:";
 
 fn structural_signal(value: impl AsRef<str>) -> WebUIFragment {

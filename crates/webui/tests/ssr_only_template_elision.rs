@@ -131,7 +131,7 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
 
     // Initial buffered SSR `#webui-data` elides `hero-header.h`, keeps structural owner `page-shell.h`
     // and keeps `row-card.h` intact.
-    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let protocol = Protocol::from_bytes(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let state = serde_json::json!({
         "title": "Contacts",
@@ -154,7 +154,7 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
     })?;
     assert!(!kept.protocol.components["hero-header"].ssr_only_html);
     assert_ne!(kept.runtime_features & webui::FEATURE_CLIENT_MOUNT, 0);
-    let kept_protocol = Protocol::from_protobuf(&kept.protocol_bytes)?;
+    let kept_protocol = Protocol::from_bytes(&kept.protocol_bytes)?;
     let kept_html = render_html(&handler, &kept_protocol, &state)?;
     let kept_data = extract_webui_data(&kept_html)?;
     assert!(
@@ -211,7 +211,7 @@ fn component_asset_root_sharing_static_entry_component_keeps_external_template_a
     assert_ne!(built.runtime_features & webui::FEATURE_FOR, 0);
     assert_ne!(built.runtime_features & webui::FEATURE_CLIENT_MOUNT, 0);
 
-    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let protocol = Protocol::from_bytes(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let html = render_html(&handler, &protocol, &serde_json::json!({}))?;
     let data = extract_webui_data(&html)?;
@@ -277,7 +277,7 @@ fn completely_inert_ssr_only_scriptless_component_is_omitted_from_initial_webui_
 
     // Initial buffered SSR HTML keeps semantic <static-banner>, omits it from
     // #webui-data.templates completely, and keeps live-counter.
-    let protocol = Protocol::from_protobuf(&built.protocol_bytes)?;
+    let protocol = Protocol::from_bytes(&built.protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let html = render_html(&handler, &protocol, &serde_json::json!({ "count": 5 }))?;
     assert!(html.contains("<static-banner>"));

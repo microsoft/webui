@@ -1473,7 +1473,7 @@ fn emit_streaming_bridge(
         out,
         "#[allow(dead_code)]\nfn streaming_protocol() -> aot::Result<&'static aot::Protocol> {{"
     );
-    let _ = writeln!(out, "    match STREAMING_PROTOCOL.get_or_init(|| aot::Protocol::from_protobuf(STREAMING_PROTOCOL_BYTES).map_err(aot::HandlerError::Protocol)) {{");
+    let _ = writeln!(out, "    match STREAMING_PROTOCOL.get_or_init(|| aot::Protocol::from_bytes(STREAMING_PROTOCOL_BYTES).map_err(aot::HandlerError::Protocol)) {{");
     let _ = writeln!(out, "        Ok(proto) => Ok(proto),");
     let _ = writeln!(
         out,
@@ -1694,7 +1694,7 @@ fn emit_hydration_reads_cache(out: &mut String, reads_bytes: &[u8]) {
     );
     let _ = writeln!(
         out,
-        "    match HYDRATION_READS.get_or_init(|| aot::AotHydrationReads::from_protobuf(HYDRATION_READS_BYTES)) {{"
+        "    match HYDRATION_READS.get_or_init(|| aot::AotHydrationReads::from_bytes(HYDRATION_READS_BYTES)) {{"
     );
     let _ = writeln!(out, "        Ok(reads) => Ok(reads),");
     let _ = writeln!(

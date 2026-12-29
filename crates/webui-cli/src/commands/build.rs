@@ -385,7 +385,7 @@ fn run(args: &BuildArgs) -> Result<()> {
     let result = webui::build(build_options).with_context(|| "Build failed")?;
     let js_ssr_source = match js_ssr_plugin {
         Some(plugin) => Some(
-            webui::emit_js_ssr_from_protobuf(
+            webui::emit_js_ssr_from_bytes(
                 &result.protocol_bytes,
                 &webui::JsSsrOptions {
                     default_entry: args.app_args.entry.clone(),
@@ -768,7 +768,7 @@ mod tests {
         .unwrap();
 
         let bytes = fs::read(out_dir.path().join("protocol.bin")).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert_eq!(protocol.asset_base, "https://cdn.example.com/b123/");
         assert_eq!(protocol.components["my-card"].css_href, "my-card.css");
         assert!(out_dir.path().join("my-card.css").exists());
@@ -841,7 +841,7 @@ mod tests {
         assert!(!out_dir.path().join("mail-thread.webui.js").exists());
 
         let bytes = fs::read(out_dir.path().join("protocol.bin")).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&bytes).unwrap();
         let index_fragments = &protocol.fragments["index.html"].fragments;
         assert!(
             !index_fragments.iter().any(|fragment| matches!(
@@ -1577,7 +1577,7 @@ mod tests {
         build(&app_dir, out_dir.path(), "index.html").unwrap();
 
         let bytes = fs::read(out_dir.path().join("protocol.bin")).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&bytes).unwrap();
         let index = &protocol.fragments["index.html"].fragments;
 
         assert!(index
@@ -1599,7 +1599,7 @@ mod tests {
         build(app_dir.path(), out_dir.path(), "page.html").unwrap();
 
         let bytes = fs::read(out_dir.path().join("protocol.bin")).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert!(protocol.fragments.contains_key("page.html"));
         assert!(!protocol.fragments.contains_key("index.html"));
     }
@@ -1821,7 +1821,7 @@ mod tests {
         .unwrap();
 
         let bytes = fs::read(out_dir.path().join("protocol.bin")).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert!(protocol.fragments.contains_key("myui-btn"));
         assert!(protocol.fragments.contains_key("myui-txt"));
     }
@@ -1841,7 +1841,7 @@ mod tests {
         build(app_dir.path(), out_dir.path(), "index.html").unwrap();
 
         let bytes = fs::read(out_dir.path().join("protocol.bin")).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&bytes).unwrap();
 
         assert_eq!(protocol.tokens, vec!["spacing-m", "text-color"]);
     }
@@ -1952,7 +1952,7 @@ mod tests {
 
         // The bytes are a valid protocol.
         let bytes = fs::read(&custom_path).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&bytes).unwrap();
         assert!(protocol.fragments.contains_key("index.html"));
 
         // CSS files are emitted next to the renamed protocol.
@@ -1986,7 +1986,7 @@ mod tests {
         build(app_dir.path(), out_dir.path(), "index.html").unwrap();
 
         let bytes = fs::read(out_dir.path().join("protocol.bin")).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&bytes).unwrap();
 
         // Both tokens are defined in entry :root — should not be in protocol
         assert!(
@@ -2045,7 +2045,7 @@ mod tests {
         execute(&link_args).unwrap();
 
         let protocol_bytes = fs::read(link_out.path().join("protocol.bin")).unwrap();
-        let protocol = WebUIProtocol::from_protobuf(&protocol_bytes).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&protocol_bytes).unwrap();
         let href = &protocol.components.get("my-card").unwrap().css_href;
         assert!(href.starts_with("my-card-") && href.ends_with(".css"));
         let emitted_css = fs::read_to_string(link_out.path().join(href)).unwrap();
@@ -2100,7 +2100,7 @@ mod tests {
         };
         execute(&style_args).unwrap();
         let style_proto =
-            WebUIProtocol::from_protobuf(&fs::read(style_out.path().join("protocol.bin")).unwrap())
+            WebUIProtocol::from_bytes(&fs::read(style_out.path().join("protocol.bin")).unwrap())
                 .unwrap();
         assert_eq!(
             style_proto.components.get("my-card").unwrap().css,
@@ -2137,10 +2137,9 @@ mod tests {
             protocol_shards_dir: None,
         };
         execute(&module_args).unwrap();
-        let module_proto = WebUIProtocol::from_protobuf(
-            &fs::read(module_out.path().join("protocol.bin")).unwrap(),
-        )
-        .unwrap();
+        let module_proto =
+            WebUIProtocol::from_bytes(&fs::read(module_out.path().join("protocol.bin")).unwrap())
+                .unwrap();
         assert_eq!(
             module_proto.components.get("my-card").unwrap().css,
             ":host([size=small]){color:#abc;padding:0 .5rem}"

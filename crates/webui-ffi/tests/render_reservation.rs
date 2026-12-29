@@ -90,7 +90,7 @@ fn build_text_protocol() -> Vec<u8> {
         },
     );
     WebUIProtocol::new(fragments)
-        .to_protobuf()
+        .to_bytes()
         .expect("serialize test protocol")
 }
 

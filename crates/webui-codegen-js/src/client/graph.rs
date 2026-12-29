@@ -67,7 +67,7 @@ struct PendingRoute<'a> {
     target: GroupTarget,
     route: &'a WebUIFragmentRoute,
     /// Fragment IDs actually expanded via `protocol.fragments` along this ancestry.
-    /// Explicit `route.children` form a finite protobuf tree and inherit this list
+    /// Explicit `route.children` form a finite tree and inherit this list
     /// without marking the parent's component ID as a fragment-reference cycle.
     expanded_fragments: Vec<String>,
     ancestor_tags: BTreeSet<String>,

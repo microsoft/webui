@@ -18,9 +18,9 @@ use super::{
     CompactStyleClosure, FragId,
 };
 use crate::enums::{ComponentWorkPolicy, CssStrategy, StateProjectionMode};
-use crate::ir::WebUiProtocol;
+use crate::ir::WebUIProtocol;
 
-pub(crate) fn collect_catalog_strings(ir: &WebUiProtocol, spb: &mut StringPoolBuilder) {
+pub(crate) fn collect_catalog_strings(ir: &WebUIProtocol, spb: &mut StringPoolBuilder) {
     spb.count(&ir.component_render_css);
     for t in &ir.tokens {
         spb.count(t);
@@ -93,7 +93,7 @@ pub(crate) fn collect_catalog_strings(ir: &WebUiProtocol, spb: &mut StringPoolBu
 }
 
 pub(crate) fn lower_components(
-    ir: &WebUiProtocol,
+    ir: &WebUIProtocol,
     comp_keys: &[&str],
     str_ids: &HashMap<String, StrId>,
 ) -> Result<ComponentsPair, WupError> {
@@ -163,7 +163,7 @@ pub(crate) fn lower_components(
 }
 
 pub(crate) fn lower_style_closures(
-    ir: &WebUiProtocol,
+    ir: &WebUIProtocol,
     str_ids: &HashMap<String, StrId>,
 ) -> Result<StyleClosuresTriple, WupError> {
     let mut keys: Vec<&str> = ir.style_closures.keys().map(String::as_str).collect();
@@ -201,7 +201,7 @@ pub(crate) fn lower_style_closures(
 }
 
 pub(crate) fn lower_style_chunks(
-    ir: &WebUiProtocol,
+    ir: &WebUIProtocol,
     str_ids: &HashMap<String, StrId>,
 ) -> Result<StyleChunksPair, WupError> {
     let mut chunks = Vec::with_capacity(ir.style_chunks.len());
@@ -226,7 +226,7 @@ pub(crate) fn lower_style_chunks(
 }
 
 pub(crate) fn lower_client_fragments(
-    ir: &WebUiProtocol,
+    ir: &WebUIProtocol,
     str_ids: &HashMap<String, StrId>,
 ) -> Result<ClientFragsTriple, WupError> {
     let mut keys: Vec<&str> = ir.client_fragments.keys().map(String::as_str).collect();
@@ -282,7 +282,7 @@ pub(crate) fn lower_client_fragments(
 }
 
 pub(crate) fn lower_hydration_reads(
-    ir: &WebUiProtocol,
+    ir: &WebUIProtocol,
     comp_ids: &HashMap<&str, CompId>,
     str_ids: &HashMap<String, StrId>,
 ) -> Result<CompactHydrationReads, WupError> {
@@ -413,7 +413,7 @@ pub(crate) fn lower_hydration_reads(
 }
 
 pub(crate) fn lower_asset_preloads(
-    ir: &WebUiProtocol,
+    ir: &WebUIProtocol,
     str_ids: &HashMap<String, StrId>,
 ) -> Result<AssetPreloadsPair, WupError> {
     let mut preloads = Vec::with_capacity(ir.component_asset_style_preloads.len());

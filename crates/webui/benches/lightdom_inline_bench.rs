@@ -164,8 +164,8 @@ fn bench_nested_lightdom_ssr(c: &mut Criterion) {
     })
     .unwrap();
 
-    let inlined_proto = Protocol::from_protobuf(&inlined_build.protocol_bytes).unwrap();
-    let non_inlined_proto = Protocol::from_protobuf(&non_inlined_build.protocol_bytes).unwrap();
+    let inlined_proto = Protocol::from_bytes(&inlined_build.protocol_bytes).unwrap();
+    let non_inlined_proto = Protocol::from_bytes(&non_inlined_build.protocol_bytes).unwrap();
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let options = RenderOptions::new("index.html", "/");
 
@@ -343,8 +343,8 @@ fn bench_prepare_build_fragments_and_root_events(c: &mut Criterion) {
     .finish(Vec::new())
     .unwrap();
 
-    let baseline_proto = Protocol::from_protobuf(&baseline_built.protocol_bytes).unwrap();
-    let inlined_proto = Protocol::from_protobuf(&inlined_built.protocol_bytes).unwrap();
+    let baseline_proto = Protocol::from_bytes(&baseline_built.protocol_bytes).unwrap();
+    let inlined_proto = Protocol::from_bytes(&inlined_built.protocol_bytes).unwrap();
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let options = RenderOptions::new("index.html", "/");
 

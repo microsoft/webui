@@ -5,7 +5,7 @@
 //!
 //! Generates self-contained, zero-`eval`, zero-native-addon ES modules
 //! (`render`, `renderToBytes`, `streamResponse`, `renderPartial`, and `tokens`)
-//! directly from the compiled protobuf IR (`protocol.bin`), maintaining
+//! directly from the compiled WUP2 artifact (`protocol.bin`), maintaining
 //! byte-for-byte parity with `webui-handler` for buffered rendering and partials, and full wire/hydration
 //! parity for progressive streaming (where `stateRef`/`stateDelta` compression
 //! gating uses a bounded decoded-value walk rather than native `JsonTape` raw
@@ -61,7 +61,7 @@ impl Default for JsSsrOptions {
 /// Errors returned during AOT JavaScript SSR code generation.
 #[derive(Debug, Error)]
 pub enum CodegenError {
-    /// The input protobuf bytes could not be decoded as a valid `WebUIProtocol`.
+    /// The input WUP2 bytes could not be decoded as a valid `WebUIProtocol`.
     #[error("protocol error: {0}")]
     Protocol(#[from] webui_protocol::ProtocolError),
 
@@ -127,15 +127,15 @@ pub fn emit(protocol: &WebUIProtocol, options: &JsSsrOptions) -> Result<String, 
     Ok(out)
 }
 
-/// Decode protobuf bytes (`protocol.bin`) and compile them into an AOT JS SSR
+/// Decode WUP2 bytes (`protocol.bin`) and compile them into an AOT JS SSR
 /// ESM module.
 ///
 /// # Errors
 ///
 /// Returns [`CodegenError`] if decoding or validation fails.
 #[must_use = "the generated ESM source must be written or evaluated"]
-pub fn emit_from_protobuf(bytes: &[u8], options: &JsSsrOptions) -> Result<String, CodegenError> {
-    let protocol = WebUIProtocol::from_protobuf(bytes)?;
+pub fn emit_from_bytes(bytes: &[u8], options: &JsSsrOptions) -> Result<String, CodegenError> {
+    let protocol = WebUIProtocol::from_bytes(bytes)?;
     emit(&protocol, options)
 }
 
@@ -285,15 +285,14 @@ mod tests {
         assert!(!js.contains("new Function("));
         assert!(!js.contains("eval("));
 
-        let bytes = proto.to_protobuf().expect("to_protobuf");
-        let js_from_bytes =
-            emit_from_protobuf(&bytes, &JsSsrOptions::default()).expect("from_protobuf");
+        let bytes = proto.to_bytes().expect("to_bytes");
+        let js_from_bytes = emit_from_bytes(&bytes, &JsSsrOptions::default()).expect("from_bytes");
         assert_eq!(js, js_from_bytes);
     }
 
     #[test]
-    fn emit_from_protobuf_rejects_corrupt_bytes() {
-        let err = emit_from_protobuf(&[0xff, 0xff, 0xff], &JsSsrOptions::default()).unwrap_err();
+    fn emit_from_bytes_rejects_corrupt_bytes() {
+        let err = emit_from_bytes(&[0xff, 0xff, 0xff], &JsSsrOptions::default()).unwrap_err();
         assert!(matches!(err, CodegenError::Protocol(_)));
     }
 

@@ -137,7 +137,7 @@ impl ResponseWriter for StringWriter {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let protocol_bytes = fs::read("./dist/protocol.bin").unwrap();
-    let protocol = Protocol::from_protobuf(&protocol_bytes).unwrap();
+    let protocol = Protocol::from_bytes(&protocol_bytes).unwrap();
     let protocol = web::Data::new(protocol);
 
     HttpServer::new(move || {
@@ -180,7 +180,7 @@ impl ResponseWriter for StringWriter {
 #[tokio::main]
 async fn main() {
     let protocol_bytes = fs::read("./dist/protocol.bin").unwrap();
-    let protocol = Arc::new(Protocol::from_protobuf(&protocol_bytes).unwrap());
+    let protocol = Arc::new(Protocol::from_bytes(&protocol_bytes).unwrap());
 
     let app = Router::new()
         .route("/{*path}", get(|State(proto): State<Arc<Protocol>>, req: Request| async move {
@@ -222,7 +222,7 @@ impl ResponseWriter for StringWriter {
 #[tokio::main]
 async fn main() {
     let protocol_bytes = fs::read("./dist/protocol.bin").unwrap();
-    let protocol = Arc::new(Protocol::from_protobuf(&protocol_bytes).unwrap());
+    let protocol = Arc::new(Protocol::from_bytes(&protocol_bytes).unwrap());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await.unwrap();
     loop {
@@ -785,7 +785,7 @@ component.
 | API | Description |
 |---|---|
 | `Codegen::from_protocol_file(path)` | Load `protocol.bin` from disk in `build.rs` and emit `cargo:rerun-if-changed` |
-| `Codegen::from_protobuf_bytes(bytes)` / `from_protocol(protocol)` | Create a code generator from in-memory `WUP2` binary bytes (`protocol.bin`) or a `WebUIProtocol` (rebuild stale v1 files with `webui build`) |
+| `Codegen::from_bytes(bytes)` / `from_protocol(protocol)` | Create a code generator from in-memory `WUP2` binary bytes (`protocol.bin`) or a `WebUIProtocol` (rebuild stale v1 files with `webui build`) |
 | `with_plugin(CodegenPlugin)` | Select `CodegenPlugin::WebUI` (default) or `CodegenPlugin::None` |
 | `with_runtime_crate(path)` | Set the runtime helper crate path (`"::webui_handler"` default, or `"::webui"`) |
 | `with_streaming(bool)` | Explicitly enable or disable generated `render_streaming` / `stream_response` |

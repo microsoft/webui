@@ -786,8 +786,8 @@ fn sparse_declaration_id_and_braced_boundary_key_stream_cleanly() {
     )]);
     let mut proto = WebUIProtocol::new(fragments);
     proto.build_id = "sparse-test".into();
-    let encoded = proto.to_protobuf().expect("sparse protocol encodes");
-    let protocol = Arc::new(Protocol::from_protobuf(&encoded).expect("sparse protocol validates"));
+    let encoded = proto.to_bytes().expect("sparse protocol encodes");
+    let protocol = Arc::new(Protocol::from_bytes(&encoded).expect("sparse protocol validates"));
 
     let mut session = new_session(protocol, None);
     let s0 = session

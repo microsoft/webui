@@ -33,7 +33,7 @@ pub(crate) enum WasmError {
     #[cfg(feature = "all")]
     ComponentModules(Box<webui_parser::Diagnostic>),
 
-    /// Protocol protobuf bytes could not be decoded or encoded.
+    /// WUP2 protocol bytes could not be decoded or encoded.
     Protocol(webui_protocol::ProtocolError),
 
     /// State JSON could not be decoded.

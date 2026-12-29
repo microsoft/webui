@@ -160,7 +160,7 @@ async fn request(request: HttpRequest, runtime: web::Data<Runtime>) -> HttpRespo
 #[actix_web::main]
 async fn main() -> io::Result<()> {
     let protocol =
-        Protocol::from_protobuf(&std::fs::read("dist/protocol.bin")?).map_err(io::Error::other)?;
+        Protocol::from_bytes(&std::fs::read("dist/protocol.bin")?).map_err(io::Error::other)?;
     for path in ["dist", "dist/public"] {
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
             return Err(io::Error::other(

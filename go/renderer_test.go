@@ -71,7 +71,7 @@ func TestNewRenderer(t *testing.T) {
 			t.Fatalf("invalid protocol accepted: renderer=%v error=%v", r, err)
 		}
 		if len(protocol) > 0 {
-			requireNativeError(t, err, "webui_protocol_create", "protobuf")
+			requireNativeError(t, err, "webui_protocol_create", "WUP2")
 		}
 	}
 	protocol := bytes.Clone(testProtocol)

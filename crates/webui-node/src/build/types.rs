@@ -191,7 +191,7 @@ pub struct JsProtocolShardsOutput {
 /// Result of a successful build operation.
 #[napi(object)]
 pub struct JsBuildResult {
-    /// Serialized protocol (protobuf binary).
+    /// Serialized WUP2 protocol.
     pub protocol: Buffer,
     /// CSS files as alternating [filename, content, filename, content, ...].
     pub css_files: Vec<String>,

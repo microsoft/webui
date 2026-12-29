@@ -85,10 +85,31 @@ impl FromRequest for RequestContext {
             inventory_hex: req
                 .headers()
                 .get("x-webui-style-inventory")
-                .or_else(|| req.headers().get("x-webui-inventory"))
                 .and_then(|value| value.to_str().ok())
                 .map_or_else(String::new, ToString::to_string),
             cart_read: cart::read_cart(req),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::test::TestRequest;
+
+    #[actix_web::test]
+    async fn only_style_inventory_header_is_used_for_partial_styles() {
+        let legacy = TestRequest::default()
+            .insert_header(("x-webui-inventory", "01"))
+            .to_http_request();
+        let context = RequestContext::extract(&legacy).await.unwrap();
+        assert_eq!(context.inventory_hex(), "");
+
+        let both = TestRequest::default()
+            .insert_header(("x-webui-inventory", "01"))
+            .insert_header(("x-webui-style-inventory", "02"))
+            .to_http_request();
+        let context = RequestContext::extract(&both).await.unwrap();
+        assert_eq!(context.inventory_hex(), "02");
     }
 }

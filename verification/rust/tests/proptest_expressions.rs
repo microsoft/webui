@@ -415,7 +415,7 @@ fn canary_exposed_edge_cases_precedence_non_finite_strings_and_malformed_nodes()
         Err(ExpressionError::TooManyOperators(6))
     ));
 
-    // 2. Malformed protobuf nodes map to ExpressionError::Evaluation.
+    // 2. Malformed compiler IR nodes map to ExpressionError::Evaluation.
     assert!(matches!(
         evaluate(&ConditionExpr { expr: None }, &json!({})),
         Err(ExpressionError::Evaluation(_))

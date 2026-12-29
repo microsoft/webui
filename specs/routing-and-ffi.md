@@ -76,7 +76,7 @@ under Miri and cross-language Python/Go/C#/Dart test suites):
 ### Error reporting & panic-freedom
 - **Never unwind or panic across `extern "C"`** (workspace release profile uses
   `panic = "abort"`, which terminates the host process immediately).
-- Invalid UTF-8 C strings, NULL required pointers, invalid protobuf bytes,
+- Invalid UTF-8 C strings, NULL required pointers, invalid WUP2 bytes,
   malformed JSON state, and out-of-order streaming steps return `NULL` / error
   status cleanly and record a human-readable diagnostic via `set_last_error`
   (truncating at any interior NUL byte).

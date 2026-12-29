@@ -49,9 +49,9 @@ mod tests {
 
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("protocol.bin");
-        protocol.to_protobuf_file(&path).unwrap();
+        protocol.write_to_file(&path).unwrap();
 
-        let loaded = WebUIProtocol::from_protobuf_file(&path).unwrap();
+        let loaded = WebUIProtocol::from_file(&path).unwrap();
         let json = loaded.to_json_pretty().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(parsed.get("fragments").is_some());
@@ -70,7 +70,7 @@ mod tests {
     fn test_inspect_invalid_file() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bad.bin");
-        fs::write(&path, b"not a protobuf").unwrap();
+        fs::write(&path, b"not a WebUI protocol").unwrap();
 
         let result = execute(&InspectArgs { file: path });
         assert!(result.is_err());

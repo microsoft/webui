@@ -7,7 +7,7 @@ Compact binary protocol (`WUP2`) definitions and serialization for the [WebUI](h
 `microsoft-webui-protocol` provides:
 
 - **`CompactProtocol` (`WUP2`, magic `\x00WUPR002`)** and **`CompactShard` (`WUSHD02`, magic `\x00WUSHD02`)** — zero-dependency, section-tagged binary codecs backed by a flat runtime arena (single UTF-8 `StringPool`, dense `FragId`/`CompId` tables, 12-byte `CompactOp` ops, and single-register short-circuiting condition bytecode).
-- **`WebUIProtocol`** *(gated behind `compiler-ir`, enabled by default)* — plain build-time authoring IR used by the parser, codegen crates, and `webui inspect`. Use `WebUIProtocol::to_protobuf` / `WebUIProtocol::from_protobuf` (or `CompactProtocol::from_ir` / `CompactProtocol::from_bytes`) for validated encoding and decoding.
+- **`WebUIProtocol`** *(gated behind `compiler-ir`, enabled by default)* — plain build-time authoring IR used by the parser, codegen crates, and `webui inspect`. Use `WebUIProtocol::to_bytes` / `WebUIProtocol::from_bytes` (or `CompactProtocol::from_ir` / `CompactProtocol::from_bytes`) for validated encoding and decoding.
 
 ## Features
 

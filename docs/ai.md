@@ -2129,7 +2129,8 @@ and `basePath` are preserved. See
 ## Server integration
 
 Choose a supported [host binding](/build/integrations/), load `protocol.bin`
-once, and reuse it with JSON state per request. Native bindings need a
+once, and reuse it with JSON state per request. In Rust, load it with
+[`Protocol::from_bytes`](/build/integrations/rust). Native bindings need a
 compatible platform library; WASM is a separate browser-hosted option. Rust
 hosts that prefer peak throughput over runtime `protocol.bin` hot-loading can
 also opt into build-time AOT codegen via `microsoft-webui-codegen-rust` in

@@ -101,7 +101,7 @@ fn replay_fuzz_protocol_decode_corpus() {
             let _ = compact.to_ir();
         }
         let _ = CompactShard::from_bytes(&data);
-        let _ = Protocol::from_protobuf(&data);
+        let _ = Protocol::from_bytes(&data);
     }
 }
 

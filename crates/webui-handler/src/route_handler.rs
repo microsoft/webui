@@ -124,7 +124,7 @@ impl Protocol {
     /// # Errors
     ///
     /// Returns a protocol error when `bytes` is not a valid WebUI `WUP2` artifact.
-    pub fn from_protobuf(bytes: &[u8]) -> std::result::Result<Self, webui_protocol::ProtocolError> {
+    pub fn from_bytes(bytes: &[u8]) -> std::result::Result<Self, webui_protocol::ProtocolError> {
         let protocol = CompactProtocol::from_bytes(bytes)?;
         if let Some(error) = Self::validate_component_style_metadata(&protocol) {
             return Err(webui_protocol::ProtocolError::Validation(error));
@@ -138,7 +138,7 @@ impl Protocol {
     /// # Errors
     ///
     /// Returns a protocol error when `bytes` is not a valid WebUI `WUP2` artifact.
-    pub fn from_protobuf_owned(
+    pub fn from_owned_bytes(
         bytes: Vec<u8>,
     ) -> std::result::Result<Self, webui_protocol::ProtocolError> {
         let protocol = CompactProtocol::from_bytes(&bytes)?;
@@ -420,7 +420,7 @@ impl Protocol {
 
     /// Decode a route-split [`webui_protocol::ProtocolShell`] binary (`shell.<64-hex>.bin`).
     #[cfg(feature = "shards")]
-    pub fn from_shell_protobuf(
+    pub fn from_shell_bytes(
         bytes: &[u8],
     ) -> std::result::Result<Self, webui_protocol::ProtocolError> {
         crate::shards::store::protocol_from_shell_bytes(bytes)
@@ -490,7 +490,7 @@ impl Protocol {
     ) -> Result<crate::shards::PreparedShardRoute, HandlerError> {
         let Some(store) = self.shards.as_ref() else {
             return Err(HandlerError::Invariant(
-                "prepare_shard_route() requires a Protocol loaded via from_shell_protobuf()"
+                "prepare_shard_route() requires a Protocol loaded via from_shell_bytes()"
                     .to_string(),
             ));
         };
@@ -502,7 +502,7 @@ impl Protocol {
     pub fn load_shard(&self, shard_id: u32, bytes: &[u8]) -> Result<(), HandlerError> {
         let Some(store) = self.shards.as_ref() else {
             return Err(HandlerError::Invariant(
-                "load_shard() requires a Protocol loaded via from_shell_protobuf()".to_string(),
+                "load_shard() requires a Protocol loaded via from_shell_bytes()".to_string(),
             ));
         };
         store.load_shard(self, shard_id, bytes)
@@ -5774,8 +5774,8 @@ mod tests {
             },
         );
         let protocol = WebUIProtocol::with_tokens(fragments, vec!["colorBrand".to_string()]);
-        let bytes = protocol.to_protobuf().unwrap();
-        let prepared = Protocol::from_protobuf(&bytes).unwrap();
+        let bytes = protocol.to_bytes().unwrap();
+        let prepared = Protocol::from_bytes(&bytes).unwrap();
 
         assert!(prepared.protocol().named_root("index.html").is_some());
         assert_eq!(prepared.tokens(), ["colorBrand"]);

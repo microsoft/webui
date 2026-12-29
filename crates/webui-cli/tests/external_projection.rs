@@ -228,7 +228,7 @@ fn compile(root: &Path, proof: &[&str]) -> Result<WebUIProtocol> {
             String::from_utf8_lossy(&output.stdout)
         );
     }
-    Ok(WebUIProtocol::from_protobuf(&fs::read(
+    Ok(WebUIProtocol::from_bytes(&fs::read(
         root.join("dist/protocol.bin"),
     )?)?)
 }

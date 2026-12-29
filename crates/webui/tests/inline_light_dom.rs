@@ -46,7 +46,7 @@ fn render_ssr(
     protocol_bytes: &[u8],
     state: &serde_json::Value,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let protocol = Protocol::from_protobuf(protocol_bytes)?;
+    let protocol = Protocol::from_bytes(protocol_bytes)?;
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let mut writer = CaptureWriter::default();
     handler.render(

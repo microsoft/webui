@@ -157,7 +157,7 @@ pub struct ComponentAssetStylePreload {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 #[derive(Clone, PartialEq, Debug, Default)]
-pub struct WebUiProtocol {
+pub struct WebUIProtocol {
     pub fragments: HashMap<String, FragmentList>,
     pub tokens: Vec<String>,
     pub components: HashMap<String, ComponentData>,
@@ -178,7 +178,7 @@ pub struct WebUiProtocol {
     pub hydration_reads: HashMap<String, HydrationReadPlan>,
 }
 
-impl WebUiProtocol {
+impl WebUIProtocol {
     #[must_use]
     pub fn css_strategy(&self) -> CssStrategy {
         CssStrategy::try_from(self.css_strategy).unwrap_or_default()

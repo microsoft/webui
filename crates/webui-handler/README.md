@@ -89,7 +89,7 @@ By default, `microsoft-webui-handler` enables `streaming-tape`, `fast-plugins`,
   across streaming steps.
 - `fast-plugins` *(default)*: Includes FAST v2/v3 hydration marker plugins.
 - `derive` *(default)*: Re-exports `#[derive(WebUIState)]`.
-- `shards`: Enables opt-in route-split protocol sharding (`Protocol::from_shell_protobuf`,
+- `shards`: Enables opt-in route-split protocol sharding (`Protocol::from_shell_bytes`,
   `prepare_shard_route`, `load_shard`, `evict_shard`).
 - `packs`: Build-time content-addressed lazy-region packs (implies `serde-json`).
 - `slim-core`: Opt-out size profile used by `microsoft-webui-wasm`'s

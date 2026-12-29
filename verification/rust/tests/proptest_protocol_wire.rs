@@ -93,8 +93,8 @@ proptest! {
     fn component_data_optional_zero_and_fields_roundtrip(comp in arb_component_data()) {
         let mut protocol = WebUIProtocol::default();
         protocol.components.insert("x-comp".to_string(), comp.clone());
-        let encoded = protocol.to_protobuf().expect("encode WUP2");
-        let decoded = WebUIProtocol::from_protobuf(&encoded).expect("decode WUP2");
+        let encoded = protocol.to_bytes().expect("encode WUP2");
+        let decoded = WebUIProtocol::from_bytes(&encoded).expect("decode WUP2");
         prop_assert_eq!(decoded.components.get("x-comp"), Some(&comp));
     }
 
@@ -162,15 +162,15 @@ proptest! {
             },
         );
 
-        let det1 = protocol.to_protobuf_deterministic().expect("det encode 1");
-        let det2 = protocol.to_protobuf_deterministic().expect("det encode 2");
+        let det1 = protocol.to_bytes().expect("det encode 1");
+        let det2 = protocol.to_bytes().expect("det encode 2");
         prop_assert_eq!(&det1, &det2, "deterministic encoding must be reproducible");
 
         let compact = CompactProtocol::from_bytes(&det1).expect("decode compact");
         let decoded = compact.to_ir();
         // Named roots keep exact keys; internal synthetic `<if>` branch gets `~f{slot:06}`
         // and re-encoding must be 100% idempotent byte-for-byte.
-        let det3 = decoded.to_protobuf().expect("re-encode decoded IR");
+        let det3 = decoded.to_bytes().expect("re-encode decoded IR");
         prop_assert_eq!(&det1, &det3, "WUP2 encode -> to_ir -> encode must be byte-idempotent");
 
         // Semantic oracle: verify every fragment op, condition tree, and catalog table matches input IR.
@@ -256,9 +256,9 @@ proptest! {
             },
         );
         let protocol = WebUIProtocol::new(fragments);
-        let bytes = protocol.to_protobuf().expect("encode");
-        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode");
-        let reencoded = decoded.to_protobuf().expect("re-encode");
+        let bytes = protocol.to_bytes().expect("encode");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode");
+        let reencoded = decoded.to_bytes().expect("re-encode");
         prop_assert_eq!(bytes, reencoded);
     }
 }
@@ -280,7 +280,7 @@ fn component_optional_zero_vs_none_is_preserved() {
             ..Default::default()
         },
     );
-    let decoded = WebUIProtocol::from_protobuf(&proto.to_protobuf().expect("encode"))
+    let decoded = WebUIProtocol::from_bytes(&proto.to_bytes().expect("encode"))
         .expect("decode");
     assert_eq!(decoded.components["c-none"].navigation_mode, None);
     assert_eq!(decoded.components["c-zero"].navigation_mode, Some(0));

@@ -66,7 +66,7 @@ directly.
 
 | Case | Boundary included | What it tells you |
 |---|---|---|
-| `protocol/new` | Node `Buffer` -> N-API -> protobuf decode/index | `Protocol` construction after the addon is loaded |
+| `protocol/new` | Node `Buffer` -> N-API -> WUP2 decode/index | `Protocol` construction after the addon is loaded |
 | `prepare-state/N` | Pre-serialized JSON -> N-API -> JSON parse -> immutable native snapshot | One-time preparation cost for repeated state |
 | `render/json-string/N` | JS string -> N-API -> JSON parse -> Rust render -> external Node `Buffer` | canonical buffered response when state is already serialized |
 | `render/object/N` | `JSON.stringify` plus the JSON-string path | public-package cost for the common object-state API |

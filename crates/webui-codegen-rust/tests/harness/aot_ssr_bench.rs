@@ -53,7 +53,7 @@ fn bench_todo_100_abba(c: &mut Criterion) {
         .parse(&json_str)
         .unwrap_or_else(|e| panic!("failed to parse JsonTape benchmark state: {e}"));
 
-    let proto = Protocol::from_protobuf(fx::TODO_100_PROTO)
+    let proto = Protocol::from_bytes(fx::TODO_100_PROTO)
         .unwrap_or_else(|e| panic!("failed to decode protocol: {e}"));
     let handler_webui = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let handler_plain = WebUIHandler::new();

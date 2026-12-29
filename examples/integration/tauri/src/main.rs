@@ -42,7 +42,7 @@ impl Snapshot {
             .dist_dir
             .canonicalize()
             .context("build directory not found; build the WebUI app first")?;
-        let protocol = Protocol::from_protobuf(&assets::read_bounded(&root.join("protocol.bin"))?)
+        let protocol = Protocol::from_bytes(&assets::read_bounded(&root.join("protocol.bin"))?)
             .context("invalid protocol.bin; rebuild with this checkout's WebUI CLI")?;
         let mut state: serde_json::Value =
             serde_json::from_slice(&assets::read_bounded(&options.state)?)
@@ -226,7 +226,7 @@ mod tests {
                 ..Default::default()
             },
         )]));
-        std::fs::write(dir.path().join("protocol.bin"), protocol.to_protobuf()?)?;
+        std::fs::write(dir.path().join("protocol.bin"), protocol.to_bytes()?)?;
         let state = dir.path().join("state.json");
         std::fs::write(&state, br#"{"title":"Hello <Tauri>"}"#)?;
         let snapshot = Snapshot::load(&Options {
@@ -317,7 +317,7 @@ mod tests {
             },
         )]));
         protocol.tokens = vec!["color".into()];
-        std::fs::write(dir.path().join("protocol.bin"), protocol.to_protobuf()?)?;
+        std::fs::write(dir.path().join("protocol.bin"), protocol.to_bytes()?)?;
         let state = dir.path().join("state.json");
         std::fs::write(&state, br#"{"tokens":{"light":"--color:seed;"}}"#)?;
         let options = Options {
