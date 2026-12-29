@@ -2281,6 +2281,7 @@ dependencies = [
  "microsoft-webui-test-utils",
  "serde",
  "serde_json",
+ "zmij",
 ]
 
 [[package]]

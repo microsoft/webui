@@ -10,7 +10,7 @@
 //! Strictly opt-in for MPA apps that do not load `WebUIRouter`. Iterative,
 //! zero recursion, zero regular expressions.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtocol};
 
@@ -105,8 +105,8 @@ pub struct MpaRoutePatterns {
 /// mutating/action route patterns reachable from `entry_id`.
 #[must_use]
 pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> MpaRoutePatterns {
-    let mut allow: BTreeSet<String> = BTreeSet::new();
-    let mut exclude: BTreeSet<String> = BTreeSet::new();
+    let mut allow: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
     let mut visited_records: HashSet<&str> = HashSet::new();
     let mut record_stack: Vec<&str> = vec![entry_id];
 
@@ -130,10 +130,11 @@ pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> M
         }
     }
 
-    MpaRoutePatterns {
-        allow: allow.into_iter().collect(),
-        exclude: exclude.into_iter().collect(),
-    }
+    crate::small_sort::sort(&mut allow);
+    allow.dedup();
+    crate::small_sort::sort(&mut exclude);
+    exclude.dedup();
+    MpaRoutePatterns { allow, exclude }
 }
 
 /// Collect sorted, deduplicated URLPattern `href_matches` globs for all
@@ -149,8 +150,8 @@ pub fn collect_get_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> V
 
 fn collect_route_patterns_iterative(
     root: &WebUIFragmentRoute,
-    allow: &mut BTreeSet<String>,
-    exclude: &mut BTreeSet<String>,
+    allow: &mut Vec<String>,
+    exclude: &mut Vec<String>,
 ) {
     let mut stack: Vec<(String, bool, &WebUIFragmentRoute)> = vec![("/".to_string(), false, root)];
     while let Some((prefix, parent_mutating, route)) = stack.pop() {
@@ -159,11 +160,11 @@ fn collect_route_patterns_iterative(
             parent_mutating || !route.invalidates.is_empty() || path_looks_mutating(&joined);
         if let Some(pattern) = route_path_to_url_pattern(&joined) {
             if is_mutating {
-                exclude.insert(pattern);
+                exclude.push(pattern);
             } else if route.exact || route.children.is_empty() {
                 // Only add leaf routes or exact routes so a catch-all "/" shell
                 // does not silently match excluded child mutation routes.
-                allow.insert(pattern);
+                allow.push(pattern);
             }
         }
         for child in &route.children {
@@ -243,13 +244,16 @@ pub fn write_mpa_head_tags_with_excludes(
             "},{\"not\":{\"selector_matches\":\"[data-no-speculate], [rel~=nofollow], [download]\"}}",
         )?;
         if !auto_excludes.is_empty() || !config.exclude_patterns.is_empty() {
-            let mut merged: BTreeSet<&str> = BTreeSet::new();
+            let mut merged: Vec<&str> =
+                Vec::with_capacity(auto_excludes.len() + config.exclude_patterns.len());
             for pat in auto_excludes {
-                merged.insert(pat.as_str());
+                merged.push(pat.as_str());
             }
             for pat in &config.exclude_patterns {
-                merged.insert(pat.as_str());
+                merged.push(pat.as_str());
             }
+            crate::small_sort::sort(&mut merged);
+            merged.dedup();
             writer.write(",{\"not\":{\"href_matches\":[")?;
             for (idx, item) in merged.into_iter().enumerate() {
                 if idx > 0 {

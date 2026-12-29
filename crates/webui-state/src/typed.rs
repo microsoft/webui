@@ -519,6 +519,7 @@ impl<'a, V: StateSource, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynR
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynRef<'a>>
     for &'a serde_json::Map<String, serde_json::Value>
 {
@@ -528,6 +529,7 @@ impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynRef<'a>>
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl<'a, const KEY_HASH: u64> TypedField<'a, KEY_HASH, TypedDynRef<'a>> for &'a serde_json::Value {
     #[inline]
     fn webui_typed_field(self, _tag: FieldTag<KEY_HASH>, key: &str) -> TypedDynRef<'a> {
@@ -796,6 +798,7 @@ where
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl<'a> TypedIterable<'a> for &'a serde_json::Value {
     type Item = &'a serde_json::Value;
     type Iter = std::slice::Iter<'a, serde_json::Value>;
@@ -849,6 +852,7 @@ impl<'a, K, V> TypedIterable<'a> for &'a BTreeMap<K, V> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl<'a> TypedIterable<'a> for &'a serde_json::Map<String, serde_json::Value> {
     type Item = TypedAbsent;
     type Iter = std::iter::Empty<TypedAbsent>;
@@ -1207,6 +1211,7 @@ impl<A: TypedLength, B: TypedLength> TypedLength for TypedEither<A, B> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl TypedLength for &serde_json::Value {
     #[inline]
     fn typed_length(self) -> TypedMaybe<u64> {

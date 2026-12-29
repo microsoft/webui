@@ -69,7 +69,12 @@ pub fn run() -> Result<(), String> {
     }
 
     // Verify independently selectable handler feature subsets compile for wasm32.
-    for subset in ["handler-lite", "handler-streaming", "handler-partial"] {
+    for subset in [
+        "handler-core",
+        "handler-lite",
+        "handler-streaming",
+        "handler-partial",
+    ] {
         check_wasm_subset(subset)?;
     }
 

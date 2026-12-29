@@ -1790,6 +1790,7 @@ dependencies = [
  "microsoft-webui-state-derive",
  "serde",
  "serde_json",
+ "zmij",
 ]
 
 [[package]]

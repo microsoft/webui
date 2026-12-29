@@ -37,24 +37,24 @@ pub(crate) enum WasmError {
     Protocol(webui_protocol::ProtocolError),
 
     /// State JSON could not be decoded.
-    #[cfg(feature = "handler-lite")]
+    #[cfg(feature = "handler-core")]
     State(String),
 
     /// Rendering failed.
-    #[cfg(feature = "handler-lite")]
+    #[cfg(feature = "handler-core")]
     Render(webui_handler::HandlerError),
 
     /// A requested handler plugin name is not recognized.
-    #[cfg(feature = "handler-lite")]
+    #[cfg(feature = "handler-core")]
     UnknownPlugin(String),
 
     /// A FAST hydration plugin was requested in a WASM bundle, which only ships
     /// plain SSR and the `"webui"` plugin.
-    #[cfg(feature = "handler-lite")]
+    #[cfg(feature = "handler-core")]
     UnsupportedFastPlugin(String),
 
     /// The JavaScript render options object was invalid.
-    #[cfg(feature = "handler-lite")]
+    #[cfg(feature = "handler-core")]
     InvalidOptions(String),
 }
 
@@ -72,20 +72,20 @@ impl fmt::Display for WasmError {
             #[cfg(feature = "all")]
             Self::ComponentModules(diag) => write!(f, "{diag}"),
             Self::Protocol(err) => write!(f, "Protocol error: {err}"),
-            #[cfg(feature = "handler-lite")]
+            #[cfg(feature = "handler-core")]
             Self::State(msg) => write!(f, "State JSON error: {msg}"),
-            #[cfg(feature = "handler-lite")]
+            #[cfg(feature = "handler-core")]
             Self::Render(err) => write!(f, "{err}"),
-            #[cfg(feature = "handler-lite")]
+            #[cfg(feature = "handler-core")]
             Self::UnknownPlugin(name) => {
                 write!(f, "Unknown plugin: {name}. Use \"webui\" or omit the plugin for plain SSR.")
             }
-            #[cfg(feature = "handler-lite")]
+            #[cfg(feature = "handler-core")]
             Self::UnsupportedFastPlugin(name) => write!(
                 f,
                 "Plugin \"{name}\" is not included in WASM bundles. Use a native Rust, Node, or FFI host for FAST hydration, or use \"webui\" / plain SSR in WASM."
             ),
-            #[cfg(feature = "handler-lite")]
+            #[cfg(feature = "handler-core")]
             Self::InvalidOptions(msg) => write!(f, "Invalid render options: {msg}"),
         }
     }
@@ -97,7 +97,7 @@ impl std::error::Error for WasmError {
             #[cfg(feature = "parser")]
             Self::Parse(err) => Some(err),
             Self::Protocol(err) => Some(err),
-            #[cfg(feature = "handler-lite")]
+            #[cfg(feature = "handler-core")]
             Self::Render(err) => Some(err),
             _ => None,
         }
@@ -117,7 +117,7 @@ impl From<webui_protocol::ProtocolError> for WasmError {
     }
 }
 
-#[cfg(feature = "handler-lite")]
+#[cfg(feature = "handler-core")]
 impl From<webui_handler::HandlerError> for WasmError {
     fn from(err: webui_handler::HandlerError) -> Self {
         Self::Render(err)

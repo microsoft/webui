@@ -16,6 +16,7 @@
 //! - **Attribute bindings**: ` data-fe="COUNT"`
 use super::HandlerPlugin;
 use crate::{HandlerError, ResponseWriter, Result};
+#[cfg(feature = "serde-json")]
 use serde_json::Value;
 use std::fmt::Write;
 use webui_protocol::FastElementData;
@@ -169,6 +170,7 @@ impl HandlerPlugin for FastV3HydrationPlugin {
 
     /// FAST emits scalar attributes on route component elements.
     /// Components read these via `@attr` and their connection lifecycle.
+    #[cfg(feature = "serde-json")]
     fn write_route_component_state(
         &self,
         state: &Value,

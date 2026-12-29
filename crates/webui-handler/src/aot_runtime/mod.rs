@@ -342,7 +342,7 @@ impl<'a, 'protocol, 'state: 'a> AotStreamingProps<'a, 'protocol, 'state> {
         }
         if let Some(entry) = self.owned.get(name) {
             return match entry {
-                crate::ScopeEntry::Present(v) => PropValue::Value(StateRef::from_json_value(v)),
+                crate::ScopeEntry::Present(v) => PropValue::Value(v.as_state_ref()),
                 crate::ScopeEntry::Absent => PropValue::Absent,
             };
         }
@@ -1018,7 +1018,10 @@ fn parse_string_number(s: &str) -> Result<f64> {
 #[cold]
 #[inline(never)]
 fn non_numeric_error(val: StateRef<'_>) -> HandlerError {
-    HandlerError::Evaluation(format!("Type error: Cannot convert to number: {val:?}"))
+    HandlerError::Evaluation(format!(
+        "Type error: Cannot convert to number: {}",
+        val.kind_name()
+    ))
 }
 
 /// Maximum integer magnitude represented exactly in IEEE 754 `f64` (`2^53`).

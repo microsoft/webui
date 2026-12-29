@@ -10,6 +10,8 @@
 
 mod parser;
 
+pub use parser::unescape_json_string;
+
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
 use std::fmt;
@@ -724,12 +726,9 @@ impl<'a> TapeSeq<'a> {
         self.node_compact_raw(node_index)
     }
 
-    pub(crate) fn write_canonical_json_into(
-        self,
-        out: &mut Vec<u8>,
-    ) -> Result<(), serde_json::Error> {
+    pub(crate) fn write_canonical_json_into(self, out: &mut Vec<u8>) {
         let (input, arena, node_index) = self.parts();
-        write_tape_node_canonical_json(input, arena, node_index, out)
+        write_tape_node_canonical_json(input, arena, node_index, out);
     }
 }
 
@@ -826,16 +825,13 @@ impl<'a> TapeObj<'a> {
         self.node_compact_raw(header.node_index)
     }
 
-    pub(crate) fn write_canonical_json_into(
-        self,
-        out: &mut Vec<u8>,
-    ) -> Result<(), serde_json::Error> {
+    pub(crate) fn write_canonical_json_into(self, out: &mut Vec<u8>) {
         let (input, arena, header_index) = self.parts();
         let Some(header) = arena.objects.get(header_index as usize).copied() else {
             out.extend_from_slice(b"{}");
-            return Ok(());
+            return;
         };
-        write_tape_node_canonical_json(input, arena, header.node_index, out)
+        write_tape_node_canonical_json(input, arena, header.node_index, out);
     }
 
     #[inline]
@@ -1134,16 +1130,16 @@ struct TapeWriteCtx<'a> {
     arena: &'a TapeArena,
 }
 
-/// Iteratively serialize any `TapeArena` node to exact canonical `serde_json`
-/// JSON bytes into `out`, copying validated raw slices directly for every
-/// canonical node (strings, integers, canonical floats, bools, null, sorted
-/// objects, and primitive arrays) and using zero-scan key copies for unescaped keys.
+/// Iteratively serialize any `TapeArena` node to exact canonical JSON bytes
+/// into `out`, copying validated raw slices directly for every canonical node
+/// (strings, integers, canonical floats, bools, null, sorted objects, and
+/// primitive arrays) and using zero-scan key copies for unescaped keys.
 pub(crate) fn write_tape_node_canonical_json(
     input: &str,
     arena: &TapeArena,
     root_index: u32,
     out: &mut Vec<u8>,
-) -> Result<(), serde_json::Error> {
+) {
     let ctx = TapeWriteCtx {
         input,
         input_bytes: input.as_bytes(),
@@ -1152,7 +1148,7 @@ pub(crate) fn write_tape_node_canonical_json(
     };
     let mut stack: Vec<TapeWriteFrame> = Vec::with_capacity(8);
 
-    push_tape_node(&ctx, root_index, out, &mut stack)?;
+    push_tape_node(&ctx, root_index, out, &mut stack);
 
     while let Some(top) = stack.last_mut() {
         match *top {
@@ -1167,7 +1163,7 @@ pub(crate) fn write_tape_node_canonical_json(
                         cur: cur + 1,
                     };
                     if let Some(&child_idx) = ctx.arena.children.get(cur as usize) {
-                        push_tape_node(&ctx, child_idx, out, &mut stack)?;
+                        push_tape_node(&ctx, child_idx, out, &mut stack);
                     }
                 } else {
                     out.push(b']');
@@ -1195,10 +1191,10 @@ pub(crate) fn write_tape_node_canonical_json(
                             }
                         } else {
                             let key = member.key_str(ctx.input, ctx.unescaped);
-                            serde_json::to_writer(&mut *out, key)?;
+                            crate::json_writer::write_json_str(out, key);
                             out.push(b':');
                         }
-                        push_tape_node(&ctx, member.value_node, out, &mut stack)?;
+                        push_tape_node(&ctx, member.value_node, out, &mut stack);
                     }
                 } else {
                     out.push(b'}');
@@ -1207,7 +1203,6 @@ pub(crate) fn write_tape_node_canonical_json(
             }
         }
     }
-    Ok(())
 }
 
 #[inline]
@@ -1216,17 +1211,17 @@ fn push_tape_node(
     node_index: u32,
     out: &mut Vec<u8>,
     stack: &mut Vec<TapeWriteFrame>,
-) -> Result<(), serde_json::Error> {
+) {
     let Some(node) = ctx.arena.nodes.get(node_index as usize).copied() else {
         out.extend_from_slice(b"null");
-        return Ok(());
+        return;
     };
     if (node.raw_end_and_flags & NODE_NON_COMPACT) == 0 {
         let start = node.raw_start as usize;
         let end = (node.raw_end_and_flags & NODE_RAW_END_MASK) as usize;
         if let Some(raw) = ctx.input_bytes.get(start..end) {
             out.extend_from_slice(raw);
-            return Ok(());
+            return;
         }
     }
     match node.kind {
@@ -1241,12 +1236,11 @@ fn push_tape_node(
                     cur: start,
                 });
             }
-            Ok(())
         }
         TapeKind::Object(header_index) => {
             let Some(header) = ctx.arena.objects.get(header_index as usize).copied() else {
                 out.extend_from_slice(b"{}");
-                return Ok(());
+                return;
             };
             if header.len == 0 {
                 out.extend_from_slice(b"{}");
@@ -1258,19 +1252,12 @@ fn push_tape_node(
                     cur: header.members_start,
                 });
             }
-            Ok(())
         }
-        TapeKind::Null => {
-            out.extend_from_slice(b"null");
-            Ok(())
-        }
-        TapeKind::Bool(b) => {
-            out.extend_from_slice(if b { b"true" } else { b"false" });
-            Ok(())
-        }
-        TapeKind::Int(i) => serde_json::to_writer(&mut *out, &i),
-        TapeKind::Uint(u) => serde_json::to_writer(&mut *out, &u),
-        TapeKind::Float(f) => serde_json::to_writer(&mut *out, &f),
+        TapeKind::Null => out.extend_from_slice(b"null"),
+        TapeKind::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
+        TapeKind::Int(i) => crate::json_writer::write_json_i64(out, i),
+        TapeKind::Uint(u) => crate::json_writer::write_json_u64(out, u),
+        TapeKind::Float(f) => crate::json_writer::write_json_f64(out, f),
         TapeKind::BorrowedStr => {
             let s = ctx
                 .input
@@ -1279,14 +1266,14 @@ fn push_tape_node(
                         ..((node.raw_end_and_flags & NODE_RAW_END_MASK) as usize).saturating_sub(1),
                 )
                 .unwrap_or("");
-            serde_json::to_writer(&mut *out, s)
+            crate::json_writer::write_json_str(out, s);
         }
         TapeKind::EscapedStr { start, len } => {
             let s = ctx
                 .unescaped
                 .get(start as usize..start as usize + len as usize)
                 .unwrap_or("");
-            serde_json::to_writer(&mut *out, s)
+            crate::json_writer::write_json_str(out, s);
         }
     }
 }

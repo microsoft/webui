@@ -6,16 +6,33 @@
 //! This crate provides functionality to process and render WebUI protocols
 //! into final HTML output based on provided data.
 
+#[cfg(feature = "serde-json")]
 #[doc(hidden)]
 pub mod aot_runtime;
 pub mod css_module;
+#[cfg(any(
+    not(feature = "virtual-ssr"),
+    not(feature = "mpa"),
+    not(feature = "lazy-regions"),
+    not(feature = "hydration-reads"),
+))]
+mod feature_stubs;
 pub(crate) mod html_encode;
+#[cfg(feature = "hydration-reads")]
 mod hydration_reads;
+#[cfg(not(feature = "hydration-reads"))]
+use feature_stubs::hydration_reads;
+#[cfg(feature = "lazy-regions")]
 mod lazy;
+#[cfg(not(feature = "lazy-regions"))]
+use feature_stubs::lazy;
 mod lazy_pack;
 #[cfg(feature = "packs")]
 pub mod lazy_packs;
+#[cfg(feature = "mpa")]
 pub mod mpa;
+#[cfg(not(feature = "mpa"))]
+pub use feature_stubs::mpa;
 pub mod plugin;
 mod render_capacity;
 mod response_writer;
@@ -25,7 +42,10 @@ pub(crate) mod route_renderer;
 pub(crate) mod small_sort;
 pub(crate) mod streaming;
 mod template_assets;
+#[cfg(feature = "virtual-ssr")]
 pub(crate) mod virtual_ssr;
+#[cfg(not(feature = "virtual-ssr"))]
+pub(crate) use feature_stubs::virtual_ssr;
 
 #[doc(hidden)]
 pub use html_encode::{append_escaped_to_bytes, append_escaped_to_string};
@@ -50,7 +70,7 @@ pub use webui_state::__derive::WebUIStateFacade;
 #[cfg(feature = "derive")]
 pub use webui_state::__derive::WebUIStateHandler as WebUIState;
 #[doc(hidden)]
-pub use webui_state::serde_json_preserves_order;
+pub use webui_state::{format_i64_bytes, format_u64_bytes, serde_json_preserves_order};
 pub use webui_state::{
     with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, PatchedStateObject,
     StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource,
@@ -78,8 +98,9 @@ use plugin::{
 };
 use route_handler::{ComponentReachabilityIndex, PreparedShadowStyle};
 use route_matcher::CompiledRouteIndex;
-use serde::ser::SerializeMap;
+#[cfg(feature = "serde-json")]
 use serde::Serialize;
+#[cfg(feature = "serde-json")]
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
@@ -89,6 +110,8 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{LazyLock, OnceLock};
+#[cfg(feature = "serde-json")]
+pub use streaming::StreamingState;
 use streaming::{
     consume_streaming_component_root, ensure_no_pending_streaming_root,
     prepare_generated_streaming_root, record_checkpoint_tag, streaming_template_already_sent,
@@ -97,7 +120,7 @@ use streaming::{
 };
 pub use streaming::{
     BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, BufferSink, SessionOptions,
-    SpanInstanceId, StreamStatus, StreamStep, StreamingResponse, StreamingSession, StreamingState,
+    SpanInstanceId, StreamStatus, StreamStep, StreamingResponse, StreamingSession,
     MAX_BOUNDARY_OCCURRENCES, MAX_CONTINUATION_DEPTH, MAX_KEYED_INSTANCES, MAX_SPAN_NESTING,
 };
 use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
@@ -106,6 +129,7 @@ use webui_protocol::{
     InitialStateStrategy, StateProjectionMode, WebUIFragment, WebUIProtocol,
 };
 use webui_state::find_in_state_ref;
+use webui_state::{write_json_str, write_state_ref_json, OwnedValue};
 
 /// Error types for the WebUI handler.
 #[derive(Debug)]
@@ -469,27 +493,25 @@ struct StateWithoutSelectedKeys<'a> {
     keys: KeyView<'a>,
 }
 
-impl Serialize for StateWithoutSelectedKeys<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+impl StateWithoutSelectedKeys<'_> {
+    fn write_json(&self, out: &mut Vec<u8>) {
         let Some(obj) = self.value.as_object() else {
-            return serializer.serialize_map(Some(0))?.end();
+            out.extend_from_slice(b"{}");
+            return;
         };
-        let mut out = serializer.serialize_map(None)?;
-        let mut error: Option<S::Error> = None;
+        out.push(b'{');
+        let mut first = true;
         obj.for_each_entry(&mut |key, value| {
-            if error.is_none() && key != STATE_INJECT_KEY && !self.keys.contains(key) {
-                if let Err(err) = out.serialize_entry(key, &value) {
-                    error = Some(err);
+            if key != STATE_INJECT_KEY && !self.keys.contains(key) {
+                if !std::mem::replace(&mut first, false) {
+                    out.push(b',');
                 }
+                write_json_str(out, key);
+                out.push(b':');
+                write_state_ref_json(out, value);
             }
         });
-        if let Some(err) = error {
-            return Err(err);
-        }
-        out.end()
+        out.push(b'}');
     }
 }
 
@@ -791,6 +813,7 @@ impl<'a> RenderOptions<'a> {
 /// the stored factory function, allowing concurrent renders with `&self`.
 pub struct WebUIHandler {
     plugin_factory: Option<fn() -> Box<dyn HandlerPlugin>>,
+    #[cfg(feature = "serde-json")]
     aot_streaming_hook: Option<aot_runtime::AotStreamingComponentHook>,
 }
 
@@ -851,7 +874,7 @@ impl VisibleLoopScope {
 /// attributes, empty text signals, falsy conditions).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ScopeEntry {
-    Present(Value),
+    Present(OwnedValue),
     Absent,
 }
 
@@ -1001,14 +1024,14 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
     fn clone_into_owned(&self, target: &mut ScopeMap) {
         for (name, value) in self.inline[..self.inline_len].iter().flatten() {
             let owned = match value {
-                BorrowedScopeValue::Present(v) => ScopeEntry::Present(v.to_value()),
+                BorrowedScopeValue::Present(v) => ScopeEntry::Present(v.to_owned_value()),
                 BorrowedScopeValue::Absent => ScopeEntry::Absent,
             };
             target.insert((*name).to_owned(), owned);
         }
         for (name, value) in &self.overflow {
             let owned = match value {
-                BorrowedScopeValue::Present(v) => ScopeEntry::Present(v.to_value()),
+                BorrowedScopeValue::Present(v) => ScopeEntry::Present(v.to_owned_value()),
                 BorrowedScopeValue::Absent => ScopeEntry::Absent,
             };
             target.insert((*name).to_owned(), owned);
@@ -1545,9 +1568,11 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Original root `&serde_json::Value` when the caller rendered directly
     /// from a `serde_json::Value`, allowing legacy `&Value` plugin hooks to
     /// borrow without cloning.
+    #[cfg(feature = "serde-json")]
     pub(crate) root_json_value: Option<&'state Value>,
     /// Lazily materialized owned `Value` shared across nested routes when a
     /// legacy `HandlerPlugin` only implements `write_route_component_state(&Value)`.
+    #[cfg(feature = "serde-json")]
     pub(crate) materialized_route_state: OnceCell<Value>,
     pub(crate) writer: &'output mut dyn ResponseWriter,
     pub(crate) local_vars: ScopeMap,
@@ -1992,33 +2017,29 @@ impl<'a> EmittedStyleUnits<'a> {
     }
 }
 
-struct ComponentAssetStyleManifest<'a>(&'a [ComponentAssetStylePreload]);
-
-impl Serialize for ComponentAssetStyleManifest<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for entry in self.0 {
-            map.serialize_entry(&entry.root, &entry.style_hrefs)?;
-        }
-        map.end()
-    }
-}
-
-fn serialize_component_asset_style_manifest(
-    preloads: &[ComponentAssetStylePreload],
-) -> std::result::Result<String, serde_json::Error> {
+fn serialize_component_asset_style_manifest(preloads: &[ComponentAssetStylePreload]) -> String {
     if preloads.is_empty() {
-        return Ok(String::new());
+        return String::new();
     }
-    let json = serde_json::to_string(&ComponentAssetStyleManifest(preloads))?;
-    if json.contains("</") {
-        Ok(json.replace("</", "<\\/"))
-    } else {
-        Ok(json)
+    let mut buf = Vec::with_capacity(preloads.len() * 48);
+    buf.push(b'{');
+    for (idx, entry) in preloads.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        write_json_str(&mut buf, &entry.root);
+        buf.extend_from_slice(b":[");
+        for (href_idx, href) in entry.style_hrefs.iter().enumerate() {
+            if href_idx > 0 {
+                buf.push(b',');
+            }
+            write_json_str(&mut buf, href);
+        }
+        buf.push(b']');
     }
+    buf.push(b'}');
+    escape_script_close_in_place(&mut buf, 0);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 /// Deduplicated Light component asset stylesheet hrefs, in first-use order.
@@ -2072,7 +2093,7 @@ fn set_borrowed_component_attr<'protocol, 'state>(
 fn set_owned_component_attr<'protocol, 'state>(
     context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     name: &'protocol str,
-    value: Value,
+    value: OwnedValue,
 ) {
     context.component_borrowed_attrs.remove(name);
     context
@@ -2128,7 +2149,7 @@ pub(crate) enum WebUiBootstrapState<'a> {
     },
 }
 
-pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value> {
+pub(crate) struct WebUiBootstrap<'a> {
     pub(crate) build_id: &'a str,
     pub(crate) document_link_root: Option<&'a str>,
     pub(crate) style_inventory: &'a str,
@@ -2138,11 +2159,11 @@ pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value
     pub(crate) enclosing_span_instance_id: Option<u32>,
     pub(crate) pending_deferred: Option<u32>,
     pub(crate) state: WebUiBootstrapState<'a>,
-    pub(crate) chain: &'a [Value],
+    pub(crate) chain: &'a [crate::route_handler::RouteChainEntry],
     pub(crate) nonce: Option<&'a str>,
     pub(crate) css_hrefs: &'a [&'a str],
     pub(crate) style_specs: &'a [&'a str],
-    pub(crate) component_styles: &'a ComponentStyles,
+    pub(crate) component_styles: &'a crate::route_handler::BorrowedComponentStyleDelta<'a>,
     pub(crate) templates: &'a [WebUiTemplatePayload<'a>],
     pub(crate) virtual_seeds: &'a [virtual_ssr::VirtualSeedV1],
 }
@@ -2187,7 +2208,7 @@ pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
         if ch == '-' {
             capitalize_next = true;
         } else if capitalize_next {
-            buffer.extend(ch.to_uppercase());
+            buffer.push(ch.to_ascii_uppercase());
             capitalize_next = false;
         } else {
             buffer.push(ch);
@@ -2336,12 +2357,14 @@ pub(crate) fn write_usize(writer: &mut dyn ResponseWriter, mut n: usize) -> Resu
 ///
 /// Avoids serializing large `#webui-data` state trees into an intermediate
 /// `Vec<u8>` buffer, eliminating geometric reallocations and the second memcpy.
+#[cfg(feature = "serde-json")]
 pub(crate) struct ScriptSafeIoWriter<'a> {
     writer: &'a mut dyn ResponseWriter,
     pending_lt: bool,
     err: Option<HandlerError>,
 }
 
+#[cfg(feature = "serde-json")]
 impl<'a> ScriptSafeIoWriter<'a> {
     #[inline]
     pub(crate) fn new(writer: &'a mut dyn ResponseWriter) -> Self {
@@ -2390,6 +2413,7 @@ impl<'a> ScriptSafeIoWriter<'a> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl std::io::Write for ScriptSafeIoWriter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
@@ -2485,6 +2509,29 @@ fn escape_script_close_in_place(buf: &mut Vec<u8>, start: usize) {
     }
 }
 
+pub(crate) fn write_script_safe_json_with(
+    writer: &mut dyn ResponseWriter,
+    scratch: &mut Vec<u8>,
+    emit: impl FnOnce(&mut Vec<u8>),
+) -> Result<()> {
+    if let Some(buf) = writer.as_byte_buf_mut() {
+        let start = buf.len();
+        emit(buf);
+        escape_script_close_in_place(buf, start);
+        return Ok(());
+    }
+    scratch.clear();
+    emit(scratch);
+    escape_script_close_in_place(scratch, 0);
+    if let Some(result) = writer.write_raw_utf8_bytes(scratch) {
+        return result;
+    }
+    let json = std::str::from_utf8(scratch)
+        .map_err(|error| HandlerError::Rendering(format!("invalid JSON UTF-8: {error}")))?;
+    writer.write(json)
+}
+
+#[cfg(feature = "serde-json")]
 pub(crate) fn write_script_safe_json<T>(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
@@ -2493,10 +2540,6 @@ pub(crate) fn write_script_safe_json<T>(
 where
     T: Serialize + ?Sized,
 {
-    // Concrete byte-buffer writers (BytesSink, StreamingSink<Vec<u8>>, FlushBufferWriter)
-    // serialize directly into their Vec<u8> at full serde_json speed, then run one
-    // SIMD memchr scan over the appended slice — zero virtual calls, zero scratch
-    // allocation, and zero second memcpy.
     if let Some(buf) = writer.as_byte_buf_mut() {
         let start = buf.len();
         serde_json::to_writer(&mut *buf, value).map_err(|error| {
@@ -2570,52 +2613,74 @@ fn write_json_field_name(
     writer.write("\":")
 }
 
-fn write_json_field<T>(
+fn write_json_field_with(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
     wrote_field: &mut bool,
     name: &str,
-    value: &T,
-) -> Result<()>
-where
-    T: Serialize + ?Sized,
-{
+    emit: impl FnOnce(&mut Vec<u8>),
+) -> Result<()> {
     write_json_field_name(writer, wrote_field, name)?;
-    write_script_safe_json(writer, scratch, value)
+    write_script_safe_json_with(writer, scratch, emit)
 }
 
-/// Serialize wrapper that projects an SSR state object down to only the
-/// keys present in the build-time hydration allowlist.
-///
-/// This is the runtime half of the projected-hydration design: instead of
-/// serializing the entire application state (potentially megabytes) on every
-/// full-HTML render, only the fields a component actually hydrates are
-/// emitted. The request allowlist conservatively includes every reachable
-/// component's hydration keys so no field a component needs is dropped.
-///
-/// Projection is a payload boundary, not a secrecy boundary. Any key selected
-/// by compiled client metadata is browser-facing, so hosts must never place
-/// secrets in browser render state.
-///
-/// `keys` MUST be sorted and deduplicated. Projection iterates whichever side
-/// is smaller: hydration keys with direct map lookup for wide states, or state
-/// entries with binary-search membership for compact states. Non-object states
-/// carry nothing hydratable and serialize as an empty object.
+fn write_json_str_field(
+    writer: &mut dyn ResponseWriter,
+    scratch: &mut Vec<u8>,
+    wrote_field: &mut bool,
+    name: &str,
+    value: &str,
+) -> Result<()> {
+    write_json_field_with(writer, scratch, wrote_field, name, |buf| {
+        write_json_str(buf, value);
+    })
+}
+
+fn write_json_u64_field(
+    writer: &mut dyn ResponseWriter,
+    wrote_field: &mut bool,
+    name: &str,
+    value: u64,
+) -> Result<()> {
+    write_json_field_name(writer, wrote_field, name)?;
+    let mut num = [0u8; 20];
+    let bytes = webui_state::format_u64_bytes(value, &mut num);
+    writer.write(std::str::from_utf8(bytes).unwrap_or("0"))
+}
+
+fn write_json_str_slice_field(
+    writer: &mut dyn ResponseWriter,
+    scratch: &mut Vec<u8>,
+    wrote_field: &mut bool,
+    name: &str,
+    values: &[&str],
+) -> Result<()> {
+    write_json_field_with(writer, scratch, wrote_field, name, |buf| {
+        buf.push(b'[');
+        for (idx, &item) in values.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            write_json_str(buf, item);
+        }
+        buf.push(b']');
+    })
+}
+
 struct ProjectedState<'a> {
     value: StateRef<'a>,
     keys: KeyView<'a>,
 }
 
-impl Serialize for ProjectedState<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+impl ProjectedState<'_> {
+    fn write_json(&self, out: &mut Vec<u8>) {
         let Some(obj) = self.value.as_object() else {
-            return serializer.serialize_map(Some(0))?.end();
+            out.extend_from_slice(b"{}");
+            return;
         };
-
-        let mut out = serializer.serialize_map(None)?;
+        out.push(b'{');
+        let mut first = true;
+        #[cfg(feature = "serde-json")]
         if let Some(map) = obj.as_json_map() {
             if self.keys.len() < map.len() {
                 let mut previous = None;
@@ -2625,7 +2690,12 @@ impl Serialize for ProjectedState<'_> {
                     }
                     previous = Some(key);
                     if let Some(value) = map.get(key) {
-                        out.serialize_entry(key, value)?;
+                        if !std::mem::replace(&mut first, false) {
+                            out.push(b',');
+                        }
+                        write_json_str(out, key);
+                        out.push(b':');
+                        write_state_ref_json(out, StateRef::from_json_value(value));
                     }
                 }
             } else {
@@ -2634,15 +2704,19 @@ impl Serialize for ProjectedState<'_> {
                         continue;
                     }
                     if self.keys.contains(key.as_str()) {
-                        out.serialize_entry(key, value)?;
+                        if !std::mem::replace(&mut first, false) {
+                            out.push(b',');
+                        }
+                        write_json_str(out, key);
+                        out.push(b':');
+                        write_state_ref_json(out, StateRef::from_json_value(value));
                     }
                 }
             }
-            return out.end();
+            out.push(b'}');
+            return;
         }
 
-        // For derived structs and other StateObjects, keys are sorted and O(1) lookup
-        // produces exact deterministic sorted key order while touching only projected fields.
         let mut previous = None;
         for key in self.keys.iter() {
             if key == STATE_INJECT_KEY || previous == Some(key) {
@@ -2650,55 +2724,41 @@ impl Serialize for ProjectedState<'_> {
             }
             previous = Some(key);
             if let Some(value) = obj.get(key) {
-                out.serialize_entry(key, &value)?;
+                if !std::mem::replace(&mut first, false) {
+                    out.push(b',');
+                }
+                write_json_str(out, key);
+                out.push(b':');
+                write_state_ref_json(out, value);
             }
         }
-        out.end()
+        out.push(b'}');
     }
 }
 
-/// Serialize a state object with the reserved [`STATE_INJECT_KEY`] entry
-/// omitted.
-///
-/// The reserved key carries host-supplied boundary HTML, not application
-/// state, so it must never reach the client hydration payload — shipping it
-/// would both duplicate the markup as a JSON string and expose the host's
-/// inject channel to client code. Filtering happens during serialization so
-/// the state tree is never cloned.
 pub(crate) struct StateWithoutReservedKey<'a> {
     pub(crate) value: StateRef<'a>,
 }
 
-impl Serialize for StateWithoutReservedKey<'_> {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+impl StateWithoutReservedKey<'_> {
+    pub(crate) fn write_json(&self, out: &mut Vec<u8>) {
         let Some(obj) = self.value.as_object() else {
-            return self.value.serialize(serializer);
+            write_state_ref_json(out, self.value);
+            return;
         };
-        if let Some(map) = obj.as_json_map() {
-            let mut out = serializer.serialize_map(Some(map.len().saturating_sub(1)))?;
-            for (key, value) in map {
-                if key != STATE_INJECT_KEY {
-                    out.serialize_entry(key, value)?;
-                }
-            }
-            return out.end();
-        }
-        let mut out = serializer.serialize_map(Some(obj.len().saturating_sub(1)))?;
-        let mut error: Option<S::Error> = None;
+        out.push(b'{');
+        let mut first = true;
         obj.for_each_entry(&mut |key, value| {
-            if error.is_none() && key != STATE_INJECT_KEY {
-                if let Err(err) = out.serialize_entry(key, &value) {
-                    error = Some(err);
+            if key != STATE_INJECT_KEY {
+                if !std::mem::replace(&mut first, false) {
+                    out.push(b',');
                 }
+                write_json_str(out, key);
+                out.push(b':');
+                write_state_ref_json(out, value);
             }
         });
-        if let Some(err) = error {
-            return Err(err);
-        }
-        out.end()
+        out.push(b'}');
     }
 }
 
@@ -2716,7 +2776,7 @@ fn write_json_key_colon(
         writer.write(key)?;
         writer.write("\":")
     } else {
-        write_script_safe_json(writer, scratch, key)?;
+        write_script_safe_json_with(writer, scratch, |buf| write_json_str(buf, key))?;
         writer.write(":")
     }
 }
@@ -2729,18 +2789,11 @@ fn write_tape_value_json(
     if let Some(raw) = value.compact_raw_json() {
         return write_script_safe_json_str(writer, raw);
     }
-    scratch.clear();
-    let handled = value
-        .write_tape_canonical_json(scratch)
-        .map_err(|error| HandlerError::Rendering(format!("failed to serialize JSON: {error}")))?;
-    if !handled {
-        serde_json::to_writer(&mut *scratch, &value).map_err(|error| {
-            HandlerError::Rendering(format!("failed to serialize JSON: {error}"))
-        })?;
-    }
-    let json = std::str::from_utf8(scratch)
-        .map_err(|error| HandlerError::Rendering(format!("invalid JSON UTF-8: {error}")))?;
-    write_script_safe_json_str(writer, json)
+    write_script_safe_json_with(writer, scratch, |buf| {
+        if !value.write_tape_canonical_json_bytes(buf) {
+            write_state_ref_json(buf, value);
+        }
+    })
 }
 
 fn write_tape_full_object(
@@ -2850,27 +2903,17 @@ pub(crate) fn write_full_state(
         if obj.supports_raw_json() {
             return write_tape_full_object(writer, scratch, obj);
         }
-        if let Some(map) = obj.as_json_map() {
-            if map.contains_key(STATE_INJECT_KEY) {
-                return write_script_safe_json(
-                    writer,
-                    scratch,
-                    &StateWithoutReservedKey { value: state },
-                );
-            }
-            return write_script_safe_json(writer, scratch, map);
-        }
         if obj.has_webui_key() {
-            return write_script_safe_json(
-                writer,
-                scratch,
-                &StateWithoutReservedKey { value: state },
-            );
+            return write_script_safe_json_with(writer, scratch, |buf| {
+                StateWithoutReservedKey { value: state }.write_json(buf);
+            });
         }
     } else if let Some(raw) = state.compact_raw_json() {
         return write_script_safe_json_str(writer, raw);
     }
-    write_script_safe_json(writer, scratch, &state)
+    write_script_safe_json_with(writer, scratch, |buf| {
+        write_state_ref_json(buf, state);
+    })
 }
 
 pub(crate) fn write_selected_state(
@@ -2882,6 +2925,7 @@ pub(crate) fn write_selected_state(
     let keys = match selection {
         StateSelection::Full => return write_full_state(writer, scratch, state),
         StateSelection::Keys(keys) => KeyView::Borrowed(keys.as_slice()),
+        #[cfg(feature = "serde-json")]
         StateSelection::BorrowedKeys(keys) => KeyView::Borrowed(keys),
         StateSelection::KeyBoxed(keys) => KeyView::Boxed(keys),
         StateSelection::KeyIds(selection) => KeyView::Ids(*selection),
@@ -2892,14 +2936,13 @@ pub(crate) fn write_selected_state(
                     return write_tape_full_except_object(writer, scratch, obj, excluded);
                 }
             }
-            return write_script_safe_json(
-                writer,
-                scratch,
-                &StateWithoutSelectedKeys {
+            return write_script_safe_json_with(writer, scratch, |buf| {
+                StateWithoutSelectedKeys {
                     value: state,
                     keys: excluded,
-                },
-            );
+                }
+                .write_json(buf);
+            });
         }
     };
     if keys.is_empty() {
@@ -2920,6 +2963,7 @@ pub(crate) fn write_selected_state(
         if obj.supports_raw_json() {
             return write_tape_projected_object(writer, scratch, obj, keys);
         }
+        #[cfg(feature = "serde-json")]
         if let Some(map) = obj.as_json_map() {
             let selects_entire_map =
                 keys.len() == map.len() && keys.iter().eq(map.keys().map(String::as_str));
@@ -2928,7 +2972,9 @@ pub(crate) fn write_selected_state(
             }
         }
     }
-    write_script_safe_json(writer, scratch, &ProjectedState { value: state, keys })
+    write_script_safe_json_with(writer, scratch, |buf| {
+        ProjectedState { value: state, keys }.write_json(buf);
+    })
 }
 
 // Covers the common route surface without trusting protocol-derived counts for
@@ -2942,6 +2988,7 @@ pub(crate) enum StateSelection<'a> {
     /// Project an object to a sorted, deduplicated key allowlist.
     Keys(Vec<&'a str>),
     /// Project an object to a borrowed sorted, deduplicated key allowlist (zero allocation).
+    #[cfg(feature = "serde-json")]
     BorrowedKeys(&'a [&'a str]),
     /// Project an object to a sorted, deduplicated slice of owned key names.
     KeyBoxed(&'a [Box<str>]),
@@ -2960,6 +3007,7 @@ impl StateSelection<'_> {
     fn key_view(&self) -> Option<KeyView<'_>> {
         match self {
             Self::Keys(keys) => Some(KeyView::Borrowed(keys)),
+            #[cfg(feature = "serde-json")]
             Self::BorrowedKeys(keys) => Some(KeyView::Borrowed(keys)),
             Self::KeyBoxed(keys) => Some(KeyView::Boxed(keys)),
             Self::KeyIds(selection) => Some(KeyView::Ids(*selection)),
@@ -3204,16 +3252,16 @@ fn component_state_projection<'a>(
     Some((mode, &component.navigation_keys))
 }
 
-pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
+pub(crate) fn write_webui_bootstrap(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
-    bootstrap: WebUiBootstrap<'_, ComponentStyles>,
+    bootstrap: WebUiBootstrap<'_>,
 ) -> Result<()> {
     let mut wrote_field = false;
 
     writer.write("{")?;
     if !bootstrap.build_id.is_empty() {
-        write_json_field(
+        write_json_str_field(
             writer,
             scratch,
             &mut wrote_field,
@@ -3222,7 +3270,7 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
         )?;
     }
     if !bootstrap.build_id.is_empty() || !bootstrap.style_inventory.is_empty() {
-        write_json_field(
+        write_json_str_field(
             writer,
             scratch,
             &mut wrote_field,
@@ -3231,52 +3279,58 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
         )?;
     }
     if let Some(asset_base) = bootstrap.asset_base {
-        write_json_field(writer, scratch, &mut wrote_field, "assetBase", asset_base)?;
+        write_json_str_field(writer, scratch, &mut wrote_field, "assetBase", asset_base)?;
     }
     if let Some(root) = bootstrap.document_link_root {
-        write_json_field(writer, scratch, &mut wrote_field, "documentLinkRoot", root)?;
+        write_json_str_field(writer, scratch, &mut wrote_field, "documentLinkRoot", root)?;
     }
     if let Some(declaration_id) = bootstrap.declaration_id {
-        write_json_field(
+        write_json_u64_field(
             writer,
-            scratch,
             &mut wrote_field,
             "declarationId",
-            &declaration_id,
+            u64::from(declaration_id),
         )?;
     }
     if let Some(span_id) = bootstrap.enclosing_span_instance_id {
-        write_json_field(
+        write_json_u64_field(
             writer,
-            scratch,
             &mut wrote_field,
             "enclosingSpanInstanceId",
-            &span_id,
+            u64::from(span_id),
         )?;
     }
     if let Some(pending) = bootstrap.pending_deferred {
-        write_json_field(
+        write_json_u64_field(
             writer,
-            scratch,
             &mut wrote_field,
             "pendingDeferred",
-            &pending,
+            u64::from(pending),
         )?;
     }
     if !bootstrap.chain.is_empty() {
-        write_json_field(writer, scratch, &mut wrote_field, "chain", bootstrap.chain)?;
+        write_json_field_with(writer, scratch, &mut wrote_field, "chain", |buf| {
+            buf.push(b'[');
+            for (idx, entry) in bootstrap.chain.iter().enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                entry.write_json(buf);
+            }
+            buf.push(b']');
+        })?;
     }
     // Definitions must be visible before template metadata can cause the
     // runtime to create a component root.
-    write_json_field(
+    write_json_field_with(
         writer,
         scratch,
         &mut wrote_field,
         "componentStyles",
-        bootstrap.component_styles,
+        |buf| bootstrap.component_styles.write_json(buf),
     )?;
     if !bootstrap.css_hrefs.is_empty() {
-        write_json_field(
+        write_json_str_slice_field(
             writer,
             scratch,
             &mut wrote_field,
@@ -3285,7 +3339,7 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
         )?;
     }
     if let Some(nonce) = bootstrap.nonce {
-        write_json_field(writer, scratch, &mut wrote_field, "nonce", nonce)?;
+        write_json_str_field(writer, scratch, &mut wrote_field, "nonce", nonce)?;
     }
     match bootstrap.state {
         WebUiBootstrapState::Complete {
@@ -3306,13 +3360,7 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
             delta,
             reads,
         } => {
-            write_json_field(
-                writer,
-                scratch,
-                &mut wrote_field,
-                "stateRef",
-                &record_sequence,
-            )?;
+            write_json_u64_field(writer, &mut wrote_field, "stateRef", record_sequence as u64)?;
             if let Some(reads) = reads {
                 write_json_field_name(writer, &mut wrote_field, "stateDelta")?;
                 let keys = delta
@@ -3327,7 +3375,7 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
         }
     }
     if !bootstrap.style_specs.is_empty() {
-        write_json_field(
+        write_json_str_slice_field(
             writer,
             scratch,
             &mut wrote_field,
@@ -3351,26 +3399,31 @@ pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
                 writer.write(",")?;
             }
             first = false;
-            write_script_safe_json(writer, scratch, &template.tag_name)?;
+            write_script_safe_json_with(writer, scratch, |buf| {
+                write_json_str(buf, template.tag_name);
+            })?;
         }
         writer.write("]")?;
     }
     if !bootstrap.virtual_seeds.is_empty() {
-        write_json_field(
-            writer,
-            scratch,
-            &mut wrote_field,
-            "virtualSeeds",
-            bootstrap.virtual_seeds,
-        )?;
+        write_json_field_with(writer, scratch, &mut wrote_field, "virtualSeeds", |buf| {
+            buf.push(b'[');
+            for (idx, seed) in bootstrap.virtual_seeds.iter().enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                seed.write_json(buf);
+            }
+            buf.push(b']');
+        })?;
     }
     writer.write("}")
 }
 
-fn write_webui_data_block<ComponentStyles: Serialize + ?Sized>(
+fn write_webui_data_block(
     writer: &mut dyn ResponseWriter,
     scratch: &mut Vec<u8>,
-    bootstrap: WebUiBootstrap<'_, ComponentStyles>,
+    bootstrap: WebUiBootstrap<'_>,
 ) -> Result<()> {
     writer.write("<script type=\"application/json\" id=\"webui-data\"")?;
     if let Some(nonce) = bootstrap.nonce {
@@ -3500,7 +3553,7 @@ where
             let ScopeEntry::Present(local_value) = local_entry else {
                 return None;
             };
-            let local_ref = StateRef::from_json_value(local_value);
+            let local_ref = local_value.as_state_ref();
             if first_part.len() == path.len() {
                 return Some(local_ref);
             }
@@ -3572,7 +3625,7 @@ fn resolve_borrowed_collection<'state>(
         let ScopeEntry::Present(local_value) = local_entry else {
             return None;
         };
-        let local_ref = StateRef::from_json_value(local_value);
+        let local_ref = local_value.as_state_ref();
         let local_match = if first_part.len() == path.len() {
             Some(local_ref)
         } else {
@@ -3645,7 +3698,7 @@ fn resolve_state_backed_value<'state>(
         if first_part.len() == path.len() {
             return None;
         }
-        let local_ref = StateRef::from_json_value(local_value);
+        let local_ref = local_value.as_state_ref();
         return match find_in_state_ref(&path[first_part.len() + 1..], local_ref) {
             Some(_) => None,
             None => find_in_state_ref(path, state),
@@ -3685,6 +3738,7 @@ impl WebUIHandler {
     pub fn new() -> Self {
         Self {
             plugin_factory: None,
+            #[cfg(feature = "serde-json")]
             aot_streaming_hook: None,
         }
     }
@@ -3696,12 +3750,14 @@ impl WebUIHandler {
     pub fn with_plugin(factory: fn() -> Box<dyn HandlerPlugin>) -> Self {
         Self {
             plugin_factory: Some(factory),
+            #[cfg(feature = "serde-json")]
             aot_streaming_hook: None,
         }
     }
 
     /// Attach an AOT-generated streaming fast-path dispatcher for boundary-free
     /// components (used internally by `microsoft-webui-codegen-rust`).
+    #[cfg(feature = "serde-json")]
     #[doc(hidden)]
     #[must_use]
     pub fn with_aot_streaming_hook(mut self, hook: aot_runtime::AotStreamingComponentHook) -> Self {
@@ -3957,10 +4013,17 @@ impl WebUIHandler {
                 context.writer.write("<")?;
                 context.writer.write(comp)?;
                 if let Some(p) = &context.plugin {
+                    #[cfg(feature = "serde-json")]
                     plugin::dispatch_route_component_state(
                         p.as_ref(),
                         (context.state, context.root_json_value),
                         &context.materialized_route_state,
+                        context.writer,
+                    )?;
+                    #[cfg(not(feature = "serde-json"))]
+                    plugin::dispatch_route_component_state(
+                        p.as_ref(),
+                        context.state,
                         context.writer,
                     )?;
                 }
@@ -4554,10 +4617,17 @@ impl WebUIHandler {
                 context.writer.write("<")?;
                 context.writer.write(&route_frag.fragment_id)?;
                 if let Some(p) = &context.plugin {
+                    #[cfg(feature = "serde-json")]
                     plugin::dispatch_route_component_state(
                         p.as_ref(),
                         (context.state, context.root_json_value),
                         &context.materialized_route_state,
+                        context.writer,
+                    )?;
+                    #[cfg(not(feature = "serde-json"))]
+                    plugin::dispatch_route_component_state(
+                        p.as_ref(),
+                        context.state,
                         context.writer,
                     )?;
                 }
@@ -4720,6 +4790,7 @@ impl WebUIHandler {
             }
         }
 
+        #[cfg(feature = "serde-json")]
         let render_result = if let Some(hook) = self.aot_streaming_hook {
             if let Some(res) = Self::try_render_streaming_component_aot(hook, fragment_id, context)
             {
@@ -4730,6 +4801,8 @@ impl WebUIHandler {
         } else {
             self.process_fragment_target(target.fragment(), fragment_id, context)
         };
+        #[cfg(not(feature = "serde-json"))]
+        let render_result = self.process_fragment_target(target.fragment(), fragment_id, context);
         context.visible_loop_scope = saved_loop_scope;
 
         if owns_css_tree {
@@ -4758,6 +4831,7 @@ impl WebUIHandler {
         Ok(())
     }
 
+    #[cfg(feature = "serde-json")]
     fn try_render_streaming_component_aot(
         hook: aot_runtime::AotStreamingComponentHook,
         fragment_id: &str,
@@ -4809,6 +4883,7 @@ impl WebUIHandler {
         Some(res)
     }
 
+    #[cfg(feature = "serde-json")]
     fn format_streaming_root_attr(
         has_active_boundary: bool,
         current_span: Option<u32>,
@@ -4834,6 +4909,7 @@ impl WebUIHandler {
         Some(" data-ws")
     }
 
+    #[cfg(feature = "serde-json")]
     fn sync_aot_streaming_bits(
         context: &mut WebUIProcessContext<'_, '_, '_>,
         rendered_bits: &[u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS],
@@ -4946,7 +5022,7 @@ impl WebUIHandler {
         &self,
         path: &str,
         context: &WebUIProcessContext<'_, '_, '_>,
-    ) -> Option<Value> {
+    ) -> Option<OwnedValue> {
         resolve_value_from_sources(
             path,
             &context.loop_vars,
@@ -4957,7 +5033,7 @@ impl WebUIHandler {
             },
             context.state,
         )
-        .map(StateRef::to_value)
+        .map(StateRef::to_owned_value)
     }
 
     /// Evaluate a condition expression against the current context.
@@ -5038,7 +5114,8 @@ impl WebUIHandler {
         let saved_value = context.local_vars.remove(item_name);
         let saved_borrowed_value = context.local_borrowed_vars.remove(item_name);
         let saved_scope = context.visible_loop_scope;
-        if let Some(slice) = items.as_json_slice() {
+        #[cfg(feature = "serde-json")]
+        let handled_json_slice = if let Some(slice) = items.as_json_slice() {
             for (index, item) in slice.iter().enumerate() {
                 self.run_borrowed_loop_iteration(
                     for_loop,
@@ -5052,7 +5129,13 @@ impl WebUIHandler {
                     context,
                 )?;
             }
+            true
         } else {
+            false
+        };
+        #[cfg(not(feature = "serde-json"))]
+        let handled_json_slice = false;
+        if !handled_json_slice {
             for (index, item) in items.iter().enumerate() {
                 self.run_borrowed_loop_iteration(
                     for_loop,
@@ -5125,7 +5208,7 @@ impl WebUIHandler {
         // If the collection is missing, treat it as empty (0 iterations) — matches NodeJS behavior.
         // Hydration comments are always emitted regardless of collection presence.
         let items = match self.resolve_value_owned(collection_name, context) {
-            Some(Value::Array(arr)) => arr,
+            Some(OwnedValue::Array(arr)) => arr,
             Some(_) => {
                 return Err(HandlerError::TypeError(format!(
                     "Collection '{}' is not an array",
@@ -5155,7 +5238,7 @@ impl WebUIHandler {
         if !items.is_empty() {
             context
                 .local_vars
-                .insert(item_name.to_string(), ScopeEntry::Present(Value::Null));
+                .insert(item_name.to_string(), ScopeEntry::Present(OwnedValue::Null));
         }
         for (i, item) in items.into_iter().enumerate() {
             if let Some(p) = &mut context.plugin {
@@ -5473,10 +5556,6 @@ impl WebUIHandler {
                         "request route chain disappeared after collection".to_string(),
                     )
                 })?;
-                let chain_json: Vec<Value> = chain
-                    .iter()
-                    .map(crate::route_handler::RouteChainEntry::to_json)
-                    .collect();
 
                 // CSS hrefs emitted during SSR (Link-strategy components)
                 let mut css_hrefs: Vec<&str> = Vec::new();
@@ -5603,7 +5682,7 @@ impl WebUIHandler {
                             selection: state_selection,
                             reads: hydration_reads,
                         },
-                        chain: &chain_json,
+                        chain,
                         nonce: context.nonce,
                         css_hrefs: &css_hrefs,
                         style_specs: &style_specs,
@@ -5831,7 +5910,7 @@ impl WebUIHandler {
 
             if context.collecting_component_attrs && !attr.attr_skip {
                 let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                set_owned_component_attr(context, name, Value::String(raw_value));
+                set_owned_component_attr(context, name, OwnedValue::from(raw_value));
             }
             return Ok(());
         }
@@ -5845,7 +5924,7 @@ impl WebUIHandler {
                     .write_escaped_attribute(&attr.name, &attr.value)?;
                 if context.collecting_component_attrs && !attr.attr_skip {
                     let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                    set_owned_component_attr(context, name, Value::String(attr.value.clone()));
+                    set_owned_component_attr(context, name, OwnedValue::from(attr.value.as_str()));
                 }
             } else if attr.complex {
                 // Complex attribute — resolve value, don't render to HTML, store as state
@@ -5939,7 +6018,7 @@ impl WebUIHandler {
                             BorrowedScopeValue::Present(borrowed),
                         );
                     } else if let Some(val) = value {
-                        set_owned_component_attr(context, name, val.to_value());
+                        set_owned_component_attr(context, name, val.to_owned_value());
                     } else {
                         set_borrowed_component_attr(context, name, BorrowedScopeValue::Absent);
                     }
@@ -6003,8 +6082,10 @@ impl WebUIHandler {
                             match value.format_plain_scalar(&mut scalar.buf) {
                                 Some(rendered) => raw_value.push_str(rendered),
                                 None => {
-                                    if let Ok(serialized) = serde_json::to_string(&value) {
-                                        raw_value.push_str(&serialized);
+                                    let mut buf = Vec::new();
+                                    write_state_ref_json(&mut buf, value);
+                                    if let Ok(serialized) = std::str::from_utf8(&buf) {
+                                        raw_value.push_str(serialized);
                                     }
                                 }
                             }
@@ -6029,14 +6110,14 @@ impl WebUIHandler {
         options: &RenderOptions<'a>,
         writer: &'a mut dyn ResponseWriter,
     ) -> Result<()> {
-        self.render_state(
-            protocol,
-            (state.as_state_ref(), state.as_json_value()),
-            options,
-            writer,
-        )
+        #[cfg(feature = "serde-json")]
+        let state_pair = (state.as_state_ref(), state.as_json_value());
+        #[cfg(not(feature = "serde-json"))]
+        let state_pair = state.as_state_ref();
+        self.render_state(protocol, state_pair, options, writer)
     }
 
+    #[cfg(feature = "serde-json")]
     fn render_state<'a>(
         &self,
         protocol: &'a Protocol,
@@ -6044,6 +6125,30 @@ impl WebUIHandler {
         options: &RenderOptions<'a>,
         writer: &'a mut dyn ResponseWriter,
     ) -> Result<()> {
+        let (state, root_json_value) = state;
+        self.render_state_inner(protocol, (state, root_json_value), options, writer)
+    }
+
+    #[cfg(not(feature = "serde-json"))]
+    fn render_state<'a>(
+        &self,
+        protocol: &'a Protocol,
+        state: StateRef<'a>,
+        options: &RenderOptions<'a>,
+        writer: &'a mut dyn ResponseWriter,
+    ) -> Result<()> {
+        self.render_state_inner(protocol, state, options, writer)
+    }
+
+    fn render_state_inner<'a>(
+        &self,
+        protocol: &'a Protocol,
+        #[cfg(feature = "serde-json")] state: (StateRef<'a>, Option<&'a Value>),
+        #[cfg(not(feature = "serde-json"))] state: StateRef<'a>,
+        options: &RenderOptions<'a>,
+        writer: &'a mut dyn ResponseWriter,
+    ) -> Result<()> {
+        #[cfg(feature = "serde-json")]
         let (state, root_json_value) = state;
         protocol.ensure_style_metadata()?;
         let document = protocol.protocol();
@@ -6093,7 +6198,9 @@ impl WebUIHandler {
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
             state,
+            #[cfg(feature = "serde-json")]
             root_json_value,
+            #[cfg(feature = "serde-json")]
             materialized_route_state: OnceCell::new(),
             writer,
             local_vars: ScopeMap::default(),
@@ -6261,11 +6368,13 @@ fn write_complex_signal_value(
     raw: bool,
     writer: &mut dyn ResponseWriter,
 ) -> Result<()> {
-    let s = serde_json::to_string(&value).unwrap_or_default();
+    let mut buf = Vec::new();
+    write_state_ref_json(&mut buf, value);
+    let s = std::str::from_utf8(&buf).unwrap_or_default();
     if raw {
-        writer.write(&s)
+        writer.write(s)
     } else {
-        writer.write_escaped(&s)
+        writer.write_escaped(s)
     }
 }
 
@@ -6276,8 +6385,10 @@ fn write_complex_attr_value(
     name: &str,
     value: StateRef<'_>,
 ) -> Result<()> {
-    let s = serde_json::to_string(&value).unwrap_or_default();
-    writer.write_escaped_attribute(name, &s)
+    let mut buf = Vec::new();
+    write_state_ref_json(&mut buf, value);
+    let s = std::str::from_utf8(&buf).unwrap_or_default();
+    writer.write_escaped_attribute(name, s)
 }
 
 #[cfg(test)]
@@ -6452,7 +6563,9 @@ mod tests {
         let state = test_json!({"items": [{"name": "global"}]});
         let local_vars = ScopeMap::from_iter([(
             "items".to_string(),
-            ScopeEntry::Present(test_json!([{"name": "local"}])),
+            ScopeEntry::Present(OwnedValue::from_serde_value(
+                &test_json!([{"name": "local"}]),
+            )),
         )]);
         let local_borrowed_vars = BorrowedScope::default();
         assert!(resolve_borrowed_collection(
@@ -6626,7 +6739,7 @@ mod tests {
         );
         let local_vars = ScopeMap::from_iter([(
             "owned".to_string(),
-            ScopeEntry::Present(test_json!({"name": "owned"})),
+            ScopeEntry::Present(OwnedValue::from_serde_value(&test_json!({"name": "owned"}))),
         )]);
         let sources = LocalValueSources {
             owned: &local_vars,
@@ -8146,8 +8259,8 @@ mod tests {
     fn scope_entries_preserve_niche_layout() {
         assert_eq!(
             std::mem::size_of::<ScopeEntry>(),
-            std::mem::size_of::<Value>(),
-            "ScopeEntry should use Value's discriminant niche with zero size growth"
+            std::mem::size_of::<OwnedValue>(),
+            "ScopeEntry should use OwnedValue's discriminant niche with zero size growth"
         );
         assert_eq!(
             std::mem::size_of::<BorrowedScopeValue<'_>>(),
@@ -15632,7 +15745,7 @@ mod tests {
             style_hrefs: vec!["/assets/</script><script>alert(1)</script>.css".to_string()],
         }];
 
-        let manifest = serialize_component_asset_style_manifest(&preloads).unwrap();
+        let manifest = serialize_component_asset_style_manifest(&preloads);
 
         assert_eq!(
             manifest,

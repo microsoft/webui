@@ -1510,7 +1510,11 @@ fn write_partial_state_json(
                 }
                 return write_serialized_raw(sink, scratch, &state);
             }
-            return write_serialized_raw(sink, scratch, &StateWithoutReservedKey { value: state });
+            scratch.clear();
+            StateWithoutReservedKey { value: state }.write_json(scratch);
+            let text =
+                std::str::from_utf8(scratch).map_err(|e| HandlerError::Rendering(e.to_string()))?;
+            return sink.write(text);
         }
         return write_serialized_raw(sink, scratch, &state);
     }

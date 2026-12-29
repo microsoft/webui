@@ -6,13 +6,19 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
+#[cfg(feature = "serde-json")]
 use serde_json::Value;
-use webui_state::{serde_json_preserves_order, JsonTape, OwnedJsonTape, StateObjectRef, StateRef};
+use webui_state::{
+    serde_json_preserves_order, JsonTape, OwnedJsonTape, OwnedValue, StateObjectRef, StateRef,
+    StateSource,
+};
 
 use super::overlay_view::TapeOverlayView;
 use super::project::{classify_tape_projection, project_tape_to_owned, TapeProjectionPlan};
 use super::SessionStateView;
-use crate::hydration_reads::{FrozenEventRoot, SnapshotInput};
+use crate::hydration_reads::FrozenEventRoot;
+#[cfg(feature = "serde-json")]
+use crate::hydration_reads::SnapshotInput;
 use crate::streaming::session::SessionStateInput;
 use crate::streaming::state_ref::ChangedStateKeys;
 use crate::streaming::vm::ContinuationStatePlan;
@@ -57,7 +63,7 @@ impl TapeOverride {
     #[inline]
     pub(super) fn as_state_ref(&self) -> Option<StateRef<'_>> {
         match self.value.as_ref()? {
-            OverlayValue::Json(value) => Some(StateRef::from_json_value(value)),
+            OverlayValue::Owned(value) => Some(value.as_state_ref()),
             OverlayValue::SingleKeyTape(tape) => {
                 tape.root().as_object().and_then(|obj| obj.get(&self.key))
             }
@@ -68,7 +74,7 @@ impl TapeOverride {
     #[inline]
     pub(super) fn as_state_ref_with_raw(&self) -> Option<(StateRef<'_>, Option<&str>)> {
         match self.value.as_ref()? {
-            OverlayValue::Json(value) => Some((StateRef::from_json_value(value), None)),
+            OverlayValue::Owned(value) => Some((value.as_state_ref(), None)),
             OverlayValue::SingleKeyTape(tape) => tape
                 .root()
                 .as_object()
@@ -79,7 +85,7 @@ impl TapeOverride {
 }
 
 pub(super) enum OverlayValue {
-    Json(Value),
+    Owned(OwnedValue),
     /// Single-key incoming tape whose sole root member is `TapeOverride::key`.
     SingleKeyTape(Arc<OwnedJsonTape>),
     /// Standalone tape whose root is the overridden value itself (pins no sibling keys).
@@ -221,9 +227,11 @@ impl TapeSessionState {
             SessionStateInput::BorrowedTape(tape) => {
                 self.overlay_borrowed_tape(tape, plan, changed_keys)
             }
+            #[cfg(feature = "serde-json")]
             SessionStateInput::Borrowed(value) => {
                 Ok(self.overlay_json(SnapshotInput::Borrowed(value), plan, changed_keys))
             }
+            #[cfg(feature = "serde-json")]
             SessionStateInput::Owned(mut value) => {
                 Ok(self.overlay_json(SnapshotInput::Owned(&mut value), plan, changed_keys))
             }
@@ -740,10 +748,33 @@ impl TapeSessionState {
         if root.is_whole() {
             self.apply_tape_key(key, existing_pos, source, batch);
         } else {
-            let projected = root.snapshot_state_ref(source.value);
-            self.apply_json_key(key, existing_pos, projected, batch);
+            let projected = root.snapshot_state_ref_owned(source.value);
+            self.apply_owned_key(key, existing_pos, projected, batch);
         }
         true
+    }
+
+    fn apply_owned_key(
+        &mut self,
+        key: &str,
+        existing_pos: Option<usize>,
+        owned: OwnedValue,
+        batch: &mut OverrideBatch,
+    ) {
+        if let Some(pos) = existing_pos {
+            let incoming_ref = owned.as_state_ref();
+            let matches_base = self
+                .base_get(key)
+                .is_some_and(|base_val| base_val.value_equals(incoming_ref));
+            if matches_base {
+                self.overrides[pos].value = None;
+                batch.removed = true;
+                return;
+            }
+            self.overrides[pos].value = Some(OverlayValue::Owned(owned));
+            return;
+        }
+        self.push_override(key, OverlayValue::Owned(owned), batch);
     }
 
     fn apply_selected_tape_changes(
@@ -837,6 +868,7 @@ impl TapeSessionState {
         self.push_override(key, value, batch);
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     fn overlay_whole_json_key(
         &mut self,
@@ -855,6 +887,7 @@ impl TapeSessionState {
         true
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     fn overlay_event_json_root(
         &mut self,
@@ -879,6 +912,7 @@ impl TapeSessionState {
         true
     }
 
+    #[cfg(feature = "serde-json")]
     fn overlay_selected_json_entry(
         &mut self,
         key: &str,
@@ -896,6 +930,7 @@ impl TapeSessionState {
         self.overlay_event_json_root(root, child, changed_keys, batch)
     }
 
+    #[cfg(feature = "serde-json")]
     fn overlay_json(
         &mut self,
         mut input: SnapshotInput<'_>,
@@ -962,6 +997,7 @@ impl TapeSessionState {
         changed
     }
 
+    #[cfg(feature = "serde-json")]
     fn overlay_full_json(
         &mut self,
         input: SnapshotInput<'_>,
@@ -1000,6 +1036,7 @@ impl TapeSessionState {
         changed
     }
 
+    #[cfg(feature = "serde-json")]
     fn apply_json_key(
         &mut self,
         key: &str,
@@ -1007,8 +1044,9 @@ impl TapeSessionState {
         value: Value,
         batch: &mut OverrideBatch,
     ) {
+        let owned = OwnedValue::from_serde_value(&value);
         if let Some(pos) = existing_pos {
-            let incoming_ref = StateRef::from_json_value(&value);
+            let incoming_ref = owned.as_state_ref();
             let matches_base = self
                 .base_get(key)
                 .is_some_and(|base_val| base_val.value_equals(incoming_ref));
@@ -1017,10 +1055,10 @@ impl TapeSessionState {
                 batch.removed = true;
                 return;
             }
-            self.overrides[pos].value = Some(OverlayValue::Json(value));
+            self.overrides[pos].value = Some(OverlayValue::Owned(owned));
             return;
         }
-        self.push_override(key, OverlayValue::Json(value), batch);
+        self.push_override(key, OverlayValue::Owned(owned), batch);
     }
 
     fn push_override(&mut self, key: &str, value: OverlayValue, batch: &mut OverrideBatch) {
@@ -1134,7 +1172,7 @@ fn build_standalone_overlay_value(
             }
         }
     }
-    OverlayValue::Json(incoming_val.to_value())
+    OverlayValue::Owned(incoming_val.to_owned_value())
 }
 
 #[inline]

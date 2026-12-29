@@ -9,7 +9,8 @@ WebAssembly bindings for the [WebUI](https://github.com/microsoft/webui) framewo
 | Feature | Bundle | Exports |
 |---------|--------|---------|
 | `handler` | `webui_wasm_handler.js` | `Protocol`, `StreamingSession` |
-| `handler-lite` | Custom `wasm-pack` build | `Protocol` (`render`, `renderStream`, `tokens` only) |
+| `handler-lite` | Custom `wasm-pack` build | `Protocol` (`render`, `renderStream`, `tokens` with full buffered SSR features) |
+| `handler-core` | Custom `wasm-pack` build | `Protocol` (`render`, `renderStream`, `tokens` — pure buffered SSR without virtual-SSR, MPA, lazy-regions, or narrow read plans) |
 | `parser` | `webui_wasm_parser.js` | `build_protocol` |
 | `all` | `webui_wasm_all.js` | Parser and handler exports |
 

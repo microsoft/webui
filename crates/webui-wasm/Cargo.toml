@@ -23,12 +23,21 @@ crate-type = ["cdylib", "rlib"]
 default = ["all"]
 all = ["handler", "parser", "microsoft-webui-handler/packs", "dep:serde"]
 handler = ["handler-lite", "handler-streaming", "handler-partial", "microsoft-webui-handler/streaming-tape"]
-# Minimal buffered SSR + WebUI hydration handler (`Protocol::new`, `render`, `renderStream`, `tokens`).
-handler-lite = ["dep:microsoft-webui-handler"]
+# Ultra-compact pure buffered SSR + WebUI hydration (`Protocol::new`, `render`, `renderStream`, `tokens`),
+# omitting optional virtual-SSR, MPA speculation rules, lazy-region selection, and narrow read plans.
+handler-core = ["dep:microsoft-webui-handler"]
+# Minimal full-feature buffered SSR + WebUI hydration handler (`Protocol::new`, `render`, `renderStream`, `tokens`).
+handler-lite = [
+    "handler-core",
+    "microsoft-webui-handler/virtual-ssr",
+    "microsoft-webui-handler/mpa",
+    "microsoft-webui-handler/lazy-regions",
+    "microsoft-webui-handler/hydration-reads",
+]
 # Progressive `StreamingSession` exports (`Protocol::streamResponse`).
 handler-streaming = ["handler-lite", "microsoft-webui-handler/streaming-tape"]
 # Partial-navigation exports (`renderPartial`).
-handler-partial = ["handler-lite", "dep:serde_json"]
+handler-partial = ["handler-lite"]
 parser = ["dep:microsoft-webui-parser", "dep:serde-wasm-bindgen", "dep:serde_json", "microsoft-webui-protocol/serde", "microsoft-webui-protocol/projection-manifest", "microsoft-webui-protocol/content-identity"]
 
 [dependencies]

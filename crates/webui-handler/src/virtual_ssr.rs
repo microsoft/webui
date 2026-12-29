@@ -6,8 +6,6 @@
 
 use std::fmt::Write as _;
 
-use serde::Serialize;
-use serde_json::Value;
 use webui_protocol::{
     ConditionExpr, VirtualAnchor, VirtualContainerKind, VirtualMode, VirtualRepeatConfig,
     WebUIFragmentFor, VIRTUAL_BASE_CSS,
@@ -17,7 +15,7 @@ use crate::{
     resolve_borrowed_collection, resolve_value_from_sources, HandlerError, LocalValueSources,
     LoopBinding, ResponseWriter, Result, ScopeEntry, WebUIHandler, WebUIProcessContext,
 };
-use webui_state::{StateArrayRef, StateKind, StateRef};
+use webui_state::{write_json_f64, write_json_u64, OwnedValue, StateArrayRef, StateKind, StateRef};
 
 /// Default maximum rows emitted during resident 1D windowed SSR.
 pub(crate) const DEFAULT_SSR_WINDOW_ROWS: usize = 40;
@@ -65,7 +63,7 @@ struct StickySearchSpec<'a> {
 
 enum VirtualItemSource<'state> {
     Borrowed(StateArrayRef<'state>),
-    Owned(Vec<Value>),
+    Owned(Vec<OwnedValue>),
 }
 
 impl VirtualItemSource<'_> {
@@ -93,29 +91,40 @@ pub(crate) struct VirtualSeedV1 {
     pub(crate) sticky_index: Option<usize>,
 }
 
-impl Serialize for VirtualSeedV1 {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let field_count =
-            7 + usize::from(self.grid.is_some()) + usize::from(self.sticky_index.is_some());
-        let mut state = serializer.serialize_struct("VirtualSeedV1", field_count)?;
-        state.serialize_field("v", &self.v)?;
-        state.serialize_field("id", &self.id)?;
-        state.serialize_field("start", &self.start)?;
-        state.serialize_field("count", &self.count)?;
-        state.serialize_field("total", &self.total)?;
-        state.serialize_field("topPx", &self.top_px)?;
-        state.serialize_field("bottomPx", &self.bottom_px)?;
-        if let Some(grid) = &self.grid {
-            state.serialize_field("grid", grid)?;
+impl VirtualSeedV1 {
+    pub(crate) fn write_json(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(br#"{"v":"#);
+        write_json_u64(out, u64::from(self.v));
+        out.extend_from_slice(br#","id":"#);
+        write_json_u64(out, u64::from(self.id));
+        out.extend_from_slice(br#","start":"#);
+        write_json_u64(out, self.start as u64);
+        out.extend_from_slice(br#","count":"#);
+        write_json_u64(out, self.count as u64);
+        out.extend_from_slice(br#","total":"#);
+        write_json_u64(out, self.total as u64);
+        out.extend_from_slice(br#","topPx":"#);
+        write_json_f64(out, self.top_px);
+        out.extend_from_slice(br#","bottomPx":"#);
+        write_json_f64(out, self.bottom_px);
+        if let Some((a, b, c, d, e)) = self.grid {
+            out.extend_from_slice(br#","grid":["#);
+            write_json_u64(out, a as u64);
+            out.push(b',');
+            write_json_u64(out, b as u64);
+            out.push(b',');
+            write_json_u64(out, c as u64);
+            out.push(b',');
+            write_json_f64(out, d);
+            out.push(b',');
+            write_json_f64(out, e);
+            out.push(b']');
         }
-        if let Some(sticky_index) = &self.sticky_index {
-            state.serialize_field("stickyIndex", sticky_index)?;
+        if let Some(sticky_index) = self.sticky_index {
+            out.extend_from_slice(br#","stickyIndex":"#);
+            write_json_u64(out, sticky_index as u64);
         }
-        state.end()
+        out.push(b'}');
     }
 }
 
@@ -608,7 +617,7 @@ impl WebUIHandler {
             VirtualItemSource::Borrowed(items)
         } else {
             let items = match self.resolve_value_owned(&spec.for_loop.collection, context) {
-                Some(Value::Array(arr)) => arr,
+                Some(OwnedValue::Array(arr)) => arr,
                 Some(_) => {
                     return Err(HandlerError::TypeError(format!(
                         "Collection '{}' is not an array",
@@ -675,7 +684,7 @@ impl WebUIHandler {
         if installed_owned_slot {
             context
                 .local_vars
-                .insert(item_name.to_string(), ScopeEntry::Present(Value::Null));
+                .insert(item_name.to_string(), ScopeEntry::Present(OwnedValue::Null));
         }
 
         let sticky_result = if vcfg.count_path.is_empty()
@@ -1172,26 +1181,69 @@ fn css_length_unit(unit: &str) -> &str {
 }
 
 fn write_css_num(out: &mut String, value: f64) {
+    let mut num_buf = [0u8; 20];
     if value.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&value) {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let int_val = value as u64;
-        let _ = write!(out, "{int_val}");
-    } else {
-        // Trim trailing fractional zeros (e.g. 2.750 -> 2.75) for compact deterministic CSS.
-        let start = out.len();
-        let _ = write!(out, "{value:.3}");
-        while out.len() > start && out.ends_with('0') {
-            out.pop();
+        let bytes = webui_state::format_u64_bytes(int_val, &mut num_buf);
+        out.push_str(std::str::from_utf8(bytes).unwrap_or("0"));
+        return;
+    }
+    if value.is_finite() && (-9_007_199_254_740.0..=9_007_199_254_740.0).contains(&value) {
+        let neg = value < 0.0;
+        let scaled = (value.abs() * 1000.0).round();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let millis = scaled as u64;
+        if neg && millis > 0 {
+            out.push('-');
         }
-        if out.len() > start && out.ends_with('.') {
-            out.pop();
+        let whole = millis / 1000;
+        let frac = millis % 1000;
+        let bytes = webui_state::format_u64_bytes(whole, &mut num_buf);
+        out.push_str(std::str::from_utf8(bytes).unwrap_or("0"));
+        if frac != 0 {
+            out.push('.');
+            let d1 = b'0' + (frac / 100) as u8;
+            let d2 = b'0' + ((frac / 10) % 10) as u8;
+            let d3 = b'0' + (frac % 10) as u8;
+            out.push(char::from(d1));
+            if d2 != b'0' || d3 != b'0' {
+                out.push(char::from(d2));
+                if d3 != b'0' {
+                    out.push(char::from(d3));
+                }
+            }
         }
+        return;
+    }
+    let mut scalar = [0u8; 48];
+    if let Some(text) = StateRef::float(value).format_plain_scalar(&mut scalar) {
+        out.push_str(text);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn write_css_num_formats_integers_and_trimmed_decimals() {
+        let fmt = |v: f64| {
+            let mut s = String::new();
+            write_css_num(&mut s, v);
+            s
+        };
+        assert_eq!(fmt(0.0), "0");
+        assert_eq!(fmt(42.0), "42");
+        assert_eq!(fmt(2.75), "2.75");
+        assert_eq!(fmt(2.5), "2.5");
+        assert_eq!(fmt(1.125), "1.125");
+        assert_eq!(fmt(1.9999), "2");
+        assert_eq!(fmt(0.0001), "0");
+        assert_eq!(fmt(-0.0001), "0");
+        assert_eq!(fmt(-3.25), "-3.25");
+    }
     use crate::{RenderOptions, WebUIHandler};
     use std::collections::HashMap;
     use webui_protocol::{ConditionExpr, FragmentList, WebUIFragment, WebUIProtocol};
@@ -1241,7 +1293,11 @@ mod tests {
         }
     }
 
-    fn render_html(protocol: &WebUIProtocol, state: &Value, opts: &RenderOptions<'_>) -> String {
+    fn render_html(
+        protocol: &WebUIProtocol,
+        state: &serde_json::Value,
+        opts: &RenderOptions<'_>,
+    ) -> String {
         let handler = WebUIHandler::with_plugin(|| {
             Box::new(crate::plugin::webui::WebUIHydrationPlugin::new())
         });

@@ -1,17 +1,20 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+#[cfg(feature = "serde-json")]
 mod owned;
 mod shape;
 
+#[cfg(feature = "serde-json")]
 pub(crate) use owned::project_owned_paths;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
+#[cfg(feature = "serde-json")]
 use serde_json::{Map, Value};
 use webui_protocol::{HydrationReadField, HydrationReadPlan, HydrationReadScope, WebUIProtocol};
 #[cfg(feature = "streaming-tape")]
-use webui_state::{StateKind, StateRef};
+use webui_state::{OwnedObject, OwnedValue, StateKind, StateRef};
 
 use crate::{HandlerError, KeyView, Result, STATE_INJECT_KEY};
 
@@ -28,7 +31,8 @@ struct Selector<'a> {
 }
 
 pub(crate) struct ReadSelection<'a> {
-    roots: BTreeMap<&'a str, Vec<Selector<'a>>>,
+    // Sorted by root key name; avoids BTreeMap<&str, Vec<Selector>> monomorphization bloat.
+    roots: Vec<(&'a str, Vec<Selector<'a>>)>,
     active_lazy: Option<HashSet<&'a str>>,
 }
 
@@ -117,10 +121,12 @@ impl FrozenEventRoot {
         self.paths.is_empty()
     }
 
+    #[cfg(feature = "serde-json")]
     pub(crate) fn snapshot(&self, input: SnapshotInput<'_>) -> Value {
         snapshot_paths(&self.paths, input, self.compact_lengths)
     }
 
+    #[cfg(feature = "serde-json")]
     pub(crate) fn unchanged(&self, input: &Value, frozen: &Value) -> bool {
         if self.is_whole() {
             return input == frozen;
@@ -151,13 +157,13 @@ impl FrozenEventRoot {
     }
 
     #[cfg(feature = "streaming-tape")]
-    pub(crate) fn snapshot_state_ref(&self, input: StateRef<'_>) -> Value {
+    pub(crate) fn snapshot_state_ref_owned(&self, input: StateRef<'_>) -> OwnedValue {
         if self.is_whole() {
-            return input.to_value();
+            return input.to_owned_value();
         }
-        let mut projected = Value::Null;
+        let mut projected = OwnedValue::Null;
         for (index, path) in self.paths.iter().enumerate() {
-            copy_state_ref_path(
+            copy_state_ref_path_owned(
                 input,
                 path,
                 &mut projected,
@@ -166,8 +172,14 @@ impl FrozenEventRoot {
         }
         projected
     }
+
+    #[cfg(all(feature = "streaming-tape", feature = "serde-json"))]
+    pub(crate) fn snapshot_state_ref(&self, input: StateRef<'_>) -> Value {
+        self.snapshot_state_ref_owned(input).to_serde_value()
+    }
 }
 
+#[cfg(feature = "serde-json")]
 pub(crate) fn snapshot_paths<P: AsRef<[HydrationReadField]>>(
     paths: &[P],
     mut input: SnapshotInput<'_>,
@@ -205,22 +217,37 @@ fn sole_length_path<P: AsRef<[HydrationReadField]>>(paths: &[P], index: usize) -
             .is_none_or(|next| !next.as_ref().starts_with(parent))
 }
 
+#[cfg(feature = "serde-json")]
 fn string_length_shape(len: usize) -> Value {
     let mut fields = Map::with_capacity(1);
     fields.insert("length".into(), Value::from(len));
     Value::Object(fields)
 }
 
+#[cfg(feature = "streaming-tape")]
+fn owned_string_length_shape(len: usize) -> OwnedValue {
+    let mut fields = OwnedObject::with_capacity(1);
+    fields.insert("length", OwnedValue::from(len));
+    OwnedValue::Object(fields)
+}
+
 impl<'a> ReadSelection<'a> {
+    #[inline]
+    fn get_root(&self, key: &str) -> Option<&[Selector<'a>]> {
+        self.roots
+            .binary_search_by(|(k, _)| k.cmp(&key))
+            .ok()
+            .map(|idx| self.roots[idx].1.as_slice())
+    }
+
     pub(crate) fn can_compact_strings(&self, key: &str) -> bool {
         // A closed lazy body may later read the actual string, not its length.
-        self.roots
-            .get(key)
+        self.get_root(key)
             .is_some_and(|selectors| selectors.iter().all(|s| !s.plan.has_lazy_edges))
     }
 
     pub(crate) fn contains(&self, key: &str) -> bool {
-        self.roots.contains_key(key)
+        self.roots.binary_search_by(|(k, _)| k.cmp(&key)).is_ok()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -228,16 +255,15 @@ impl<'a> ReadSelection<'a> {
     }
 
     pub(crate) fn root_keys(&self) -> impl Iterator<Item = &'a str> + '_ {
-        self.roots.keys().copied()
+        self.roots.iter().map(|&(k, _)| k)
     }
 
     pub(crate) fn retain_roots(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.roots.retain(|&key, _| keep(key));
+        self.roots.retain(|&(key, _)| keep(key));
     }
 
     pub(crate) fn paths_for(&self, key: &str) -> Result<Option<EventPaths<'a>>> {
-        self.roots
-            .get(key)
+        self.get_root(key)
             .map(|selectors| self.prepare_paths(key, selectors))
             .transpose()
     }
@@ -250,6 +276,7 @@ impl<'a> ReadSelection<'a> {
         )
     }
 
+    #[cfg(feature = "serde-json")]
     pub(crate) fn take_present(
         &self,
         source: &mut Map<String, Value>,
@@ -258,7 +285,7 @@ impl<'a> ReadSelection<'a> {
         if source.is_empty() {
             return Ok(());
         }
-        for (&key, selectors) in &self.roots {
+        for &(key, ref selectors) in &self.roots {
             if let Some((key, mut value)) = source.remove_entry(key) {
                 let reads = self.prepare_paths(&key, selectors)?;
                 projected.insert(
@@ -277,7 +304,7 @@ impl<'a> ReadSelection<'a> {
     pub(crate) fn into_frozen(self) -> Result<Box<[FrozenEventRoot]>> {
         self.roots
             .iter()
-            .map(|(&key, selectors)| {
+            .map(|&(key, ref selectors)| {
                 let reads = self.prepare_paths(key, selectors)?;
                 Ok(FrozenEventRoot {
                     key: key.into(),
@@ -289,11 +316,13 @@ impl<'a> ReadSelection<'a> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 pub(crate) enum SnapshotInput<'a> {
     Borrowed(&'a Value),
     Owned(&'a mut Value),
 }
 
+#[cfg(feature = "serde-json")]
 impl SnapshotInput<'_> {
     pub(crate) fn value(&self) -> &Value {
         match self {
@@ -374,6 +403,7 @@ impl SnapshotInput<'_> {
 
 // Compare the same structure we would copy. Do not clone a large authored
 // leaf (or walk any unused sibling) to discover that a resume changed nothing.
+#[cfg(feature = "serde-json")]
 fn path_matches(
     mut input: &Value,
     mut frozen: &Value,
@@ -408,27 +438,36 @@ fn path_matches(
 }
 
 #[cfg(feature = "streaming-tape")]
-fn copy_state_ref_path(
+fn copy_state_ref_path_owned(
     mut current: StateRef<'_>,
     path: &[HydrationReadField],
-    mut target: &mut Value,
+    mut target: &mut OwnedValue,
     compact: bool,
 ) {
     for (position, field) in path.iter().enumerate() {
         match current.kind() {
             StateKind::Object(obj) => {
-                if target.is_null() {
-                    *target = Value::Object(Map::new());
+                if matches!(target, OwnedValue::Null) {
+                    *target = OwnedValue::Object(OwnedObject::new());
                 }
                 let Some(child) = obj.get(&field.key) else {
                     return;
                 };
                 current = child;
-                target = &mut target[field.key.as_str()];
+                let Some(target_obj) = target.as_object_mut() else {
+                    return;
+                };
+                if !target_obj.contains_key(&field.key) {
+                    target_obj.insert(field.key.as_str(), OwnedValue::Null);
+                }
+                let Some(next) = target_obj.get_mut(&field.key) else {
+                    return;
+                };
+                target = next;
             }
             StateKind::Array(items) => {
-                if target.is_null() {
-                    *target = Value::Array(vec![Value::Null; items.len()]);
+                if matches!(target, OwnedValue::Null) {
+                    *target = OwnedValue::Array(vec![OwnedValue::Null; items.len()]);
                 }
                 let Some(index) = field.array_index.map(|i| i as usize) else {
                     return;
@@ -437,20 +476,23 @@ fn copy_state_ref_path(
                     return;
                 };
                 current = child;
-                target = &mut target[index];
+                let Some(next) = target.as_array_mut().and_then(|arr| arr.get_mut(index)) else {
+                    return;
+                };
+                target = next;
             }
             StateKind::Str(text) if field.key == "length" && position + 1 == path.len() => {
                 if compact && compact_string_length(text.len()) {
-                    *target = string_length_shape(text.len());
+                    *target = owned_string_length_shape(text.len());
                 } else {
-                    *target = Value::String(text.to_owned());
+                    *target = OwnedValue::from(text);
                 }
                 return;
             }
             _ => return,
         }
     }
-    *target = current.to_value();
+    *target = current.to_owned_value();
 }
 
 #[cfg(feature = "streaming-tape")]
@@ -563,7 +605,7 @@ pub(crate) fn select_checked<'a, 'b>(
         }
     }
 
-    let mut roots = BTreeMap::<&str, Vec<Selector<'_>>>::new();
+    let mut roots: Vec<(&str, Vec<Selector<'_>>)> = Vec::new();
     let mut search = EventSearch::default();
     for plan in &plans {
         for root in &plan.roots {
@@ -574,8 +616,11 @@ pub(crate) fn select_checked<'a, 'b>(
                     || active_lazy.is_none()
                     || search.reaches_event(plan, root.node, active_lazy.as_ref())?)
             {
-                roots.entry(&root.key).or_default();
-                check_root_count(roots.len())?;
+                let key = root.key.as_str();
+                if let Err(pos) = roots.binary_search_by(|(k, _)| k.cmp(&key)) {
+                    roots.insert(pos, (key, Vec::new()));
+                    check_root_count(roots.len())?;
+                }
             }
         }
     }
@@ -585,8 +630,9 @@ pub(crate) fn select_checked<'a, 'b>(
     // Once a startup key is present, all reachable readers must see their paths.
     for plan in plans {
         for root in &plan.roots {
-            if let Some(selectors) = roots.get_mut(root.key.as_str()) {
-                selectors.push(Selector {
+            let key = root.key.as_str();
+            if let Ok(pos) = roots.binary_search_by(|(k, _)| k.cmp(&key)) {
+                roots[pos].1.push(Selector {
                     plan,
                     node: root.node,
                 });

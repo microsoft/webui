@@ -192,18 +192,9 @@ impl WebUIHandler {
             requires_full_state,
         };
         let state_ref = plan_range_state_ref(&mut range_state, &range_input, &mut hydration_reads);
-        let chain = if first_checkpoint {
+        if first_checkpoint {
             crate::WebUIHandler::ensure_request_route_chain(context);
-            match context.route_chain.as_deref() {
-                Some(chain) => chain
-                    .iter()
-                    .map(crate::route_handler::RouteChainEntry::to_json)
-                    .collect::<Vec<_>>(),
-                None => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
+        }
         let (mut css_hrefs, mut style_specs) = {
             let streaming = streaming_state(context)?;
             (
@@ -381,6 +372,11 @@ impl WebUIHandler {
             },
         };
         let virtual_seeds = context.virtual_ssr.take_seeds();
+        let chain: &[crate::route_handler::RouteChainEntry] = if first_checkpoint {
+            context.route_chain.as_deref().unwrap_or(&[])
+        } else {
+            &[]
+        };
         write_webui_bootstrap(
             context.writer,
             &mut context.json_scratch,
@@ -408,7 +404,7 @@ impl WebUIHandler {
                 enclosing_span_instance_id,
                 pending_deferred,
                 state: bootstrap_state,
-                chain: &chain,
+                chain,
                 nonce: context.nonce,
                 css_hrefs: &css_hrefs,
                 style_specs: &style_specs,

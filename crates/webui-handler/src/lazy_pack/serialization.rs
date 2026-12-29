@@ -3,8 +3,19 @@
 
 use super::Pack;
 use crate::{HandlerError, Result};
-use serde::Serialize;
 use std::collections::HashMap;
+use webui_state::{write_json_str, write_json_u64};
+
+fn write_str_slice(output: &mut Vec<u8>, items: &[impl AsRef<str>]) {
+    output.push(b'[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            output.push(b',');
+        }
+        write_json_str(output, item.as_ref());
+    }
+    output.push(b']');
+}
 
 /// Serialize a pack without reparsing compiled template metadata.
 pub(super) fn write(pack: &Pack<'_>, template_jsons: &HashMap<String, String>) -> Result<String> {
@@ -22,37 +33,37 @@ pub(super) fn write(pack: &Pack<'_>, template_jsons: &HashMap<String, String>) -
         .sum();
     let mut output = Vec::with_capacity(256 + bytes);
     output.extend_from_slice(b"{\"type\":\"webui-pack\",\"version\":1,\"fragment\":");
-    json(&mut output, pack.root)?;
+    write_json_str(&mut output, pack.root);
     if !pack.shared.is_empty() {
         output.extend_from_slice(b",\"shared\":");
-        json(&mut output, pack.shared)?;
+        write_str_slice(&mut output, pack.shared);
     }
     output.extend_from_slice(b",\"inventory\":");
-    json(&mut output, &pack.inventory)?;
+    write_json_str(&mut output, &pack.inventory);
     output.extend_from_slice(b",\"styleInventory\":");
-    json(&mut output, &pack.style_inventory)?;
+    write_json_str(&mut output, &pack.style_inventory);
     output.extend_from_slice(b",\"required\":");
-    json(&mut output, &pack.required)?;
+    write_str_slice(&mut output, &pack.required);
     output.extend_from_slice(b",\"bits\":{");
     let mut wrote = false;
     for id in &pack.needed {
-        let Some(index) = components.get(*id) else {
+        let Some(&index) = components.get(*id) else {
             continue;
         };
         if wrote {
             output.push(b',');
         }
         wrote = true;
-        json(&mut output, *id)?;
+        write_json_str(&mut output, id);
         output.push(b':');
-        json(&mut output, index)?;
+        write_json_u64(&mut output, u64::from(index));
     }
     output.push(b'}');
     // A missing catalog means "no styles"; keeping it out keeps unstyled packs
     // independent of the CSS strategy.
     if !pack.styles.is_empty() {
         output.extend_from_slice(b",\"componentStyles\":");
-        json(&mut output, &pack.styles)?;
+        pack.styles.write_json(&mut output);
     }
     if !pack.needed.is_empty() {
         output.extend_from_slice(b",\"templates\":{");
@@ -60,14 +71,14 @@ pub(super) fn write(pack: &Pack<'_>, template_jsons: &HashMap<String, String>) -
             if position != 0 {
                 output.push(b',');
             }
-            json(&mut output, *id)?;
+            write_json_str(&mut output, id);
             output.push(b':');
             let payload = document
                 .client_template(id)
                 .ok_or_else(|| HandlerError::MissingFragment((*id).into()))?;
             let meta = template_jsons.get(*id).map_or("", String::as_str);
             if meta.is_empty() {
-                json(&mut output, payload.legacy_html)?;
+                write_json_str(&mut output, payload.legacy_html);
             } else {
                 output.extend_from_slice(meta.as_bytes());
             }
@@ -76,10 +87,6 @@ pub(super) fn write(pack: &Pack<'_>, template_jsons: &HashMap<String, String>) -
     }
     output.push(b'}');
     String::from_utf8(output).map_err(|error| HandlerError::Rendering(error.to_string()))
-}
-
-fn json(output: &mut Vec<u8>, value: &(impl Serialize + ?Sized)) -> Result<()> {
-    serde_json::to_writer(output, value).map_err(|error| HandlerError::Rendering(error.to_string()))
 }
 
 /// Serialize a content-addressed shared component pack chunk in one pass.
@@ -110,42 +117,42 @@ pub(super) fn write_shared(
         .sum();
     let mut body = Vec::with_capacity(256 + est);
     body.extend_from_slice(b",\"inventory\":");
-    json(&mut body, inventory)?;
+    write_json_str(&mut body, inventory);
     body.extend_from_slice(b",\"styleInventory\":");
-    json(&mut body, style_inventory)?;
+    write_json_str(&mut body, style_inventory);
     body.extend_from_slice(b",\"required\":");
-    json(&mut body, component_ids)?;
+    write_str_slice(&mut body, component_ids);
     body.extend_from_slice(b",\"bits\":{");
     let mut wrote = false;
     for id in component_ids {
-        let Some(index) = components.get(*id) else {
+        let Some(&index) = components.get(*id) else {
             continue;
         };
         if wrote {
             body.push(b',');
         }
         wrote = true;
-        json(&mut body, *id)?;
+        write_json_str(&mut body, id);
         body.push(b':');
-        json(&mut body, index)?;
+        write_json_u64(&mut body, u64::from(index));
     }
     body.push(b'}');
     if !styles.is_empty() {
         body.extend_from_slice(b",\"componentStyles\":");
-        json(&mut body, styles)?;
+        styles.write_json(&mut body);
     }
 
     let mut templates_tail = Vec::with_capacity(64 + est);
     for id in component_ids {
         templates_tail.push(b',');
-        json(&mut templates_tail, *id)?;
+        write_json_str(&mut templates_tail, id);
         templates_tail.push(b':');
         let payload = document
             .client_template(id)
             .ok_or_else(|| HandlerError::MissingFragment((*id).into()))?;
         let meta = template_jsons.get(*id).map_or("", String::as_str);
         if meta.is_empty() {
-            json(&mut templates_tail, payload.legacy_html)?;
+            write_json_str(&mut templates_tail, payload.legacy_html);
         } else {
             templates_tail.extend_from_slice(meta.as_bytes());
         }
@@ -165,12 +172,12 @@ pub(super) fn write_shared(
 
     let mut output = Vec::with_capacity(192 + body.len() + templates_tail.len());
     output.extend_from_slice(b"{\"type\":\"webui-pack\",\"version\":1,\"fragment\":");
-    json(&mut output, &chunk_path)?;
+    write_json_str(&mut output, &chunk_path);
     output.extend_from_slice(&body);
     output.extend_from_slice(b",\"templates\":{");
-    json(&mut output, &chunk_path)?;
+    write_json_str(&mut output, &chunk_path);
     output.extend_from_slice(b":{\"h\":\"\",\"f\":");
-    json(&mut output, &chunk_path)?;
+    write_json_str(&mut output, &chunk_path);
     output.extend_from_slice(b",\"o\":\"_shared\",\"v\":8}");
     output.extend_from_slice(&templates_tail);
     output.extend_from_slice(b"}}");

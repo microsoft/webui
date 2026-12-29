@@ -7,11 +7,11 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use serde_json::Value;
 use webui_protocol::{
     web_ui_fragment::Fragment, WebUIFragmentBoundary, WebUIFragmentComponent, WebUIFragmentFor,
     WebUIFragmentIf, WebUiFragmentRoute,
 };
+use webui_state::OwnedValue;
 
 use super::checkpoint::RangeRecord;
 use super::error::{
@@ -245,7 +245,7 @@ struct MatchedRoute {
 struct RepeatFrame {
     slot: u32,
     item_name: Box<str>,
-    items: std::vec::IntoIter<Value>,
+    items: std::vec::IntoIter<OwnedValue>,
     index: usize,
     saved_value: Option<crate::ScopeEntry>,
 }
@@ -1194,7 +1194,7 @@ impl ContinuationVm {
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
         let items = match handler.resolve_value_owned(&for_loop.collection, context) {
-            Some(Value::Array(items)) => items,
+            Some(webui_state::OwnedValue::Array(items)) => items,
             Some(_) => return Err(non_array_collection_error(&for_loop.collection)),
             None => Vec::new(),
         };
@@ -1205,7 +1205,7 @@ impl ContinuationVm {
         if !items.is_empty() {
             context.local_vars.insert(
                 for_loop.item.clone(),
-                crate::ScopeEntry::Present(Value::Null),
+                crate::ScopeEntry::Present(webui_state::OwnedValue::Null),
             );
         }
         self.open_repeats = self
@@ -1406,8 +1406,55 @@ impl ContinuationVm {
             ));
         };
         match value {
-            Value::String(value) => Ok(Some(BoundaryKey::String(value))),
-            Value::Number(value) => Ok(Some(BoundaryKey::Number(value))),
+            webui_state::OwnedValue::Str(value) => {
+                Ok(Some(BoundaryKey::String(value.into_string())))
+            }
+            webui_state::OwnedValue::Int(v) => {
+                #[cfg(feature = "serde-json")]
+                {
+                    Ok(Some(BoundaryKey::Number(v.into())))
+                }
+                #[cfg(not(feature = "serde-json"))]
+                {
+                    Ok(Some(BoundaryKey::Number(webui_state::OwnedNumber::Int(v))))
+                }
+            }
+            webui_state::OwnedValue::Uint(v) => {
+                #[cfg(feature = "serde-json")]
+                {
+                    Ok(Some(BoundaryKey::Number(v.into())))
+                }
+                #[cfg(not(feature = "serde-json"))]
+                {
+                    Ok(Some(BoundaryKey::Number(webui_state::OwnedNumber::Uint(v))))
+                }
+            }
+            webui_state::OwnedValue::Float(v) => {
+                #[cfg(feature = "serde-json")]
+                {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| Some(BoundaryKey::Number(n)))
+                        .ok_or_else(|| {
+                            invalid_boundary_key_error(
+                                boundary.declaration_id,
+                                &boundary.name,
+                                "the expression resolved to a non-finite number",
+                            )
+                        })
+                }
+                #[cfg(not(feature = "serde-json"))]
+                {
+                    webui_state::OwnedNumber::from_f64(v)
+                        .map(|n| Some(BoundaryKey::Number(n)))
+                        .ok_or_else(|| {
+                            invalid_boundary_key_error(
+                                boundary.declaration_id,
+                                &boundary.name,
+                                "the expression resolved to a non-finite number",
+                            )
+                        })
+                }
+            }
             _ => Err(invalid_boundary_key_error(
                 boundary.declaration_id,
                 &boundary.name,
@@ -1613,10 +1660,17 @@ impl ContinuationVm {
         context.writer.write("<")?;
         context.writer.write(&tag)?;
         if let Some(plugin) = context.plugin.as_ref() {
+            #[cfg(feature = "serde-json")]
             crate::plugin::dispatch_route_component_state(
                 plugin.as_ref(),
                 (context.state, context.root_json_value),
                 &context.materialized_route_state,
+                context.writer,
+            )?;
+            #[cfg(not(feature = "serde-json"))]
+            crate::plugin::dispatch_route_component_state(
+                plugin.as_ref(),
+                context.state,
                 context.writer,
             )?;
         }

@@ -5,30 +5,25 @@
 // Slots are bounded by the compiled paths, not by the number of JSON members
 // (including duplicates). Whole leaves keep their original JSON spelling.
 use super::{
-    invalid_state_json, partial_serialize_error, raw_json, HandlerError, PartialResponseWithState,
+    invalid_state_json, partial_serialize_error, raw_json, HandlerError, PartialResponseBody,
     ReadSelection, SelectedRawState,
 };
-use serde_json::Result;
-use std::collections::BTreeMap;
+use raw_json::{RawJsonError, RawJsonResult as Result};
 use webui_protocol::HydrationReadField;
+use webui_state::{write_json_str, write_json_u64};
 
 // Write into the final response buffer: even a whole object/string selected
 // deep inside an event argument needs no intermediate JSON string or Value.
 pub(super) fn serialize(
-    response: PartialResponseWithState<SelectedRawState<'_>>,
+    response: &PartialResponseBody<'_>,
+    state: SelectedRawState<'_>,
     events: Option<&ReadSelection<'_>>,
 ) -> std::result::Result<String, HandlerError> {
     let mut out = Vec::with_capacity(512);
     out.push(b'{');
-    let write_error = |error: serde_json::Error| partial_serialize_error(&error.to_string());
-    for (key, value) in &response.response {
-        serde_json::to_writer(&mut out, key).map_err(write_error)?;
-        out.push(b':');
-        serde_json::to_writer(&mut out, value).map_err(write_error)?;
-        out.push(b',');
-    }
+    response.write_fields_json(&mut out);
     out.extend_from_slice(br#""state":"#);
-    let entries = match response.state {
+    let entries = match state {
         SelectedRawState::Full(raw) => {
             out.extend_from_slice(raw.as_bytes());
             out.push(b'}');
@@ -42,7 +37,7 @@ pub(super) fn serialize(
         if i != 0 {
             out.push(b',');
         }
-        serde_json::to_writer(&mut out, &key).map_err(write_error)?;
+        write_json_str(&mut out, &key);
         out.push(b':');
         match events
             .map(|reads| reads.paths_for(&key))
@@ -62,13 +57,52 @@ pub(super) fn serialize(
 
 #[derive(Default)]
 struct Slot<'plan, 'de> {
-    fields: BTreeMap<&'plan str, usize>,
+    // Sorted by key (typically < 16 fields); avoids BTreeMap<&str, usize> bloat.
+    fields: Vec<(&'plan str, usize)>,
     max_encoded_key: usize,
-    indices: BTreeMap<usize, usize>,
+    // Sorted by index (typically < 8 indices); avoids BTreeMap<usize, usize> bloat.
+    indices: Vec<(usize, usize)>,
     // Remaining input at the last occurrence. A child seen before a duplicate
     // of its parent is stale, even if the new parent omits that child.
     remaining: usize,
     value: Shape<'de>,
+}
+
+impl<'plan> Slot<'plan, '_> {
+    #[inline]
+    fn get_field(&self, key: &str) -> Option<usize> {
+        self.fields
+            .binary_search_by(|&(k, _)| k.cmp(key))
+            .ok()
+            .map(|pos| self.fields[pos].1)
+    }
+
+    #[inline]
+    fn field_or_insert(&mut self, key: &'plan str, next: usize) -> usize {
+        match self.fields.binary_search_by(|&(k, _)| k.cmp(key)) {
+            Ok(pos) => self.fields[pos].1,
+            Err(pos) => {
+                self.fields.insert(pos, (key, next));
+                next
+            }
+        }
+    }
+
+    #[inline]
+    fn get_index(&self, index: usize) -> Option<usize> {
+        self.indices
+            .binary_search_by_key(&index, |&(k, _)| k)
+            .ok()
+            .map(|pos| self.indices[pos].1)
+    }
+
+    #[inline]
+    fn insert_index(&mut self, index: usize, child: usize) {
+        match self.indices.binary_search_by_key(&index, |&(k, _)| k) {
+            Ok(pos) => self.indices[pos].1 = child,
+            Err(pos) => self.indices.insert(pos, (index, child)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -97,9 +131,9 @@ fn project(
             slots[parent].max_encoded_key = slots[parent]
                 .max_encoded_key
                 .max(field.key.len().saturating_mul(6).saturating_add(2));
-            let child = *slots[parent].fields.entry(&field.key).or_insert(next);
+            let child = slots[parent].field_or_insert(&field.key, next);
             if let Some(i) = field.array_index {
-                slots[parent].indices.insert(i as usize, child);
+                slots[parent].insert_index(i as usize, child);
             }
             if child == next {
                 slots.push(Slot::default());
@@ -159,13 +193,13 @@ fn scan<'de>(mut input: &'de str, slots: &mut [Slot<'_, 'de>], compact: bool) ->
                         None
                     } else {
                         let key = raw_json::validated_key(key, &mut key_scratch)?;
-                        slots[parent].fields.get(key).copied()
+                        slots[parent].get_field(key)
                     }
                 }
                 Shape::Array(len) => {
                     let index = *len;
                     *len += 1;
-                    slots[parent].indices.get(&index).copied()
+                    slots[parent].get_index(index)
                 }
                 _ => return Err(unexpected_end()),
             };
@@ -180,19 +214,19 @@ fn scalar_shape<'de>(
     id: usize,
     compact: bool,
 ) -> Result<Shape<'de>> {
-    let fields = &slots[id].fields;
-    if fields.is_empty() {
+    let slot = &slots[id];
+    if slot.fields.is_empty() {
         return Ok(Shape::Leaf(raw));
     }
     if raw.starts_with('"')
-        && fields
-            .get("length")
-            .is_some_and(|&child| slots[child].fields.is_empty())
+        && slot
+            .get_field("length")
+            .is_some_and(|child| slots[child].fields.is_empty())
     {
         // The encoded payload is an upper bound. Most short strings can skip
         // even the search for escapes. Always apply the policy to decoded bytes.
         if compact
-            && fields.len() == 1
+            && slot.fields.len() == 1
             && crate::hydration_reads::compact_string_length(raw.len() - 2)
         {
             let len = raw_json::validated_string_len(raw)?;
@@ -206,8 +240,8 @@ fn scalar_shape<'de>(
 }
 
 #[cold]
-fn unexpected_end() -> serde_json::Error {
-    serde::de::Error::custom("unexpected end of validated event state")
+fn unexpected_end() -> RawJsonError {
+    RawJsonError::UnexpectedEnd
 }
 
 enum Write<'a> {
@@ -228,7 +262,7 @@ fn emit(slots: &[Slot<'_, '_>], out: &mut Vec<u8>) -> Result<()> {
                 out.extend_from_slice(&[byte, b',']);
             }
             Write::Field(key) => {
-                serde_json::to_writer(&mut *out, key)?;
+                write_json_str(out, key);
                 out.push(b':');
             }
             Write::Nulls(count) => {
@@ -248,18 +282,18 @@ fn emit(slots: &[Slot<'_, '_>], out: &mut Vec<u8>) -> Result<()> {
                     }
                     Shape::StringLength(len) => {
                         out.extend_from_slice(br#"{"length":"#);
-                        serde_json::to_writer(&mut *out, &len)?;
+                        write_json_u64(out, len as u64);
                         out.extend_from_slice(b"},");
                     }
                     Shape::Missing => return Err(unexpected_end()),
                     Shape::Object => {
                         out.push(b'{');
                         stack.push(Write::Close(b'}'));
-                        for (&key, &child) in slot
+                        for &(key, child) in slot
                             .fields
                             .iter()
                             .rev()
-                            .filter(|(_, child)| present(**child))
+                            .filter(|(_, child)| present(*child))
                         {
                             stack.push(Write::Node(child));
                             stack.push(Write::Field(key));
@@ -269,11 +303,11 @@ fn emit(slots: &[Slot<'_, '_>], out: &mut Vec<u8>) -> Result<()> {
                         out.push(b'[');
                         stack.push(Write::Close(b']'));
                         let mut end = len;
-                        for (&index, &child) in slot
-                            .indices
-                            .range(..len)
+                        let bound = slot.indices.partition_point(|&(idx, _)| idx < len);
+                        for &(index, child) in slot.indices[..bound]
+                            .iter()
                             .rev()
-                            .filter(|(_, child)| present(**child))
+                            .filter(|(_, child)| present(*child))
                         {
                             stack.push(Write::Nulls(end - index - 1));
                             stack.push(Write::Node(child));

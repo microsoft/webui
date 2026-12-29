@@ -16,28 +16,57 @@ categories = ["web-programming", "template-engine"]
 name = "webui_handler"
 
 [features]
-default = ["streaming-tape", "fast-plugins", "derive"]
+default = [
+    "streaming-tape",
+    "fast-plugins",
+    "derive",
+    "serde-json",
+    "virtual-ssr",
+    "mpa",
+    "lazy-regions",
+    "hydration-reads",
+]
 # Retain immutable OwnedJsonTape snapshots across streaming steps (host bindings).
-streaming-tape = ["microsoft-webui-state/owned-tape-ref"]
+streaming-tape = ["microsoft-webui-state/owned-tape-ref", "hydration-reads"]
 # FAST v2/v3 hydration marker plugins (omitted by browser WASM handler builds).
 fast-plugins = []
 # Re-export `#[derive(WebUIState)]` proc-macros for Rust hosts.
 derive = ["microsoft-webui-state/derive"]
+# Windowed virtualized `<for>` SSR spacers, styles, and hydration seeds.
+virtual-ssr = []
+# Zero-JS MPA `<script type="speculationrules">` and view-transition preset.
+mpa = []
+# `<if lazy>` conditional lazy-region runtime selection.
+lazy-regions = []
+# Fine-grained hydration read-plan projection for event-only state keys.
+hydration-reads = []
+# Optional `serde` / `serde_json::Value` host API adapter (omitted by WASM/FFI runtimes).
+serde-json = [
+    "dep:serde",
+    "dep:serde_json",
+    "microsoft-webui-state/serde-json",
+    "microsoft-webui-expressions/serde-json",
+    "virtual-ssr",
+    "mpa",
+    "lazy-regions",
+    "hydration-reads",
+]
 # Build-time content-addressed lazy-region packs; runtime hosts never need them.
-packs = ["dep:sha2"]
+packs = ["dep:sha2", "serde-json"]
 
 [dependencies]
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
-microsoft-webui-expressions = { path = "../webui-expressions", version = "3.6.2" }
+microsoft-webui-expressions = { path = "../webui-expressions", version = "3.6.2", default-features = false }
 microsoft-webui-state = { path = "../webui-state", version = "3.6.2", default-features = false }
 memchr = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.2" }
 microsoft-webui-parser = { path = "../webui-parser", version = "3.6.2" }
+serde_json = { workspace = true }
 criterion = { workspace = true }
 
 [[bench]]

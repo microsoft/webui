@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+#[cfg(feature = "serde-json")]
 use serde_json::{Number, Value};
 use webui_state::StateRef;
 #[cfg(feature = "streaming-tape")]
@@ -99,7 +100,11 @@ pub enum BoundaryKey {
     /// Authored key resolved to a JSON string.
     String(String),
     /// Authored key resolved to a finite JSON number.
+    #[cfg(feature = "serde-json")]
     Number(Number),
+    /// Authored key resolved to a finite JSON number.
+    #[cfg(not(feature = "serde-json"))]
+    Number(webui_state::OwnedNumber),
 }
 
 impl BoundaryKey {
@@ -121,6 +126,7 @@ impl BoundaryKey {
 ///
 /// `Value`, `&Value`, and `&Arc<Value>` convert implicitly, so callers use one
 /// method name without losing ownership control.
+#[cfg(feature = "serde-json")]
 pub enum StreamingState<'a> {
     /// State retained by the caller; the session clones only its projection.
     Borrowed(&'a Value),
@@ -128,6 +134,7 @@ pub enum StreamingState<'a> {
     Owned(Value),
 }
 
+#[cfg(feature = "serde-json")]
 impl<'a, T> From<&'a T> for StreamingState<'a>
 where
     T: std::borrow::Borrow<Value> + ?Sized,
@@ -137,6 +144,7 @@ where
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl<'a, T> From<&'a mut T> for StreamingState<'a>
 where
     T: std::borrow::Borrow<Value> + ?Sized,
@@ -146,6 +154,7 @@ where
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl From<Value> for StreamingState<'_> {
     fn from(state: Value) -> Self {
         Self::Owned(state)
@@ -154,7 +163,12 @@ impl From<Value> for StreamingState<'_> {
 
 /// Internal state input covering both public `StreamingState` and tape-backed inputs.
 pub(crate) enum SessionStateInput<'a> {
+    #[cfg(all(not(feature = "serde-json"), not(feature = "streaming-tape")))]
+    #[allow(dead_code)]
+    Empty(std::marker::PhantomData<&'a ()>),
+    #[cfg(feature = "serde-json")]
     Borrowed(&'a Value),
+    #[cfg(feature = "serde-json")]
     Owned(Value),
     #[cfg(feature = "streaming-tape")]
     Tape(Arc<OwnedJsonTape>),
@@ -162,6 +176,7 @@ pub(crate) enum SessionStateInput<'a> {
     BorrowedTape(JsonTape<'a>),
 }
 
+#[cfg(feature = "serde-json")]
 impl<'a> From<StreamingState<'a>> for SessionStateInput<'a> {
     fn from(state: StreamingState<'a>) -> Self {
         match state {
@@ -304,6 +319,7 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
     ///
     /// Pass an owned [`Value`] to move it into the continuation, or a reference
     /// to retain caller ownership and clone only the required projection.
+    #[cfg(feature = "serde-json")]
     pub fn start<'state>(
         &mut self,
         state: impl Into<StreamingState<'state>>,
@@ -332,6 +348,7 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
     /// pending and can be committed with [`BoundaryMode::Final`] instead.
     /// Pass an owned [`Value`] to move changed subtrees, or a reference to retain
     /// caller ownership. Use [`Self::resume_current`] when no state changed.
+    #[cfg(feature = "serde-json")]
     pub fn resume<'state>(
         &mut self,
         instance_id: BoundaryInstanceId,
@@ -401,6 +418,7 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
     /// Valid between [`Self::resume`] and [`Self::advance`] as well as after
     /// the response has moved on, so a host can revise the occurrence it just
     /// committed while the response is still open.
+    #[cfg(feature = "serde-json")]
     pub fn update(&mut self, instance_id: BoundaryInstanceId, patch: &Value) -> Result<()> {
         let (core, call) = self.parts();
         core.update(call, instance_id, patch)
@@ -408,7 +426,11 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
 
     pub(crate) fn render_all<S: crate::StateSource + ?Sized>(&mut self, state: &S) -> Result<()> {
         let (core, call) = self.parts();
-        core.render_all(call, state.as_state_ref(), state.as_json_value())
+        #[cfg(feature = "serde-json")]
+        let res = core.render_all(call, state.as_state_ref(), state.as_json_value());
+        #[cfg(not(feature = "serde-json"))]
+        let res = core.render_all(call, state.as_state_ref());
+        res
     }
 
     /// Whether the response has emitted its terminal and ended its writer.
@@ -707,7 +729,7 @@ impl SessionCore {
         &mut self,
         call: SessionCall<'_, '_>,
         state: StateRef<'_>,
-        json_value: Option<&Value>,
+        #[cfg(feature = "serde-json")] json_value: Option<&Value>,
     ) -> Result<()> {
         self.require_usable("render_streaming")?;
         if self.started {
@@ -720,21 +742,27 @@ impl SessionCore {
         self.streaming.one_shot = true;
         let handler = call.handler;
         let protocol = call.protocol;
-        let result = self.with_context(call, state, json_value, |vm, context| {
-            let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-            while !status.done {
-                let Some(boundary) = status.boundary.as_ref() else {
-                    return Err(HandlerError::Invariant(
-                        "unfinished streaming step has no pending boundary".to_string(),
-                    ));
-                };
-                vm.validate_resume(boundary.instance_id)?;
-                vm.validate_resume_mode(BoundaryMode::Final)?;
-                vm.begin_resume(boundary.instance_id, BoundaryMode::Final, context)?;
-                status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
-            }
-            Ok(())
-        });
+        let result = self.with_context(
+            call,
+            state,
+            #[cfg(feature = "serde-json")]
+            json_value,
+            |vm, context| {
+                let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+                while !status.done {
+                    let Some(boundary) = status.boundary.as_ref() else {
+                        return Err(HandlerError::Invariant(
+                            "unfinished streaming step has no pending boundary".to_string(),
+                        ));
+                    };
+                    vm.validate_resume(boundary.instance_id)?;
+                    vm.validate_resume_mode(BoundaryMode::Final)?;
+                    vm.begin_resume(boundary.instance_id, BoundaryMode::Final, context)?;
+                    status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
+                }
+                Ok(())
+            },
+        );
         match result {
             Ok(()) if !self.render.shadow_style_roots.is_empty() => {
                 self.failed = true;
@@ -756,6 +784,7 @@ impl SessionCore {
         }
     }
 
+    #[cfg(feature = "serde-json")]
     pub(crate) fn update(
         &mut self,
         call: SessionCall<'_, '_>,
@@ -781,6 +810,7 @@ impl SessionCore {
             call,
             instance_id,
             webui_state::StateSource::as_state_ref(&patch),
+            #[cfg(feature = "serde-json")]
             None,
         )
     }
@@ -790,7 +820,7 @@ impl SessionCore {
         call: SessionCall<'_, '_>,
         instance_id: BoundaryInstanceId,
         patch: StateRef<'_>,
-        json_patch: Option<&Value>,
+        #[cfg(feature = "serde-json")] json_patch: Option<&Value>,
     ) -> Result<()> {
         self.require_usable("update")?;
         self.require_started("update")?;
@@ -805,11 +835,17 @@ impl SessionCore {
         }
         let target = self.vm.validate_update(instance_id)?;
         let handler = call.handler;
-        let result = self.with_context(call, patch, json_patch, |_, context| {
-            let sequence = super::streaming_state(context)?.next_record_sequence;
-            handler.emit_streaming_state_update(sequence, target, context)?;
-            increment_streaming_record_sequence("update", super::streaming_state(context)?)
-        });
+        let result = self.with_context(
+            call,
+            patch,
+            #[cfg(feature = "serde-json")]
+            json_patch,
+            |_, context| {
+                let sequence = super::streaming_state(context)?.next_record_sequence;
+                handler.emit_streaming_state_update(sequence, target, context)?;
+                increment_streaming_record_sequence("update", super::streaming_state(context)?)
+            },
+        );
         if result.is_err() {
             self.failed = true;
             self.frozen_state = SessionState::empty();
@@ -849,7 +885,13 @@ impl SessionCore {
         let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
         let result = {
             let view = state.view();
-            self.with_context(call, view.as_state_ref(), view.as_json_value(), operation)
+            self.with_context(
+                call,
+                view.as_state_ref(),
+                #[cfg(feature = "serde-json")]
+                view.as_json_value(),
+                operation,
+            )
         };
         match result {
             Ok(status) => {
@@ -935,6 +977,7 @@ impl SessionCore {
             self.with_context(
                 direct_call,
                 view.as_state_ref(),
+                #[cfg(feature = "serde-json")]
                 view.as_json_value(),
                 |vm, context| {
                     emit_deferred_direct(
@@ -971,6 +1014,7 @@ impl SessionCore {
             let res = self.with_context(
                 dispatch_call,
                 view.as_state_ref(),
+                #[cfg(feature = "serde-json")]
                 view.as_json_value(),
                 |vm, context| {
                     vm.begin_deferred_body(target, mode, context)?;
@@ -1064,7 +1108,7 @@ impl SessionCore {
         &mut self,
         call: SessionCall<'_, 'data>,
         state_ref: StateRef<'state>,
-        root_json_value: Option<&'state Value>,
+        #[cfg(feature = "serde-json")] root_json_value: Option<&'state Value>,
         operation: impl for<'output> FnOnce(
             &mut ContinuationVm,
             &mut WebUIProcessContext<'data, 'state, 'output>,
@@ -1090,7 +1134,9 @@ impl SessionCore {
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
             state: state_ref,
+            #[cfg(feature = "serde-json")]
             root_json_value,
+            #[cfg(feature = "serde-json")]
             materialized_route_state: std::cell::OnceCell::new(),
             writer,
             local_vars: std::mem::take(&mut render.local_vars),

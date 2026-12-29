@@ -9,10 +9,6 @@
 //! use this helper to produce a single canonical wire shape, so the client only
 //! needs to understand one format.
 
-use std::fmt::Write as _;
-
-use serde_json::Value;
-
 /// Build a complete `<script type="importmap">` tag string that registers a
 /// single CSS module under `specifier` via a `data:text/css,…` URI.
 ///
@@ -20,22 +16,21 @@ use serde_json::Value;
 /// compiler-emitted script from template node ordinals. If `nonce` is `Some`,
 /// a `nonce="…"` attribute is inserted so strict CSP `script-src 'nonce-…'`
 /// policies allow the inline script. CSS bytes are percent-encoded so they
-/// survive the `data:` URI parser; the importmap JSON is produced via
-/// `serde_json` so the specifier and URI value are correctly JSON-escaped.
+/// survive the `data:` URI parser; the importmap JSON is emitted directly so
+/// the specifier and URI value are JSON-escaped without `serde_json::Map`.
 ///
 /// Requires browser support for Multiple Import Maps (Chrome 133+); the
 /// browser merges each emitted importmap into the document-level resolution
 /// table.
 #[must_use]
 pub fn build_importmap_tag(specifier: &str, css: &str, nonce: Option<&str>) -> String {
-    let data_uri = build_data_uri(css);
-    let body = build_importmap_json(specifier, data_uri);
-
     let escaped_specifier = crate::html_encode::encode_safe(specifier);
-    // `<script type="importmap" data-webui-resource=""></script>` is 56 chars;
-    // `nonce=""` adds 8 + the value. A few extra bytes avoid a reallocation
-    // when the body is small.
-    let cap = 64 + body.len() + escaped_specifier.len() + nonce.map_or(0, |n| n.len() + 9);
+    // `<script type="importmap" data-webui-resource="">{"imports":{"":"data:text/css,"}}</script>`
+    let cap = 96
+        + css.len()
+        + specifier.len()
+        + escaped_specifier.len()
+        + nonce.map_or(0, |n| n.len() + 9);
     let mut out = String::with_capacity(cap);
     out.push_str("<script type=\"importmap\"");
     if let Some(n) = nonce {
@@ -45,10 +40,11 @@ pub fn build_importmap_tag(specifier: &str, css: &str, nonce: Option<&str>) -> S
     }
     out.push_str(" data-webui-resource=\"");
     out.push_str(&escaped_specifier);
-    out.push('"');
-    out.push('>');
-    out.push_str(&body);
-    out.push_str("</script>");
+    out.push_str("\">{\"imports\":{");
+    push_json_escaped_str(specifier, &mut out);
+    out.push_str(":\"data:text/css,");
+    percent_encode_css_json_into(css, &mut out);
+    out.push_str("\"}}</script>");
     out
 }
 
@@ -64,14 +60,11 @@ pub(crate) fn build_importmap_tag_batch(
     if modules.is_empty() {
         return None;
     }
-    let mut imports = serde_json::Map::with_capacity(modules.len());
-    for &(specifier, css) in modules {
-        imports.insert(specifier.to_owned(), Value::String(build_data_uri(css)));
-    }
-    let mut root = serde_json::Map::with_capacity(1);
-    root.insert("imports".into(), Value::Object(imports));
-    let body = Value::Object(root).to_string();
-    let cap = 40 + body.len() + nonce.map_or(0, |value| value.len() + 9);
+    let body_hint: usize = modules
+        .iter()
+        .map(|(specifier, css)| specifier.len() + css.len() + 24)
+        .sum();
+    let cap = 64 + body_hint + nonce.map_or(0, |value| value.len() + 9);
     let mut out = String::with_capacity(cap);
     out.push_str("<script type=\"importmap\"");
     if let Some(value) = nonce {
@@ -79,39 +72,90 @@ pub(crate) fn build_importmap_tag_batch(
         out.push_str(value);
         out.push('"');
     }
-    out.push('>');
-    out.push_str(&body);
-    out.push_str("</script>");
+    out.push_str(">{\"imports\":{");
+    for (idx, &(specifier, css)) in modules.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_escaped_str(specifier, &mut out);
+        out.push_str(":\"data:text/css,");
+        percent_encode_css_json_into(css, &mut out);
+        out.push('"');
+    }
+    out.push_str("}}</script>");
     Some(out)
 }
 
-fn build_data_uri(css: &str) -> String {
-    let mut out = String::with_capacity("data:text/css,".len() + css.len());
-    out.push_str("data:text/css,");
-    percent_encode_css_into(css, &mut out);
-    out
-}
-
-fn build_importmap_json(specifier: &str, data_uri: String) -> String {
-    let mut imports = serde_json::Map::with_capacity(1);
-    imports.insert(specifier.to_owned(), Value::String(data_uri));
-    let mut root = serde_json::Map::with_capacity(1);
-    root.insert("imports".into(), Value::Object(imports));
-    Value::Object(root).to_string()
+fn push_json_escaped_str(value: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => "",
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&value[start..i]);
+        }
+        if !esc.is_empty() {
+            out.push_str(esc);
+        } else {
+            out.push_str("\\u00");
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+        start = i + 1;
+    }
+    if start < value.len() {
+        out.push_str(&value[start..]);
+    }
+    out.push('"');
 }
 
 // Percent-encode bytes that would mis-parse in a `data:` URI or break out
-// of the surrounding `<script type="importmap">` raw-text element:
-// `%` (escape), `#` (fragment delimiter), `"`, `<` / `>` (HTML script-data
-// terminator + attribute parser), whitespace, and non-ASCII / control bytes.
-fn percent_encode_css_into(css: &str, out: &mut String) {
+// of the surrounding `<script type="importmap">` raw-text element, and
+// JSON-escape `\` directly in a single pass so no intermediate buffer or
+// `serde_json::Map` is allocated.
+fn percent_encode_css_json_into(css: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in css.bytes() {
         let needs_encoding = matches!(
             b,
             b'%' | b'#' | b'"' | b'<' | b'>' | b' ' | b'\t' | b'\n' | b'\r'
         ) || !(0x20..0x80).contains(&b);
         if needs_encoding {
-            let _ = write!(out, "%{:02X}", b);
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        } else if b == b'\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(char::from(b));
+        }
+    }
+}
+
+#[cfg(test)]
+fn percent_encode_css_into(css: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for b in css.bytes() {
+        let needs_encoding = matches!(
+            b,
+            b'%' | b'#' | b'"' | b'<' | b'>' | b' ' | b'\t' | b'\n' | b'\r'
+        ) || !(0x20..0x80).contains(&b);
+        if needs_encoding {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
         } else {
             out.push(char::from(b));
         }

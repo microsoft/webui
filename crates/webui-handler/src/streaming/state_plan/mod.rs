@@ -118,6 +118,7 @@ impl ContinuationStatePlan {
 
     /// True when iterating `incoming_len` entries of a `serde_json::Map`
     /// (`BTreeMap`) and binary-searching `self` beats `plan_len` map lookups.
+    #[cfg(feature = "serde-json")]
     #[inline]
     pub(crate) fn prefer_incoming_scan_for_json(&self, incoming_len: usize) -> bool {
         let plan_len = self.total_key_count();
