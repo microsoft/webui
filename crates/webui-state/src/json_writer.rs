@@ -7,33 +7,47 @@
 //! a `&mut Vec<u8>` without `serde::Serialize` monomorphization or `itoa`.
 
 use crate::source::{format_i64_bytes, format_u64_bytes, StateArrayRef, StateKind, StateRef};
+#[cfg(feature = "serde-json")]
+use crate::source::{StateArrayRepr, StateObjectRepr, StateRefRepr};
 
 const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+
+// RFC 8259 string-escape lookup table (matching `serde_json`'s fast scanner):
+// 0 = emit verbatim, `b'"'`/`b'\\'`/`b'b'`/`b'f'`/`b'n'`/`b'r'`/`b't'` = two-byte
+// `\X` escape, `1` = six-byte `\u00xx` control-character escape.
+const JSON_ESCAPE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        table[i] = 1;
+        i += 1;
+    }
+    table[0x08] = b'b';
+    table[0x0c] = b'f';
+    table[b'\n' as usize] = b'n';
+    table[b'\r' as usize] = b'r';
+    table[b'\t' as usize] = b't';
+    table[b'"' as usize] = b'"';
+    table[b'\\' as usize] = b'\\';
+    table
+};
 
 /// Append a JSON-quoted, RFC 8259 escaped string to `out`.
 #[inline]
 pub fn write_json_str(out: &mut Vec<u8>, value: &str) {
-    out.push(b'"');
     let bytes = value.as_bytes();
+    out.reserve(bytes.len() + 2);
+    out.push(b'"');
     let mut start = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        let esc: &[u8] = match b {
-            b'"' => b"\\\"",
-            b'\\' => b"\\\\",
-            0x08 => b"\\b",
-            0x0c => b"\\f",
-            b'\n' => b"\\n",
-            b'\r' => b"\\r",
-            b'\t' => b"\\t",
-            0x00..=0x1f => b"",
-            _ => continue,
-        };
+        let code = JSON_ESCAPE[b as usize];
+        if code == 0 {
+            continue;
+        }
         if i > start {
             out.extend_from_slice(&bytes[start..i]);
         }
-        if !esc.is_empty() {
-            out.extend_from_slice(esc);
-        } else {
+        if code == 1 {
             out.extend_from_slice(&[
                 b'\\',
                 b'u',
@@ -42,6 +56,8 @@ pub fn write_json_str(out: &mut Vec<u8>, value: &str) {
                 LOWER_HEX[usize::from(b >> 4)],
                 LOWER_HEX[usize::from(b & 0x0f)],
             ]);
+        } else {
+            out.extend_from_slice(&[b'\\', code]);
         }
         start = i + 1;
     }
@@ -90,19 +106,36 @@ enum WriteFrame<'a> {
         index: usize,
         len: usize,
     },
+    /// Slice into the single shared `entries_pool` buffer (zero per-object
+    /// heap allocations).
     Object {
-        entries: Vec<(&'a str, Option<&'a str>, StateRef<'a>)>,
-        index: usize,
+        start: usize,
+        cursor: usize,
+        end: usize,
     },
 }
 
 /// Iteratively serialize any [`StateRef`] as canonical compact JSON into `out`.
 ///
 /// Tape-backed subtrees bypass generic traversal via [`StateRef::write_tape_canonical_json_bytes`],
-/// copying validated raw JSON slices directly.
+/// copying validated raw JSON slices directly. Native builds with `serde-json`
+/// enabled stream `serde_json::Value` subtrees directly via `serde_json::to_writer`.
 pub fn write_state_ref_json(out: &mut Vec<u8>, root: StateRef<'_>) {
+    #[cfg(feature = "serde-json")]
+    match root.0 {
+        StateRefRepr::JsonArray(slice) => {
+            let _ = serde_json::to_writer(&mut *out, slice);
+            return;
+        }
+        StateRefRepr::JsonObject(map) => {
+            let _ = serde_json::to_writer(&mut *out, map);
+            return;
+        }
+        _ => {}
+    }
     let mut stack: Vec<WriteFrame<'_>> = Vec::new();
-    push_state_value(out, root, &mut stack);
+    let mut entries_pool: Vec<(&str, Option<&str>, StateRef<'_>)> = Vec::new();
+    push_state_value(out, root, &mut stack, &mut entries_pool);
 
     while let Some(top) = stack.last_mut() {
         match top {
@@ -117,7 +150,7 @@ pub fn write_state_ref_json(out: &mut Vec<u8>, root: StateRef<'_>) {
                         if let Some(raw) = raw {
                             out.extend_from_slice(raw.as_bytes());
                         } else {
-                            push_state_value(out, item, &mut stack);
+                            push_state_value(out, item, &mut stack, &mut entries_pool);
                         }
                     } else {
                         out.extend_from_slice(b"null");
@@ -127,23 +160,26 @@ pub fn write_state_ref_json(out: &mut Vec<u8>, root: StateRef<'_>) {
                     stack.pop();
                 }
             }
-            WriteFrame::Object { entries, index } => {
-                if let Some(&(key, raw, value)) = entries.get(*index) {
-                    let cur = *index;
-                    *index += 1;
-                    if cur > 0 {
+            WriteFrame::Object { start, cursor, end } => {
+                if *cursor < *end {
+                    let cur = *cursor;
+                    *cursor += 1;
+                    if cur > *start {
                         out.push(b',');
                     }
+                    let (key, raw, value) = entries_pool[cur];
                     write_json_str(out, key);
                     out.push(b':');
                     if let Some(raw) = raw {
                         out.extend_from_slice(raw.as_bytes());
                     } else {
-                        push_state_value(out, value, &mut stack);
+                        push_state_value(out, value, &mut stack, &mut entries_pool);
                     }
                 } else {
+                    let reset_len = *start;
                     out.push(b'}');
                     stack.pop();
+                    entries_pool.truncate(reset_len);
                 }
             }
         }
@@ -151,7 +187,24 @@ pub fn write_state_ref_json(out: &mut Vec<u8>, root: StateRef<'_>) {
 }
 
 #[inline]
-fn push_state_value<'a>(out: &mut Vec<u8>, value: StateRef<'a>, stack: &mut Vec<WriteFrame<'a>>) {
+fn push_state_value<'a>(
+    out: &mut Vec<u8>,
+    value: StateRef<'a>,
+    stack: &mut Vec<WriteFrame<'a>>,
+    entries_pool: &mut Vec<(&'a str, Option<&'a str>, StateRef<'a>)>,
+) {
+    #[cfg(feature = "serde-json")]
+    match value.0 {
+        StateRefRepr::JsonArray(slice) => {
+            let _ = serde_json::to_writer(&mut *out, slice);
+            return;
+        }
+        StateRefRepr::JsonObject(map) => {
+            let _ = serde_json::to_writer(&mut *out, map);
+            return;
+        }
+        _ => {}
+    }
     if let Some(raw) = value.compact_raw_json() {
         out.extend_from_slice(raw.as_bytes());
         return;
@@ -167,6 +220,11 @@ fn push_state_value<'a>(out: &mut Vec<u8>, value: StateRef<'a>, stack: &mut Vec<
         StateKind::Float(f) => write_json_f64(out, f),
         StateKind::Str(s) => write_json_str(out, s),
         StateKind::Array(arr) => {
+            #[cfg(feature = "serde-json")]
+            if let StateArrayRepr::Json(slice) = arr.0 {
+                let _ = serde_json::to_writer(&mut *out, slice);
+                return;
+            }
             let len = arr.len();
             if len == 0 {
                 out.extend_from_slice(b"[]");
@@ -176,18 +234,29 @@ fn push_state_value<'a>(out: &mut Vec<u8>, value: StateRef<'a>, stack: &mut Vec<
             }
         }
         StateKind::Object(obj) => {
+            #[cfg(feature = "serde-json")]
+            if let StateObjectRepr::Json(map) = obj.0 {
+                let _ = serde_json::to_writer(&mut *out, map);
+                return;
+            }
             let len = obj.len();
             if len == 0 {
                 out.extend_from_slice(b"{}");
             } else {
-                let mut entries = Vec::with_capacity(len);
+                let start = entries_pool.len();
+                entries_pool.reserve(len);
                 if !obj.for_each_entry_with_raw(&mut |key, raw, val| {
-                    entries.push((key, raw, val));
+                    entries_pool.push((key, raw, val));
                 }) {
-                    obj.for_each_entry(&mut |key, val| entries.push((key, None, val)));
+                    obj.for_each_entry(&mut |key, val| entries_pool.push((key, None, val)));
                 }
+                let end = entries_pool.len();
                 out.push(b'{');
-                stack.push(WriteFrame::Object { entries, index: 0 });
+                stack.push(WriteFrame::Object {
+                    start,
+                    cursor: start,
+                    end,
+                });
             }
         }
     }
