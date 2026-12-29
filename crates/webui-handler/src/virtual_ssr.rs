@@ -754,10 +754,12 @@ impl WebUIHandler {
         let start_token = if is_grid { "grid-start" } else { "start" };
         let end_token = if is_grid { "grid-end" } else { "end" };
 
-        let for_name = context
-            .protocol
-            .slot_name(spec.for_loop.target)
-            .unwrap_or("");
+        let mut id_buf = [0u8; 16];
+        let for_name = if context.plugin.is_some() {
+            crate::plugin_fragment_id(context.protocol, spec.for_loop.target, &mut id_buf)
+        } else {
+            ""
+        };
         let row_unit = context.protocol.str(spec.config.row_unit);
 
         if let Some(plugin) = &mut context.plugin {

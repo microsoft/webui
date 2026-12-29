@@ -1259,6 +1259,34 @@ pub(crate) fn structural_signal_value(value: &str, flags: u8) -> Option<&str> {
     value.strip_prefix(STRUCTURAL_SIGNAL_PREFIX)
 }
 
+/// Format a deterministic non-empty fragment ID (`~f{slot:06}`) into a stack
+/// buffer when an unnamed `<for>`/`<if>` slot is forwarded to a hydration plugin
+/// (such as FAST v2's `<!--fe-b$$start$$INDEX$$NAME$$fe-b-->` markers).
+#[inline]
+pub(crate) fn plugin_fragment_id<'a>(
+    protocol: &'a CompactProtocol,
+    slot: FragId,
+    buf: &'a mut [u8; 16],
+) -> &'a str {
+    if let Some(name) = protocol.slot_name(slot) {
+        return name;
+    }
+    let mut digits_buf = [0u8; 20];
+    let digits = webui_state::format_u64_bytes(u64::from(slot.0), &mut digits_buf);
+    buf[0] = b'~';
+    buf[1] = b'f';
+    let mut pos = 2;
+    let pad = 6usize.saturating_sub(digits.len());
+    for _ in 0..pad {
+        buf[pos] = b'0';
+        pos += 1;
+    }
+    let copy_len = digits.len().min(buf.len() - pos);
+    buf[pos..pos + copy_len].copy_from_slice(&digits[..copy_len]);
+    pos += copy_len;
+    std::str::from_utf8(&buf[..pos]).unwrap_or("~f000000")
+}
+
 pub(crate) fn write_interaction_marker(
     tag: &str,
     context: &mut WebUIProcessContext<'_, '_, '_>,
@@ -4416,8 +4444,9 @@ impl WebUIHandler {
         items: StateArrayRef<'state>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
+        let mut id_buf = [0u8; 16];
         let frag_id = if context.plugin.is_some() {
-            context.protocol.slot_name(for_loop.target).unwrap_or("")
+            plugin_fragment_id(context.protocol, for_loop.target, &mut id_buf)
         } else {
             ""
         };
@@ -4520,8 +4549,9 @@ impl WebUIHandler {
             None => Vec::new(),
         };
 
+        let mut id_buf = [0u8; 16];
         let frag_id = if context.plugin.is_some() {
-            context.protocol.slot_name(for_loop.target).unwrap_or("")
+            plugin_fragment_id(context.protocol, for_loop.target, &mut id_buf)
         } else {
             ""
         };
@@ -5103,8 +5133,9 @@ impl WebUIHandler {
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
         let condition_met = self.evaluate_condition(cond, context)?;
+        let mut id_buf = [0u8; 16];
         let frag_id = if lazy || context.plugin.is_some() {
-            context.protocol.slot_name(target).unwrap_or("")
+            plugin_fragment_id(context.protocol, target, &mut id_buf)
         } else {
             ""
         };
@@ -16030,7 +16061,11 @@ mod tests {
         );
         let first = render(None)?;
         assert!(first.contains(&format!("<style{markup}")));
-        assert!(render(Some("a&b"))?.contains(&format!("<style nonce=\"a&amp;b\"{markup}")));
+        let escaped_nonce = format!("a&b-{}", std::process::id());
+        assert!(
+            render(Some(&escaped_nonce))?
+                .contains(&format!("<style nonce=\"a&amp;b-{}\"{markup}", std::process::id()))
+        );
         assert_eq!(first, render(None)?);
         Ok(())
     }

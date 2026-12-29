@@ -302,7 +302,8 @@ pub(crate) fn lower_hydration_reads(
     let mut paths = Vec::new();
     let mut repeats = Vec::new();
     let mut scopes = Vec::new();
-    let mut fields = Vec::new();
+    let mut path_fields = Vec::new();
+    let mut repeat_fields = Vec::new();
 
     for (owner_name, owner_cid) in owners {
         let Some(plan) = ir.hydration_reads.get(owner_name) else {
@@ -322,9 +323,9 @@ pub(crate) fn lower_hydration_reads(
         for n in &plan.nodes {
             let vals_start = u32::try_from(paths.len()).map_err(|_| WupError::VarintOverflow)?;
             for p in &n.values {
-                let fs = u32::try_from(fields.len()).map_err(|_| WupError::VarintOverflow)?;
+                let fs = u32::try_from(path_fields.len()).map_err(|_| WupError::VarintOverflow)?;
                 for f in &p.path {
-                    fields.push(CompactReadField {
+                    path_fields.push(CompactReadField {
                         key: sid(str_ids, &f.key),
                         array_index: f.array_index.unwrap_or(u32::MAX),
                     });
@@ -340,9 +341,10 @@ pub(crate) fn lower_hydration_reads(
 
             let reps_start = u32::try_from(repeats.len()).map_err(|_| WupError::VarintOverflow)?;
             for rep in &n.repeats {
-                let fs = u32::try_from(fields.len()).map_err(|_| WupError::VarintOverflow)?;
+                let fs =
+                    u32::try_from(repeat_fields.len()).map_err(|_| WupError::VarintOverflow)?;
                 for f in &rep.collection {
-                    fields.push(CompactReadField {
+                    repeat_fields.push(CompactReadField {
                         key: sid(str_ids, &f.key),
                         array_index: f.array_index.unwrap_or(u32::MAX),
                     });
@@ -386,6 +388,18 @@ pub(crate) fn lower_hydration_reads(
             has_lazy_edges: plan.has_lazy_edges,
         });
     }
+
+    // Place all `paths` fields contiguously before all `repeats` fields,
+    // matching `decode_hydration_reads_sec` offset reconstruction 1:1.
+    let rep_field_base = u32::try_from(path_fields.len()).map_err(|_| WupError::VarintOverflow)?;
+    for rep in &mut repeats {
+        rep.fields_start = rep
+            .fields_start
+            .checked_add(rep_field_base)
+            .ok_or(WupError::VarintOverflow)?;
+    }
+    path_fields.extend(repeat_fields);
+    let fields = path_fields;
 
     Ok(CompactHydrationReads {
         plans: plans.into_boxed_slice(),
@@ -720,12 +734,22 @@ pub(crate) fn encode_hydration_reads_sec(
         write_varint(sc.node, out);
         write_varint(sc.lazy_fragment.0, out);
     }
-    for f in &hr.fields {
+    let write_field = |f: &CompactReadField, out: &mut Vec<u8>| {
         let has_idx = u32::from(f.array_index != u32::MAX);
         let packed = (f.key.0 << 1) | has_idx;
         write_varint(packed, out);
         if has_idx != 0 {
             write_varint(f.array_index, out);
+        }
+    };
+    for p in &hr.paths {
+        for f in hr.path_fields(p) {
+            write_field(f, out);
+        }
+    }
+    for rep in &hr.repeats {
+        for f in hr.repeat_fields(rep) {
+            write_field(f, out);
         }
     }
     Ok(())

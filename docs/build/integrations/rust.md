@@ -556,7 +556,7 @@ monomorphic Rust render functions written to `OUT_DIR`.
 | Execution model | Generic IR interpreter shared across all host bindings | Monomorphic Rust functions with static literal writes, typed stack prop structs, and pre-baked `#webui-data` metadata |
 | State sources | `&serde_json::Value`, `&JsonTape`, `#[derive(WebUIState)]` | `&serde_json::Value`, `&JsonTape`, `#[derive(WebUIState)]` (identical `StateSource` trait) |
 | Output parity | Canonical SSR HTML and partial JSON | Byte-for-byte identical HTML, escaping, CSS dedup, hydration markers, and partial JSON |
-| Release binary size | Includes protobuf decoder and generic IR interpreter | Smaller for pure AOT hosts (LTO strips unused runtime interpreter code) |
+| Release binary size | Includes `WUP2` compact decoder and generic arena interpreter | Smaller for pure AOT hosts (LTO strips unused runtime interpreter code) |
 
 Runtime `protocol.bin` loading in `WebUIHandler` remains unchanged and is the
 default. AOT codegen is strictly opt-in and can even coexist with runtime
@@ -771,7 +771,7 @@ component.
 | API | Description |
 |---|---|
 | `Codegen::from_protocol_file(path)` | Load `protocol.bin` from disk in `build.rs` and emit `cargo:rerun-if-changed` |
-| `Codegen::from_protobuf_bytes(bytes)` / `from_protocol(protocol)` | Create a code generator from in-memory protobuf bytes or a `WebUIProtocol` |
+| `Codegen::from_protobuf_bytes(bytes)` / `from_protocol(protocol)` | Create a code generator from in-memory `WUP2` binary bytes (`protocol.bin`) or a `WebUIProtocol` (rebuild stale v1 files with `webui build`) |
 | `with_plugin(CodegenPlugin)` | Select `CodegenPlugin::WebUI` (default) or `CodegenPlugin::None` |
 | `with_runtime_crate(path)` | Set the runtime helper crate path (`"::webui_handler"` default, or `"::webui"`) |
 | `with_streaming(bool)` | Explicitly enable or disable generated `render_streaming` / `stream_response` |

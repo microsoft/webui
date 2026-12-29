@@ -1139,3 +1139,75 @@ fn parse_synthetic_slot_id(name: &str, slot_count: usize) -> Option<FragId> {
     }
     ((idx as usize) < slot_count).then_some(FragId(idx))
 }
+
+#[cfg(all(test, feature = "compiler-ir"))]
+mod hydration_reads_roundtrip_tests {
+    use super::*;
+    use crate::{
+        HydrationReadField, HydrationReadNode, HydrationReadPath, HydrationReadPlan,
+        HydrationReadRepeat, WebUIProtocol,
+    };
+
+    fn field(key: &str) -> HydrationReadField {
+        HydrationReadField {
+            key: key.to_string(),
+            array_index: None,
+        }
+    }
+
+    #[test]
+    fn multi_node_hydration_reads_with_paths_and_repeats_roundtrip_exact() {
+        let mut proto = WebUIProtocol::default();
+        proto
+            .components
+            .insert("items-panel".to_string(), crate::ComponentData::default());
+        proto.hydration_reads.insert(
+            "items-panel".to_string(),
+            HydrationReadPlan {
+                nodes: vec![
+                    HydrationReadNode {
+                        values: vec![HydrationReadPath {
+                            path: vec![field("title")],
+                            truthy: false,
+                        }],
+                        repeats: vec![HydrationReadRepeat {
+                            collection: vec![field("items")],
+                            item: 1,
+                        }],
+                        ..Default::default()
+                    },
+                    HydrationReadNode {
+                        values: vec![
+                            HydrationReadPath {
+                                path: vec![field("id")],
+                                truthy: false,
+                            },
+                            HydrationReadPath {
+                                path: vec![field("meta"), field("label")],
+                                truthy: true,
+                            },
+                        ],
+                        repeats: vec![HydrationReadRepeat {
+                            collection: vec![field("tags")],
+                            item: 2,
+                        }],
+                        ..Default::default()
+                    },
+                    HydrationReadNode {
+                        values: vec![HydrationReadPath {
+                            path: vec![field("name")],
+                            truthy: false,
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let bytes = proto.to_protobuf().expect("encode WUP2");
+        let compact = CompactProtocol::from_bytes(&bytes).expect("decode WUP2");
+        assert_eq!(compact.hydration_reads.plans.len(), 1);
+        let roundtripped = compact.to_ir();
+        assert_eq!(roundtripped.hydration_reads, proto.hydration_reads);
+    }
+}

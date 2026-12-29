@@ -172,8 +172,35 @@ proptest! {
         // and re-encoding must be 100% idempotent byte-for-byte.
         let det3 = decoded.to_protobuf().expect("re-encode decoded IR");
         prop_assert_eq!(&det1, &det3, "WUP2 encode -> to_ir -> encode must be byte-idempotent");
+
+        // Semantic oracle: verify every fragment op, condition tree, and catalog table matches input IR.
+        prop_assert_eq!(decoded.fragments.len(), protocol.fragments.len());
+        let orig_entry = &protocol.fragments["index.html"];
+        let dec_entry = &decoded.fragments["index.html"];
+        prop_assert_eq!(dec_entry.contains_boundary, orig_entry.contains_boundary);
+        prop_assert_eq!(dec_entry.fragments.len(), orig_entry.fragments.len());
+        prop_assert_eq!(&dec_entry.fragments[0], &orig_entry.fragments[0]);
+        prop_assert_eq!(&dec_entry.fragments[1], &orig_entry.fragments[1]);
+        prop_assert_eq!(&dec_entry.fragments[3], &orig_entry.fragments[3]);
+        let (
+            Some(webui_protocol::web_ui_fragment::Fragment::IfCond(orig_if)),
+            Some(webui_protocol::web_ui_fragment::Fragment::IfCond(dec_if)),
+        ) = (
+            orig_entry.fragments[2].fragment.as_ref(),
+            dec_entry.fragments[2].fragment.as_ref(),
+        )
+        else {
+            return Err(TestCaseError::fail("expected IfCond at entry[2]"));
+        };
+        prop_assert_eq!(&dec_if.condition, &orig_if.condition);
+        prop_assert_eq!(dec_if.lazy, orig_if.lazy);
+        prop_assert_eq!(
+            decoded.fragments.get(&dec_if.fragment_id),
+            protocol.fragments.get(&orig_if.fragment_id),
+        );
         prop_assert_eq!(decoded.components, protocol.components);
         prop_assert_eq!(decoded.style_closures, protocol.style_closures);
+        prop_assert_eq!(decoded.style_chunks, protocol.style_chunks);
         prop_assert_eq!(decoded.tokens, protocol.tokens);
         prop_assert_eq!(decoded.css_strategy, protocol.css_strategy);
     }

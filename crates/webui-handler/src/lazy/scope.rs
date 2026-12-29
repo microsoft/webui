@@ -192,6 +192,16 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
     }
 
     fn template_attribute(&self, protocol: &CompactProtocol, slot: FragId) -> Result<String> {
+        if slot.is_none()
+            || (slot.0 as usize) >= protocol.body.slot_count()
+            || (protocol.body.slot_flags(slot.0 as usize)
+                & webui_protocol::compact::SLOT_FLAG_MISSING)
+                != 0
+        {
+            return Err(HandlerError::MissingFragment(
+                protocol.slot_name(slot).unwrap_or("").to_owned(),
+            ));
+        }
         let ops = protocol.body.slot_ops(slot.0 as usize);
         let mut value = String::with_capacity(crate::template_attr_capacity(protocol, ops));
         for &op in ops {

@@ -294,10 +294,9 @@ pub(crate) fn emit_head_end_hook(
                 );
             } else {
                 // Static preloads for plugin == None when Link strategy has Shadow components.
-                let reachable =
-                    webui_handler::aot_runtime::codegen::collect_static_reachable_components(
-                        protocol, entry_id,
-                    );
+                let reachable = analyzed
+                    .prepared
+                    .collect_static_reachable_components(entry_id);
                 let mut units = Vec::new();
                 let mut seen = std::collections::HashSet::new();
                 for comp in &reachable {
@@ -2253,7 +2252,7 @@ fn emit_prebaked_static_route_body_end(
 
 fn emit_routeless_partial_helpers(
     out: &mut String,
-    protocol: &WebUIProtocol,
+    _protocol: &WebUIProtocol,
     analyzed: &AnalyzedProtocol,
 ) {
     let _ = writeln!(out, "#[allow(dead_code)]\nfn collect_route_chain_for(_entry_id: &str, _request_path: &str, _traverse_child_components: bool) -> (Vec<aot::routes::StaticChainEntry>, Vec<bool>) {{");
@@ -2263,9 +2262,9 @@ fn emit_routeless_partial_helpers(
     let _ = writeln!(out, "#[allow(dead_code)]\nfn collect_reachable_for(entry_id: &str, _request_path: &str, _active_lazy_bits: &[u64]) -> Vec<u32> {{");
     let _ = writeln!(out, "    match entry_id {{");
     for entry_id in &analyzed.entry_targets {
-        let reachable = webui_handler::aot_runtime::codegen::collect_static_reachable_components(
-            protocol, entry_id,
-        );
+        let reachable = analyzed
+            .prepared
+            .collect_static_reachable_components(entry_id);
         let idxs: Vec<String> = reachable
             .iter()
             .filter_map(|name| analyzed.component_by_name.get(name))

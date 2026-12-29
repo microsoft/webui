@@ -231,13 +231,16 @@ References connect records via dense integer IDs (`StrId`, `FragId`, `CompId`,
 fragment names on the wire. Routes are flattened into indexed child slices
 referencing the fragment graph, not maintained in a parallel global route
 registry. Streaming boundary declarations sit inside their owner's record;
-response-local occurrences are discovered only when rendering that path. The
-on-disk format is `WUP2` binary (`\x00WUPR002` monolithic, `\x00WUSHD02`
-route-split shards), not JSON. `webui inspect` may reconstruct and expose JSON
-for debugging, but hosts render `CompactProtocol` directly with zero
-`compiler-ir` runtime tax. Stale or unknown binary headers fail fast with an
-actionable rebuild error. [`specs/protocol-wire.md`](specs/protocol-wire.md)
-and `crates/webui-protocol/src/compact/` define the exact binary layout.
+response-local occurrences are discovered only when rendering that path. The on-disk format is `WUP2` binary (`\x00WUPR002` monolithic, `\x00WUSHL02` /
+`\x00WUSHD02` route-split shells and shards), not JSON. `webui inspect` may
+reconstruct and expose JSON for debugging, but hosts render `CompactProtocol`
+directly with zero `compiler-ir` runtime tax. Schema evolution is explicit and
+fail-closed: unknown section IDs, non-zero header flags, and mismatched
+magic/version bytes are rejected, so any wire change (including additive
+sections) bumps `PROTOCOL_V2_VERSION` or the 8-byte magic, and stale artifacts
+fail fast with an actionable `webui build` rebuild error.
+[`specs/protocol-wire.md`](specs/protocol-wire.md) and
+`crates/webui-protocol/src/compact/` define the exact binary layout.
 
 At startup, the handler wraps the decoded build model in an immutable,
 shareable `Protocol`. This runtime object builds indexes and caches that do

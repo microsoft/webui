@@ -72,10 +72,26 @@ fn replay_fuzz_protocol_decode_corpus() {
     seeds.push(b"\x00WUPR002\x63\x00\x00\x00".to_vec());
     // Valid magic + non-zero flags
     seeds.push(b"\x00WUPR002\x02\x00\x01\x00".to_vec());
-    // Valid magic + duplicate section IDs (0x01, 0x01)
-    seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x01\x00\x01\x00".to_vec());
-    // Valid magic + descending section IDs (0x02 then 0x01)
-    seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x02\x00\x01\x00".to_vec());
+    // Valid magic + duplicate section IDs (0x01 with valid 4-byte SEC_HEADER payload, then 0x01 again)
+    let dup_sec = b"\x00WUPR002\x02\x00\x00\x00\x01\x04\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00".to_vec();
+    let dup_err = CompactProtocol::from_bytes(&dup_sec)
+        .expect_err("duplicate section IDs must fail")
+        .to_string();
+    assert!(
+        dup_err.contains("out of order or duplicated"),
+        "expected InvalidSectionOrder, got: {dup_err}"
+    );
+    seeds.push(dup_sec);
+    // Valid magic + descending section IDs (0x07 valid empty SEC_TOKENS, then 0x01 SEC_HEADER)
+    let desc_sec = b"\x00WUPR002\x02\x00\x00\x00\x07\x01\x00\x01\x04\x00\x00\x00\x00".to_vec();
+    let desc_err = CompactProtocol::from_bytes(&desc_sec)
+        .expect_err("descending section IDs must fail")
+        .to_string();
+    assert!(
+        desc_err.contains("out of order or duplicated"),
+        "expected InvalidSectionOrder, got: {desc_err}"
+    );
+    seeds.push(desc_sec);
     // Valid magic + allocation-bomb section length (u32::MAX varint)
     seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x01\xff\xff\xff\xff\x0f".to_vec());
     // Valid magic + invalid UTF-8 string pool in SEC_BODY_BLOCK (0x02)

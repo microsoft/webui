@@ -2944,6 +2944,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
 ) -> Vec<String> {
     let request_path = walk.request_path;
     let mut visited_fragments = HashSet::new();
+    let mut visited_client_frags: HashSet<&str> = HashSet::new();
     let route_sensitive = request_path.is_some();
     let mut seen_components = HashSet::new();
     let has_client_fragments = !protocol.client_fragments.is_empty();
@@ -2957,15 +2958,17 @@ fn collect_inventoryable_components_from_stack<'protocol>(
             {
                 component_ids.push(id.to_owned());
             }
-            if let Some(fragment) = protocol.client_fragment(id) {
-                for &dep_id in protocol.client_fragment_deps(fragment).iter().rev() {
-                    let dep = protocol.str(dep_id);
-                    stack.push(QueuedFragment {
-                        slot: protocol.named_root(dep).unwrap_or(FragId::NONE),
-                        name: Some(dep),
-                        inventoryable: true,
-                        route_base: queued.route_base,
-                    });
+            if has_client_fragments && visited_client_frags.insert(id) {
+                if let Some(fragment) = protocol.client_fragment(id) {
+                    for &dep_id in protocol.client_fragment_deps(fragment).iter().rev() {
+                        let dep = protocol.str(dep_id);
+                        stack.push(QueuedFragment {
+                            slot: protocol.named_root(dep).unwrap_or(FragId::NONE),
+                            name: Some(dep),
+                            inventoryable: true,
+                            route_base: queued.route_base,
+                        });
+                    }
                 }
             }
         }
@@ -3452,6 +3455,7 @@ fn collect_inventory_and_chain<'protocol>(
     let mut component_ids: Vec<String> = Vec::new();
     let mut chain = Vec::new();
     let mut arena = RouteBaseArena::new();
+    let mut visited_client_frags: HashSet<&str> = HashSet::new();
     let mut stack = vec![QueuedFragment {
         slot: protocol.named_root(entry_id).unwrap_or(FragId::NONE),
         name: Some(entry_id),
@@ -3468,15 +3472,17 @@ fn collect_inventory_and_chain<'protocol>(
             {
                 component_ids.push(id.to_owned());
             }
-            if let Some(fragment) = protocol.client_fragment(id) {
-                for &dep_id in protocol.client_fragment_deps(fragment) {
-                    let dep = protocol.str(dep_id);
-                    stack.push(QueuedFragment {
-                        slot: protocol.named_root(dep).unwrap_or(FragId::NONE),
-                        name: Some(dep),
-                        inventoryable: true,
-                        route_base: queued.route_base,
-                    });
+            if has_client_fragments && visited_client_frags.insert(id) {
+                if let Some(fragment) = protocol.client_fragment(id) {
+                    for &dep_id in protocol.client_fragment_deps(fragment) {
+                        let dep = protocol.str(dep_id);
+                        stack.push(QueuedFragment {
+                            slot: protocol.named_root(dep).unwrap_or(FragId::NONE),
+                            name: Some(dep),
+                            inventoryable: true,
+                            route_base: queued.route_base,
+                        });
+                    }
                 }
             }
         }
@@ -5211,6 +5217,67 @@ mod tests {
             needed.contains(&"email-message".to_string()),
             "email-message must be needed: {needed:?}"
         );
+    }
+
+    #[test]
+    fn test_cyclic_client_fragment_deps_terminate() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("frag-a")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "frag-a".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<p>A</p>")],
+                contains_boundary: false,
+            },
+        );
+        let mut protocol = WebUIProtocol::new(fragments);
+        protocol.components.insert(
+            "frag-a".to_string(),
+            webui_protocol::ComponentData {
+                has_client_template: true,
+                ..Default::default()
+            },
+        );
+        protocol.components.insert(
+            "frag-b".to_string(),
+            webui_protocol::ComponentData {
+                has_client_template: true,
+                ..Default::default()
+            },
+        );
+        protocol.client_fragments.insert(
+            "frag-a".to_string(),
+            webui_protocol::ClientFragmentData {
+                owner: "frag-a".to_string(),
+                dependencies: vec!["frag-a".to_string(), "frag-b".to_string()],
+                entry: true,
+                ..Default::default()
+            },
+        );
+        protocol.client_fragments.insert(
+            "frag-b".to_string(),
+            webui_protocol::ClientFragmentData {
+                owner: "frag-b".to_string(),
+                dependencies: vec!["frag-a".to_string()],
+                entry: false,
+                ..Default::default()
+            },
+        );
+        let prepared = Protocol::new(protocol);
+        let reachable = collect_reachable_component_order_for_request(
+            prepared.protocol(),
+            "index.html",
+            "/",
+            prepared.route_index(),
+        );
+        assert!(reachable.contains(&"frag-a".to_string()));
+        assert!(reachable.contains(&"frag-b".to_string()));
     }
 
     #[test]

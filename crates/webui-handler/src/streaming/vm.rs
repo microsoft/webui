@@ -639,7 +639,9 @@ impl ContinuationVm {
                 Frame::ComponentEnd(frame) => self.end_component(*frame, protocol, context)?,
                 Frame::IfEnd { slot } => {
                     if let Some(plugin) = context.plugin.as_mut() {
-                        let fragment_id = protocol.fragment_id(slot).unwrap_or("");
+                        let mut id_buf = [0u8; 16];
+                        let fragment_id =
+                            crate::plugin_fragment_id(protocol.protocol(), FragId(slot), &mut id_buf);
                         plugin.pop_scope();
                         plugin.on_if_end(fragment_id, context.writer)?;
                     }
@@ -1089,17 +1091,19 @@ impl ContinuationVm {
             return Err(missing_if_condition_error());
         }
         let condition_met = handler.evaluate_condition(cond, context)?;
-        let frag_name = protocol.protocol().slot_name(target).unwrap_or("");
-        if condition_met && lazy && !frag_name.is_empty() {
-            record_checkpoint_tag(context, frag_name);
+        let lazy_name = protocol.protocol().slot_name(target).unwrap_or("");
+        if condition_met && lazy && !lazy_name.is_empty() {
+            record_checkpoint_tag(context, lazy_name);
         }
+        let mut id_buf = [0u8; 16];
+        let frag_name = crate::plugin_fragment_id(protocol.protocol(), target, &mut id_buf);
         if let Some(plugin) = context.plugin.as_mut() {
             plugin.on_if_start(frag_name, context.writer)?;
         }
         if condition_met {
-            if lazy && !frag_name.is_empty() {
+            if lazy && !lazy_name.is_empty() {
                 handler.emit_component_style_closure(
-                    frag_name,
+                    lazy_name,
                     crate::StyleClosureInstall::Lazy,
                     context,
                 )?;
@@ -1126,13 +1130,14 @@ impl ContinuationVm {
         let compact = protocol.protocol();
         let collection = compact.str(for_loop.collection);
         let item_name = compact.str(for_loop.item);
-        let frag_name = compact.slot_name(for_loop.target).unwrap_or("");
         let items = match handler.resolve_value_owned(collection, context) {
             Some(Value::Array(items)) => items,
             Some(_) => return Err(non_array_collection_error(collection)),
             None => Vec::new(),
         };
         if let Some(plugin) = context.plugin.as_mut() {
+            let mut id_buf = [0u8; 16];
+            let frag_name = crate::plugin_fragment_id(compact, for_loop.target, &mut id_buf);
             plugin.on_for_start(frag_name, context.writer)?;
         }
         let saved_value = context.local_vars.remove(item_name);
@@ -1195,7 +1200,9 @@ impl ContinuationVm {
         }
         self.open_repeats = self.open_repeats.saturating_sub(1);
         if let Some(plugin) = context.plugin.as_mut() {
-            let fragment_id = protocol.fragment_id(frame.slot).unwrap_or("");
+            let mut id_buf = [0u8; 16];
+            let fragment_id =
+                crate::plugin_fragment_id(protocol.protocol(), FragId(frame.slot), &mut id_buf);
             plugin.on_for_end(fragment_id, context.writer)?;
         }
         Ok(())

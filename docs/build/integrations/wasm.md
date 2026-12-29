@@ -58,7 +58,7 @@ The output is generated under `docs/.webui-press/public/wasm/` for the documenta
 
 ## Handler-only API
 
-Use the handler bundle when the protocol was built elsewhere and loaded as protobuf bytes in the browser.
+Use the handler bundle when the protocol was built elsewhere and loaded as `WUP2` compact binary bytes (`protocol.bin`) in the browser. Existing v1 Protobuf `protocol.bin` files must be rebuilt with the matching `webui build` CLI (stale files fail fast at load time).
 
 ```js
 import init, { Protocol } from './wasm/handler/webui_wasm_handler.js';
@@ -181,7 +181,7 @@ Parse virtual files into a WebUI protocol without rendering.
 | `projectionManifests` | `object[]` | Optional bundler manifest fragments |
 | `dom` | `"shadow" \| "light"` | Optional unwrapped-component fallback; defaults to `"shadow"` |
 
-Returns protobuf-serialized `WebUIProtocol` as a `Uint8Array`. Throws on missing entry files, invalid templates, invalid component authoring, or protocol serialization errors.
+Returns `WUP2` compact binary protocol bytes as a `Uint8Array`. Throws on missing entry files, invalid templates, invalid component authoring, or protocol serialization errors.
 
 Without manifests, initial and scripted navigation state remain full. With
 manifests, WASM applies the shared schema/build-ID validation, fragment merge,

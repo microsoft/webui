@@ -17,8 +17,90 @@ use crate::route_handler::{
 use crate::route_matcher::CompiledRouteIndex;
 use crate::{Protocol, Result};
 
-fn lower(protocol: &WebUIProtocol) -> CompactProtocol {
-    CompactProtocol::from_ir(protocol).unwrap_or_default()
+/// Lowered protocol and compiled route index shared across all build-time AOT
+/// codegen queries so `WebUIProtocol -> CompactProtocol` runs at most once per
+/// build and never swallows lowering errors.
+pub struct PreparedCodegenProtocol {
+    compact: CompactProtocol,
+    route_index: CompiledRouteIndex,
+}
+
+impl PreparedCodegenProtocol {
+    /// Lower `protocol` once and precompile its route index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::HandlerError::Protocol`] if lowering fails.
+    pub fn new(protocol: &WebUIProtocol) -> Result<Self> {
+        let compact = CompactProtocol::from_ir(protocol)?;
+        let route_index = CompiledRouteIndex::new(&compact);
+        Ok(Self {
+            compact,
+            route_index,
+        })
+    }
+
+    /// Deterministic component-name → inventory bit-index map.
+    #[must_use]
+    pub fn component_index(&self) -> HashMap<String, u32> {
+        build_component_index(&self.compact)
+    }
+
+    /// Deterministic style-resource → style-inventory bit-index map.
+    #[must_use]
+    pub fn style_resource_index(&self, comp_index: &HashMap<String, u32>) -> HashMap<String, u32> {
+        let idx = build_style_resource_index(&self.compact);
+        if idx.is_empty() {
+            comp_index.clone()
+        } else {
+            idx
+        }
+    }
+
+    /// Compute resources needing `</style` escaping and resources ineligible for `css: null`.
+    #[must_use]
+    pub fn style_escape_and_ineligible(
+        &self,
+        style_index: &HashMap<String, u32>,
+    ) -> (HashSet<String>, Vec<u8>) {
+        let (escape, ineligible) =
+            build_style_escape_and_ineligible_resources(&self.compact, style_index);
+        (escape, ineligible.into_vec())
+    }
+
+    /// Collect static reachable component order for a route-free, lazy-free entry.
+    #[must_use]
+    pub fn collect_static_reachable_components(&self, entry_id: &str) -> Vec<String> {
+        collect_reachable_component_order_for_request(
+            &self.compact,
+            entry_id,
+            "/",
+            &self.route_index,
+        )
+    }
+
+    /// Compute the canonical route chain and reachable components for a concrete
+    /// literal `request_path` using the runtime handler's own route planner.
+    #[must_use]
+    pub fn collect_static_route_plan(
+        &self,
+        entry_id: &str,
+        request_path: &str,
+    ) -> PrebakedRoutePlan {
+        let reachable = collect_reachable_component_order_for_request(
+            &self.compact,
+            entry_id,
+            request_path,
+            &self.route_index,
+        );
+        let plan = crate::route_handler::collect_route_chain_plan(
+            &self.compact,
+            entry_id,
+            request_path,
+            &self.route_index,
+        );
+        build_prebaked_route_plan(reachable, plan)
+    }
 }
 
 /// Validate protocol style closures and template JSON identically to `Protocol::from_protobuf`.
@@ -27,34 +109,24 @@ pub fn validate_protocol(protocol: &WebUIProtocol) -> Result<()> {
 }
 
 /// Deterministic component-name → inventory bit-index map.
-#[must_use]
-pub fn component_index(protocol: &WebUIProtocol) -> HashMap<String, u32> {
-    build_component_index(&lower(protocol))
+pub fn component_index(protocol: &WebUIProtocol) -> Result<HashMap<String, u32>> {
+    Ok(PreparedCodegenProtocol::new(protocol)?.component_index())
 }
 
 /// Deterministic style-resource → style-inventory bit-index map.
-#[must_use]
 pub fn style_resource_index(
     protocol: &WebUIProtocol,
     comp_index: &HashMap<String, u32>,
-) -> HashMap<String, u32> {
-    let idx = build_style_resource_index(&lower(protocol));
-    if idx.is_empty() {
-        comp_index.clone()
-    } else {
-        idx
-    }
+) -> Result<HashMap<String, u32>> {
+    Ok(PreparedCodegenProtocol::new(protocol)?.style_resource_index(comp_index))
 }
 
 /// Compute resources needing `</style` escaping and resources ineligible for `css: null`.
-#[must_use]
 pub fn style_escape_and_ineligible(
     protocol: &WebUIProtocol,
     style_index: &HashMap<String, u32>,
-) -> (HashSet<String>, Vec<u8>) {
-    let compact = lower(protocol);
-    let (escape, ineligible) = build_style_escape_and_ineligible_resources(&compact, style_index);
-    (escape, ineligible.into_vec())
+) -> Result<(HashSet<String>, Vec<u8>)> {
+    Ok(PreparedCodegenProtocol::new(protocol)?.style_escape_and_ineligible(style_index))
 }
 
 /// Check whether a bit is set in an ineligible/inventory byte slice.
@@ -87,14 +159,11 @@ pub fn escape_script_safe_json(json: &str) -> String {
 }
 
 /// Collect static reachable component order for a route-free, lazy-free entry.
-#[must_use]
 pub fn collect_static_reachable_components(
     protocol: &WebUIProtocol,
     entry_id: &str,
-) -> Vec<String> {
-    let compact = lower(protocol);
-    let route_index = CompiledRouteIndex::new(&compact);
-    collect_reachable_component_order_for_request(&compact, entry_id, "/", &route_index)
+) -> Result<Vec<String>> {
+    Ok(PreparedCodegenProtocol::new(protocol)?.collect_static_reachable_components(entry_id))
 }
 
 /// Precomputed canonical plan for a single pure-literal static route path.
@@ -107,26 +176,18 @@ pub struct PrebakedRoutePlan {
 
 /// Compute the canonical route chain and reachable components for a concrete
 /// literal `request_path` using the runtime handler's own route planner.
-#[must_use]
 pub fn collect_static_route_plan(
     protocol: &WebUIProtocol,
     entry_id: &str,
     request_path: &str,
+) -> Result<PrebakedRoutePlan> {
+    Ok(PreparedCodegenProtocol::new(protocol)?.collect_static_route_plan(entry_id, request_path))
+}
+
+fn build_prebaked_route_plan(
+    reachable: Vec<String>,
+    plan: crate::route_handler::RouteChainPlan,
 ) -> PrebakedRoutePlan {
-    let compact = lower(protocol);
-    let route_index = CompiledRouteIndex::new(&compact);
-    let reachable = collect_reachable_component_order_for_request(
-        &compact,
-        entry_id,
-        request_path,
-        &route_index,
-    );
-    let plan = crate::route_handler::collect_route_chain_plan(
-        &compact,
-        entry_id,
-        request_path,
-        &route_index,
-    );
     let chain_components: Vec<(String, bool)> = plan
         .entries
         .iter()
@@ -190,13 +251,23 @@ pub fn collect_component_asset_styles(
 /// Check if a root tag qualifies as a style root for `#webui-data` `componentStyles`.
 #[must_use]
 pub fn is_style_root(protocol: &WebUIProtocol, root: &str) -> bool {
-    crate::route_handler::is_style_root(&lower(protocol), root)
+    protocol.client_fragments.get(root).is_none_or(|fragment| {
+        fragment.entry
+            && protocol
+                .style_closures
+                .get(root)
+                .is_none_or(|closure| !closure.component_tags.is_empty())
+    })
 }
 
 /// Check if a component owns a Shadow CSS tree.
 #[must_use]
 pub fn component_owns_css_tree(component: &str, protocol: &WebUIProtocol) -> bool {
-    crate::WebUIHandler::component_owns_css_tree(component, &lower(protocol))
+    !protocol.style_closures.is_empty()
+        && protocol
+            .components
+            .get(component)
+            .is_some_and(|data| data.uses_shadow_dom)
 }
 
 /// Whether `href` is relative to the build asset base (canonical handler rule).

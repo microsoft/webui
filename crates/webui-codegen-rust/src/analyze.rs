@@ -22,6 +22,7 @@ pub(crate) const LAZY_FLAG_HAS_OUTLET: u8 = 2;
 
 /// Complete analyzed build-time plan for emitting an AOT Rust module.
 pub(crate) struct AnalyzedProtocol {
+    pub(crate) prepared: codegen::PreparedCodegenProtocol,
     pub(crate) fragment_ids: Vec<String>,
     pub(crate) fragment_slots: HashMap<String, usize>,
     pub(crate) lazy_flags: Vec<u8>,
@@ -196,10 +197,11 @@ pub(crate) fn analyze_protocol(
         .map(|(idx, id)| (id.clone(), idx))
         .collect();
 
-    let component_index = codegen::component_index(protocol);
-    let style_index = codegen::style_resource_index(protocol, &component_index);
+    let prepared_codegen = codegen::PreparedCodegenProtocol::new(protocol)?;
+    let component_index = prepared_codegen.component_index();
+    let style_index = prepared_codegen.style_resource_index(&component_index);
     let (style_escape, style_ineligible) =
-        codegen::style_escape_and_ineligible(protocol, &style_index);
+        prepared_codegen.style_escape_and_ineligible(&style_index);
     let style_chunk_index_borrowed = protocol.style_chunk_index();
 
     let (style_resources, style_resource_by_name) = build_style_resources(
@@ -287,7 +289,7 @@ pub(crate) fn analyze_protocol(
     };
     if !graph.has_routes && !graph.has_lazy && plugin == CodegenPlugin::WebUI {
         for entry_id in &graph.entry_targets {
-            let reachable = codegen::collect_static_reachable_components(protocol, entry_id);
+            let reachable = prepared_codegen.collect_static_reachable_components(entry_id);
             let bootstrap = build_static_entry_bootstrap_from_plan(
                 protocol,
                 entry_id,
@@ -306,7 +308,7 @@ pub(crate) fn analyze_protocol(
                 &fragment_route_group,
             );
             for path in paths {
-                let plan = codegen::collect_static_route_plan(protocol, entry_id, &path);
+                let plan = prepared_codegen.collect_static_route_plan(entry_id, &path);
                 if plan.chain_json.is_empty() {
                     continue;
                 }
@@ -349,6 +351,7 @@ pub(crate) fn analyze_protocol(
     let has_style_only_inlined = style_resources.iter().any(|r| r.style_only_inlined);
 
     Ok(AnalyzedProtocol {
+        prepared: prepared_codegen,
         fragment_ids,
         fragment_slots,
         lazy_flags,

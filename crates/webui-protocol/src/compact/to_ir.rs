@@ -241,13 +241,18 @@ fn op_to_ir(proto: &CompactProtocol, op: CompactOp, slot_names: &[String]) -> We
             streaming_style_source,
         }),
         CompactOp::ForLoop(idx) => {
-            let fl = proto.body.for_loops[idx as usize];
-            let virtual_config = (fl.virtual_config != u32::MAX).then(|| {
-                Box::new(vcfg_to_ir(
-                    proto,
-                    &proto.body.virtual_configs[fl.virtual_config as usize],
-                ))
-            });
+            let Some(&fl) = proto.body.for_loops.get(idx as usize) else {
+                return WebUiFragment { fragment: None };
+            };
+            let virtual_config = (fl.virtual_config != u32::MAX)
+                .then(|| {
+                    proto
+                        .body
+                        .virtual_configs
+                        .get(fl.virtual_config as usize)
+                        .map(|vc| Box::new(vcfg_to_ir(proto, vc)))
+                })
+                .flatten();
             Fragment::ForLoop(Box::new(WebUiFragmentFor {
                 item: proto.str(fl.item).to_owned(),
                 collection: proto.str(fl.collection).to_owned(),
@@ -290,7 +295,9 @@ fn op_to_ir(proto: &CompactProtocol, op: CompactOp, slot_names: &[String]) -> We
             Fragment::Attribute(Box::new(attr))
         }
         CompactOp::AttributeExt(idx) => {
-            let ext = proto.body.attr_ext[idx as usize];
+            let Some(&ext) = proto.body.attr_ext.get(idx as usize) else {
+                return WebUiFragment { fragment: None };
+            };
             Fragment::Attribute(Box::new(WebUiFragmentAttribute {
                 name: proto.str(ext.name).to_owned(),
                 value: proto.str(ext.value).to_owned(),
@@ -315,7 +322,9 @@ fn op_to_ir(proto: &CompactProtocol, op: CompactOp, slot_names: &[String]) -> We
             streaming_style_source,
         }),
         CompactOp::Boundary { idx, .. } => {
-            let b = proto.boundaries[idx as usize];
+            let Some(&b) = proto.boundaries.get(idx as usize) else {
+                return WebUiFragment { fragment: None };
+            };
             Fragment::Boundary(Box::new(WebUiFragmentBoundary {
                 declaration_id: b.declaration_id,
                 owner_fragment_id: slot_name(slot_names, b.owner_frag),
@@ -367,11 +376,19 @@ fn route_to_ir(
         Finish { idx: u32, child_count: usize },
     }
     let mut stack = vec![Task::Enter(root_idx)];
+    let mut visited = HashSet::new();
     let mut built: Vec<WebUiFragmentRoute> = Vec::new();
     while let Some(task) = stack.pop() {
         match task {
             Task::Enter(idx) => {
-                let r = proto.routes[idx as usize];
+                let Some(&r) = proto.routes.get(idx as usize) else {
+                    built.push(WebUiFragmentRoute::default());
+                    continue;
+                };
+                if !visited.insert(idx) {
+                    built.push(WebUiFragmentRoute::default());
+                    continue;
+                }
                 let kids = proto.route_child_indices(&r);
                 stack.push(Task::Finish {
                     idx,
@@ -382,7 +399,9 @@ fn route_to_ir(
                 }
             }
             Task::Finish { idx, child_count } => {
-                let r = proto.routes[idx as usize];
+                let Some(&r) = proto.routes.get(idx as usize) else {
+                    continue;
+                };
                 let split_at = built.len().saturating_sub(child_count);
                 let children = built.split_off(split_at);
                 built.push(WebUiFragmentRoute {

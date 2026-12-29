@@ -64,6 +64,19 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
    - Flat byte stream evaluated iteratively with a single `bool` accumulator (`acc`), zero heap allocations, and exact JS/WebUI short-circuit semantics (`COND_OP_AND_SKIP(skip)` / `COND_OP_OR_SKIP(skip)` jump forward over RHS when `acc` already determines the result).
    - Invalid authoring conditions (`> 5` logical operators or mixed `&&`/`||`) carry a leading `COND_OP_ERR_TOO_MANY(n)` or `COND_OP_ERR_MIXED` opcode so runtime evaluation fails in O(1) while `to_ir()` reconstructs the original AST losslessly.
 
+## Schema Evolution & Reserved Ranges
+
+`WUP2` is a closed, fail-fast wire contract owned jointly by `webui build` and the runtime handler:
+
+- **Unknown sections are rejected** (`UnknownSection`), and **non-zero header `flags` are rejected** (`InvalidFlag`). Because the decoder never skips unknown sections, **every wire change — including adding a new section ID — is a versioned schema change** and MUST bump `PROTOCOL_V2_VERSION` (for backwards-incompatible changes within the container family) or the 8-byte `magic` (for a new container kind).
+- **Section ID allocation:**
+  - `0x01`–`0x0D`: monolithic/shell protocol sections (`SEC_HEADER`..`SEC_ASSET_STYLE_PRELOADS`).
+  - `0x0E`–`0x0F`: reserved for future monolithic/shell sections (bumps `PROTOCOL_V2_VERSION` when allocated).
+  - `0x10`: shard header (`SEC_SHARD_HEADER`, valid only in `WUSHD02`).
+  - `0x11`–`0x1F`: reserved for future shard/shell metadata sections.
+  - `0x20`–`0xFF`: unassigned / rejected.
+- **Upgrade workflow:** Existing v1 Protobuf `protocol.bin` artifacts are rejected immediately on the 12-byte magic header with an actionable error instructing callers to regenerate `protocol.bin` with the matching `webui build`.
+
 ## Validation & Security Guarantees
 
 - All LEB128 varints reject >5 bytes and non-canonical overflow bits (`byte[4] > 0x0F`).
