@@ -16,19 +16,26 @@ categories = ["web-programming", "template-engine"]
 name = "webui_handler"
 
 [features]
-default = ["streaming-tape", "fast-plugins", "derive"]
+default = ["streaming-tape", "fast-plugins", "derive", "compiler-ir"]
 # Retain immutable OwnedJsonTape snapshots across streaming steps (host bindings).
 streaming-tape = ["microsoft-webui-state/owned-tape-ref"]
 # FAST v2/v3 hydration marker plugins (omitted by browser WASM handler builds).
 fast-plugins = []
 # Re-export `#[derive(WebUIState)]` proc-macros for Rust hosts.
 derive = ["microsoft-webui-state/derive"]
+# Build-time `WebUIProtocol` IR helpers, AOT codegen hooks, and `Protocol::new(ir)`.
+# Runtime-only hosts (`webui-wasm`, `webui-ffi`, `webui-node`) disable this so IR types
+# and AST expression evaluators are stripped from shipped binaries.
+compiler-ir = [
+    "microsoft-webui-protocol/compiler-ir",
+    "microsoft-webui-expressions/compiler-ir",
+]
 # Build-time content-addressed lazy-region packs; runtime hosts never need them.
-packs = ["dep:sha2"]
+packs = ["dep:sha2", "compiler-ir"]
 
 [dependencies]
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false, features = ["compiler-ir"] }
-microsoft-webui-expressions = { path = "../webui-expressions", version = "3.6.2" }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
+microsoft-webui-expressions = { path = "../webui-expressions", version = "3.6.2", default-features = false }
 microsoft-webui-state = { path = "../webui-state", version = "3.6.2", default-features = false }
 memchr = { workspace = true }
 serde = { workspace = true }

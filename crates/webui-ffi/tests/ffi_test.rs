@@ -814,16 +814,30 @@ fn protocol_tokens_null_handle_returns_null() {
 }
 
 #[test]
-fn protocol_tokens_zero_length_returns_empty_string() {
-    // A non-null pointer with len 0 should decode as an empty protocol (no tokens).
+fn protocol_tokens_empty_wup2_returns_empty_string_and_zero_length_fails_cleanly() {
+    // A non-null pointer with len 0 lacks the 12-byte WUP2 magic header and must fail cleanly.
     let dummy: u8 = 0;
     unsafe {
-        let prepared = webui_protocol_create(&dummy as *const u8, 0);
+        let rejected = webui_protocol_create(&dummy as *const u8, 0);
+        assert!(rejected.is_null(), "zero-length bytes lack WUP2 header");
+        let err = last_error_string().expect("error should be set for zero-length input");
+        assert!(
+            err.contains("WUP2") || err.contains("webui build"),
+            "expected actionable WUP2 rebuild error, got: {err}"
+        );
+    }
+
+    // A valid empty WUP2 protocol has zero tokens and returns an empty string.
+    let empty_bytes = WebUIProtocol::default()
+        .to_protobuf()
+        .expect("encode empty WUP2 protocol");
+    unsafe {
+        let prepared = webui_protocol_create(empty_bytes.as_ptr(), empty_bytes.len());
         assert!(!prepared.is_null());
         let ptr = webui_protocol_tokens(prepared);
         assert!(
             !ptr.is_null(),
-            "zero-length input should succeed, not return null"
+            "empty WUP2 protocol should succeed, not return null"
         );
         let result = CStr::from_ptr(ptr).to_string_lossy().into_owned();
         assert_eq!(result, "");

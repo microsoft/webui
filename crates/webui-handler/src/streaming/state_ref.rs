@@ -9,7 +9,7 @@
 //! backward references whenever unchanged keys can be inherited cleanly
 //! without leaking partial narrow shapes or stale values.
 
-use webui_protocol::WebUIProtocol;
+use webui_protocol::CompactProtocol;
 use webui_state::{StateKind, StateObjectRef, StateRef};
 
 use crate::hydration_reads::ReadSelection;
@@ -106,7 +106,7 @@ pub(crate) struct RangeStateHistory {
 
 /// Read-only inputs describing the range record being serialized.
 pub(super) struct RangeStateInput<'a> {
-    pub(super) protocol: &'a WebUIProtocol,
+    pub(super) protocol: &'a CompactProtocol,
     pub(super) reachability: &'a ComponentReachabilityIndex,
     pub(super) state: StateRef<'a>,
     pub(super) checkpoint_tags: &'a [u32],
@@ -307,15 +307,20 @@ fn collect_current_narrow_meta(
         let Some(name) = input.reachability.name(tag_id) else {
             continue;
         };
-        let relevant = match input.protocol.client_fragments.get(name) {
+        let relevant = match input.protocol.client_fragment(name) {
             Some(frag) => {
                 frag.entry
                     || input
                         .protocol
-                        .hydration_reads
-                        .contains_key(frag.owner.as_str())
+                        .component_id(input.protocol.str(frag.owner))
+                        .and_then(|cid| input.protocol.hydration_read_plan(cid))
+                        .is_some()
             }
-            None => input.protocol.hydration_reads.contains_key(name),
+            None => input
+                .protocol
+                .component_id(name)
+                .and_then(|cid| input.protocol.hydration_read_plan(cid))
+                .is_some(),
         };
         if relevant {
             history.cur_narrow_tags.push(tag_id);
@@ -686,7 +691,7 @@ fn can_reuse_narrow_key(
 /// Prove that `prev_tags` and `cur_tags` select the exact same narrow read
 /// shape for `key`, with zero heap allocations.
 fn narrow_shape_matches(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     reachability: &ComponentReachabilityIndex,
     prev_tags: &[u32],
     cur_tags: &[u32],
@@ -710,23 +715,22 @@ fn narrow_shape_matches(
 }
 
 fn owner_for_tag<'a>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     reachability: &'a ComponentReachabilityIndex,
     tag_id: u32,
 ) -> Option<&'a str> {
     let name = reachability.name(tag_id)?;
     Some(
         protocol
-            .client_fragments
-            .get(name)
-            .map_or(name, |frag| frag.owner.as_str()),
+            .client_fragment(name)
+            .map_or(name, |frag| protocol.str(frag.owner)),
     )
 }
 
 /// Returns `Some(has_lazy_edges)` if every owner in `lhs_tags` reading `key`
 /// also appears in `rhs_tags`, or `None` if an owner is missing.
 fn owners_reading_key_subset(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     reachability: &ComponentReachabilityIndex,
     lhs_tags: &[u32],
     rhs_tags: &[u32],
@@ -737,10 +741,18 @@ fn owners_reading_key_subset(
         let Some(owner) = owner_for_tag(protocol, reachability, tag_id) else {
             continue;
         };
-        let Some(plan) = protocol.hydration_reads.get(owner) else {
+        let Some(plan) = protocol
+            .component_id(owner)
+            .and_then(|cid| protocol.hydration_read_plan(cid))
+        else {
             continue;
         };
-        if !plan.roots.iter().any(|root| root.key == key) {
+        if !protocol
+            .hydration_reads
+            .plan_roots(plan)
+            .iter()
+            .any(|root| protocol.str(root.key) == key)
+        {
             continue;
         }
         needs_lazy |= plan.has_lazy_edges;
@@ -755,7 +767,7 @@ fn owners_reading_key_subset(
 }
 
 fn active_lazy_entries_match(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     reachability: &ComponentReachabilityIndex,
     prev_tags: &[u32],
     cur_tags: &[u32],
@@ -763,7 +775,7 @@ fn active_lazy_entries_match(
     let is_lazy = |tag_id: u32| {
         reachability
             .name(tag_id)
-            .and_then(|name| protocol.client_fragments.get(name))
+            .and_then(|name| protocol.client_fragment(name))
             .is_some_and(|frag| frag.entry)
     };
     prev_tags
@@ -922,7 +934,7 @@ mod tests {
 
     #[test]
     fn projected_to_projected_unchanged_key_set_fast_path_preserves_history() {
-        let mut protocol = WebUIProtocol::default();
+        let mut protocol = webui_protocol::WebUIProtocol::default();
         protocol.components.insert(
             "x-card".to_string(),
             webui_protocol::ComponentData {

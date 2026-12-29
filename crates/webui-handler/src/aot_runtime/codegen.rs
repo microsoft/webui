@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use webui_protocol::{WebUIFragmentAttribute, WebUIProtocol};
+use webui_protocol::{CompactProtocol, WebUIFragmentAttribute, WebUIProtocol};
 
 use crate::route_handler::{
     build_component_index, build_style_escape_and_ineligible_resources, build_style_resource_index,
@@ -16,6 +16,10 @@ use crate::route_handler::{
 };
 use crate::route_matcher::CompiledRouteIndex;
 use crate::{Protocol, Result};
+
+fn lower(protocol: &WebUIProtocol) -> CompactProtocol {
+    CompactProtocol::from_ir(protocol).unwrap_or_default()
+}
 
 /// Validate protocol style closures and template JSON identically to `Protocol::from_protobuf`.
 pub fn validate_protocol(protocol: &WebUIProtocol) -> Result<()> {
@@ -25,7 +29,7 @@ pub fn validate_protocol(protocol: &WebUIProtocol) -> Result<()> {
 /// Deterministic component-name → inventory bit-index map.
 #[must_use]
 pub fn component_index(protocol: &WebUIProtocol) -> HashMap<String, u32> {
-    build_component_index(protocol)
+    build_component_index(&lower(protocol))
 }
 
 /// Deterministic style-resource → style-inventory bit-index map.
@@ -34,7 +38,7 @@ pub fn style_resource_index(
     protocol: &WebUIProtocol,
     comp_index: &HashMap<String, u32>,
 ) -> HashMap<String, u32> {
-    let idx = build_style_resource_index(protocol);
+    let idx = build_style_resource_index(&lower(protocol));
     if idx.is_empty() {
         comp_index.clone()
     } else {
@@ -48,7 +52,8 @@ pub fn style_escape_and_ineligible(
     protocol: &WebUIProtocol,
     style_index: &HashMap<String, u32>,
 ) -> (HashSet<String>, Vec<u8>) {
-    let (escape, ineligible) = build_style_escape_and_ineligible_resources(protocol, style_index);
+    let compact = lower(protocol);
+    let (escape, ineligible) = build_style_escape_and_ineligible_resources(&compact, style_index);
     (escape, ineligible.into_vec())
 }
 
@@ -87,8 +92,9 @@ pub fn collect_static_reachable_components(
     protocol: &WebUIProtocol,
     entry_id: &str,
 ) -> Vec<String> {
-    let route_index = CompiledRouteIndex::new(protocol);
-    collect_reachable_component_order_for_request(protocol, entry_id, "/", &route_index)
+    let compact = lower(protocol);
+    let route_index = CompiledRouteIndex::new(&compact);
+    collect_reachable_component_order_for_request(&compact, entry_id, "/", &route_index)
 }
 
 /// Precomputed canonical plan for a single pure-literal static route path.
@@ -107,15 +113,16 @@ pub fn collect_static_route_plan(
     entry_id: &str,
     request_path: &str,
 ) -> PrebakedRoutePlan {
-    let route_index = CompiledRouteIndex::new(protocol);
+    let compact = lower(protocol);
+    let route_index = CompiledRouteIndex::new(&compact);
     let reachable = collect_reachable_component_order_for_request(
-        protocol,
+        &compact,
         entry_id,
         request_path,
         &route_index,
     );
     let plan = crate::route_handler::collect_route_chain_plan(
-        protocol,
+        &compact,
         entry_id,
         request_path,
         &route_index,
@@ -183,13 +190,13 @@ pub fn collect_component_asset_styles(
 /// Check if a root tag qualifies as a style root for `#webui-data` `componentStyles`.
 #[must_use]
 pub fn is_style_root(protocol: &WebUIProtocol, root: &str) -> bool {
-    crate::route_handler::is_style_root(protocol, root)
+    crate::route_handler::is_style_root(&lower(protocol), root)
 }
 
 /// Check if a component owns a Shadow CSS tree.
 #[must_use]
 pub fn component_owns_css_tree(component: &str, protocol: &WebUIProtocol) -> bool {
-    crate::WebUIHandler::component_owns_css_tree(component, protocol)
+    crate::WebUIHandler::component_owns_css_tree(component, &lower(protocol))
 }
 
 /// Whether `href` is relative to the build asset base (canonical handler rule).

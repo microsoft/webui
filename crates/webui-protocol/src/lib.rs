@@ -1589,6 +1589,7 @@ impl WebUiProtocol {
 
     /// Serialize protocol to compact `WUP2` binary format (inherently deterministic).
     pub fn to_protobuf(&self) -> Result<Vec<u8>> {
+        self.validate()?;
         CompactProtocol::from_ir(self)?.to_bytes()
     }
 

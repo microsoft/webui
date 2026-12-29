@@ -8,7 +8,8 @@ use serde::{
     Serialize, Serializer,
 };
 use serde_json::Value;
-use webui_protocol::{HydrationReadField, HydrationReadPath, HydrationReadPlan};
+use webui_protocol::compact::{CompactReadField, CompactReadPath, CompactReadPlan};
+use webui_protocol::CompactProtocol;
 use webui_state::{StateArrayRef, StateKind, StateObjectRef, StateRef};
 
 use super::{compact_string_length, invalid_plan, scope_is_active, ReadSelection, Selector};
@@ -19,7 +20,7 @@ impl<'a> Selector<'a> {
         Self { node, ..self }
     }
 
-    fn identity(self) -> (*const HydrationReadPlan, u32) {
+    fn identity(self) -> (*const CompactReadPlan, u32) {
         (std::ptr::from_ref(self.plan), self.node)
     }
 }
@@ -71,6 +72,7 @@ impl<'a> ReadSelection<'a> {
             return Ok(());
         };
         let mut walk = Walk {
+            protocol: self.protocol,
             output: scratch,
             active_lazy: self.active_lazy.as_ref(),
             compact_lengths: false,
@@ -151,12 +153,12 @@ enum Action<'a> {
 
 #[derive(Clone, Copy)]
 struct Read<'a> {
-    path: &'a [HydrationReadField],
+    path: &'a [CompactReadField],
     action: Action<'a>,
 }
 
 impl<'a> Read<'a> {
-    fn new(path: &'a [HydrationReadField], action: Action<'a>) -> Self {
+    fn new(path: &'a [CompactReadField], action: Action<'a>) -> Self {
         Self { path, action }
     }
 
@@ -164,14 +166,14 @@ impl<'a> Read<'a> {
         Self::new(&[], Action::Scope(selector))
     }
 
-    fn head(self) -> Option<&'a str> {
-        self.path.first().map(|field| field.key.as_str())
+    fn head(self, protocol: &'a CompactProtocol) -> Option<&'a str> {
+        self.path.first().map(|field| protocol.str(field.key))
     }
 
     fn array_slot(self) -> usize {
         self.path.first().map_or(0, |field| {
             field
-                .array_index
+                .array_index_opt()
                 .map_or(usize::MAX, |index| (index as usize).saturating_add(1))
         })
     }
@@ -180,8 +182,8 @@ impl<'a> Read<'a> {
         Self::new(&self.path[1..], self.action)
     }
 
-    fn reads_length(&self) -> bool {
-        is_length_read(self.path) && matches!(self.action, Action::Value | Action::Truthy)
+    fn reads_length(&self, protocol: &CompactProtocol) -> bool {
+        is_length_read(protocol, self.path) && matches!(self.action, Action::Value | Action::Truthy)
     }
 }
 
@@ -202,12 +204,13 @@ impl Serialize for StringLength {
 }
 
 struct Walk<'a, 's, 'o> {
+    protocol: &'a CompactProtocol,
     output: &'o mut Vec<u8>,
     active_lazy: Option<&'o HashSet<&'a str>>,
     compact_lengths: bool,
     todo: Vec<Read<'a>>,
     frames: Vec<Frame<'s>>,
-    seen: HashSet<(*const HydrationReadPlan, u32)>,
+    seen: HashSet<(*const CompactReadPlan, u32)>,
 }
 
 impl<'a, 's> Walk<'a, 's, '_> {
@@ -221,7 +224,9 @@ impl<'a, 's> Walk<'a, 's, '_> {
         self.descend(source, raw, 0)?;
         while let Some(frame) = self.frames.last_mut() {
             let start = self.todo.len();
-            if let Some((child, child_raw)) = frame.next(&mut self.todo, self.output)? {
+            if let Some((child, child_raw)) =
+                frame.next(self.protocol, &mut self.todo, self.output)?
+            {
                 self.descend(child, child_raw, start)?;
             } else {
                 frame.close(self.output);
@@ -264,14 +269,14 @@ impl<'a, 's> Walk<'a, 's, '_> {
         if !self.seen.insert(selector.identity()) {
             return Ok(());
         }
-        let node = selector
-            .plan
-            .nodes
+        let hr = &self.protocol.hydration_reads;
+        let node = hr
+            .plan_nodes(selector.plan)
             .get(selector.node as usize)
             .ok_or_else(invalid_plan)?;
-        self.todo.extend(node.values.iter().map(|value| {
+        self.todo.extend(hr.node_values(node).iter().map(|value| {
             Read::new(
-                &value.path,
+                hr.path_fields(value),
                 if value.truthy {
                     Action::Truthy
                 } else {
@@ -279,15 +284,16 @@ impl<'a, 's> Walk<'a, 's, '_> {
                 },
             )
         }));
+        self.todo.extend(hr.node_repeats(node).iter().map(|edge| {
+            Read::new(
+                hr.repeat_fields(edge),
+                Action::Items(selector.at(edge.item)),
+            )
+        }));
         self.todo.extend(
-            node.repeats
+            hr.node_scopes(node)
                 .iter()
-                .map(|edge| Read::new(&edge.collection, Action::Items(selector.at(edge.item)))),
-        );
-        self.todo.extend(
-            node.scopes
-                .iter()
-                .filter(|edge| scope_is_active(edge, self.active_lazy))
+                .filter(|edge| scope_is_active(self.protocol, edge, self.active_lazy))
                 .map(|edge| Read::scope(selector.at(edge.node))),
         );
         Ok(())
@@ -303,10 +309,11 @@ impl<'a, 's> Walk<'a, 's, '_> {
             }
             return json(self.output, &value);
         }
+        let protocol = self.protocol;
         let reads = &mut self.todo[start..];
         let kind = match value.kind() {
             StateKind::Object(obj) => {
-                crate::small_sort::sort_by_key(reads, |read| read.head());
+                crate::small_sort::sort_by_key(reads, |read| read.head(protocol));
                 self.output.push(b'{');
                 FrameKind::Object {
                     obj,
@@ -316,11 +323,12 @@ impl<'a, 's> Walk<'a, 's, '_> {
                 }
             }
             StateKind::Array(items) => {
-                if let Some(fields) = flat_item_fields(reads, items)? {
+                if let Some(fields) = flat_item_fields(protocol, reads, items)? {
                     self.todo.truncate(start);
                     return json(
                         self.output,
                         &FlatItems {
+                            protocol,
                             items,
                             fields,
                             compact_lengths: self.compact_lengths && fields.len() == 1,
@@ -337,10 +345,10 @@ impl<'a, 's> Walk<'a, 's, '_> {
                     index: 0,
                 }
             }
-            StateKind::Str(text) if !truthy && reads.iter().any(Read::reads_length) => {
+            StateKind::Str(text) if !truthy && reads.iter().any(|r| r.reads_length(protocol)) => {
                 let compact = self.compact_lengths
                     && compact_string_length(text.len())
-                    && reads.iter().all(Read::reads_length);
+                    && reads.iter().all(|r| r.reads_length(protocol));
                 self.todo.truncate(start);
                 return if compact {
                     json(self.output, &StringLength { length: text.len() })
@@ -368,14 +376,15 @@ impl<'a, 's> Walk<'a, 's, '_> {
     }
 }
 
-fn is_length_read(path: &[HydrationReadField]) -> bool {
-    matches!(path, [field] if field.key == "length")
+fn is_length_read(protocol: &CompactProtocol, path: &[CompactReadField]) -> bool {
+    matches!(path, [field] if protocol.str(field.key) == "length")
 }
 
 fn flat_item_fields<'a>(
+    protocol: &'a CompactProtocol,
     reads: &[Read<'a>],
     items: StateArrayRef<'_>,
-) -> Result<Option<&'a [HydrationReadPath]>> {
+) -> Result<Option<&'a [CompactReadPath]>> {
     let [read] = reads else {
         return Ok(None);
     };
@@ -385,35 +394,39 @@ fn flat_item_fields<'a>(
     if !read.path.is_empty() {
         return Ok(None);
     }
-    let node = selector
-        .plan
-        .nodes
+    let hr = &protocol.hydration_reads;
+    let node = hr
+        .plan_nodes(selector.plan)
         .get(selector.node as usize)
         .ok_or_else(invalid_plan)?;
-    // Flat repeats reuse one sorted field set instead of expanding the same
-    // projection for every row.
-    Ok((node.scopes.is_empty()
-        && node.repeats.is_empty()
-        && node
-            .values
+    let values = hr.node_values(node);
+    Ok((node.scopes_len == 0
+        && node.reps_len == 0
+        && values
             .iter()
-            .all(|read| !read.truthy && read.path.len() == 1)
+            .all(|read| !read.truthy && read.fields_len == 1)
         && items.iter().all(|item| item.as_array().is_none()))
-    .then_some(&node.values))
+    .then_some(values))
 }
 
 struct FlatItems<'a> {
+    protocol: &'a CompactProtocol,
     items: StateArrayRef<'a>,
-    fields: &'a [HydrationReadPath],
+    fields: &'a [CompactReadPath],
     compact_lengths: bool,
 }
 
 impl Serialize for FlatItems<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
-        let keep_strings = self.fields.iter().any(|read| is_length_read(&read.path));
+        let hr = &self.protocol.hydration_reads;
+        let keep_strings = self
+            .fields
+            .iter()
+            .any(|read| is_length_read(self.protocol, hr.path_fields(read)));
         for item in self.items.iter() {
             seq.serialize_element(&FlatFields {
+                protocol: self.protocol,
                 item,
                 fields: self.fields,
                 keep_strings,
@@ -425,8 +438,9 @@ impl Serialize for FlatItems<'_> {
 }
 
 struct FlatFields<'a> {
+    protocol: &'a CompactProtocol,
     item: StateRef<'a>,
-    fields: &'a [HydrationReadPath],
+    fields: &'a [CompactReadPath],
     keep_strings: bool,
     compact_lengths: bool,
 }
@@ -444,9 +458,10 @@ impl Serialize for FlatFields<'_> {
             }
             _ => return serializer.serialize_none(),
         };
+        let hr = &self.protocol.hydration_reads;
         let mut map = serializer.serialize_map(None)?;
         for read in self.fields {
-            let field = &read.path[0].key;
+            let field = self.protocol.str(hr.path_fields(read)[0].key);
             if let Some(value) = item.get(field) {
                 map.serialize_entry(field, &value)?;
             }
@@ -478,13 +493,14 @@ enum FrameKind<'s> {
 impl<'s> Frame<'s> {
     fn next(
         &mut self,
+        protocol: &CompactProtocol,
         todo: &mut Vec<Read<'_>>,
         out: &mut Vec<u8>,
     ) -> Result<Option<(StateRef<'s>, Option<&'s str>)>> {
         match &mut self.kind {
             FrameKind::Object {
                 obj, cursor, first, ..
-            } => next_field(*obj, cursor, first, todo, out),
+            } => next_field(protocol, *obj, (cursor, first), todo, out),
             FrameKind::Array {
                 items,
                 each_end,
@@ -499,8 +515,6 @@ impl<'s> Frame<'s> {
             FrameKind::Object {
                 obj, first, truthy, ..
             } => {
-                // The condition evaluator distinguishes an empty object from a
-                // nonempty one. No authored path can read the placeholder key.
                 if truthy && first && !obj.is_empty() {
                     out.extend_from_slice(br#""":null"#);
                 }
@@ -512,17 +526,18 @@ impl<'s> Frame<'s> {
 }
 
 fn next_field<'s>(
+    protocol: &CompactProtocol,
     obj: StateObjectRef<'s>,
-    cursor: &mut usize,
-    first: &mut bool,
+    state: (&mut usize, &mut bool),
     todo: &mut Vec<Read<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<Option<(StateRef<'s>, Option<&'s str>)>> {
+    let (cursor, first) = state;
     let end = todo.len();
     while *cursor < end {
         let start = *cursor;
-        let head = todo[start].head();
-        *cursor += todo[start..end].partition_point(|read| read.head() == head);
+        let head = todo[start].head(protocol);
+        *cursor += todo[start..end].partition_point(|read| read.head(protocol) == head);
         let Some(head) = head else {
             continue;
         };

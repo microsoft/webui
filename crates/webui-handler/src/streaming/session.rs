@@ -535,7 +535,7 @@ impl SessionCore {
         entry_id: &str,
         request_path: &str,
     ) -> Result<Self> {
-        if !protocol.protocol().fragments.contains_key(entry_id) {
+        if !protocol.has_fragment(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
         let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
@@ -555,7 +555,7 @@ impl SessionCore {
         protocol: &Protocol,
         entry_id: &str,
     ) -> Result<Self> {
-        if !protocol.protocol().fragments.contains_key(entry_id) {
+        if !protocol.has_fragment(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
         let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
@@ -1084,8 +1084,8 @@ impl SessionCore {
         let plugin = render.plugin.take();
         let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
+            prepared_protocol: protocol,
             protocol: protocol.protocol(),
-            render_fragments: protocol.render_fragments().resolve(protocol),
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
@@ -1997,7 +1997,7 @@ mod tests {
             &[],
         )
         .protocol()
-        .clone();
+        .to_ir();
         // Also test a numeric-root signal key directly in the IR (rejected by
         // the parser, still treated as a state lookup rather than a literal by
         // both buffered and streaming renderers).
@@ -2210,7 +2210,7 @@ mod tests {
             r#"<boundary name="a"><button @click="{open(selection.id)}">Select</button></boundary>"#,
             &[],
         );
-        let mut document = protocol.protocol().clone();
+        let mut document = protocol.protocol().to_ir();
         let parent = document
             .fragments
             .get_mut("index.html")

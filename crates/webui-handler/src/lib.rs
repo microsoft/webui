@@ -39,9 +39,11 @@ pub use response_writer::{
 #[cfg(test)]
 extern crate self as webui_handler;
 
+#[cfg(feature = "compiler-ir")]
+pub use mpa::collect_get_route_patterns;
 pub use mpa::{
-    collect_get_route_patterns, render_mpa_head_tags, write_mpa_head_tags, MpaNavigationConfig,
-    SpeculationAction, SpeculationEagerness,
+    render_mpa_head_tags, write_mpa_head_tags, MpaNavigationConfig, SpeculationAction,
+    SpeculationEagerness,
 };
 pub use route_handler::Protocol;
 #[cfg(feature = "derive")]
@@ -82,13 +84,13 @@ use serde::ser::SerializeMap;
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 #[cfg(test)]
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::LazyLock;
 use streaming::{
     consume_streaming_component_root, ensure_no_pending_streaming_root,
     prepare_generated_streaming_root, record_checkpoint_tag, streaming_template_already_sent,
@@ -100,10 +102,18 @@ pub use streaming::{
     SpanInstanceId, StreamStatus, StreamStep, StreamingResponse, StreamingSession, StreamingState,
     MAX_BOUNDARY_OCCURRENCES, MAX_CONTINUATION_DEPTH, MAX_KEYED_INSTANCES, MAX_SPAN_NESTING,
 };
-use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
+use webui_expressions::{evaluate_bytecode_with_state_resolver, ExpressionError};
+use webui_protocol::compact::{
+    CompactAssetStylePreload, CompactForLoop, CompactRoute, ATTR_FLAG_COMPLEX, ATTR_FLAG_RAW_VALUE,
+    ATTR_FLAG_SKIP, ATTR_FLAG_START, ATTR_KIND_COND, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE,
+    SIGNAL_FLAG_RAW, SIGNAL_FLAG_RAW_TEXT_CONTEXT, SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
+    SLOT_FLAG_HAS_ROUTES, SLOT_FLAG_MISSING,
+};
+#[cfg(test)]
+use webui_protocol::WebUIProtocol;
 use webui_protocol::{
-    web_ui_fragment::Fragment, ComponentAssetStylePreload, ComponentWorkPolicy, FragmentList,
-    InitialStateStrategy, StateProjectionMode, WebUIFragment, WebUIProtocol,
+    CompId, CompactOp, CompactProtocol, ComponentWorkPolicy, CondId, FragId, InitialStateStrategy,
+    StateProjectionMode, StrId,
 };
 use webui_state::find_in_state_ref;
 
@@ -633,12 +643,12 @@ impl<'state> StateInject<'state> {
     /// The asset base for this render: the request override, else the
     /// protocol's build default, else none.
     #[inline]
-    pub(crate) fn effective_asset_base<'r>(self, protocol: &'r WebUIProtocol) -> Option<&'r str>
+    pub(crate) fn effective_asset_base<'r>(self, protocol: &'r CompactProtocol) -> Option<&'r str>
     where
         'state: 'r,
     {
         self.asset_base
-            .or_else(|| Some(protocol.asset_base.as_str()).filter(|base| !base.is_empty()))
+            .or_else(|| Some(protocol.asset_base.as_ref()).filter(|base| !base.is_empty()))
     }
 }
 
@@ -914,8 +924,8 @@ struct LocalValueSources<'ctx, 'protocol, 'state> {
     borrowed: &'ctx BorrowedScope<'protocol, 'state>,
 }
 
-/// Route level an `<outlet />` matches against.
-pub(crate) type RouteChildren<'protocol> = Cow<'protocol, [webui_protocol::WebUiFragmentRoute]>;
+/// Route level an `<outlet />` matches against (flat indices into `CompactProtocol.routes`).
+pub(crate) type RouteChildren<'protocol> = Cow<'protocol, [u32]>;
 
 #[derive(Default)]
 pub(crate) struct BorrowedScope<'protocol, 'state> {
@@ -1016,466 +1026,11 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
     }
 }
 
-/// A fragment list paired with the render metadata prepared for it when the
-/// runtime [`Protocol`] was loaded.
-///
-/// `fragments` still points at the protocol's own storage, so passing this by
-/// value never copies or clones a fragment graph.
-#[derive(Clone, Copy)]
-pub(crate) struct RenderFragmentList<'protocol> {
-    fragments: &'protocol [WebUIFragment],
-    metadata: &'protocol [RenderFragmentMetadata],
-    attr_names: &'protocol str,
-    contains_boundary: bool,
-    /// True when this list contains at least one `<webui-route>` fragment.
-    /// Renders skip the sibling route pre-scan entirely when it is false.
-    has_routes: bool,
-}
-
-impl<'protocol> RenderFragmentList<'protocol> {
-    /// Render slot the fragment at `index` descends into, if any.
-    #[inline]
-    pub(crate) fn target(self, index: usize) -> Option<usize> {
-        let target = self.metadata.get(index)?.target;
-        (target != NO_RENDER_SLOT).then_some(target as usize)
-    }
-
-    /// Matching `BoundaryEnd` index for the `Boundary` start fragment at `index`.
-    #[inline]
-    pub(crate) fn boundary_end_index(self, index: usize) -> Option<usize> {
-        let end = self.metadata.get(index)?.detail;
-        (end != NO_RENDER_SLOT).then_some(end as usize)
-    }
-
-    #[inline]
-    pub(crate) fn has_routes(self) -> bool {
-        self.has_routes
-    }
-
-    fn component_target(self, index: usize) -> ComponentRenderTarget {
-        let Some(prepared) = self.metadata.get(index) else {
-            return ComponentRenderTarget::UNRESOLVED;
-        };
-        let mut flags = 0u8;
-        if (prepared.detail & COMPONENT_CSS_TREE_KNOWN_BIT) != 0 {
-            flags |= ComponentRenderTarget::CSS_TREE_KNOWN;
-        }
-        if (prepared.detail & COMPONENT_OWNS_CSS_TREE_BIT) != 0 {
-            flags |= ComponentRenderTarget::OWNS_CSS_TREE;
-        }
-        ComponentRenderTarget {
-            fragment_slot: prepared.target,
-            component_index: prepared.attr_start,
-            shadow_style_slot: (prepared.detail & 0xFFFF) as u16,
-            flags,
-        }
-    }
-
-    /// Canonical camelCase component prop name prepared for an attribute fragment.
-    fn component_attr_name(self, index: usize) -> Option<&'protocol str> {
-        let prepared = self.metadata.get(index)?;
-        if prepared.attr_start == NO_ATTR_NAME {
-            return None;
-        }
-        let start = prepared.attr_start as usize;
-        self.attr_names.get(start..start + prepared.detail as usize)
-    }
-}
-
-/// Sentinel for "this fragment does not descend into another fragment list".
-const NO_RENDER_SLOT: u32 = u32::MAX;
-/// Sentinel for "this fragment is not an attribute fragment".
-const NO_ATTR_NAME: u32 = u32::MAX;
-/// Sentinel for "this component has no precomputed component index".
-const NO_COMPONENT_INDEX: u32 = u32::MAX;
 /// Number of inline component bits tracked per render without hashing.
 const INLINE_RENDERED_COMPONENT_BITS: usize = 128;
-/// Bit flags packed into `RenderFragmentMetadata::detail` for `Fragment::Component`.
-const COMPONENT_OWNS_CSS_TREE_BIT: u32 = 1 << 16;
-const COMPONENT_CSS_TREE_KNOWN_BIT: u32 = 1 << 17;
 
-#[derive(Clone, Copy)]
-struct ComponentRenderTarget {
-    fragment_slot: u32,
-    component_index: u32,
-    shadow_style_slot: u16,
-    flags: u8,
-}
-
-impl ComponentRenderTarget {
-    const OWNS_CSS_TREE: u8 = 1 << 0;
-    const CSS_TREE_KNOWN: u8 = 1 << 1;
-
-    const UNRESOLVED: Self = Self {
-        fragment_slot: NO_RENDER_SLOT,
-        component_index: NO_COMPONENT_INDEX,
-        shadow_style_slot: NO_PREPARED_SHADOW_STYLE,
-        flags: 0,
-    };
-
-    #[inline]
-    fn fragment(self) -> Option<usize> {
-        (self.fragment_slot != NO_RENDER_SLOT).then_some(self.fragment_slot as usize)
-    }
-
-    #[inline]
-    fn component_bit_index(self) -> Option<usize> {
-        let index = self.component_index as usize;
-        (self.component_index != NO_COMPONENT_INDEX && index < INLINE_RENDERED_COMPONENT_BITS)
-            .then_some(index)
-    }
-
-    #[inline]
-    fn css_tree_known(self) -> bool {
-        (self.flags & Self::CSS_TREE_KNOWN) != 0
-    }
-
-    #[inline]
-    fn owns_css_tree(self) -> bool {
-        (self.flags & Self::OWNS_CSS_TREE) != 0
-    }
-}
-
-/// Per-fragment values hoisted out of the render loop at protocol load time.
-///
-/// Deliberately a flat 12-byte `Copy` record with no owned allocations: a large
-/// protocol keeps one contiguous arena instead of one heap block per fragment.
-#[derive(Clone, Copy)]
-struct RenderFragmentMetadata {
-    /// Numeric slot of the fragment list this fragment renders into, avoiding a
-    /// string hash lookup per component, loop, condition, and template attribute.
-    /// [`NO_RENDER_SLOT`] when the fragment renders inline.
-    target: u32,
-    /// Offset into the index's shared attribute-name arena, or [`NO_ATTR_NAME`].
-    attr_start: u32,
-    /// Attribute name length or, for a component, its prepared Shadow style slot.
-    detail: u32,
-}
-
-/// Per-slot render plan compiled lazily on first visit to a fragment list.
-struct PreparedFragmentSlot {
-    metadata: Box<[RenderFragmentMetadata]>,
-    /// Prepared component prop names for this fragment list, empty when the
-    /// list has no non-skipped component attribute fragments.
-    attr_names: Box<str>,
-    has_routes: bool,
-    has_root_virtual_for: bool,
-}
-
-/// Build-time render plan for every fragment list in a protocol, compiled
-/// lazily per fragment slot on first render visit.
-///
-/// Cold boots only pay CPU and RAM for the fragment lists the active route
-/// actually visits, while warm native multi-threaded servers read each slot
-/// lock-free via [`OnceLock`].
-pub(crate) struct RenderFragmentIndex {
-    slots: Box<[OnceLock<Box<PreparedFragmentSlot>>]>,
-    /// Lazily computed only when a Shadow DOM component renders.
-    has_virtual_repeats: OnceLock<bool>,
-}
-
-type ResolvedSlotEntry<'protocol> = (&'protocol FragmentList, &'protocol PreparedFragmentSlot);
-
-/// A [`RenderFragmentIndex`] bound to the runtime [`Protocol`] for one render.
-///
-/// Fragment lists and their prepared metadata are memoized in an inline slot
-/// cache for the duration of the render so hot loops avoid repeated hash
-/// lookups and atomic loads.
-pub(crate) struct ResolvedRenderFragmentIndex<'protocol> {
-    cache: [Cell<Option<ResolvedSlotEntry<'protocol>>>; INLINE_RENDER_FRAGMENT_LISTS],
-    /// Memo slots for protocols with more fragment lists than the inline cache
-    /// holds, allocated on first use so a small render never pays for it and a
-    /// large one never falls back to hashing the fragment ID on every descent.
-    spilled: OnceCell<Box<[Cell<Option<ResolvedSlotEntry<'protocol>>>]>>,
-    protocol: &'protocol Protocol,
-}
-
-fn prepare_fragment_metadata(
-    list: &FragmentList,
-    frag_idx: usize,
-    fragment: &WebUIFragment,
-    protocol: &Protocol,
-    attr_names: &mut String,
-) -> RenderFragmentMetadata {
-    let inner = fragment.fragment.as_ref();
-    let target = fragment_target_id(fragment)
-        .and_then(|target| protocol.fragment_slot(target))
-        .unwrap_or(NO_RENDER_SLOT);
-    let (attr_start, detail) = match inner {
-        // `attr_skip` attributes are never collected into component props, so
-        // preparing a name for them would be pure cost for unused data.
-        Some(Fragment::Attribute(attribute)) if !attribute.attr_skip => {
-            #[allow(clippy::cast_possible_truncation)]
-            let start = attr_names.len() as u32;
-            let before = attr_names.len();
-            push_component_attr_name(attr_names, component_attr_source(attribute));
-            #[allow(clippy::cast_possible_truncation)]
-            let len = (attr_names.len() - before) as u32;
-            (start, len)
-        }
-        Some(Fragment::Component(component)) => {
-            let comp_idx = protocol
-                .component_index()
-                .get(&component.fragment_id)
-                .copied()
-                .unwrap_or(NO_COMPONENT_INDEX);
-            let prepared_shadow_styles = protocol.prepared_shadow_styles();
-            let slot = if prepared_shadow_styles.is_empty() || comp_idx == NO_COMPONENT_INDEX {
-                NO_PREPARED_SHADOW_STYLE
-            } else {
-                prepared_shadow_style_slot(prepared_shadow_styles, comp_idx)
-                    .unwrap_or(NO_PREPARED_SHADOW_STYLE)
-            };
-            let mut detail = u32::from(slot) | COMPONENT_CSS_TREE_KNOWN_BIT;
-            if WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol.protocol()) {
-                detail |= COMPONENT_OWNS_CSS_TREE_BIT;
-            }
-            (comp_idx, detail)
-        }
-        Some(Fragment::Boundary(boundary)) => {
-            let end = list.fragments[frag_idx + 1..]
-                .iter()
-                .position(|f| {
-                    matches!(
-                        f.fragment.as_ref(),
-                        Some(Fragment::BoundaryEnd(id)) if *id == boundary.declaration_id
-                    )
-                })
-                .and_then(|offset| u32::try_from(frag_idx + 1 + offset).ok())
-                .unwrap_or(NO_RENDER_SLOT);
-            (NO_ATTR_NAME, end)
-        }
-        _ => (NO_ATTR_NAME, 0),
-    };
-    RenderFragmentMetadata {
-        target,
-        attr_start,
-        detail,
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn compile_fragment_slot(
-    id: &str,
-    list: &FragmentList,
-    protocol: &Protocol,
-) -> PreparedFragmentSlot {
-    let mut metadata = Vec::with_capacity(list.fragments.len());
-    // Start empty: lists without non-skipped component attributes allocate 0 bytes,
-    // and lists with attributes grow only to their exact prop-name length.
-    let mut attr_names = String::new();
-    let mut has_routes = false;
-    let mut maybe_root_virtual = false;
-    for (frag_idx, fragment) in list.fragments.iter().enumerate() {
-        match fragment.fragment.as_ref() {
-            Some(Fragment::Route(_)) => has_routes = true,
-            Some(Fragment::ForLoop(repeat)) if repeat.virtual_config.is_some() => {
-                maybe_root_virtual = true;
-            }
-            Some(Fragment::IfCond(_)) => maybe_root_virtual = true,
-            _ => {}
-        }
-        metadata.push(prepare_fragment_metadata(
-            list,
-            frag_idx,
-            fragment,
-            protocol,
-            &mut attr_names,
-        ));
-    }
-    let has_root_virtual_for =
-        maybe_root_virtual && component_has_root_virtual_for(protocol.protocol(), id);
-    PreparedFragmentSlot {
-        metadata: metadata.into_boxed_slice(),
-        attr_names: attr_names.into_boxed_str(),
-        has_routes,
-        has_root_virtual_for,
-    }
-}
-
-impl RenderFragmentIndex {
-    /// Allocate the uninitialized per-slot table without scanning any fragments.
-    pub(crate) fn new(slot_count: usize) -> Self {
-        Self {
-            slots: (0..slot_count).map(|_| OnceLock::new()).collect(),
-            has_virtual_repeats: OnceLock::new(),
-        }
-    }
-
-    #[inline]
-    fn get_or_init_slot(
-        &self,
-        slot: usize,
-        id: &str,
-        list: &FragmentList,
-        protocol: &Protocol,
-    ) -> Option<&PreparedFragmentSlot> {
-        let cell = self.slots.get(slot)?;
-        if let Some(prepared) = cell.get() {
-            return Some(prepared.as_ref());
-        }
-        Some(Self::init_slot_cold(cell, id, list, protocol))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn init_slot_cold<'a>(
-        cell: &'a OnceLock<Box<PreparedFragmentSlot>>,
-        id: &str,
-        list: &FragmentList,
-        protocol: &Protocol,
-    ) -> &'a PreparedFragmentSlot {
-        cell.get_or_init(|| Box::new(compile_fragment_slot(id, list, protocol)))
-            .as_ref()
-    }
-
-    /// Whether fragment `slot` directly contains at least one `<route>` fragment.
-    #[inline]
-    pub(crate) fn has_routes(&self, slot: usize, protocol: &Protocol) -> bool {
-        let Some(id) = protocol.fragment_ids().get(slot) else {
-            return false;
-        };
-        let Some(list) = protocol.protocol().fragments.get(id.as_ref()) else {
-            return false;
-        };
-        self.get_or_init_slot(slot, id.as_ref(), list, protocol)
-            .is_some_and(|prepared| prepared.has_routes)
-    }
-
-    /// Whether any fragment in `protocol` contains a virtualized `<for>` loop.
-    #[inline]
-    pub(crate) fn has_virtual_repeats(&self, protocol: &Protocol) -> bool {
-        *self.has_virtual_repeats.get_or_init(|| {
-            protocol.protocol().fragments.values().any(|list| {
-                list.fragments.iter().any(|fragment| {
-                    matches!(
-                        fragment.fragment.as_ref(),
-                        Some(Fragment::ForLoop(repeat)) if repeat.virtual_config.is_some()
-                    )
-                })
-            })
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn initialized_slot_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|cell| cell.get().is_some())
-            .count()
-    }
-
-    pub(crate) fn resolve<'protocol>(
-        &'protocol self,
-        protocol: &'protocol Protocol,
-    ) -> ResolvedRenderFragmentIndex<'protocol> {
-        ResolvedRenderFragmentIndex {
-            cache: std::array::from_fn(|_| Cell::new(None)),
-            spilled: OnceCell::new(),
-            protocol,
-        }
-    }
-}
-
-impl<'protocol> ResolvedRenderFragmentIndex<'protocol> {
-    #[inline]
-    pub(crate) fn index(&self, id: &str) -> Option<usize> {
-        let ids = self.protocol.fragment_ids();
-        // Avoid SipHash overhead on small protocols where binary search hits L1
-        // in 1-5 comparisons; switch to O(1) hash lookup on larger protocols.
-        if ids.len() <= 32 {
-            ids.binary_search_by(|candidate| candidate.as_ref().cmp(id))
-                .ok()
-        } else {
-            self.protocol.fragment_slot(id).map(|slot| slot as usize)
-        }
-    }
-
-    /// Memo slot for `index`, spilling past the inline cache on demand.
-    #[inline]
-    fn slot(&self, index: usize) -> Option<&Cell<Option<ResolvedSlotEntry<'protocol>>>> {
-        if index < INLINE_RENDER_FRAGMENT_LISTS {
-            return self.cache.get(index);
-        }
-        let spilled = self.spilled.get_or_init(|| {
-            let overflow = self
-                .protocol
-                .fragment_ids()
-                .len()
-                .saturating_sub(INLINE_RENDER_FRAGMENT_LISTS);
-            (0..overflow).map(|_| Cell::new(None)).collect()
-        });
-        spilled.get(index - INLINE_RENDER_FRAGMENT_LISTS)
-    }
-
-    #[inline]
-    fn resolve_entry(&self, index: usize) -> Option<ResolvedSlotEntry<'protocol>> {
-        if let Some(cell) = self.slot(index) {
-            if let Some(cached) = cell.get() {
-                return Some(cached);
-            }
-            let entry = self.resolve_entry_miss(index)?;
-            cell.set(Some(entry));
-            return Some(entry);
-        }
-        self.resolve_entry_miss(index)
-    }
-
-    #[inline(never)]
-    fn resolve_entry_miss(&self, index: usize) -> Option<ResolvedSlotEntry<'protocol>> {
-        let id = self.protocol.fragment_ids().get(index)?;
-        let fragment_list = self.protocol.protocol().fragments.get(id.as_ref())?;
-        let prepared = self.protocol.render_fragments().get_or_init_slot(
-            index,
-            id.as_ref(),
-            fragment_list,
-            self.protocol,
-        )?;
-        Some((fragment_list, prepared))
-    }
-
-    #[inline]
-    pub(crate) fn list(&self, index: usize) -> Option<RenderFragmentList<'protocol>> {
-        let (fragment_list, prepared) = self.resolve_entry(index)?;
-        Some(RenderFragmentList {
-            fragments: &fragment_list.fragments,
-            metadata: &prepared.metadata,
-            attr_names: &prepared.attr_names,
-            contains_boundary: fragment_list.contains_boundary,
-            has_routes: prepared.has_routes,
-        })
-    }
-
-    /// Whether component `id` directly hosts a root-level virtual `<for>`.
-    #[inline]
-    pub(crate) fn has_root_virtual_for(&self, id: &str) -> bool {
-        let Some(slot) = self.index(id) else {
-            return false;
-        };
-        self.resolve_entry(slot)
-            .is_some_and(|(_, prepared)| prepared.has_root_virtual_for)
-    }
-
-    #[inline]
-    pub(crate) fn has_virtual_repeats(&self) -> bool {
-        self.protocol
-            .render_fragments()
-            .has_virtual_repeats(self.protocol)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn list_by_id(&self, id: &str) -> Option<RenderFragmentList<'protocol>> {
-        self.index(id).and_then(|index| self.list(index))
-    }
-}
-
-/// Name that a component prop is derived from for an attribute fragment.
-///
-/// The render path strips a leading `:` twice on the complex-value branch and
-/// once on every other branch. Every field that selects the branch is a
-/// build-time constant, so the choice is made here and the prepared name stays
-/// byte-identical to the per-render conversion it replaces.
+/// Name that a component prop is derived from for an attribute fragment (build-time codegen helper).
+#[cfg(feature = "compiler-ir")]
 pub(crate) fn component_attr_source(attribute: &webui_protocol::WebUIFragmentAttribute) -> &str {
     let takes_complex_branch = attribute.condition_tree.is_none()
         && attribute.template.is_empty()
@@ -1489,50 +1044,10 @@ pub(crate) fn component_attr_source(attribute: &webui_protocol::WebUIFragmentAtt
     }
 }
 
-/// Route level one step below `children[index]`.
-///
-/// A borrowed level yields a borrowed sublevel, so descending through a route
-/// tree during a render never copies a `WebUiFragmentRoute`. A level a
-/// streaming continuation already materialized transfers its child level.
-fn descend_into<'protocol>(
-    children: &mut RouteChildren<'protocol>,
-    index: usize,
-) -> RouteChildren<'protocol> {
-    match children {
-        Cow::Borrowed(routes) => match routes.get(index) {
-            Some(route) => Cow::Borrowed(&route.children),
-            None => Cow::Borrowed(&[]),
-        },
-        Cow::Owned(routes) => match routes.get_mut(index) {
-            Some(route) => Cow::Owned(std::mem::take(&mut route.children)),
-            None => Cow::Borrowed(&[]),
-        },
-    }
-}
-
-/// Fragment ID a fragment descends into, or `None` when it renders inline.
-fn fragment_target_id(fragment: &WebUIFragment) -> Option<&str> {
-    match fragment.fragment.as_ref()? {
-        Fragment::Component(component) => Some(&component.fragment_id),
-        Fragment::ForLoop(for_loop) => Some(&for_loop.fragment_id),
-        Fragment::IfCond(if_cond) => Some(&if_cond.fragment_id),
-        Fragment::Attribute(attribute) if !attribute.template.is_empty() => {
-            Some(&attribute.template)
-        }
-        Fragment::Boundary(boundary) if !boundary.fallback_fragment_id.is_empty() => {
-            Some(&boundary.fallback_fragment_id)
-        }
-        _ => None,
-    }
-}
-
 /// Context object for processing WebUI fragments
 pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
-    pub(crate) protocol: &'protocol WebUIProtocol,
-    /// Render plan prepared once when the runtime [`Protocol`] was loaded.
-    /// Fragment lists resolve through numeric slots instead of per-fragment
-    /// string hashing.
-    pub(crate) render_fragments: ResolvedRenderFragmentIndex<'protocol>,
+    pub(crate) prepared_protocol: &'protocol Protocol,
+    pub(crate) protocol: &'protocol CompactProtocol,
     /// Build-constant component asset style metadata serialized once when the
     /// runtime [`Protocol`] is created.
     pub(crate) component_asset_style_manifest: &'protocol str,
@@ -1737,149 +1252,11 @@ impl WebUIProcessContext<'_, '_, '_> {
 /// authored double- or triple-brace expressions because it closes the binding.
 pub(crate) const STRUCTURAL_SIGNAL_PREFIX: &str = "}}}webui:";
 
-pub(crate) fn structural_signal_value(
-    signal: &webui_protocol::WebUIFragmentSignal,
-) -> Option<&str> {
-    if !signal.raw {
+pub(crate) fn structural_signal_value(value: &str, flags: u8) -> Option<&str> {
+    if (flags & SIGNAL_FLAG_RAW) == 0 {
         return None;
     }
-    signal.value.strip_prefix(STRUCTURAL_SIGNAL_PREFIX)
-}
-
-fn is_html_void_tag(name: &str) -> bool {
-    const VOID_TAGS: [&str; 14] = [
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr",
-    ];
-    VOID_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag))
-}
-
-#[derive(Default)]
-struct TagDepthScanner {
-    depth: usize,
-    in_tag: bool,
-    closing: bool,
-    void_tag: bool,
-    quote: Option<u8>,
-    last_non_ws_slash: bool,
-}
-
-impl TagDepthScanner {
-    fn feed(&mut self, raw: &str) {
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if self.in_tag {
-                i = self.advance_in_tag(bytes, i);
-                continue;
-            }
-            let Some(rel) = memchr::memchr(b'<', &bytes[i..]) else {
-                break;
-            };
-            i += rel;
-            if bytes[i..].starts_with(b"<!--") {
-                i = webui_protocol::html_scan::find_comment_end(bytes, i + 4);
-                continue;
-            }
-            i = self.enter_tag(raw, i);
-        }
-    }
-
-    fn enter_tag(&mut self, raw: &str, start: usize) -> usize {
-        let bytes = raw.as_bytes();
-        let mut cursor = start + 1;
-        let closing = bytes.get(cursor) == Some(&b'/');
-        if closing {
-            cursor += 1;
-        }
-        if !bytes.get(cursor).is_some_and(u8::is_ascii_alphabetic) {
-            return start + 1;
-        }
-        let name_start = cursor;
-        while cursor < bytes.len()
-            && !bytes[cursor].is_ascii_whitespace()
-            && bytes[cursor] != b'/'
-            && bytes[cursor] != b'>'
-        {
-            cursor += 1;
-        }
-        self.in_tag = true;
-        self.closing = closing;
-        self.void_tag = !closing && is_html_void_tag(&raw[name_start..cursor]);
-        self.quote = None;
-        self.last_non_ws_slash = false;
-        cursor
-    }
-
-    fn advance_in_tag(&mut self, bytes: &[u8], mut i: usize) -> usize {
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = self.quote {
-                if b == q {
-                    self.quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => {
-                    self.quote = Some(b);
-                    self.last_non_ws_slash = false;
-                }
-                b'>' => {
-                    self.in_tag = false;
-                    if self.closing {
-                        self.depth = self.depth.saturating_sub(1);
-                    } else if !self.void_tag && !self.last_non_ws_slash {
-                        self.depth += 1;
-                    }
-                    return i + 1;
-                }
-                b'/' => self.last_non_ws_slash = true,
-                _ if !b.is_ascii_whitespace() => self.last_non_ws_slash = false,
-                _ => {}
-            }
-            i += 1;
-        }
-        i
-    }
-}
-
-fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
-    let Some(list) = protocol.fragments.get(tag) else {
-        return false;
-    };
-    let mut visited: HashSet<&str> = HashSet::new();
-    visited.insert(tag);
-    let mut pending: Vec<&[WebUIFragment]> = Vec::new();
-    let mut current: &[WebUIFragment] = &list.fragments;
-    loop {
-        let mut scanner = TagDepthScanner::default();
-        for frag in current {
-            match frag.fragment.as_ref() {
-                Some(Fragment::Raw(raw)) => scanner.feed(&raw.value),
-                Some(Fragment::ForLoop(fl))
-                    if scanner.depth == 0 && !scanner.in_tag && fl.virtual_config.is_some() =>
-                {
-                    return true;
-                }
-                Some(Fragment::IfCond(if_frag))
-                    if scanner.depth == 0
-                        && !scanner.in_tag
-                        && visited.insert(if_frag.fragment_id.as_str()) =>
-                {
-                    if let Some(sub) = protocol.fragments.get(&if_frag.fragment_id) {
-                        pending.push(&sub.fragments);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(next) = pending.pop() else {
-            return false;
-        };
-        current = next;
-    }
+    value.strip_prefix(STRUCTURAL_SIGNAL_PREFIX)
 }
 
 pub(crate) fn write_interaction_marker(
@@ -1889,14 +1266,15 @@ pub(crate) fn write_interaction_marker(
     if matches!(
         context
             .protocol
-            .components
-            .get(tag)
-            .and_then(|component| ComponentWorkPolicy::try_from(component.work_policy).ok()),
+            .component_by_tag(tag)
+            .map(|component| component.work_policy()),
         Some(ComponentWorkPolicy::Interaction | ComponentWorkPolicy::LazyRenderInteraction)
     ) {
         context.writer.write(" data-webui-interaction")?;
     }
-    if context.render_fragments.has_root_virtual_for(tag) {
+    if context.protocol.named_root(tag).is_some_and(|slot| {
+        (context.protocol.body.slot_flags(slot.0 as usize) & SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR) != 0
+    }) {
         context.writer.write(" data-wv-list")?;
     }
     Ok(())
@@ -1947,13 +1325,6 @@ const INLINE_SCOPE_SLOTS: usize = 4;
 /// a typical app touches in one render while keeping the per-render zeroing cost
 /// negligible; larger protocols fall back to the protocol map for the overflow
 /// slots instead of eagerly materializing every list.
-/// Inline memo slots for fragment lists.
-///
-/// Deliberately small: the array is zeroed on every render, so a shallow render
-/// touching two fragments should not pay to clear slots it will never read.
-/// Deeper renders spill into a lazily allocated slice, which keeps them fully
-/// memoized without charging that cost to the common shallow case.
-const INLINE_RENDER_FRAGMENT_LISTS: usize = 8;
 /// Style-closure units deduplicated inline before falling back to hashing.
 const INLINE_STYLE_UNITS: usize = 8;
 const COMPONENT_ASSET_MANIFEST_ID: &str = "webui-component-assets";
@@ -1992,28 +1363,59 @@ impl<'a> EmittedStyleUnits<'a> {
     }
 }
 
-struct ComponentAssetStyleManifest<'a>(&'a [ComponentAssetStylePreload]);
+struct ComponentAssetStyleManifest<'a> {
+    protocol: &'a CompactProtocol,
+    preloads: &'a [CompactAssetStylePreload],
+}
+
+struct CompactStrIdSlice<'a> {
+    protocol: &'a CompactProtocol,
+    ids: &'a [StrId],
+}
+
+impl Serialize for CompactStrIdSlice<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.ids.len()))?;
+        for &id in self.ids {
+            seq.serialize_element(self.protocol.str(id))?;
+        }
+        seq.end()
+    }
+}
 
 impl Serialize for ComponentAssetStyleManifest<'_> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for entry in self.0 {
-            map.serialize_entry(&entry.root, &entry.style_hrefs)?;
+        let mut map = serializer.serialize_map(Some(self.preloads.len()))?;
+        for entry in self.preloads {
+            let s = entry.hrefs_start as usize;
+            let e = s + entry.hrefs_len as usize;
+            map.serialize_entry(
+                self.protocol.str(entry.root),
+                &CompactStrIdSlice {
+                    protocol: self.protocol,
+                    ids: &self.protocol.asset_style_hrefs[s..e],
+                },
+            )?;
         }
         map.end()
     }
 }
 
 fn serialize_component_asset_style_manifest(
-    preloads: &[ComponentAssetStylePreload],
+    protocol: &CompactProtocol,
+    preloads: &[CompactAssetStylePreload],
 ) -> std::result::Result<String, serde_json::Error> {
     if preloads.is_empty() {
         return Ok(String::new());
     }
-    let json = serde_json::to_string(&ComponentAssetStyleManifest(preloads))?;
+    let json = serde_json::to_string(&ComponentAssetStyleManifest { protocol, preloads })?;
     if json.contains("</") {
         Ok(json.replace("</", "<\\/"))
     } else {
@@ -2022,14 +1424,20 @@ fn serialize_component_asset_style_manifest(
 }
 
 /// Deduplicated Light component asset stylesheet hrefs, in first-use order.
-fn collect_component_asset_style_hrefs(preloads: &[ComponentAssetStylePreload]) -> Vec<String> {
-    let href_count = preloads.iter().map(|entry| entry.style_hrefs.len()).sum();
+fn collect_component_asset_style_hrefs(
+    protocol: &CompactProtocol,
+    preloads: &[CompactAssetStylePreload],
+) -> Vec<String> {
+    let href_count: usize = preloads.iter().map(|entry| entry.hrefs_len as usize).sum();
     let mut seen = HashSet::with_capacity(href_count);
     let mut hrefs = Vec::with_capacity(href_count);
     for entry in preloads {
-        for href in &entry.style_hrefs {
-            if seen.insert(href.as_str()) {
-                hrefs.push(href.clone());
+        let s = entry.hrefs_start as usize;
+        let e = s + entry.hrefs_len as usize;
+        for &id in &protocol.asset_style_hrefs[s..e] {
+            let href = protocol.str(id);
+            if seen.insert(href) {
+                hrefs.push(href.to_owned());
             }
         }
     }
@@ -2171,6 +1579,7 @@ fn component_attr_name(name: &str) -> String {
 ///
 /// Used while preparing the render fragment index so a protocol with thousands
 /// of attribute fragments grows one arena instead of allocating per name.
+#[cfg(any(test, feature = "compiler-ir"))]
 pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
     let stripped = name.trim_prefix(':');
     // Same conversion as `webui_protocol::attrs::attribute_to_camel`, written
@@ -2198,7 +1607,7 @@ pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
 #[cold]
 #[inline(never)]
 pub(crate) fn collect_style_only_inlined_assets<'protocol>(
-    protocol: &'protocol WebUIProtocol,
+    protocol: &'protocol CompactProtocol,
     rendered_components: &HashSet<String>,
     component_styles: &crate::route_handler::BorrowedComponentStyleDelta<'_>,
     outputs: (
@@ -2209,39 +1618,36 @@ pub(crate) fn collect_style_only_inlined_assets<'protocol>(
 ) {
     let (css_hrefs, style_specs, deferred_modules) = outputs;
     for resource in component_styles.resource_names() {
-        let Some((tag, component)) = protocol.components.get_key_value(resource) else {
+        let Some(component) = protocol.component_by_tag(resource) else {
             continue;
         };
-        let tag = tag.as_str();
-        if protocol.fragments.contains_key(tag) {
+        let tag = protocol.str(component.tag);
+        if protocol.named_root(tag).is_some() {
             continue;
         }
-        match protocol.component_data_css_strategy(component) {
-            webui_protocol::CssStrategy::Link if !component.css_href.is_empty() => {
-                let href = component.css_href.as_str();
-                if !css_hrefs.contains(&href) {
+        match protocol.component_css_strategy(component) {
+            webui_protocol::CssStrategy::Link => {
+                let href = protocol.str(component.css_href);
+                if !href.is_empty() && !css_hrefs.contains(&href) {
                     css_hrefs.push(href);
                 }
             }
-            webui_protocol::CssStrategy::Module if !component.css.is_empty() => {
-                if !style_specs.contains(&tag) {
-                    style_specs.push(tag);
-                }
-                if !rendered_components.contains(tag)
-                    && !deferred_modules.iter().any(|(n, _)| *n == tag)
-                {
-                    deferred_modules.push((tag, component.css.as_str()));
+            webui_protocol::CssStrategy::Module => {
+                let css = protocol.str(component.css);
+                if !css.is_empty() {
+                    if !style_specs.contains(&tag) {
+                        style_specs.push(tag);
+                    }
+                    if !rendered_components.contains(tag)
+                        && !deferred_modules.iter().any(|(n, _)| *n == tag)
+                    {
+                        deferred_modules.push((tag, css));
+                    }
                 }
             }
             _ => {}
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn missing_component_attr_name_error() -> HandlerError {
-    HandlerError::Invariant("prepared component attribute name is missing".to_string())
 }
 
 /// Fixed-capacity [`fmt::Write`] sink used to render JSON scalars on the stack.
@@ -3053,30 +2459,23 @@ enum ComponentStateSurface {
 /// WebUI protocols project exact surfaces, while any unknown surface restores
 /// the full state for correctness.
 pub(crate) fn collect_hydration_state<'a, 'b>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     components: impl IntoIterator<Item = &'b str>,
 ) -> StateSelection<'a> {
-    if protocol.initial_state_strategy != InitialStateStrategy::Components as i32 {
+    if protocol.initial_state_strategy != InitialStateStrategy::Components {
         return StateSelection::Full;
     }
     collect_component_state(protocol, components, ComponentStateSurface::Hydration)
 }
 
-/// Fill a reusable hydration key-ID allowlist for a streaming record.
-///
-/// Components arrive as inventory indexes, so the projection never resolves a
-/// component name, never hashes it against the compiled component map, and
-/// never sorts strings: the interned runs concatenate and the integer sort
-/// leaves the IDs in lexicographic key order. Returns `true` when correctness
-/// requires sending full state instead.
 pub(crate) fn collect_hydration_key_ids_into(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     index: &ComponentReachabilityIndex,
     components: impl IntoIterator<Item = u32>,
     ids: &mut Vec<u32>,
 ) -> bool {
     ids.clear();
-    if protocol.initial_state_strategy != InitialStateStrategy::Components as i32 {
+    if protocol.initial_state_strategy != InitialStateStrategy::Components {
         return true;
     }
     for component in components {
@@ -3092,16 +2491,14 @@ pub(crate) fn collect_hydration_key_ids_into(
 
 /// Select state for client-created components reachable during navigation.
 pub(crate) fn collect_navigation_state<'a, 'b>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     components: impl IntoIterator<Item = &'b str>,
 ) -> StateSelection<'a> {
     collect_component_state(protocol, components, ComponentStateSurface::Navigation)
 }
 
-// The checkpoint already proved and collected authored hydration keys. Add the
-// template roots used by later client renders once, when an update plan commits.
 fn extend_streaming_update_keys(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     index: &ComponentReachabilityIndex,
     components: &[u32],
     ids: &mut Vec<u32>,
@@ -3113,16 +2510,16 @@ fn extend_streaming_update_keys(
         }) else {
             return true;
         };
-        match StateProjectionMode::try_from(mode) {
-            Ok(StateProjectionMode::Keys | StateProjectionMode::None) => {
-                for key in keys {
-                    let Some(id) = index.state_key_id(key) else {
+        match mode {
+            StateProjectionMode::Keys | StateProjectionMode::None => {
+                for &key_id in keys {
+                    let Some(id) = index.state_key_id(protocol.str(key_id)) else {
                         return true;
                     };
                     ids.push(id);
                 }
             }
-            _ => return true,
+            StateProjectionMode::All => return true,
         }
     }
     if ids.len() != authored_len {
@@ -3133,7 +2530,7 @@ fn extend_streaming_update_keys(
 }
 
 fn collect_component_state<'a, 'b>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     components: impl IntoIterator<Item = &'b str>,
     surface: ComponentStateSurface,
 ) -> StateSelection<'a> {
@@ -3145,10 +2542,8 @@ fn collect_component_state<'a, 'b>(
     }
 }
 
-/// Fill a reusable state-key allowlist. Returns `true` when correctness
-/// requires sending full state instead of the collected keys.
 fn collect_component_state_into<'a, 'b>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     components: impl IntoIterator<Item = &'b str>,
     surface: ComponentStateSurface,
     keys: &mut Vec<&'a str>,
@@ -3159,15 +2554,13 @@ fn collect_component_state_into<'a, 'b>(
         else {
             return true;
         };
-        if mode == StateProjectionMode::All as i32 {
+        if mode == StateProjectionMode::All {
             return true;
         }
-        if mode == StateProjectionMode::Keys as i32
-            || (mode == StateProjectionMode::None as i32 && !component_keys.is_empty())
+        if mode == StateProjectionMode::Keys
+            || (mode == StateProjectionMode::None && !component_keys.is_empty())
         {
-            keys.extend(component_keys.iter().map(String::as_str));
-        } else if mode != StateProjectionMode::None as i32 {
-            return true;
+            keys.extend(component_keys.iter().map(|&id| protocol.str(id)));
         }
     }
     crate::small_sort::sort(keys);
@@ -3176,32 +2569,38 @@ fn collect_component_state_into<'a, 'b>(
 }
 
 fn component_state_projection<'a>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     name: &str,
     surface: ComponentStateSurface,
-) -> Option<(i32, &'a [String])> {
-    let owner = if let Some(fragment) = protocol.client_fragments.get(name) {
+) -> Option<(StateProjectionMode, &'a [StrId])> {
+    let owner = if let Some(fragment) = protocol.client_fragment(name) {
         if !matches!(surface, ComponentStateSurface::Hydration) {
-            return Some((fragment.state_mode?, &fragment.state_keys));
+            return Some((
+                fragment.state_mode?,
+                protocol.client_fragment_state_keys(fragment),
+            ));
         }
-        fragment.owner.as_str()
+        protocol.str(fragment.owner)
     } else {
         name
     };
-    let component = protocol.components.get(owner)?;
+    let component = protocol.component_by_tag(owner)?;
     if matches!(surface, ComponentStateSurface::Hydration) {
-        return Some((component.hydration_mode, &component.hydration_keys));
+        return Some((
+            component.hydration_mode(),
+            protocol.component_hydration_keys(component),
+        ));
     }
-    let mode = match component.navigation_mode {
+    let nav_keys = protocol.component_navigation_keys(component);
+    let mode = match component.navigation_mode_opt() {
         Some(mode) => mode,
-        None if !component.navigation_keys.is_empty() => StateProjectionMode::Keys as i32,
-        // Older streaming protocols only have an authored-state surface.
+        None if !nav_keys.is_empty() => StateProjectionMode::Keys,
         None if matches!(surface, ComponentStateSurface::StreamingUpdate) => {
-            return Some((StateProjectionMode::None as i32, &[]));
+            return Some((StateProjectionMode::None, &[]));
         }
         None => return None,
     };
-    Some((mode, &component.navigation_keys))
+    Some((mode, nav_keys))
 }
 
 pub(crate) fn write_webui_bootstrap<ComponentStyles: Serialize + ?Sized>(
@@ -3420,7 +2819,11 @@ fn emit_mpa_head_tags(
             context.nonce,
         );
     }
-    let collected = mpa::collect_mpa_route_patterns(context.protocol, context.entry_id);
+    let collected = context
+        .protocol
+        .named_root(context.entry_id)
+        .map(|slot| mpa::collect_mpa_route_patterns_compact(context.protocol, slot))
+        .unwrap_or_default();
     mpa::write_mpa_head_tags_with_excludes(
         context.writer,
         &collected.allow,
@@ -3721,53 +3124,35 @@ impl WebUIHandler {
         self.render(&protocol, state, options, writer)
     }
 
-    /// Process a fragment by its prepared render slot, falling back to an ID
-    /// lookup when the caller has no prepared slot (handler-generated hosts).
-    ///
-    /// The `context` parameter contains scope-local variables that are accessible during rendering,
-    /// such as loop iteration variables. This is separate from the global `state`.
-    pub(crate) fn process_fragment_target<'data>(
+    /// Process a fragment by its dense [`FragId`] slot.
+    pub(crate) fn process_fragment_slot<'data>(
         &self,
-        target: Option<usize>,
-        fragment_id: &str,
+        slot: FragId,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
-        let Some(index) = target.or_else(|| context.render_fragments.index(fragment_id)) else {
-            return Err(HandlerError::MissingFragment(fragment_id.to_string()));
-        };
-        let Some(fragment_list) = context.render_fragments.list(index) else {
-            return Err(HandlerError::MissingFragment(fragment_id.to_string()));
-        };
-        self.process_fragment(fragment_list, context)
+        if slot.is_none()
+            || (slot.0 as usize) >= context.protocol.body.slot_count()
+            || (context.protocol.body.slot_flags(slot.0 as usize) & SLOT_FLAG_MISSING) != 0
+        {
+            let name = context.protocol.slot_name(slot).unwrap_or("");
+            return Err(HandlerError::MissingFragment(name.to_owned()));
+        }
+        self.process_fragment_slot_from(slot, 0, context)
     }
 
-    /// Process a vector of fragments.
-    ///
-    /// The `context` maintains scope-specific variables that can be accessed by fragments
-    /// during rendering, while `state` contains the global application state.
-    fn process_fragment<'data>(
+    fn process_fragment_slot_from<'data>(
         &self,
-        fragment_list: RenderFragmentList<'data>,
-        context: &mut WebUIProcessContext<'data, '_, '_>,
-    ) -> Result<()> {
-        self.process_fragment_from(fragment_list, 0, context)
-    }
-
-    fn process_fragment_from<'data>(
-        &self,
-        fragment_list: RenderFragmentList<'data>,
+        slot: FragId,
         start: usize,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
-        let fragments = fragment_list.fragments;
-        // Pre-scan: find the best matching route among sibling routes by specificity.
-        // This ensures `/contacts/add` (2 literals) beats `/contacts/:id` (1 literal).
-        // Resolves relative paths (`./`) using the current route_base.
-        // Lists prepared without any route fragment cannot produce a match, so
-        // the scan is skipped entirely for them.
-        let best_route = if fragment_list.has_routes {
+        let slot_idx = slot.0 as usize;
+        let ops = context.protocol.body.slot_ops(slot_idx);
+        let has_routes = (context.protocol.body.slot_flags(slot_idx) & SLOT_FLAG_HAS_ROUTES) != 0;
+        let best_route = if has_routes {
             route_renderer::find_best_route_match(
-                fragments,
+                context.protocol,
+                ops,
                 context.request_path,
                 &context.route_base,
                 context.route_index,
@@ -3775,121 +3160,113 @@ impl WebUIHandler {
         } else {
             None
         };
-        self.process_fragment_range(fragment_list, start..fragments.len(), &best_route, context)
+        self.process_fragment_range(ops, start..ops.len(), &best_route, context)
     }
 
     fn process_fragment_range<'data>(
         &self,
-        fragment_list: RenderFragmentList<'data>,
+        ops: &'data [CompactOp],
         range: std::ops::Range<usize>,
         best_route: &Option<(usize, route_matcher::RouteMatch)>,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
-        let fragments = fragment_list.fragments;
-        let Some(selected) = fragments.get(range.clone()) else {
-            return Err(invalid_fragment_range_error(&range, fragments.len()));
+        let Some(selected) = ops.get(range.clone()) else {
+            return Err(invalid_fragment_range_error(&range, ops.len()));
         };
         let is_streaming = context.streaming.is_some();
         let check_streaming_openings = context
             .streaming
             .as_ref()
             .is_some_and(|streaming| streaming.check_root_openings);
-        for (offset, item) in selected.iter().enumerate() {
+        for (offset, &item) in selected.iter().enumerate() {
             let index = range.start + offset;
             if is_streaming {
                 validate_pending_streaming_root(item, context)?;
                 if check_streaming_openings {
-                    validate_streaming_root_opening(&fragments[..index], item)?;
+                    validate_streaming_root_opening(context.protocol, &ops[..index], item)?;
                 }
             }
-            // The prepared target is only read by fragments that descend, so it
-            // is resolved per-arm. Hoisting it here would charge every raw text
-            // fragment for a lookup it never uses.
-            match item.fragment.as_ref() {
-                Some(Fragment::Raw(raw)) => {
-                    context.writer.write(&raw.value)?;
+            match item {
+                CompactOp::Raw(id) => {
+                    context.writer.write(context.protocol.str(id))?;
                 }
-                Some(Fragment::Component(component)) => {
+                CompactOp::Component {
+                    target,
+                    comp,
+                    streaming_style_source,
+                } => {
                     self.process_component(
-                        &component.fragment_id,
-                        fragment_list.component_target(index),
+                        target,
+                        comp,
                         ComponentHostOrigin::ParserProduced {
-                            style_source: component.streaming_style_source,
+                            style_source: streaming_style_source,
                         },
                         context,
                     )?;
                 }
-                Some(Fragment::ForLoop(for_loop)) => {
-                    self.process_for_loop(for_loop, fragment_list.target(index), context)?;
+                CompactOp::ForLoop(for_idx) => {
+                    let for_loop = context.protocol.body.for_loops[for_idx as usize];
+                    self.process_for_loop(for_loop, context)?;
                 }
-                Some(Fragment::Signal(signal)) => {
-                    self.process_signal(signal, context)?;
+                CompactOp::Signal { value, flags } => {
+                    self.process_signal(value, flags, context)?;
                 }
-                Some(Fragment::IfCond(if_cond)) => {
-                    self.process_if(if_cond, fragment_list.target(index), context)?;
+                CompactOp::IfCond { cond, target, lazy } => {
+                    self.process_if(cond, target, lazy, context)?;
                 }
-                Some(Fragment::Attribute(attr)) => {
-                    self.process_attribute(
-                        attr,
-                        fragment_list.target(index),
-                        fragment_list.component_attr_name(index),
-                        context,
-                    )?;
+                CompactOp::Attribute { .. } | CompactOp::AttributeExt(_) => {
+                    self.process_attribute_op(item, context)?;
                 }
-                Some(Fragment::Plugin(plugin_frag)) => {
+                CompactOp::Plugin { start, len } => {
                     if (context.plugin_hooks & PLUGIN_HOOK_ELEMENT_DATA) != 0 {
                         if let Some(p) = &mut context.plugin {
-                            p.on_element_data(&plugin_frag.data, context.writer)?;
+                            let s = start as usize;
+                            let data = &context.protocol.body.plugin_blob[s..s + len as usize];
+                            p.on_element_data(data, context.writer)?;
                         }
                     }
                 }
-                Some(Fragment::Route(route_frag)) => {
+                CompactOp::Route(route_idx) => {
+                    let route_frag = &context.protocol.routes[route_idx as usize];
                     let matched = best_route
                         .as_ref()
                         .filter(|(best_idx, _)| *best_idx == index)
                         .map(|(_, rm)| rm);
                     self.process_route(route_frag, matched, context)?;
                 }
-                Some(Fragment::Outlet(outlet)) => {
-                    self.process_outlet(outlet, context)?;
+                CompactOp::Outlet {
+                    streaming_style_source,
+                } => {
+                    self.process_outlet(streaming_style_source, context)?;
                 }
-                Some(Fragment::Boundary(_) | Fragment::BoundaryEnd(_)) => {}
-                None => {}
+                CompactOp::Boundary { .. } | CompactOp::BoundaryEnd(_) => {}
             }
         }
         ensure_no_pending_streaming_root(context, "the end of the containing fragment")
     }
 
     /// Process an `<outlet />` directive.
-    ///
-    /// Matches children from the currently active route's `children` field
-    /// against the request path, renders the matched child `<webui-route>`
-    /// elements directly at this position (no wrapper element).
     fn process_outlet<'protocol>(
         &self,
-        outlet: &webui_protocol::WebUiFragmentOutlet,
+        outlet_style_source: bool,
         context: &mut WebUIProcessContext<'protocol, '_, '_>,
     ) -> Result<()> {
-        // Moved out so the matched child can render with the context pointing
-        // at its grandchildren. The level is deliberately not put back, which
-        // preserves the previous behavior exactly: a second `<outlet />` at
-        // this level renders nothing. That is a latent bug tracked by #515, not
-        // a property this function needs; fixing it belongs in its own change.
-        let mut children = std::mem::take(&mut context.route_children);
+        let children = std::mem::take(&mut context.route_children);
         if children.is_empty() {
             return Ok(());
         }
 
-        // Find the best matching child route
+        let protocol = context.protocol;
         let request_segments = route_matcher::split_request_path(context.request_path);
         let mut best: Option<(usize, route_matcher::RouteMatch)> = None;
-        for (idx, child) in children.iter().enumerate() {
+        for (idx, &route_idx) in children.iter().enumerate() {
+            let child = &protocol.routes[route_idx as usize];
             if let Some(m) = route_matcher::match_route_indexed_with_segments(
                 context.route_index,
-                &child.path,
+                protocol.str(child.path),
                 &context.route_base,
                 &request_segments,
-                child.exact,
+                child.exact(),
             ) {
                 let is_better = best
                     .as_ref()
@@ -3902,12 +3279,10 @@ impl WebUIHandler {
 
         let after_match = best.as_ref().map_or(0, |(idx, _)| idx + 1);
         if let Some((idx, ref rm)) = best {
-            route_renderer::write_hidden_routes(context.writer, &children[..idx])?;
-            let descended = descend_into(&mut children, idx);
-            let Some(matched_child) = children.get(idx) else {
-                return Ok(());
-            };
-            let comp = &matched_child.fragment_id;
+            route_renderer::write_hidden_routes(context.writer, protocol, &children[..idx])?;
+            let matched_child = &protocol.routes[children[idx] as usize];
+            let comp = protocol.str(matched_child.target_name);
+            let descended = Cow::Borrowed(protocol.route_child_indices(matched_child));
 
             if !comp.is_empty() {
                 let saved_route_base = (rm.consumed_segments > 0).then(|| {
@@ -3919,19 +3294,21 @@ impl WebUIHandler {
                 });
                 context.route_children = descended;
 
-                // Emit matched <webui-route>
                 context.writer.write("<webui-route")?;
                 context.writer.write(" path=\"")?;
-                context.writer.write(&matched_child.path)?;
+                context.writer.write(protocol.str(matched_child.path))?;
                 context.writer.write("\"")?;
                 context.writer.write(" component=\"")?;
                 context.writer.write(comp)?;
                 context.writer.write("\"")?;
-                if matched_child.exact {
+                if matched_child.exact() {
                     context.writer.write(" exact")?;
                 }
-                route_renderer::write_route_navigation_attrs(context.writer, matched_child)?;
-                // Emit data-ri for O(1) client-side element binding
+                route_renderer::write_route_navigation_attrs(
+                    context.writer,
+                    protocol,
+                    matched_child,
+                )?;
                 let ri = context.route_chain_index;
                 context.route_chain_index += 1;
                 context.writer.write(" data-ri=\"")?;
@@ -3939,19 +3316,15 @@ impl WebUIHandler {
                 context.writer.write("\" active>")?;
 
                 let allow_buffered_style_source =
-                    outlet.streaming_style_source && matched_child.streaming_style_source;
+                    outlet_style_source && matched_child.streaming_style_source();
                 let saved_buffered_style_scope = context.buffered_style_source_scope;
                 context.buffered_style_source_scope &= allow_buffered_style_source;
 
-                if !Self::component_owns_css_tree(comp, context.protocol) {
+                if !Self::component_owns_css_tree(comp, protocol) {
                     self.emit_component_style_closure(comp, StyleClosureInstall::Routed, context)?;
                 }
-                if !matched_child.content_fragment_id.is_empty() {
-                    self.process_fragment_target(
-                        None,
-                        &matched_child.content_fragment_id,
-                        context,
-                    )?;
+                if !matched_child.content_frag.is_none() {
+                    self.process_fragment_slot(matched_child.content_frag, context)?;
                 }
 
                 context.writer.write("<")?;
@@ -3968,9 +3341,10 @@ impl WebUIHandler {
                 prepare_generated_streaming_root(comp, context)?;
                 context.writer.write(">")?;
 
+                let comp_id = protocol.component_id(comp).unwrap_or(CompId::NONE);
                 self.process_component(
-                    comp,
-                    ComponentRenderTarget::UNRESOLVED,
+                    matched_child.target_frag,
+                    comp_id,
                     ComponentHostOrigin::HandlerGenerated {
                         buffered_style_source: allow_buffered_style_source,
                     },
@@ -3987,14 +3361,11 @@ impl WebUIHandler {
                 if let Some(saved) = saved_route_base {
                     context.route_base = saved;
                 }
-                // Restores the empty level the matched child was rendered
-                // against, rather than the level this outlet matched. See the
-                // note at the top of this function and #515.
                 context.route_children = Cow::Borrowed(&[]);
             }
         }
 
-        route_renderer::write_hidden_routes(context.writer, &children[after_match..])
+        route_renderer::write_hidden_routes(context.writer, protocol, &children[after_match..])
     }
 
     /// Emit a `<script type="importmap">` tag that registers a component's
@@ -4048,24 +3419,18 @@ impl WebUIHandler {
                                 "active Shadow style root lost its protocol index".to_string(),
                             )
                         })?;
-                    Some(
-                        context
-                            .protocol
-                            .style_closures
-                            .get(root_name)
-                            .ok_or_else(|| {
-                                HandlerError::Invariant(format!(
+                    Some(context.protocol.style_closure(root_name).ok_or_else(|| {
+                        HandlerError::Invariant(format!(
                             "component style closure metadata is missing Shadow root `{root_name}`"
                         ))
-                            })?,
-                    )
+                    })?)
                 }
                 None => None,
             }
         } else {
             None
         };
-        let closure = context.protocol.style_closures.get(root).ok_or_else(|| {
+        let closure = context.protocol.style_closure(root).ok_or_else(|| {
             HandlerError::Invariant(format!(
                 "component style closure metadata is missing root `{root}`"
             ))
@@ -4073,11 +3438,7 @@ impl WebUIHandler {
         let is_document_tree = context.shadow_style_roots.is_empty();
         let asset_base = context.state_inject.effective_asset_base(context.protocol);
 
-        // A bundled build delivers merged chunks; otherwise every component
-        // delivers its own stylesheet. Both walk the closure in the same order,
-        // so the emitted cascade is identical either way. Bundling is a
-        // build-wide decision, so the two never mix within one protocol.
-        let unit_count = WebUIProtocol::style_closure_unit_count(closure);
+        let unit_count = CompactProtocol::style_closure_unit_count(closure);
         let mut emitted_resources = EmittedStyleUnits::new();
 
         for position in 0..unit_count {
@@ -4107,13 +3468,22 @@ impl WebUIHandler {
             if let Some(static_closure) = shadow_static_closure {
                 let resource_index = match chunk {
                     Some(index) => {
-                        if static_closure.style_chunks.contains(&index) {
+                        if context
+                            .protocol
+                            .style_closure_chunks(static_closure)
+                            .contains(&index)
+                        {
                             continue;
                         }
                         index
                     }
                     None => {
-                        if static_closure.component_tags.iter().any(|tag| tag == name) {
+                        if context
+                            .protocol
+                            .style_closure_tags(static_closure)
+                            .iter()
+                            .any(|&tag| context.protocol.str(tag) == name)
+                        {
                             continue;
                         }
                         context
@@ -4287,11 +3657,11 @@ impl WebUIHandler {
         preloaded: &mut Vec<u32>,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        let Some(closure) = context.protocol.style_closures.get(root) else {
+        let Some(closure) = context.protocol.style_closure(root) else {
             return Ok(());
         };
         // A chunk shared by several tree-local roots needs one preload.
-        let unit_count = WebUIProtocol::style_closure_unit_count(closure);
+        let unit_count = CompactProtocol::style_closure_unit_count(closure);
         let asset_base = context.state_inject.effective_asset_base(context.protocol);
         for position in 0..unit_count {
             let Some(unit) =
@@ -4355,7 +3725,7 @@ impl WebUIHandler {
     }
 
     fn request_reachable_components(context: &WebUIProcessContext) -> Result<Vec<String>> {
-        let Some(index) = context.render_fragments.protocol.lazy_index() else {
+        let Some(index) = context.prepared_protocol.lazy_index() else {
             return Ok(
                 route_handler::collect_reachable_component_order_for_request(
                     context.protocol,
@@ -4367,7 +3737,6 @@ impl WebUIHandler {
         };
         let active = lazy::select(lazy::SelectionInput {
             protocol: context.protocol,
-            render: &context.render_fragments,
             index,
             state: context.state,
             entry: context.entry_id,
@@ -4480,13 +3849,12 @@ impl WebUIHandler {
         if !metadata_already_streamed && !context.rendered_components.contains(fragment_id) {
             if let Some(css) = context
                 .protocol
-                .components
-                .get(fragment_id)
+                .component_by_tag(fragment_id)
                 .filter(|c| {
-                    context.protocol.component_data_css_strategy(c)
+                    context.protocol.component_css_strategy(c)
                         == webui_protocol::CssStrategy::Module
                 })
-                .map(|c| c.css.as_str())
+                .map(|c| context.protocol.str(c.css))
                 .filter(|s| !s.is_empty())
             {
                 self.emit_css_module_importmap(fragment_id, css, context)?;
@@ -4498,26 +3866,28 @@ impl WebUIHandler {
     /// Process a route fragment — renders `<webui-route>` with matched/hidden state.
     fn process_route<'protocol>(
         &self,
-        route_frag: &'protocol webui_protocol::WebUiFragmentRoute,
+        route_frag: &'protocol CompactRoute,
         matched: Option<&route_matcher::RouteMatch>,
         context: &mut WebUIProcessContext<'protocol, '_, '_>,
     ) -> Result<()> {
+        let protocol = context.protocol;
+        let path = protocol.str(route_frag.path);
+        let target_name = protocol.str(route_frag.target_name);
         context.writer.write("<webui-route")?;
         context.writer.write(" path=\"")?;
-        context.writer.write(&route_frag.path)?;
+        context.writer.write(path)?;
         context.writer.write("\"")?;
-        if !route_frag.fragment_id.is_empty() {
+        if !target_name.is_empty() {
             context.writer.write(" component=\"")?;
-            context.writer.write(&route_frag.fragment_id)?;
+            context.writer.write(target_name)?;
             context.writer.write("\"")?;
         }
-        if route_frag.exact {
+        if route_frag.exact() {
             context.writer.write(" exact")?;
         }
-        route_renderer::write_route_navigation_attrs(context.writer, route_frag)?;
+        route_renderer::write_route_navigation_attrs(context.writer, protocol, route_frag)?;
 
         if let Some(rm) = matched {
-            // Emit data-ri for O(1) client-side element binding
             let ri = context.route_chain_index;
             context.route_chain_index += 1;
             context.writer.write(" data-ri=\"")?;
@@ -4533,26 +3903,26 @@ impl WebUIHandler {
             );
             let saved_route_children = std::mem::replace(
                 &mut context.route_children,
-                Cow::Borrowed(&route_frag.children),
+                Cow::Borrowed(protocol.route_child_indices(route_frag)),
             );
 
             let saved_buffered_style_scope = context.buffered_style_source_scope;
-            context.buffered_style_source_scope &= route_frag.streaming_style_source;
+            context.buffered_style_source_scope &= route_frag.streaming_style_source();
 
-            if !route_frag.content_fragment_id.is_empty() {
-                self.process_fragment_target(None, &route_frag.content_fragment_id, context)?;
+            if !route_frag.content_frag.is_none() {
+                self.process_fragment_slot(route_frag.content_frag, context)?;
             }
 
-            if !route_frag.fragment_id.is_empty() {
-                if !Self::component_owns_css_tree(&route_frag.fragment_id, context.protocol) {
+            if !target_name.is_empty() {
+                if !Self::component_owns_css_tree(target_name, protocol) {
                     self.emit_component_style_closure(
-                        &route_frag.fragment_id,
+                        target_name,
                         StyleClosureInstall::Routed,
                         context,
                     )?;
                 }
                 context.writer.write("<")?;
-                context.writer.write(&route_frag.fragment_id)?;
+                context.writer.write(target_name)?;
                 if let Some(p) = &context.plugin {
                     plugin::dispatch_route_component_state(
                         p.as_ref(),
@@ -4561,21 +3931,22 @@ impl WebUIHandler {
                         context.writer,
                     )?;
                 }
-                write_interaction_marker(&route_frag.fragment_id, context)?;
-                prepare_generated_streaming_root(&route_frag.fragment_id, context)?;
+                write_interaction_marker(target_name, context)?;
+                prepare_generated_streaming_root(target_name, context)?;
                 context.writer.write(">")?;
 
+                let comp_id = protocol.component_id(target_name).unwrap_or(CompId::NONE);
                 self.process_component(
-                    &route_frag.fragment_id,
-                    ComponentRenderTarget::UNRESOLVED,
+                    route_frag.target_frag,
+                    comp_id,
                     ComponentHostOrigin::HandlerGenerated {
-                        buffered_style_source: route_frag.streaming_style_source,
+                        buffered_style_source: route_frag.streaming_style_source(),
                     },
                     context,
                 )?;
 
                 context.writer.write("</")?;
-                context.writer.write(&route_frag.fragment_id)?;
+                context.writer.write(target_name)?;
                 context.writer.write(">")?;
             }
             context.buffered_style_source_scope = saved_buffered_style_scope;
@@ -4590,21 +3961,24 @@ impl WebUIHandler {
     }
 
     /// Process a component fragment.
-    fn process_component(
+    pub(crate) fn process_component(
         &self,
-        fragment_id: &str,
-        target: ComponentRenderTarget,
+        target: FragId,
+        comp: CompId,
         origin: ComponentHostOrigin,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
+        let fragment_id = if !comp.is_none() {
+            context
+                .protocol
+                .str(context.protocol.components[comp.0 as usize].tag)
+        } else {
+            context.protocol.slot_name(target).unwrap_or("")
+        };
         if context.streaming.is_some() {
             consume_streaming_component_root(fragment_id, origin, context)?;
-            // Capture only after root parity succeeds, so malformed protocols
-            // cannot contribute unmarked hosts to a checkpoint.
             record_checkpoint_tag(context, fragment_id);
 
-            // This renderer never starts a boundary. Only an opaque host
-            // inside an active Style boundary can change source eligibility.
             if !origin.allows_inline_style_sources()
                 && route_handler::css_strategy_mask_has(
                     context.css_strategy_mask,
@@ -4615,7 +3989,7 @@ impl WebUIHandler {
                     .as_deref_mut()
                     .is_some_and(|streaming| streaming.suppress_active_inline_style_sources())
             {
-                let result = self.render_component_body(fragment_id, target, context);
+                let result = self.render_component_body(fragment_id, target, comp, context);
                 if let Some(streaming) = context.streaming.as_deref_mut() {
                     streaming.restore_style_source_scope(true);
                 }
@@ -4629,24 +4003,24 @@ impl WebUIHandler {
             && context.buffered_style_source_scope
         {
             context.buffered_style_source_scope = false;
-            let result = self.render_component_body(fragment_id, target, context);
+            let result = self.render_component_body(fragment_id, target, comp, context);
             context.buffered_style_source_scope = true;
             return result;
         }
-        self.render_component_body(fragment_id, target, context)
+        self.render_component_body(fragment_id, target, comp, context)
     }
 
     fn render_component_body(
         &self,
         fragment_id: &str,
-        target: ComponentRenderTarget,
+        target: FragId,
+        comp: CompId,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        // Emit the component's CSS module importmap into its light DOM and track
-        // the component as rendered on first encounter only. Repeated instances
-        // of the first 128 indexed components short-circuit in one bit test,
-        // avoiding a SipHash `HashSet<String>` probe per component render.
-        let fast_already_rendered = target.component_bit_index().is_some_and(|bit_idx| {
+        let comp_bit_idx = (!comp.is_none())
+            .then_some(comp.0 as usize)
+            .filter(|&idx| idx < INLINE_RENDERED_COMPONENT_BITS);
+        let fast_already_rendered = comp_bit_idx.is_some_and(|bit_idx| {
             let word = bit_idx / 64;
             let bit = 1u64 << (bit_idx % 64);
             let seen = (context.rendered_component_bits[word] & bit) != 0;
@@ -4658,9 +4032,15 @@ impl WebUIHandler {
             context.rendered_components.insert(fragment_id.to_string());
         }
 
+        let shadow_style_slot = if !context.prepared_shadow_styles.is_empty() && !comp.is_none() {
+            prepared_shadow_style_slot(context.prepared_shadow_styles, comp.0)
+                .unwrap_or(NO_PREPARED_SHADOW_STYLE)
+        } else {
+            NO_PREPARED_SHADOW_STYLE
+        };
         let owns_css_tree = if let Some(style) = context
             .prepared_shadow_styles
-            .get(usize::from(target.shadow_style_slot))
+            .get(usize::from(shadow_style_slot))
         {
             if let Some(body) = style.static_link_body() {
                 if context.state_inject.asset_base.is_none()
@@ -4674,11 +4054,13 @@ impl WebUIHandler {
             }
             context.shadow_style_roots.push(ShadowStyleRoot::new(
                 style.component_index,
-                target.shadow_style_slot,
+                shadow_style_slot,
             ));
             true
-        } else if target.css_tree_known() {
-            if target.owns_css_tree() {
+        } else if !comp.is_none() {
+            if !context.protocol.style_closures.is_empty()
+                && context.protocol.components[comp.0 as usize].uses_shadow_dom()
+            {
                 Self::push_shadow_style_root(fragment_id, context)?;
                 true
             } else {
@@ -4691,12 +4073,8 @@ impl WebUIHandler {
             false
         };
 
-        // Save parent scope. `mem::take` leaves an alloc-free empty map behind.
         let saved_local_vars = std::mem::take(&mut context.local_vars);
         let saved_local_borrowed_vars = std::mem::take(&mut context.local_borrowed_vars);
-        // The component's accumulated attrs become its local vars; the next
-        // sibling accumulates into a recycled (capacity-preserving) map from the
-        // request-local pool instead of a freshly allocated `HashMap`.
         let saved_component_attrs = std::mem::replace(
             &mut context.component_attrs,
             take_scope_map(&mut context.scope_pool),
@@ -4725,10 +4103,10 @@ impl WebUIHandler {
             {
                 res
             } else {
-                self.process_fragment_target(target.fragment(), fragment_id, context)
+                self.process_fragment_slot(target, context)
             }
         } else {
-            self.process_fragment_target(target.fragment(), fragment_id, context)
+            self.process_fragment_slot(target, context)
         };
         context.visible_loop_scope = saved_loop_scope;
 
@@ -4743,15 +4121,11 @@ impl WebUIHandler {
             }
         }
 
-        // Restore parent scope, recycling this component's local map (its
-        // accumulated attrs) back into the pool so a sibling reuses its capacity.
         let used_locals = std::mem::replace(&mut context.local_vars, saved_local_vars);
         recycle_scope_map(&mut context.scope_pool, used_locals);
         let used_borrowed_locals =
             std::mem::replace(&mut context.local_borrowed_vars, saved_local_borrowed_vars);
         recycle_borrowed_scope(&mut context.borrowed_scope_pool, used_borrowed_locals);
-        // The attr accumulator (pulled from the pool above) is cleared for the
-        // next sibling while retaining its bucket capacity.
         context.component_attrs.clear();
         context.component_borrowed_attrs.clear();
 
@@ -4883,12 +4257,8 @@ impl WebUIHandler {
     }
 
     #[inline]
-    pub(crate) fn component_owns_css_tree(component: &str, protocol: &WebUIProtocol) -> bool {
-        !protocol.style_closures.is_empty()
-            && protocol
-                .components
-                .get(component)
-                .is_some_and(|data| data.uses_shadow_dom)
+    pub(crate) fn component_owns_css_tree(component: &str, protocol: &CompactProtocol) -> bool {
+        !protocol.style_closures.is_empty() && protocol.component_uses_shadow_dom(component)
     }
 
     pub(crate) fn push_shadow_style_root(
@@ -4905,7 +4275,7 @@ impl WebUIHandler {
             .unwrap_or(NO_PREPARED_SHADOW_STYLE);
         // A prepared tag already proves that this root has a valid closure.
         if prepared_style_slot == NO_PREPARED_SHADOW_STYLE
-            && !context.protocol.style_closures.contains_key(component)
+            && context.protocol.style_closure(component).is_none()
         {
             return Err(HandlerError::Invariant(format!(
                 "component style closure metadata is missing Shadow root `{component}`"
@@ -4933,7 +4303,7 @@ impl WebUIHandler {
                 "Shadow component `{component}` lost its active style root"
             ))
         })?;
-        if context.render_fragments.has_virtual_repeats() {
+        if !context.protocol.body.virtual_configs.is_empty() {
             context
                 .virtual_ssr
                 .trim_shadow_stack(context.shadow_style_roots.len());
@@ -4960,17 +4330,23 @@ impl WebUIHandler {
         .map(StateRef::to_value)
     }
 
-    /// Evaluate a condition expression against the current context.
-    ///
-    /// Uses a resolver closure that checks local variables first, then falls
-    /// back to global state — avoiding a full clone of the state tree.
-    /// Missing identifier operands are falsy before logical operators are applied.
-    /// Missing predicate values make the complete condition false.
-    fn evaluate_condition(
+    /// Evaluate a compiled condition bytecode entry against the current context.
+    pub(crate) fn evaluate_condition(
         &self,
-        condition: &webui_protocol::ConditionExpr,
+        cond: CondId,
         context: &WebUIProcessContext,
     ) -> Result<bool> {
+        if cond.is_none() {
+            return Err(HandlerError::Rendering(
+                "If fragment missing condition".to_string(),
+            ));
+        }
+        let Some(bytecode) = context.protocol.body.cond_slice(cond) else {
+            return Err(HandlerError::Rendering(
+                "If fragment missing condition".to_string(),
+            ));
+        };
+        let strings = &context.protocol.body.strings;
         let loop_vars = &context.loop_vars;
         let visible_loop_scope = context.visible_loop_scope;
         let local_values = LocalValueSources {
@@ -4978,7 +4354,7 @@ impl WebUIHandler {
             borrowed: &context.local_borrowed_vars,
         };
         let state = context.state;
-        match evaluate_with_state_resolver(condition, |path| {
+        match evaluate_bytecode_with_state_resolver(bytecode, strings, |path| {
             resolve_value_from_sources(path, loop_vars, visible_loop_scope, local_values, state)
         }) {
             Ok(result) => Ok(result),
@@ -4988,28 +4364,24 @@ impl WebUIHandler {
     }
 
     /// Process a for loop fragment.
-    ///
-    /// Creates a new context for each iteration that includes the current loop item.
-    /// This allows nested templates to access both the loop variable and any parent context.
-    /// Example: `for item in items` makes "item" available in the loop body.
-    fn process_for_loop<'protocol, 'state>(
+    pub(crate) fn process_for_loop<'protocol, 'state>(
         &self,
-        for_loop: &'protocol webui_protocol::WebUIFragmentFor,
-        target: Option<usize>,
+        for_loop: CompactForLoop,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        if let Some(vcfg) = for_loop.virtual_config.as_deref() {
+        if for_loop.virtual_config != u32::MAX {
+            let vcfg = &context.protocol.body.virtual_configs[for_loop.virtual_config as usize];
             return self.process_virtual_for_loop(
                 virtual_ssr::VirtualForSpec {
                     for_loop,
                     config: vcfg,
-                    target,
                 },
                 context,
             );
         }
+        let collection_name = context.protocol.str(for_loop.collection);
         if let Some(items) = resolve_borrowed_collection(
-            &for_loop.collection,
+            collection_name,
             &context.loop_vars,
             context.visible_loop_scope,
             LocalValueSources {
@@ -5018,23 +4390,23 @@ impl WebUIHandler {
             },
             context.state,
         ) {
-            return self.process_borrowed_for_loop(for_loop, target, items, context);
+            return self.process_borrowed_for_loop(for_loop, items, context);
         }
-        self.process_owned_for_loop(for_loop, target, context)
+        self.process_owned_for_loop(for_loop, context)
     }
 
     fn process_borrowed_for_loop<'protocol, 'state>(
         &self,
-        for_loop: &'protocol webui_protocol::WebUIFragmentFor,
-        target: Option<usize>,
+        for_loop: CompactForLoop,
         items: StateArrayRef<'state>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
+        let frag_id = context.protocol.slot_name(for_loop.target).unwrap_or("");
         if let Some(plugin) = &mut context.plugin {
-            plugin.on_for_start(&for_loop.fragment_id, context.writer)?;
+            plugin.on_for_start(frag_id, context.writer)?;
         }
 
-        let item_name = for_loop.item.as_str();
+        let item_name = context.protocol.str(for_loop.item);
         let saved_value = context.local_vars.remove(item_name);
         let saved_borrowed_value = context.local_borrowed_vars.remove(item_name);
         let saved_scope = context.visible_loop_scope;
@@ -5042,7 +4414,6 @@ impl WebUIHandler {
             for (index, item) in slice.iter().enumerate() {
                 self.run_borrowed_loop_iteration(
                     for_loop,
-                    target,
                     (
                         index,
                         item_name,
@@ -5056,7 +4427,6 @@ impl WebUIHandler {
             for (index, item) in items.iter().enumerate() {
                 self.run_borrowed_loop_iteration(
                     for_loop,
-                    target,
                     (index, item_name, item, saved_scope),
                     context,
                 )?;
@@ -5070,7 +4440,7 @@ impl WebUIHandler {
         }
 
         if let Some(plugin) = &mut context.plugin {
-            plugin.on_for_end(&for_loop.fragment_id, context.writer)?;
+            plugin.on_for_end(frag_id, context.writer)?;
         }
         Ok(())
     }
@@ -5078,8 +4448,7 @@ impl WebUIHandler {
     #[inline]
     fn run_borrowed_loop_iteration<'protocol, 'state>(
         &self,
-        for_loop: &'protocol webui_protocol::WebUIFragmentFor,
-        target: Option<usize>,
+        for_loop: CompactForLoop,
         iter_state: (usize, &'protocol str, StateRef<'state>, VisibleLoopScope),
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
@@ -5097,7 +4466,7 @@ impl WebUIHandler {
             value: item,
         });
         context.visible_loop_scope.end = context.loop_vars.len();
-        self.process_fragment_target(target, &for_loop.fragment_id, context)?;
+        self.process_fragment_slot(for_loop.target, context)?;
         context.loop_vars.pop();
         context.visible_loop_scope = saved_scope;
 
@@ -5116,14 +4485,11 @@ impl WebUIHandler {
 
     fn process_owned_for_loop<'protocol, 'state>(
         &self,
-        for_loop: &'protocol webui_protocol::WebUIFragmentFor,
-        target: Option<usize>,
+        for_loop: CompactForLoop,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        let collection_name = &for_loop.collection;
+        let collection_name = context.protocol.str(for_loop.collection);
 
-        // If the collection is missing, treat it as empty (0 iterations) — matches NodeJS behavior.
-        // Hydration comments are always emitted regardless of collection presence.
         let items = match self.resolve_value_owned(collection_name, context) {
             Some(Value::Array(arr)) => arr,
             Some(_) => {
@@ -5135,23 +4501,14 @@ impl WebUIHandler {
             None => Vec::new(),
         };
 
+        let frag_id = context.protocol.slot_name(for_loop.target).unwrap_or("");
         if let Some(p) = &mut context.plugin {
-            p.on_for_start(&for_loop.fragment_id, context.writer)?;
+            p.on_for_start(frag_id, context.writer)?;
         }
 
-        // Hot-loop optimisation: the loop variable name is `String`-keyed
-        // in `local_vars`. The naive impl re-inserts (and so re-allocates
-        // the key) on every iteration — a 1000-item loop pays 2000 String
-        // clones for the key alone. Instead, we save the outer-scope
-        // value (if any) ONCE before the loop, install the key ONCE with
-        // an empty placeholder, then overwrite the value in-place each
-        // iteration via `get_mut`. Restoration at the end happens once.
-        let item_name = for_loop.item.as_str();
+        let item_name = context.protocol.str(for_loop.item);
         let saved_value = context.local_vars.remove(item_name);
         let saved_borrowed_value = context.local_borrowed_vars.remove(item_name);
-        // Pre-insert the key so per-iteration `get_mut` is infallible.
-        // Cost: at most one `String::from(item_name)` for the lifetime
-        // of the loop, regardless of iteration count.
         if !items.is_empty() {
             context
                 .local_vars
@@ -5163,18 +4520,16 @@ impl WebUIHandler {
                 p.push_scope();
             }
 
-            // O(1) value swap; no key allocation.
             if let Some(slot) = context.local_vars.get_mut(item_name) {
                 *slot = ScopeEntry::Present(item);
             }
-            self.process_fragment_target(target, &for_loop.fragment_id, context)?;
+            self.process_fragment_slot(for_loop.target, context)?;
 
             if let Some(p) = &mut context.plugin {
                 p.pop_scope();
                 p.on_repeat_item_end(i, context.writer)?;
             }
         }
-        // Restore outer scope (or remove the placeholder we installed).
         match saved_value {
             Some(value) => {
                 context.local_vars.insert(item_name.to_string(), value);
@@ -5188,43 +4543,43 @@ impl WebUIHandler {
         }
 
         if let Some(p) = &mut context.plugin {
-            p.on_for_end(&for_loop.fragment_id, context.writer)?;
+            p.on_for_end(frag_id, context.writer)?;
         }
 
         Ok(())
     }
 
     /// Process a signal fragment.
-    ///
-    /// Looks up the value in the context first (for local variables), then in the global state.
-    /// This prioritization allows local variables (like loop items) to override global state.
-    /// If the value is not found in either scope, an empty string is returned.
     #[inline]
-    fn process_signal<'data>(
+    pub(crate) fn process_signal<'data>(
         &self,
-        signal: &'data webui_protocol::WebUIFragmentSignal,
+        value: StrId,
+        flags: u8,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
-        if signal.raw {
-            self.process_raw_signal(signal, context)
+        if (flags & SIGNAL_FLAG_RAW) != 0 {
+            self.process_raw_signal(value, flags, context)
         } else {
-            self.process_state_signal(signal, false, context)
+            self.process_state_signal(context.protocol.str(value), false, false, context)
         }
     }
 
     #[inline(never)]
     fn process_raw_signal<'data>(
         &self,
-        signal: &'data webui_protocol::WebUIFragmentSignal,
+        value: StrId,
+        flags: u8,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
-        let Some(structural_value) = structural_signal_value(signal) else {
-            return self.process_state_signal(signal, !signal.raw_text_context, context);
+        let value_str = context.protocol.str(value);
+        let Some(structural_value) = structural_signal_value(value_str, flags) else {
+            let raw_text_context = (flags & SIGNAL_FLAG_RAW_TEXT_CONTEXT) != 0;
+            return self.process_state_signal(value_str, true, !raw_text_context, context);
         };
 
         if let Some(root) = structural_value.strip_prefix("shadow_styles:") {
             // A Light descendant may contribute virtual CSS to this root.
-            if context.render_fragments.has_virtual_repeats() {
+            if !context.protocol.body.virtual_configs.is_empty() {
                 context.virtual_ssr.push_shadow_root();
             }
             return self.process_shadow_style_signal(root, context);
@@ -5277,7 +4632,8 @@ impl WebUIHandler {
 
             // Render-policy CSS is emitted before component styles so an
             // authored declaration still wins on a tie.
-            if !context.protocol.component_render_css.is_empty() {
+            let render_css = context.protocol.str(context.protocol.component_render_css);
+            if !render_css.is_empty() {
                 context.writer.write("<style data-webui-render-policy")?;
                 if let Some(nonce) = context.nonce {
                     context.writer.write(" nonce=\"")?;
@@ -5287,9 +4643,7 @@ impl WebUIHandler {
                     context.writer.write("\"")?;
                 }
                 context.writer.write(">")?;
-                context
-                    .writer
-                    .write(&context.protocol.component_render_css)?;
+                context.writer.write(render_css)?;
                 context.writer.write("</style>")?;
             }
 
@@ -5318,11 +4672,11 @@ impl WebUIHandler {
             // the application put them; a prefixed hint would make the browser
             // download every shared chunk a second time from another URL.
             if !context.protocol.module_preloads.is_empty() {
-                for href in &context.protocol.module_preloads {
+                for &href_id in &context.protocol.module_preloads {
                     context
                         .writer
                         .write("<link rel=\"modulepreload\" href=\"")?;
-                    context.writer.write(href)?;
+                    context.writer.write(context.protocol.str(href_id))?;
                     context.writer.write("\"")?;
                     if let Some(nonce) = context.nonce {
                         context.writer.write(" nonce=\"")?;
@@ -5418,6 +4772,7 @@ impl WebUIHandler {
                     context.css_strategy_mask,
                     webui_protocol::CssStrategy::Link,
                 );
+                let protocol = context.protocol;
                 let has_module_strategy = route_handler::css_strategy_mask_has(
                     context.css_strategy_mask,
                     webui_protocol::CssStrategy::Module,
@@ -5425,15 +4780,13 @@ impl WebUIHandler {
                 if has_module_strategy {
                     for name in &reachable {
                         if !context.rendered_components.contains(name) {
-                            if let Some(css) = context
-                                .protocol
-                                .components
-                                .get(name)
+                            if let Some(css) = protocol
+                                .component_by_tag(name)
                                 .filter(|c| {
-                                    context.protocol.component_data_css_strategy(c)
+                                    protocol.component_css_strategy(c)
                                         == webui_protocol::CssStrategy::Module
                                 })
-                                .map(|c| c.css.as_str())
+                                .map(|c| protocol.str(c.css))
                                 .filter(|s| !s.is_empty())
                             {
                                 self.emit_css_module_importmap(name, css, context)?;
@@ -5484,13 +4837,12 @@ impl WebUIHandler {
                     for name in &reachable {
                         if let Some(href) = context
                             .protocol
-                            .components
-                            .get(name)
+                            .component_by_tag(name)
                             .filter(|c| {
-                                context.protocol.component_data_css_strategy(c)
+                                context.protocol.component_css_strategy(c)
                                     == webui_protocol::CssStrategy::Link
                             })
-                            .map(|c| c.css_href.as_str())
+                            .map(|c| context.protocol.str(c.css_href))
                             .filter(|h| !h.is_empty())
                         {
                             css_hrefs.push(href);
@@ -5502,10 +4854,10 @@ impl WebUIHandler {
                 let mut style_specs: Vec<&str> = Vec::new();
                 if has_module_strategy {
                     for name in &reachable {
-                        if context.protocol.components.get(name).is_some_and(|c| {
-                            context.protocol.component_data_css_strategy(c)
+                        if context.protocol.component_by_tag(name).is_some_and(|c| {
+                            context.protocol.component_css_strategy(c)
                                 == webui_protocol::CssStrategy::Module
-                                && !c.css.is_empty()
+                                && !context.protocol.str(c.css).is_empty()
                         }) {
                             style_specs.push(name);
                         }
@@ -5664,7 +5016,8 @@ impl WebUIHandler {
     #[inline]
     fn process_state_signal(
         &self,
-        signal: &webui_protocol::WebUIFragmentSignal,
+        value_str: &str,
+        raw: bool,
         owns_html_range: bool,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
@@ -5672,12 +5025,12 @@ impl WebUIHandler {
             owns_html_range || (context.plugin_hooks & PLUGIN_HOOK_NON_RAW_BINDING) != 0;
         if emit_binding_hooks {
             if let Some(p) = &mut context.plugin {
-                p.on_binding_start(&signal.value, owns_html_range, context.writer)?;
+                p.on_binding_start(value_str, owns_html_range, context.writer)?;
             }
         }
 
         if let Some(value) = resolve_value_from_sources(
-            &signal.value,
+            value_str,
             &context.loop_vars,
             context.visible_loop_scope,
             LocalValueSources {
@@ -5686,25 +5039,18 @@ impl WebUIHandler {
             },
             context.state,
         ) {
-            self.write_signal_value(value, signal.raw, context.writer)?;
+            self.write_signal_value(value, raw, context.writer)?;
         }
 
         if emit_binding_hooks {
             if let Some(p) = &mut context.plugin {
-                p.on_binding_end(&signal.value, owns_html_range, context.writer)?;
+                p.on_binding_end(value_str, owns_html_range, context.writer)?;
             }
         }
         Ok(())
     }
 
     /// Write a signal value directly to the writer, avoiding intermediate String allocation.
-    /// For HTML-escaped output, writes the Cow from `encode_safe` directly.
-    ///
-    /// `raw` here is purely the authored escaping choice (`{{value}}` vs.
-    /// `{{{value}}}`) and is applied uniformly regardless of surrounding HTML
-    /// context: it does not know whether it is writing into a raw-text
-    /// element (`<script>`, `<style>`, `<xmp>`, which never decode character
-    /// references) or an RCDATA element (`<title>`, `<textarea>`, which do).
     #[inline]
     fn write_signal_value(
         &self,
@@ -5712,8 +5058,6 @@ impl WebUIHandler {
         raw: bool,
         writer: &mut dyn ResponseWriter,
     ) -> Result<()> {
-        // Strings are the overwhelmingly common text binding — check with one tag test
-        // before touching any stack scalar buffer.
         if let Some(s) = value.as_str() {
             return if raw {
                 writer.write(s)
@@ -5721,8 +5065,6 @@ impl WebUIHandler {
                 writer.write_escaped(s)
             };
         }
-        // Numbers, booleans, and null render the same escaped or not, and never
-        // need a heap buffer to reach the writer.
         if write_plain_json_scalar(writer, value)? {
             return Ok(());
         }
@@ -5730,32 +5072,26 @@ impl WebUIHandler {
     }
 
     /// Process an if condition fragment.
-    fn process_if(
+    pub(crate) fn process_if(
         &self,
-        if_cond: &webui_protocol::WebUIFragmentIf,
-        target: Option<usize>,
+        cond: CondId,
+        target: FragId,
+        lazy: bool,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        let condition = if_cond
-            .condition
-            .as_ref()
-            .ok_or_else(|| HandlerError::Rendering("If fragment missing condition".to_string()))?;
-        let condition_met = self.evaluate_condition(condition, context)?;
+        let condition_met = self.evaluate_condition(cond, context)?;
+        let frag_id = context.protocol.slot_name(target).unwrap_or("");
 
         if let Some(p) = &mut context.plugin {
-            p.on_if_start(&if_cond.fragment_id, context.writer)?;
+            p.on_if_start(frag_id, context.writer)?;
         }
 
         if condition_met {
-            if if_cond.lazy {
-                self.emit_component_style_closure(
-                    &if_cond.fragment_id,
-                    StyleClosureInstall::Lazy,
-                    context,
-                )?;
+            if lazy {
+                self.emit_component_style_closure(frag_id, StyleClosureInstall::Lazy, context)?;
             }
-            if if_cond.lazy && context.streaming.is_some() {
-                record_checkpoint_tag(context, &if_cond.fragment_id);
+            if lazy && context.streaming.is_some() {
+                record_checkpoint_tag(context, frag_id);
             }
             if (context.plugin_hooks & PLUGIN_HOOK_SCOPE) != 0 {
                 if let Some(p) = &mut context.plugin {
@@ -5763,7 +5099,7 @@ impl WebUIHandler {
                 }
             }
 
-            self.process_fragment_target(target, &if_cond.fragment_id, context)?;
+            self.process_fragment_slot(target, context)?;
 
             if (context.plugin_hooks & PLUGIN_HOOK_SCOPE) != 0 {
                 if let Some(p) = &mut context.plugin {
@@ -5773,90 +5109,104 @@ impl WebUIHandler {
         }
 
         if let Some(p) = &mut context.plugin {
-            p.on_if_end(&if_cond.fragment_id, context.writer)?;
+            p.on_if_end(frag_id, context.writer)?;
         }
 
         Ok(())
     }
 
-    /// Process an attribute fragment by rendering the attribute name/value pair.
-    ///
-    /// `template_target` and `component_name` are prepared once per protocol by
-    /// [`RenderFragmentIndex`], so neither the template fragment lookup nor the
-    /// camelCase prop-name conversion is repeated per render.
-    fn process_attribute<'protocol, 'state>(
+    /// Process a compact attribute op (`CompactOp::Attribute` or `CompactOp::AttributeExt`).
+    pub(crate) fn process_attribute_op<'protocol, 'state>(
         &self,
-        attr: &'protocol webui_protocol::WebUIFragmentAttribute,
-        template_target: Option<usize>,
-        component_name: Option<&'protocol str>,
+        op: CompactOp,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        // Initialize component attribute accumulator on attrStart. Clearing the
-        // pooled map keeps its bucket capacity instead of allocating a fresh one.
-        if attr.attr_start {
+        let (name_id, value_id, template_slot, cond_id, flags) = match op {
+            CompactOp::Attribute {
+                name,
+                operand,
+                flags,
+            } => match flags & ATTR_KIND_MASK {
+                ATTR_KIND_COND => (name, StrId::EMPTY, FragId::NONE, CondId(operand), flags),
+                ATTR_KIND_TEMPLATE => (name, StrId::EMPTY, FragId(operand), CondId::NONE, flags),
+                _ => (name, StrId(operand), FragId::NONE, CondId::NONE, flags),
+            },
+            CompactOp::AttributeExt(idx) => {
+                let ext = context.protocol.body.attr_ext[idx as usize];
+                (ext.name, ext.value, ext.template, ext.cond, ext.flags)
+            }
+            _ => return Ok(()),
+        };
+
+        let protocol = context.protocol;
+        let attr_name = protocol.str(name_id);
+        let attr_start = (flags & ATTR_FLAG_START) != 0;
+        let attr_skip = (flags & ATTR_FLAG_SKIP) != 0;
+        let raw_value_flag = (flags & ATTR_FLAG_RAW_VALUE) != 0;
+        let complex_flag = (flags & ATTR_FLAG_COMPLEX) != 0;
+
+        if attr_start {
             context.component_attrs.clear();
             context.component_borrowed_attrs.clear();
             context.collecting_component_attrs = true;
         }
 
-        // Boolean attribute with condition tree
-        if let Some(condition) = &attr.condition_tree {
-            let condition_met = self.evaluate_condition(condition, context)?;
+        // Boolean attribute with condition bytecode
+        if !cond_id.is_none() {
+            let condition_met = self.evaluate_condition(cond_id, context)?;
 
-            if context.collecting_component_attrs && !attr.attr_skip {
-                let name = component_name.ok_or_else(missing_component_attr_name_error)?;
+            if context.collecting_component_attrs && !attr_skip {
+                let prop_name = protocol.body.prop_name(name_id);
                 set_borrowed_component_attr(
                     context,
-                    name,
+                    prop_name,
                     BorrowedScopeValue::Present(StateRef::bool(condition_met)),
                 );
             }
 
             if condition_met {
-                context.writer.write_boolean_attribute(&attr.name)?;
+                context.writer.write_boolean_attribute(attr_name)?;
             }
             return Ok(());
         }
 
         // Template attribute (mixed static + dynamic)
-        if !attr.template.is_empty() {
-            if !context.collecting_component_attrs || attr.attr_skip {
-                return self.write_template_attribute(attr, template_target, context);
+        if !template_slot.is_none() {
+            if !context.collecting_component_attrs || attr_skip {
+                return self.write_template_attribute(attr_name, template_slot, context);
             }
-            let raw_value =
-                self.render_template_attr_value(&attr.template, template_target, context, None)?;
+            let raw_value = self.render_template_attr_value(template_slot, context, None)?;
             context
                 .writer
-                .write_escaped_attribute(&attr.name, &raw_value)?;
+                .write_escaped_attribute(attr_name, &raw_value)?;
 
-            if context.collecting_component_attrs && !attr.attr_skip {
-                let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                set_owned_component_attr(context, name, Value::String(raw_value));
+            if context.collecting_component_attrs && !attr_skip {
+                let prop_name = protocol.body.prop_name(name_id);
+                set_owned_component_attr(context, prop_name, Value::String(raw_value));
             }
             return Ok(());
         }
 
         // Simple attribute
-        if attr.raw_value || !attr.value.is_empty() {
-            if attr.raw_value {
-                // Static attribute — value is the literal string
+        let attr_value = protocol.str(value_id);
+        if raw_value_flag || !attr_value.is_empty() {
+            if raw_value_flag {
                 context
                     .writer
-                    .write_escaped_attribute(&attr.name, &attr.value)?;
-                if context.collecting_component_attrs && !attr.attr_skip {
-                    let name = component_name.ok_or_else(missing_component_attr_name_error)?;
-                    set_owned_component_attr(context, name, Value::String(attr.value.clone()));
+                    .write_escaped_attribute(attr_name, attr_value)?;
+                if context.collecting_component_attrs && !attr_skip {
+                    let prop_name = protocol.body.prop_name(name_id);
+                    set_owned_component_attr(
+                        context,
+                        prop_name,
+                        Value::String(attr_value.to_owned()),
+                    );
                 }
-            } else if attr.complex {
-                // Complex attribute — resolve value, don't render to HTML, store as state
-                if context.collecting_component_attrs && !attr.attr_skip {
-                    // Streaming starts borrowed too. The continuation VM
-                    // materializes these values only when the target component
-                    // can actually suspend; boundary-free components finish in
-                    // this call and retain the ordinary zero-copy path.
-                    let name = component_name.ok_or_else(missing_component_attr_name_error)?;
+            } else if complex_flag {
+                if context.collecting_component_attrs && !attr_skip {
+                    let prop_name = protocol.body.prop_name(name_id);
                     let state_backed_value = resolve_state_backed_value(
-                        &attr.value,
+                        attr_value,
                         &context.loop_vars,
                         context.visible_loop_scope,
                         LocalValueSources {
@@ -5868,22 +5218,19 @@ impl WebUIHandler {
                     if let Some(value) = state_backed_value {
                         set_borrowed_component_attr(
                             context,
-                            name,
+                            prop_name,
                             BorrowedScopeValue::Present(value),
                         );
-                    } else if let Some(value) = self.resolve_value_owned(&attr.value, context) {
-                        set_owned_component_attr(context, name, value);
+                    } else if let Some(value) = self.resolve_value_owned(attr_value, context) {
+                        set_owned_component_attr(context, prop_name, value);
                     } else {
-                        set_borrowed_component_attr(context, name, BorrowedScopeValue::Absent);
+                        set_borrowed_component_attr(context, prop_name, BorrowedScopeValue::Absent);
                     }
                 }
             } else {
-                // Dynamic attribute — resolve and render
-                // As above, a boundary-bearing continuation materializes a
-                // borrowed component scope before it can escape this call.
-                let state_backed_value = if context.collecting_component_attrs && !attr.attr_skip {
+                let state_backed_value = if context.collecting_component_attrs && !attr_skip {
                     resolve_state_backed_value(
-                        &attr.value,
+                        attr_value,
                         &context.loop_vars,
                         context.visible_loop_scope,
                         LocalValueSources {
@@ -5895,12 +5242,10 @@ impl WebUIHandler {
                 } else {
                     None
                 };
-                // Reuse the immutable-state lookup for both HTML output and the
-                // child scope instead of resolving every component attribute twice.
                 let value = match state_backed_value {
                     Some(value) => Some(value),
                     None => resolve_value_from_sources(
-                        &attr.value,
+                        attr_value,
                         &context.loop_vars,
                         context.visible_loop_scope,
                         LocalValueSources {
@@ -5912,36 +5257,36 @@ impl WebUIHandler {
                 };
                 if let Some(val) = value {
                     if let Some(s) = val.as_str() {
-                        if attr.name == "value" {
+                        if attr_name == "value" {
                             html_encode::write_value_attribute(context.writer, s)?;
                         } else {
-                            context.writer.write_escaped_attribute(&attr.name, s)?;
+                            context.writer.write_escaped_attribute(attr_name, s)?;
                         }
                     } else if !val.is_null() {
                         let mut scalar = ScalarBuffer::new();
                         match val.format_plain_scalar(&mut scalar.buf) {
                             Some(rendered) => {
-                                write_attr(context.writer, &attr.name, rendered)?;
+                                write_attr(context.writer, attr_name, rendered)?;
                             }
                             None => {
-                                write_complex_attr_value(context.writer, &attr.name, val)?;
+                                write_complex_attr_value(context.writer, attr_name, val)?;
                             }
                         }
                     }
                 }
 
-                if context.collecting_component_attrs && !attr.attr_skip {
-                    let name = component_name.ok_or_else(missing_component_attr_name_error)?;
+                if context.collecting_component_attrs && !attr_skip {
+                    let prop_name = protocol.body.prop_name(name_id);
                     if let Some(borrowed) = state_backed_value {
                         set_borrowed_component_attr(
                             context,
-                            name,
+                            prop_name,
                             BorrowedScopeValue::Present(borrowed),
                         );
                     } else if let Some(val) = value {
-                        set_owned_component_attr(context, name, val.to_value());
+                        set_owned_component_attr(context, prop_name, val.to_value());
                     } else {
-                        set_borrowed_component_attr(context, name, BorrowedScopeValue::Absent);
+                        set_borrowed_component_attr(context, prop_name, BorrowedScopeValue::Absent);
                     }
                 }
             }
@@ -5952,8 +5297,8 @@ impl WebUIHandler {
 
     fn write_template_attribute(
         &self,
-        attr: &webui_protocol::WebUIFragmentAttribute,
-        target: Option<usize>,
+        attr_name: &str,
+        template_slot: FragId,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
         let mut scratch = std::mem::take(&mut context.json_scratch);
@@ -5963,9 +5308,8 @@ impl WebUIHandler {
             scratch.reserve(TEMPLATE_SIGNAL_CAPACITY_HINT * 2);
         }
         let buffer = String::from_utf8(scratch).map_err(invalid_template_buffer_error)?;
-        let value =
-            self.render_template_attr_value(&attr.template, target, context, Some(buffer))?;
-        let result = context.writer.write_escaped_attribute(&attr.name, &value);
+        let value = self.render_template_attr_value(template_slot, context, Some(buffer))?;
+        let result = context.writer.write_escaped_attribute(attr_name, &value);
         context.json_scratch = recycle_template_buffer(value, previous_capacity);
         result
     }
@@ -5973,21 +5317,28 @@ impl WebUIHandler {
     /// Render a template attribute's fragments into a raw (unescaped) string.
     fn render_template_attr_value(
         &self,
-        template_id: &str,
-        target: Option<usize>,
+        template_slot: FragId,
         context: &WebUIProcessContext,
         buffer: Option<String>,
     ) -> Result<String> {
-        let fragments = template_attr_fragments(template_id, target, &context.render_fragments)?;
-        let mut raw_value = buffer
-            .unwrap_or_else(|| String::with_capacity(template_attr_capacity(fragments.fragments)));
+        let protocol = context.protocol;
+        if template_slot.is_none()
+            || (template_slot.0 as usize) >= protocol.body.slot_count()
+            || (protocol.body.slot_flags(template_slot.0 as usize) & SLOT_FLAG_MISSING) != 0
+        {
+            let name = protocol.slot_name(template_slot).unwrap_or("");
+            return Err(missing_attribute_template_error(name));
+        }
+        let ops = protocol.body.slot_ops(template_slot.0 as usize);
+        let mut raw_value =
+            buffer.unwrap_or_else(|| String::with_capacity(template_attr_capacity(protocol, ops)));
         raw_value.clear();
-        for frag in fragments.fragments {
-            match frag.fragment.as_ref() {
-                Some(Fragment::Raw(raw)) => raw_value.push_str(&raw.value),
-                Some(Fragment::Signal(signal)) => {
-                    if let Some(value) = resolve_value_from_sources(
-                        &signal.value,
+        for &op in ops {
+            match op {
+                CompactOp::Raw(id) => raw_value.push_str(protocol.str(id)),
+                CompactOp::Signal { value, .. } => {
+                    if let Some(resolved) = resolve_value_from_sources(
+                        protocol.str(value),
                         &context.loop_vars,
                         context.visible_loop_scope,
                         LocalValueSources {
@@ -5996,14 +5347,14 @@ impl WebUIHandler {
                         },
                         context.state,
                     ) {
-                        if let Some(s) = value.as_str() {
+                        if let Some(s) = resolved.as_str() {
                             raw_value.push_str(s);
                         } else {
                             let mut scalar = ScalarBuffer::new();
-                            match value.format_plain_scalar(&mut scalar.buf) {
+                            match resolved.format_plain_scalar(&mut scalar.buf) {
                                 Some(rendered) => raw_value.push_str(rendered),
                                 None => {
-                                    if let Ok(serialized) = serde_json::to_string(&value) {
+                                    if let Ok(serialized) = serde_json::to_string(&resolved) {
                                         raw_value.push_str(&serialized);
                                     }
                                 }
@@ -6018,9 +5369,6 @@ impl WebUIHandler {
     }
 
     /// Render the UI based on the protocol and any zero-copy [`StateSource`].
-    ///
-    /// Accepts `&serde_json::Value`, `&JsonTape`, `&MyStruct` (`#[derive(WebUIState)]`),
-    /// or any other [`StateSource`] without copying or building intermediate `BTreeMap`s.
     #[inline]
     pub fn render<'a, S: StateSource + ?Sized>(
         &self,
@@ -6047,35 +5395,29 @@ impl WebUIHandler {
         let (state, root_json_value) = state;
         protocol.ensure_style_metadata()?;
         let document = protocol.protocol();
-        let render_fragments = protocol.render_fragments().resolve(protocol);
-        let Some(entry_index) = render_fragments.index(options.entry_id) else {
+        let Some(entry_slot) = document.named_root(options.entry_id) else {
             return Err(HandlerError::MissingFragment(options.entry_id.to_string()));
         };
-        let entry = render_fragments
-            .list(entry_index)
-            .ok_or_else(|| HandlerError::MissingFragment(options.entry_id.to_string()))?;
+        let entry_ops = document.body.slot_ops(entry_slot.0 as usize);
         let entry_owns_css_tree = Self::component_owns_css_tree(options.entry_id, document);
         let has_document_head_boundary = !entry_owns_css_tree
             && !document.style_closures.is_empty()
-            && entry.fragments.iter().any(|fragment| {
+            && entry_ops.iter().any(|&op| {
                 matches!(
-                    fragment.fragment.as_ref(),
-                    Some(Fragment::Signal(signal))
-                        if structural_signal_value(signal) == Some("head_end")
+                    op,
+                    CompactOp::Signal { value, flags }
+                        if structural_signal_value(document.str(value), flags) == Some("head_end")
                 )
             });
         let doctype_split = (!entry_owns_css_tree
             && !has_document_head_boundary
             && !document.style_closures.is_empty())
         .then(|| {
-            let Some(Fragment::Raw(raw)) = entry
-                .fragments
-                .first()
-                .and_then(|fragment| fragment.fragment.as_ref())
-            else {
+            let Some(&CompactOp::Raw(id)) = entry_ops.first() else {
                 return None;
             };
-            doctype_prefix_end(&raw.value).map(|end| (raw.value.as_str(), end))
+            let raw = document.str(id);
+            doctype_prefix_end(raw).map(|end| (raw, end))
         })
         .flatten();
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
@@ -6087,8 +5429,8 @@ impl WebUIHandler {
         let plugin = self.plugin_factory.map(|f| f());
         let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
+            prepared_protocol: protocol,
             protocol: document,
-            render_fragments,
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
@@ -6165,7 +5507,7 @@ impl WebUIHandler {
             )?;
             self.emit_active_route_styles(&mut Vec::new(), &mut context)?;
             context.writer.write(&first_raw[split..])?;
-            self.process_fragment_from(entry, 1, &mut context)
+            self.process_fragment_slot_from(entry_slot, 1, &mut context)
         } else {
             if !entry_owns_css_tree
                 && !has_document_head_boundary
@@ -6178,7 +5520,7 @@ impl WebUIHandler {
                 )?;
                 self.emit_active_route_styles(&mut Vec::new(), &mut context)?;
             }
-            self.process_fragment(entry, &mut context)
+            self.process_fragment_slot(entry_slot, &mut context)
         };
 
         if entry_owns_css_tree {
@@ -6219,17 +5561,6 @@ fn recycle_template_buffer(value: String, previous_capacity: usize) -> Vec<u8> {
     }
 }
 
-fn template_attr_fragments<'protocol>(
-    template_id: &str,
-    target: Option<usize>,
-    index: &ResolvedRenderFragmentIndex<'protocol>,
-) -> Result<RenderFragmentList<'protocol>> {
-    target
-        .or_else(|| index.index(template_id))
-        .and_then(|slot| index.list(slot))
-        .ok_or_else(|| missing_attribute_template_error(template_id))
-}
-
 #[cold]
 #[inline(never)]
 fn missing_attribute_template_error(template_id: &str) -> HandlerError {
@@ -6238,12 +5569,11 @@ fn missing_attribute_template_error(template_id: &str) -> HandlerError {
 
 // Owned component props retain the raw attribute value. Size its buffer from
 // the static text and a per-signal estimate to avoid repeated growth.
-fn template_attr_capacity(fragments: &[WebUIFragment]) -> usize {
-    fragments
-        .iter()
-        .map(|frag| match frag.fragment.as_ref() {
-            Some(Fragment::Raw(raw)) => raw.value.len(),
-            Some(Fragment::Signal(_)) => TEMPLATE_SIGNAL_CAPACITY_HINT,
+fn template_attr_capacity(protocol: &CompactProtocol, ops: &[CompactOp]) -> usize {
+    ops.iter()
+        .map(|&op| match op {
+            CompactOp::Raw(id) => protocol.str(id).len(),
+            CompactOp::Signal { .. } => TEMPLATE_SIGNAL_CAPACITY_HINT,
             _ => 0,
         })
         .sum()
@@ -6360,8 +5690,9 @@ mod tests {
     use std::cell::RefCell;
     use webui_parser::{ComponentRegistration, DomStrategy, HtmlParser};
     use webui_protocol::{
-        web_ui_fragment, ComparisonOperator, ConditionExpr, FragmentList, LogicalOperator,
-        WebUIFragmentAttribute, WebUiFragmentRoute,
+        web_ui_fragment::{self, Fragment},
+        ComparisonOperator, ComponentAssetStylePreload, ConditionExpr, FragmentList,
+        LogicalOperator, WebUIFragment, WebUIFragmentAttribute, WebUiFragmentRoute,
     };
     use webui_test_utils::test_json;
 
@@ -6373,46 +5704,39 @@ mod tests {
     }
 
     #[test]
-    fn route_descent_borrows_protocol_children() {
-        let routes = vec![WebUiFragmentRoute {
-            children: vec![WebUiFragmentRoute {
-                fragment_id: "child".to_string(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }];
-        let mut level = RouteChildren::Borrowed(&routes);
-
-        let descended = descend_into(&mut level, 0);
-
-        let Cow::Borrowed(children) = descended else {
-            panic!("protocol-owned route children should remain borrowed");
+    fn route_children_borrows_flat_compact_indices() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
+                        path: "/parent".to_string(),
+                        fragment_id: "parent".to_string(),
+                        children: vec![WebUiFragmentRoute {
+                            path: "/child".to_string(),
+                            fragment_id: "child".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        let protocol = Protocol::new(WebUIProtocol::new(fragments));
+        let compact = protocol.protocol();
+        let parent = &compact.routes[0];
+        let children = compact.route_child_indices(parent);
+        let level: RouteChildren<'_> = Cow::Borrowed(children);
+        let Cow::Borrowed(slice) = level else {
+            panic!("compact route children should remain borrowed");
         };
-        assert!(std::ptr::eq(children, routes[0].children.as_slice()));
-    }
-
-    #[test]
-    fn route_descent_moves_parked_children() {
-        let mut level = RouteChildren::Owned(vec![WebUiFragmentRoute {
-            children: vec![WebUiFragmentRoute {
-                fragment_id: "child".to_string(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }]);
-
-        let descended = descend_into(&mut level, 0);
-
-        let Cow::Owned(children) = descended else {
-            panic!("parked route children must not borrow session-owned storage");
-        };
-        assert_eq!(children[0].fragment_id, "child");
-        let Cow::Owned(source) = level else {
-            panic!("the parked source level must stay owned");
-        };
-        assert!(
-            source[0].children.is_empty(),
-            "owned route children must move out instead of being cloned"
+        assert!(std::ptr::eq(slice, children));
+        assert_eq!(slice.len(), 1);
+        assert_eq!(
+            compact.str(compact.routes[slice[0] as usize].target_name),
+            "child"
         );
     }
 
@@ -6870,7 +6194,7 @@ mod tests {
                     },
                 ),
             ])));
-            assert_eq!(std::mem::size_of::<RenderFragmentMetadata>(), 12);
+            assert_eq!(std::mem::size_of::<CompactOp>(), 12);
             for value in &values {
                 let mut state = test_json!({ "label": "outside<&" });
                 if let Some(value) = value {
@@ -7097,25 +6421,26 @@ mod tests {
             },
         );
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(&protocol);
-        let entry = resolved
-            .list_by_id("index.html")
-            .unwrap_or_else(|| panic!("entry render plan should exist"));
-        let child_index = resolved
-            .index("prepared-child")
+        let compact = protocol.protocol();
+        let entry_slot = compact
+            .named_root("index.html")
+            .unwrap_or_else(|| panic!("entry slot should exist"));
+        let child_slot = compact
+            .named_root("prepared-child")
             .unwrap_or_else(|| panic!("component target should be indexed"));
-        assert_eq!(entry.component_attr_name(0), Some("dataTitle"));
-        assert_eq!(entry.target(1), Some(child_index));
-        assert!(!entry.has_routes);
-        let source_entry = protocol
-            .protocol()
-            .fragments
-            .get("index.html")
-            .unwrap_or_else(|| panic!("source entry should exist"));
-        assert!(std::ptr::eq(
-            entry.fragments.as_ptr(),
-            source_entry.fragments.as_ptr()
+        let entry_ops = compact.body.slot_ops(entry_slot.0 as usize);
+        let CompactOp::Attribute { name, .. } = entry_ops[0] else {
+            panic!("expected attribute op");
+        };
+        assert_eq!(compact.body.prop_name(name), "dataTitle");
+        assert!(matches!(
+            entry_ops[1],
+            CompactOp::Component { target, .. } if target == child_slot
         ));
+        assert_eq!(
+            compact.body.slot_flags(entry_slot.0 as usize) & SLOT_FLAG_HAS_ROUTES,
+            0
+        );
 
         let state = test_json!({"source": "Prepared"});
         let options = RenderOptions::new("index.html", "/");
@@ -7151,16 +6476,17 @@ mod tests {
             },
         );
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(&protocol);
-        let entry = resolved
-            .list_by_id("index.html")
-            .unwrap_or_else(|| panic!("entry render plan should exist"));
-        let page = resolved
-            .list_by_id("dash-page")
-            .unwrap_or_else(|| panic!("page render plan should exist"));
-        // Only lists that actually contain a route pay for the sibling scan.
-        assert!(entry.has_routes);
-        assert!(!page.has_routes);
+        let compact = protocol.protocol();
+        let entry = compact.named_root("index.html").expect("entry slot");
+        let page = compact.named_root("dash-page").expect("page slot");
+        assert_ne!(
+            compact.body.slot_flags(entry.0 as usize) & SLOT_FLAG_HAS_ROUTES,
+            0
+        );
+        assert_eq!(
+            compact.body.slot_flags(page.0 as usize) & SLOT_FLAG_HAS_ROUTES,
+            0
+        );
     }
 
     #[test]
@@ -7269,18 +6595,14 @@ mod tests {
             );
         }
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(&protocol);
-        for slot in 0..u32::try_from(protocol.protocol().fragments.len())
+        let compact = protocol.protocol();
+        for slot in 0..u32::try_from(compact.body.slot_count())
             .unwrap_or_else(|_| panic!("fragment count fits in u32"))
         {
             let id = protocol
                 .fragment_id(slot)
                 .unwrap_or_else(|| panic!("slot {slot} should resolve to an ID"));
-            assert_eq!(
-                resolved.index(id),
-                Some(slot as usize),
-                "render slot must equal continuation slot for `{id}`"
-            );
+            assert_eq!(compact.named_root(id), Some(FragId(slot)));
             assert_eq!(protocol.fragment_slot(id), Some(slot));
         }
     }
@@ -7296,15 +6618,8 @@ mod tests {
             },
         );
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(&protocol);
-        let entry = resolved
-            .list_by_id("index.html")
-            .unwrap_or_else(|| panic!("entry render plan should exist"));
-        // An unresolvable reference keeps a `None` target and must not index
-        // out of range or silently render an unrelated fragment list.
-        assert_eq!(entry.target(0), None);
-        assert!(resolved.list_by_id("absent-child").is_none());
-        assert!(resolved.list(usize::MAX).is_none());
+        let compact = protocol.protocol();
+        assert!(compact.named_root("absent-child").is_none());
 
         let state = test_json!({});
         let options = RenderOptions::new("index.html", "/");
@@ -7324,15 +6639,13 @@ mod tests {
             Err(HandlerError::MissingFragment(id)) => assert_eq!(id, "absent-entry"),
             other => panic!("expected a missing entry error, got {other:?}"),
         }
-        // Bindings check the entry before sizing an output buffer, so the
-        // check must agree with render's own entry lookup.
         assert!(protocol.has_fragment("index.html"));
         assert!(!protocol.has_fragment("absent-entry"));
     }
 
     #[test]
-    fn prepared_graph_lazily_borrows_large_protocol_fragment_lists() {
-        let list_count = INLINE_RENDER_FRAGMENT_LISTS * 2 + 1;
+    fn compact_arena_packs_large_protocol_into_flat_slots() {
+        let list_count = 32;
         let mut fragments = HashMap::with_capacity(list_count);
         for index in 0..list_count {
             fragments.insert(
@@ -7344,39 +6657,20 @@ mod tests {
             );
         }
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(&protocol);
-        // Nothing is materialized until a slot is actually rendered.
-        assert!(resolved.cache[0].get().is_none());
-        assert!(resolved.spilled.get().is_none());
-        assert!(resolved.list(0).is_some());
-        assert!(resolved.cache[0].get().is_some());
-        // Rendering only inline slots never allocates the spill region.
-        assert!(resolved.spilled.get().is_none());
-        // Slots past the inline cache spill once, then stay memoized so a deep
-        // descent never re-hashes the fragment ID.
-        assert!(resolved.list(INLINE_RENDER_FRAGMENT_LISTS).is_some());
-        let spilled = resolved
-            .spilled
-            .get()
-            .expect("a slot past the inline cache should allocate the spill region");
-        assert_eq!(spilled.len(), list_count - INLINE_RENDER_FRAGMENT_LISTS);
-        assert!(spilled[0].get().is_some());
-        assert!(resolved.list(list_count - 1).is_some());
-
-        for (id, source) in &protocol.protocol().fragments {
-            let prepared = resolved
-                .list_by_id(id)
-                .unwrap_or_else(|| panic!("render plan should contain {id}"));
-            // Borrowed, never duplicated: the prepared list points at protocol storage.
-            assert!(std::ptr::eq(
-                prepared.fragments.as_ptr(),
-                source.fragments.as_ptr()
-            ));
+        let compact = protocol.protocol();
+        assert_eq!(compact.body.slot_count(), list_count);
+        assert_eq!(compact.body.ops.len(), list_count);
+        for index in 0..list_count {
+            let name = format!("fragment-{index}");
+            let slot = compact
+                .named_root(&name)
+                .unwrap_or_else(|| panic!("slot should exist for {name}"));
+            assert_eq!(compact.body.slot_ops(slot.0 as usize).len(), 1);
         }
     }
 
     #[test]
-    fn lazy_render_index_compiles_only_visited_route_slots_and_supports_concurrent_ssr() {
+    fn compact_protocol_supports_concurrent_ssr_and_from_protobuf_owned() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "index.html".to_string(),
@@ -7440,24 +6734,11 @@ mod tests {
         let raw_proto = WebUIProtocol::new(fragments);
         let bytes = raw_proto.to_protobuf().expect("encode protocol");
 
-        // Verify `from_protobuf_owned` rejects invalid bytes identically to `from_protobuf`.
         assert!(Protocol::from_protobuf_owned(vec![0xff, 0xff, 0xff]).is_err());
 
         let protocol_owned =
             Protocol::from_protobuf_owned(bytes.clone()).expect("from_protobuf_owned");
         let protocol_borrowed = Protocol::from_protobuf(&bytes).expect("from_protobuf");
-
-        // Construction must not eagerly compile any render fragment slots.
-        assert_eq!(
-            protocol_owned.render_fragments().initialized_slot_count(),
-            0
-        );
-        assert_eq!(
-            protocol_borrowed
-                .render_fragments()
-                .initialized_slot_count(),
-            0
-        );
 
         let handler = WebUIHandler::with_plugin(|| {
             Box::new(crate::plugin::webui::WebUIHydrationPlugin::new())
@@ -7465,8 +6746,6 @@ mod tests {
         let alpha_state = test_json!({"showAlpha": true, "showBeta": false});
         let beta_state = test_json!({"showAlpha": false, "showBeta": true});
 
-        // Rendering `/alpha` only initializes slots reached by `/alpha`, leaving
-        // `/beta` and `unused-page` completely uninitialized.
         let mut expected_alpha = TestWriter::new();
         handler
             .render(
@@ -7480,14 +6759,7 @@ mod tests {
         assert!(alpha_html.contains("Alpha:"));
         assert!(alpha_html.contains("ALPHA-LAZY"));
         assert!(!alpha_html.contains("Beta:"));
-        assert_eq!(
-            protocol_owned.render_fragments().initialized_slot_count(),
-            3,
-            "only index.html, alpha-page, and alpha-lazy should compile on /alpha"
-        );
 
-        // Concurrent multi-threaded renders + partial renders against one shared
-        // Protocol must stay lock-free, race-free, and byte-identical.
         let shared = std::sync::Arc::new(protocol_borrowed);
         let expected_beta = {
             let mut w = TestWriter::new();
@@ -7546,8 +6818,6 @@ mod tests {
                 });
             }
         });
-        // `unused-page` was never visited by any thread and remains uncompiled.
-        assert_eq!(shared.render_fragments().initialized_slot_count(), 5);
     }
 
     #[test]
@@ -8546,13 +7816,11 @@ mod tests {
         let lazy_index = protocol
             .lazy_index()
             .unwrap_or_else(|| panic!("protocol with lazy <if> should build LazyIndex"));
-        let render = protocol.render_fragments().resolve(&protocol);
 
         // Missing binding shadows global `href` and does NOT equal `""`.
         let state = test_json!({"href": "https://global.example"});
         let active = lazy::select(lazy::SelectionInput {
             protocol: protocol.protocol(),
-            render: &render,
             index: lazy_index,
             state: state.as_state_ref(),
             entry: "index.html",
@@ -8567,7 +7835,6 @@ mod tests {
         let empty_state = test_json!({"missingUrl": ""});
         let active_empty = lazy::select(lazy::SelectionInput {
             protocol: protocol.protocol(),
-            render: &render,
             index: lazy_index,
             state: empty_state.as_state_ref(),
             entry: "index.html",
@@ -15388,7 +14655,8 @@ mod tests {
             },
         );
 
-        match collect_navigation_state(&protocol, ["app-shell"]) {
+        let compact = CompactProtocol::from_ir(&protocol).unwrap();
+        match collect_navigation_state(&compact, ["app-shell"]) {
             StateSelection::Keys(keys) => assert_eq!(keys, vec!["selected"]),
             StateSelection::Full
             | StateSelection::BorrowedKeys(_)
@@ -15408,8 +14676,9 @@ mod tests {
             webui_protocol::ComponentData::default(),
         );
 
+        let compact = CompactProtocol::from_ir(&protocol).unwrap();
         assert!(matches!(
-            collect_navigation_state(&protocol, ["app-shell"]),
+            collect_navigation_state(&compact, ["app-shell"]),
             StateSelection::Full
         ));
     }
@@ -15627,12 +14896,16 @@ mod tests {
 
     #[test]
     fn component_asset_style_manifest_is_serialized_once_and_script_safe() {
-        let preloads = vec![ComponentAssetStylePreload {
+        let mut ir = WebUIProtocol::default();
+        ir.component_asset_style_preloads = vec![ComponentAssetStylePreload {
             root: "lazy-panel".to_string(),
             style_hrefs: vec!["/assets/</script><script>alert(1)</script>.css".to_string()],
         }];
+        let compact = CompactProtocol::from_ir(&ir).unwrap();
 
-        let manifest = serialize_component_asset_style_manifest(&preloads).unwrap();
+        let manifest =
+            serialize_component_asset_style_manifest(&compact, &compact.asset_style_preloads)
+                .unwrap();
 
         assert_eq!(
             manifest,
@@ -18599,7 +17872,7 @@ mod tests {
             ],
             completed_streaming_tail(),
         );
-        let mut document = protocol.protocol().clone();
+        let mut document = protocol.protocol().to_ir();
         document.fragments.get_mut("comp-a").unwrap().fragments = vec![
             WebUIFragment::raw("not a host opening"),
             structural_fragment("streaming_root:comp-b"),

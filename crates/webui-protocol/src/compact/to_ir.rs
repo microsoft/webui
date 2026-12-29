@@ -12,7 +12,7 @@ use super::{
     CompactOp, CompactProtocol, CompactVirtualConfig, FragId, ATTR_FLAG_COMPLEX,
     ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_FLAG_START, ATTR_KIND_COND, ATTR_KIND_MASK,
     ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE, SIGNAL_FLAG_RAW, SIGNAL_FLAG_RAW_TEXT_CONTEXT,
-    SLOT_FLAG_CONTAINS_BOUNDARY,
+    SLOT_FLAG_CONTAINS_BOUNDARY, SLOT_FLAG_MISSING,
 };
 use crate::ir::{
     web_ui_fragment::Fragment, ClientFragmentData, ComponentAssetStylePreload, ComponentData,
@@ -34,6 +34,9 @@ impl CompactProtocol {
         let mut fragments = HashMap::with_capacity(slot_names.len());
 
         for (slot_idx, slot_name) in slot_names.iter().enumerate() {
+            if (self.body.slot_flags(slot_idx) & SLOT_FLAG_MISSING) != 0 {
+                continue;
+            }
             let ops = self.body.slot_ops(slot_idx);
             let mut list = Vec::with_capacity(ops.len());
             for &op in ops {

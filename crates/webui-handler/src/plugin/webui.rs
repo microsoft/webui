@@ -12,7 +12,7 @@
 
 use super::HandlerPlugin;
 use crate::{ResponseWriter, Result};
-use webui_protocol::WebUIProtocol;
+use webui_protocol::CompactProtocol;
 
 const REPEAT_START: &str = "<!--wr-->";
 const REPEAT_END: &str = "<!--/wr-->";
@@ -180,7 +180,7 @@ impl HandlerPlugin for WebUIHydrationPlugin {
     /// is **not** called. It remains for non-WebUI plugin fallback paths.
     fn emit_templates(
         &self,
-        protocol: &WebUIProtocol,
+        protocol: &CompactProtocol,
         components: &[String],
         nonce: Option<&str>,
         writer: &mut dyn ResponseWriter,
@@ -195,7 +195,7 @@ impl HandlerPlugin for WebUIHydrationPlugin {
 
     fn emit_templates_slice(
         &self,
-        protocol: &WebUIProtocol,
+        protocol: &CompactProtocol,
         tags: &[&str],
         nonce: Option<&str>,
         writer: &mut dyn ResponseWriter,
@@ -206,7 +206,7 @@ impl HandlerPlugin for WebUIHydrationPlugin {
     /// Collect split WebUI template payloads for SSR bootstrap emission.
     fn collect_template_payloads<'a>(
         &self,
-        protocol: &'a WebUIProtocol,
+        protocol: &'a CompactProtocol,
         components: &[String],
     ) -> Option<Vec<super::WebUiTemplatePayload<'a>>> {
         webui_collect_payloads(protocol, components.iter().map(String::as_str))
@@ -214,7 +214,7 @@ impl HandlerPlugin for WebUIHydrationPlugin {
 
     fn collect_template_payloads_slice<'a>(
         &self,
-        protocol: &'a WebUIProtocol,
+        protocol: &'a CompactProtocol,
         tags: &[&str],
     ) -> Option<Vec<super::WebUiTemplatePayload<'a>>> {
         webui_collect_payloads(protocol, tags.iter().copied())
@@ -222,12 +222,8 @@ impl HandlerPlugin for WebUIHydrationPlugin {
 }
 
 /// Emit non-split WebUI component templates inside a single `<script>` tag.
-///
-/// Shared by the ordinary slice-based path and the `&[&str]`-based streaming
-/// path; the lookup-key lifetime `'b` is independent of the protocol so both
-/// callers pass borrowed tags without cloning.
 fn webui_emit_templates<'b>(
-    protocol: &WebUIProtocol,
+    protocol: &CompactProtocol,
     tags: impl Iterator<Item = &'b str>,
     nonce: Option<&str>,
     writer: &mut dyn ResponseWriter,
@@ -235,13 +231,10 @@ fn webui_emit_templates<'b>(
     let mut templates: Vec<&str> = Vec::new();
 
     for name in tags {
-        if let Some(template) = protocol
-            .components
-            .get(name)
-            .map(|component| component.template.as_str())
-            .filter(|t| !t.is_empty())
-        {
-            templates.push(template);
+        if let Some(comp) = protocol.component_by_tag(name) {
+            if !comp.template.is_empty() {
+                templates.push(protocol.str(comp.template));
+            }
         }
     }
 
@@ -265,20 +258,17 @@ fn webui_emit_templates<'b>(
 }
 
 /// Collect split WebUI template payloads for the given component tags.
-///
-/// Returned payloads borrow the protocol (`'a`); the lookup-key lifetime `'b`
-/// is independent so both the ordinary slice and streaming callers share this helper.
 fn webui_collect_payloads<'a, 'b>(
-    protocol: &'a WebUIProtocol,
+    protocol: &'a CompactProtocol,
     tags: impl Iterator<Item = &'b str>,
 ) -> Option<Vec<super::WebUiTemplatePayload<'a>>> {
     let mut templates: Vec<super::WebUiTemplatePayload<'a>> = Vec::new();
     for name in tags {
-        if let Some((id, comp)) = protocol.components.get_key_value(name) {
-            if comp.has_webui_template() && !comp.inert_ssr_only {
+        if let Some(comp) = protocol.component_by_tag(name) {
+            if comp.has_client_template() && !comp.inert_ssr_only() {
                 templates.push(super::WebUiTemplatePayload {
-                    tag_name: id,
-                    is_template_host: comp.is_static_template_host(),
+                    tag_name: protocol.str(comp.tag),
+                    is_template_host: comp.is_template_host(),
                 });
             }
         }
@@ -455,9 +445,10 @@ mod tests {
 
         let components = vec!["comp-a".to_string()];
 
+        let compact = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
         let plugin = WebUIHydrationPlugin::new();
         plugin
-            .emit_templates(&protocol, &components, None, &mut writer)
+            .emit_templates(&compact, &components, None, &mut writer)
             .unwrap();
 
         assert!(
@@ -495,9 +486,10 @@ mod tests {
 
         let rendered = vec!["comp-a".to_string(), "comp-b".to_string()];
 
+        let compact = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
         let plugin = WebUIHydrationPlugin::new();
         plugin
-            .emit_templates(&protocol, &rendered, None, &mut writer)
+            .emit_templates(&compact, &rendered, None, &mut writer)
             .unwrap();
 
         let script_count = writer.output.matches("<script").count();
@@ -520,9 +512,10 @@ mod tests {
             .or_default()
             .template = String::new();
         let rendered = vec!["comp-a".to_string()];
+        let compact = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
         let plugin = WebUIHydrationPlugin::new();
         plugin
-            .emit_templates(&protocol, &rendered, None, &mut writer)
+            .emit_templates(&compact, &rendered, None, &mut writer)
             .unwrap();
         assert_eq!(writer.output, "", "empty template should not be emitted");
     }
@@ -531,10 +524,11 @@ mod tests {
     fn test_on_render_complete_unknown_component() {
         let mut writer = TestWriter::new();
         let protocol = webui_protocol::WebUIProtocol::new(std::collections::HashMap::new());
+        let compact = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
         let rendered = vec!["nonexistent-comp".to_string()];
         let plugin = WebUIHydrationPlugin::new();
         plugin
-            .emit_templates(&protocol, &rendered, None, &mut writer)
+            .emit_templates(&compact, &rendered, None, &mut writer)
             .unwrap();
         assert_eq!(
             writer.output, "",

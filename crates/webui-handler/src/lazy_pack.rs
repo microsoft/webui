@@ -14,7 +14,8 @@ mod serialization;
 
 use crate::{route_handler, HandlerError, Protocol, Result};
 use std::collections::{HashMap, HashSet};
-use webui_protocol::web_ui_fragment::Fragment;
+use webui_protocol::compact::{ATTR_KIND_MASK, ATTR_KIND_TEMPLATE};
+use webui_protocol::{CompactOp, FragId};
 
 impl Protocol {
     /// Template resources serialized by a lazy region's pack.
@@ -141,12 +142,12 @@ impl<'a> Pack<'a> {
     ) -> Result<Self> {
         protocol.ensure_style_metadata()?;
         let document = protocol.protocol();
-        let (root, data) = document
-            .client_fragments
-            .get_key_value(region)
-            .filter(|(_, data)| data.entry)
+        let data = document
+            .client_fragment(region)
+            .filter(|data| data.entry)
             .ok_or_else(|| HandlerError::MissingFragment(region.to_owned()))?;
-        let owner = collect_resources(protocol, &data.owner)?;
+        let root = document.str(data.id);
+        let owner = collect_resources(protocol, document.str(data.owner))?;
         let selected = collect_resources(protocol, root)?;
         let components = protocol.component_index();
         let style_index = protocol.style_resource_index();
@@ -205,7 +206,7 @@ impl<'a> Pack<'a> {
         required.sort_unstable();
         Ok(Self {
             protocol,
-            root: root.as_str(),
+            root,
             shared,
             required,
             needed,
@@ -219,37 +220,68 @@ impl<'a> Pack<'a> {
 /// Collect a template's ordinary resource closure; nested lazy bodies stay separate.
 fn collect_resources<'a>(protocol: &'a Protocol, root: &'a str) -> Result<Vec<&'a str>> {
     let document = protocol.protocol();
-    let mut pending = vec![root];
-    let mut visited = HashSet::new();
+    let mut pending: Vec<(Option<&'a str>, Option<FragId>)> =
+        vec![(Some(root), document.named_root(root))];
+    let mut visited_names = HashSet::new();
+    let mut visited_slots = HashSet::new();
     let mut selected = Vec::new();
-    while let Some(id) = pending.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
-        if document
-            .client_template(id)
-            .is_some_and(|data| data.has_webui_template || !data.legacy_html.is_empty())
-        {
-            selected.push(id);
-        }
-        if let Some(fragment) = document.client_fragments.get(id) {
-            pending.extend(fragment.dependencies.iter().map(String::as_str));
-        }
-        let Some(list) = document.fragments.get(id) else {
-            if document.client_fragments.contains_key(id) {
+    while let Some((name, slot)) = pending.pop() {
+        let name = name.or_else(|| slot.and_then(|s| document.slot_name(s)));
+        if let Some(id) = name {
+            if !visited_names.insert(id) {
                 continue;
             }
-            return Err(HandlerError::MissingFragment(id.to_owned()));
-        };
-        for fragment in list.fragments.iter().rev() {
-            match fragment.fragment.as_ref() {
-                Some(Fragment::Component(component)) => pending.push(&component.fragment_id),
-                Some(Fragment::ForLoop(repeat)) => pending.push(&repeat.fragment_id),
-                Some(Fragment::IfCond(condition)) if !condition.lazy => {
-                    pending.push(&condition.fragment_id);
+            if document
+                .client_template(id)
+                .is_some_and(|data| data.has_webui_template || !data.legacy_html.is_empty())
+            {
+                selected.push(id);
+            }
+            if let Some(fragment) = document.client_fragment(id) {
+                for &dep in document.client_fragment_deps(fragment) {
+                    let dep_name = document.str(dep);
+                    pending.push((Some(dep_name), document.named_root(dep_name)));
                 }
-                Some(Fragment::Attribute(attribute)) if !attribute.template.is_empty() => {
-                    pending.push(&attribute.template);
+            }
+        }
+        let slot = slot.or_else(|| name.and_then(|id| document.named_root(id)));
+        let Some(slot) = slot else {
+            if name.is_some_and(|id| document.client_fragment(id).is_some()) {
+                continue;
+            }
+            return Err(HandlerError::MissingFragment(name.unwrap_or("").to_owned()));
+        };
+        if !visited_slots.insert(slot) {
+            continue;
+        }
+        for &op in document.body.slot_ops(slot.0 as usize).iter().rev() {
+            match op {
+                CompactOp::Component { target, comp, .. } => {
+                    let cname = if !comp.is_none() {
+                        Some(document.str(document.components[comp.0 as usize].tag))
+                    } else {
+                        document.slot_name(target)
+                    };
+                    pending.push((cname, (!target.is_none()).then_some(target)));
+                }
+                CompactOp::ForLoop(for_idx) => {
+                    let target = document.body.for_loops[for_idx as usize].target;
+                    pending.push((None, (!target.is_none()).then_some(target)));
+                }
+                CompactOp::IfCond { target, lazy, .. } if !lazy => {
+                    pending.push((None, (!target.is_none()).then_some(target)));
+                }
+                CompactOp::Attribute { operand, flags, .. }
+                    if (flags & ATTR_KIND_MASK) == ATTR_KIND_TEMPLATE =>
+                {
+                    let target = FragId(operand);
+                    pending.push((None, (!target.is_none()).then_some(target)));
+                }
+                CompactOp::AttributeExt(idx) => {
+                    let target = document.body.attr_ext[idx as usize].template;
+                    if !target.is_none() {
+                        pending.push((None, Some(target)));
+                    }
                 }
                 _ => {}
             }

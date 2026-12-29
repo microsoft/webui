@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use webui_protocol::{web_ui_fragment::Fragment, WebUIFragment, WebUIProtocol, WebUiFragmentRoute};
+use std::sync::OnceLock;
+use webui_protocol::compact::ATTR_FLAG_START;
+use webui_protocol::{CompactOp, CompactProtocol};
 
 pub(super) const HAS_LAZY: u8 = 1;
 pub(super) const HAS_OUTLET: u8 = 2;
@@ -27,52 +27,46 @@ pub(super) enum Step {
 }
 
 impl LazyIndex {
-    pub(crate) fn new(
-        protocol: &WebUIProtocol,
-        ids: &[Arc<str>],
-        slots: &HashMap<Arc<str>, u32>,
-    ) -> Option<Self> {
-        if !protocol.fragments.values().any(|list| {
-            list.fragments.iter().any(|fragment| {
-                matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy)
-            })
-        }) {
+    pub(crate) fn new(protocol: &CompactProtocol) -> Option<Self> {
+        if !protocol
+            .body
+            .ops
+            .iter()
+            .any(|op| matches!(*op, CompactOp::IfCond { lazy: true, .. }))
+        {
             return None;
         }
 
-        let count = ids.len();
+        let count = protocol.body.slot_count();
         let mut flags = vec![0u8; count];
-        // Flat CSR reverse-edge representation avoids `count` separate `Vec`
-        // allocations during load-time flag propagation.
         let mut edges: Vec<(u32, u32)> = Vec::new();
         let mut in_degree = vec![0u32; count];
         let mut targets = Vec::new();
-        for (slot, id) in ids.iter().enumerate() {
-            let Some(list) = protocol.fragments.get(id.as_ref()) else {
-                continue;
-            };
+        for (slot, slot_flag) in flags.iter_mut().enumerate().take(count) {
             targets.clear();
-            for fragment in &list.fragments {
-                match fragment.fragment.as_ref() {
-                    Some(Fragment::IfCond(condition)) => {
-                        if condition.lazy {
-                            flags[slot] |= HAS_LAZY;
+            for &op in protocol.body.slot_ops(slot) {
+                match op {
+                    CompactOp::IfCond { target, lazy, .. } => {
+                        if lazy {
+                            *slot_flag |= HAS_LAZY;
                         }
-                        targets.push(condition.fragment_id.as_str());
+                        targets.push(target.0);
                     }
-                    Some(Fragment::ForLoop(repeat)) => targets.push(repeat.fragment_id.as_str()),
-                    Some(Fragment::Component(component)) => {
-                        targets.push(component.fragment_id.as_str())
+                    CompactOp::ForLoop(idx) => {
+                        if let Some(fl) = protocol.body.for_loops.get(idx as usize) {
+                            targets.push(fl.target.0);
+                        }
                     }
-                    Some(Fragment::Route(route)) => route_targets(route, &mut targets),
-                    Some(Fragment::Outlet(_)) => flags[slot] |= HAS_OUTLET,
+                    CompactOp::Component { target, .. } => targets.push(target.0),
+                    CompactOp::Route(route_idx) => route_targets(protocol, route_idx, &mut targets),
+                    CompactOp::Outlet { .. } => *slot_flag |= HAS_OUTLET,
                     _ => {}
                 }
             }
             #[allow(clippy::cast_possible_truncation)]
             let parent = slot as u32;
-            for target in &targets {
-                if let Some(&child) = slots.get(*target) {
+            for &child in &targets {
+                if (child as usize) < count {
                     in_degree[child as usize] += 1;
                     edges.push((child, parent));
                 }
@@ -114,7 +108,7 @@ impl LazyIndex {
     }
 
     #[inline]
-    pub(super) fn steps(&self, slot: usize, fragments: &[WebUIFragment]) -> &[Step] {
+    pub(super) fn steps(&self, slot: usize, ops: &[CompactOp]) -> &[Step] {
         if self.flags.get(slot).copied().unwrap_or(0) == 0 {
             return &[];
         }
@@ -124,27 +118,29 @@ impl LazyIndex {
         if let Some(steps) = cell.get() {
             return steps;
         }
-        Self::init_steps_cold(cell, fragments)
+        Self::init_steps_cold(cell, ops)
     }
 
     #[cold]
     #[inline(never)]
-    fn init_steps_cold<'a>(
-        cell: &'a OnceLock<Box<[Step]>>,
-        fragments: &[WebUIFragment],
-    ) -> &'a [Step] {
-        cell.get_or_init(|| compile_steps(fragments).into_boxed_slice())
+    fn init_steps_cold<'a>(cell: &'a OnceLock<Box<[Step]>>, ops: &[CompactOp]) -> &'a [Step] {
+        cell.get_or_init(|| compile_steps(ops).into_boxed_slice())
     }
 }
 
-fn route_targets<'a>(route: &'a WebUiFragmentRoute, targets: &mut Vec<&'a str>) {
-    let mut pending = vec![route];
-    while let Some(route) = pending.pop() {
-        targets.push(route.fragment_id.as_str());
-        if !route.content_fragment_id.is_empty() {
-            targets.push(route.content_fragment_id.as_str());
+fn route_targets(protocol: &CompactProtocol, root_idx: u32, targets: &mut Vec<u32>) {
+    let mut pending = vec![root_idx];
+    while let Some(idx) = pending.pop() {
+        let Some(route) = protocol.routes.get(idx as usize) else {
+            continue;
+        };
+        if !route.target_frag.is_none() {
+            targets.push(route.target_frag.0);
         }
-        pending.extend(&route.children);
+        if !route.content_frag.is_none() {
+            targets.push(route.content_frag.0);
+        }
+        pending.extend_from_slice(protocol.route_child_indices(route));
     }
 }
 
@@ -173,25 +169,30 @@ fn propagate(flags: &mut [u8], offsets: &[u32], parents: &[u32]) {
 
 #[cold]
 #[inline(never)]
-fn compile_steps(fragments: &[WebUIFragment]) -> Vec<Step> {
+fn compile_steps(ops: &[CompactOp]) -> Vec<Step> {
     let mut steps = Vec::new();
     let mut attributes: Option<u32> = None;
-    for (position, fragment) in fragments.iter().enumerate() {
+    for (position, &op) in ops.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
         let pos = position as u32;
-        match fragment.fragment.as_ref() {
-            Some(Fragment::Attribute(attribute)) if attribute.attr_start => attributes = Some(pos),
-            Some(Fragment::Component(_)) => {
+        match op {
+            CompactOp::Attribute { flags, .. } if (flags & ATTR_FLAG_START) != 0 => {
+                attributes = Some(pos);
+            }
+            CompactOp::AttributeExt(_) => {
+                // `attr_start` checked via `attr_ext` if ever needed; keep step start conservative.
+            }
+            CompactOp::Component { .. } => {
                 steps.push(Step::Component {
                     position: pos,
                     attr_start: attributes.take().unwrap_or(pos),
                     attr_end: pos,
                 });
             }
-            Some(Fragment::IfCond(_)) => steps.push(Step::Condition(pos)),
-            Some(Fragment::ForLoop(_)) => steps.push(Step::Repeat(pos)),
-            Some(Fragment::Route(_)) => steps.push(Step::Route(pos)),
-            Some(Fragment::Outlet(_)) => steps.push(Step::Outlet),
+            CompactOp::IfCond { .. } => steps.push(Step::Condition(pos)),
+            CompactOp::ForLoop(_) => steps.push(Step::Repeat(pos)),
+            CompactOp::Route(_) => steps.push(Step::Route(pos)),
+            CompactOp::Outlet { .. } => steps.push(Step::Outlet),
             _ => {}
         }
     }

@@ -12,7 +12,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use webui_protocol::{web_ui_fragment::Fragment, WebUIFragmentRoute, WebUIProtocol};
+#[cfg(feature = "compiler-ir")]
+use webui_protocol::WebUIProtocol;
+use webui_protocol::{CompactOp, CompactProtocol, FragId};
 
 use crate::html_encode::encode_safe;
 use crate::route_matcher::resolve_route_path_cow;
@@ -102,29 +104,34 @@ pub struct MpaRoutePatterns {
 }
 
 /// Collect sorted, deduplicated safe GET route patterns AND auto-excluded
-/// mutating/action route patterns reachable from `entry_id`.
+/// mutating/action route patterns reachable from `entry_slot` in a compact protocol.
 #[must_use]
-pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> MpaRoutePatterns {
+pub(crate) fn collect_mpa_route_patterns_compact(
+    protocol: &CompactProtocol,
+    entry_slot: FragId,
+) -> MpaRoutePatterns {
     let mut allow: BTreeSet<String> = BTreeSet::new();
     let mut exclude: BTreeSet<String> = BTreeSet::new();
-    let mut visited_records: HashSet<&str> = HashSet::new();
-    let mut record_stack: Vec<&str> = vec![entry_id];
+    let mut visited_records: HashSet<FragId> = HashSet::new();
+    let mut record_stack: Vec<FragId> = vec![entry_slot];
 
-    while let Some(record_id) = record_stack.pop() {
-        if !visited_records.insert(record_id) {
+    while let Some(slot) = record_stack.pop() {
+        if !visited_records.insert(slot) {
             continue;
         }
-        let Some(list) = protocol.fragments.get(record_id) else {
-            continue;
-        };
-        for frag in &list.fragments {
-            match frag.fragment.as_ref() {
-                Some(Fragment::Route(route)) => {
-                    collect_route_patterns_iterative(route, &mut allow, &mut exclude);
+        for &op in protocol.body.slot_ops(slot.0 as usize) {
+            match op {
+                CompactOp::Route(route_idx) => {
+                    collect_compact_route_patterns(protocol, route_idx, &mut allow, &mut exclude);
                 }
-                Some(Fragment::Component(comp)) => record_stack.push(&comp.fragment_id),
-                Some(Fragment::IfCond(ic)) => record_stack.push(&ic.fragment_id),
-                Some(Fragment::ForLoop(fl)) => record_stack.push(&fl.fragment_id),
+                CompactOp::Component { target, .. } | CompactOp::IfCond { target, .. } => {
+                    record_stack.push(target);
+                }
+                CompactOp::ForLoop(idx) => {
+                    if let Some(fl) = protocol.body.for_loops.get(idx as usize) {
+                        record_stack.push(fl.target);
+                    }
+                }
                 _ => {}
             }
         }
@@ -136,38 +143,55 @@ pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> M
     }
 }
 
+/// Collect sorted, deduplicated safe GET route patterns AND auto-excluded
+/// mutating/action route patterns reachable from `entry_id`.
+#[cfg(feature = "compiler-ir")]
+#[must_use]
+pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> MpaRoutePatterns {
+    let Ok(compact) = CompactProtocol::from_ir(protocol) else {
+        return MpaRoutePatterns::default();
+    };
+    let Some(entry_slot) = compact.named_root(entry_id) else {
+        return MpaRoutePatterns::default();
+    };
+    collect_mpa_route_patterns_compact(&compact, entry_slot)
+}
+
 /// Collect sorted, deduplicated URLPattern `href_matches` globs for all
 /// declared non-mutating GET `<route>` definitions reachable from `entry_id`.
 ///
 /// Routes with non-empty `invalidates` (mutation routes) or action-like path
 /// segments (`action`, `logout`, `signout`, `delete`, `edit`, `add`, `new`)
 /// are excluded automatically so speculation never triggers side-effecting URLs.
+#[cfg(feature = "compiler-ir")]
 #[must_use]
 pub fn collect_get_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> Vec<String> {
     collect_mpa_route_patterns(protocol, entry_id).allow
 }
 
-fn collect_route_patterns_iterative(
-    root: &WebUIFragmentRoute,
+fn collect_compact_route_patterns(
+    protocol: &CompactProtocol,
+    root_idx: u32,
     allow: &mut BTreeSet<String>,
     exclude: &mut BTreeSet<String>,
 ) {
-    let mut stack: Vec<(String, bool, &WebUIFragmentRoute)> = vec![("/".to_string(), false, root)];
-    while let Some((prefix, parent_mutating, route)) = stack.pop() {
-        let joined = resolve_route_path_cow(&route.path, &prefix).into_owned();
+    let mut stack: Vec<(String, bool, u32)> = vec![("/".to_string(), false, root_idx)];
+    while let Some((prefix, parent_mutating, route_idx)) = stack.pop() {
+        let Some(route) = protocol.routes.get(route_idx as usize) else {
+            continue;
+        };
+        let joined = resolve_route_path_cow(protocol.str(route.path), &prefix).into_owned();
         let is_mutating =
-            parent_mutating || !route.invalidates.is_empty() || path_looks_mutating(&joined);
+            parent_mutating || route.invalidates_len > 0 || path_looks_mutating(&joined);
         if let Some(pattern) = route_path_to_url_pattern(&joined) {
             if is_mutating {
                 exclude.insert(pattern);
-            } else if route.exact || route.children.is_empty() {
-                // Only add leaf routes or exact routes so a catch-all "/" shell
-                // does not silently match excluded child mutation routes.
+            } else if route.exact() || route.children_len == 0 {
                 allow.insert(pattern);
             }
         }
-        for child in &route.children {
-            stack.push((joined.clone(), is_mutating, child));
+        for &child_idx in protocol.route_child_indices(route) {
+            stack.push((joined.clone(), is_mutating, child_idx));
         }
     }
 }
@@ -348,7 +372,7 @@ fn write_script_safe_json_string(writer: &mut dyn ResponseWriter, value: &str) -
 mod tests {
     use super::*;
     use std::collections::HashMap;
-    use webui_protocol::{FragmentList, WebUIFragment};
+    use webui_protocol::{FragmentList, WebUIFragment, WebUiFragmentRoute as WebUIFragmentRoute};
 
     fn route(
         path: &str,

@@ -32,7 +32,7 @@ use super::{
     SEC_CLIENT_FRAGS, SEC_COMPONENTS, SEC_HEADER, SEC_HYDRATION_READS, SEC_MODULE_PRELOADS,
     SEC_NAMED_ROOTS, SEC_ROUTES, SEC_STYLE_CHUNKS, SEC_STYLE_CLOSURES, SEC_TOKENS, SIGNAL_FLAG_RAW,
     SIGNAL_FLAG_RAW_TEXT_CONTEXT, SLOT_FLAG_CONTAINS_BOUNDARY, SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
-    SLOT_FLAG_HAS_ROUTES,
+    SLOT_FLAG_HAS_ROUTES, SLOT_FLAG_MISSING,
 };
 use crate::attrs::attribute_to_camel;
 use crate::enums::{
@@ -45,10 +45,14 @@ use crate::ir::{
 use crate::{ProtocolError, Result};
 
 impl CompactProtocol {
-    /// Lower a validated build-time [`WebUiProtocol`] IR into an immutable,
-    /// deterministic [`CompactProtocol`] arena.
+    /// Lower a build-time [`WebUiProtocol`] IR into an immutable, deterministic
+    /// [`CompactProtocol`] arena.
+    ///
+    /// Does not run full semantic [`WebUiProtocol::validate`] so runtime error-path
+    /// tests (dangling fragment targets, unbalanced streaming boundaries) lower
+    /// faithfully via [`SLOT_FLAG_MISSING`] / sentinel offsets; [`WebUiProtocol::to_protobuf`]
+    /// validates before emitting wire bytes.
     pub fn from_ir(ir: &WebUiProtocol) -> Result<Self> {
-        ir.validate()?;
         lower_protocol(ir).map_err(wup_encode_error)
     }
 
@@ -74,7 +78,11 @@ pub(crate) fn sid(ids: &HashMap<String, StrId>, value: &str) -> StrId {
 
 fn lower_protocol(ir: &WebUiProtocol) -> std::result::Result<CompactProtocol, WupError> {
     let mut frag_keys: Vec<&str> = ir.fragments.keys().map(String::as_str).collect();
-    let named_set = collect_named_root_ids(ir, &frag_keys);
+    let (mut named_set, dangling) = collect_named_root_ids(ir, &frag_keys);
+    for missing in dangling {
+        frag_keys.push(missing);
+        named_set.insert(missing);
+    }
     // Place named roots first (`0..named_count`, smallest 1-byte varints!),
     // followed by unnamed synthetic slots — deterministic and idempotent under `to_ir()`.
     frag_keys.sort_unstable_by(|a, b| {
@@ -205,9 +213,13 @@ fn lower_protocol(ir: &WebUiProtocol) -> std::result::Result<CompactProtocol, Wu
 /// Determine the minimal set of fragment IDs that must retain string names in
 /// `SEC_NAMED_ROOTS`. All internal synthetic IDs (`if-*`, `for-*`, `attr-*`,
 /// route content, boundary fallbacks) are omitted from the wire and string pool.
-fn collect_named_root_ids<'a>(ir: &'a WebUiProtocol, frag_keys: &[&'a str]) -> HashSet<&'a str> {
+fn collect_named_root_ids<'a>(
+    ir: &'a WebUiProtocol,
+    frag_keys: &[&'a str],
+) -> (HashSet<&'a str>, HashSet<&'a str>) {
     let mut named: HashSet<&'a str> = HashSet::new();
     let mut has_incoming: HashSet<&'a str> = HashSet::with_capacity(frag_keys.len());
+    let mut dangling: HashSet<&'a str> = HashSet::new();
 
     for tag in ir.components.keys() {
         named.insert(tag.as_str());
@@ -219,29 +231,38 @@ fn collect_named_root_ids<'a>(ir: &'a WebUiProtocol, frag_keys: &[&'a str]) -> H
         named.insert(id.as_str());
     }
 
+    let mut note_target = |id: &'a str| {
+        if !id.is_empty() {
+            has_incoming.insert(id);
+            if !ir.fragments.contains_key(id) {
+                dangling.insert(id);
+            }
+        }
+    };
+
     for list in ir.fragments.values() {
         for item in &list.fragments {
             match item.fragment.as_ref() {
                 Some(Fragment::Component(c)) => {
                     named.insert(c.fragment_id.as_str());
-                    has_incoming.insert(c.fragment_id.as_str());
+                    note_target(c.fragment_id.as_str());
                 }
                 Some(Fragment::IfCond(ic)) => {
-                    has_incoming.insert(ic.fragment_id.as_str());
+                    note_target(ic.fragment_id.as_str());
                     if ic.lazy {
                         named.insert(ic.fragment_id.as_str());
                     }
                 }
                 Some(Fragment::ForLoop(fl)) => {
-                    has_incoming.insert(fl.fragment_id.as_str());
+                    note_target(fl.fragment_id.as_str());
                 }
                 Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                    has_incoming.insert(attr.template.as_str());
+                    note_target(attr.template.as_str());
                 }
                 Some(Fragment::Boundary(b)) => {
                     named.insert(b.owner_fragment_id.as_str());
                     if !b.fallback_fragment_id.is_empty() {
-                        has_incoming.insert(b.fallback_fragment_id.as_str());
+                        note_target(b.fallback_fragment_id.as_str());
                     }
                 }
                 Some(Fragment::Route(r)) => {
@@ -249,10 +270,10 @@ fn collect_named_root_ids<'a>(ir: &'a WebUiProtocol, frag_keys: &[&'a str]) -> H
                     while let Some(route) = stack.pop() {
                         if !route.fragment_id.is_empty() {
                             named.insert(route.fragment_id.as_str());
-                            has_incoming.insert(route.fragment_id.as_str());
+                            note_target(route.fragment_id.as_str());
                         }
                         if !route.content_fragment_id.is_empty() {
-                            has_incoming.insert(route.content_fragment_id.as_str());
+                            note_target(route.content_fragment_id.as_str());
                         }
                         stack.extend(route.children.iter());
                     }
@@ -268,7 +289,7 @@ fn collect_named_root_ids<'a>(ir: &'a WebUiProtocol, frag_keys: &[&'a str]) -> H
             named.insert(key);
         }
     }
-    named
+    (named, dangling)
 }
 
 fn count_fragment_list_strings(list: &FragmentList, spb: &mut StringPoolBuilder) {
@@ -364,6 +385,9 @@ impl<'a> LowerBodyCtx<'a> {
         self.slot_offsets.push(0);
         for &key in frag_keys {
             let Some(list) = self.ir.fragments.get(key) else {
+                self.slot_flags.push(SLOT_FLAG_MISSING);
+                let end = u32::try_from(self.ops.len()).map_err(|_| WupError::VarintOverflow)?;
+                self.slot_offsets.push(end);
                 continue;
             };
             let slot_start = self.ops.len();

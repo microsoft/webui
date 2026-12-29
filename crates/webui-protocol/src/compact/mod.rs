@@ -78,6 +78,9 @@ pub(crate) const OP_BOUNDARY_END: u8 = 0x12;
 pub const SLOT_FLAG_CONTAINS_BOUNDARY: u8 = 1 << 0;
 pub const SLOT_FLAG_HAS_ROUTES: u8 = 1 << 1;
 pub const SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR: u8 = 1 << 2;
+/// Sentinel slot emitted only for dangling target IDs in malformed/test protocols
+/// so runtime reports `MissingFragment(exact_name)` and `to_ir()` stays lossless.
+pub const SLOT_FLAG_MISSING: u8 = 1 << 3;
 
 // ── Signal flags (`CompactOp::Signal.flags`) ────────────────────────────
 pub const SIGNAL_FLAG_RAW: u8 = 1 << 0;
@@ -603,6 +606,64 @@ impl CompactReadField {
     }
 }
 
+impl CompactHydrationReads {
+    #[inline]
+    #[must_use]
+    pub fn plan_roots(&self, plan: &CompactReadPlan) -> &[CompactReadRoot] {
+        let s = plan.roots_start as usize;
+        let e = s.saturating_add(plan.roots_len as usize);
+        self.roots.get(s..e).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn plan_nodes(&self, plan: &CompactReadPlan) -> &[CompactReadNode] {
+        let s = plan.nodes_start as usize;
+        let e = s.saturating_add(plan.nodes_len as usize);
+        self.nodes.get(s..e).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn node_values(&self, node: &CompactReadNode) -> &[CompactReadPath] {
+        let s = node.vals_start as usize;
+        let e = s.saturating_add(node.vals_len as usize);
+        self.paths.get(s..e).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn node_repeats(&self, node: &CompactReadNode) -> &[CompactReadRepeat] {
+        let s = node.reps_start as usize;
+        let e = s.saturating_add(node.reps_len as usize);
+        self.repeats.get(s..e).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn node_scopes(&self, node: &CompactReadNode) -> &[CompactReadScope] {
+        let s = node.scopes_start as usize;
+        let e = s.saturating_add(node.scopes_len as usize);
+        self.scopes.get(s..e).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn path_fields(&self, path: &CompactReadPath) -> &[CompactReadField] {
+        let s = path.fields_start as usize;
+        let e = s.saturating_add(path.fields_len as usize);
+        self.fields.get(s..e).unwrap_or(&[])
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn repeat_fields(&self, rep: &CompactReadRepeat) -> &[CompactReadField] {
+        let s = rep.fields_start as usize;
+        let e = s.saturating_add(rep.fields_len as usize);
+        self.fields.get(s..e).unwrap_or(&[])
+    }
+}
+
 /// Immutable, compact `WUP2` protocol representation owned directly by
 /// `webui-handler::Protocol` at runtime (~25 total heap allocations).
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -659,15 +720,24 @@ impl CompactProtocol {
         self.body.strings.get(id)
     }
 
-    /// Look up a named fragment root (entry, component tag, or lazy fragment) in O(log N).
+    /// Look up a named fragment root (entry, component tag, or lazy fragment) in O(log N),
+    /// falling back to canonical synthetic slot IDs (`~f{slot:06}`) emitted by `to_ir()`.
     #[inline]
     #[must_use]
     pub fn named_root(&self, name: &str) -> Option<FragId> {
         let strings = &self.body.strings;
-        self.named_roots
+        if let Ok(idx) = self
+            .named_roots
             .binary_search_by(|(sid, _)| strings.get(*sid).cmp(name))
-            .ok()
-            .map(|idx| self.named_roots[idx].1)
+        {
+            let slot = self.named_roots[idx].1;
+            return ((self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_MISSING) == 0)
+                .then_some(slot);
+        }
+        parse_synthetic_slot_id(name, self.body.slot_count()).filter(|&slot| {
+            (self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_MISSING) == 0
+                && self.slot_name(slot).is_none()
+        })
     }
 
     /// Look up a component's dense [`CompId`] by tag name in O(log N).
@@ -828,6 +898,192 @@ impl CompactProtocol {
         self.route_tags.get(s..e).unwrap_or(&[])
     }
 
+    /// Look up the authored string name of a fragment slot in O(1) when named.
+    #[inline]
+    #[must_use]
+    pub fn slot_name(&self, slot: FragId) -> Option<&str> {
+        if slot.is_none() {
+            return None;
+        }
+        if let Some(&(sid, fid)) = self.named_roots.get(slot.0 as usize) {
+            if fid == slot {
+                return Some(self.body.strings.get(sid));
+            }
+        }
+        self.named_roots
+            .iter()
+            .find(|(_, fid)| *fid == slot)
+            .map(|(sid, _)| self.body.strings.get(*sid))
+    }
+
+    /// Return whether a component authored a declarative Shadow DOM root.
+    #[inline]
+    #[must_use]
+    pub fn component_uses_shadow_dom(&self, tag: &str) -> bool {
+        self.component_by_tag(tag)
+            .is_some_and(|c| c.uses_shadow_dom())
+    }
+
+    /// Borrow a client template payload without assigning a component host to it.
+    #[must_use]
+    pub fn client_template(&self, id: &str) -> Option<crate::ClientTemplatePayload<'_>> {
+        if let Some(c) = self.component_by_tag(id) {
+            return Some(crate::ClientTemplatePayload {
+                id: self.str(c.tag),
+                legacy_html: self.str(c.template),
+                has_webui_template: c.has_client_template(),
+                is_template_host: c.is_template_host(),
+            });
+        }
+        self.client_fragment(id)
+            .map(|cf| crate::ClientTemplatePayload {
+                id: self.str(cf.id),
+                legacy_html: "",
+                has_webui_template: true,
+                is_template_host: false,
+            })
+    }
+
+    /// Return the effective [`CssStrategy`] for a bundled style chunk.
+    #[inline]
+    #[must_use]
+    pub fn style_chunk_css_strategy(&self, chunk: &CompactStyleChunk) -> CssStrategy {
+        chunk.css_strategy.unwrap_or(self.css_strategy)
+    }
+
+    /// Return whether the protocol default, any component/chunk, or any asset preload uses `strategy`.
+    #[must_use]
+    pub fn uses_css_strategy(&self, strategy: CssStrategy) -> bool {
+        self.css_strategy == strategy
+            || (strategy == CssStrategy::Link && !self.asset_style_preloads.is_empty())
+            || self
+                .components
+                .iter()
+                .any(|c| self.component_css_strategy(c) == strategy)
+            || self
+                .style_chunks
+                .iter()
+                .any(|c| self.style_chunk_css_strategy(c) == strategy)
+    }
+
+    /// Return the stored style resource and effective strategy for a component tag.
+    #[inline]
+    #[must_use]
+    pub fn component_style_resource_with_strategy(&self, tag: &str) -> Option<(&str, CssStrategy)> {
+        let comp = self.component_by_tag(tag)?;
+        let (res, strategy) = self.component_style_resource(comp);
+        res.map(|r| (r, strategy))
+    }
+
+    /// Return the stored style resource for a component tag.
+    #[inline]
+    #[must_use]
+    pub fn component_style_resource_by_tag(&self, tag: &str) -> Option<&str> {
+        let comp = self.component_by_tag(tag)?;
+        self.component_style_resource(comp).0
+    }
+
+    /// Borrow the component-tag `StrId` slice for a bundled style chunk.
+    #[inline]
+    #[must_use]
+    pub fn style_chunk_members(&self, chunk: u32) -> Option<&[StrId]> {
+        let ch = self.style_chunks.get(chunk as usize)?;
+        let s = ch.tags_start as usize;
+        let e = s.saturating_add(ch.tags_len as usize);
+        self.style_chunk_tags.get(s..e)
+    }
+
+    /// Map every component whose stylesheet a bundled chunk covers to that chunk's index.
+    #[must_use]
+    pub fn style_chunk_index(&self) -> std::collections::HashMap<&str, u32> {
+        let mut index = std::collections::HashMap::new();
+        for (pos, chunk) in self.style_chunks.iter().enumerate() {
+            let Ok(pos_u32) = u32::try_from(pos) else {
+                break;
+            };
+            let s = chunk.tags_start as usize;
+            let e = s.saturating_add(chunk.tags_len as usize);
+            let members = self.style_chunk_tags.get(s..e).unwrap_or(&[]);
+            index.reserve(members.len());
+            for &tag_id in members {
+                index.insert(self.str(tag_id), pos_u32);
+            }
+        }
+        index
+    }
+
+    /// Number of delivery units `closure` walks in cascade order.
+    #[inline]
+    #[must_use]
+    pub const fn style_closure_unit_count(closure: &CompactStyleClosure) -> usize {
+        if closure.chunks_len == 0 {
+            closure.tags_len as usize
+        } else {
+            closure.chunks_len as usize
+        }
+    }
+
+    /// Resolve one position of `closure` to the resource that delivers it.
+    #[must_use]
+    pub fn style_closure_unit<'a>(
+        &'a self,
+        closure: &CompactStyleClosure,
+        chunk_index: &std::collections::HashMap<&str, u32>,
+        position: usize,
+    ) -> Option<crate::StyleClosureUnit<'a>> {
+        let chunks = self.style_closure_chunks(closure);
+        let chunk_idx = if chunks.is_empty() {
+            let tags = self.style_closure_tags(closure);
+            let &tag_id = tags.get(position)?;
+            let tag = self.str(tag_id);
+            let fallback = || {
+                let (resource, strategy) = self.component_by_tag(tag).map_or_else(
+                    || (None, self.css_strategy),
+                    |c| self.component_style_resource(c),
+                );
+                Some(crate::StyleClosureUnit {
+                    name: tag,
+                    resource,
+                    chunk: None,
+                    strategy,
+                })
+            };
+            let Some(&idx) = chunk_index.get(tag) else {
+                return fallback();
+            };
+            let Some(members) = self.style_chunk_members(idx) else {
+                return fallback();
+            };
+            let Some(member_pos) = members.iter().position(|&m| self.str(m) == tag) else {
+                return fallback();
+            };
+            let Some(start) = position.checked_sub(member_pos) else {
+                return fallback();
+            };
+            let Some(end) = start.checked_add(members.len()) else {
+                return fallback();
+            };
+            if tags.get(start..end) != Some(members) {
+                return fallback();
+            }
+            idx
+        } else {
+            *chunks.get(position)?
+        };
+        let record = self.style_chunks.get(chunk_idx as usize)?;
+        let strategy = self.style_chunk_css_strategy(record);
+        let res_id = match strategy {
+            CssStrategy::Link => record.css_href,
+            CssStrategy::Style | CssStrategy::Module => record.css,
+        };
+        Some(crate::StyleClosureUnit {
+            name: self.str(record.name),
+            resource: (!res_id.is_empty()).then(|| self.str(res_id)),
+            chunk: Some(chunk_idx),
+            strategy,
+        })
+    }
+
     /// Borrow invalidation-tag `StrId`s for `route`.
     #[inline]
     #[must_use]
@@ -836,4 +1092,19 @@ impl CompactProtocol {
         let e = s.saturating_add(route.invalidates_len as usize);
         self.route_tags.get(s..e).unwrap_or(&[])
     }
+}
+
+/// Parse a canonical synthetic slot ID (`~f{slot:06}`) generated by `to_ir()`.
+#[inline]
+fn parse_synthetic_slot_id(name: &str, slot_count: usize) -> Option<FragId> {
+    let digits = name.strip_prefix("~f")?;
+    if digits.len() < 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx: u32 = digits.parse().ok()?;
+    // Enforce canonical zero-padded representation (`~f000001`, not `~f0000001`).
+    if digits.len() > 6 && digits.starts_with('0') {
+        return None;
+    }
+    ((idx as usize) < slot_count).then_some(FragId(idx))
 }

@@ -224,15 +224,14 @@ impl WebUIHandler {
         );
         if has_link_strategy || has_module_strategy {
             for &name in &new_template_tags {
-                let Some(component) = context.protocol.components.get(name) else {
+                let Some(component) = context.protocol.component_by_tag(name) else {
                     continue;
                 };
-                match context.protocol.component_data_css_strategy(component) {
+                match context.protocol.component_css_strategy(component) {
                     CssStrategy::Style => {}
                     CssStrategy::Link => {
-                        let href = component.css_href.as_str();
-                        if !href.is_empty() {
-                            css_hrefs.push(href);
+                        if !component.css_href.is_empty() {
+                            css_hrefs.push(context.protocol.str(component.css_href));
                         }
                     }
                     CssStrategy::Module => {
@@ -240,7 +239,8 @@ impl WebUIHandler {
                             style_specs.push(name);
                             // Rendered components already emitted their own import maps.
                             if !context.rendered_components.contains(name) {
-                                deferred_css_modules.push((name, component.css.as_str()));
+                                deferred_css_modules
+                                    .push((name, context.protocol.str(component.css)));
                             }
                         }
                     }

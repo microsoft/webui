@@ -8,9 +8,9 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 use serde_json::Value;
+use webui_protocol::compact::{CompactForLoop, CompactVirtualConfig};
 use webui_protocol::{
-    ConditionExpr, VirtualAnchor, VirtualContainerKind, VirtualMode, VirtualRepeatConfig,
-    WebUIFragmentFor, VIRTUAL_BASE_CSS,
+    CompactProtocol, CondId, VirtualAnchor, VirtualContainerKind, VirtualMode, VIRTUAL_BASE_CSS,
 };
 
 use crate::{
@@ -31,9 +31,8 @@ pub(crate) const VIRTUAL_SEED_VERSION: u8 = 1;
 
 /// Named request specification for rendering a virtualized `<for>` loop.
 pub(crate) struct VirtualForSpec<'protocol> {
-    pub(crate) for_loop: &'protocol WebUIFragmentFor,
-    pub(crate) config: &'protocol VirtualRepeatConfig,
-    pub(crate) target: Option<usize>,
+    pub(crate) for_loop: CompactForLoop,
+    pub(crate) config: &'protocol CompactVirtualConfig,
 }
 
 struct VirtualSpacerSpec<'a> {
@@ -59,7 +58,7 @@ struct VirtualRenderPlan<'a> {
 
 struct StickySearchSpec<'a> {
     item_name: &'a str,
-    condition: Option<&'a ConditionExpr>,
+    condition: CondId,
     before_index: usize,
 }
 
@@ -198,7 +197,8 @@ impl VirtualSsrState {
     fn append_grid_ssr_styles(
         &mut self,
         ids: GridSsrStyleIds,
-        config: &VirtualRepeatConfig,
+        protocol: &CompactProtocol,
+        config: &CompactVirtualConfig,
         window: &ComputedVirtualWindow,
     ) {
         let Some((col_start, col_count, total_cols, inline_start, inline_end)) = window.grid else {
@@ -206,8 +206,8 @@ impl VirtualSsrState {
         };
         let row_size = positive_px(config.row_size);
         let col_size = positive_px(config.column_size);
-        let row_unit = css_length_unit(&config.row_unit);
-        let col_unit = css_length_unit(&config.column_unit);
+        let row_unit = css_length_unit(protocol.str(config.row_unit));
+        let col_unit = css_length_unit(protocol.str(config.column_unit));
         let full_inline = (total_cols as f64) * col_size;
 
         let buf = self.active_style_buffer();
@@ -412,7 +412,7 @@ fn positive_px(value: f64) -> f64 {
 }
 
 #[inline]
-fn resolved_ssr_window_rows(config: &VirtualRepeatConfig) -> Option<usize> {
+fn resolved_ssr_window_rows(config: &CompactVirtualConfig) -> Option<usize> {
     config
         .ssr_window_rows
         .map(|rows| usize::try_from(rows).unwrap_or(usize::MAX))
@@ -420,15 +420,15 @@ fn resolved_ssr_window_rows(config: &VirtualRepeatConfig) -> Option<usize> {
 
 /// Compute the bounded SSR window for resident 1D, sparse 1D, or 2D uniform grid modes.
 pub(crate) fn compute_virtual_window(
-    config: &VirtualRepeatConfig,
+    config: &CompactVirtualConfig,
     items_len: usize,
     sparse_count: Option<usize>,
     sparse_start: Option<usize>,
     resolved_columns: Option<usize>,
 ) -> ComputedVirtualWindow {
     let is_sparse = !config.count_path.is_empty();
-    let mode = VirtualMode::try_from(config.mode).unwrap_or(VirtualMode::Fixed);
-    let anchor = VirtualAnchor::try_from(config.anchor).unwrap_or(VirtualAnchor::Start);
+    let mode = config.mode;
+    let anchor = config.anchor;
     let row_size = positive_px(config.row_size);
 
     if mode == VirtualMode::Grid {
@@ -487,7 +487,7 @@ pub(crate) fn compute_virtual_window(
 }
 
 fn compute_grid_window(
-    config: &VirtualRepeatConfig,
+    config: &CompactVirtualConfig,
     items_len: usize,
     sparse_and_cols: (Option<usize>, Option<usize>, Option<usize>),
     row_size: f64,
@@ -595,8 +595,9 @@ impl WebUIHandler {
         spec: VirtualForSpec<'protocol>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
+        let collection = context.protocol.str(spec.for_loop.collection);
         let source = if let Some(items) = resolve_borrowed_collection(
-            &spec.for_loop.collection,
+            collection,
             &context.loop_vars,
             context.visible_loop_scope,
             LocalValueSources {
@@ -607,12 +608,11 @@ impl WebUIHandler {
         ) {
             VirtualItemSource::Borrowed(items)
         } else {
-            let items = match self.resolve_value_owned(&spec.for_loop.collection, context) {
+            let items = match self.resolve_value_owned(collection, context) {
                 Some(Value::Array(arr)) => arr,
                 Some(_) => {
                     return Err(HandlerError::TypeError(format!(
-                        "Collection '{}' is not an array",
-                        spec.for_loop.collection
+                        "Collection '{collection}' is not an array"
                     )));
                 }
                 None => Vec::new(),
@@ -651,9 +651,10 @@ impl WebUIHandler {
     ) -> Result<()> {
         context.virtual_ssr.mark_active_shadow_virtual();
         let vcfg = spec.config;
-        let sparse_count = self.resolve_virtual_usize(&vcfg.count_path, context);
-        let sparse_start = self.resolve_virtual_usize(&vcfg.start_path, context);
-        let resolved_columns = self.resolve_virtual_usize(&vcfg.columns_path, context);
+        let protocol = context.protocol;
+        let sparse_count = self.resolve_virtual_usize(protocol.str(vcfg.count_path), context);
+        let sparse_start = self.resolve_virtual_usize(protocol.str(vcfg.start_path), context);
+        let resolved_columns = self.resolve_virtual_usize(protocol.str(vcfg.columns_path), context);
         let window = compute_virtual_window(
             vcfg,
             source.len(),
@@ -661,11 +662,10 @@ impl WebUIHandler {
             sparse_start,
             resolved_columns,
         );
-        let container_kind = VirtualContainerKind::try_from(vcfg.container_kind)
-            .unwrap_or(VirtualContainerKind::VirtualContainerBlock);
+        let container_kind = vcfg.container_kind;
         let is_grid = container_kind == VirtualContainerKind::VirtualContainerGrid2d;
         let seed_id = context.virtual_ssr.alloc_seed_id();
-        let item_name = spec.for_loop.item.as_str();
+        let item_name = protocol.str(spec.for_loop.item);
 
         let saved_value = context.local_vars.remove(item_name);
         let saved_borrowed = context.local_borrowed_vars.remove(item_name);
@@ -686,7 +686,7 @@ impl WebUIHandler {
             self.find_preceding_sticky_index(
                 StickySearchSpec {
                     item_name,
-                    condition: vcfg.sticky_condition.as_ref(),
+                    condition: vcfg.sticky_condition,
                     before_index: window.global_start,
                 },
                 &mut source,
@@ -754,8 +754,14 @@ impl WebUIHandler {
         let start_token = if is_grid { "grid-start" } else { "start" };
         let end_token = if is_grid { "grid-end" } else { "end" };
 
+        let for_name = context
+            .protocol
+            .slot_name(spec.for_loop.target)
+            .unwrap_or("");
+        let row_unit = context.protocol.str(spec.config.row_unit);
+
         if let Some(plugin) = &mut context.plugin {
-            plugin.on_for_start(&spec.for_loop.fragment_id, context.writer)?;
+            plugin.on_for_start(for_name, context.writer)?;
         }
 
         let mut flat_grid_end_id = None;
@@ -771,7 +777,7 @@ impl WebUIHandler {
                     seed_id: Some(seed_id),
                     forced_spacer_id: None,
                 },
-                (before_amt, &spec.config.row_unit),
+                (before_amt, row_unit),
                 context,
             )?;
             context.writer.write("<!--wvs-->")?;
@@ -785,7 +791,7 @@ impl WebUIHandler {
                     seed_id: None,
                     forced_spacer_id: None,
                 },
-                (gap_amt, &spec.config.row_unit),
+                (gap_amt, row_unit),
                 context,
             )?;
         } else if is_grid {
@@ -799,6 +805,7 @@ impl WebUIHandler {
                     end_spacer_id: flat_grid_end_id,
                     seed_id,
                 },
+                context.protocol,
                 spec.config,
                 window,
             );
@@ -821,7 +828,7 @@ impl WebUIHandler {
                     seed_id: Some(seed_id),
                     forced_spacer_id: None,
                 },
-                (window.top_px, &spec.config.row_unit),
+                (window.top_px, row_unit),
                 context,
             )?;
         }
@@ -864,13 +871,13 @@ impl WebUIHandler {
                     seed_id: None,
                     forced_spacer_id: None,
                 },
-                (window.bottom_px, &spec.config.row_unit),
+                (window.bottom_px, row_unit),
                 context,
             )?;
         }
 
         if let Some(plugin) = &mut context.plugin {
-            plugin.on_for_end(&spec.for_loop.fragment_id, context.writer)?;
+            plugin.on_for_end(for_name, context.writer)?;
         }
         Ok(())
     }
@@ -942,7 +949,7 @@ impl WebUIHandler {
         index: usize,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        let item_name = spec.for_loop.item.as_str();
+        let item_name = context.protocol.str(spec.for_loop.item);
         match source {
             VirtualItemSource::Borrowed(items) => {
                 let Some(item) = items.get(index) else {
@@ -954,8 +961,7 @@ impl WebUIHandler {
                     value: item,
                 });
                 context.visible_loop_scope.end = context.loop_vars.len();
-                let res =
-                    self.process_fragment_target(spec.target, &spec.for_loop.fragment_id, context);
+                let res = self.process_fragment_slot(spec.for_loop.target, context);
                 context.loop_vars.pop();
                 context.visible_loop_scope = saved_scope;
                 res
@@ -964,7 +970,7 @@ impl WebUIHandler {
                 if let Some(slot) = context.local_vars.get_mut(item_name) {
                     *slot = ScopeEntry::Present(std::mem::take(&mut items[index]));
                 }
-                self.process_fragment_target(spec.target, &spec.for_loop.fragment_id, context)
+                self.process_fragment_slot(spec.for_loop.target, context)
             }
         }
     }
@@ -975,9 +981,10 @@ impl WebUIHandler {
         source: &mut VirtualItemSource<'state>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<Option<usize>> {
-        let Some(cond) = search.condition else {
+        if search.condition.is_none() {
             return Ok(None);
-        };
+        }
+        let cond = search.condition;
         let item_name = search.item_name;
         let limit = search.before_index.min(source.len());
         match source {
@@ -1194,7 +1201,9 @@ mod tests {
     use super::*;
     use crate::{RenderOptions, WebUIHandler};
     use std::collections::HashMap;
-    use webui_protocol::{ConditionExpr, FragmentList, WebUIFragment, WebUIProtocol};
+    use webui_protocol::{
+        ConditionExpr, FragmentList, VirtualRepeatConfig, WebUIFragment, WebUIProtocol,
+    };
 
     fn make_entry_with_for(
         open_container: &str,

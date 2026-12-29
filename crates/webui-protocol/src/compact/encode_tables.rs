@@ -103,15 +103,16 @@ pub(crate) fn lower_components(
         let Some(c) = ir.components.get(tag) else {
             continue;
         };
-        let hyd_mode = u16::try_from(c.hydration_mode() as i32).unwrap_or(0) & 0b11;
-        let nav_bits: u16 = match c
-            .navigation_mode
-            .and_then(|v| StateProjectionMode::try_from(v).ok())
-        {
+        let hyd_enum =
+            StateProjectionMode::try_from(c.hydration_mode).unwrap_or(StateProjectionMode::All);
+        let hyd_mode = u16::try_from(hyd_enum as i32).unwrap_or(2) & 0b11;
+        let nav_bits: u16 = match c.navigation_mode {
             None => 0,
-            Some(StateProjectionMode::None) => 1,
-            Some(StateProjectionMode::Keys) => 2,
-            Some(StateProjectionMode::All) => 3,
+            Some(v) => match StateProjectionMode::try_from(v).unwrap_or(StateProjectionMode::All) {
+                StateProjectionMode::None => 1,
+                StateProjectionMode::Keys => 2,
+                StateProjectionMode::All => 3,
+            },
         };
         let wp = u16::try_from(c.work_policy() as i32).unwrap_or(0) & 0b111;
         let css_ov: u16 = match c.css_strategy.and_then(|v| CssStrategy::try_from(v).ok()) {
@@ -266,7 +267,7 @@ pub(crate) fn lower_client_fragments(
             entry: cf.entry,
             state_mode: cf
                 .state_mode
-                .and_then(|v| StateProjectionMode::try_from(v).ok()),
+                .map(|v| StateProjectionMode::try_from(v).unwrap_or(StateProjectionMode::All)),
             deps_start,
             deps_len,
             state_keys_start,

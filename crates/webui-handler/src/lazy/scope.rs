@@ -7,10 +7,12 @@ use crate::{
     LoopBinding, Result, ScalarBuffer, ScopeEntry, ScopeMap, VisibleLoopScope,
 };
 use serde_json::Value;
-use webui_expressions::{evaluate_with_state_resolver, ExpressionError};
-use webui_protocol::{
-    web_ui_fragment::Fragment, ConditionExpr, WebUIFragmentAttribute, WebUIProtocol,
+use webui_expressions::{evaluate_bytecode_with_state_resolver, ExpressionError};
+use webui_protocol::compact::{
+    ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_KIND_COND, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE,
+    ATTR_KIND_VALUE,
 };
+use webui_protocol::{CompactOp, CompactProtocol, CondId, FragId, StrId};
 use webui_state::{StateArrayRef, StateKind, StateRef};
 
 pub(super) struct Scope<'protocol, 'state> {
@@ -56,8 +58,15 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         )
     }
 
-    pub(super) fn condition(&self, condition: &ConditionExpr) -> Result<bool> {
-        match evaluate_with_state_resolver(condition, |path| self.resolve(path)) {
+    pub(super) fn condition(&self, protocol: &CompactProtocol, cond: CondId) -> Result<bool> {
+        let Some(tape) = protocol.body.cond_slice(cond) else {
+            return Err(HandlerError::Evaluation(
+                "Empty condition expression".to_owned(),
+            ));
+        };
+        match evaluate_bytecode_with_state_resolver(tape, &protocol.body.strings, |path| {
+            self.resolve(path)
+        }) {
             Ok(value) => Ok(value),
             Err(ExpressionError::MissingValue(_)) => Ok(false),
             Err(error) => Err(HandlerError::Evaluation(error.to_string())),
@@ -80,28 +89,51 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         }
     }
 
-    pub(super) fn attribute(
+    pub(super) fn attribute_op(
         &self,
-        attribute: &'protocol WebUIFragmentAttribute,
-        name: &'protocol str,
-        protocol: &WebUIProtocol,
+        op: CompactOp,
+        protocol: &'protocol CompactProtocol,
         target: &mut Scope<'protocol, 'state>,
     ) -> Result<()> {
-        if attribute.attr_skip {
+        let (raw_name, value_id, template_slot, cond_id, flags) = match op {
+            CompactOp::Attribute {
+                name,
+                operand,
+                flags,
+            } => {
+                let (v, t, c) = match flags & ATTR_KIND_MASK {
+                    ATTR_KIND_VALUE => (StrId(operand), FragId::NONE, CondId::NONE),
+                    ATTR_KIND_TEMPLATE => (StrId::EMPTY, FragId(operand), CondId::NONE),
+                    ATTR_KIND_COND => (StrId::EMPTY, FragId::NONE, CondId(operand)),
+                    _ => (StrId::EMPTY, FragId::NONE, CondId::NONE),
+                };
+                (name, v, t, c, flags)
+            }
+            CompactOp::AttributeExt(idx) => {
+                let Some(&ext) = protocol.body.attr_ext.get(idx as usize) else {
+                    return Ok(());
+                };
+                (ext.name, ext.value, ext.template, ext.cond, ext.flags)
+            }
+            _ => return Ok(()),
+        };
+        if (flags & ATTR_FLAG_SKIP) != 0 {
             return Ok(());
         }
-        let owned = if let Some(condition) = &attribute.condition_tree {
-            Some(Value::Bool(self.condition(condition)?))
-        } else if !attribute.template.is_empty() {
+        let name = protocol.body.prop_name(raw_name);
+        let value_str = protocol.str(value_id);
+        let owned = if !cond_id.is_none() {
+            Some(Value::Bool(self.condition(protocol, cond_id)?))
+        } else if !template_slot.is_none() {
             Some(Value::String(
-                self.template_attribute(protocol, &attribute.template)?,
+                self.template_attribute(protocol, template_slot)?,
             ))
-        } else if attribute.raw_value {
-            Some(Value::String(attribute.value.clone()))
-        } else if attribute.value.is_empty() {
+        } else if (flags & ATTR_FLAG_RAW_VALUE) != 0 {
+            Some(Value::String(value_str.to_owned()))
+        } else if value_str.is_empty() {
             None
         } else if let Some(value) = resolve_state_backed_value(
-            &attribute.value,
+            value_str,
             self.loops,
             self.scope.visible,
             self.locals(),
@@ -112,7 +144,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
                 .borrowed
                 .insert(name, BorrowedScopeValue::Present(value));
             return Ok(());
-        } else if let Some(value) = self.resolve(&attribute.value) {
+        } else if let Some(value) = self.resolve(value_str) {
             Some(value.to_value())
         } else {
             target.owned.remove(name);
@@ -128,17 +160,14 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         Ok(())
     }
 
-    fn template_attribute(&self, protocol: &WebUIProtocol, id: &str) -> Result<String> {
-        let list = protocol
-            .fragments
-            .get(id)
-            .ok_or_else(|| HandlerError::MissingFragment(id.to_owned()))?;
-        let mut value = String::with_capacity(crate::template_attr_capacity(&list.fragments));
-        for fragment in &list.fragments {
-            match fragment.fragment.as_ref() {
-                Some(Fragment::Raw(raw)) => value.push_str(&raw.value),
-                Some(Fragment::Signal(signal)) => {
-                    if let Some(resolved) = self.resolve(&signal.value) {
+    fn template_attribute(&self, protocol: &CompactProtocol, slot: FragId) -> Result<String> {
+        let ops = protocol.body.slot_ops(slot.0 as usize);
+        let mut value = String::with_capacity(crate::template_attr_capacity(protocol, ops));
+        for &op in ops {
+            match op {
+                CompactOp::Raw(id) => value.push_str(protocol.str(id)),
+                CompactOp::Signal { value: id, .. } => {
+                    if let Some(resolved) = self.resolve(protocol.str(id)) {
                         match resolved.kind() {
                             StateKind::Str(text) => value.push_str(text),
                             _ => {

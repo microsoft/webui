@@ -5,16 +5,15 @@ mod index;
 mod scope;
 
 use crate::{
-    route_matcher, route_renderer, BorrowedScopeValue, HandlerError, LoopBinding,
-    RenderFragmentList, ResolvedRenderFragmentIndex, Result, ScopeEntry, VisibleLoopScope,
+    route_matcher, route_renderer, BorrowedScopeValue, HandlerError, LoopBinding, Result,
+    ScopeEntry, VisibleLoopScope,
 };
 use index::{Step, HAS_LAZY};
 use scope::{Scope, Values};
 use std::borrow::Cow;
 use std::collections::HashSet;
-use webui_protocol::{
-    web_ui_fragment::Fragment, WebUIFragmentFor, WebUIProtocol, WebUiFragmentRoute,
-};
+use webui_protocol::compact::{CompactForLoop, CompactRoute, SLOT_FLAG_HAS_ROUTES};
+use webui_protocol::{CompactOp, CompactProtocol, FragId};
 use webui_state::{StateArrayRef, StateRef};
 
 pub(crate) use index::LazyIndex;
@@ -23,9 +22,8 @@ pub(crate) type LazySelection<'a> = HashSet<&'a str>;
 pub(crate) const MAX_PLAN_STEPS: usize = 1_000_000;
 pub(crate) const MAX_PLAN_DEPTH: usize = 1024;
 
-pub(crate) struct SelectionInput<'protocol, 'state, 'index> {
-    pub(crate) protocol: &'protocol WebUIProtocol,
-    pub(crate) render: &'index ResolvedRenderFragmentIndex<'protocol>,
+pub(crate) struct SelectionInput<'protocol, 'state> {
+    pub(crate) protocol: &'protocol CompactProtocol,
     pub(crate) index: &'protocol LazyIndex,
     pub(crate) state: StateRef<'state>,
     pub(crate) entry: &'protocol str,
@@ -40,9 +38,9 @@ enum Frame<'protocol, 'state> {
         matched: Option<(usize, usize)>,
     },
     ComponentEnd,
-    Component(&'protocol str),
+    Component(FragId),
     Repeat {
-        repeat: &'protocol WebUIFragmentFor,
+        repeat: CompactForLoop,
         items: StateArrayRef<'state>,
         next: usize,
     },
@@ -54,28 +52,29 @@ enum Frame<'protocol, 'state> {
     },
     RouteEnd {
         base: Cow<'protocol, str>,
-        children: &'protocol [WebUiFragmentRoute],
+        children: &'protocol [u32],
     },
 }
 
-struct Selection<'protocol, 'state, 'index> {
-    input: SelectionInput<'protocol, 'state, 'index>,
+struct Selection<'protocol, 'state> {
+    input: SelectionInput<'protocol, 'state>,
     frames: Vec<Frame<'protocol, 'state>>,
     scopes: Vec<Scope<'protocol, 'state>>,
     loops: Vec<LoopBinding<'protocol, 'state>>,
     active: LazySelection<'protocol>,
     base: Cow<'protocol, str>,
-    children: &'protocol [WebUiFragmentRoute],
+    children: &'protocol [u32],
 }
 
 pub(crate) fn select<'protocol>(
-    input: SelectionInput<'protocol, '_, '_>,
+    input: SelectionInput<'protocol, '_>,
 ) -> Result<LazySelection<'protocol>> {
     let slot = input
-        .render
-        .index(input.entry)
-        .ok_or_else(|| HandlerError::MissingFragment(input.entry.to_owned()))?;
-    if input.index.flags[slot] & HAS_LAZY == 0 {
+        .protocol
+        .named_root(input.entry)
+        .ok_or_else(|| HandlerError::MissingFragment(input.entry.to_owned()))?
+        .0 as usize;
+    if input.index.flags.get(slot).copied().unwrap_or(0) & HAS_LAZY == 0 {
         return Ok(HashSet::new());
     }
     let mut selection = Selection {
@@ -99,27 +98,13 @@ pub(crate) fn select<'protocol>(
     Ok(selection.active)
 }
 
-impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
+impl<'protocol, 'state> Selection<'protocol, 'state> {
     fn values(&self) -> Values<'_, 'protocol, 'state> {
         Values {
             scope: &self.scopes[self.scopes.len() - 1],
             loops: &self.loops,
             state: self.input.state,
         }
-    }
-
-    fn record(&self, slot: usize) -> Result<RenderFragmentList<'protocol>> {
-        self.input
-            .render
-            .list(slot)
-            .ok_or_else(|| HandlerError::Invariant("lazy selection lost a compiled record".into()))
-    }
-
-    fn target(&self, id: &str) -> Result<usize> {
-        self.input
-            .render
-            .index(id)
-            .ok_or_else(|| HandlerError::MissingFragment(id.to_owned()))
     }
 
     fn relevant(&self, slot: usize) -> bool {
@@ -130,10 +115,12 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
         if !self.relevant(slot) {
             return Ok(());
         }
-        let record = self.record(slot)?;
-        let matched = if record.has_routes {
+        let ops = self.input.protocol.body.slot_ops(slot);
+        let has_routes = (self.input.protocol.body.slot_flags(slot) & SLOT_FLAG_HAS_ROUTES) != 0;
+        let matched = if has_routes {
             route_renderer::find_best_route_match(
-                record.fragments,
+                self.input.protocol,
+                ops,
                 self.input.request_path,
                 &self.base,
                 self.input.routes,
@@ -157,8 +144,8 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 next,
                 matched,
             } => {
-                let record = self.record(slot)?;
-                let Some(&step) = self.input.index.steps(slot, record.fragments).get(next) else {
+                let ops = self.input.protocol.body.slot_ops(slot);
+                let Some(&step) = self.input.index.steps(slot, ops).get(next) else {
                     return Ok(());
                 };
                 let consumed = match (step, matched) {
@@ -180,7 +167,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 self.scopes.pop();
                 Ok(())
             }
-            Frame::Component(id) => self.component(self.target(id)?, Scope::new(self.loops.len())),
+            Frame::Component(frag) => self.component(frag.0 as usize, Scope::new(self.loops.len())),
             Frame::Repeat {
                 repeat,
                 items,
@@ -215,73 +202,61 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
     }
 
     fn step(&mut self, slot: usize, step: Step, consumed: Option<usize>) -> Result<()> {
-        let record = self.record(slot)?;
+        let protocol = self.input.protocol;
+        let ops = protocol.body.slot_ops(slot);
         match step {
             Step::Component {
                 position,
                 attr_start,
                 attr_end,
             } => {
-                let Some(Fragment::Component(component)) =
-                    record.fragments[position as usize].fragment.as_ref()
-                else {
+                let CompactOp::Component { target, .. } = ops[position as usize] else {
                     return Err(invalid_plan());
                 };
-                let target = self.target(&component.fragment_id)?;
-                if !self.relevant(target) {
+                let target_idx = target.0 as usize;
+                if !self.relevant(target_idx) {
                     return Ok(());
                 }
                 let mut scope = Scope::new(self.loops.len());
-                for position in attr_start as usize..attr_end as usize {
-                    if let Some(Fragment::Attribute(attribute)) =
-                        record.fragments[position].fragment.as_ref()
-                    {
-                        if let Some(name) = record.component_attr_name(position) {
-                            self.values().attribute(
-                                attribute,
-                                name,
-                                self.input.protocol,
-                                &mut scope,
-                            )?;
-                        }
-                    }
+                for &op in &ops[attr_start as usize..attr_end as usize] {
+                    self.values().attribute_op(op, protocol, &mut scope)?;
                 }
-                self.component(target, scope)
+                self.component(target_idx, scope)
             }
             Step::Condition(position) => {
-                let fragment = record.fragments[position as usize].fragment.as_ref();
-                let (condition, lazy) = match fragment {
-                    Some(Fragment::IfCond(condition)) => (condition, condition.lazy),
-                    _ => return Err(invalid_plan()),
+                let CompactOp::IfCond { cond, target, lazy } = ops[position as usize] else {
+                    return Err(invalid_plan());
                 };
-                let target = self.target(&condition.fragment_id)?;
-                if !lazy && !self.relevant(target) {
+                let target_idx = target.0 as usize;
+                if !lazy && !self.relevant(target_idx) {
                     return Ok(());
                 }
-                let expression = condition.condition.as_ref().ok_or_else(invalid_plan)?;
-                if self.values().condition(expression)? {
+                if self.values().condition(protocol, cond)? {
                     if lazy {
-                        self.active.insert(condition.fragment_id.as_str());
+                        if let Some(name) = protocol.slot_name(target) {
+                            self.active.insert(name);
+                        }
                     }
-                    self.enter_record(target)?;
+                    self.enter_record(target_idx)?;
                 }
                 Ok(())
             }
             Step::Repeat(position) => {
-                let Some(Fragment::ForLoop(repeat)) =
-                    record.fragments[position as usize].fragment.as_ref()
-                else {
+                let CompactOp::ForLoop(idx) = ops[position as usize] else {
                     return Err(invalid_plan());
                 };
-                if !self.relevant(self.target(&repeat.fragment_id)?) {
+                let repeat = protocol.body.for_loops[idx as usize];
+                if !self.relevant(repeat.target.0 as usize) {
                     return Ok(());
                 }
-                let items = self.values().collection(&repeat.collection)?;
+                let collection = protocol.str(repeat.collection);
+                let item_name = protocol.str(repeat.item);
+                let items = self.values().collection(collection)?;
                 let last = self.scopes.len() - 1;
-                let owned = self.scopes[last].owned.remove(repeat.item.as_str());
-                let borrowed = self.scopes[last].borrowed.remove(&repeat.item);
+                let owned = self.scopes[last].owned.remove(item_name);
+                let borrowed = self.scopes[last].borrowed.remove(item_name);
                 self.frames.push(Frame::RepeatEnd {
-                    name: &repeat.item,
+                    name: item_name,
                     owned,
                     borrowed,
                 });
@@ -293,12 +268,11 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
                 Ok(())
             }
             Step::Route(position) => {
-                let Some(Fragment::Route(route)) =
-                    record.fragments[position as usize].fragment.as_ref()
-                else {
+                let CompactOp::Route(route_idx) = ops[position as usize] else {
                     return Err(invalid_plan());
                 };
                 if let Some(consumed) = consumed {
+                    let route = &protocol.routes[route_idx as usize];
                     self.route(route, consumed, false)?;
                 }
                 Ok(())
@@ -318,7 +292,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
 
     fn repeat(
         &mut self,
-        repeat: &'protocol WebUIFragmentFor,
+        repeat: CompactForLoop,
         items: StateArrayRef<'state>,
         next: usize,
     ) -> Result<()> {
@@ -334,16 +308,16 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
         self.frames
             .push(Frame::IterationEnd(self.scopes[last].visible));
         self.loops.push(LoopBinding {
-            name: &repeat.item,
+            name: self.input.protocol.str(repeat.item),
             value: item,
         });
         self.scopes[last].visible.end = self.loops.len();
-        self.enter_record(self.target(&repeat.fragment_id)?)
+        self.enter_record(repeat.target.0 as usize)
     }
 
     fn route(
         &mut self,
-        route: &'protocol WebUiFragmentRoute,
+        route: &'protocol CompactRoute,
         consumed: usize,
         preserve_base_on_zero: bool,
     ) -> Result<()> {
@@ -356,13 +330,16 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
             ))
         };
         let base = std::mem::replace(&mut self.base, next_base);
-        let children = std::mem::replace(&mut self.children, &route.children);
+        let children = std::mem::replace(
+            &mut self.children,
+            self.input.protocol.route_child_indices(route),
+        );
         self.frames.push(Frame::RouteEnd { base, children });
-        if !route.fragment_id.is_empty() {
-            self.frames.push(Frame::Component(&route.fragment_id));
+        if !route.target_frag.is_none() {
+            self.frames.push(Frame::Component(route.target_frag));
         }
-        if !route.content_fragment_id.is_empty() {
-            self.enter_record(self.target(&route.content_fragment_id)?)?;
+        if !route.content_frag.is_none() {
+            self.enter_record(route.content_frag.0 as usize)?;
         }
         Ok(())
     }
@@ -371,13 +348,16 @@ impl<'protocol, 'state> Selection<'protocol, 'state, '_> {
         let children = std::mem::take(&mut self.children);
         let segments = route_matcher::split_request_path(self.input.request_path);
         let mut best = None;
-        for route in children {
+        for &route_idx in children {
+            let Some(route) = self.input.protocol.routes.get(route_idx as usize) else {
+                continue;
+            };
             if let Some(matched) = route_matcher::match_route_indexed_with_segments(
                 self.input.routes,
-                &route.path,
+                self.input.protocol.str(route.path),
                 &self.base,
                 &segments,
-                route.exact,
+                route.exact(),
             ) {
                 if best
                     .as_ref()

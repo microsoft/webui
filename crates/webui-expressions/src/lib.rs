@@ -5,20 +5,25 @@
 //!
 //! This module handles the evaluation of condition expressions in WebUI templates.
 
+#[cfg(feature = "compiler-ir")]
 use std::borrow::Cow;
 use std::fmt;
 
+#[cfg(feature = "compiler-ir")]
 use serde_json::Value;
 use webui_protocol::compact::cond_bytecode::{
     COND_OP_AND_SKIP, COND_OP_ERR_INVALID, COND_OP_ERR_MIXED, COND_OP_ERR_TOO_MANY, COND_OP_IDENT,
     COND_OP_LIT_FALSE, COND_OP_LIT_TRUE, COND_OP_NOT, COND_OP_OR_SKIP, COND_OP_PRED_EQ,
     COND_OP_PRED_GE, COND_OP_PRED_GT, COND_OP_PRED_LE, COND_OP_PRED_LT, COND_OP_PRED_NE,
 };
+#[cfg(feature = "compiler-ir")]
 use webui_protocol::{
-    condition_expr, ComparisonOperator, CompoundCondition, ConditionExpr, LogicalOperator,
-    Predicate, PredicateOperand, StrId, StringPool,
+    condition_expr, CompoundCondition, ConditionExpr, LogicalOperator, Predicate,
 };
-use webui_state::{find_state_by_dotted_path, StateRef, StateSource};
+use webui_protocol::{ComparisonOperator, PredicateOperand, StrId, StringPool};
+use webui_state::StateRef;
+#[cfg(feature = "compiler-ir")]
+use webui_state::{find_state_by_dotted_path, StateSource};
 
 /// Error types for expression evaluation.
 #[derive(Debug)]
@@ -59,6 +64,7 @@ pub type Result<T> = std::result::Result<T, ExpressionError>;
 ///
 /// Missing identifier paths are falsy operands. Missing values used by
 /// comparison predicates remain evaluation errors.
+#[cfg(feature = "compiler-ir")]
 pub fn evaluate(condition: &ConditionExpr, state: &Value) -> Result<bool> {
     evaluate_state(condition, state)
 }
@@ -67,6 +73,7 @@ pub fn evaluate(condition: &ConditionExpr, state: &Value) -> Result<bool> {
 ///
 /// Missing identifier paths are falsy operands. Missing values used by
 /// comparison predicates remain evaluation errors.
+#[cfg(feature = "compiler-ir")]
 pub fn evaluate_state<S: StateSource + ?Sized>(
     condition: &ConditionExpr,
     state: &S,
@@ -79,6 +86,7 @@ pub fn evaluate_state<S: StateSource + ?Sized>(
 /// The `resolver` closure takes a dotted path (e.g., `"contact.name"`) and
 /// returns a borrowed [`StateRef`]. This avoids cloning state trees and avoids
 /// wrapping synthetic `.length` values in owned `serde_json::Value` allocations.
+#[cfg(feature = "compiler-ir")]
 pub fn evaluate_with_state_resolver<'a, F>(condition: &ConditionExpr, resolver: F) -> Result<bool>
 where
     F: Fn(&str) -> Option<StateRef<'a>>,
@@ -226,6 +234,7 @@ fn eval_predicate_strs<R: ValueResolver>(
 /// returns the resolved value. This allows callers to provide merged views
 /// (e.g., local variables overlaid on global state) without cloning the
 /// entire state tree.
+#[cfg(feature = "compiler-ir")]
 pub fn evaluate_with_resolver<'a, F>(condition: &ConditionExpr, resolver: F) -> Result<bool>
 where
     F: Fn(&str) -> Option<Cow<'a, Value>>,
@@ -249,8 +258,10 @@ where
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 struct CowValueResolver<F>(F);
 
+#[cfg(feature = "compiler-ir")]
 impl<'a, F> ValueResolver for CowValueResolver<F>
 where
     F: Fn(&str) -> Option<Cow<'a, Value>>,
@@ -262,6 +273,7 @@ where
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 fn evaluate_with_impl<R: ValueResolver>(condition: &ConditionExpr, resolver: &R) -> Result<bool> {
     // Single-term conditions carry no logical operators, so the traversal in
     // `count_logical_operators` is pure overhead for the most common template
@@ -291,18 +303,21 @@ fn evaluate_with_impl<R: ValueResolver>(condition: &ConditionExpr, resolver: &R)
 /// The depth-first walk keeps at most one pending node per open compound plus
 /// the node being visited, so any condition within the five-operator limit
 /// fits inline and only trees that will be rejected anyway reach the heap.
+#[cfg(feature = "compiler-ir")]
 const INLINE_PENDING_EXPRS: usize = 8;
 
 /// LIFO stack of sub-expressions still to visit, kept on the call stack.
 ///
 /// Compound conditions are evaluated on every render of every `<if>` and
 /// boolean attribute, so the operator check must not allocate per call.
+#[cfg(feature = "compiler-ir")]
 struct PendingExprs<'a> {
     inline: [Option<&'a ConditionExpr>; INLINE_PENDING_EXPRS],
     inline_len: usize,
     overflow: Vec<&'a ConditionExpr>,
 }
 
+#[cfg(feature = "compiler-ir")]
 impl<'a> PendingExprs<'a> {
     fn new(root: &'a ConditionExpr) -> Self {
         let mut inline = [None; INLINE_PENDING_EXPRS];
@@ -336,6 +351,7 @@ impl<'a> PendingExprs<'a> {
 }
 
 // Helper function to count logical operators and check if they're mixed
+#[cfg(feature = "compiler-ir")]
 fn count_logical_operators(condition: &ConditionExpr) -> (usize, bool) {
     let mut count = 0;
     let mut last_op: Option<i32> = None;
@@ -379,6 +395,7 @@ fn count_logical_operators(condition: &ConditionExpr) -> (usize, bool) {
 }
 
 // Iterative evaluation of expressions using a resolver
+#[cfg(feature = "compiler-ir")]
 fn evaluate_expr<R: ValueResolver>(condition: &ConditionExpr, resolver: &R) -> Result<bool> {
     match &condition.expr {
         Some(condition_expr::Expr::Predicate(pred)) => evaluate_predicate(pred, resolver),
@@ -401,6 +418,7 @@ fn evaluate_expr<R: ValueResolver>(condition: &ConditionExpr, resolver: &R) -> R
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 fn evaluate_compound<R: ValueResolver>(compound: &CompoundCondition, resolver: &R) -> Result<bool> {
     let left = compound.left.as_ref().ok_or_else(|| {
         ExpressionError::Evaluation("Compound missing left expression".to_string())
@@ -433,6 +451,7 @@ fn evaluate_compound<R: ValueResolver>(compound: &CompoundCondition, resolver: &
     }
 }
 
+#[cfg(feature = "compiler-ir")]
 fn evaluate_predicate<R: ValueResolver>(predicate: &Predicate, resolver: &R) -> Result<bool> {
     resolver.with_value(&predicate.left, |left_opt| {
         let Some(left_val) = left_opt else {
@@ -456,6 +475,7 @@ fn evaluate_predicate<R: ValueResolver>(predicate: &Predicate, resolver: &R) -> 
     })
 }
 
+#[cfg(feature = "compiler-ir")]
 fn decode_comparison_op(raw: i32) -> Result<ComparisonOperator> {
     ComparisonOperator::try_from(raw)
         .map_err(|_| ExpressionError::Evaluation(format!("Invalid comparison operator: {raw}")))
@@ -550,7 +570,7 @@ fn string_number_error(s: &str) -> ExpressionError {
     ExpressionError::TypeError(format!("Cannot convert string to number: {s}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "compiler-ir"))]
 mod tests {
     use super::*;
     use std::borrow::Cow;

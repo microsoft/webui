@@ -9,7 +9,8 @@
 use crate::route_matcher;
 use crate::route_matcher::CompiledRouteIndex;
 use crate::{ResponseWriter, Result};
-use webui_protocol::{web_ui_fragment::Fragment, WebUIFragment, WebUiFragmentRoute};
+use webui_protocol::compact::CompactRoute;
+use webui_protocol::{CompactOp, CompactProtocol};
 
 /// Write attributes needed by the client before a route partial resolves.
 ///
@@ -19,19 +20,20 @@ use webui_protocol::{web_ui_fragment::Fragment, WebUIFragment, WebUiFragmentRout
 /// client can select destination boundary UI before the partial arrives.
 pub(crate) fn write_route_navigation_attrs(
     writer: &mut dyn ResponseWriter,
-    route: &WebUiFragmentRoute,
+    protocol: &CompactProtocol,
+    route: &CompactRoute,
 ) -> Result<()> {
     if !route.pending_component.is_empty() {
         writer.write(" pending=\"")?;
-        writer.write(&route.pending_component)?;
+        writer.write(protocol.str(route.pending_component))?;
         writer.write("\"")?;
     }
     if !route.error_component.is_empty() {
         writer.write(" error=\"")?;
-        writer.write(&route.error_component)?;
+        writer.write(protocol.str(route.error_component))?;
         writer.write("\"")?;
     }
-    if route.keep_alive {
+    if route.keep_alive() {
         writer.write(" keep-alive")?;
     }
     Ok(())
@@ -40,21 +42,25 @@ pub(crate) fn write_route_navigation_attrs(
 // Keep hidden siblings in declaration order so client boundary ties match SSR.
 pub(crate) fn write_hidden_routes(
     writer: &mut dyn ResponseWriter,
-    routes: &[WebUiFragmentRoute],
+    protocol: &CompactProtocol,
+    route_indices: &[u32],
 ) -> Result<()> {
-    for route in routes {
-        if route.fragment_id.is_empty() {
+    for &idx in route_indices {
+        let Some(route) = protocol.routes.get(idx as usize) else {
+            continue;
+        };
+        if route.target_name.is_empty() {
             continue;
         }
         writer.write("<webui-route path=\"")?;
-        writer.write(&route.path)?;
+        writer.write(protocol.str(route.path))?;
         writer.write("\" component=\"")?;
-        writer.write(&route.fragment_id)?;
+        writer.write(protocol.str(route.target_name))?;
         writer.write("\"")?;
-        if route.exact {
+        if route.exact() {
             writer.write(" exact")?;
         }
-        write_route_navigation_attrs(writer, route)?;
+        write_route_navigation_attrs(writer, protocol, route)?;
         writer.write(" style=\"display:none\"></webui-route>")?;
     }
     Ok(())
@@ -107,7 +113,8 @@ pub(crate) fn write_escaped_state_attr(writer: &mut dyn ResponseWriter, value: &
 /// component bodies, conditions, loop bodies — carry no routes at all, so a
 /// route-free record must not pay for a segment vector.
 pub(crate) fn find_best_route_match(
-    fragments: &[WebUIFragment],
+    protocol: &CompactProtocol,
+    ops: &[CompactOp],
     request_path: &str,
     route_base: &str,
     route_index: &CompiledRouteIndex,
@@ -115,16 +122,19 @@ pub(crate) fn find_best_route_match(
     let mut best: Option<(usize, route_matcher::RouteMatch)> = None;
     let mut request_segments: Option<Vec<&str>> = None;
 
-    for (index, item) in fragments.iter().enumerate() {
-        if let Some(Fragment::Route(route_frag)) = item.fragment.as_ref() {
+    for (index, &op) in ops.iter().enumerate() {
+        if let CompactOp::Route(route_idx) = op {
+            let Some(route_frag) = protocol.routes.get(route_idx as usize) else {
+                continue;
+            };
             let segments = request_segments
                 .get_or_insert_with(|| route_matcher::split_request_path(request_path));
             if let Some(m) = route_matcher::match_route_indexed_with_segments(
                 route_index,
-                &route_frag.path,
+                protocol.str(route_frag.path),
                 route_base,
                 segments,
-                route_frag.exact,
+                route_frag.exact(),
             ) {
                 let is_better = best
                     .as_ref()
@@ -143,20 +153,24 @@ pub(crate) fn find_best_route_match(
 /// Pre-scan sibling route fragments against pre-split request segments and
 /// return the selected sibling's fragment index and allocation-free match shape.
 pub(crate) fn find_best_route_shape_with_segments(
-    fragments: &[WebUIFragment],
+    protocol: &CompactProtocol,
+    ops: &[CompactOp],
     request_segments: &[&str],
     base_segments: usize,
     route_index: &CompiledRouteIndex,
 ) -> Option<(usize, route_matcher::RouteMatchShape)> {
     let mut best: Option<(usize, route_matcher::RouteMatchShape)> = None;
-    for (index, item) in fragments.iter().enumerate() {
-        if let Some(Fragment::Route(route_frag)) = item.fragment.as_ref() {
+    for (index, &op) in ops.iter().enumerate() {
+        if let CompactOp::Route(route_idx) = op {
+            let Some(route_frag) = protocol.routes.get(route_idx as usize) else {
+                continue;
+            };
             if let Some(m) = route_matcher::match_route_shape_with_segments(
                 route_index,
-                &route_frag.path,
+                protocol.str(route_frag.path),
                 base_segments,
                 request_segments,
-                route_frag.exact,
+                route_frag.exact(),
             ) {
                 let is_better = best
                     .as_ref()
@@ -174,19 +188,23 @@ pub(crate) fn find_best_route_shape_with_segments(
 /// segments without allocating parameter maps, preserving declaration order on
 /// specificity ties.
 pub(crate) fn select_best_child_route_shape_with_segments(
-    children: &[WebUiFragmentRoute],
+    protocol: &CompactProtocol,
+    child_indices: &[u32],
     request_segments: &[&str],
     base_segments: usize,
     route_index: &CompiledRouteIndex,
 ) -> Option<(usize, route_matcher::RouteMatchShape)> {
     let mut best: Option<(usize, route_matcher::RouteMatchShape)> = None;
-    for (idx, child) in children.iter().enumerate() {
+    for (idx, &route_idx) in child_indices.iter().enumerate() {
+        let Some(child) = protocol.routes.get(route_idx as usize) else {
+            continue;
+        };
         if let Some(m) = route_matcher::match_route_shape_with_segments(
             route_index,
-            &child.path,
+            protocol.str(child.path),
             base_segments,
             request_segments,
-            child.exact,
+            child.exact(),
         ) {
             let is_better = best
                 .as_ref()

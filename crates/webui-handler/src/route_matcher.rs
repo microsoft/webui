@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use webui_protocol::{web_ui_fragment::Fragment, WebUIProtocol};
+use webui_protocol::CompactProtocol;
 
 /// Result of matching a request path against a route path template.
 #[derive(Debug, Clone)]
@@ -46,27 +46,16 @@ pub(crate) struct CompiledRouteIndex {
 }
 
 impl CompiledRouteIndex {
-    /// Compile every authored route path in the protocol.
+    /// Compile every authored route path in the compact protocol.
     #[must_use]
-    pub(crate) fn new(protocol: &WebUIProtocol) -> Self {
-        let mut patterns = HashMap::new();
-        let mut pending = Vec::new();
-
-        for fragment_list in protocol.fragments.values() {
-            for fragment in &fragment_list.fragments {
-                if let Some(Fragment::Route(route)) = fragment.fragment.as_ref() {
-                    pending.push(route.as_ref());
-                }
+    pub(crate) fn new(protocol: &CompactProtocol) -> Self {
+        let mut patterns = HashMap::with_capacity(protocol.routes.len());
+        for route in &protocol.routes {
+            let path = protocol.str(route.path);
+            if !patterns.contains_key(path) {
+                patterns.insert(path.to_owned(), parse_template(path));
             }
         }
-
-        while let Some(route) = pending.pop() {
-            patterns
-                .entry(route.path.clone())
-                .or_insert_with(|| parse_template(&route.path));
-            pending.extend(route.children.iter());
-        }
-
         Self { patterns }
     }
 
@@ -779,14 +768,15 @@ mod tests {
             children: vec![child],
             ..Default::default()
         };
-        let protocol = WebUIProtocol::new(HashMap::from([(
+        let protocol = webui_protocol::WebUIProtocol::new(HashMap::from([(
             "index.html".to_string(),
             FragmentList {
                 fragments: vec![WebUIFragment::route_from(parent)],
                 contains_boundary: false,
             },
         )]));
-        let index = CompiledRouteIndex::new(&protocol);
+        let compact = CompactProtocol::from_ir(&protocol).unwrap();
+        let index = CompiledRouteIndex::new(&compact);
         let request_segments = split_request_path("/sections/1/topics/react");
 
         let route_match = match_route_indexed_with_segments(
@@ -829,14 +819,15 @@ mod tests {
                 })
             })
             .collect();
-        let protocol = WebUIProtocol::new(HashMap::from([(
+        let protocol = webui_protocol::WebUIProtocol::new(HashMap::from([(
             "index.html".to_string(),
             FragmentList {
                 fragments,
                 contains_boundary: false,
             },
         )]));
-        let index = CompiledRouteIndex::new(&protocol);
+        let compact = CompactProtocol::from_ir(&protocol).unwrap();
+        let index = CompiledRouteIndex::new(&compact);
 
         let bases = ["/", "/sections", "/sections/1", "/a/b/c"];
         let paths = [

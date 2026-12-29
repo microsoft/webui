@@ -107,6 +107,7 @@ fn route_key_collection_scopes_to_matched_route_and_children() -> Result<()> {
             },
         );
     }
+    let protocol = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
     let route_index = CompiledRouteIndex::new(&protocol);
 
     let root_plan =
@@ -212,6 +213,7 @@ fn bare_for_loop_item_is_excluded_while_dotted_and_shared_bodies_stay_safe() -> 
     protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
     let route_index = CompiledRouteIndex::empty();
 
+    let protocol = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
     let plan = collect_state_keys_for_request(&protocol, "index.html", None, &route_index, 16)?;
     assert_eq!(
         plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
@@ -273,6 +275,7 @@ fn sticky_condition_collects_global_and_dotted_keys_while_excluding_bare_loop_it
     protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
     let route_index = CompiledRouteIndex::empty();
 
+    let protocol = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
     let plan = collect_state_keys_for_request(&protocol, "index.html", None, &route_index, 16)?;
     assert_eq!(
         plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
@@ -456,6 +459,7 @@ fn nested_loops_preserve_inherited_shadowed_spilled_and_shared_inner_items() -> 
     protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
     let route_index = CompiledRouteIndex::empty();
 
+    let protocol = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
     let plan = collect_state_keys_for_request(&protocol, "index.html", None, &route_index, 32)?;
     assert_eq!(
         plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
@@ -590,6 +594,7 @@ fn shared_loop_body_across_three_callsites_preserves_common_intersection() -> Re
     protocol.initial_state_strategy = InitialStateStrategy::Components as i32;
     let route_index = CompiledRouteIndex::empty();
 
+    let protocol = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
     let plan = collect_state_keys_for_request(&protocol, "index.html", None, &route_index, 32)?;
     assert_eq!(
         plan.keys.iter().map(Box::as_ref).collect::<Vec<_>>(),
