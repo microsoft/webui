@@ -1766,10 +1766,7 @@ fn emit_dynamic_body_end_fn(
         "fn emit_dynamic_body_end_bootstrap<W: aot::ResponseWriter + ?Sized>(out: &mut W, ctx: &mut RenderCtx<'_, '_>, entry_id: &str) -> aot::AotResult<()> {{"
     );
     if !analyzed.static_route_bootstraps.is_empty() {
-        let _ = writeln!(
-            out,
-            "    if ctx.known_inventory.is_empty() && ctx.known_style_inventory.is_empty() {{"
-        );
+        let _ = writeln!(out, "    if ctx.known_style_inventory.is_empty() {{");
         let _ = writeln!(
             out,
             "        match (entry_id, canonical_static_route_path(ctx.request_path)) {{"

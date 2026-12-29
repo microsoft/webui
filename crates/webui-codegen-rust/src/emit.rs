@@ -455,7 +455,6 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     let _ = writeln!(out, "    nonce: Option<&'opt str>,");
     let _ = writeln!(out, "    head_inject: Option<&'opt str>,");
     let _ = writeln!(out, "    body_inject: Option<&'opt str>,");
-    let _ = writeln!(out, "    known_inventory: Vec<u8>,");
     let _ = writeln!(out, "    known_style_inventory: Vec<u8>,");
     let _ = writeln!(
         out,
@@ -510,7 +509,7 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     );
     let _ = writeln!(
         out,
-        "        let known_inventory = match options.inventory {{ Some(s) if !s.is_empty() => aot::routes::resolve_client_inventory(BUILD_ID, Some(s))?, _ => Vec::new() }};"
+        "        if let Some(s) = options.inventory.filter(|s| !s.is_empty()) {{ let _ = aot::routes::resolve_client_inventory(BUILD_ID, Some(s))?; }}"
     );
     let _ = writeln!(
         out,
@@ -532,7 +531,6 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         out,
         "            body_inject: options.body_inject.filter(|s| !s.is_empty()),"
     );
-    let _ = writeln!(out, "            known_inventory,");
     let _ = writeln!(out, "            known_style_inventory,");
     let _ = writeln!(out, "            mpa_navigation: options.mpa_navigation,");
     let _ = writeln!(out, "            state_inject,");
@@ -1547,7 +1545,6 @@ fn emit_streaming_bridge(
         let _ = writeln!(out, "        nonce: call.nonce,");
         let _ = writeln!(out, "        head_inject: None,");
         let _ = writeln!(out, "        body_inject: None,");
-        let _ = writeln!(out, "        known_inventory: Vec::new(),");
         let _ = writeln!(out, "        known_style_inventory: Vec::new(),");
         let _ = writeln!(out, "        mpa_navigation: None,");
         let _ = writeln!(out, "        state_inject: call.state_inject,");

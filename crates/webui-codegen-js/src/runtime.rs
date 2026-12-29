@@ -1682,7 +1682,7 @@ function _writeBootstrapJson(b) {
   if (b.virtualSeeds && b.virtualSeeds.length > 0) f("virtualSeeds", _jstr(b.virtualSeeds));
   return out + "}";
 }
-function _buildBootstrapTemplatesJson(tags, _knownInv) {
+function _buildBootstrapTemplatesJson(tags) {
   let out = "[", wrote = false;
   for (let i = 0; i < tags.length; i++) {
     const tag = tags[i];

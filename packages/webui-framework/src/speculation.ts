@@ -14,11 +14,3 @@ export const speculativeTemplates = new WeakSet<object>();
 /** Defer `callback` until the window has loaded; returns whether it waited. */
 export const waitForLoad = (callback: () => void): boolean =>
   document.readyState !== 'complete' && (window.addEventListener('load', callback, { once: true }), true);
-
-/** Yield background template work to browser idle time. */
-export const idle = (callback: () => void): unknown =>
-  typeof requestIdleCallback === 'function' ? requestIdleCallback(callback, { timeout: 5000 }) : setTimeout(callback, 200);
-
-/** Run once the window has loaded and the browser is idle. */
-export const afterLoad = (callback: () => void): unknown =>
-  waitForLoad(() => idle(callback)) || idle(callback);

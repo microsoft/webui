@@ -99,7 +99,6 @@ import {
 } from './element/dom.js';
 import { lazyAotEngine, setAotUpgradeDeferHook } from './element/lazy-contract.js';
 import { validateTrustedTemplateBlock } from './trusted-types-policy.js';
-import type { TemplateBlockMeta } from './template-types.js';
 import {
   _rc,
   disposeView,
@@ -115,14 +114,14 @@ import type {
   AotScope,
   AotView,
 } from './element/aot-types.js';
-import type { PathSpec, TemplateMeta, VirtualScrollToOptions } from './template-types.js';
+import type { PathSpec, TemplateBlockMeta, TemplateMeta, VirtualScrollToOptions } from './template-types.js';
 
 declare const __WEBUI_DEV__: boolean;
 declare const __WEBUI_FEATURES__: number;
 
 // ── AOT Template Registry & SSR Bootstrap State ─────────────────────
 
-import { aotRuntimeReady, pendingDefinitions, setAotRuntimeReady } from './element/registry.js';
+import { aotRuntimeReady, hasPendingDefinition, pendingDefinitions, setAotRuntimeReady } from './element/registry.js';
 const waitingSpecHosts = new Map<string, Set<AotElement>>();
 let pendingStaticHosts: (() => void) | undefined;
 let webuiDataParsed = false;
@@ -228,20 +227,15 @@ connectAotRegistry(
   registerStyles,
 );
 
-export { aotRegistry, registerAotTemplates };
+export { aotRegistry, hasPendingDefinition, registerAotTemplates };
 
 /** Whether `startRuntime()` has completed initial activation. */
 export function isAotRuntimeReady(): boolean {
   return aotRuntimeReady;
 }
 
-/** Whether `tag` has an authored class queued in `pendingDefinitions`. */
-export function hasPendingDefinition(tag: string): boolean {
-  return pendingDefinitions.has(tag);
-}
-
 /** Merge two hex inventory bitstrings bitwise-OR. */
-export function mergeHexBits(current = '', delta = ''): string {
+function mergeHexBits(current = '', delta = ''): string {
   let merged = '';
   for (let i = 0; delta && (i < current.length || i < delta.length); i++) {
     merged += (+('0x' + (current[i] || 0)) | +('0x' + (delta[i] || 0))).toString(16);
@@ -376,11 +370,6 @@ export function releaseSSRBootstrapState(): void {
   delete bag._sc;
   delete bag._sl;
   delete bag.state;
-}
-
-/** Look up a registered compiled AOT component spec by tag name. */
-export function getAotTemplate(tagName: string): AotComponentSpec | undefined {
-  return aotRegistry.get(tagName);
 }
 
 const specAttrsCache = new WeakMap<AotComponentSpec, readonly string[]>();

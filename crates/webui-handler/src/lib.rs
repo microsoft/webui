@@ -1711,8 +1711,6 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Placed at the tail of the context so hot-path field offsets stay intact.
     pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
     pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
-    #[allow(dead_code)]
-    pub(crate) client_inventory: Option<&'protocol str>,
     pub(crate) client_style_inventory: Option<&'protocol str>,
     /// True only when the protocol carries style-only compile-time inlined
     /// Light-DOM leaf CSS entries (no `fragments` record), keeping the common
@@ -2141,8 +2139,6 @@ pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value
     pub(crate) pending_deferred: Option<u32>,
     pub(crate) state: WebUiBootstrapState<'a>,
     pub(crate) chain: &'a [Value],
-    #[allow(dead_code)]
-    pub(crate) inventory: &'a str,
     pub(crate) nonce: Option<&'a str>,
     pub(crate) css_hrefs: &'a [&'a str],
     pub(crate) style_specs: &'a [&'a str],
@@ -5469,7 +5465,6 @@ impl WebUIHandler {
                     &context.protocol.build_id,
                     context.client_style_inventory,
                 )?;
-                let inventory_hex = String::new();
 
                 // Chain
                 Self::ensure_request_route_chain(context);
@@ -5609,7 +5604,6 @@ impl WebUIHandler {
                             reads: hydration_reads,
                         },
                         chain: &chain_json,
-                        inventory: &inventory_hex,
                         nonce: context.nonce,
                         css_hrefs: &css_hrefs,
                         style_specs: &style_specs,
@@ -6128,7 +6122,6 @@ impl WebUIHandler {
             } else {
                 None
             },
-            client_inventory: options.inventory.filter(|s| !s.is_empty()),
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,

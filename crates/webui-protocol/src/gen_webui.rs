@@ -49,9 +49,8 @@ pub struct ComponentData {
     /// True when build-time reachability proved this component is only rendered
     /// statically during SSR (never inside <for>, <if>, <route>, component assets,
     /// or lazy fragments, and owning no <if>/<for> structural blocks) and has no
-    /// explicit client-instantiation opt-out. Handlers elide the root `h` HTML
-    /// string from initial `#webui-data` and streaming checkpoints while
-    /// preserving full `template_json` in the protocol for partial navigation.
+    /// explicit client-instantiation opt-out. Build-time AOT client codegen elides
+    /// the root `h` HTML string and emits `se: 1` for these components.
     pub ssr_only_html: bool,
     /// True when a scriptless Light DOM component is proven SSR-only, has no
     /// component CSS/closures, carries zero reactive bindings/blocks/roots, and

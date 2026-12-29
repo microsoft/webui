@@ -149,9 +149,6 @@ export function unblockRenderWork(element: Element): void {
   }
 }
 
-/** Whether any high-priority activation or boundary render task is currently in flight. */
-export const hasPendingRenderTasks = (): boolean => !!pendingTasks?.size;
-
 export function queueRenderTask(task: RenderTask): void {
   addByKey(pendingTasks ??= new Map(), task.element, task);
   if (observingRender) renderState?.e(task.element, task, true);

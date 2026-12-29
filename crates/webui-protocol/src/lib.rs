@@ -68,7 +68,6 @@ const _: () = {
 
 // Re-export all generated types at the crate root.
 pub use plugin::FastElementData;
-pub use plugin::WebUIElementData;
 pub use proto::*;
 pub use wire::ProtobufMessage;
 

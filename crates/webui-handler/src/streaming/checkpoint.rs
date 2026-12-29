@@ -4,9 +4,8 @@
 //! Checkpoint, update, span-completion, and terminal serialization.
 
 use super::inventory::{
-    commit_checkpoint_inventory, expand_static_checkpoint_reachability,
-    mark_streaming_style_resource_sent, mark_streaming_template_sent,
-    replace_checkpoint_reachability,
+    expand_static_checkpoint_reachability, mark_streaming_style_resource_sent,
+    mark_streaming_template_sent, replace_checkpoint_reachability,
 };
 use super::state::StateUpdatePlan;
 use super::state_ref::{commit_range_state, plan_range_state_ref, RangeStateInput, StateRefDelta};
@@ -74,7 +73,6 @@ impl WebUIHandler {
         let component_index = context.component_index;
         let needs_route_walk = {
             let streaming = streaming_state(context)?;
-            commit_checkpoint_inventory(streaming)?;
             !expand_static_checkpoint_reachability(streaming)?
         };
         if needs_route_walk {
@@ -328,9 +326,10 @@ impl WebUIHandler {
                 );
             }
         }
-        let (inventory, style_inventory) = context.streaming.as_ref().map_or(("", ""), |s| {
-            (s.inventory_hex.as_str(), s.style_inventory_hex.as_str())
-        });
+        let style_inventory = context
+            .streaming
+            .as_ref()
+            .map_or("", |s| s.style_inventory_hex.as_str());
         let bootstrap_state = match state_ref {
             Some(planned) => {
                 let (delta, reads) = match planned.delta {
@@ -410,7 +409,6 @@ impl WebUIHandler {
                 pending_deferred,
                 state: bootstrap_state,
                 chain: &chain,
-                inventory,
                 nonce: context.nonce,
                 css_hrefs: &css_hrefs,
                 style_specs: &style_specs,

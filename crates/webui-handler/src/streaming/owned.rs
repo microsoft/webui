@@ -153,7 +153,7 @@ impl StreamingSession {
         protocol: Arc<Protocol>,
         options: SessionOptions,
     ) -> Result<Self> {
-        let client_inventory_bits = crate::route_handler::resolve_client_inventory(
+        let _ = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory.as_deref(),
         )?;
@@ -167,7 +167,7 @@ impl StreamingSession {
             &options.entry_id,
             &options.request_path,
         )?;
-        core.set_client_inventories(client_inventory_bits, client_style_inventory_bits);
+        core.set_client_style_inventory(client_style_inventory_bits);
         Ok(Self {
             handler,
             protocol,
