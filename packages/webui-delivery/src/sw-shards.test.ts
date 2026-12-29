@@ -265,6 +265,10 @@ test('withPreparedRoute is strictly single-execution and release() waits for act
 
   let sideEffects = 0;
   let releaseCalledBeforeLeaseDone = false;
+  let signalLeaseAcquired!: () => void;
+  const leaseAcquired = new Promise<void>((r) => {
+    signalLeaseAcquired = r;
+  });
   let finishLease!: () => void;
   const leaseGate = new Promise<void>((r) => {
     finishLease = r;
@@ -272,13 +276,14 @@ test('withPreparedRoute is strictly single-execution and release() waits for act
 
   const activeWork = manager.withPreparedRoute('/mail', 'buffered', async () => {
     sideEffects += 1;
+    signalLeaseAcquired();
     await leaseGate;
     assert.equal(counters().protocolFrees, 0, 'must not free while lease is active');
     return 'done';
   });
 
-  // Wait a microtask so lease is acquired, then start release().
-  await new Promise((r) => setTimeout(r, 10));
+  // Deterministically wait until the route lease is active before starting release().
+  await leaseAcquired;
   const releasePromise = manager.release().then(() => {
     releaseCalledBeforeLeaseDone = counters().protocolFrees === 1;
   });
@@ -348,6 +353,10 @@ test('routeHints fetches shell and initial route shard in parallel (1 RTT) and r
   };
   const cachesImpl = makeMemoryCaches();
   const requestedUrls: string[] = [];
+  let signalBothStarted!: () => void;
+  const bothStarted = new Promise<void>((r) => {
+    signalBothStarted = r;
+  });
   let releaseShell!: () => void;
   const shellGate = new Promise<void>((r) => {
     releaseShell = r;
@@ -356,6 +365,9 @@ test('routeHints fetches shell and initial route shard in parallel (1 RTT) and r
   const parallelFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input.toString();
     requestedUrls.push(url);
+    if (requestedUrls.length === 2) {
+      signalBothStarted();
+    }
     if (url.includes('shell')) {
       await shellGate;
     }
@@ -373,8 +385,8 @@ test('routeHints fetches shell and initial route shard in parallel (1 RTT) and r
     nonce: 'csp-abc',
   });
 
-  // Yield a tick while shell is still blocked: shard 1 MUST already have started fetching!
-  await new Promise((r) => setTimeout(r, 10));
+  // Deterministically wait until shard 1 has started while shell is still blocked!
+  await bothStarted;
   assert.equal(requestedUrls.length, 2, 'shell and hinted shard must start in parallel (1 RTT)');
   assert.ok(requestedUrls[0].includes('shell'), 'shell.bin must be requested first');
   assert.ok(requestedUrls.some((u) => u.includes('shard.mail')));
@@ -434,6 +446,10 @@ test('maxShards: 2 does not livelock when buffered render retries a dynamic over
   };
 
   const startedUrls: string[] = [];
+  let signalAllThreeStarted!: () => void;
+  const allThreeStarted = new Promise<void>((r) => {
+    signalAllThreeStarted = r;
+  });
   let releaseShell!: () => void;
   const shellGate = new Promise<void>((r) => {
     releaseShell = r;
@@ -441,6 +457,9 @@ test('maxShards: 2 does not livelock when buffered render retries a dynamic over
   const fetchImpl: typeof fetch = async (input) => {
     const url = typeof input === 'string' ? input : input.toString();
     startedUrls.push(url);
+    if (startedUrls.length === 3) {
+      signalAllThreeStarted();
+    }
     if (url.includes('shell')) await shellGate;
     const path = new URL(url, 'https://example.test').pathname;
     const body = bytesByPath.get(path);
@@ -536,7 +555,7 @@ test('maxShards: 2 does not livelock when buffered render retries a dynamic over
 
   const htmlPromise = manager.renderBuffered('/mail/inbox', '{}');
   // Under default maxConcurrentFetches=4, shell + common + mail ALL start in parallel (1 RTT)!
-  await new Promise((r) => setTimeout(r, 10));
+  await allThreeStarted;
   assert.equal(startedUrls.length, 3, 'shell + common + mail must all overlap in 1 RTT by default');
   assert.ok(startedUrls[0].includes('shell'), 'shell.bin must start first');
 
