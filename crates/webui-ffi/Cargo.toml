@@ -22,15 +22,15 @@ crate-type = ["cdylib", "staticlib", "lib"]
 regenerate-header = ["dep:cbindgen"]
 
 [dependencies]
-microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2", default-features = false, features = ["streaming-tape", "fast-plugins", "shards"] }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.7.0", default-features = false, features = ["streaming-tape", "fast-plugins", "shards"] }
 
 [build-dependencies]
 cbindgen = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2", features = ["serde-json"] }
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", features = ["shards"] }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.7.0", features = ["serde-json"] }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.7.0", features = ["shards"] }
 serde_json = { workspace = true }
 
 [[bench]]

@@ -21,14 +21,14 @@ compiler-ir = ["microsoft-webui-protocol/compiler-ir"]
 serde-json = ["dep:serde_json", "microsoft-webui-state/serde-json"]
 
 [dependencies]
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
-microsoft-webui-state = { path = "../webui-state", version = "3.6.2", default-features = false }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.7.0", default-features = false }
+microsoft-webui-state = { path = "../webui-state", version = "3.7.0", default-features = false }
 serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
-microsoft-webui-state = { path = "../webui-state", version = "3.6.2", features = ["derive", "serde-json"] }
+microsoft-webui-state = { path = "../webui-state", version = "3.7.0", features = ["derive", "serde-json"] }
 serde_json = { workspace = true }
-microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.2" }
+microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.7.0" }
 criterion = { workspace = true }
 
 [[bench]]
