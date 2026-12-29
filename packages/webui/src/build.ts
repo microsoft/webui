@@ -511,6 +511,8 @@ export interface BuildResult {
   jsClientEntry?: string;
   /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules. */
   jsClientRoutesEntry?: string;
+  /** Map from normalized route pattern (e.g. `"/"`, `"/mail/:folderId"`) to the ordered, deduplicated `aot/routes/<slug>.client.mjs` paths loaded for that route (for bundler modulepreload wiring). */
+  jsClientRouteModules?: Record<string, string[]>;
   /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path. */
   jsClientFiles?: Record<string, string>;
   /** Nonfatal plain-text compiler advisories. */
@@ -546,6 +548,8 @@ export interface PreparedBuild {
   readonly jsClientEntry?: string;
   /** Dynamic route-loader path (`"aot/routes.client.mjs"`) for routed split AOT client modules. */
   readonly jsClientRoutesEntry?: string;
+  /** Map from normalized route pattern to the ordered, deduplicated `aot/routes/<slug>.client.mjs` paths loaded for that route (for bundler modulepreload wiring). */
+  readonly jsClientRouteModules?: Record<string, string[]>;
   /** Split AOT JS client ES modules and `.d.mts` declarations keyed by relative path (`plugin: "webui"`). */
   readonly jsClientFiles?: Record<string, string>;
   /** Structured manifest mapping logical CSS resources, bundled chunks, and per-root closures to emitted filenames. */
@@ -574,10 +578,11 @@ interface NativeRequiredCapabilities {
 
 type NativeBuildResult = Omit<
   BuildResult,
-  "requiredCapabilities" | "jsClientFiles" | "jsClientRoutesEntry"
+  "requiredCapabilities" | "jsClientFiles" | "jsClientRoutesEntry" | "jsClientRouteModules"
 > & {
   requiredCapabilities: NativeRequiredCapabilities;
   jsClientRoutesEntry?: string | null;
+  jsClientRouteModules?: string[][] | null;
   jsClientFiles?: string[] | null;
 };
 
@@ -589,6 +594,7 @@ interface NativePreparedBuild {
   readonly runtimeFeatures: number;
   readonly jsClientEntry: string | null;
   readonly jsClientRoutesEntry: string | null;
+  readonly jsClientRouteModules: string[][] | null;
   readonly jsClientFiles: string[] | null;
   readonly cssManifest: CssManifest;
   requiredCapabilities(): NativeRequiredCapabilities;
@@ -656,12 +662,29 @@ function normalizeCssManifest(raw?: CssManifest | null): CssManifest {
   };
 }
 
+function routeModuleListsToRecord(entries: readonly (readonly string[])[]): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (let i = 0; i < entries.length; i++) {
+    const row = entries[i];
+    if (row.length > 1) out[row[0]] = row.slice(1);
+  }
+  return out;
+}
+
 function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
-  const { jsClientFiles, jsClientRoutesEntry, cssManifest, protocolShards, ...rest } = raw;
+  const {
+    jsClientFiles,
+    jsClientRoutesEntry,
+    jsClientRouteModules,
+    cssManifest,
+    protocolShards,
+    ...rest
+  } = raw;
   return {
     ...rest,
     cssManifest: normalizeCssManifest(cssManifest),
     ...(jsClientRoutesEntry ? { jsClientRoutesEntry } : {}),
+    ...(jsClientRouteModules ? { jsClientRouteModules: routeModuleListsToRecord(jsClientRouteModules) } : {}),
     ...(jsClientFiles ? { jsClientFiles: pairsToRecord(jsClientFiles) } : {}),
     ...(protocolShards ? { protocolShards } : {}),
     requiredCapabilities: normalizeRequiredCapabilities(raw.requiredCapabilities),
@@ -1133,6 +1156,10 @@ export function prepareBuild(options: BuildOptions): PreparedBuild {
     get runtimeFeatures() { return prepared.runtimeFeatures; },
     get jsClientEntry() { return prepared.jsClientEntry ?? undefined; },
     get jsClientRoutesEntry() { return prepared.jsClientRoutesEntry ?? undefined; },
+    get jsClientRouteModules() {
+      const mods = prepared.jsClientRouteModules;
+      return mods ? routeModuleListsToRecord(mods) : undefined;
+    },
     get jsClientFiles() {
       const files = prepared.jsClientFiles;
       return files ? pairsToRecord(files) : undefined;

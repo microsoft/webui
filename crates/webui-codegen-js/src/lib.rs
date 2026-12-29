@@ -4,10 +4,9 @@
 //! Ahead-of-time (AOT) JavaScript ESM SSR backend compiled from `WebUIProtocol`.
 //!
 //! Generates self-contained, zero-`eval`, zero-native-addon ES modules
-//! (`render`, `renderToBytes`, `streamResponse`, `renderPartial`,
-//! `renderComponentTemplates`, and `tokens`) directly from the compiled
-//! protobuf IR (`protocol.bin`), maintaining byte-for-byte parity with
-//! `webui-handler` for buffered rendering and partials, and full wire/hydration
+//! (`render`, `renderToBytes`, `streamResponse`, `renderPartial`, and `tokens`)
+//! directly from the compiled protobuf IR (`protocol.bin`), maintaining
+//! byte-for-byte parity with `webui-handler` for buffered rendering and partials, and full wire/hydration
 //! parity for progressive streaming (where `stateRef`/`stateDelta` compression
 //! gating uses a bounded decoded-value walk rather than native `JsonTape` raw
 //! byte lengths or continuation-plan dirty filtering).
@@ -373,7 +372,9 @@ mod tests {
             "index.html".to_owned(),
             FragmentList {
                 fragments: vec![WebUIFragment {
-                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::ForLoop(repeat)),
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::ForLoop(
+                        Box::new(repeat),
+                    )),
                 }],
                 contains_boundary: false,
             },
@@ -570,11 +571,11 @@ mod tests {
         );
         let self_ref_attr = WebUIFragment {
             fragment: Some(webui_protocol::web_ui_fragment::Fragment::Attribute(
-                webui_protocol::WebUIFragmentAttribute {
+                Box::new(webui_protocol::WebUIFragmentAttribute {
                     name: "title".to_owned(),
                     template: "self-attr".to_owned(),
                     ..Default::default()
-                },
+                }),
             )),
         };
         proto.fragments.insert(

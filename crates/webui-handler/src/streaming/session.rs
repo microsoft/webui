@@ -266,7 +266,7 @@ impl WebUIHandler {
         one_shot: bool,
     ) -> Result<StreamingResponse<'a, W>> {
         protocol.ensure_style_metadata()?;
-        let client_inventory_bits = crate::route_handler::resolve_client_inventory(
+        let _ = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory,
         )?;
@@ -279,7 +279,7 @@ impl WebUIHandler {
         } else {
             SessionCore::new(self, protocol, options.entry_id, options.request_path)?
         };
-        core.set_client_inventories(client_inventory_bits, client_style_inventory_bits);
+        core.set_client_style_inventory(client_style_inventory_bits);
         Ok(StreamingResponse {
             handler: self,
             protocol,
@@ -529,8 +529,7 @@ pub(crate) struct SessionCall<'call, 'data> {
 }
 
 impl SessionCore {
-    pub(crate) fn set_client_inventories(&mut self, inv: Vec<u8>, style_inv: Vec<u8>) {
-        self.streaming.client_inventory_bits = inv;
+    pub(crate) fn set_client_style_inventory(&mut self, style_inv: Vec<u8>) {
         self.streaming.client_style_inventory_bits = style_inv;
     }
 
@@ -1148,10 +1147,9 @@ impl SessionCore {
             #[cfg(feature = "shards")]
             render_fragments: protocol
                 .render_fragments()
-                .resolve_with_resident(protocol.protocol(), resident),
+                .resolve_with_resident(protocol, resident),
             #[cfg(not(feature = "shards"))]
-            render_fragments: protocol.render_fragments().resolve(protocol.protocol()),
-            lazy_index: protocol.lazy_index(),
+            render_fragments: protocol.render_fragments().resolve(protocol),
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
@@ -1191,7 +1189,6 @@ impl SessionCore {
             mpa_route_patterns: options
                 .mpa_navigation
                 .and_then(|_| protocol.mpa_route_patterns(options.entry_id)),
-            client_inventory: options.inventory.filter(|s| !s.is_empty()),
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,

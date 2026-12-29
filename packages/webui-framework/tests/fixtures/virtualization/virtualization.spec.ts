@@ -1982,4 +1982,54 @@ test.describe('virtualization E2E', () => {
     expect(res.jumpedZero).toBe(true);
     expect(res.hasZero350).toBe(true);
   });
+
+  test('display:none hide -> re-show with preserved scrollTop clears stale s.sv so later scrollTop=0 + resize does not snap back', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-fixed') as { $hydrated?: boolean } | null)?.$hydrated === true);
+
+    const out = await page.evaluate(async () => {
+      const waitFrames = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      const host = document.querySelector('test-virtual-fixed') as HTMLElement;
+      const vp = host.shadowRoot!.querySelector('.vp') as HTMLElement;
+
+      // 1. Scroll down to 240px.
+      vp.scrollTop = 240;
+      await waitFrames();
+      const scrolledTop = vp.scrollTop;
+
+      // 2. Hide container via display:none (simulates keep-alive <webui-route> switch).
+      host.style.display = 'none';
+      await waitFrames();
+
+      // 3. Restore visibility; Chromium preserves scrollTop === 240 natively.
+      host.style.display = '';
+      await waitFrames();
+      const afterRestoreTop = vp.scrollTop;
+
+      // 4. Reset scrollTop to 0 and trigger a ResizeObserver callback on the scroll container.
+      vp.scrollTop = 0;
+      await waitFrames();
+      vp.style.height = '260px';
+      await waitFrames();
+      const afterResizeTop = vp.scrollTop;
+
+      // 5. Verify hide -> scrollTop reset to 0 while hidden -> re-show STILL restores saved offset.
+      vp.scrollTop = 320;
+      await waitFrames();
+      host.style.display = 'none';
+      await waitFrames();
+      vp.scrollTop = 0;
+      await waitFrames();
+      host.style.display = '';
+      await waitFrames();
+      const restoredAfterReset = vp.scrollTop;
+
+      return { scrolledTop, afterRestoreTop, afterResizeTop, restoredAfterReset };
+    });
+
+    expect(out.scrolledTop).toBe(240);
+    expect(out.afterRestoreTop).toBe(240);
+    expect(out.afterResizeTop).toBe(0);
+    expect(out.restoredAfterReset).toBe(320);
+  });
 });

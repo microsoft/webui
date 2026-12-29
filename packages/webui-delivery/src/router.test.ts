@@ -365,6 +365,172 @@ describe('WebUIRouter', () => {
         router.destroy();
       }
     });
+
+    test('starts aotRoutes in parallel with fetchPartial during soft navigation', async () => {
+      const order: string[] = [];
+      const router = new WebUIRouter();
+      let resolveFetch!: (value: unknown) => void;
+      const fetchGate = new Promise((resolve) => { resolveFetch = resolve; });
+      try {
+        Reflect.set(router, 'started', true);
+        Reflect.set(router, 'isInitialNavigation', false);
+        Reflect.set(router, 'ssrPreloadsCleared', true);
+        Reflect.set(router, 'navGeneration', 1);
+        Reflect.set(router, 'activeChain', []);
+        Reflect.set(router, 'config', {
+          aotRoutes: async (path: string) => {
+            order.push(`aot-start:${path}`);
+            return true;
+          },
+        });
+        (router as any).fetchPartial = async (path: string) => {
+          order.push(`fetch-start:${path}`);
+          await fetchGate;
+          order.push(`fetch-end:${path}`);
+          return {
+            path,
+            chain: [{ path, component: 'aot-sent' }],
+            state: {},
+          };
+        };
+        (router as any).commitWithData = async () => {
+          order.push('commit');
+          return true;
+        };
+
+        const navPromise = (router as any).handleNavigation({ requestPath: '/mail/sentitems' });
+        await new Promise((r) => setTimeout(r, 0));
+        assert.ok(
+          order.includes('aot-start:/mail/sentitems'),
+          `aotRoutes must start before fetchPartial settles (got: ${JSON.stringify(order)})`,
+        );
+        resolveFetch(undefined);
+        await navPromise;
+        assert.equal(order.at(-1), 'commit');
+      } finally {
+        router.destroy();
+      }
+    });
+
+    test('preloads server-probed active ::lazy: regions from partial componentStyles before commit', async () => {
+      // Server-probed active <if lazy> closures (e.g. layout-view::lazy:@0) must preload
+      // before commitNavigation mounts the route so Frame 0 includes the lazy subtree.
+      const order: string[] = [];
+      const router = new WebUIRouter();
+      const prevCe = (globalThis as { customElements?: unknown }).customElements;
+      const prevWebui = window.__webui;
+      Object.defineProperty(globalThis, 'customElements', {
+        configurable: true,
+        value: {
+          get: (tag: string) => (tag === 'search-page' ? class {} : undefined),
+        },
+      });
+      window.__webui = {
+        _lp: async (id: string) => {
+          order.push(`lazy-start:${id}`);
+          await Promise.resolve();
+          order.push(`lazy-done:${id}`);
+        },
+      } as unknown as typeof window.__webui;
+      try {
+        Reflect.set(router, 'started', true);
+        Reflect.set(router, 'isInitialNavigation', false);
+        Reflect.set(router, 'navGeneration', 1);
+        Reflect.set(router, 'activeChain', []);
+        Reflect.set(router, 'config', {
+          aotRoutes: async () => {
+            order.push('aot-route');
+            return true;
+          },
+        });
+        (router as any).mountComponent = () => {
+          order.push('mount');
+        };
+        const committed = await (router as any).commitWithData(
+          {
+            path: '/search?q=meeting',
+            chain: [{ path: '/search', component: 'search-page' }],
+            state: {},
+            componentStyles: {
+              version: 1,
+              strategy: 'link',
+              resources: {},
+              closures: {
+                'layout-view': ['layout-view'],
+                'layout-view::lazy:@0': ['search-toolbar'],
+                'item-list::lazy:@2': ['item-list'],
+              },
+            },
+          },
+          '/search?q=meeting',
+          { q: 'meeting' },
+          1,
+          0,
+        );
+        assert.equal(committed, true);
+        assert.ok(
+          order.includes('lazy-done:layout-view::lazy:@0') && order.includes('lazy-done:item-list::lazy:@2'),
+          `expected active ::lazy: regions to preload (got: ${JSON.stringify(order)})`,
+        );
+        assert.ok(
+          order.indexOf('lazy-done:layout-view::lazy:@0') < order.indexOf('mount'),
+          `lazy region must finish before mount (got: ${JSON.stringify(order)})`,
+        );
+      } finally {
+        Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+        window.__webui = prevWebui;
+        router.destroy();
+      }
+    });
+
+    test('aborts pre-commit lazyReady wait promptly when navigation signal aborts', async () => {
+      const router = new WebUIRouter();
+      const prevCe = (globalThis as { customElements?: unknown }).customElements;
+      const prevWebui = window.__webui;
+      Object.defineProperty(globalThis, 'customElements', {
+        configurable: true,
+        value: {
+          get: (tag: string) => (tag === 'search-page' ? class {} : undefined),
+        },
+      });
+      // Stalled lazy loader that never settles:
+      window.__webui = {
+        _lp: () => new Promise<void>(() => {}),
+      } as unknown as typeof window.__webui;
+      try {
+        Reflect.set(router, 'started', true);
+        Reflect.set(router, 'isInitialNavigation', false);
+        Reflect.set(router, 'navGeneration', 1);
+        Reflect.set(router, 'activeChain', []);
+        Reflect.set(router, 'config', {});
+        const ac = new AbortController();
+        const commitPromise = (router as any).commitWithData(
+          {
+            path: '/search?q=stalled',
+            chain: [{ path: '/search', component: 'search-page' }],
+            state: {},
+            componentStyles: {
+              version: 1,
+              strategy: 'link',
+              resources: {},
+              closures: { 'layout-view::lazy:@0': ['search-toolbar'] },
+            },
+          },
+          '/search?q=stalled',
+          { q: 'stalled' },
+          1,
+          0,
+          ac.signal,
+        );
+        ac.abort();
+        const committed = await commitPromise;
+        assert.equal(committed, false, 'aborted navigation must exit promptly instead of hanging on stalled _lp');
+      } finally {
+        Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+        window.__webui = prevWebui;
+        router.destroy();
+      }
+    });
   });
 
   describe('boundary UI lifecycle', () => {
@@ -3420,6 +3586,70 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
         document.querySelectorAll = prevQsa;
         document.querySelector = prevQs;
         window.__webui = prevWebui;
+        router.destroy();
+      }
+    });
+
+    test('offline navigation error keeps current route visible when lazy boundary loader rejects and element is undefined', async () => {
+      const router = new WebUIRouter();
+      const priv = router as unknown as {
+        activeChain: Array<{ component: string; path: string }>;
+        isInitialNavigation: boolean;
+        clearSsrPreloads: () => void;
+        config: {
+          boundaries?: {
+            pending: () => null;
+            error: () => { component: string; container: Element } | null;
+            create: () => unknown;
+          };
+        };
+        fetchPartial: () => Promise<null>;
+        handleNavigation: (req: { requestPath: string }) => Promise<void>;
+      };
+      const prevWebui = window.__webui;
+      const prevCe = (globalThis as { customElements?: unknown }).customElements;
+      let mountErrorCalled = 0;
+      const lbTags: string[] = [];
+      let ceDefined = false;
+      priv.isInitialNavigation = false;
+      priv.clearSsrPreloads = () => {};
+      priv.activeChain = [{ component: 'app-shell', path: '/' }];
+      priv.fetchPartial = async () => null;
+      priv.config = {
+        boundaries: {
+          pending: () => null,
+          error: () => ({ component: 'offline-error-display', container: {} as Element }),
+          create: () => ({
+            clearElements() {},
+            destroy() {},
+            mountPending() {},
+            mountError() { mountErrorCalled++; },
+          }),
+        },
+      };
+      Object.defineProperty(globalThis, 'customElements', {
+        configurable: true,
+        value: { get: () => (ceDefined ? class {} : undefined) },
+      });
+      window.__webui = {
+        _lb: (tag: string) => {
+          lbTags.push(tag);
+          return Promise.reject(new TypeError('Failed to fetch dynamically imported module'));
+        },
+      } as unknown as Window['__webui'];
+
+      try {
+        await priv.handleNavigation({ requestPath: '/offline-dest' });
+        assert.deepEqual(lbTags, ['offline-error-display']);
+        assert.equal(mountErrorCalled, 0, 'must not hide active route to mount an undefined offline error boundary');
+
+        ceDefined = true;
+        await priv.handleNavigation({ requestPath: '/offline-dest-defined' });
+        assert.deepEqual(lbTags, ['offline-error-display', 'offline-error-display']);
+        assert.equal(mountErrorCalled, 1, 'must mount error boundary when already defined even if _lb rejects');
+      } finally {
+        window.__webui = prevWebui;
+        Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
         router.destroy();
       }
     });

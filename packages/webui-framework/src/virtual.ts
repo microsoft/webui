@@ -36,7 +36,14 @@ import {
   registerHydratedRange,
   removeEntry,
 } from './element/diff.js';
-import { _mv } from './element/dom.js';
+import {
+  _mv,
+  _rs,
+  containsAcrossShadow as hasDesc,
+  deepActiveElement as activeEl,
+  EMPTY,
+  parentOf,
+} from './element/dom.js';
 import { resolveCspNonce } from './trusted-types-policy.js';
 import { setAotVirtualEngine } from './virtual-contract.js';
 import type {
@@ -80,8 +87,7 @@ export const VIRTUAL_BASE_CSS =
 
 export type { VirtualFocusRecoveredDetail, VirtualRangeDetail, VirtualScrollToOptions };
 
-const EMPTY: readonly unknown[] = [];
-const { abs, ceil, floor, max, min } = Math;
+const { abs, ceil, floor, max, min, round } = Math;
 const PASSIVE = { passive: true } as const;
 const ROOT_EVS = ['scroll', 'scrollend', 'wheel', 'keydown', 'pointerdown', 'touchstart'] as const;
 const EL_EVS = ['focusin', 'focusout', 'compositionstart', 'compositionend'] as const;
@@ -109,19 +115,6 @@ const cAF: (id: number) => void = globalThis.cancelAnimationFrame ?? clearTimeou
 
 // ── Cross-Shadow DOM, CSS, Spacer & ARIA Helpers ────────────────────
 
-function rootOf(n: Node): Node { for (; n.parentNode; n = n.parentNode); return n; }
-function parentOf(n: Node | null): Node | null {
-  return !n ? null : n.parentNode ?? (n.nodeType === 11 ? (n as ShadowRoot).host : null);
-}
-function hasDesc(a: Node, d: Node | null): boolean {
-  for (let c = d; c; c = parentOf(c)) if (c === a) return true;
-  return false;
-}
-function activeEl(doc: Document | null): Element | null {
-  let a: Element | null = doc?.activeElement ?? null;
-  while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
-  return a;
-}
 function findById(el: HTMLElement, id: string): HTMLElement | null {
   for (let c = parentOf(el); c; c = parentOf(c)) if (c.nodeType === 1 && (c as HTMLElement).id === id) return c as HTMLElement;
   return null;
@@ -130,7 +123,7 @@ function findById(el: HTMLElement, id: string): HTMLElement | null {
 function ensureCss(node: Node): void {
   const doc = node.ownerDocument;
   if (!doc) return;
-  const root = rootOf(node);
+  const root = node.getRootNode();
   const isDoc = root.nodeType === 9;
   if (!isDoc && !(root.nodeType === 11 && (root as ShadowRoot).host)) return;
   if (styledRoots.has(root)) return;
@@ -173,8 +166,7 @@ function mkSpacer(doc: Document, p: VirtualPlanV1, tok: string): HTMLElement {
 function setSpacer(sp: Element, p: VirtualPlanV1, px: number): void {
   const t = (p.ck === CK_TBODY ? sp.firstElementChild : sp) as HTMLElement | null;
   if (!t) return;
-  const v = `${px > 0 ? Math.round(px * 100) / 100 : 0}px`;
-  if (t.style.blockSize !== v) t.style.blockSize = v;
+  setCss(t, 'blockSize', `${px > 0 ? round(px * 100) / 100 : 0}px`);
   sp.removeAttribute('data-wv-s');
 }
 
@@ -196,11 +188,7 @@ function toInt(v: unknown, fb: number): number {
 }
 
 function readPath(h: AotHost, path: string, sc?: AotScope): unknown {
-  const d = path.indexOf('.');
-  const r = d < 0 ? path : path.slice(0, d);
-  for (let c = sc; c; c = c.p) if (c.n === r) return d < 0 ? c.v : dotWalk(c.v, path, d + 1);
-  const rec = h as unknown as Record<string, unknown>;
-  const b = h.$a(r) ? rec[r] : h.$ts?.[r];
+  const d = path.indexOf('.'), b = _rs(h, sc, d < 0 ? path : path.slice(0, d));
   return d < 0 ? b : dotWalk(b, path, d + 1);
 }
 
@@ -260,7 +248,7 @@ function ariaMask(rep: AotRepeat, items: readonly unknown[]): number {
         let p = tag.indexOf(a);
         while (p > 0) {
           const b = tag.charCodeAt(p - 1), nx = tag.charCodeAt(p + a.length);
-          if ((b <= 32 || b === 47) && (Number.isNaN(nx) || nx <= 32 || nx === 61 || nx === 47)) { m |= 1 << k; break; }
+          if ((b <= 32 || b === 47) && (nx !== nx || nx <= 32 || nx === 61 || nx === 47)) { m |= 1 << k; break; }
           p = tag.indexOf(a, p + 1);
         }
       }
@@ -283,26 +271,23 @@ function setRowAria(el: Element | null, g: number, tot: number, isList: boolean,
   if ((am & 2) === 0) setAttr(el, ARIA_ATTRS[1], String(g + 1));
 }
 
-function takeSeed(id: number): VirtualSeedV1 | undefined {
-  if (!Number.isFinite(id) || typeof window === 'undefined') return undefined;
-  const w = window.__webui as (Record<string, unknown> & { virtualSeeds?: VirtualSeedV1[] }) | undefined;
-  const arr = w?.virtualSeeds;
-  const i = Array.isArray(arr) ? arr.findIndex((s) => s?.id === id) : -1;
-  if (i < 0) return undefined;
-  const s = arr!.splice(i, 1)[0];
-  if (!arr!.length) delete w!.virtualSeeds;
-  return s;
-}
+const getSeeds = (): VirtualSeedV1[] | undefined =>
+  typeof window < 'u' ? (window.__webui as { virtualSeeds?: VirtualSeedV1[] } | undefined)?.virtualSeeds : undefined;
 
 function parseSeed(el: Element): VirtualSeedV1 | undefined {
   const raw = el.getAttribute('data-wv-seed');
-  if (!raw) return undefined;
+  if (!raw) return;
   el.removeAttribute('data-wv-seed');
-  return takeSeed(Number(raw));
+  const id = Number(raw), arr = Number.isFinite(id) ? getSeeds() : undefined;
+  const i = Array.isArray(arr) ? arr.findIndex((s) => s?.id === id) : -1;
+  if (i < 0) return;
+  const s = arr!.splice(i, 1)[0];
+  if (!arr!.length) delete (window.__webui as Record<string, unknown>).virtualSeeds;
+  return s;
 }
 
 function snapSeeds(root: ParentNode | null | undefined, doc?: Document | null): void {
-  const arr = typeof window !== 'undefined' ? (window.__webui as { virtualSeeds?: VirtualSeedV1[] } | undefined)?.virtualSeeds : undefined;
+  const arr = getSeeds();
   if (!arr?.length) return;
   const st: ParentNode[] = [];
   if (doc && doc !== root) st.push(doc);
@@ -359,7 +344,7 @@ function hasPop(el: Element): boolean {
     const cur = st.pop()!;
     if (pop(cur) || (cur.localName === 'dialog' && (cur as HTMLDialogElement).open)) return true;
     const id = cur.getAttribute('popovertarget');
-    if (id) { const p = (rootOf(cur) as Document).getElementById?.(id); if (p && pop(p)) return true; }
+    if (id) { const p = (cur.getRootNode() as Document).getElementById?.(id); if (p && pop(p)) return true; }
     for (let c = cur.shadowRoot?.firstElementChild; c; c = c.nextElementSibling) st.push(c);
     for (let c = cur.firstElementChild; c; c = c.nextElementSibling) st.push(c);
   }
@@ -448,7 +433,7 @@ function getDocObs(doc: Document): DocObs | null {
         if (c) c.d += da; else pend.set(info.m, { d: da, cb: info.cb });
       }
       if (pend.size) {
-        const bs = Array.from(pend.values());
+        const bs = [...pend.values()];
         pend.clear();
         for (let i = 0; i < bs.length; i++) bs[i].cb(bs[i].d);
       }
@@ -834,14 +819,14 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     if (r) {
       if (byK) {
         byK.delete(k); r.i = g; r.k = k;
-        if (rebindEntry(rep, r.e, val, full) && rep.f === 1) flushGeneralEntry(h, rep as AotGeneralRepeat, r.e as AotView);
+        if (rebindEntry(rep, r.e, val, full)) flushGeneralEntry(h, rep as AotGeneralRepeat, r.e as AotView);
         r.n = firstEl(rep, r.e); rm.set(g, r);
       }
-      if (isAria && r.n && (s.am & 4) === 0) setAttr(r.n, 'aria-colindex', String(c + 1));
+      if (isAria && r.n && (s.am & 4) === 0) setAttr(r.n, ARIA_ATTRS[2], String(c + 1));
       return r;
     }
     const e = createEntry(h, rep, val, par), n = firstEl(rep, e);
-    if (isAria && n && (s.am & 4) === 0) setAttr(n, 'aria-colindex', String(c + 1));
+    if (isAria && n && (s.am & 4) === 0) setAttr(n, ARIA_ATTRS[2], String(c + 1));
     rm.set(g, r = { i: g, k, e, n });
     return r;
   };
@@ -855,7 +840,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
         const g = sp ? ds + i : i; if (g >= tt) break;
         if (keyOf(rep, it[i], g) === k) {
           ng = g;
-          if (rebindEntry(rep, r.e, it[i], full) && rep.f === 1) flushGeneralEntry(h, rep as AotGeneralRepeat, r.e as AotView);
+          if (rebindEntry(rep, r.e, it[i], full)) flushGeneralEntry(h, rep as AotGeneralRepeat, r.e as AotView);
           break;
         }
       }
@@ -874,7 +859,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
   }
   const asc = (a: number, b: number): number => a - b;
   for (const arr of lCols.values()) if (arr.length > 1) arr.sort(asc);
-  const ab = Array.from(abS).sort(asc), bl = Array.from(blS).sort(asc);
+  const ab = [...abS].sort(asc), bl = [...blS].sort(asc);
   const fRow = ab.length ? ab[0] : w.r0, lEnd = bl.length ? bl[bl.length - 1] + 1 : w.r1;
 
   applyGridBox(s, w, lead, trail);
@@ -908,15 +893,15 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     for (const [ri, rw] of gw) if (!keep.has(ri)) { rw.remove(); gw.delete(ri); }
     for (let bi = 0; bi < bands.length; bi++) {
       const b = bands[bi];
-      if (b < 0) { const g = gap(-b * rs); _mv(el, g, cur ? cur.nextSibling : null); cur = g; continue; }
+      if (b < 0) { const g = gap(-b * rs); _mv(el, g, cur?.nextSibling ?? null); cur = g; continue; }
       const off = lCols.get(b) ?? (EMPTY as readonly number[]);
       let rw = gw.get(b);
       if (!rw) { rw = s.d.createElement('div'); rw.setAttribute('role', 'row'); rw.setAttribute('data-wv-row', String(b)); gw.set(b, rw); }
       const mn = styleAriaRow(rw, b, w.c0, w.c1, cs, rs, self, w.is, off);
-      _mv(el, rw, cur ? cur.nextSibling : null); cur = rw;
+      _mv(el, rw, cur?.nextSibling ?? null); cur = rw;
       let cc: Node | null = null;
       visit(b, off, rw, (c, cell) => {
-        if (cell.n) { if ((s.am & 4) === 0) setAttr(cell.n, 'aria-colindex', String(c + 1)); setCss(cell.n as HTMLElement, 'gridColumnStart', String(c - mn + 1)); }
+        if (cell.n) { if ((s.am & 4) === 0) setAttr(cell.n, ARIA_ATTRS[2], String(c + 1)); setCss(cell.n as HTMLElement, 'gridColumnStart', String(c - mn + 1)); }
         cc = moveAfter(h, rep, cc, rw!, cell.e);
       });
     }
@@ -930,7 +915,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     const cSpan = max(1, w.c1 - w.c0), base = self && (w.is > 0 || lead) ? 2 : 1;
     for (let bi = 0; bi < bands.length; bi++) {
       const tn = String(bi + 2), b = bands[bi];
-      if (b < 0) { const g = gap(-b * rs); setCss(g, 'gridRowStart', tn); _mv(el, g, cur ? cur.nextSibling : null); cur = g; continue; }
+      if (b < 0) { const g = gap(-b * rs); setCss(g, 'gridRowStart', tn); _mv(el, g, cur?.nextSibling ?? null); cur = g; continue; }
       visit(b, lCols.get(b) ?? (EMPTY as readonly number[]), el, (c, cell) => {
         const he = cell.n as HTMLElement | null;
         if (he) {
@@ -946,7 +931,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
   }
   if (byK) for (const r of byK.values()) removeEntry(h, rep, r.e);
   while (gs.length > gu) gs.pop()!.remove();
-  _mv(el, es, cur ? cur.nextSibling : null);
+  _mv(el, es, cur?.nextSibling ?? null);
   return [fRow * rs, lEnd * rs];
 }
 
@@ -1021,7 +1006,7 @@ function mkRow(s: VState, g: number, val: unknown, e: AotLeafRow | AotView, from
 
 function updRow(s: VState, r: Row, g: number, val: unknown, k: AotKey, full?: boolean): void {
   r.i = g; r.k = k;
-  if (rebindEntry(s.rep, r.e, val, full) && s.rep.f === 1) flushGeneralEntry(s.h, s.rep as AotGeneralRepeat, r.e as AotView);
+  if (rebindEntry(s.rep, r.e, val, full)) flushGeneralEntry(s.h, s.rep as AotGeneralRepeat, r.e as AotView);
   if (s.rep.f === 1) r.n = firstEl(s.rep, r.e);
   rowAria(s, r, g);
 }
@@ -1141,9 +1126,9 @@ function attach(s: VState): void {
       const { vh, vw, oy, ox } = s;
       if (res) {
         refreshVp(s); refreshOrig(s);
-        if (s.sr === s.el && s.sv > 0 && relTop(s) === 0) {
-          writeTop(s, s.sv);
-          if (relTop(s) > 0) { s.sv = 0; reconcileVp(s, true); }
+        if (s.sr === s.el && s.sv > 0) {
+          if (relTop(s) > 0) s.sv = 0;
+          else { writeTop(s, s.sv); if (relTop(s) > 0) { s.sv = 0; reconcileVp(s, true); } }
         }
       }
       if (inv) { if (s.me) mReset(s.me, s.tt, s.sp, s.rs); reconcileVp(s, true); }
@@ -1200,6 +1185,7 @@ function schedScroll(s: VState): void {
     s.rf = 0;
     if (s.di || s.su) return;
     const cur = relTop(s);
+    if (s.sv > 0 && (cur > 0 || s.el.clientHeight > 0)) s.sv = 0;
     if (s.gr) s.lx = relLeft(s);
     const dt = max(1, now - s.ts);
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
@@ -1593,7 +1579,7 @@ function disposeState(s: VState, rm: boolean | 2): void {
   s.rm.clear(); s.le.clear();
   if (s.gr) disposeGrid(s.el, s.gw, rm);
   if (rm === true) { s.pr?.remove(); for (const g of s.gs) g.remove(); s.ss.remove(); s.es.remove(); }
-  s.pr = null; s.gs.length = 0;
+  s.rep.ve = null; s.pr = null; s.gs.length = 0;
   const set = hostStates.get(s.h);
   set?.delete(s);
   if (set && !set.size) hostStates.delete(s.h);
@@ -1613,7 +1599,7 @@ function hydrateRow(s: VState, par: HTMLElement, g: number, start: Comment, end:
 
 function pickState(h: AotHost, tgt?: number | Element): VState | undefined {
   const set = hostStates.get(h);
-  if (!set?.size) return undefined;
+  if (!set?.size) return;
   let i = 0;
   for (const s of set) {
     if (tgt === undefined || (typeof tgt === 'number' ? i === tgt : s.el === tgt || s.an === tgt || s.sr === tgt)) return s;
@@ -1633,7 +1619,7 @@ setAotVirtualEngine({
     const s = mkState(host, rep, plan, el, items);
     loadData(s, items, seed);
     if (s.me) mReset(s.me, s.tt, s.sp, s.rs);
-    rep.vh = s; rep.y = hasCol;
+    rep.vh = s; rep.ve = endM ?? s.es; rep.y = hasCol;
 
     if (s.gr && anc) {
       const isAria = (plan.fl & FLAG_ARIA_GRID) !== 0;
@@ -1707,11 +1693,12 @@ setAotVirtualEngine({
     syncRs(s);
     afterHydrateRoot(() => {
       if (s.di) return;
+      rep.ve = s.es;
       if (s.st && !s.st.n) s.st.n = firstEl(rep, s.st.e);
       const isAria = s.gr && (plan.fl & FLAG_ARIA_GRID) !== 0, tc = s.gr ? tCols(s) : 1;
       for (const r of s.rm.values()) {
         if (!r.n) r.n = firstEl(rep, r.e);
-        if (isAria) { if (r.n && (s.am & 4) === 0) setAttr(r.n, 'aria-colindex', String((r.i % tc) + 1)); }
+        if (isAria) { if (r.n && (s.am & 4) === 0) setAttr(r.n, ARIA_ATTRS[2], String((r.i % tc) + 1)); }
         else rowAria(s, r, r.i);
       }
       attach(s);
@@ -1746,13 +1733,13 @@ setAotVirtualEngine({
           pendingMounts.delete(rep);
           if (rep.vh || !rep.c || rep.c.nodeType !== 1 || !p.h.isConnected) return;
           const s = mkState(p.h, rep, plan, rep.c as HTMLElement, p.it);
-          rep.vh = s; syncData(s, p.it, p.fl);
+          rep.vh = s; rep.ve = s.es; syncData(s, p.it, p.fl);
         });
       }
       return;
     }
     const s = mkState(host, rep, plan, c as HTMLElement, items);
-    rep.vh = s; syncData(s, items, full);
+    rep.vh = s; rep.ve = s.es; syncData(s, items, full);
   },
 
   dispose(_host: AotHost, rep: AotRepeat, remove: boolean | 2): void {

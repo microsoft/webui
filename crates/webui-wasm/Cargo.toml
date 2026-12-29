@@ -27,7 +27,7 @@ handler = ["handler-lite", "handler-streaming", "handler-partial", "handler-shar
 handler-lite = ["dep:microsoft-webui-handler"]
 # Progressive `StreamingSession` exports (`Protocol::streamResponse`).
 handler-streaming = ["handler-lite", "microsoft-webui-handler/streaming-tape"]
-# Partial-navigation and component-template exports (`renderPartial`, `renderComponentTemplates`).
+# Partial-navigation exports (`renderPartial`).
 handler-partial = ["handler-lite", "dep:serde_json"]
 # Opt-in route-split protocol sharding (`Protocol.fromShell`, `prepareShardRoute`, `loadShard`, `evictShard`).
 handler-shards = ["handler-lite", "microsoft-webui-handler/shards", "microsoft-webui-protocol/shards"]

@@ -797,7 +797,7 @@ fn build_prepared_build_and_standalone_emit_js_client_match_by_default(
     let comp_src = find_file(in_memory, "aot/components/item-list.client.mjs")
         .ok_or("missing item-list.client.mjs")?;
     assert!(comp_src.contains("_o.label"));
-    assert!(entry_src.contains("./components/item-list.client.mjs"));
+    assert!(entry_src.contains("_r1(\"item-list\""));
     assert!(entry_src.contains("export function registerAotClient()"));
     assert!(entry_decl.contains("registerAotClient"));
 

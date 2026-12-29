@@ -10,14 +10,21 @@
  * between leaf and general structural blocks to minimize shipped JS and V8 heap.
  */
 
-import { MARKER_COND_START, type SSRRepeatRange } from './markers.js';
+import { collectItemMarkers, MARKER_COND_START, MARKER_REPEAT_START, type SSRRepeatRange } from './markers.js';
 import { pathString } from './path.js';
-import { renderWork } from '../render-completion-contract.js';
 import { lazyAotEngine } from './lazy-contract.js';
 import {
   _clf,
   _cn,
+  _els,
+  _evs,
+  _ft,
+  _ms,
   _mv,
+  _r,
+  _rm,
+  _ssi,
+  _t,
   _U,
   _vw,
   EMPTY,
@@ -29,6 +36,7 @@ import {
 } from './dom.js';
 import { aotVirtualEngine } from '../virtual-contract.js';
 import type {
+  AotBlockDef,
   AotBlockSpec,
   AotGeneralRepeat,
   AotHost,
@@ -111,23 +119,35 @@ export function lastViewNode(view: AotView): Node | null {
     if (last.nodeType !== 8) return last;
     const rep = findRootRepeat(cur, last);
     if (!rep) return last;
+    const p = last.parentNode;
+    if (rep.ve) return rep.ve.parentNode === p ? rep.ve : last;
     if (rep.f === 0) {
-      const tail = rep.rs.length ? rep.rs[rep.rs.length - 1].n : null;
-      return tail && tail.parentNode === last.parentNode ? tail : last;
+      const tail = rep.rs[rep.rs.length - 1]?.n;
+      return tail?.parentNode === p ? tail : last;
     }
-    cur = lastNonEmptyView(rep.rs, rep.rs.length, last.parentNode);
+    cur = lastNonEmptyView(rep.rs, rep.rs.length, p);
   }
   return last;
 }
 
 function lastRepeatNode(rep: AotRepeat, count = rep.rs.length): Node | null {
+  const p = rep.a ? rep.a.parentNode : rep.c;
+  if (rep.ve) return rep.ve.parentNode === p ? rep.ve : rep.a;
   if (rep.f === 0) {
-    const p = rep.a?.parentNode;
     while (count--) if (rep.rs[count].n.parentNode === p) return rep.rs[count].n;
     return rep.a;
   }
-  const v = lastNonEmptyView(rep.rs, count, rep.a?.parentNode);
+  const v = lastNonEmptyView(rep.rs, count, p);
   return v ? lastViewNode(v) : rep.a;
+}
+
+function advanceRepeat(owner: AotView | undefined, node: Node, parent: Node | null): Node {
+  if (owner && node.nodeType === 8) {
+    const rep = findRootRepeat(owner, node);
+    const tail = rep && lastRepeatNode(rep);
+    if (tail && tail.parentNode === parent) return tail;
+  }
+  return node;
 }
 
 /** Snapshot live siblings strictly between `start` and `end`, skipping descendant repeat items and stale markers with exact-sized arrays. */
@@ -140,7 +160,7 @@ export function _rn(
   if (drainingHydrate && !stale) return EMPTY;
   const first = start.nextSibling;
   if (!first || first === end) return [];
-  const skip = !!owner && (owner.rp.length > 0 || owner.cd.length > 0);
+  const skip = owner && (owner.rp.length || owner.cd.length) ? owner : undefined;
   const parent = start.parentNode;
   let count = 0;
   let n0: Node | undefined;
@@ -150,11 +170,7 @@ export function _rn(
     if (count === 0) n0 = node;
     else if (count === 1) n1 = node;
     count++;
-    if (skip && node.nodeType === 8) {
-      const rep = findRootRepeat(owner!, node);
-      const tail = rep && lastRepeatNode(rep);
-      if (tail && tail.parentNode === parent) node = tail;
-    }
+    node = advanceRepeat(skip, node, parent);
   }
   if (!count) return [];
   if (count === 1) return [n0!];
@@ -164,11 +180,7 @@ export function _rn(
   for (let node: Node | null = first; node && node !== end; node = node.nextSibling) {
     if (stale?.has(node)) continue;
     out[i++] = node;
-    if (skip && node.nodeType === 8) {
-      const rep = findRootRepeat(owner!, node);
-      const tail = rep && lastRepeatNode(rep);
-      if (tail && tail.parentNode === parent) node = tail;
-    }
+    node = advanceRepeat(skip, node, parent);
   }
   return out;
 }
@@ -184,18 +196,14 @@ export function _rc(
   while (stack.length) {
     const cur = stack.pop()!;
     if (cur.c === prev) cur.c = next;
-    for (let i = 0; i < cur.rp.length; i++) {
-      const rep = cur.rp[i];
+    for (const rep of cur.rp) {
       if (rep.c === prev) rep.c = next;
       if (rep.f === 1) {
         if (rep.vst) stack.push(rep.vst);
-        for (let j = 0; j < rep.rs.length; j++) stack.push(rep.rs[j]);
+        for (const child of rep.rs) stack.push(child);
       }
     }
-    for (let i = 0; i < cur.cd.length; i++) {
-      const slot = cur.cd[i];
-      if (slot && (slot as AotView).up) stack.push(slot as AotView);
-    }
+    for (const slot of cur.cd) if (slot && (slot as AotView).up) stack.push(slot as AotView);
   }
 }
 
@@ -269,40 +277,33 @@ function clearRepeatBulk(
   keepLead?: boolean,
 ): boolean {
   const a = rep.a;
-  const lead = container.firstChild;
-  const hasLead = !!(keepLead && lead && lead !== a && lead.nodeType === 8 && lead.nextSibling === a);
   const len = rep.rs.length;
-  if (!len || container.nodeType !== 1 || !a || (a !== lead && !hasLead)) return false;
+  if (!len || container.nodeType !== 1) return false;
   const first = rep.f === 0 ? rep.rs[0].n : rep.rs[0].n[0];
   const last = rep.f === 0 ? rep.rs[len - 1].n : lastViewNode(rep.rs[len - 1]);
-  if (a.nextSibling !== first || last !== container.lastChild) return false;
+  const lead = container.firstChild;
+  const hasLead = !!(a && keepLead && lead && lead !== a && lead.nodeType === 8 && lead.nextSibling === a);
+  if (a ? ((a !== lead && !hasLead) || a.nextSibling !== first) : lead !== first) return false;
+  if (last !== container.lastChild) return false;
   const wipe = (): void => {
     container.textContent = '';
     if (hasLead) container.appendChild(lead!);
-    container.appendChild(a);
+    if (a) container.appendChild(a);
   };
   if (rep.f === 0) {
-    if (typeof window < 'u') window.__webuiCaptureStyles?.([container]);
-    if (renderWork) withRenderRemoval(a, null, wipe);
-    else wipe();
+    wipe();
   } else {
     for (let i = 0; i < len; i++) disposeView(host, rep.rs[i], 2);
     if (typeof window < 'u') window.__webuiCaptureStyles?.([container]);
-    withRenderRemoval(a, null, wipe);
+    withRenderRemoval(a ?? container, a ? null : container, wipe);
   }
   return true;
 }
 
-function removeLeafNode(el: Element): void {
-  const parent = el.parentNode;
-  if (!parent) return;
-  if (typeof window < 'u') window.__webuiCaptureStyles?.([el]);
-  if (renderWork) withRenderRemoval(el, el, () => { parent.removeChild(el); });
-  else parent.removeChild(el);
-}
+const rmLeaf = (el: Element): void => { el.parentNode?.removeChild(el); };
 
 export function removeEntry(host: AotHost, rep: AotRepeat, entry: AotLeafRow | AotView): void {
-  if (rep.f === 0) removeLeafNode((entry as AotLeafRow).n);
+  if (rep.f === 0) rmLeaf((entry as AotLeafRow).n);
   else disposeView(host, entry as AotView, true);
 }
 
@@ -335,18 +336,17 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       }
       view.ls = undefined;
     }
-    for (let i = 0; i < view.rp.length; i++) {
-      const rep = view.rp[i];
+    for (const rep of view.rp) {
       if (!rep) continue;
       if (rep.vh && aotVirtualEngine) {
         aotVirtualEngine.dispose(host, rep, remove);
         rep.vh = undefined;
-      } else if (rep.f === 0) {
-        if (remove === true && rep.rs.length && (!rep.c || rep.rs.length < 2 || !clearRepeatBulk(host, rep, rep.c, true))) {
-          for (let j = 0; j < rep.rs.length; j++) if (rep.rs[j]) removeLeafNode(rep.rs[j].n);
+      } else if (!(remove === true && rep.rs.length > 1 && rep.c && (rep.f === 0 || rep.c === view.c) && clearRepeatBulk(host, rep, rep.c, true))) {
+        if (rep.f === 0) {
+          if (remove === true) for (const row of rep.rs) if (row) rmLeaf(row.n);
+        } else {
+          for (const child of rep.rs) if (child) (stack ??= []).push(child);
         }
-      } else if (remove !== true || rep.rs.length < 2 || !rep.c || rep.c !== view.c || !clearRepeatBulk(host, rep, rep.c, true)) {
-        for (let j = 0; j < rep.rs.length; j++) if (rep.rs[j]) (stack ??= []).push(rep.rs[j]);
       }
       rep.rs.length = 0;
       clearKeys(rep);
@@ -356,8 +356,7 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       if (rep.f === 1) rep.vst = undefined;
     }
     if (remove === true) removeNodes(view.n);
-    for (let i = 0; i < view.cd.length; i++) {
-      const slot = view.cd[i];
+    for (const slot of view.cd) {
       if (slot && (slot as AotView).up) {
         (stack ??= []).push(slot as AotView);
       } else if (
@@ -402,28 +401,18 @@ function bufferHydrateStale(nodes: Node[]): void {
 /** Iteratively adopt a component's SSR tree and remove stale markers only after full success. */
 export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): AotView {
   const created: AotView[] = [];
-  if (drainingHydrate) {
-    const prevHook = activeHydrateViewHook;
-    const nestedHook = (v: AotView): void => { created.push(v); };
-    activeHydrateViewHook = nestedHook;
-    setHydrateViewHook(nestedHook);
-    try {
-      return spec.y(host, root, void 0);
-    } catch (error) {
-      for (let i = created.length - 1; i >= 0; i--) disposeView(host, created[i], 2);
-      throw error;
-    } finally {
-      activeHydrateViewHook = prevHook;
-      setHydrateViewHook(prevHook);
-    }
+  const nested = drainingHydrate;
+  const prevHook = activeHydrateViewHook;
+  const hook = (v: AotView): void => { created.push(v); };
+  activeHydrateViewHook = hook;
+  setHydrateViewHook(hook);
+  if (!nested) {
+    drainingHydrate = true;
+    setDeferStaleHook(bufferHydrateStale);
   }
-  drainingHydrate = true;
-  const rootHook = (v: AotView): void => { created.push(v); };
-  activeHydrateViewHook = rootHook;
-  setHydrateViewHook(rootHook);
-  setDeferStaleHook(bufferHydrateStale);
   try {
     const top = spec.y(host, root, void 0);
+    if (nested) return top;
     while (hydrateCursor < hydrateQueue.length) {
       const kind = hydrateQueue[hydrateCursor++] as number;
       if (kind === 0) {
@@ -484,14 +473,16 @@ export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): 
     for (let i = created.length - 1; i >= 0; i--) disposeView(host, created[i], 2);
     throw error;
   } finally {
-    activeHydrateViewHook = undefined;
-    setHydrateViewHook(undefined);
-    setDeferStaleHook(undefined);
-    hydrateQueue.length = hydrateCursor = 0;
-    hydrateRanges.length = 0;
-    hydrateStale.length = 0;
-    hydratePost.length = 0;
-    drainingHydrate = false;
+    activeHydrateViewHook = prevHook;
+    setHydrateViewHook(prevHook);
+    if (!nested) {
+      setDeferStaleHook(undefined);
+      hydrateQueue.length = hydrateCursor = 0;
+      hydrateRanges.length = 0;
+      hydrateStale.length = 0;
+      hydratePost.length = 0;
+      drainingHydrate = false;
+    }
   }
 }
 
@@ -583,10 +574,33 @@ export function _hc(
   owner.cd[idx] = anchor;
 }
 
-const condQueue: unknown[] = [];
-let condBase = 0;
-let condCursor = 0;
-let drainingConds = false;
+/** Batch conditional SSR hydration helper for blocks with >= 3 conditionals. */
+export function _hcs(
+  host: AotHost,
+  owner: AotView,
+  condMarkers: readonly (Comment | null)[] | null,
+  elements: readonly (Node | undefined)[],
+  ssrRoot: Node,
+  scope: AotScope | undefined,
+  rangeStart: Node | undefined,
+  rangeEnd: Node | null,
+  stale: Node[],
+  entries: readonly (AotBlockSpec | string | number)[],
+): void {
+  for (let i = 0, idx = 0; i < entries.length; i += 3, idx++) {
+    _hc(
+      host, owner, idx,
+      entries[i] as AotBlockSpec | string,
+      condMarkers, elements, ssrRoot, scope, rangeStart, rangeEnd,
+      entries[i + 1] as number,
+      entries[i + 2] as number,
+      stale,
+    );
+  }
+}
+
+type QueueState = [items: unknown[], base: number, cursor: number, draining: number];
+const condQ: QueueState = [[], 0, 0, 0];
 
 function runCondStep(
   host: AotHost,
@@ -667,35 +681,31 @@ export function _cond(
   descendKey: string | undefined,
   full?: boolean,
 ): void {
-  if (drainingConds) {
-    condQueue.push(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
+  const q = condQ[0];
+  if (condQ[3]) {
+    q.push(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
     return;
   }
-  drainingConds = true;
+  condQ[3] = 1;
   try {
     runCondStep(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
-    while (condCursor < condQueue.length) {
-      const h = condQueue[condCursor++] as AotHost;
-      const o = condQueue[condCursor++] as AotView;
-      const i = condQueue[condCursor++] as number;
-      const t = condQueue[condCursor++] as boolean;
-      const sp = condQueue[condCursor++] as AotBlockSpec | string;
-      const rk = condQueue[condCursor++] as boolean;
-      const cas = condQueue[condCursor++] as number;
-      const dk = condQueue[condCursor++] as string | undefined;
-      const fl = condQueue[condCursor++] as boolean | undefined;
-      runCondStep(h, o, i, t, sp, rk, cas, dk, fl);
+    while (condQ[2] < q.length) {
+      let c = condQ[2];
+      condQ[2] = c + 9;
+      runCondStep(
+        q[c++] as AotHost, q[c++] as AotView, q[c++] as number,
+        q[c++] as boolean, q[c++] as AotBlockSpec | string,
+        q[c++] as boolean, q[c++] as number,
+        q[c++] as string | undefined, q[c] as boolean | undefined,
+      );
     }
   } finally {
-    condQueue.length = condCursor = condBase;
-    drainingConds = false;
+    q.length = condQ[2] = condQ[1];
+    condQ[3] = 0;
   }
 }
 
-const patchQueue: unknown[] = [];
-let patchBase = 0;
-let patchCursor = 0;
-let drainingPatches = false;
+const patchQ: QueueState = [[], 0, 0, 0];
 
 function runViewPatch(
   host: AotHost,
@@ -706,28 +716,25 @@ function runViewPatch(
   fl?: boolean,
   clearMode?: boolean,
 ): void {
-  if (drainingPatches) {
-    patchQueue.push(host, view, scope, k, rk, fl, clearMode);
+  const q = patchQ[0];
+  if (patchQ[3]) {
+    q.push(host, view, scope, k, rk, fl, clearMode);
     return;
   }
-  drainingPatches = true;
+  patchQ[3] = 1;
   try {
     view.up(host, view, scope, k, rk, fl);
     if (clearMode && scope) scope.u = 0;
-    while (patchCursor < patchQueue.length) {
-      const h = patchQueue[patchCursor++] as AotHost;
-      const v = patchQueue[patchCursor++] as AotView;
-      const s = patchQueue[patchCursor++] as AotScope | undefined;
-      const key = patchQueue[patchCursor++] as string | undefined;
-      const req = patchQueue[patchCursor++] as boolean;
-      const full = patchQueue[patchCursor++] as boolean | undefined;
-      const clr = patchQueue[patchCursor++] as boolean | undefined;
-      v.up(h, v, s, key, req, full);
-      if (clr && s) s.u = 0;
+    while (patchQ[2] < q.length) {
+      let c = patchQ[2];
+      patchQ[2] = c + 7;
+      const h = q[c++] as AotHost, v = q[c++] as AotView, s = q[c++] as AotScope | undefined;
+      v.up(h, v, s, q[c++] as string | undefined, q[c++] as boolean, q[c++] as boolean | undefined);
+      if (q[c] && s) s.u = 0;
     }
   } finally {
-    patchQueue.length = patchCursor = patchBase;
-    drainingPatches = false;
+    q.length = patchQ[2] = patchQ[1];
+    patchQ[3] = 0;
   }
 }
 
@@ -790,17 +797,22 @@ function collectKeys(
   let oldEnd = oldLen;
   let newEnd = newLen;
   let readAny = false;
+  let sufInc = true;
   if (leafRows) {
     while (oldEnd > 0 && newEnd > 0 && Object.is(leafRows[oldEnd - 1].v, items[newEnd - 1])) {
-      nextKeys[--newEnd] = oldKeys[--oldEnd];
+      const k = oldKeys[--oldEnd];
+      sufInc &&= typeof k === 'number' && (newEnd === newLen || k < (nextKeys[newEnd] as number));
+      nextKeys[--newEnd] = k;
     }
   } else if (viewRows) {
     while (oldEnd > 0 && newEnd > 0 && Object.is(viewRows[oldEnd - 1].s?.v, items[newEnd - 1])) {
-      nextKeys[--newEnd] = oldKeys[--oldEnd];
+      const k = oldKeys[--oldEnd];
+      sufInc &&= typeof k === 'number' && (newEnd === newLen || k < (nextKeys[newEnd] as number));
+      nextKeys[--newEnd] = k;
     }
   }
   let sharedOrder = newEnd === newLen || oldLen === newLen;
-  let increasing = newEnd === newLen;
+  let increasing = true;
   try {
     if (leafRows) {
       for (let i = 0; i < newEnd; i++) {
@@ -834,7 +846,15 @@ function collectKeys(
   } catch {
     return 0;
   }
-  if (!increasing && readAny && (!sharedOrder || newLen > oldLen)) {
+  const disjoint = increasing && (
+    newEnd === newLen
+    || (sufInc && (
+      !newEnd
+      || (nextKeys[newEnd - 1] as number) < (nextKeys[newEnd] as number)
+      || (nextKeys[0] as number) > (nextKeys[newLen - 1] as number)
+    ))
+  );
+  if (!disjoint && readAny && (!sharedOrder || newLen > oldLen)) {
     map.clear();
     for (let i = 0; i < newLen; i++) map.set(nextKeys[i], 0);
     const unique = map.size === newLen;
@@ -856,7 +876,7 @@ export function _rf(
   spec: AotLeafSpec,
   keyFn: AotKeyFn,
   container: ParentNode & Node,
-  anchor: Comment,
+  anchor: Comment | null,
   col: PathSpec,
   scope?: AotScope,
 ): AotLeafRepeat {
@@ -868,7 +888,7 @@ export function _rg(
   itemVar: string,
   keyFn: AotKeyFn,
   container: ParentNode & Node,
-  anchor: Comment,
+  anchor: Comment | null,
   scope: AotScope | undefined,
   owner: AotView,
   col: PathSpec,
@@ -992,19 +1012,60 @@ function hydrateRepeatCommon(
   }
 }
 
+function resolveHydrateRepeatTarget(
+  host: AotHost,
+  marker: SSRRepeatRange | undefined,
+  elements: readonly (Node | undefined)[],
+  ssrRoot: Node,
+  rs: Node | undefined,
+  re: Node | null,
+  parentIdx: number,
+  beforeIdx: number,
+  stale: Node[],
+): [ParentNode & Node, Comment | null] | undefined {
+  if (beforeIdx < 0) {
+    if (marker?.start) stale.push(marker.start);
+    const parent = (marker?.start?.parentNode ?? (parentIdx ? elements[parentIdx] : ssrRoot)) as (ParentNode & Node) | undefined;
+    return parent ? [parent, null] : undefined;
+  }
+  const anchor = marker?.start ?? hydrateFallbackAnchor(host.ownerDocument, elements, ssrRoot, rs, re, parentIdx, beforeIdx);
+  return [(anchor.parentNode ?? ssrRoot) as ParentNode & Node, anchor];
+}
+
 export function _hrf(
   host: AotHost, owner: AotView, idx: number, spec: AotLeafSpec, keyFn: AotKeyFn,
   marker: SSRRepeatRange | undefined, elements: readonly (Node | undefined)[], ssrRoot: Node,
   scope: AotScope | undefined, rs: Node | undefined, re: Node | null,
   parentIdx: number, beforeIdx: number, col: PathSpec, resolved: unknown, stale: Node[],
   vp?: VirtualPlanV1, vs?: Element | null, vsk?: (host: AotHost, scope: AotScope) => boolean,
+  hasCol?: boolean,
 ): void {
-  const anchor = marker?.start ?? hydrateFallbackAnchor(host.ownerDocument, elements, ssrRoot, rs, re, parentIdx, beforeIdx);
-  const parent = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
-  const rep = _rf(spec, keyFn, parent, anchor, col, scope);
+  const target = resolveHydrateRepeatTarget(host, marker, elements, ssrRoot, rs, re, parentIdx, beforeIdx, stale);
+  if (!target) return;
+  const rep = _rf(spec, keyFn, target[0], target[1], col, scope);
   if (vp) { rep.vp = vp; if (vs) rep.vs = vs; if (vsk) rep.vsk = vsk; }
-  hydrateRepeatCommon(host, rep, marker, parent, Array.isArray(resolved) ? resolved : EMPTY_ITEMS, host.$k(col, scope), stale);
+  hydrateRepeatCommon(host, rep, marker, target[0], Array.isArray(resolved) ? resolved : EMPTY_ITEMS, hasCol ?? host.$k(col, scope), stale);
   owner.rp[idx] = rep;
+}
+
+/** Extract inner `<!--wr-->` range from a fused `<if><for>` SSR `<!--wc-->`..`<!--/wc-->` pair. */
+export function _ufc(
+  cStart: Comment | null | undefined,
+  cEnd: Comment | null | undefined,
+  stale: Node[],
+): SSRRepeatRange | undefined {
+  if (cEnd) stale.push(cEnd);
+  if (!cStart) return undefined;
+  if (cStart.nextSibling !== cEnd) {
+    for (let cur = cStart.nextSibling; cur && cur !== cEnd; cur = cur.nextSibling) {
+      if (cur.nodeType === 8 && (cur as Comment).data === MARKER_REPEAT_START) {
+        stale.push(cStart);
+        return collectItemMarkers(cur as Comment);
+      }
+    }
+  }
+  cStart.data = '';
+  return { start: cStart, items: EMPTY, end: null };
 }
 
 export function _hrg(
@@ -1014,11 +1075,11 @@ export function _hrg(
   parentIdx: number, beforeIdx: number, col: PathSpec, resolved: unknown, stale: Node[],
   vp?: VirtualPlanV1, vs?: Element | null, vsk?: (host: AotHost, scope: AotScope) => boolean,
 ): void {
-  const anchor = marker?.start ?? hydrateFallbackAnchor(host.ownerDocument, elements, ssrRoot, rs, re, parentIdx, beforeIdx);
-  const parent = (anchor.parentNode ?? ssrRoot) as ParentNode & Node;
-  const rep = _rg(spec, itemVar, keyFn, parent, anchor, scope, owner, col);
+  const target = resolveHydrateRepeatTarget(host, marker, elements, ssrRoot, rs, re, parentIdx, beforeIdx, stale);
+  if (!target) return;
+  const rep = _rg(spec, itemVar, keyFn, target[0], target[1], scope, owner, col);
   if (vp) { rep.vp = vp; if (vs) rep.vs = vs; if (vsk) rep.vsk = vsk; }
-  hydrateRepeatCommon(host, rep, marker, parent, Array.isArray(resolved) ? resolved : EMPTY_ITEMS, host.$k(col, scope), stale);
+  hydrateRepeatCommon(host, rep, marker, target[0], Array.isArray(resolved) ? resolved : EMPTY_ITEMS, host.$k(col, scope), stale);
   owner.rp[idx] = rep;
 }
 
@@ -1060,15 +1121,17 @@ function syncLeafFastKeyed(
 
   if (b >= 0) {
     const rowA = rows[a], rowB = rows[b];
-    const prevA = a > 0 ? rows[a - 1].n : rep.a;
-    if (!prevA || prevA.nextSibling !== rowA.n || rows[b - 1].n.nextSibling !== rowB.n) return false;
+    const okA = a > 0
+      ? rows[a - 1].n.nextSibling === rowA.n
+      : rep.a ? rep.a.nextSibling === rowA.n : container.firstChild === rowA.n;
+    if (!okA || rows[b - 1].n.nextSibling !== rowB.n) return false;
     const afterA = b > a + 1 ? rowA.n.nextSibling : null, afterB = rowB.n.nextSibling;
     rows[a] = rowB; rows[b] = rowA;
     const tmpK = oldKeys[a]; oldKeys[a] = oldKeys[b]; oldKeys[b] = tmpK;
     _mv(container, rowA.n, afterB);
     if (b > a + 1) _mv(container, rowB.n, afterA);
   } else if (gap) {
-    for (let i = a; i < a + gap; i++) removeLeafNode(rows[i].n);
+    for (let i = a; i < a + gap; i++) rmLeaf(rows[i].n);
     if (a + gap < oldLen) {
       rows.copyWithin(a, a + gap, oldLen);
       oldKeys.copyWithin(a, a + gap, oldLen);
@@ -1094,27 +1157,26 @@ export function createEntry(host: AotHost, rep: AotRepeat, item: unknown, contai
 
 export function rebindEntry(rep: AotRepeat, entry: AotLeafRow | AotView, item: unknown, full?: boolean): boolean {
   if (rep.f === 0) {
-    const row = entry as AotLeafRow;
-    if (full || !Object.is(row.v, item)) rep.b.p(row, item);
+    if (full || !Object.is((entry as AotLeafRow).v, item)) rep.b.p(entry as AotLeafRow, item);
     return false;
   }
-  const view = entry as AotView;
-  const s = view.s;
+  const s = (entry as AotView).s;
   if (!s) return true;
   const partial = rep.r || undefined;
   const mode: 1 | 2 = full || !s.k ? 2 : 1;
-  if (mode > 1 || s.u || rep.b.fs !== 3 || !s.pr !== !partial || !Object.is(s.v, item)) {
-    if (mode > (s.u ?? 0)) s.u = mode;
-  }
+  if (mode > (s.u ?? 0) && (mode > 1 || rep.b.fs !== 3 || !s.pr !== !partial || !Object.is(s.v, item))) s.u = mode;
   s.v = item; s.k = true; s.pr = partial;
   return !!s.u;
 }
 
 export function flushGeneralEntry(host: AotHost, rep: AotGeneralRepeat, view: AotView): void {
   const s = view.s, mode = s ? s.u : 2;
-  if (!mode) return;
-  const rk = !!rep.r || !!(host as unknown as { $gu?: boolean }).$gu;
-  runViewPatch(host, view, s, mode < 2 ? rep.iv : void 0, rk, mode === 2, true);
+  if (mode) {
+    runViewPatch(
+      host, view, s, mode < 2 ? rep.iv : void 0,
+      !!(rep.r || (host as unknown as { $gu?: boolean }).$gu), mode === 2, true,
+    );
+  }
 }
 
 function insertRange(
@@ -1175,15 +1237,23 @@ function syncPositional(host: AotHost, rep: AotRepeat, items: readonly unknown[]
       arr.length = 0;
       throw error;
     }
-    container.insertBefore(frag ?? (arr[0] as AotLeafRow).n, rep.a ? rep.a.nextSibling : container.firstChild);
+    container.insertBefore(frag ?? (arr[0] as AotLeafRow).n, rep.a ? rep.a.nextSibling : null);
     return;
   }
   const reuse = Math.min(oldLen, newLen);
   let firstDirty = reuse, lastDirty = -1;
-  for (let i = 0; i < reuse; i++) {
-    if (rebindEntry(rep, arr[i], items[i], full)) {
-      if (i < firstDirty) firstDirty = i;
-      lastDirty = i;
+  if (rep.f === 0) {
+    const p = rep.b.p;
+    for (let i = 0; i < reuse; i++) {
+      const row = arr[i] as AotLeafRow;
+      if (full || !Object.is(row.v, items[i])) p(row, items[i]);
+    }
+  } else {
+    for (let i = 0; i < reuse; i++) {
+      if (rebindEntry(rep, arr[i], items[i], full)) {
+        if (i < firstDirty) firstDirty = i;
+        lastDirty = i;
+      }
     }
   }
   if (newLen > reuse) {
@@ -1236,13 +1306,17 @@ function reconcileByKey(host: AotHost, rep: AotRepeat, items: readonly unknown[]
   const arr = rep.rs as (AotLeafRow | AotView)[];
   const oldKeys = rep.ks, nextKeys = rep.nk, oldLen = arr.length, newLen = items.length;
   let start = 0, anyDirty = false;
+  const isLeaf = rep.f === 0;
   while (start < oldLen && start < newLen && oldKeys[start] === nextKeys[start]) {
-    if (rebindEntry(rep, arr[start], items[start], full)) anyDirty = true;
-    start++;
+    const e = arr[start], it = items[start++];
+    if (isLeaf) { if (full || !Object.is((e as AotLeafRow).v, it)) rep.b.p(e as AotLeafRow, it); }
+    else if (rebindEntry(rep, e, it, full)) anyDirty = true;
   }
   let oldEnd = oldLen, newEnd = newLen;
   while (oldEnd > start && newEnd > start && oldKeys[oldEnd - 1] === nextKeys[newEnd - 1]) {
-    if (rebindEntry(rep, arr[--oldEnd], items[--newEnd], full)) anyDirty = true;
+    const e = arr[--oldEnd], it = items[--newEnd];
+    if (isLeaf) { if (full || !Object.is((e as AotLeafRow).v, it)) rep.b.p(e as AotLeafRow, it); }
+    else if (rebindEntry(rep, e, it, full)) anyDirty = true;
   }
   const suffixLen = oldLen - oldEnd, midNewLen = newEnd - start;
   if (!midNewLen) {
@@ -1285,7 +1359,7 @@ function reconcileByKey(host: AotHost, rep: AotRepeat, items: readonly unknown[]
       }
       if (oldEnd > start) {
         if (oldEnd - start === oldLen && oldLen > 1 && clearRepeatBulk(host, rep, container)) ref = null;
-        else for (let i = start; i < oldEnd; i++) removeLeafNode((arr[i] as AotLeafRow).n);
+        else for (let i = start; i < oldEnd; i++) rmLeaf((arr[i] as AotLeafRow).n);
         if (!ref) {
           const tail = lastRepeatNode(rep, start);
           ref = tail ? tail.nextSibling : container.firstChild;
@@ -1402,10 +1476,16 @@ function syncRepeatCore(host: AotHost, rep: AotRepeat, resolved: unknown, full?:
   if (keyFn && order) rep.rs.length === items.length ? commitKeys(rep) : clearKeys(rep);
 }
 
-/** Reconcile a fast monomorphic leaf `<for>` repeat. */
+/** Reconcile a fast monomorphic leaf `<for>` repeat (`resolved === _U` forces teardown for fused `<if><for>`). */
 export function _forF(host: AotHost, rep: AotLeafRepeat | undefined, resolved: unknown, full?: boolean): void {
   if (!rep) return;
-  const partial = host.$i(rep.col, rep.s);
+  if (resolved === _U) {
+    rep.y = true;
+    rep.pr = undefined;
+    syncRepeatCore(host, rep, EMPTY_ITEMS, full);
+    return;
+  }
+  const partial = (rep.s || host.$pr) ? host.$i(rep.col, rep.s) : false;
   if (partial && !host.$x && rep.rs.length > 0) return;
   const wasPartial = !!rep.pr;
   rep.pr = partial || undefined;
@@ -1434,34 +1514,41 @@ function filterAcyclicItems(resolved: unknown, scope: AotScope | undefined, bloc
   return filtered ?? resolved;
 }
 
-const repeatQueue: unknown[] = [];
-let repeatBase = 0;
-let repeatCursor = 0;
-let drainingRepeats = false;
+const repeatQ: QueueState = [[], 0, 0, 0];
+const allQs: readonly QueueState[] = [repeatQ, condQ, patchQ];
 
 /**
  * Isolate a nested custom-element mount from any enclosing parent's active
  * structural queues so the child drains all of its own `<for>`/`<if>`/patch
  * work before `hydratedCallback()` and `$whenRendered()` observe completion.
  */
-export function withIsolatedStructuralQueues<T>(fn: () => T): T {
-  if (!drainingRepeats && !drainingConds && !drainingPatches) return fn();
-  const prevDR = drainingRepeats, prevRB = repeatBase, prevRC = repeatCursor, prevRL = repeatQueue.length;
-  const prevDC = drainingConds, prevCB = condBase, prevCC = condCursor, prevCL = condQueue.length;
-  const prevDP = drainingPatches, prevPB = patchBase, prevPC = patchCursor, prevPL = patchQueue.length;
-  drainingRepeats = drainingConds = drainingPatches = false;
-  repeatBase = repeatCursor = prevRL;
-  condBase = condCursor = prevCL;
-  patchBase = patchCursor = prevPL;
+export function withIsolatedStructuralQueues<T>(fn: () => T): T;
+export function withIsolatedStructuralQueues<T, A, B, C>(
+  fn: (a: A, b: B, c: C) => T,
+  a: A,
+  b: B,
+  c: C,
+): T;
+export function withIsolatedStructuralQueues(
+  fn: (a?: never, b?: never, c?: never) => unknown,
+  a?: never,
+  b?: never,
+  c?: never,
+): unknown {
+  if (!repeatQ[3] && !condQ[3] && !patchQ[3]) return fn(a, b, c);
+  const saved = allQs.map((q) => {
+    const prev: [number, number, number, number] = [q[1], q[2], q[3], q[0].length];
+    q[1] = q[2] = q[0].length;
+    q[3] = 0;
+    return prev;
+  });
   try {
-    return fn();
+    return fn(a, b, c);
   } finally {
-    repeatQueue.length = prevRL;
-    drainingRepeats = prevDR; repeatBase = prevRB; repeatCursor = prevRC;
-    condQueue.length = prevCL;
-    drainingConds = prevDC; condBase = prevCB; condCursor = prevCC;
-    patchQueue.length = prevPL;
-    drainingPatches = prevDP; patchBase = prevPB; patchCursor = prevPC;
+    for (let i = 0; i < 3; i++) {
+      const q = allQs[i], p = saved[i];
+      q[1] = p[0]; q[2] = p[1]; q[3] = p[2]; q[0].length = p[3];
+    }
   }
 }
 
@@ -1484,23 +1571,25 @@ function runGeneralRepeat(
 /** Reconcile a general structural `<for>` repeat iteratively with ancestor-cycle protection. */
 export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved: unknown, full?: boolean): void {
   if (!rep) return;
-  if (drainingRepeats) {
-    repeatQueue.push(host, rep, resolved, full);
+  const q = repeatQ[0];
+  if (repeatQ[3]) {
+    q.push(host, rep, resolved, full);
     return;
   }
-  drainingRepeats = true;
+  repeatQ[3] = 1;
   try {
     runGeneralRepeat(host, rep, resolved, full);
-    while (repeatCursor < repeatQueue.length) {
-      const h = repeatQueue[repeatCursor++] as AotHost;
-      const r = repeatQueue[repeatCursor++] as AotGeneralRepeat;
-      const items = repeatQueue[repeatCursor++];
-      const fl = repeatQueue[repeatCursor++] as boolean | undefined;
-      runGeneralRepeat(h, r, items, fl);
+    while (repeatQ[2] < q.length) {
+      let c = repeatQ[2];
+      repeatQ[2] = c + 4;
+      runGeneralRepeat(
+        q[c++] as AotHost, q[c++] as AotGeneralRepeat,
+        q[c++], q[c] as boolean | undefined,
+      );
     }
   } finally {
-    repeatQueue.length = repeatCursor = repeatBase;
-    drainingRepeats = false;
+    q.length = repeatQ[2] = repeatQ[1];
+    repeatQ[3] = 0;
   }
 }
 
@@ -1518,21 +1607,243 @@ function _stY(
   return v;
 }
 
-/** Shared descriptor factory for 100%-static `<if>` / `<for>` branches. */
-export function _stb(box: AotHtmlBox, hasCe?: 1): AotBlockSpec {
-  const ce = hasCe ? 1 : 0;
-  const m = (
-    h: AotHost,
-    s: AotScope | undefined,
-    pr: AotView | undefined,
-    ct: (ParentNode & Node) | null,
-  ): AotView => {
-    const r = _clf(box, h.ownerDocument, ct, ce);
-    const v = _vw(r, s, pr, 0, 0, 0, _noop);
+function _stM(
+  this: AotBlockSpec,
+  h: AotHost,
+  s: AotScope | undefined,
+  pr: AotView | undefined,
+  ct: (ParentNode & Node) | null,
+): AotView {
+  const f = (this.d as number) | 0;
+  const r = _clf(this.h, h.ownerDocument, ct, f & 1);
+  const v = _vw(r, s, pr, 0, 0, 0, _noop);
+  if (!(f & 2)) {
     v.n = _cn(r);
     if (ct) v.c = ct;
-    return v;
-  };
-  return box.h ? { h: box, m, y: _stY, p: _noop } : { h: box, m, y: _stY, p: _noop, e: 1 };
+  }
+  return v;
+}
+
+/** Shared zero-closure descriptor factory for 100%-static `<if>` / `<for>` / root blocks. */
+export function _stb(box: AotHtmlBox, flags?: number): AotBlockSpec {
+  const d = flags ?? 0;
+  return box.h
+    ? { h: box, m: _stM, y: _stY, p: _noop, d }
+    : { h: box, m: _stM, y: _stY, p: _noop, e: 1, d };
+}
+
+function _bm(
+  this: AotBlockSpec,
+  h: AotHost,
+  s: AotScope | undefined,
+  pr: AotView | undefined,
+  ct: (ParentNode & Node) | null,
+): AotView {
+  const d = this.d as AotBlockDef;
+  const f = d[0], tc = d[1], ms = d[3], ae = d[4], cd = d[6], w = d[7], rp = d[8];
+  const conds = typeof cd === 'function' ? cd() : cd;
+  const reps = typeof rp === 'function' ? rp() : rp;
+  const cLen = conds ? conds.length / 3 : 0;
+  const rLen = reps ? reps.length >> 3 : 0;
+  const doc = h.ownerDocument;
+  const r = _clf(this.h, doc, ct, f & 1);
+  const v = _vw(r, s, pr, tc, cLen, rLen, this.p);
+  const e = f & 4 ? _els(r) : null;
+  const ra = rLen ? new Array<Comment>(rLen) : undefined;
+  if (ms) _ms(v, doc, e, r, ms, ra);
+  if (reps) {
+    for (let i = 0, ri = 0; i < reps.length; i += 8, ri++) {
+      const before = reps[i + 5] as number;
+      const a = before < 0 ? null : ra![ri];
+      if (before >= 0 && !a) continue;
+      const pIdx = reps[i + 4] as number;
+      const c = (pIdx ? e![pIdx] : r) as (ParentNode & Node) | undefined;
+      if (!c) continue;
+      v.rp[ri] = reps[i] === 1
+        ? _rg(
+          reps[i + 1] as AotBlockSpec,
+          reps[i + 2] as string,
+          reps[i + 3] as AotKeyFn,
+          c,
+          a,
+          s,
+          v,
+          reps[i + 6] as PathSpec,
+        )
+        : _rf(
+          reps[i + 1] as AotLeafSpec,
+          reps[i + 3] as AotKeyFn,
+          c,
+          a,
+          reps[i + 6] as PathSpec,
+          s,
+        );
+    }
+  }
+  if (ae) {
+    const base = tc - ae.length;
+    for (let i = 0; i < ae.length; i++) {
+      const idx = ae[i];
+      if (idx) v.t[base + i] = e![idx];
+      else if (r.nodeType === 1) v.t[base + i] = r;
+    }
+  }
+  if (w) {
+    if (typeof w === 'function') w(h, v, s, r, e);
+    else _evs(h, v, s, r, e, w);
+  }
+  if (!(f & 2)) {
+    v.n = _cn(r);
+    this.p(h, v, s, void 0, false);
+    if (cLen || rLen) { if (ct && ct !== r) _rc(v, r, ct); }
+    else if (ct) v.c = ct;
+  }
+  return v;
+}
+
+function _by(
+  this: AotBlockSpec,
+  h: AotHost,
+  rt: Node,
+  s: AotScope | undefined,
+  rs?: Node,
+  re: Node | null = null,
+): AotView {
+  const d = this.d as AotBlockDef;
+  const tc = d[1], ly = d[2], ae = d[4], tx = d[5], cd = d[6], w = d[7], rp = d[8];
+  const conds = typeof cd === 'function' ? cd() : cd;
+  const reps = typeof rp === 'function' ? rp() : rp;
+  const cLen = conds ? conds.length / 3 : 0;
+  const rLen = reps ? reps.length >> 3 : 0;
+  let fusedCount = 0;
+  if (reps) for (let i = 0; i < reps.length; i += 8) if ((reps[i] as number) >= 2) fusedCount++;
+  const totalConds = cLen + fusedCount;
+  const plainRLen = rLen - fusedCount;
+  const v = _vw(rt as ParentNode & Node, s, void 0, tc, cLen, rLen, this.p);
+  if (ly) {
+    const si = _ssi(ly, rt, (totalConds ? 1 : 0) | (plainRLen ? 2 : 0), rs ? rs.nextSibling : rt.firstChild, re);
+    const e = si.e;
+    const cm = totalConds && si.c.length === totalConds * 2 ? si.c : null;
+    const rmk = plainRLen && si.r.length === plainRLen ? si.r : null;
+    if (tx) {
+      for (let i = 0, ti = 0; i < tx.length; i += 3, ti++) {
+        const pIdx = tx[i];
+        const p = pIdx ? e[pIdx] : rt;
+        if (!p) continue;
+        const succ = tx[i + 1];
+        const mb = tx[i + 2];
+        const mk = mb > 0
+          ? (cm ? cm[(mb - 1) * 2] : null)
+          : mb < 0
+            ? (rmk ? rmk[-mb - 1].start : null)
+            : null;
+        v.t[ti] = pIdx ? _ft(p, succ, void 0, null, mk) : _ft(p, succ, rs, re, mk);
+      }
+    }
+    if (ae) {
+      const base = tc - ae.length;
+      for (let i = 0; i < ae.length; i++) {
+        const idx = ae[i];
+        if (idx) v.t[base + i] = e[idx];
+        else if (rt.nodeType === 1) v.t[base + i] = rt;
+      }
+    }
+    if (w) {
+      if (typeof w === 'function') w(h, v, s, rt, e);
+      else _evs(h, v, s, rt, e, w);
+    }
+    if (conds || reps) {
+      const st: Node[] = [];
+      if (conds) {
+        let condCm = cm;
+        if (cm && fusedCount && reps) {
+          condCm = [];
+          for (let ci = 0; ci < totalConds; ci++) {
+            let fused = false;
+            for (let i = 0; i < reps.length; i += 8) if (reps[i] === ci + 2) { fused = true; break; }
+            if (!fused) condCm.push(cm[ci * 2], cm[ci * 2 + 1]);
+          }
+        }
+        _hcs(h, v, condCm, e, rt, s, rs, re, st, conds);
+      }
+      if (reps) {
+        for (let i = 0, ri = 0, pri = 0; i < reps.length; i += 8, ri++) {
+          const kind = reps[i] as number;
+          const col = reps[i + 6] as PathSpec;
+          const rd = reps[i + 7] as 0 | ((h: AotHost, s?: AotScope) => unknown);
+          if (kind === 1) {
+            _hrg(
+              h, v, ri,
+              reps[i + 1] as AotBlockSpec,
+              reps[i + 2] as string,
+              reps[i + 3] as AotKeyFn,
+              rmk?.[pri++],
+              e, rt, s, rs, re,
+              reps[i + 4] as number,
+              reps[i + 5] as number,
+              col, rd ? rd(h, s) : _r(h, col as string), st,
+            );
+          } else {
+            let mk = kind ? void 0 : rmk?.[pri++];
+            let val: unknown;
+            let hasCol: boolean | undefined;
+            if (kind) {
+              const origCi = kind - 2;
+              const cs = reps[i + 2] as string | ((h: AotHost, s?: AotScope) => number);
+              const state = typeof cs === 'string'
+                ? (h.$k(cs, s) ? (_t(_r(h, cs)) ? 1 : 0) : -1)
+                : cs(h, s);
+              mk = _ufc(cm?.[origCi * 2], cm?.[origCi * 2 + 1], st);
+              val = state === 1 ? (rd ? rd(h, s) : _r(h, col as string)) : EMPTY_ITEMS;
+              hasCol = state === 0 ? true : state === 1 ? h.$k(col, s) : false;
+            } else {
+              val = rd ? rd(h, s) : _r(h, col as string);
+            }
+            _hrf(
+              h, v, ri,
+              reps[i + 1] as AotLeafSpec,
+              reps[i + 3] as AotKeyFn,
+              mk,
+              e, rt, s, rs, re,
+              reps[i + 4] as number,
+              reps[i + 5] as number,
+              col, val, st, void 0, void 0, void 0, hasCol,
+            );
+          }
+        }
+      }
+      _rm(st);
+    }
+  } else if (w) {
+    if (typeof w === 'function') w(h, v, s, rt, null);
+    else _evs(h, v, s, rt, null, w);
+  }
+  if (rs) v.n = _rn(rs, re, v);
+  return v;
+}
+
+/** Shared zero-closure descriptor factory for data-driven general blocks (zero per-block `_m`/`_y` functions). */
+export function _db(
+  h: AotHtmlBox,
+  p: AotPatchFn,
+  d: AotBlockDef,
+  extra?: number,
+  lz?: readonly string[],
+): AotBlockSpec {
+  const x = extra ?? 0;
+  const spec: {
+    h: AotHtmlBox;
+    m: AotBlockSpec['m'] | 0;
+    y: AotBlockSpec['y'];
+    p: AotPatchFn;
+    d: AotBlockDef;
+    e?: 1;
+    fs?: 3;
+    lz?: readonly string[];
+  } = { h, m: x & 4 ? 0 : _bm, y: _by, p, d };
+  if (x & 1) spec.e = 1;
+  if (x & 2) spec.fs = 3;
+  if (lz) spec.lz = lz;
+  return spec as AotBlockSpec;
 }
 

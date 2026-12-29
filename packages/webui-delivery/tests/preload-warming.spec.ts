@@ -529,3 +529,167 @@ test('$hydratedFromSSR distinguishes SSR islands from client-created mounts and 
   expect(afterClientAndReconnect.clientFetches.every(id => id === 'csr-island')).toBe(true);
   expect(afterClientAndReconnect.clientFetches.length).toBeGreaterThanOrEqual(1);
 });
+
+test('two-phase startRuntime hydrates entry synchronously (webui:entry-hydrated + zero CLS) and batches preloaded aotRoutes + routeLoaders in Phase 2', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const bundle = await build({
+    stdin: {
+      contents: `
+        import { WebUIElement } from '@microsoft/webui-framework';
+        import { startRuntime, withRouteLoaders } from '@microsoft/webui-framework/runtime.js';
+        import { renderCompletion } from '@microsoft/webui-framework/render-completion.js';
+        import { _r1, _vw } from '@microsoft/webui-framework/aot-runtime.js';
+
+        const events = [];
+        window.__batchEvents = events;
+        window.addEventListener('webui:entry-hydrated', () => {
+          const shell = document.querySelector('.shell');
+          events.push('entry-hydrated:' + shell.hasAttribute('data-nav-collapsed') + ':' + performance.getEntriesByName('webui:hydrate:entry', 'mark').length);
+        });
+        window.addEventListener('webui:hydration-complete', () => events.push('hydration-complete'));
+
+        const noop = () => {};
+        const mkSpec = () => ({
+          r: { h: { h: '' }, m: (_h, s) => _vw(document.createDocumentFragment(), s, void 0, 0, 0, 0, noop), y: (_h, rt, s) => _vw(rt, s, void 0, 0, 0, 0, noop), p: noop },
+          bs: [{ h: '' }],
+        });
+        const shellSpec = {
+          tr: ['showNavPane', 'profile'],
+          dk: ['showNavPane', 'profile'],
+          r: {
+            h: { h: '' },
+            m: (_h, s) => _vw(document.createDocumentFragment(), s, void 0, 0, 0, 0, noop),
+            y: (_h, rt, s) => _vw(rt, s, void 0, 0, 0, 0, (host, _v, _sc, key) => {
+              if (!key || key === 'showNavPane') {
+                rt.querySelector('.shell')?.toggleAttribute('data-nav-collapsed', !host.showNavPane);
+              }
+            }),
+            p: noop,
+          },
+          bs: [{ h: '' }],
+        };
+
+        let attrMutations = 0;
+        const obs = new MutationObserver((list) => { attrMutations += list.length; });
+        obs.observe(document.querySelector('.shell'), { attributes: true });
+        window.__getAttrMutations = () => attrMutations;
+
+        class BatchShell extends WebUIElement {
+          showNavPane = true;
+          protected override hydratedCallback() {
+            // Trigger a Phase 1 reactive render + wildcard check; showNavPane was seeded
+            // to false from SSR so data-nav-collapsed must stay intact with 0 mutations.
+            this.setState({ profile: 'Alice-hydrated' });
+            events.push('hydrated:batch-shell:' + this.showNavPane);
+          }
+        }
+        BatchShell.define('batch-shell');
+
+        class BatchParked extends WebUIElement {
+          protected override hydratedCallback() { events.push('hydrated:batch-parked'); }
+        }
+        customElements.define('batch-parked', BatchParked);
+
+        const aotRoutes = withRouteLoaders(
+          async () => {
+            // Simulate preloaded aot/routes/<slug>.client.mjs resolving on microtask 1 (well before route loaders):
+            await Promise.resolve();
+            _r1('batch-route-a', mkSpec());
+            _r1('batch-route-b', mkSpec());
+            _r1('batch-parked', mkSpec());
+            events.push('aot-routes:ready');
+            return true;
+          },
+          {
+            'batch-route-a': async () => {
+              await new Promise((r) => setTimeout(r, 10));
+              class BatchRouteA extends WebUIElement {
+                protected override hydratedCallback() { events.push('hydrated:batch-route-a'); }
+              }
+              BatchRouteA.define('batch-route-a');
+            },
+            'batch-route-b': async () => {
+              await new Promise((r) => setTimeout(r, 35));
+              class BatchRouteB extends WebUIElement {
+                protected override hydratedCallback() { events.push('hydrated:batch-route-b'); }
+              }
+              BatchRouteB.define('batch-route-b');
+            },
+            'unused-route': async () => {
+              events.push('loaded:unused-route');
+            },
+          },
+        );
+
+        startRuntime({
+          client: () => _r1('batch-shell', shellSpec),
+          aotRoutes,
+          renderCompletion,
+          staticHosts: () => events.push('static-hosts'),
+        });
+        // Connecting a route host while aotRuntimeReady === true && routeWait > 0 must park
+        // without calling blockRenderWork, so shell.$whenRendered() resolves cleanly.
+        const shellEl = document.querySelector('batch-shell');
+        const parked = document.createElement('batch-parked');
+        parked.innerHTML = '<span>P</span>';
+        shellEl.appendChild(parked);
+        window.__shellRendered = shellEl.$whenRendered().then(() => 'ok', (e) => 'err:' + e?.message);
+      `,
+      resolveDir: process.cwd(),
+      loader: 'ts',
+    },
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'browser',
+  });
+
+  await page.route('**/batch-test/**', async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/batch-test/app.js') {
+      return route.fulfill({ contentType: 'text/javascript', body: bundle.outputFiles[0].text });
+    }
+    return route.fulfill({
+      contentType: 'text/html',
+      body: `<!doctype html><html><body>
+        <batch-shell>
+          <div class="shell" data-nav-collapsed></div>
+          <batch-route-a><span>A</span></batch-route-a>
+          <batch-route-b><span>B</span></batch-route-b>
+        </batch-shell>
+        <script type="application/json" id="webui-data">${JSON.stringify({
+          chain: [
+            { component: 'batch-shell', path: '/' },
+            { component: 'batch-route-a', path: '/batch-test/' },
+            { component: 'batch-route-b', path: '/batch-test/' },
+          ],
+          state: { showNavPane: false, profile: 'Alice' },
+        })}</script>
+        <script type="module" src="/batch-test/app.js"></script>
+      </body></html>`,
+    });
+  });
+
+  await page.goto('http://localhost:39102/batch-test/');
+  await page.waitForFunction(() => (Reflect.get(window, '__batchEvents') as string[] | undefined)?.includes('static-hosts'));
+  expect(pageErrors).toEqual([]);
+  const result = await page.evaluate(async () => ({
+    events: Reflect.get(window, '__batchEvents') as string[],
+    attrMutations: (Reflect.get(window, '__getAttrMutations') as () => number)(),
+    shellRendered: await (Reflect.get(window, '__shellRendered') as Promise<string>),
+  }));
+  expect(result.events).toEqual([
+    'hydrated:batch-shell:false',
+    'entry-hydrated:true:1',
+    'aot-routes:ready',
+    'hydrated:batch-route-a',
+    'hydrated:batch-route-b',
+    'hydrated:batch-parked',
+    'hydration-complete',
+    'static-hosts',
+  ]);
+  expect(result.attrMutations).toBe(0);
+  expect(result.shellRendered).toBe('ok');
+});

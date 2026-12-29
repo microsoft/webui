@@ -802,6 +802,150 @@ describe('Link visibility guard completion contract', () => {
       for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
     }
   });
+
+  test('installTemplateLinkStyles shares earliest document preload timing across distinct templates', async (context) => {
+    const href = 'https://example.test/shared-child.css';
+    let now = 200;
+    const timingEntries = [{
+      initiatorType: 'link',
+      startTime: 202,
+      redirectStart: 0,
+      redirectEnd: 0,
+      workerStart: 0,
+      responseStatus: 200,
+    }];
+    context.mock.method(performance, 'now', () => now);
+    context.mock.method(performance, 'getEntriesByName', (name: string, type?: string) =>
+      name === href && type === 'resource' ? timingEntries : [],
+    );
+
+    const appended: Array<{ onload: (() => void) | null; href: string; remove(): void }> = [];
+    const doc = {
+      baseURI: 'https://example.test/',
+      querySelector: () => null,
+      createElement(tag: string) {
+        if (tag === 'template') {
+          let linkHref = '';
+          const link = {
+            localName: 'link',
+            relList: { contains: (token: string) => token === 'stylesheet' },
+            getAttribute: (name: string) => (name === 'href' ? linkHref : null),
+            attributes: [{ name: 'rel' }, { name: 'href' }],
+            disabled: false,
+            integrity: '',
+            media: '',
+            referrerPolicy: '',
+            title: '',
+            type: '',
+          };
+          return {
+            set innerHTML(html: string) { linkHref = /href="([^"]+)"/.exec(html)?.[1] ?? ''; },
+            content: { querySelectorAll: () => [link], querySelector: () => null },
+          };
+        }
+        if (tag === 'style') {
+          return {
+            textContent: '',
+            sheet: { cssRules: [{}] },
+            remove() {},
+          };
+        }
+        return {
+          as: '',
+          crossOrigin: '',
+          href: '',
+          integrity: '',
+          onerror: null,
+          onload: null,
+          referrerPolicy: '',
+          rel: '',
+          remove() {},
+        };
+      },
+      head: {
+        appendChild(link: { onload: (() => void) | null; href: string; remove(): void }) {
+          appended.push(link);
+          return link;
+        },
+      },
+    } as unknown as Document;
+
+    class MockShadowRoot {}
+    Object.defineProperty(MockShadowRoot.prototype, 'adoptedStyleSheets', {
+      value: [],
+      configurable: true,
+      writable: true,
+    });
+    const previous = [
+      ['CSSStyleSheet', setGlobal('CSSStyleSheet', class { replaceSync(): void {} })],
+      ['ShadowRoot', setGlobal('ShadowRoot', MockShadowRoot)],
+      ['document', setGlobal('document', doc)],
+      ['window', setGlobal('window', {})],
+    ] as const;
+
+    try {
+      const metaA: TemplateMeta = { v: 8, h: '<link rel="stylesheet" href="shared-child.css"><p>A</p>' };
+      const metaB: TemplateMeta = { v: 8, h: '<link rel="stylesheet" href="shared-child.css"><p>B</p>' };
+
+      // Component A warms the shared stylesheet at t=200 (browser records startTime=202).
+      const readyA = prepareTemplateLinkStyles(metaA);
+      // Under CPU contention (>1ms later), Component B warms the same URL at t=215.
+      // Chromium deduplicates against A's fetch and emits no second ResourceTiming entry.
+      now = 215;
+      const readyB = prepareTemplateLinkStyles(metaB);
+      for (const p of appended) p.onload?.();
+      await Promise.all([readyA, readyB]);
+
+      // Component B mounts at t=300 and must still promote using the shared t=200 window.
+      now = 300;
+      const linkB = createMockLink(href, false);
+      (linkB as unknown as {
+        ownerDocument: Document;
+        rel: string;
+        relList: { contains(t: string): boolean };
+        type: string;
+        crossOrigin: null;
+        integrity: string;
+        referrerPolicy: string;
+        hasAttribute(name: string): boolean;
+        sheet: { cssRules: Array<{ type: number; cssText: string }> };
+      }).ownerDocument = doc;
+      Object.assign(linkB, {
+        rel: 'stylesheet',
+        relList: { contains: (t: string) => t === 'stylesheet' },
+        type: '',
+        crossOrigin: null,
+        integrity: '',
+        referrerPolicy: '',
+        hasAttribute: (name: string) => name === 'href',
+        sheet: { cssRules: [{ type: 1, cssText: '.b { color: purple; }' }] },
+      });
+      const rootB = {
+        ownerDocument: doc,
+        adoptedStyleSheets: [] as unknown[],
+        prepend() {},
+        querySelectorAll: () => [],
+      } as unknown as ShadowRoot;
+      const stagingB = {
+        querySelectorAll: () => [linkB],
+        querySelector: () => null,
+      } as unknown as ParentNode;
+      const hostB = {
+        style: { getPropertyValue: () => '', setProperty() {}, removeProperty() {} },
+        hasAttribute: () => false,
+        getAttribute: () => null,
+        removeAttribute() {},
+      } as unknown as HTMLElement;
+
+      installTemplateLinkStyles(hostB, metaB, rootB, stagingB, []);
+      linkB.dispatch('load');
+
+      assert.equal(rootB.adoptedStyleSheets.length, 1);
+      assert.equal(linkB.disabled, true);
+    } finally {
+      for (const [name, descriptor] of previous) restoreGlobal(name, descriptor);
+    }
+  });
 });
 
 describe('adoptPreparedSheets no-op guard', () => {

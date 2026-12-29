@@ -2294,7 +2294,7 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
     };
     let entry_body = FragmentList {
         fragments: vec![WebUIFragment {
-            fragment: Some(Fragment::Route(route.clone())),
+            fragment: Some(Fragment::Route(Box::new(route.clone()))),
         }],
         contains_boundary: false,
     };

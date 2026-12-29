@@ -141,7 +141,8 @@ pending batched updates and affected descendants. See
 [Migrating render calls](https://microsoft.github.io/webui/learn/interactivity#migrating-render-calls)
 for existing applications.
 
-For `<if lazy>` regions, `aot/entry.client.mjs` automatically registers lazy
+For `<if lazy>` regions, each owning compiled client module (including
+`aot/entry.client.mjs` for entry components) automatically registers its lazy
 region loaders and scripts before `startRuntime()`. Setting the condition state
 loads the region at high priority immediately; use `void this.$prefetch(path?)`
 on hover or focus for optional speculative warming after `window` `load`. See

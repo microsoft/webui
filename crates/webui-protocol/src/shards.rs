@@ -790,7 +790,7 @@ mod tests {
 
         let entry_body = FragmentList {
             fragments: vec![WebUIFragment {
-                fragment: Some(Fragment::Route(route.clone())),
+                fragment: Some(Fragment::Route(Box::new(route.clone()))),
             }],
             contains_boundary: false,
         };

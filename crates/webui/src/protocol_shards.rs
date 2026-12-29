@@ -790,7 +790,7 @@ fn extract_graph(
                         WebUIError::InvalidBuildOptions("route count exceeds u32".to_string())
                     })?;
                     routes.push(ShardRouteRecord {
-                        route: Some(route.clone()),
+                        route: Some((**route).clone()),
                     });
                     edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, route_idx]);
                 }

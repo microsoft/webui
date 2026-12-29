@@ -19,6 +19,8 @@ use crate::CodegenError;
 pub(crate) struct ClientModuleGraph {
     /// Entry-reachable component tags (sorted, deduplicated).
     pub(crate) entry_components: Vec<String>,
+    /// Route `pending`/`error` boundary components excluded from eager startup unless already in entry.
+    pub(crate) boundary_components: Vec<String>,
     /// Per-route non-entry component modules in exact declaration priority order.
     pub(crate) routes: Vec<RouteModulePlan>,
     /// Independent fragment-local sibling groups of top-level route indices.
@@ -28,6 +30,8 @@ pub(crate) struct ClientModuleGraph {
 /// One route's split AOT client module plan.
 #[derive(Debug, Clone)]
 pub(crate) struct RouteModulePlan {
+    /// Index of the parent route in `ClientModuleGraph.routes`, if nested.
+    pub(crate) parent: Option<usize>,
     /// Authored route pattern (e.g. `"/"`, `"./profile"`, `"/settings"`, `":id"`).
     pub(crate) raw_path: String,
     /// Normalized full route path (e.g. `"/"`, `"/account/profile"`, `"/users/:id"`).
@@ -38,8 +42,8 @@ pub(crate) struct RouteModulePlan {
     pub(crate) child_groups: Vec<Vec<usize>>,
     /// Unique filesystem-safe slug for `aot/routes/<slug>.client.mjs`.
     pub(crate) slug: String,
-    /// Sorted non-entry component tags reachable from this route (including
-    /// ancestor route layouts so direct visits hydrate completely).
+    /// Non-entry delta component tags owned by this route level (excluding components
+    /// already provided by ancestor route layouts), ordered parent-before-child.
     pub(crate) components: Vec<String>,
 }
 
@@ -50,10 +54,11 @@ enum GroupTarget {
 }
 
 struct RawRoute {
+    parent: Option<usize>,
     raw_path: String,
     path: String,
     exact: bool,
-    tags: BTreeSet<String>,
+    own_tags: BTreeSet<String>,
     child_groups: Vec<Vec<usize>>,
 }
 
@@ -79,12 +84,14 @@ pub(crate) fn plan_client_module_graph(
         // register all known non-inert components in the entry module.
         return Ok(ClientModuleGraph {
             entry_components: known_components.iter().map(|&t| t.to_owned()).collect(),
+            boundary_components: Vec::new(),
             routes: Vec::new(),
             root_groups: Vec::new(),
         });
     }
 
     let mut entry_set: BTreeSet<String> = BTreeSet::new();
+    let mut boundary_set: BTreeSet<String> = BTreeSet::new();
     collect_non_route_closure(protocol, &[entry], known_components, &mut entry_set);
 
     // Collect top-level <route> declarations grouped by their declaring FragmentList
@@ -125,40 +132,60 @@ pub(crate) fn plan_client_module_graph(
         } = item;
         let full_path = join_route_path(&parent_path, &route.path);
 
-        // Pending and error boundary components must be available before the route chunk loads.
+        // Collect route pending/error boundary components separately so cold error/skeleton UI
+        // stays out of `entry.client.mjs` and loads on demand when a boundary mounts.
         for boundary in [
             route.pending_component.as_str(),
             route.error_component.as_str(),
         ] {
             if !boundary.is_empty() {
-                collect_non_route_closure(protocol, &[boundary], known_components, &mut entry_set);
+                collect_non_route_closure(
+                    protocol,
+                    &[boundary],
+                    known_components,
+                    &mut boundary_set,
+                );
             }
         }
 
-        // Carry ancestor route component closures into nested routes so a direct
-        // visit to a child route hydrates its ancestor layout components too.
-        let mut route_tags = ancestor_tags;
+        // Compute this route level's own component closure; child routes inherit
+        // `cumulative_tags` so each level emits only its delta (parent layouts load
+        // alongside children via `_matchLoaders`, eliminating duplicate cross-route chunks).
+        let mut own_closure: BTreeSet<String> = BTreeSet::new();
         let mut seeds: Vec<&str> = Vec::new();
         if !route.fragment_id.is_empty() {
             if known_components.contains(route.fragment_id.as_str()) {
-                route_tags.insert(route.fragment_id.clone());
+                own_closure.insert(route.fragment_id.clone());
             }
             seeds.push(route.fragment_id.as_str());
         }
         if !route.content_fragment_id.is_empty() {
             if known_components.contains(route.content_fragment_id.as_str()) {
-                route_tags.insert(route.content_fragment_id.clone());
+                own_closure.insert(route.content_fragment_id.clone());
             }
             seeds.push(route.content_fragment_id.as_str());
         }
-        collect_non_route_closure(protocol, &seeds, known_components, &mut route_tags);
+        collect_non_route_closure(protocol, &seeds, known_components, &mut own_closure);
 
+        let own_tags: BTreeSet<String> = own_closure
+            .iter()
+            .filter(|t| !ancestor_tags.contains(*t))
+            .cloned()
+            .collect();
+        let mut route_tags = ancestor_tags;
+        route_tags.extend(own_closure);
+
+        let parent = match target {
+            GroupTarget::Root(_) => None,
+            GroupTarget::Child(p, _) => Some(p),
+        };
         let my_idx = raw_routes.len();
         raw_routes.push(RawRoute {
+            parent,
             raw_path: route.path.clone(),
             path: full_path.clone(),
             exact: route.exact,
-            tags: route_tags.clone(),
+            own_tags,
             child_groups: Vec::new(),
         });
         match target {
@@ -233,16 +260,32 @@ pub(crate) fn plan_client_module_graph(
         }
     }
 
+    // If the entire app sits inside a single universal non-exact root layout
+    // `<route path="/" component="shell">...</route>` that wraps child routes,
+    // promote its own component closure into `entry_components` so the shell
+    // bundles directly into the entry chunk without an extra route module.
+    if root_groups.len() == 1 && root_groups[0].len() == 1 {
+        let root_idx = root_groups[0][0];
+        if let Some(root) = raw_routes.get(root_idx) {
+            if root.raw_path == "/" && !root.exact && !root.child_groups.is_empty() {
+                entry_set.extend(root.own_tags.iter().cloned());
+            }
+        }
+    }
+
     let mut used_slugs: HashSet<String> = HashSet::new();
     let mut routes: Vec<RouteModulePlan> = Vec::with_capacity(raw_routes.len());
     for raw in raw_routes {
-        let components: Vec<String> = raw
-            .tags
-            .into_iter()
-            .filter(|tag| !entry_set.contains(tag))
+        let delta: Vec<&str> = raw
+            .own_tags
+            .iter()
+            .filter(|tag| !entry_set.contains(*tag))
+            .map(String::as_str)
             .collect();
+        let components = sort_parent_first(&delta, protocol);
         let slug = unique_slug(&route_path_slug(&raw.path), &mut used_slugs);
         routes.push(RouteModulePlan {
+            parent: raw.parent,
             raw_path: raw.raw_path,
             path: raw.path,
             exact: raw.exact,
@@ -252,11 +295,116 @@ pub(crate) fn plan_client_module_graph(
         });
     }
 
+    let entry_refs: Vec<&str> = entry_set.iter().map(String::as_str).collect();
+    let boundary_refs: Vec<&str> = boundary_set
+        .iter()
+        .filter(|tag| !entry_set.contains(*tag))
+        .map(String::as_str)
+        .collect();
     Ok(ClientModuleGraph {
-        entry_components: entry_set.into_iter().collect(),
+        entry_components: sort_parent_first(&entry_refs, protocol),
+        boundary_components: sort_parent_first(&boundary_refs, protocol),
         routes,
         root_groups,
     })
+}
+
+/// Deterministic iterative Kahn topological sort placing parent components before
+/// any child components they reference (lexicographic tie-breaking; cycles resolved
+/// deterministically by appending remaining tags in lexicographic order).
+pub(crate) fn sort_parent_first(tags: &[&str], protocol: &WebUIProtocol) -> Vec<String> {
+    if tags.len() <= 1 {
+        return tags.iter().map(|&t| t.to_owned()).collect();
+    }
+    let member_set: BTreeSet<&str> = tags.iter().copied().collect();
+    let mut children_of: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::with_capacity(member_set.len());
+    let mut in_deg: std::collections::HashMap<&str, usize> =
+        member_set.iter().map(|&t| (t, 0)).collect();
+
+    for &parent in &member_set {
+        let direct = collect_direct_child_components(protocol, parent, &member_set);
+        for child in direct {
+            if child != parent {
+                children_of.entry(parent).or_default().push(child);
+                if let Some(deg) = in_deg.get_mut(child) {
+                    *deg += 1;
+                }
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<&str> = in_deg
+        .iter()
+        .filter_map(|(&t, &d)| (d == 0).then_some(t))
+        .collect();
+    let mut out: Vec<String> = Vec::with_capacity(member_set.len());
+    let mut emitted: HashSet<&str> = HashSet::with_capacity(member_set.len());
+
+    while let Some(tag) = ready.pop_first() {
+        emitted.insert(tag);
+        out.push(tag.to_owned());
+        if let Some(kids) = children_of.get(tag) {
+            for &kid in kids {
+                if let Some(deg) = in_deg.get_mut(kid) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(kid);
+                    }
+                }
+            }
+        }
+    }
+    if out.len() < member_set.len() {
+        for &tag in &member_set {
+            if !emitted.contains(tag) {
+                out.push(tag.to_owned());
+            }
+        }
+    }
+    out
+}
+
+fn collect_direct_child_components<'a>(
+    protocol: &'a WebUIProtocol,
+    parent: &str,
+    member_set: &BTreeSet<&'a str>,
+) -> BTreeSet<&'a str> {
+    let mut out = BTreeSet::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut stack: Vec<&str> = vec![parent];
+    while let Some(id) = stack.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(list) = protocol.fragments.get(id) else {
+            continue;
+        };
+        for frag in &list.fragments {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Component(comp)) => {
+                    let cid = comp.fragment_id.as_str();
+                    if let Some(&member) = member_set.get(cid) {
+                        out.insert(member);
+                    } else if cid != parent {
+                        stack.push(cid);
+                    }
+                }
+                Some(Fragment::ForLoop(rep)) => stack.push(rep.fragment_id.as_str()),
+                Some(Fragment::IfCond(cond)) if !cond.lazy => {
+                    stack.push(cond.fragment_id.as_str());
+                }
+                Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
+                    stack.push(attr.template.as_str());
+                }
+                Some(Fragment::Boundary(b)) if !b.fallback_fragment_id.is_empty() => {
+                    stack.push(b.fallback_fragment_id.as_str());
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn collect_component_closure(

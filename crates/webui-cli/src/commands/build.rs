@@ -2407,7 +2407,7 @@ void [html, bytes, step, partial, toks, customHtml];
             "expected aot/components/my-card.client.d.mts in --modules-out"
         );
         let entry_code = fs::read_to_string(&entry_mjs).unwrap();
-        assert!(entry_code.contains("./components/my-card.client.mjs"));
+        assert!(entry_code.contains("_r1(\"my-card\""));
         assert!(entry_code.contains("export function registerAotClient()"));
         let comp_code = fs::read_to_string(&comp_mjs).unwrap();
         assert!(comp_code.contains("_o.name"));

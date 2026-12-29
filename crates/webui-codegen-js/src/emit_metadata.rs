@@ -15,7 +15,7 @@ use crate::js_str::push_js_string;
 use crate::CodegenError;
 
 /// Emit all build-time constant metadata tables consumed by render, streaming,
-/// `renderPartial`, `renderComponentTemplates`, and `tokens`.
+/// `renderPartial`, and `tokens`.
 pub(crate) fn emit_metadata(
     out: &mut String,
     analyzed: &AnalyzedProtocol<'_>,
@@ -666,7 +666,7 @@ fn emit_static_bootstrap_cache(out: &mut String, analyzed: &AnalyzedProtocol<'_>
     out.push_str("const _STATIC_CACHE = Object.create(null);\n");
     out.push_str(
         r#"function _getTemplatesJson(sh) {
-  if (sh.templatesJson === undefined) sh.templatesJson = _buildBootstrapTemplatesJson(sh.reach, null);
+  if (sh.templatesJson === undefined) sh.templatesJson = _buildBootstrapTemplatesJson(sh.reach);
   return sh.templatesJson;
 }
 function _getTemplatesSuffixBytes(sh) {
@@ -759,19 +759,10 @@ function _getStaticPlan(entryId) {
   for (let i = 0; i < reach.length; i++) {
     if (_isStyleRoot(reach[i])) styleRoots.push(reach[i]);
   }
-  const cfragInv = [];
-  if (Object.keys(_CFRAG).length > 0) {
-    for (let i = 0; i < reach.length; i++) {
-      if (_h(_CFRAG, reach[i])) {
-        const idx = _CIDX[reach[i]];
-        if (idx !== undefined) _setBit(cfragInv, idx);
-      }
-    }
-  }
   const cssHrefsStr = cssHrefs.length > 0 ? _jstr(cssHrefs) : null;
   const styleSpecsStr = styleSpecs.length > 0 ? _jstr(styleSpecs) : null;
   const keyPrefixes = surf.keys.map((k) => JSON.stringify(k) + ":");
-  sh = { reach, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, cfragInv, templatesJson: undefined, templatesSuffixBytes: null, stylesByBis: Object.create(null), stylesByBisCount: 0 };
+  sh = { reach, surf, keyPrefixes, reads, cssHrefs, cssHrefsStr, styleSpecs, styleSpecsStr, styleRoots, templatesJson: undefined, templatesSuffixBytes: null, stylesByBis: Object.create(null), stylesByBisCount: 0 };
   if (_ROUTE_SHAPE_CACHE.size >= 64) _ROUTE_SHAPE_CACHE.delete(_ROUTE_SHAPE_CACHE.keys().next().value);
   _ROUTE_SHAPE_CACHE.set(sk, sh);
   return sh;

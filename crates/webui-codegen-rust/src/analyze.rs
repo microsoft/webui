@@ -1932,7 +1932,7 @@ fn compute_lazy_flags(
                 Some(Fragment::ForLoop(fl)) => targets.push(fl.fragment_id.as_str()),
                 Some(Fragment::Component(comp)) => targets.push(comp.fragment_id.as_str()),
                 Some(Fragment::Route(route)) => {
-                    route_stack.push(route);
+                    route_stack.push(route.as_ref());
                     while let Some(node) = route_stack.pop() {
                         if !node.fragment_id.is_empty() {
                             targets.push(node.fragment_id.as_str());

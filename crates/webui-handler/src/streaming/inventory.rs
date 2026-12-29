@@ -97,42 +97,6 @@ fn record_route_dependent_root(
         .push((index, Some(route_base.into())));
 }
 
-/// Commit the exact rendered tags to the cumulative DOM inventory and encode
-/// this checkpoint's delta. Template delivery is tracked separately because a
-/// reachable-but-unrendered descendant needs metadata without claiming live DOM.
-pub(super) fn commit_checkpoint_inventory(
-    streaming: &mut StreamingRenderState<'_, '_>,
-) -> Result<()> {
-    let progress = &mut *streaming.progress;
-    progress.inventory_delta.fill(0);
-    for &index in &progress.checkpoint_tags {
-        let byte_index = usize::try_from(index / 8).map_err(|_| {
-            HandlerError::Invariant("component inventory index does not fit usize".to_string())
-        })?;
-        if byte_index >= progress.inventory.len() {
-            return Err(HandlerError::Invariant(
-                "component inventory index exceeds the request-local bitset".to_string(),
-            ));
-        }
-        let bit = 1u8 << (index % 8);
-        if progress.inventory[byte_index] & bit == 0 {
-            progress.inventory[byte_index] |= bit;
-            progress.inventory_delta[byte_index] |= bit;
-        }
-    }
-
-    let byte_count = progress
-        .inventory_delta
-        .iter()
-        .rposition(|byte| *byte != 0)
-        .map_or(0, |index| index + 1);
-    crate::route_handler::encode_inventory_into(
-        &progress.inventory_delta[..byte_count],
-        &mut progress.inventory_hex,
-    );
-    Ok(())
-}
-
 /// Expand the exact rendered-root capture into its transitive component
 /// surface using the startup-built integer dependency graph.
 ///
@@ -318,8 +282,6 @@ mod tests {
         // First checkpoint: both tags become rendered and have metadata sent.
         streaming.checkpoint_tags.push(comp_a);
         streaming.checkpoint_tags.push(comp_b);
-        commit_checkpoint_inventory(&mut streaming).unwrap();
-        assert_eq!(streaming.inventory_hex, "03");
         assert!(mark_streaming_template_sent(&mut streaming, comp_a).unwrap());
         assert!(mark_streaming_template_sent(&mut streaming, comp_b).unwrap());
         let capacity = streaming.checkpoint_tags.capacity();
@@ -330,10 +292,8 @@ mod tests {
         streaming.checkpoint_seen.fill(0);
         streaming.checkpoint_needs_expansion = false;
 
-        // Second checkpoint: comp-a reused — no new metadata or DOM delta.
+        // Second checkpoint: comp-a reused — no new metadata.
         streaming.checkpoint_tags.push(comp_a);
-        commit_checkpoint_inventory(&mut streaming).unwrap();
-        assert_eq!(streaming.inventory_hex, "");
         assert!(!mark_streaming_template_sent(&mut streaming, comp_a).unwrap());
         assert!(
             streaming.checkpoint_tags.capacity() >= capacity,
@@ -409,8 +369,7 @@ mod tests {
         let mut writer = NullSink;
         let mut context = WebUIProcessContext {
             protocol: protocol.protocol(),
-            render_fragments: protocol.render_fragments().resolve(protocol.protocol()),
-            lazy_index: protocol.lazy_index(),
+            render_fragments: protocol.render_fragments().resolve(&protocol),
             component_asset_style_manifest: protocol.component_asset_style_manifest()?,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
@@ -445,7 +404,6 @@ mod tests {
             body_inject: None,
             mpa_navigation: None,
             mpa_route_patterns: None,
-            client_inventory: None,
             client_style_inventory: None,
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject: crate::StateInject::resolve(webui_state::StateSource::as_state_ref(

@@ -469,6 +469,33 @@ window.addEventListener("webui:hydration-complete", () => {
 });
 ```
 
+### Reclaiming cached template fragments on SPA sweeps
+
+Cached parsed `<template>` `DocumentFragment`s are automatically cleared on
+`document` `visibilitychange` when the tab becomes `hidden` (and the listener
+disarms itself once empty, adding zero retained listeners on SSR-only or idle
+tabs). For proactive multi-route SPA sweeps between navigations,
+`@microsoft/webui-framework/runtime.js` (and
+`@microsoft/webui-framework/aot-runtime.js`) also export tree-shakeable helpers:
+
+```javascript
+import {
+  clearTplCache,
+  collectAotTemplates,
+  getTplCacheSize,
+} from "@microsoft/webui-framework/runtime.js";
+
+// Keep cached fragments only for currently active component tags, evicting all others:
+collectAotTemplates(new Set(["app-shell", "mail-view"]));
+
+// Or inspect / clear every cached parsed template fragment immediately:
+if (getTplCacheSize() > 0) clearTplCache();
+```
+
+Both helpers leave registered `aotRegistry` component specs intact, so
+revisiting an earlier route re-parses its static `<template>` on demand without
+re-executing ES modules.
+
 Use the same browser, viewport, CPU/network settings, cache state, and assets
 for before/after comparisons. Record multiple runs and variability. A single
 server round cannot estimate run-to-run uncertainty, and browser navigations

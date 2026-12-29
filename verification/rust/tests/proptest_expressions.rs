@@ -66,11 +66,11 @@ fn arb_atomic_expr() -> impl Strategy<Value = ConditionExpr> {
         }),
         (arb_path(), arb_comp_op(), arb_right_operand()).prop_map(|(left, op, right)| {
             ConditionExpr {
-                expr: Some(condition_expr::Expr::Predicate(Predicate {
+                expr: Some(condition_expr::Expr::Predicate(Box::new(Predicate {
                     left,
                     operator: op as i32,
                     right,
-                })),
+                }))),
             }
         }),
     ]
@@ -387,11 +387,11 @@ fn canary_exposed_edge_cases_precedence_non_finite_strings_and_malformed_nodes()
         Err(ExpressionError::Evaluation(_))
     ));
     let unspec_pred = ConditionExpr {
-        expr: Some(condition_expr::Expr::Predicate(Predicate {
+        expr: Some(condition_expr::Expr::Predicate(Box::new(Predicate {
             left: "a".to_string(),
             operator: ComparisonOperator::Unspecified as i32,
             right: "1".to_string(),
-        })),
+        }))),
     };
     assert!(matches!(
         evaluate(&unspec_pred, &json!({ "a": 1 })),
@@ -400,11 +400,11 @@ fn canary_exposed_edge_cases_precedence_non_finite_strings_and_malformed_nodes()
 
     // 3. Rust `f64::from_str` accepts "inf" and "NaN" in string ordering comparisons.
     let gt_pred = ConditionExpr {
-        expr: Some(condition_expr::Expr::Predicate(Predicate {
+        expr: Some(condition_expr::Expr::Predicate(Box::new(Predicate {
             left: "s".to_string(),
             operator: ComparisonOperator::GreaterThan as i32,
             right: "100".to_string(),
-        })),
+        }))),
     };
     assert_eq!(evaluate(&gt_pred, &json!({ "s": "inf" })).ok(), Some(true));
     assert_eq!(evaluate(&gt_pred, &json!({ "s": "NaN" })).ok(), Some(false));

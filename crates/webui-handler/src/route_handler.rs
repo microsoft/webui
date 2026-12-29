@@ -65,10 +65,9 @@ pub struct Protocol {
     protocol: WebUIProtocol,
     style_metadata_error: Option<String>,
     css_strategy_mask: u8,
-    /// Render plan prepared once at load: numeric fragment slots, per-fragment
-    /// render targets, canonical component prop names, and route presence bits.
+    /// Per-slot render metadata compiled lazily on first render visit.
     render_fragments: crate::RenderFragmentIndex,
-    lazy_index: Option<crate::lazy::LazyIndex>,
+    lazy_index: OnceLock<Option<crate::lazy::LazyIndex>>,
     component_asset_style_manifest: std::result::Result<String, String>,
     component_asset_style_links: String,
     component_asset_style_hrefs: Vec<String>,
@@ -79,9 +78,9 @@ pub struct Protocol {
     inline_style_source_ineligible: Box<[u8]>,
     prepared_shadow_styles: Box<[PreparedShadowStyle]>,
     component_reachability: OnceLock<ComponentReachabilityIndex>,
-    fragment_ids: Vec<Arc<str>>,
+    fragment_ids: Box<[Arc<str>]>,
     fragment_slots: HashMap<Arc<str>, u32>,
-    route_index: CompiledRouteIndex,
+    route_index: OnceLock<CompiledRouteIndex>,
     route_reachability_bits: OnceLock<Box<[u8]>>,
     boundary_declarations: OnceLock<BoundaryDeclarationIndex>,
     continuation_state_plans: OnceLock<Box<[OnceLock<EntryContinuationPlan>]>>,
@@ -130,6 +129,24 @@ impl Protocol {
     /// Returns a protocol error when `bytes` is not a valid WebUI protobuf.
     pub fn from_protobuf(bytes: &[u8]) -> std::result::Result<Self, webui_protocol::ProtocolError> {
         let protocol = WebUIProtocol::from_protobuf(bytes)?;
+        if let Some(error) = Self::validate_component_style_metadata(&protocol) {
+            return Err(webui_protocol::ProtocolError::Validation(error));
+        }
+        Ok(Self::new_with_style_metadata(protocol, None))
+    }
+
+    /// Decode an owned protobuf byte buffer, dropping it before constructing
+    /// runtime indices so peak memory does not overlap the raw wire buffer and
+    /// index allocations (important on monotonic linear-memory hosts like WASM).
+    ///
+    /// # Errors
+    ///
+    /// Returns a protocol error when `bytes` is not a valid WebUI protobuf.
+    pub fn from_protobuf_owned(
+        bytes: Vec<u8>,
+    ) -> std::result::Result<Self, webui_protocol::ProtocolError> {
+        let protocol = WebUIProtocol::from_protobuf(&bytes)?;
+        drop(bytes);
         if let Some(error) = Self::validate_component_style_metadata(&protocol) {
             return Err(webui_protocol::ProtocolError::Validation(error));
         }
@@ -205,7 +222,6 @@ impl Protocol {
         } else {
             Box::default()
         };
-        let route_index = CompiledRouteIndex::new(&protocol);
         let mut fragment_ids: Vec<Arc<str>> = protocol
             .fragments
             .keys()
@@ -218,23 +234,13 @@ impl Protocol {
             #[allow(clippy::cast_possible_truncation)]
             fragment_slots.insert(Arc::clone(id), slot as u32);
         }
-        // Render slots reuse the continuation slot numbering, so the prepared
-        // index shares the interned IDs instead of duplicating every string, and
-        // resolves targets through the slot map instead of re-searching by name.
-        let render_fragments = crate::RenderFragmentIndex::new(
-            &protocol,
-            &fragment_ids,
-            &fragment_slots,
-            &component_index,
-            &prepared_shadow_styles,
-        );
-        let lazy_index = crate::lazy::LazyIndex::new(&protocol, &fragment_ids, &fragment_slots);
+        let render_fragments = crate::RenderFragmentIndex::new(fragment_ids.len());
         Self {
             protocol,
             style_metadata_error,
             css_strategy_mask,
             render_fragments,
-            lazy_index,
+            lazy_index: OnceLock::new(),
             component_asset_style_manifest,
             component_asset_style_links,
             component_asset_style_hrefs,
@@ -245,9 +251,9 @@ impl Protocol {
             inline_style_source_ineligible,
             prepared_shadow_styles,
             component_reachability: OnceLock::new(),
-            fragment_ids,
+            fragment_ids: fragment_ids.into_boxed_slice(),
             fragment_slots,
-            route_index,
+            route_index: OnceLock::new(),
             route_reachability_bits: OnceLock::new(),
             boundary_declarations: OnceLock::new(),
             continuation_state_plans: OnceLock::new(),
@@ -328,18 +334,14 @@ impl Protocol {
         } else {
             Box::default()
         };
-        let render_fragments = crate::RenderFragmentIndex::new_sharded_global(
-            &parts.global_ids,
-            parts.route_presence,
-            parts.root_virtual_presence,
-            parts.has_virtual_repeats,
-        );
+        let render_fragments =
+            crate::RenderFragmentIndex::new_sharded_global(parts.has_virtual_repeats);
         Self {
             protocol,
             style_metadata_error,
             css_strategy_mask,
             render_fragments,
-            lazy_index: parts.lazy_index,
+            lazy_index: crate::shards::store::initialized_once_lock(parts.lazy_index),
             component_asset_style_manifest,
             component_asset_style_links,
             component_asset_style_hrefs,
@@ -350,9 +352,9 @@ impl Protocol {
             inline_style_source_ineligible,
             prepared_shadow_styles,
             component_reachability: OnceLock::new(),
-            fragment_ids: parts.global_ids,
+            fragment_ids: parts.global_ids.into_boxed_slice(),
             fragment_slots: parts.global_slots,
-            route_index: parts.route_index,
+            route_index: crate::shards::store::initialized_once_lock(parts.route_index),
             route_reachability_bits: crate::shards::store::initialized_once_lock(
                 parts.route_reach_bits,
             ),
@@ -377,11 +379,6 @@ impl Protocol {
     #[cfg(feature = "shards")]
     pub(crate) fn sharded_store(&self) -> Option<&Arc<crate::shards::store::ShardedStore>> {
         self.shards.as_ref()
-    }
-
-    #[cfg(feature = "shards")]
-    pub(crate) fn fragment_slots_map(&self) -> &HashMap<Arc<str>, u32> {
-        &self.fragment_slots
     }
 
     /// Decode a route-split [`webui_protocol::ProtocolShell`] binary (`shell.<64-hex>.bin`).
@@ -568,8 +565,26 @@ impl Protocol {
         &self.render_fragments
     }
 
+    #[inline]
     pub(crate) fn lazy_index(&self) -> Option<&crate::lazy::LazyIndex> {
-        self.lazy_index.as_ref()
+        if let Some(index) = self.lazy_index.get() {
+            return index.as_ref();
+        }
+        self.init_lazy_index_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_lazy_index_cold(&self) -> Option<&crate::lazy::LazyIndex> {
+        self.lazy_index
+            .get_or_init(|| {
+                crate::lazy::LazyIndex::new(
+                    &self.protocol,
+                    &self.fragment_ids,
+                    &self.fragment_slots,
+                )
+            })
+            .as_ref()
     }
 
     pub(crate) fn component_asset_style_manifest(&self) -> Result<&str, HandlerError> {
@@ -632,8 +647,19 @@ impl Protocol {
         })
     }
 
+    #[inline]
     pub(crate) fn route_index(&self) -> &CompiledRouteIndex {
-        &self.route_index
+        if let Some(index) = self.route_index.get() {
+            return index;
+        }
+        self.init_route_index_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_route_index_cold(&self) -> &CompiledRouteIndex {
+        self.route_index
+            .get_or_init(|| CompiledRouteIndex::new(&self.protocol))
     }
 
     /// Borrow the memoized protocol-wide bitset of fragment slots that can
@@ -746,7 +772,11 @@ impl Protocol {
     #[doc(hidden)]
     #[must_use]
     pub fn has_fragment(&self, id: &str) -> bool {
-        self.render_fragments.index(id).is_some()
+        self.fragment_slots.contains_key(id)
+    }
+
+    pub(crate) fn fragment_ids(&self) -> &[Arc<str>] {
+        &self.fragment_ids
     }
 
     /// Produce a complete partial-navigation response from serialized state.
@@ -811,7 +841,7 @@ impl Protocol {
         #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
     ) -> Result<String, HandlerError> {
         self.ensure_style_metadata()?;
-        if self.lazy_index.as_ref().is_some_and(|index| {
+        if self.lazy_index().is_some_and(|index| {
             self.fragment_slot(entry_id)
                 .is_some_and(|slot| index.relevant(slot as usize, false))
         }) {
@@ -934,14 +964,11 @@ impl Protocol {
     ) -> Result<PartialNavigation, HandlerError> {
         self.ensure_style_metadata()?;
         #[cfg(feature = "shards")]
-        let render = self
-            .render_fragments
-            .resolve_with_resident(self.protocol(), resident);
+        let render = self.render_fragments.resolve_with_resident(self, resident);
         #[cfg(not(feature = "shards"))]
-        let render = self.render_fragments.resolve(self.protocol());
+        let render = self.render_fragments.resolve(self);
         let active = self
-            .lazy_index
-            .as_ref()
+            .lazy_index()
             .map(|index| {
                 let res = crate::lazy::select(crate::lazy::SelectionInput {
                     protocol: self.protocol(),
@@ -1111,9 +1138,8 @@ impl Protocol {
     #[cfg_attr(feature = "shards", allow(dead_code))]
     fn request_index(&self) -> RequestProtocolIndex<'_> {
         RequestProtocolIndex {
-            component_index: &self.component_index,
             style_resource_index: self.style_resource_index(),
-            route_index: &self.route_index,
+            route_index: self.route_index(),
             active_lazy: None,
             #[cfg(feature = "shards")]
             resident: None,
@@ -1126,9 +1152,8 @@ impl Protocol {
         resident: Option<&'a crate::shards::store::ResidentSnapshot>,
     ) -> RequestProtocolIndex<'a> {
         RequestProtocolIndex {
-            component_index: &self.component_index,
             style_resource_index: self.style_resource_index(),
-            route_index: &self.route_index,
+            route_index: self.route_index(),
             active_lazy: None,
             resident,
         }
@@ -1737,7 +1762,6 @@ impl ProtocolIndex {
 
     fn request_index(&mut self) -> RequestProtocolIndex<'_> {
         RequestProtocolIndex {
-            component_index: &self.component_index,
             style_resource_index: if self.style_resource_index.is_empty() {
                 &self.component_index
             } else {
@@ -1752,8 +1776,6 @@ impl ProtocolIndex {
 }
 
 struct RequestProtocolIndex<'a> {
-    #[allow(dead_code)]
-    component_index: &'a HashMap<String, u32>,
     style_resource_index: &'a HashMap<String, u32>,
     route_index: &'a CompiledRouteIndex,
     active_lazy: Option<&'a crate::lazy::LazySelection<'a>>,
@@ -2823,7 +2845,7 @@ pub fn non_lazy_components<'a>(protocol: &'a WebUIProtocol, entry: &str) -> Hash
                     pending.push(&attribute.template);
                 }
                 Some(Fragment::Route(route)) => {
-                    let mut routes = vec![route];
+                    let mut routes = vec![route.as_ref()];
                     while let Some(r) = routes.pop() {
                         for candidate in [
                             r.fragment_id.as_str(),

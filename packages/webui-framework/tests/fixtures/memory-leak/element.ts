@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+import '@microsoft/webui-framework/virtual.js';
 import { releaseSSRBootstrapState, startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { _glz } from '@microsoft/webui-framework/aot-runtime.js';
 import { hydrationCompletion, whenHydrated } from '@microsoft/webui-framework/hydration.js';
@@ -12,6 +13,16 @@ import {
   observable,
   retainSSRState,
 } from '@microsoft/webui-framework';
+
+const initialVirtualGeneralRefs: WeakRef<Element>[] = [];
+const initialVirtualLeafRefs: WeakRef<Element>[] = [];
+{
+  const sr = document.querySelector('leak-virtual-if')?.shadowRoot;
+  if (sr) {
+    for (const el of sr.querySelectorAll('.vrow-general')) initialVirtualGeneralRefs.push(new WeakRef(el));
+    for (const el of sr.querySelectorAll('.vrow-leaf')) initialVirtualLeafRefs.push(new WeakRef(el));
+  }
+}
 
 startRuntime({ renderCompletion: hydrationCompletion });
 
@@ -77,9 +88,19 @@ export class LeakLazy extends WebUIElement {
   }
 }
 
+export class LeakVirtualIf extends WebUIElement {
+  @observable showVirtual = true;
+  @observable virtualRows: Array<{ id: number; label: string; flag: boolean }> = [];
+
+  onVirtualClick(row: { id: number }): void {
+    if (row) rowClicks += 1;
+  }
+}
+
 LeakItem.define('leak-item');
 LeakHost.define('leak-host');
 LeakLazy.define('leak-lazy');
+LeakVirtualIf.define('leak-virtual-if');
 
 const LAZY_REGION_ID = 'leak-lazy::lazy:@0';
 const buckets = new Map<string, WeakRef<object>[]>();
@@ -171,6 +192,10 @@ export interface LeakHarness {
   runWRefComponentTeardownScenario(count: number): {
     mounted: number;
     trackedRefsAndHosts: number;
+  };
+  collectTrimmedVirtualSsrRows(): {
+    generalTrimmed: number;
+    leafTrimmed: number;
   };
   openSingleLazyAndTrack(): Promise<{
     registered: boolean;
@@ -587,6 +612,30 @@ window.__leakHarness = {
       mounted,
       trackedRefsAndHosts: buckets.get(bucket)?.length ?? 0,
     };
+  },
+
+  collectTrimmedVirtualSsrRows() {
+    buckets.delete('virtual-ssr-general');
+    buckets.delete('virtual-ssr-leaf');
+    let generalTrimmed = 0;
+    let leafTrimmed = 0;
+    for (const ref of initialVirtualGeneralRefs) {
+      const el = ref.deref();
+      if (!el || !el.isConnected) {
+        generalTrimmed += 1;
+        if (el) track('virtual-ssr-general', el);
+      }
+    }
+    for (const ref of initialVirtualLeafRefs) {
+      const el = ref.deref();
+      if (!el || !el.isConnected) {
+        leafTrimmed += 1;
+        if (el) track('virtual-ssr-leaf', el);
+      }
+    }
+    initialVirtualGeneralRefs.length = 0;
+    initialVirtualLeafRefs.length = 0;
+    return { generalTrimmed, leafTrimmed };
   },
 
   async openSingleLazyAndTrack() {

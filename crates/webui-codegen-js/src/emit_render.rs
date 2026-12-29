@@ -336,16 +336,8 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   if (_CSS_MASK & 4) {
     for (let i = 0; i < reach.length; i++) res += _emitCssModule(ctx, reach[i]);
   }
-  const knownInv = _resolveClientInv(ctx.invOpt);
+  _resolveClientInv(ctx.invOpt);
   const knownStyleInv = _resolveClientInv(ctx.sInvOpt);
-  let inv;
-  if (knownInv.length > 0) {
-    const invArr = Array.from(ctx.rc);
-    _mergeInvBytes(invArr, knownInv);
-    inv = _encTrimInv(invArr);
-  } else {
-    inv = _encTrimInv(ctx.rc);
-  }
   const bisKey = (_CSS_MASK & 2) ? _encTrimInv(ctx.bis) : "";
   let cachedStyles;
   if (knownStyleInv.length > 0) {
@@ -369,7 +361,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     }
   }
   const stateJson = _writeSelectedState(s, plan.surf.mode, plan.surf.keys, plan.reads, null, plan.keyPrefixes);
-  if (ctx.bw !== null && knownInv.length === 0 && knownStyleInv.length === 0 && plan.styleSpecsStr === null) {
+  if (ctx.bw !== null && knownStyleInv.length === 0 && plan.styleSpecsStr === null) {
     if (res.length > 0) _bwStr(ctx.bw, res);
     let pre = '<script type="application/json" id="webui-data"';
     if (ctx.nonce !== null) pre += ' nonce="' + ctx.nonce + '"';
@@ -388,7 +380,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     if (ctx.inj.be !== null) _bwStr(ctx.bw, ctx.inj.be);
     return "";
   }
-  const templatesJson = knownInv.length > 0 ? _buildBootstrapTemplatesJson(reach, knownInv) : _getTemplatesJson(plan);
+  const templatesJson = _getTemplatesJson(plan);
   res += '<script type="application/json" id="webui-data"';
   if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
   res += ">" + _writeBootstrapJson({
@@ -400,7 +392,6 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     chain: [],
     stylesJson: cachedStyles.json,
     cssHrefs: plan.cssHrefs,
-    inv,
     nonce: ctx.nonce,
     stateRef: null,
     stateDelta: null,
@@ -428,17 +419,8 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
   if (_CSS_MASK & 4) {
     for (let i = 0; i < reach.length; i++) res += _emitCssModule(ctx, reach[i]);
   }
-  const knownInv = _resolveClientInv(ctx.invOpt);
+  _resolveClientInv(ctx.invOpt);
   const knownStyleInv = _resolveClientInv(ctx.sInvOpt);
-  let inv;
-  if (knownInv.length > 0 || sh.cfragInv.length > 0) {
-    const invArr = Array.from(ctx.rc);
-    if (sh.cfragInv.length > 0) _mergeInvBytes(invArr, sh.cfragInv);
-    if (knownInv.length > 0) _mergeInvBytes(invArr, knownInv);
-    inv = _encTrimInv(invArr);
-  } else {
-    inv = _encTrimInv(ctx.rc);
-  }
   const bisKey = (_CSS_MASK & 2) ? _encTrimInv(ctx.bis) : "";
   let cachedStyles;
   if (knownStyleInv.length > 0) {
@@ -462,7 +444,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     }
   }
   const stateJson = _writeSelectedState(s, sh.surf.mode, sh.surf.keys, sh.reads, null, sh.keyPrefixes);
-  if (ctx.bw !== null && knownInv.length === 0 && knownStyleInv.length === 0 && sh.styleSpecsStr === null) {
+  if (ctx.bw !== null && knownStyleInv.length === 0 && sh.styleSpecsStr === null) {
     if (res.length > 0) _bwStr(ctx.bw, res);
     let pre = '<script type="application/json" id="webui-data"';
     if (ctx.nonce !== null) pre += ' nonce="' + ctx.nonce + '"';
@@ -483,7 +465,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     if (ctx.inj.be !== null) _bwStr(ctx.bw, ctx.inj.be);
     return "";
   }
-  const templatesJson = knownInv.length > 0 ? _buildBootstrapTemplatesJson(reach, knownInv) : _getTemplatesJson(sh);
+  const templatesJson = _getTemplatesJson(sh);
   res += '<script type="application/json" id="webui-data"';
   if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
   res += ">" + _writeBootstrapJson({
@@ -495,7 +477,6 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     chain: plan.chainJson,
     stylesJson: cachedStyles.json,
     cssHrefs: sh.cssHrefs,
-    inv,
     nonce: ctx.nonce,
     stateRef: null,
     stateDelta: null,
@@ -530,19 +511,8 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
             r#"  if (_CSS_MASK & 4) {
     for (let i = 0; i < reach.length; i++) res += _emitCssModule(ctx, reach[i]);
   }
-  let invArr = Array.from(ctx.rc);
-  if (Object.keys(_CFRAG).length > 0) {
-    for (let i = 0; i < reach.length; i++) {
-      if (_h(_CFRAG, reach[i])) {
-        const idx = _CIDX[reach[i]];
-        if (idx !== undefined) _setBit(invArr, idx);
-      }
-    }
-  }
-  const knownInv = _resolveClientInv(ctx.invOpt);
+  _resolveClientInv(ctx.invOpt);
   const knownStyleInv = _resolveClientInv(ctx.sInvOpt);
-  if (knownInv.length > 0) _mergeInvBytes(invArr, knownInv);
-  const inv = _encTrimInv(invArr);
   const chainEntries = _ensureChain(ctx).entries;
   const chainJson = new Array(chainEntries.length);
   for (let i = 0; i < chainEntries.length; i++) chainJson[i] = _chainEntryJson(chainEntries[i]);
@@ -585,7 +555,7 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     _mergeInvBytes(sb, knownStyleInv);
     styleInv = _encTrimInv(sb);
   }
-  const templatesJson = _buildBootstrapTemplatesJson(reach, knownInv);
+  const templatesJson = _buildBootstrapTemplatesJson(reach);
   const stateJson = _writeSelectedState(s, surf.mode, surf.keys, reads);
   res += '<script type="application/json" id="webui-data"';
   if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
@@ -598,7 +568,6 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     chain: chainJson,
     stylesJson: styles.json,
     cssHrefs,
-    inv,
     nonce: ctx.nonce,
     stateRef: null,
     stateDelta: null,

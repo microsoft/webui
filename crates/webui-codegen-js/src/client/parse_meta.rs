@@ -553,9 +553,6 @@ fn parse_block(
     is_lazy_fragment: bool,
 ) -> Result<BlockMeta, CodegenError> {
     let virtual_plans = parse_virtual_plans(tag, label, obj.get("vp"))?;
-    if obj.get("f").is_some() {
-        // External lazy fragment marker `f` is handled by `client/lazy.rs`.
-    }
 
     let html = obj
         .get("h")

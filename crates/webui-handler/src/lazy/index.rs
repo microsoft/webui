@@ -2,31 +2,27 @@
 // Licensed under the MIT license.
 
 use std::collections::HashMap;
-use std::ops::Range;
-use std::sync::Arc;
-use webui_protocol::{web_ui_fragment::Fragment, FragmentList, WebUIProtocol, WebUiFragmentRoute};
+use std::sync::{Arc, OnceLock};
+use webui_protocol::{web_ui_fragment::Fragment, WebUIFragment, WebUIProtocol, WebUiFragmentRoute};
 
 pub(crate) const HAS_LAZY: u8 = 1;
 pub(crate) const HAS_OUTLET: u8 = 2;
 
 pub(crate) struct LazyIndex {
-    pub(super) records: Box<[RecordPlan]>,
+    pub(super) flags: Box<[u8]>,
+    steps: Box<[OnceLock<Box<[Step]>>]>,
 }
 
-pub(super) struct RecordPlan {
-    pub(super) flags: u8,
-    pub(super) steps: Box<[Step]>,
-}
-
-#[derive(Clone)]
-pub(crate) enum Step {
+#[derive(Clone, Copy)]
+pub(super) enum Step {
     Component {
-        position: usize,
-        attributes: Range<usize>,
+        position: u32,
+        attr_start: u32,
+        attr_end: u32,
     },
-    Condition(usize),
-    Repeat(usize),
-    Route(usize),
+    Condition(u32),
+    Repeat(u32),
+    Route(u32),
     Outlet,
 }
 
@@ -36,14 +32,20 @@ impl LazyIndex {
         ids: &[Arc<str>],
         slots: &HashMap<Arc<str>, u32>,
     ) -> Option<Self> {
-        if !protocol.fragments.values().any(|list| list.fragments.iter().any(|fragment| {
-            matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy)
-        })) {
+        if !protocol.fragments.values().any(|list| {
+            list.fragments.iter().any(|fragment| {
+                matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy)
+            })
+        }) {
             return None;
         }
 
-        let mut flags = vec![0u8; ids.len()];
-        let mut reverse = vec![Vec::new(); ids.len()];
+        let count = ids.len();
+        let mut flags = vec![0u8; count];
+        // Flat CSR reverse-edge representation avoids `count` separate `Vec`
+        // allocations during load-time flag propagation.
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+        let mut in_degree = vec![0u32; count];
         let mut targets = Vec::new();
         for (slot, id) in ids.iter().enumerate() {
             let Some(list) = protocol.fragments.get(id.as_ref()) else {
@@ -67,51 +69,83 @@ impl LazyIndex {
                     _ => {}
                 }
             }
+            #[allow(clippy::cast_possible_truncation)]
+            let parent = slot as u32;
             for target in &targets {
                 if let Some(&child) = slots.get(*target) {
-                    reverse[child as usize].push(slot);
+                    in_degree[child as usize] += 1;
+                    edges.push((child, parent));
                 }
             }
         }
-        propagate(&mut flags, &reverse);
-        let records = ids
-            .iter()
-            .zip(flags)
-            .map(|(id, flags)| {
-                let steps = protocol
-                    .fragments
-                    .get(id.as_ref())
-                    .filter(|_| flags != 0)
-                    .map_or_else(Vec::new, compile_steps);
-                RecordPlan {
-                    flags,
-                    steps: steps.into_boxed_slice(),
-                }
-            })
-            .collect();
-        Some(Self { records })
+        let mut offsets = Vec::with_capacity(count + 1);
+        let mut running = 0u32;
+        for &deg in &in_degree {
+            offsets.push(running);
+            running += deg;
+        }
+        offsets.push(running);
+        let mut write_pos = offsets[..count].to_vec();
+        let mut parents = vec![0u32; running as usize];
+        for (child, parent) in edges {
+            let idx = write_pos[child as usize] as usize;
+            parents[idx] = parent;
+            write_pos[child as usize] += 1;
+        }
+        drop(write_pos);
+        drop(in_degree);
+
+        propagate(&mut flags, &offsets, &parents);
+        drop(offsets);
+        drop(parents);
+
+        let steps = (0..count).map(|_| OnceLock::new()).collect();
+        Some(Self {
+            flags: flags.into_boxed_slice(),
+            steps,
+        })
     }
 
     /// Construct a [`LazyIndex`] from precomputed global `HAS_LAZY`/`HAS_OUTLET`
-    /// flags only (for zero-clone sharded protocols where per-shard `LoadedShard`
-    /// owns compiled steps).
+    /// flags only (for zero-clone sharded protocols; per-slot steps compile lazily
+    /// on first visit from the resident shard's fragment body).
     #[cfg(feature = "shards")]
     pub(crate) fn from_flags_only(flags: &[u8]) -> Self {
-        let records = flags
-            .iter()
-            .copied()
-            .map(|flag| RecordPlan {
-                flags: flag,
-                steps: Box::default(),
-            })
-            .collect();
-        Self { records }
+        let steps = (0..flags.len()).map(|_| OnceLock::new()).collect();
+        Self {
+            flags: flags.to_vec().into_boxed_slice(),
+            steps,
+        }
     }
 
+    #[inline]
     pub(crate) fn relevant(&self, slot: usize, has_route_children: bool) -> bool {
-        self.records.get(slot).is_some_and(|record| {
-            record.flags & HAS_LAZY != 0 || (has_route_children && record.flags & HAS_OUTLET != 0)
+        self.flags.get(slot).is_some_and(|&flags| {
+            flags & HAS_LAZY != 0 || (has_route_children && flags & HAS_OUTLET != 0)
         })
+    }
+
+    #[inline]
+    pub(super) fn steps(&self, slot: usize, fragments: &[WebUIFragment]) -> &[Step] {
+        if self.flags.get(slot).copied().unwrap_or(0) == 0 {
+            return &[];
+        }
+        let Some(cell) = self.steps.get(slot) else {
+            return &[];
+        };
+        if let Some(steps) = cell.get() {
+            return steps;
+        }
+        Self::init_steps_cold(cell, fragments)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_steps_cold<'a>(
+        cell: &'a OnceLock<Box<[Step]>>,
+        fragments: &[WebUIFragment],
+    ) -> &'a [Step] {
+        cell.get_or_init(|| compile_steps(fragments).into_boxed_slice())
     }
 }
 
@@ -126,45 +160,49 @@ fn route_targets<'a>(route: &'a WebUiFragmentRoute, targets: &mut Vec<&'a str>) 
     }
 }
 
-fn propagate(flags: &mut [u8], reverse: &[Vec<usize>]) {
-    let mut pending: Vec<usize> = flags
+fn propagate(flags: &mut [u8], offsets: &[u32], parents: &[u32]) {
+    let mut pending: Vec<u32> = flags
         .iter()
         .enumerate()
-        .filter_map(|(slot, flags)| (*flags != 0).then_some(slot))
+        .filter_map(|(slot, &f)| {
+            #[allow(clippy::cast_possible_truncation)]
+            (f != 0).then_some(slot as u32)
+        })
         .collect();
     while let Some(child) = pending.pop() {
-        for &parent in &reverse[child] {
-            let next = flags[parent] | flags[child];
-            if next != flags[parent] {
-                flags[parent] = next;
+        let child_flags = flags[child as usize];
+        let start = offsets[child as usize] as usize;
+        let end = offsets[child as usize + 1] as usize;
+        for &parent in &parents[start..end] {
+            let next = flags[parent as usize] | child_flags;
+            if next != flags[parent as usize] {
+                flags[parent as usize] = next;
                 pending.push(parent);
             }
         }
     }
 }
 
-#[cfg(feature = "shards")]
-pub(crate) fn compile_steps_for_list(list: &FragmentList) -> Box<[Step]> {
-    compile_steps(list).into_boxed_slice()
-}
-
-fn compile_steps(list: &FragmentList) -> Vec<Step> {
+#[cold]
+#[inline(never)]
+fn compile_steps(fragments: &[WebUIFragment]) -> Vec<Step> {
     let mut steps = Vec::new();
-    let mut attributes = None;
-    for (position, fragment) in list.fragments.iter().enumerate() {
+    let mut attributes: Option<u32> = None;
+    for (position, fragment) in fragments.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let pos = position as u32;
         match fragment.fragment.as_ref() {
-            Some(Fragment::Attribute(attribute)) if attribute.attr_start => {
-                attributes = Some(position)
-            }
+            Some(Fragment::Attribute(attribute)) if attribute.attr_start => attributes = Some(pos),
             Some(Fragment::Component(_)) => {
                 steps.push(Step::Component {
-                    position,
-                    attributes: attributes.take().unwrap_or(position)..position,
+                    position: pos,
+                    attr_start: attributes.take().unwrap_or(pos),
+                    attr_end: pos,
                 });
             }
-            Some(Fragment::IfCond(_)) => steps.push(Step::Condition(position)),
-            Some(Fragment::ForLoop(_)) => steps.push(Step::Repeat(position)),
-            Some(Fragment::Route(_)) => steps.push(Step::Route(position)),
+            Some(Fragment::IfCond(_)) => steps.push(Step::Condition(pos)),
+            Some(Fragment::ForLoop(_)) => steps.push(Step::Repeat(pos)),
+            Some(Fragment::Route(_)) => steps.push(Step::Route(pos)),
             Some(Fragment::Outlet(_)) => steps.push(Step::Outlet),
             _ => {}
         }

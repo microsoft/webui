@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { startRuntime, withRouteLoaders } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
 import { registerAotClient } from '../.webui/aot/entry.client.mjs';
@@ -29,7 +29,12 @@ import '#organisms/mp-category-nav/mp-category-nav.js';
 import '#organisms/mp-filter-list/mp-filter-list.js';
 import '#organisms/mp-product-card/mp-product-card.js';
 
-startRuntime({ client: registerAotClient, aotRoutes: loadRouteAotClient, styles: linkStyles, staticHosts });
+const routeLoaders = {
+  'mp-page-product': () => import('#pages/mp-page-product/mp-page-product.js'),
+};
+const aotRoutes = withRouteLoaders(loadRouteAotClient, routeLoaders);
+
+startRuntime({ client: registerAotClient, aotRoutes, styles: linkStyles, staticHosts });
 
 // Listen for the framework's global hydration-complete event.
 // NOTE: ES module imports are hoisted, so hydration may complete before
@@ -43,15 +48,13 @@ function onHydrationComplete(): void {
   // Start client-side router after hydration. Scriptless routes use document
   // navigation; the product page keeps its authored interactive class.
   router.start({
-    aotRoutes: loadRouteAotClient,
+    aotRoutes,
     transport: ndjson(),
     boundaries: routeBoundaries,
     transitions: viewTransitions,
     cache: navigationCache(),
     preload: routePreload(),
-    loaders: {
-      'mp-page-product': () => import('#pages/mp-page-product/mp-page-product.js'),
-    },
+    loaders: routeLoaders,
   });
 }
 

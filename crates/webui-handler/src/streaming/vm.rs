@@ -1918,14 +1918,7 @@ mod tests {
                 FragmentList {
                     fragments: vec![
                         WebUIFragment::signal("$structural:head_start", true),
-                        WebUIFragment {
-                            fragment: Some(Fragment::ForLoop(WebUIFragmentFor {
-                                item: "item".to_string(),
-                                collection: "items".to_string(),
-                                fragment_id: "for-1".to_string(),
-                                virtual_config: None,
-                            })),
-                        },
+                        WebUIFragment::for_loop("item", "items", "for-1"),
                         WebUIFragment::signal("$structural:body_end", true),
                     ],
                     contains_boundary: true,

@@ -202,13 +202,6 @@ function documentBaseUri(): string {
     : location.href;
 }
 
-function assetBaseUrl(): string | URL {
-  const base = window.__webui?.assetBase
-    ?? document.querySelector?.<HTMLMetaElement>('meta[name=webui-asset-base]')?.content;
-  const docBase = documentBaseUri();
-  return base ? new URL(base, docBase) : docBase;
-}
-
 function resolveLinkTarget(href: string, base: string): URL | null {
   try {
     const url = new URL(href, base);
@@ -230,10 +223,6 @@ function filterResidentStyleHrefs(hrefs: readonly string[]): string[] {
     if (!resident.has(hrefs[i])) filtered.push(hrefs[i]);
   }
   return filtered;
-}
-
-export function resolveAssetUrl(href: string): string {
-  return new URL(href, assetBaseUrl()).href;
 }
 
 export function appendWarmLink(

@@ -92,7 +92,7 @@ use std::fmt;
 #[cfg(test)]
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::{Arc, LazyLock};
+use std::sync::{LazyLock, OnceLock};
 use streaming::{
     consume_streaming_component_root, ensure_no_pending_streaming_root,
     prepare_generated_streaming_root, record_checkpoint_tag, streaming_template_already_sent,
@@ -1163,358 +1163,245 @@ struct RenderFragmentMetadata {
     detail: u32,
 }
 
-/// Precompiled render metadata for one sharded [`LoadedShard`]'s fragment bodies.
-#[cfg(feature = "shards")]
-pub(crate) struct ShardCompiledRender {
+/// Per-slot render plan compiled lazily on first visit to a fragment list.
+pub(crate) struct PreparedFragmentSlot {
     pub(crate) metadata: Box<[RenderFragmentMetadata]>,
-    pub(crate) ranges: Box<[u32]>,
+    /// Prepared component prop names for this fragment list, empty when the
+    /// list has no non-skipped component attribute fragments.
     pub(crate) attr_names: Box<str>,
+    pub(crate) has_routes: bool,
+    pub(crate) has_root_virtual_for: bool,
 }
 
-/// Compile per-shard render metadata once at `fromShell()` / `loadShard()` time
-/// without touching any other shard or cloning `WebUIProtocol`.
-#[cfg(feature = "shards")]
-pub(crate) fn compile_shard_render_metadata(
-    protocol: &WebUIProtocol,
-    bodies: &[FragmentList],
-    slots: &HashMap<Arc<str>, u32>,
-    component_index: &HashMap<String, u32>,
-    prepared_shadow_styles: &[PreparedShadowStyle],
-) -> ShardCompiledRender {
-    let total_fragments: usize = bodies.iter().map(|list| list.fragments.len()).sum();
-    let attr_count: usize = bodies
-        .iter()
-        .flat_map(|list| list.fragments.iter())
-        .filter(|f| matches!(f.fragment.as_ref(), Some(Fragment::Attribute(a)) if !a.attr_skip))
-        .count();
-    let mut metadata = Vec::with_capacity(total_fragments);
-    let mut ranges = Vec::with_capacity(bodies.len() + 1);
-    let mut attr_names = String::with_capacity(attr_count * 12);
-    let mut owns_css_tree_cache = [0u8; 64];
-
-    for list in bodies {
-        #[allow(clippy::cast_possible_truncation)]
-        ranges.push(metadata.len() as u32);
-        for (frag_idx, fragment) in list.fragments.iter().enumerate() {
-            let inner = fragment.fragment.as_ref();
-            let target = fragment_target_id(fragment)
-                .and_then(|target| slots.get(target).copied())
-                .unwrap_or(NO_RENDER_SLOT);
-            let (attr_start, detail) = match inner {
-                Some(Fragment::Attribute(attribute)) if !attribute.attr_skip => {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let start = attr_names.len() as u32;
-                    let before = attr_names.len();
-                    push_component_attr_name(&mut attr_names, component_attr_source(attribute));
-                    #[allow(clippy::cast_possible_truncation)]
-                    let len = (attr_names.len() - before) as u32;
-                    (start, len)
-                }
-                Some(Fragment::Component(component)) => {
-                    let comp_idx = component_index
-                        .get(&component.fragment_id)
-                        .copied()
-                        .unwrap_or(NO_COMPONENT_INDEX);
-                    let slot =
-                        if prepared_shadow_styles.is_empty() || comp_idx == NO_COMPONENT_INDEX {
-                            NO_PREPARED_SHADOW_STYLE
-                        } else {
-                            prepared_shadow_style_slot(prepared_shadow_styles, comp_idx)
-                                .unwrap_or(NO_PREPARED_SHADOW_STYLE)
-                        };
-                    let mut detail = u32::from(slot) | COMPONENT_CSS_TREE_KNOWN_BIT;
-                    let owns_css_tree =
-                        if let Some(cached) = owns_css_tree_cache.get_mut(comp_idx as usize) {
-                            if *cached == 0 {
-                                *cached = 1 + u8::from(WebUIHandler::component_owns_css_tree(
-                                    &component.fragment_id,
-                                    protocol,
-                                ));
-                            }
-                            *cached == 2
-                        } else {
-                            WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol)
-                        };
-                    if owns_css_tree {
-                        detail |= COMPONENT_OWNS_CSS_TREE_BIT;
-                    }
-                    (comp_idx, detail)
-                }
-                Some(Fragment::Boundary(boundary)) => {
-                    let end = list.fragments[frag_idx + 1..]
-                        .iter()
-                        .position(|f| {
-                            matches!(
-                                f.fragment.as_ref(),
-                                Some(Fragment::BoundaryEnd(id)) if *id == boundary.declaration_id
-                            )
-                        })
-                        .and_then(|offset| u32::try_from(frag_idx + 1 + offset).ok())
-                        .unwrap_or(NO_RENDER_SLOT);
-                    (NO_ATTR_NAME, end)
-                }
-                _ => (NO_ATTR_NAME, 0),
-            };
-            metadata.push(RenderFragmentMetadata {
-                target,
-                attr_start,
-                detail,
-            });
-        }
-    }
-    #[allow(clippy::cast_possible_truncation)]
-    ranges.push(metadata.len() as u32);
-    ShardCompiledRender {
-        metadata: metadata.into_boxed_slice(),
-        ranges: ranges.into_boxed_slice(),
-        attr_names: attr_names.into_boxed_str(),
-    }
-}
-
-/// Build-time render plan for every fragment list in a protocol.
+/// Build-time render plan for every fragment list in a protocol, compiled
+/// lazily per fragment slot on first render visit.
 ///
-/// Built once when a [`Protocol`] is created and shared immutably by every
-/// render. Fragment IDs are the same `Arc<str>` values the protocol already
-/// interns, metadata lives in one flat arena, and the fragment graphs
-/// themselves are never duplicated.
+/// Cold boots only pay CPU and RAM for the fragment lists the active route
+/// actually visits, while warm native multi-threaded servers read each slot
+/// lock-free via [`OnceLock`].
 pub(crate) struct RenderFragmentIndex {
-    ids: Box<[Arc<str>]>,
-    metadata: Box<[RenderFragmentMetadata]>,
-    /// Prefix offsets into `metadata`; length is `ids.len() + 1`.
-    ranges: Box<[u32]>,
-    /// Every prepared component prop name concatenated into one allocation.
-    attr_names: Box<str>,
-    /// One bit per fragment list: does it contain a route fragment?
-    route_presence: Box<[u64]>,
-    /// One bit per fragment list (empty when `!has_virtual_repeats`): does this
-    /// Light DOM component fragment list directly host a root-level virtual `<for>`?
-    root_virtual_presence: Box<[u64]>,
-    has_virtual_repeats: bool,
+    slots: Box<[OnceLock<Box<PreparedFragmentSlot>>]>,
+    /// Lazily computed only when a Shadow DOM component renders.
+    has_virtual_repeats: OnceLock<bool>,
 }
 
-/// A [`RenderFragmentIndex`] bound to the protocol document for one render.
+type ResolvedSlotEntry<'protocol> = (&'protocol FragmentList, &'protocol PreparedFragmentSlot);
+
+/// A [`RenderFragmentIndex`] bound to the runtime [`Protocol`] for one render.
 ///
-/// Fragment lists are borrowed lazily and memoized in an inline slot cache, so
-/// a large protocol is never eagerly walked to serve a small render.
+/// Fragment lists and their prepared metadata are memoized in an inline slot
+/// cache for the duration of the render so hot loops avoid repeated hash
+/// lookups and atomic loads.
 pub(crate) struct ResolvedRenderFragmentIndex<'protocol> {
-    cache: [Cell<Option<&'protocol FragmentList>>; INLINE_RENDER_FRAGMENT_LISTS],
+    cache: [Cell<Option<ResolvedSlotEntry<'protocol>>>; INLINE_RENDER_FRAGMENT_LISTS],
     /// Memo slots for protocols with more fragment lists than the inline cache
     /// holds, allocated on first use so a small render never pays for it and a
     /// large one never falls back to hashing the fragment ID on every descent.
-    spilled: OnceCell<Box<[Cell<Option<&'protocol FragmentList>>]>>,
-    index: &'protocol RenderFragmentIndex,
-    protocol: &'protocol WebUIProtocol,
+    spilled: OnceCell<Box<[Cell<Option<ResolvedSlotEntry<'protocol>>>]>>,
+    protocol: &'protocol Protocol,
     #[cfg(feature = "shards")]
     resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
 }
 
-impl RenderFragmentIndex {
-    /// Prepare the render plan for `protocol`.
-    ///
-    /// `ids` must be the protocol's sorted fragment IDs and `slots` its ID→slot
-    /// map, so render slots and the runtime [`Protocol`]'s continuation slots are
-    /// the same numbering. Reusing the map keeps preparation to one hash lookup
-    /// per reference instead of a string binary search.
-    pub(crate) fn new(
-        protocol: &WebUIProtocol,
-        ids: &[Arc<str>],
-        slots: &HashMap<Arc<str>, u32>,
-        component_index: &HashMap<String, u32>,
-        prepared_shadow_styles: &[PreparedShadowStyle],
-    ) -> Self {
-        let total_fragments = protocol
-            .fragments
-            .values()
-            .map(|list| list.fragments.len())
-            .sum();
-        let mut metadata = Vec::with_capacity(total_fragments);
-        let mut ranges = Vec::with_capacity(ids.len() + 1);
-        // Most attribute names are short; reserving up front keeps the shared
-        // arena from repeatedly reallocating and copying as it is filled.
-        let mut attr_names = String::with_capacity(total_fragments * 8);
-        let mut route_presence = vec![0u64; ids.len().div_ceil(64)];
-        let mut has_virtual_repeats = false;
-        // Stack cache for `component_owns_css_tree` (0 = unknown, 1 = false, 2 = true)
-        // avoids repeated style-closure hash lookups with zero heap allocation.
-        let mut owns_css_tree_cache = [0u8; 64];
-
-        for (slot, id) in ids.iter().enumerate() {
-            // Record counts are bounded by the compiled graph, well inside u32.
+fn prepare_fragment_metadata(
+    list: &FragmentList,
+    frag_idx: usize,
+    fragment: &WebUIFragment,
+    protocol: &Protocol,
+    attr_names: &mut String,
+) -> RenderFragmentMetadata {
+    let inner = fragment.fragment.as_ref();
+    let target = fragment_target_id(fragment)
+        .and_then(|target| protocol.fragment_slot(target))
+        .unwrap_or(NO_RENDER_SLOT);
+    let (attr_start, detail) = match inner {
+        // `attr_skip` attributes are never collected into component props, so
+        // preparing a name for them would be pure cost for unused data.
+        Some(Fragment::Attribute(attribute)) if !attribute.attr_skip => {
             #[allow(clippy::cast_possible_truncation)]
-            ranges.push(metadata.len() as u32);
-            let Some(list) = protocol.fragments.get(id.as_ref()) else {
-                continue;
+            let start = attr_names.len() as u32;
+            let before = attr_names.len();
+            push_component_attr_name(attr_names, component_attr_source(attribute));
+            #[allow(clippy::cast_possible_truncation)]
+            let len = (attr_names.len() - before) as u32;
+            (start, len)
+        }
+        Some(Fragment::Component(component)) => {
+            let comp_idx = protocol
+                .component_index()
+                .get(&component.fragment_id)
+                .copied()
+                .unwrap_or(NO_COMPONENT_INDEX);
+            let prepared_shadow_styles = protocol.prepared_shadow_styles();
+            let slot = if prepared_shadow_styles.is_empty() || comp_idx == NO_COMPONENT_INDEX {
+                NO_PREPARED_SHADOW_STYLE
+            } else {
+                prepared_shadow_style_slot(prepared_shadow_styles, comp_idx)
+                    .unwrap_or(NO_PREPARED_SHADOW_STYLE)
             };
-            let mut has_routes = false;
-            for (frag_idx, fragment) in list.fragments.iter().enumerate() {
-                let inner = fragment.fragment.as_ref();
-                if matches!(inner, Some(Fragment::Route(_))) {
-                    has_routes = true;
-                }
-                if matches!(inner, Some(Fragment::ForLoop(repeat)) if repeat.virtual_config.is_some())
-                {
-                    has_virtual_repeats = true;
-                }
-                let target = fragment_target_id(fragment)
-                    .and_then(|target| slots.get(target).copied())
-                    .unwrap_or(NO_RENDER_SLOT);
-                let (attr_start, detail) = match inner {
-                    // `attr_skip` attributes are never collected into component
-                    // props, so preparing a name for them would be pure load-time
-                    // cost for something no render ever reads.
-                    Some(Fragment::Attribute(attribute)) if !attribute.attr_skip => {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let start = attr_names.len() as u32;
-                        let before = attr_names.len();
-                        push_component_attr_name(&mut attr_names, component_attr_source(attribute));
-                        #[allow(clippy::cast_possible_truncation)]
-                        let len = (attr_names.len() - before) as u32;
-                        (start, len)
-                    }
-                    Some(Fragment::Component(component)) => {
-                        let comp_idx = component_index
-                            .get(&component.fragment_id)
-                            .copied()
-                            .unwrap_or(NO_COMPONENT_INDEX);
-                        let slot = if prepared_shadow_styles.is_empty()
-                            || comp_idx == NO_COMPONENT_INDEX
-                        {
-                            NO_PREPARED_SHADOW_STYLE
-                        } else {
-                            prepared_shadow_style_slot(prepared_shadow_styles, comp_idx)
-                                .unwrap_or(NO_PREPARED_SHADOW_STYLE)
-                        };
-                        let mut detail = u32::from(slot) | COMPONENT_CSS_TREE_KNOWN_BIT;
-                        let owns_css_tree = if let Some(cached) =
-                            owns_css_tree_cache.get_mut(comp_idx as usize)
-                        {
-                            if *cached == 0 {
-                                *cached = 1 + u8::from(WebUIHandler::component_owns_css_tree(
-                                    &component.fragment_id,
-                                    protocol,
-                                ));
-                            }
-                            *cached == 2
-                        } else {
-                            WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol)
-                        };
-                        if owns_css_tree {
-                            detail |= COMPONENT_OWNS_CSS_TREE_BIT;
-                        }
-                        (comp_idx, detail)
-                    }
-                    Some(Fragment::Boundary(boundary)) => {
-                        let end = list.fragments[frag_idx + 1..]
-                            .iter()
-                            .position(|f| {
-                                matches!(
-                                    f.fragment.as_ref(),
-                                    Some(Fragment::BoundaryEnd(id))
-                                        if *id == boundary.declaration_id
-                                )
-                            })
-                            .and_then(|offset| u32::try_from(frag_idx + 1 + offset).ok())
-                            .unwrap_or(NO_RENDER_SLOT);
-                        (NO_ATTR_NAME, end)
-                    }
-                    _ => (NO_ATTR_NAME, 0),
-                };
-                metadata.push(RenderFragmentMetadata {
-                    target,
-                    attr_start,
-                    detail,
-                });
+            let mut detail = u32::from(slot) | COMPONENT_CSS_TREE_KNOWN_BIT;
+            if WebUIHandler::component_owns_css_tree(&component.fragment_id, protocol.protocol()) {
+                detail |= COMPONENT_OWNS_CSS_TREE_BIT;
             }
-            if has_routes {
-                route_presence[slot / 64] |= 1u64 << (slot % 64);
-            }
+            (comp_idx, detail)
         }
-        #[allow(clippy::cast_possible_truncation)]
-        ranges.push(metadata.len() as u32);
+        Some(Fragment::Boundary(boundary)) => {
+            let end = list.fragments[frag_idx + 1..]
+                .iter()
+                .position(|f| {
+                    matches!(
+                        f.fragment.as_ref(),
+                        Some(Fragment::BoundaryEnd(id)) if *id == boundary.declaration_id
+                    )
+                })
+                .and_then(|offset| u32::try_from(frag_idx + 1 + offset).ok())
+                .unwrap_or(NO_RENDER_SLOT);
+            (NO_ATTR_NAME, end)
+        }
+        _ => (NO_ATTR_NAME, 0),
+    };
+    RenderFragmentMetadata {
+        target,
+        attr_start,
+        detail,
+    }
+}
 
-        let root_virtual_presence = if has_virtual_repeats {
-            let mut bits = vec![0u64; ids.len().div_ceil(64)];
-            for (slot, id) in ids.iter().enumerate() {
-                if component_has_root_virtual_for(protocol, id.as_ref()) {
-                    bits[slot / 64] |= 1u64 << (slot % 64);
-                }
+#[cold]
+#[inline(never)]
+pub(crate) fn compile_fragment_slot(
+    id: &str,
+    list: &FragmentList,
+    protocol: &Protocol,
+) -> PreparedFragmentSlot {
+    let mut metadata = Vec::with_capacity(list.fragments.len());
+    // Start empty: lists without non-skipped component attributes allocate 0 bytes,
+    // and lists with attributes grow only to their exact prop-name length.
+    let mut attr_names = String::new();
+    let mut has_routes = false;
+    let mut maybe_root_virtual = false;
+    for (frag_idx, fragment) in list.fragments.iter().enumerate() {
+        match fragment.fragment.as_ref() {
+            Some(Fragment::Route(_)) => has_routes = true,
+            Some(Fragment::ForLoop(repeat)) if repeat.virtual_config.is_some() => {
+                maybe_root_virtual = true;
             }
-            bits.into_boxed_slice()
-        } else {
-            Box::default()
-        };
+            Some(Fragment::IfCond(_)) => maybe_root_virtual = true,
+            _ => {}
+        }
+        metadata.push(prepare_fragment_metadata(
+            list,
+            frag_idx,
+            fragment,
+            protocol,
+            &mut attr_names,
+        ));
+    }
+    let has_root_virtual_for =
+        maybe_root_virtual && component_has_root_virtual_for(protocol.protocol(), id);
+    PreparedFragmentSlot {
+        metadata: metadata.into_boxed_slice(),
+        attr_names: attr_names.into_boxed_str(),
+        has_routes,
+        has_root_virtual_for,
+    }
+}
 
+impl RenderFragmentIndex {
+    /// Allocate the uninitialized per-slot table without scanning any fragments.
+    pub(crate) fn new(slot_count: usize) -> Self {
         Self {
-            ids: ids.to_vec().into_boxed_slice(),
-            metadata: metadata.into_boxed_slice(),
-            ranges: ranges.into_boxed_slice(),
-            attr_names: attr_names.into_boxed_str(),
-            route_presence: route_presence.into_boxed_slice(),
-            root_virtual_presence,
-            has_virtual_repeats,
+            slots: (0..slot_count).map(|_| OnceLock::new()).collect(),
+            has_virtual_repeats: OnceLock::new(),
         }
     }
 
-    /// Construct a lightweight shell-global [`RenderFragmentIndex`] carrying
-    /// only global IDs and presence bitsets (per-shard `LoadedShard` owns
-    /// compiled fragment metadata without duplication).
+    /// Allocate a lightweight shell-global [`RenderFragmentIndex`] with a
+    /// precomputed `has_virtual_repeats` flag (sharded shells store fragment
+    /// bodies and lazy per-slot plans directly inside each [`LoadedShard`]).
     #[cfg(feature = "shards")]
-    pub(crate) fn new_sharded_global(
-        ids: &[Arc<str>],
-        route_presence: Box<[u64]>,
-        root_virtual_presence: Box<[u64]>,
-        has_virtual_repeats: bool,
-    ) -> Self {
+    pub(crate) fn new_sharded_global(has_virtual_repeats: bool) -> Self {
         Self {
-            ids: ids.to_vec().into_boxed_slice(),
-            metadata: Box::default(),
-            ranges: Box::default(),
-            attr_names: Box::from(""),
-            route_presence,
-            root_virtual_presence,
-            has_virtual_repeats,
+            slots: Box::default(),
+            has_virtual_repeats: crate::shards::store::initialized_once_lock(has_virtual_repeats),
         }
     }
 
-    /// Resolve a fragment ID to its stable numeric render slot.
-    pub(crate) fn index(&self, id: &str) -> Option<usize> {
-        self.ids
-            .binary_search_by(|candidate| candidate.as_ref().cmp(id))
-            .ok()
+    #[inline]
+    fn get_or_init_slot(
+        &self,
+        slot: usize,
+        id: &str,
+        list: &FragmentList,
+        protocol: &Protocol,
+    ) -> Option<&PreparedFragmentSlot> {
+        let cell = self.slots.get(slot)?;
+        if let Some(prepared) = cell.get() {
+            return Some(prepared.as_ref());
+        }
+        Some(Self::init_slot_cold(cell, id, list, protocol))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slot_cold<'a>(
+        cell: &'a OnceLock<Box<PreparedFragmentSlot>>,
+        id: &str,
+        list: &FragmentList,
+        protocol: &Protocol,
+    ) -> &'a PreparedFragmentSlot {
+        cell.get_or_init(|| Box::new(compile_fragment_slot(id, list, protocol)))
+            .as_ref()
     }
 
     /// Whether fragment `slot` directly contains at least one `<route>` fragment.
     #[inline]
-    pub(crate) fn has_routes(&self, slot: usize) -> bool {
-        self.route_presence
-            .get(slot / 64)
-            .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
-    }
-
-    /// Whether component `id` directly hosts a root-level virtual `<for>`
-    /// (precomputed once at protocol load; O(1) fast-path when no virtual repeats exist).
-    #[inline]
-    pub(crate) fn has_root_virtual_for(&self, id: &str) -> bool {
-        if self.root_virtual_presence.is_empty() {
-            return false;
+    pub(crate) fn has_routes(&self, slot: usize, protocol: &Protocol) -> bool {
+        #[cfg(feature = "shards")]
+        if let Some(store) = protocol.sharded_store() {
+            return store.has_direct_route(slot);
         }
-        let Some(slot) = self.index(id) else {
+        let Some(id) = protocol.fragment_ids().get(slot) else {
             return false;
         };
-        self.root_virtual_presence
-            .get(slot / 64)
-            .is_some_and(|word| word & (1u64 << (slot % 64)) != 0)
+        let Some(list) = protocol.protocol().fragments.get(id.as_ref()) else {
+            return false;
+        };
+        self.get_or_init_slot(slot, id.as_ref(), list, protocol)
+            .is_some_and(|prepared| prepared.has_routes)
+    }
+
+    /// Whether any fragment in `protocol` contains a virtualized `<for>` loop.
+    #[inline]
+    pub(crate) fn has_virtual_repeats(&self, protocol: &Protocol) -> bool {
+        *self.has_virtual_repeats.get_or_init(|| {
+            protocol.protocol().fragments.values().any(|list| {
+                list.fragments.iter().any(|fragment| {
+                    matches!(
+                        fragment.fragment.as_ref(),
+                        Some(Fragment::ForLoop(repeat)) if repeat.virtual_config.is_some()
+                    )
+                })
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn initialized_slot_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|cell| cell.get().is_some())
+            .count()
     }
 
     #[cfg_attr(feature = "shards", allow(dead_code))]
     pub(crate) fn resolve<'protocol>(
         &'protocol self,
-        protocol: &'protocol WebUIProtocol,
+        protocol: &'protocol Protocol,
     ) -> ResolvedRenderFragmentIndex<'protocol> {
         ResolvedRenderFragmentIndex {
             cache: std::array::from_fn(|_| Cell::new(None)),
             spilled: OnceCell::new(),
-            index: self,
             protocol,
             #[cfg(feature = "shards")]
             resident: None,
@@ -1524,13 +1411,12 @@ impl RenderFragmentIndex {
     #[cfg(feature = "shards")]
     pub(crate) fn resolve_with_resident<'protocol>(
         &'protocol self,
-        protocol: &'protocol WebUIProtocol,
+        protocol: &'protocol Protocol,
         resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
     ) -> ResolvedRenderFragmentIndex<'protocol> {
         ResolvedRenderFragmentIndex {
             cache: std::array::from_fn(|_| Cell::new(None)),
             spilled: OnceCell::new(),
-            index: self,
             protocol,
             resident,
         }
@@ -1538,17 +1424,21 @@ impl RenderFragmentIndex {
 }
 
 impl<'protocol> ResolvedRenderFragmentIndex<'protocol> {
+    #[inline]
     pub(crate) fn index(&self, id: &str) -> Option<usize> {
-        self.index.index(id)
+        let ids = self.protocol.fragment_ids();
+        // Avoid SipHash overhead on small protocols where binary search hits L1
+        // in 1-5 comparisons; switch to O(1) hash lookup on larger protocols.
+        if ids.len() <= 32 {
+            ids.binary_search_by(|candidate| candidate.as_ref().cmp(id))
+                .ok()
+        } else {
+            self.protocol.fragment_slot(id).map(|slot| slot as usize)
+        }
     }
 
     pub(crate) fn id(&self, index: usize) -> Option<&'protocol str> {
-        self.index.ids.get(index).map(Arc::as_ref)
-    }
-
-    #[inline]
-    pub(crate) fn raw_index(&self) -> &'protocol RenderFragmentIndex {
-        self.index
+        self.protocol.fragment_ids().get(index).map(AsRef::as_ref)
     }
 
     #[cfg(feature = "shards")]
@@ -1558,14 +1448,15 @@ impl<'protocol> ResolvedRenderFragmentIndex<'protocol> {
     }
 
     /// Memo slot for `index`, spilling past the inline cache on demand.
-    fn slot(&self, index: usize) -> Option<&Cell<Option<&'protocol FragmentList>>> {
+    #[inline]
+    fn slot(&self, index: usize) -> Option<&Cell<Option<ResolvedSlotEntry<'protocol>>>> {
         if index < INLINE_RENDER_FRAGMENT_LISTS {
             return self.cache.get(index);
         }
         let spilled = self.spilled.get_or_init(|| {
             let overflow = self
-                .index
-                .ids
+                .protocol
+                .fragment_ids()
                 .len()
                 .saturating_sub(INLINE_RENDER_FRAGMENT_LISTS);
             (0..overflow).map(|_| Cell::new(None)).collect()
@@ -1573,38 +1464,63 @@ impl<'protocol> ResolvedRenderFragmentIndex<'protocol> {
         spilled.get(index - INLINE_RENDER_FRAGMENT_LISTS)
     }
 
-    pub(crate) fn list(&self, index: usize) -> Option<RenderFragmentList<'protocol>> {
+    #[inline]
+    fn resolve_entry(&self, index: usize) -> Option<ResolvedSlotEntry<'protocol>> {
+        if let Some(cell) = self.slot(index) {
+            if let Some(cached) = cell.get() {
+                return Some(cached);
+            }
+            let entry = self.resolve_entry_miss(index)?;
+            cell.set(Some(entry));
+            return Some(entry);
+        }
+        self.resolve_entry_miss(index)
+    }
+
+    #[inline(never)]
+    fn resolve_entry_miss(&self, index: usize) -> Option<ResolvedSlotEntry<'protocol>> {
+        let id = self.protocol.fragment_ids().get(index)?;
         #[cfg(feature = "shards")]
         if let Some(res) = self.resident {
-            return res.render_list(index, &self.index.route_presence);
+            return res.resolve_entry(index, id.as_ref(), self.protocol);
         }
-        let id = self.index.ids.get(index)?;
-        let fragment_list = match self.slot(index) {
-            Some(slot) => match slot.get() {
-                Some(cached) => cached,
-                None => {
-                    let resolved = self.protocol.fragments.get(id.as_ref())?;
-                    slot.set(Some(resolved));
-                    resolved
-                }
-            },
-            None => self.protocol.fragments.get(id.as_ref())?,
-        };
-        let start = *self.index.ranges.get(index)? as usize;
-        let end = *self.index.ranges.get(index + 1)? as usize;
-        let metadata = self.index.metadata.get(start..end)?;
-        let has_routes = self
-            .index
-            .route_presence
-            .get(index / 64)
-            .is_some_and(|word| word & (1u64 << (index % 64)) != 0);
+        let fragment_list = self.protocol.protocol().fragments.get(id.as_ref())?;
+        let prepared = self.protocol.render_fragments().get_or_init_slot(
+            index,
+            id.as_ref(),
+            fragment_list,
+            self.protocol,
+        )?;
+        Some((fragment_list, prepared))
+    }
+
+    #[inline]
+    pub(crate) fn list(&self, index: usize) -> Option<RenderFragmentList<'protocol>> {
+        let (fragment_list, prepared) = self.resolve_entry(index)?;
         Some(RenderFragmentList {
             fragments: &fragment_list.fragments,
-            metadata,
-            attr_names: &self.index.attr_names,
+            metadata: &prepared.metadata,
+            attr_names: &prepared.attr_names,
             contains_boundary: fragment_list.contains_boundary,
-            has_routes,
+            has_routes: prepared.has_routes,
         })
+    }
+
+    /// Whether component `id` directly hosts a root-level virtual `<for>`.
+    #[inline]
+    pub(crate) fn has_root_virtual_for(&self, id: &str) -> bool {
+        let Some(slot) = self.index(id) else {
+            return false;
+        };
+        self.resolve_entry(slot)
+            .is_some_and(|(_, prepared)| prepared.has_root_virtual_for)
+    }
+
+    #[inline]
+    pub(crate) fn has_virtual_repeats(&self) -> bool {
+        self.protocol
+            .render_fragments()
+            .has_virtual_repeats(self.protocol)
     }
 
     #[cfg(test)]
@@ -1676,7 +1592,6 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Fragment lists resolve through numeric slots instead of per-fragment
     /// string hashing.
     pub(crate) render_fragments: ResolvedRenderFragmentIndex<'protocol>,
-    pub(crate) lazy_index: Option<&'protocol lazy::LazyIndex>,
     /// Build-constant component asset style metadata serialized once when the
     /// runtime [`Protocol`] is created.
     pub(crate) component_asset_style_manifest: &'protocol str,
@@ -1855,8 +1770,6 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Placed at the tail of the context so hot-path field offsets stay intact.
     pub(crate) mpa_navigation: Option<&'protocol MpaNavigationConfig>,
     pub(crate) mpa_route_patterns: Option<&'protocol mpa::MpaRoutePatterns>,
-    #[allow(dead_code)]
-    pub(crate) client_inventory: Option<&'protocol str>,
     pub(crate) client_style_inventory: Option<&'protocol str>,
     /// True only when the protocol carries style-only compile-time inlined
     /// Light-DOM leaf CSS entries (no `fragments` record), keeping the common
@@ -2042,7 +1955,7 @@ pub(crate) fn write_interaction_marker(
     ) {
         context.writer.write(" data-webui-interaction")?;
     }
-    if context.render_fragments.index.has_root_virtual_for(tag) {
+    if context.render_fragments.has_root_virtual_for(tag) {
         context.writer.write(" data-wv-list")?;
     }
     Ok(())
@@ -2285,8 +2198,6 @@ pub(crate) struct WebUiBootstrap<'a, ComponentStyles: Serialize + ?Sized = Value
     pub(crate) pending_deferred: Option<u32>,
     pub(crate) state: WebUiBootstrapState<'a>,
     pub(crate) chain: &'a [Value],
-    #[allow(dead_code)]
-    pub(crate) inventory: &'a str,
     pub(crate) nonce: Option<&'a str>,
     pub(crate) css_hrefs: &'a [&'a str],
     pub(crate) style_specs: &'a [&'a str],
@@ -2346,7 +2257,7 @@ pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
 #[cold]
 #[inline(never)]
 pub(crate) fn collect_style_only_inlined_assets<'protocol>(
-    protocol: (&'protocol WebUIProtocol, &RenderFragmentIndex),
+    protocol: (&'protocol WebUIProtocol, &ResolvedRenderFragmentIndex<'_>),
     rendered_components: &HashSet<String>,
     component_styles: &crate::route_handler::BorrowedComponentStyleDelta<'_>,
     outputs: (
@@ -4519,7 +4430,7 @@ impl WebUIHandler {
     }
 
     fn request_reachable_components(context: &WebUIProcessContext) -> Result<Vec<String>> {
-        let Some(index) = context.lazy_index else {
+        let Some(index) = context.render_fragments.protocol.lazy_index() else {
             #[cfg(feature = "shards")]
             return Ok(route_handler::collect_reachable_with_lazy_and_resident(
                 context.protocol,
@@ -5115,7 +5026,7 @@ impl WebUIHandler {
                 "Shadow component `{component}` lost its active style root"
             ))
         })?;
-        if context.render_fragments.index.has_virtual_repeats {
+        if context.render_fragments.has_virtual_repeats() {
             context
                 .virtual_ssr
                 .trim_shadow_stack(context.shadow_style_roots.len());
@@ -5406,7 +5317,7 @@ impl WebUIHandler {
 
         if let Some(root) = structural_value.strip_prefix("shadow_styles:") {
             // A Light descendant may contribute virtual CSS to this root.
-            if context.render_fragments.index.has_virtual_repeats {
+            if context.render_fragments.has_virtual_repeats() {
                 context.virtual_ssr.push_shadow_root();
             }
             return self.process_shadow_style_signal(root, context);
@@ -5647,7 +5558,6 @@ impl WebUIHandler {
                     &context.protocol.build_id,
                     context.client_style_inventory,
                 )?;
-                let inventory_hex = String::new();
 
                 // Chain
                 Self::ensure_request_route_chain(context);
@@ -5727,7 +5637,7 @@ impl WebUIHandler {
                 let mut deferred_inlined_modules: Vec<(&str, &str)> = Vec::new();
                 if context.has_style_only_inlined && (has_link_strategy || has_module_strategy) {
                     collect_style_only_inlined_assets(
-                        (context.protocol, context.render_fragments.raw_index()),
+                        (context.protocol, &context.render_fragments),
                         &context.rendered_components,
                         &component_styles,
                         (
@@ -5787,7 +5697,6 @@ impl WebUIHandler {
                             reads: hydration_reads,
                         },
                         chain: &chain_json,
-                        inventory: &inventory_hex,
                         nonce: context.nonce,
                         css_hrefs: &css_hrefs,
                         style_specs: &style_specs,
@@ -6293,9 +6202,9 @@ impl WebUIHandler {
         #[cfg(feature = "shards")]
         let render_fragments = protocol
             .render_fragments()
-            .resolve_with_resident(document, target.resident);
+            .resolve_with_resident(protocol, target.resident);
         #[cfg(not(feature = "shards"))]
-        let render_fragments = protocol.render_fragments().resolve(document);
+        let render_fragments = protocol.render_fragments().resolve(protocol);
         let Some(entry_index) = render_fragments.index(options.entry_id) else {
             return Err(HandlerError::MissingFragment(options.entry_id.to_string()));
         };
@@ -6337,7 +6246,6 @@ impl WebUIHandler {
         let mut context = WebUIProcessContext {
             protocol: document,
             render_fragments,
-            lazy_index: protocol.lazy_index(),
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),
             component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
@@ -6371,7 +6279,6 @@ impl WebUIHandler {
             } else {
                 None
             },
-            client_inventory: options.inventory.filter(|s| !s.is_empty()),
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
@@ -7326,13 +7233,13 @@ mod tests {
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::Attribute(WebUIFragmentAttribute {
+                        fragment: Some(Fragment::Attribute(Box::new(WebUIFragmentAttribute {
                             name: ":data-title".to_string(),
                             value: "source".to_string(),
                             complex: true,
                             attr_start: true,
                             ..Default::default()
-                        })),
+                        }))),
                     },
                     WebUIFragment::component("prepared-child"),
                 ],
@@ -7347,12 +7254,11 @@ mod tests {
             },
         );
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(protocol.protocol());
+        let resolved = protocol.render_fragments().resolve(&protocol);
         let entry = resolved
             .list_by_id("index.html")
             .unwrap_or_else(|| panic!("entry render plan should exist"));
-        let child_index = protocol
-            .render_fragments()
+        let child_index = resolved
             .index("prepared-child")
             .unwrap_or_else(|| panic!("component target should be indexed"));
         assert_eq!(entry.component_attr_name(0), Some("dataTitle"));
@@ -7402,7 +7308,7 @@ mod tests {
             },
         );
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(protocol.protocol());
+        let resolved = protocol.render_fragments().resolve(&protocol);
         let entry = resolved
             .list_by_id("index.html")
             .unwrap_or_else(|| panic!("entry render plan should exist"));
@@ -7520,7 +7426,7 @@ mod tests {
             );
         }
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let index = protocol.render_fragments();
+        let resolved = protocol.render_fragments().resolve(&protocol);
         for slot in 0..u32::try_from(protocol.protocol().fragments.len())
             .unwrap_or_else(|_| panic!("fragment count fits in u32"))
         {
@@ -7528,7 +7434,7 @@ mod tests {
                 .fragment_id(slot)
                 .unwrap_or_else(|| panic!("slot {slot} should resolve to an ID"));
             assert_eq!(
-                index.index(id),
+                resolved.index(id),
                 Some(slot as usize),
                 "render slot must equal continuation slot for `{id}`"
             );
@@ -7547,7 +7453,7 @@ mod tests {
             },
         );
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(protocol.protocol());
+        let resolved = protocol.render_fragments().resolve(&protocol);
         let entry = resolved
             .list_by_id("index.html")
             .unwrap_or_else(|| panic!("entry render plan should exist"));
@@ -7595,7 +7501,7 @@ mod tests {
             );
         }
         let protocol = Protocol::new(WebUIProtocol::new(fragments));
-        let resolved = protocol.render_fragments().resolve(protocol.protocol());
+        let resolved = protocol.render_fragments().resolve(&protocol);
         // Nothing is materialized until a slot is actually rendered.
         assert!(resolved.cache[0].get().is_none());
         assert!(resolved.spilled.get().is_none());
@@ -7624,6 +7530,181 @@ mod tests {
                 source.fragments.as_ptr()
             ));
         }
+    }
+
+    #[test]
+    fn lazy_render_index_compiles_only_visited_route_slots_and_supports_concurrent_ssr() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    WebUIFragment::signal("}}}webui:head_end", true),
+                    WebUIFragment::raw("</head><body>"),
+                    WebUIFragment::route("/alpha", "alpha-page"),
+                    WebUIFragment::route("/beta", "beta-page"),
+                    WebUIFragment::signal("}}}webui:body_end", true),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "alpha-page".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<section>Alpha:"),
+                    WebUIFragment::lazy_if(ConditionExpr::identifier("showAlpha"), "alpha-lazy"),
+                    WebUIFragment::raw("</section>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "alpha-lazy".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<span>ALPHA-LAZY</span>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "beta-page".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<section>Beta:"),
+                    WebUIFragment::lazy_if(ConditionExpr::identifier("showBeta"), "beta-lazy"),
+                    WebUIFragment::raw("</section>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "beta-lazy".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<span>BETA-LAZY</span>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "unused-page".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>UNUSED</div>")],
+                contains_boundary: false,
+            },
+        );
+
+        let raw_proto = WebUIProtocol::new(fragments);
+        let bytes = raw_proto.to_protobuf().expect("encode protocol");
+
+        // Verify `from_protobuf_owned` rejects invalid bytes identically to `from_protobuf`.
+        assert!(Protocol::from_protobuf_owned(vec![0xff, 0xff, 0xff]).is_err());
+
+        let protocol_owned =
+            Protocol::from_protobuf_owned(bytes.clone()).expect("from_protobuf_owned");
+        let protocol_borrowed = Protocol::from_protobuf(&bytes).expect("from_protobuf");
+
+        // Construction must not eagerly compile any render fragment slots.
+        assert_eq!(
+            protocol_owned.render_fragments().initialized_slot_count(),
+            0
+        );
+        assert_eq!(
+            protocol_borrowed
+                .render_fragments()
+                .initialized_slot_count(),
+            0
+        );
+
+        let handler = WebUIHandler::with_plugin(|| {
+            Box::new(crate::plugin::webui::WebUIHydrationPlugin::new())
+        });
+        let alpha_state = test_json!({"showAlpha": true, "showBeta": false});
+        let beta_state = test_json!({"showAlpha": false, "showBeta": true});
+
+        // Rendering `/alpha` only initializes slots reached by `/alpha`, leaving
+        // `/beta` and `unused-page` completely uninitialized.
+        let mut expected_alpha = TestWriter::new();
+        handler
+            .render(
+                &protocol_owned,
+                &alpha_state,
+                &RenderOptions::new("index.html", "/alpha"),
+                &mut expected_alpha,
+            )
+            .expect("render /alpha");
+        let alpha_html = expected_alpha.get_content().to_string();
+        assert!(alpha_html.contains("Alpha:"));
+        assert!(alpha_html.contains("ALPHA-LAZY"));
+        assert!(!alpha_html.contains("Beta:"));
+        assert_eq!(
+            protocol_owned.render_fragments().initialized_slot_count(),
+            3,
+            "only index.html, alpha-page, and alpha-lazy should compile on /alpha"
+        );
+
+        // Concurrent multi-threaded renders + partial renders against one shared
+        // Protocol must stay lock-free, race-free, and byte-identical.
+        let shared = std::sync::Arc::new(protocol_borrowed);
+        let expected_beta = {
+            let mut w = TestWriter::new();
+            handler
+                .render(
+                    &protocol_owned,
+                    &beta_state,
+                    &RenderOptions::new("index.html", "/beta"),
+                    &mut w,
+                )
+                .expect("render /beta");
+            w.get_content().to_string()
+        };
+        assert!(expected_beta.contains("BETA-LAZY"));
+        let expected_partial_alpha = protocol_owned
+            .render_partial(alpha_state.clone(), "index.html", "/alpha", "")
+            .expect("partial /alpha");
+        let expected_partial_beta = protocol_owned
+            .render_partial(beta_state.clone(), "index.html", "/beta", "")
+            .expect("partial /beta");
+
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let proto = std::sync::Arc::clone(&shared);
+                let h = WebUIHandler::with_plugin(|| {
+                    Box::new(crate::plugin::webui::WebUIHydrationPlugin::new())
+                });
+                let a_state = alpha_state.clone();
+                let b_state = beta_state.clone();
+                let exp_a = alpha_html.as_str();
+                let exp_b = expected_beta.as_str();
+                let exp_pa = expected_partial_alpha.as_str();
+                let exp_pb = expected_partial_beta.as_str();
+                scope.spawn(move || {
+                    for iter in 0..8 {
+                        let use_alpha = (worker + iter) % 2 == 0;
+                        let (path, state, exp_html, exp_partial) = if use_alpha {
+                            ("/alpha", &a_state, exp_a, exp_pa)
+                        } else {
+                            ("/beta", &b_state, exp_b, exp_pb)
+                        };
+                        let mut writer = TestWriter::new();
+                        h.render(
+                            &proto,
+                            state,
+                            &RenderOptions::new("index.html", path),
+                            &mut writer,
+                        )
+                        .expect("concurrent render");
+                        assert_eq!(writer.get_content(), exp_html);
+                        let partial = proto
+                            .render_partial(state.clone(), "index.html", path, "")
+                            .expect("concurrent partial");
+                        assert_eq!(partial, exp_partial);
+                    }
+                });
+            }
+        });
+        // `unused-page` was never visited by any thread and remains uncompiled.
+        assert_eq!(shared.render_fragments().initialized_slot_count(), 5);
     }
 
     #[test]
@@ -7821,13 +7902,13 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<div"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "nativeTitle".into(),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw("></div><my-comp>"),
                     WebUIFragment::component("my-comp"),
@@ -8149,14 +8230,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-input"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "pattern".into(),
                                 value: "constraint".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-input"),
@@ -8251,32 +8332,32 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<mai-link"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "href".into(),
                                 value: "missingUrl".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "download".into(),
                                 value: "missingDownload".into(),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "tags".into(),
                                 value: "missingTags".into(),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("mai-link"),
@@ -8417,24 +8498,24 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<outer-link"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "href".into(),
                                 value: "missing".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: ":items".into(),
                                 value: "missingItems".into(),
                                 complex: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("outer-link"),
@@ -8449,14 +8530,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<inner-link"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "href".into(),
                                 value: "href".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("inner-link"),
@@ -8551,14 +8632,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<lazy-link"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "href".into(),
                                 value: "missingUrl".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("lazy-link"),
@@ -8572,31 +8653,37 @@ mod tests {
             FragmentList {
                 fragments: vec![
                     WebUIFragment {
-                        fragment: Some(Fragment::IfCond(webui_protocol::WebUIFragmentIf {
-                            condition: Some(ConditionExpr::identifier("href")),
-                            fragment_id: "lazy-truthy".into(),
-                            lazy: true,
-                        })),
+                        fragment: Some(Fragment::IfCond(Box::new(
+                            webui_protocol::WebUIFragmentIf {
+                                condition: Some(ConditionExpr::identifier("href")),
+                                fragment_id: "lazy-truthy".into(),
+                                lazy: true,
+                            },
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::IfCond(webui_protocol::WebUIFragmentIf {
-                            condition: Some(ConditionExpr::negated(ConditionExpr::identifier(
-                                "href",
-                            ))),
-                            fragment_id: "lazy-falsy".into(),
-                            lazy: true,
-                        })),
+                        fragment: Some(Fragment::IfCond(Box::new(
+                            webui_protocol::WebUIFragmentIf {
+                                condition: Some(ConditionExpr::negated(ConditionExpr::identifier(
+                                    "href",
+                                ))),
+                                fragment_id: "lazy-falsy".into(),
+                                lazy: true,
+                            },
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(Fragment::IfCond(webui_protocol::WebUIFragmentIf {
-                            condition: Some(ConditionExpr::predicate(
-                                "href",
-                                ComparisonOperator::Equal,
-                                "''",
-                            )),
-                            fragment_id: "lazy-eq-empty".into(),
-                            lazy: true,
-                        })),
+                        fragment: Some(Fragment::IfCond(Box::new(
+                            webui_protocol::WebUIFragmentIf {
+                                condition: Some(ConditionExpr::predicate(
+                                    "href",
+                                    ComparisonOperator::Equal,
+                                    "''",
+                                )),
+                                fragment_id: "lazy-eq-empty".into(),
+                                lazy: true,
+                            },
+                        ))),
                     },
                 ],
                 contains_boundary: false,
@@ -8616,7 +8703,7 @@ mod tests {
         let lazy_index = protocol
             .lazy_index()
             .unwrap_or_else(|| panic!("protocol with lazy <if> should build LazyIndex"));
-        let render = protocol.render_fragments().resolve(protocol.protocol());
+        let render = protocol.render_fragments().resolve(&protocol);
 
         // Missing binding shadows global `href` and does NOT equal `""`.
         let state = test_json!({"href": "https://global.example"});
@@ -9095,7 +9182,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-comp"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "Attribute Title".into(),
@@ -9103,7 +9190,7 @@ mod tests {
                                 raw_value: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-comp"),
@@ -9149,14 +9236,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-comp"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 template: "title-attr".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-comp"),
@@ -9212,14 +9299,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-comp"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "data-title".into(),
                                 template: "dt-attr".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-comp"),
@@ -9275,14 +9362,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<parent"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "var".into(),
                                 value: "var".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("parent"),
@@ -9300,14 +9387,14 @@ mod tests {
                     WebUIFragment::signal("var", false),
                     WebUIFragment::raw("<child foo"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "var".into(),
                                 value: "replaced".into(),
                                 raw_value: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("child"),
@@ -9759,14 +9846,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<parent-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 template: "parent-title".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("parent-component"),
@@ -9792,14 +9879,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<child-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 template: "child-title".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("child-component"),
@@ -9855,14 +9942,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<parent-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 template: "p-title".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("parent-component"),
@@ -9885,14 +9972,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<child-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 template: "c-title".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("child-component"),
@@ -9920,14 +10007,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<grandchild-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "title".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("grandchild-component"),
@@ -9973,14 +10060,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<parent-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 template: "parent-title-loop".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("parent-component"),
@@ -10013,14 +10100,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<child-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 template: "child-title-loop".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("child-component"),
@@ -10078,34 +10165,34 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 template: "attr-title".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "data-title".into(),
                                 template: "attr-data-title".into(),
                                 attr_start: false,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "aria-label".into(),
                                 template: "attr-aria-label".into(),
                                 attr_start: false,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),
@@ -10176,7 +10263,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "Attribute Title".into(),
@@ -10184,7 +10271,7 @@ mod tests {
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),
@@ -10237,7 +10324,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "Attribute Title".into(),
@@ -10245,7 +10332,7 @@ mod tests {
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),
@@ -10291,17 +10378,17 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "disabled".into(),
                                 attr_start: true,
                                 condition_tree: Some(ConditionExpr::identifier("isDisabled")),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "label".into(),
                                 value: "Component Label".into(),
@@ -10309,7 +10396,7 @@ mod tests {
                                 attr_start: false,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),
@@ -10366,7 +10453,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "key-hyphen".into(),
                                 value: "Local Value".into(),
@@ -10374,7 +10461,7 @@ mod tests {
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),
@@ -10424,7 +10511,7 @@ mod tests {
                     WebUIFragment::raw("<test-component"),
                     // Skipped: class
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "class".into(),
                                 value: "skippedClass".into(),
@@ -10432,61 +10519,61 @@ mod tests {
                                 attr_skip: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     // Skipped: style
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "style".into(),
                                 value: "skippedStyle".into(),
                                 attr_skip: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     // Skipped: role
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "role".into(),
                                 value: "skippedRole".into(),
                                 attr_skip: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     // Skipped: data-testid (data-* prefix)
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "data-testid".into(),
                                 value: "skippedDataTestid".into(),
                                 attr_skip: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     // Skipped: aria-label (aria-* prefix)
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "aria-label".into(),
                                 value: "skippedAriaLabel".into(),
                                 attr_skip: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     // NOT skipped: title
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "title".into(),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("test-component"),
@@ -10554,7 +10641,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<parent-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "Parent Title".into(),
@@ -10562,7 +10649,7 @@ mod tests {
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("parent-component"),
@@ -10580,14 +10667,14 @@ mod tests {
                     WebUIFragment::signal("title", false),
                     WebUIFragment::raw("</h1><child-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "title".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("child-component"),
@@ -10633,7 +10720,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<parent-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "Parent Title".into(),
@@ -10641,7 +10728,7 @@ mod tests {
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("parent-component"),
@@ -10657,7 +10744,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<child-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "Child Title".into(),
@@ -10665,7 +10752,7 @@ mod tests {
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("child-component"),
@@ -10681,14 +10768,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<grandchild-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "title".into(),
                                 value: "title".into(),
                                 attr_start: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("grandchild-component"),
@@ -10734,7 +10821,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: ":item".into(),
                                 value: "complexItem".into(),
@@ -10742,7 +10829,7 @@ mod tests {
                                 complex: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),
@@ -10823,7 +10910,7 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<card"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: ":outer".into(),
                                 value: "outer".into(),
@@ -10831,10 +10918,10 @@ mod tests {
                                 complex: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: ":middle".into(),
                                 value: "middle".into(),
@@ -10842,10 +10929,10 @@ mod tests {
                                 complex: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: ":inner".into(),
                                 value: "inner".into(),
@@ -10853,7 +10940,7 @@ mod tests {
                                 complex: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("card_component"),
@@ -10908,14 +10995,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "disabled".into(),
                                 attr_start: true,
                                 condition_tree: Some(ConditionExpr::identifier("isDisabled")),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),
@@ -10980,14 +11067,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<my-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "disabled".into(),
                                 attr_start: true,
                                 condition_tree: Some(ConditionExpr::identifier("isDisabled")),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("my-component"),
@@ -11052,14 +11139,14 @@ mod tests {
                 fragments: vec![
                     WebUIFragment::raw("<parent-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "disabled".into(),
                                 attr_start: true,
                                 condition_tree: Some(ConditionExpr::identifier("isDisabled")),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("parent-component"),
@@ -11079,14 +11166,14 @@ mod tests {
                     ),
                     WebUIFragment::raw("<child-component"),
                     WebUIFragment {
-                        fragment: Some(web_ui_fragment::Fragment::Attribute(
+                        fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                             WebUIFragmentAttribute {
                                 name: "disabled".into(),
                                 attr_start: true,
                                 condition_tree: Some(ConditionExpr::identifier("disabled")),
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw(">"),
                     WebUIFragment::component("child-component"),
@@ -19576,7 +19663,7 @@ mod tests {
                     structural_fragment("head_end"),
                     WebUIFragment::raw("</head><body>"),
                     WebUIFragment {
-                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(Box::new(
                             webui_protocol::WebUIFragmentRoute {
                                 path: "/".into(),
                                 fragment_id: "shell".into(),
@@ -19598,7 +19685,7 @@ mod tests {
                                 ],
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw("</body></html>"),
                 ],
@@ -19659,14 +19746,14 @@ mod tests {
                     structural_fragment("head_end"),
                     WebUIFragment::raw("</head><body>"),
                     WebUIFragment {
-                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(
+                        fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(Box::new(
                             webui_protocol::WebUIFragmentRoute {
                                 path: "/logout".into(),
                                 fragment_id: "logout-page".into(),
                                 exact: true,
                                 ..Default::default()
                             },
-                        )),
+                        ))),
                     },
                     WebUIFragment::raw("</body></html>"),
                 ],

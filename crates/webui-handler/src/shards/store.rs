@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde_json::Value;
 use webui_protocol::shards::{
     decode_protocol_shard, decode_protocol_shell, SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_HAS_LAZY,
-    SHARD_FLAG_HAS_OUTLET, SHARD_FLAG_REACHES_ROUTE, SHARD_FLAG_ROOT_VIRTUAL_REPEAT,
+    SHARD_FLAG_HAS_OUTLET, SHARD_FLAG_REACHES_ROUTE,
 };
 use webui_protocol::{
     FragmentList, ProtocolShardDescriptor, ProtocolShell, ShardBoundaryClass, ShardBoundaryInfo,
@@ -18,62 +18,32 @@ use webui_protocol::{
 };
 use webui_state::StateSource;
 
-use crate::lazy::{compile_steps_for_list, LazyIndex, LazyStep};
+use crate::lazy::LazyIndex;
 use crate::route_handler::{BoundaryDeclaration, BoundaryDeclarationIndex, BoundaryHydrationClass};
 use crate::route_matcher::CompiledRouteIndex;
 use crate::shards::planner::{plan_route_shards, RouteShardPlan, ShardDirectory, ShardPlanMode};
 use crate::shards::{MissingShardError, ShardRef};
 use crate::streaming::{SessionOptions, StreamingSession};
 use crate::{
-    compile_shard_render_metadata, HandlerError, Protocol, RenderFragmentList,
-    RenderFragmentMetadata, RenderOptions, ResponseWriter, Result, WebUIHandler,
+    compile_fragment_slot, HandlerError, PreparedFragmentSlot, Protocol, RenderOptions,
+    ResponseWriter, Result, WebUIHandler,
 };
 
-/// Immutable decoded bodies and precompiled execution metadata for ONE shard
-/// (including shell shard 0). Owned once behind `Arc<LoadedShard>` and never cloned.
+/// Immutable decoded bodies and lazy per-slot render plans for ONE shard
+/// (including shell shard 0). Owned once behind `Arc<LoadedShard>` and never
+/// cloned; unvisited fragments pay zero metadata RAM and eviction frees every
+/// compiled slot back to the allocator.
 pub(crate) struct LoadedShard {
     pub(crate) bodies: Box<[FragmentList]>,
-    pub(crate) metadata: Box<[RenderFragmentMetadata]>,
-    pub(crate) ranges: Box<[u32]>,
-    pub(crate) attr_names: Box<str>,
-    pub(crate) lazy_steps: Box<[Box<[LazyStep]>]>,
+    pub(crate) prepared: Box<[OnceLock<Box<PreparedFragmentSlot>>]>,
 }
 
 impl LoadedShard {
-    pub(crate) fn compile(
-        protocol: &Protocol,
-        directory: &ShardDirectory,
-        global_slots: &[u32],
-        bodies: Vec<FragmentList>,
-    ) -> Self {
-        let compiled = compile_shard_render_metadata(
-            protocol.protocol(),
-            &bodies,
-            protocol.fragment_slots_map(),
-            protocol.component_index(),
-            protocol.prepared_shadow_styles(),
-        );
-        let lazy_steps: Vec<Box<[LazyStep]>> = global_slots
-            .iter()
-            .zip(bodies.iter())
-            .map(|(&global_slot, list)| {
-                let flags = directory
-                    .records
-                    .get(global_slot as usize)
-                    .map_or(0, |r| r.flags);
-                if flags & (SHARD_FLAG_HAS_LAZY | SHARD_FLAG_HAS_OUTLET) != 0 {
-                    compile_steps_for_list(list)
-                } else {
-                    Box::default()
-                }
-            })
-            .collect();
+    pub(crate) fn new(bodies: Vec<FragmentList>) -> Self {
+        let prepared = (0..bodies.len()).map(|_| OnceLock::new()).collect();
         Self {
             bodies: bodies.into_boxed_slice(),
-            metadata: compiled.metadata,
-            ranges: compiled.ranges,
-            attr_names: compiled.attr_names,
-            lazy_steps: lazy_steps.into_boxed_slice(),
+            prepared,
         }
     }
 }
@@ -90,30 +60,37 @@ pub(crate) struct ResidentSnapshot {
 }
 
 impl ResidentSnapshot {
-    /// O(1) zero-hash direct render-list lookup by dense global slot.
+    /// O(1) zero-hash direct fragment + lazy per-slot metadata lookup by dense global slot.
     #[inline]
-    pub(crate) fn render_list(
-        &self,
+    pub(crate) fn resolve_entry<'a>(
+        &'a self,
         global_slot: usize,
-        route_presence: &[u64],
-    ) -> Option<RenderFragmentList<'_>> {
+        id: &str,
+        protocol: &Protocol,
+    ) -> Option<(&'a FragmentList, &'a PreparedFragmentSlot)> {
         let loc = *self.directory.locations.get(global_slot)?;
         let shard = self.loaded.get(loc.owner as usize)?.as_ref()?;
         let local = loc.local_slot as usize;
         let body = shard.bodies.get(local)?;
-        let start = *shard.ranges.get(local)? as usize;
-        let end = *shard.ranges.get(local + 1)? as usize;
-        let metadata = shard.metadata.get(start..end)?;
-        let has_routes = route_presence
-            .get(global_slot / 64)
-            .is_some_and(|word| word & (1u64 << (global_slot % 64)) != 0);
-        Some(RenderFragmentList {
-            fragments: &body.fragments,
-            metadata,
-            attr_names: &shard.attr_names,
-            contains_boundary: body.contains_boundary,
-            has_routes,
-        })
+        let cell = shard.prepared.get(local)?;
+        let prepared = if let Some(prepared) = cell.get() {
+            prepared.as_ref()
+        } else {
+            Self::init_slot_cold(cell, id, body, protocol)
+        };
+        Some((body, prepared))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slot_cold<'a>(
+        cell: &'a OnceLock<Box<PreparedFragmentSlot>>,
+        id: &str,
+        body: &FragmentList,
+        protocol: &Protocol,
+    ) -> &'a PreparedFragmentSlot {
+        cell.get_or_init(|| Box::new(compile_fragment_slot(id, body, protocol)))
+            .as_ref()
     }
 
     /// O(1) direct fragment body lookup by dense global slot.
@@ -136,18 +113,6 @@ impl ResidentSnapshot {
             return Err(self.missing_shard_error(loc.owner, id));
         };
         Ok(shard.bodies.get(loc.local_slot as usize))
-    }
-
-    /// O(1) direct lazy step lookup from the owning resident shard.
-    #[inline]
-    pub(crate) fn lazy_step(&self, global_slot: usize, next: usize) -> Option<LazyStep> {
-        let loc = *self.directory.locations.get(global_slot)?;
-        let shard = self.loaded.get(loc.owner as usize)?.as_ref()?;
-        shard
-            .lazy_steps
-            .get(loc.local_slot as usize)?
-            .get(next)
-            .cloned()
     }
 
     #[cold]
@@ -274,6 +239,14 @@ pub(crate) struct ShardedStore {
 }
 
 impl ShardedStore {
+    #[inline]
+    pub(crate) fn has_direct_route(&self, global_slot: usize) -> bool {
+        self.directory
+            .records
+            .get(global_slot)
+            .is_some_and(|r| (r.flags & SHARD_FLAG_HAS_DIRECT_ROUTE) != 0)
+    }
+
     pub(crate) fn descriptor(&self, shard_id: u32) -> Option<&ProtocolShardDescriptor> {
         shard_id
             .checked_sub(1)
@@ -359,7 +332,6 @@ impl ShardedStore {
             &self.directory_as_infos(),
             &self.routes,
         )?;
-        let mut global_slots = Vec::with_capacity(shard.bodies.len());
         let mut bodies = Vec::with_capacity(shard.bodies.len());
         for entry in shard.bodies {
             let Some(body) = entry.body else {
@@ -369,15 +341,9 @@ impl ShardedStore {
                     ),
                 ));
             };
-            global_slots.push(entry.global_slot);
             bodies.push(body);
         }
-        let loaded = Arc::new(LoadedShard::compile(
-            protocol,
-            &self.directory,
-            &global_slots,
-            bodies,
-        ));
+        let loaded = Arc::new(LoadedShard::new(bodies));
 
         let mut reg = lock_registry(&self.registry)?;
         reg.evict_to_budget(shard_id, &desc.depends_on);
@@ -709,8 +675,6 @@ pub(crate) struct ShardedShellParts {
     pub(crate) lazy_index: Option<LazyIndex>,
     pub(crate) boundary_index: BoundaryDeclarationIndex,
     pub(crate) route_reach_bits: Box<[u8]>,
-    pub(crate) route_presence: Box<[u64]>,
-    pub(crate) root_virtual_presence: Box<[u64]>,
     pub(crate) has_virtual_repeats: bool,
     pub(crate) misplaced_streaming_root_openings: bool,
     pub(crate) directory: Arc<ShardDirectory>,
@@ -804,32 +768,6 @@ fn build_sharded_route_reachability_bits(dir: &ShardDirectory) -> Box<[u8]> {
     bits.into_boxed_slice()
 }
 
-fn build_sharded_presence_bitsets(
-    dir: &ShardDirectory,
-    has_virtual_repeats: bool,
-) -> (Box<[u64]>, Box<[u64]>) {
-    let count = dir.records.len();
-    let words = count.div_ceil(64);
-    let mut route_presence = vec![0u64; words];
-    let mut root_virtual_presence = if has_virtual_repeats {
-        vec![0u64; words]
-    } else {
-        Vec::new()
-    };
-    for (slot, rec) in dir.records.iter().enumerate() {
-        if rec.flags & SHARD_FLAG_HAS_DIRECT_ROUTE != 0 {
-            route_presence[slot / 64] |= 1u64 << (slot % 64);
-        }
-        if has_virtual_repeats && rec.flags & SHARD_FLAG_ROOT_VIRTUAL_REPEAT != 0 {
-            root_virtual_presence[slot / 64] |= 1u64 << (slot % 64);
-        }
-    }
-    (
-        route_presence.into_boxed_slice(),
-        root_virtual_presence.into_boxed_slice(),
-    )
-}
-
 /// Decode and construct a zero-clone sharded [`Protocol`] from shell bytes.
 pub(crate) fn protocol_from_shell_bytes(
     bytes: &[u8],
@@ -848,7 +786,6 @@ pub(crate) fn protocol_from_decoded_shell(
     let catalog = shell.catalog.ok_or_else(|| {
         webui_protocol::ProtocolError::Validation("ProtocolShell missing catalog".to_string())
     })?;
-    let mut shell_global_slots = Vec::with_capacity(shell.shell_bodies.len());
     let mut shell_bodies = Vec::with_capacity(shell.shell_bodies.len());
     for entry in shell.shell_bodies {
         let body = entry.body.ok_or_else(|| {
@@ -856,7 +793,6 @@ pub(crate) fn protocol_from_decoded_shell(
                 "ProtocolShell shell_body missing FragmentList".to_string(),
             )
         })?;
-        shell_global_slots.push(entry.global_slot);
         shell_bodies.push(body);
     }
 
@@ -866,8 +802,6 @@ pub(crate) fn protocol_from_decoded_shell(
     let lazy_index = build_sharded_lazy_index(&directory);
     let boundary_index = build_sharded_boundary_index(&shell.boundaries, &directory.fragment_ids);
     let route_reach_bits = build_sharded_route_reachability_bits(&directory);
-    let (route_presence, root_virtual_presence) =
-        build_sharded_presence_bitsets(&directory, shell.has_virtual_repeats);
 
     let mut protocol = Protocol::from_sharded_shell(
         catalog,
@@ -878,20 +812,13 @@ pub(crate) fn protocol_from_decoded_shell(
             lazy_index,
             boundary_index,
             route_reach_bits,
-            route_presence,
-            root_virtual_presence,
             has_virtual_repeats: shell.has_virtual_repeats,
             misplaced_streaming_root_openings: shell.misplaced_streaming_root_openings,
             directory: Arc::clone(&directory),
         },
     );
 
-    let shell_shard = Arc::new(LoadedShard::compile(
-        &protocol,
-        &directory,
-        &shell_global_slots,
-        shell_bodies,
-    ));
+    let shell_shard = Arc::new(LoadedShard::new(shell_bodies));
     let shard_count = directory.descriptors.len();
     let store = Arc::new(ShardedStore {
         directory,

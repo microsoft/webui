@@ -581,5 +581,1871 @@ describe('downstream Step 3 regressions', () => {
       Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
     }
   });
+
+  test('_cl, _re, _ro, _rso, _hk, _ho helpers and bounded tplCache eviction', async () => {
+    const { _cl, _clf, _hk, _ho, _re, _ro, _rso, aotRegistry } = await import('./element/dom.js');
+    // 1. _cl builds standard Link ComponentStyles with and without chunk members
+    const catalog = _cl('pane-view', [
+      '_tier-frame0', '_tier-frame0.abc.webui.css', ['pane-view', 'o-button'],
+      'extra', 'extra.def.webui.css',
+    ]);
+    assert.equal(catalog.version, 1);
+    assert.equal(catalog.strategy, 'link');
+    assert.deepEqual(catalog.closures, { 'pane-view': ['_tier-frame0', 'extra'] });
+    assert.deepEqual(catalog.resources['_tier-frame0'], {
+      kind: 'link',
+      href: '_tier-frame0.abc.webui.css',
+      members: ['pane-view', 'o-button'],
+    });
+    assert.deepEqual(catalog.resources.extra, { kind: 'link', href: 'extra.def.webui.css' });
+
+    // 2. _re registers a shared empty static-host spec
+    _re('empty-placeholder-a');
+    _re('empty-placeholder-b');
+    try {
+      const specA = aotRegistry.get('empty-placeholder-a');
+      const specB = aotRegistry.get('empty-placeholder-b');
+      assert.ok(specA && specA === specB && specA.th === 1 && specA.nb === 1 && specA.r.h.h === '');
+    } finally {
+      aotRegistry.delete('empty-placeholder-a');
+      aotRegistry.delete('empty-placeholder-b');
+    }
+
+    // 3. _ro / _rso / _hk / _ho parity across complete, partial, unknown, and primitive roots
+    class ProbeHost extends WebUIElement {
+      pane: unknown = { a: 1 };
+    }
+    const host = new ProbeHost();
+    host.$ts = { partial: { x: 42 }, prim: 'hello' };
+    host.$pr = new Set(['partial']);
+    assert.deepEqual(_ro(host, 'pane'), { a: 1 });
+    assert.equal(_ro(host, 'prim'), undefined);
+    assert.equal(_hk(host, undefined, 'pane'), 2);
+    assert.equal(_hk(host, undefined, 'partial'), 1);
+    assert.equal(_hk(host, undefined, 'missing'), 0);
+    assert.equal(_ho(_ro(host, 'partial'), 'x'), true);
+    assert.equal(_ho(_ro(host, 'partial'), 'y'), false);
+    assert.equal(_ho(undefined, 'x'), false);
+    const scope = { n: 'row', v: { id: 'r1' }, k: true, pr: true };
+    assert.deepEqual(_rso(host, scope, 'row'), { id: 'r1' });
+    assert.equal(_hk(host, scope, 'row'), 1);
+    host.$x = true;
+    assert.equal(_hk(host, scope, 'row'), 2);
+    host.$x = false;
+
+    // 4. Bounded tplCache evicts oldest parsed template after 64 distinct boxes
+    let creates = 0;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const fakeDoc = {
+      createElement: () => {
+        creates++;
+        return { content: { id: creates } };
+      },
+      importNode: (frag: unknown) => frag,
+    };
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: fakeDoc });
+    try {
+      const boxes = Array.from({ length: 66 }, (_, i) => ({ h: `<span>${i}</span>` }));
+      for (const box of boxes) _clf(box, fakeDoc as unknown as Document, null, 0);
+      assert.equal(creates, 66);
+      // Last box is still cached (no new template creation)
+      _clf(boxes[65], fakeDoc as unknown as Document, null, 0);
+      assert.equal(creates, 66);
+      // Oldest box (index 0) was evicted after >64 entries and re-parses cleanly
+      _clf(boxes[0], fakeDoc as unknown as Document, null, 0);
+      assert.equal(creates, 67);
+    } finally {
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('lazy-aot removes document intent listeners once all intent regions register', async () => {
+    const { _rll, _rlz } = await import('./element/lazy-aot.js');
+    const { lazyAotEngine } = await import('./element/lazy-contract.js');
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const added: string[] = [];
+    const removed: string[] = [];
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        activeElement: null,
+        addEventListener: (t: string) => { added.push(t); },
+        removeEventListener: (t: string) => { removed.push(t); },
+      },
+    });
+    try {
+      _rll(
+        { 'intent-host::lazy:@0': async () => ({ register() {} }) },
+        { 'intent-host::lazy:@0': { t: 1, o: 'intent-host', p: ['open'] } },
+      );
+      lazyAotEngine!.a({ contains: () => false } as unknown as Element, ['intent-host::lazy:@0']);
+      assert.deepEqual(added, ['pointerover', 'focusin', 'touchstart', 'pointerdown']);
+      assert.deepEqual(removed, []);
+      _rlz('intent-host::lazy:@0', {
+        h: { h: '' },
+        m: () => ({} as never),
+        y: () => ({} as never),
+        p: () => {},
+      });
+      assert.deepEqual(removed, ['pointerover', 'focusin', 'touchstart', 'pointerdown']);
+    } finally {
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('_rb batches route registrations so all specs enter aotRegistry before any component defines or upgrades', async () => {
+    // Without _rb batching, registering a child before its parent upgrades the child
+    // while the parent is absent from aotRegistry, bypassing findUnreadyAncestor()
+    // and causing premature hydration of prop-guarded SSR branches.
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const seenParentInRegistry: boolean[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => {
+          if (t === 'a-pf-child') seenParentInRegistry.push(regMod.aotRegistry.has('z-pf-parent'));
+          defs.set(t, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        location: { pathname: '/' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      class AChild extends mod.WebUIElement {}
+      class ZParent extends mod.WebUIElement {}
+      AChild.define('a-pf-child');
+      ZParent.define('z-pf-parent');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      domMod._rb(() => {
+        // Even if child registers first, _rb defers upgrades until parent is also in aotRegistry
+        domMod._r1('a-pf-child', mkSpec(), undefined, 'b1');
+        domMod._r1('z-pf-parent', mkSpec(), undefined, 'b1');
+      });
+      assert.deepEqual(
+        seenParentInRegistry,
+        [true],
+        'parent spec must already be in aotRegistry when child defines so findUnreadyAncestor defers child hydration',
+      );
+    } finally {
+      regMod.aotRegistry.delete('z-pf-parent');
+      regMod.aotRegistry.delete('a-pf-child');
+      regMod.pendingDefinitions.delete('z-pf-parent');
+      regMod.pendingDefinitions.delete('a-pf-child');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('startRuntime runs two-phase activation: synchronous entry + webui:entry-hydrated, then atomic route batch + staticHosts + webui:hydration-complete', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lifeMod = await import('./lifecycle.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const events: string[] = [];
+    const marks: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const prevPerf = (globalThis as { performance?: unknown }).performance;
+    const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = {
+      state: { hero: 'ssr' },
+    };
+    regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { pathname: '/search' },
+    });
+    Object.defineProperty(globalThis, 'performance', {
+      configurable: true,
+      value: {
+        mark: (name: string) => { marks.push(name); },
+        measure() {},
+        getEntriesByType: () => [],
+      },
+    });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => {
+          events.push(`define:${t}`);
+          defs.set(t, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: bag,
+        location: { pathname: '/search' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      class AppShell extends mod.WebUIElement {}
+      class SearchPage extends mod.WebUIElement {}
+      AppShell.define('ab-shell');
+      SearchPage.define('ab-page');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      mod.startRuntime({
+        client: () => {
+          domMod._r1('ab-shell', mkSpec(), undefined, 'b1');
+        },
+        staticHosts: () => {
+          events.push('static-hosts');
+        },
+        aotRoutes: async () => {
+          await routeGate;
+          domMod._r1('ab-page', mkSpec(), undefined, 'b1');
+          return true;
+        },
+      });
+      // Phase 1: entry shell defines synchronously and emits webui:entry-hydrated + mark
+      // while route components, staticHosts, SSR lease, and webui:hydration-complete stay open.
+      assert.deepEqual(events, ['define:ab-shell', 'event:webui:entry-hydrated']);
+      assert.ok(marks.includes('webui:hydrate:entry'), `expected webui:hydrate:entry mark (got: ${JSON.stringify(marks)})`);
+      assert.equal(bag._sl, 1, 'SSR state lease must remain held while initial aotRoutes is pending');
+
+      // Phase 2: once aotRoutes resolves, route defines atomically, then hydration-complete fires,
+      // and staticHosts runs afterward on its deferred timer.
+      resolveRoute();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.deepEqual(events, [
+        'define:ab-shell',
+        'event:webui:entry-hydrated',
+        'define:ab-page',
+        'event:webui:hydration-complete',
+      ]);
+      assert.equal(bag._sl, undefined, 'SSR state lease must release after Phase 2 settles');
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, [
+        'define:ab-shell',
+        'event:webui:entry-hydrated',
+        'define:ab-page',
+        'event:webui:hydration-complete',
+        'static-hosts',
+      ]);
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('ab-shell');
+      regMod.aotRegistry.delete('ab-page');
+      regMod.pendingDefinitions.delete('ab-shell');
+      regMod.pendingDefinitions.delete('ab-page');
+      regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+      Object.defineProperty(globalThis, 'performance', { configurable: true, value: prevPerf });
+    }
+  });
+
+  test('upgradeDefer retains window.__webui.state via _sl lease until deferred definitions flush', async () => {
+    // When an SSR-active <if lazy> region holds upgradeDefer > 0, route components
+    // calling Class.define() park in deferredRegistrations. Without holding _sl,
+    // router startup deletes window.__webui.state before the deferred class defines,
+    // starving it of SSR bootstrap state.
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lazyContract = await import('./element/lazy-contract.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const defs = new Map<string, CustomElementConstructor>();
+    let stateSeenAtDefine: unknown = 'not-defined';
+    const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = {
+      state: { selectedMessages: [{ id: 'm1', hasAttachment: true }] },
+    };
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => {
+          if (t === 'def-thread-page') stateSeenAtDefine = bag.state;
+          defs.set(t, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: bag,
+        location: { pathname: '/mail/inbox/id/thread-99' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      domMod._r1('def-thread-page', mkSpec(), undefined, 'b1');
+      // 1. SSR-active lazy region enters upgradeDefer (+1)
+      lazyContract.aotUpgradeDeferHook!(1);
+      // 2. Route component module loads & parks its define() while deferred
+      class DefThreadPage extends mod.WebUIElement {}
+      DefThreadPage.define('def-thread-page');
+      assert.equal(defs.has('def-thread-page'), false, 'class should stay parked while upgradeDefer > 0');
+      // 3. Router initial-navigation finally block runs while class is still parked
+      if (bag._sl) bag._rb = () => { if (!bag._sl) delete bag.state; };
+      else delete bag.state;
+      assert.ok(bag.state !== undefined, 'window.__webui.state must be retained via _sl while upgradeDefer > 0');
+      // 4. SSR-active lazy region finishes (-1): deferred class defines WITH state alive, then _rb frees state
+      lazyContract.aotUpgradeDeferHook!(-1);
+      assert.deepEqual(stateSeenAtDefine, { selectedMessages: [{ id: 'm1', hasAttachment: true }] });
+      assert.equal(bag.state, undefined, 'window.__webui.state must be released once deferred definitions finish');
+      assert.equal(bag._sl, undefined, '_sl must be cleared once upgradeDefer reaches 0');
+    } finally {
+      regMod.aotRegistry.delete('def-thread-page');
+      regMod.pendingDefinitions.delete('def-thread-page');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('startRuntime waits for matching routeLoaders even when preloaded aotRoutes resolves first (single-batch, zero-deadlock)', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const events: string[] = [];
+    const loaded: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    regMod.setAotRuntimeReady(false);
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: { pathname: '/items/42' },
+    });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => {
+          events.push(`define:${t}`);
+          defs.set(t, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: {
+          chain: [{ component: 'sb-shell' }, { component: 'sb-detail' }],
+        },
+        location: { pathname: '/items/42' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        // `sb-list` is in the Light DOM, `sb-detail` is matched via `chain` (e.g. Shadow DOM),
+        // `sb-broken` is present but rejects, and `sb-other` is absent and must NOT be loaded.
+        querySelector: (sel: string) => (sel === 'sb-list' || sel === 'sb-broken' ? ({} as Element) : null),
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    let resolveList!: () => void;
+    let resolveDetail!: () => void;
+    const listGate = new Promise<void>((r) => { resolveList = r; });
+    const detailGate = new Promise<void>((r) => { resolveDetail = r; });
+    try {
+      class SbShell extends mod.WebUIElement {}
+      SbShell.define('sb-shell');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+
+      const composed = mod.withRouteLoaders(
+        async () => {
+          domMod._r1('sb-list', mkSpec(), undefined, 'b1');
+          domMod._r1('sb-detail', mkSpec(), undefined, 'b1');
+          events.push('aotRoutes:done');
+          return true;
+        },
+        {
+          'sb-list': async () => {
+            loaded.push('sb-list');
+            await listGate;
+            class SbList extends mod.WebUIElement {}
+            SbList.define('sb-list');
+          },
+          'sb-detail': async () => {
+            loaded.push('sb-detail');
+            await detailGate;
+            class SbDetail extends mod.WebUIElement {}
+            SbDetail.define('sb-detail');
+          },
+          'sb-broken': async () => {
+            loaded.push('sb-broken');
+            throw new Error('simulated network error');
+          },
+          'sb-other': async () => {
+            loaded.push('sb-other');
+          },
+        },
+      );
+
+      mod.startRuntime({
+        client: () => {
+          domMod._r1('sb-shell', mkSpec(), undefined, 'b1');
+        },
+        // Preloaded aotRoutes resolves immediately BEFORE authored routeLoaders finish:
+        aotRoutes: composed,
+      });
+
+      // Let preloaded aotRoutes settle while routeLoaders are still in flight:
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(
+        loaded.sort(),
+        ['sb-broken', 'sb-detail', 'sb-list'],
+        `only active DOM/chain routeLoaders must start (got: ${JSON.stringify(loaded)})`,
+      );
+      // Phase 1 hydrated entry shell immediately, while BOTH route components stay parked
+      // until all matching routeLoaders settle (no piecemeal Phase 2 hydration).
+      assert.deepEqual(
+        events,
+        ['aotRoutes:done', 'define:sb-shell'],
+        `route components must NOT define piecemeal while sibling routeLoaders are in flight (got: ${JSON.stringify(events)})`,
+      );
+
+      // Once both route loaders settle (and despite sb-broken rejecting), route components hydrate together:
+      resolveList();
+      resolveDetail();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['aotRoutes:done', 'define:sb-shell', 'define:sb-list', 'define:sb-detail']);
+
+      // Subsequent soft-navigation calls delegate directly to aotRoutes without re-running loaders:
+      const prevCount = loaded.length;
+      assert.equal(await composed('/items/43'), true);
+      assert.equal(loaded.length, prevCount, 'post-startup calls must skip initial loader scan');
+    } finally {
+      resolveList();
+      resolveDetail();
+      await new Promise((r) => setTimeout(r, 0));
+      for (const tag of ['sb-shell', 'sb-list', 'sb-detail']) {
+        regMod.aotRegistry.delete(tag);
+        regMod.pendingDefinitions.delete(tag);
+      }
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('startRuntime activates shell after bounded deadline when initial aotRoutes stalls without double-releasing', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lifeMod = await import('./lifecycle.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const events: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = {
+      state: { hero: 'kept' },
+    };
+    regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/slow' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (tag: string) => defs.get(tag),
+        define: (tag: string, c: CustomElementConstructor) => {
+          events.push(`define:${tag}`);
+          defs.set(tag, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: bag,
+        location: { pathname: '/slow' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    let resolveStalled!: () => void;
+    const stalledGate = new Promise<void>((r) => { resolveStalled = r; });
+    try {
+      class SlowShell extends mod.WebUIElement {}
+      class SlowPage extends mod.WebUIElement {}
+      SlowShell.define('dl-shell');
+      SlowPage.define('dl-page');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+
+      mod.startRuntime({
+        client: () => domMod._r1('dl-shell', mkSpec(), undefined, 'b1'),
+        staticHosts: () => { events.push('static-hosts'); },
+        aotRoutes: async () => {
+          await stalledGate;
+          domMod._r1('dl-page', mkSpec(), undefined, 'b1');
+          return true;
+        },
+      });
+      // Phase 1 activates shell synchronously; staticHosts and route definitions wait on routeWait:
+      assert.deepEqual(events, ['define:dl-shell', 'event:webui:entry-hydrated']);
+      assert.equal(bag._sl, 1, 'SSR state lease must remain held while route is pending');
+
+      // Advance past the 3s deadline: Phase 2 unlocks routeWait, dispatches webui:hydration-complete
+      // (unblocking router startup), and runs staticHosts, while SSR state lease stays held for late route:
+      t.mock.timers.tick(3_000);
+      assert.deepEqual(events, [
+        'define:dl-shell',
+        'event:webui:entry-hydrated',
+        'event:webui:hydration-complete',
+        'static-hosts',
+      ]);
+      assert.equal(bag._sl, 1, 'SSR state lease must remain held until late route resolves');
+
+      // Late route finally resolves: defines cleanly and releases the lease once (no duplicate event):
+      resolveStalled();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.deepEqual(events, [
+        'define:dl-shell',
+        'event:webui:entry-hydrated',
+        'event:webui:hydration-complete',
+        'static-hosts',
+        'define:dl-page',
+      ]);
+      assert.equal(bag._sl, undefined, 'lease must be cleanly released when late route settles');
+    } finally {
+      resolveStalled();
+      t.mock.timers.tick(3_000);
+      await Promise.resolve();
+      regMod.aotRegistry.delete('dl-shell');
+      regMod.aotRegistry.delete('dl-page');
+      regMod.pendingDefinitions.delete('dl-shell');
+      regMod.pendingDefinitions.delete('dl-page');
+      regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('route host connecting while routeWait > 0 parks without blockRenderWork until Phase 2 settles', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const rcMod = await import('./render-completion-entry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const defs = new Map<string, CustomElementConstructor>();
+    const mounted: string[] = [];
+    regMod.setAotRuntimeReady(false);
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/park' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (tag: string) => defs.get(tag),
+        define: (tag: string, c: CustomElementConstructor) => { defs.set(tag, c); },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: { state: {} },
+        location: { pathname: '/park' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      const noop = () => {};
+      const mkSpec = (tag: string) => ({
+        r: {
+          h: { h: '' },
+          m: () => ({ c: null, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never),
+          y: (_h: unknown, rt: unknown) => {
+            mounted.push(tag);
+            return { c: rt, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never;
+          },
+          p: noop,
+        },
+        bs: [{ h: '' }],
+      });
+      mod.startRuntime({
+        client: () => domMod._r1('pk-shell', mkSpec('pk-shell'), undefined, 'b1'),
+        renderCompletion: rcMod.renderCompletion,
+        aotRoutes: async () => {
+          await routeGate;
+          domMod._r1('pk-route', mkSpec('pk-route'), undefined, 'b1');
+          return true;
+        },
+      });
+      // Connect a route host while routeWait > 0 and its spec has not arrived yet:
+      const fakeHost = Object.create(mod.WebUIElement.prototype) as InstanceType<typeof mod.WebUIElement>;
+      Object.assign(fakeHost, {
+        localName: 'pk-route',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        hasAttribute: () => false,
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+        contains: () => false,
+      });
+      fakeHost.connectedCallback();
+      assert.equal(mounted.length, 0, 'host must stay parked while route spec is pending');
+
+      // Also connect a host whose spec will STILL be missing after Phase 2:
+      const missingHost = Object.create(mod.WebUIElement.prototype) as InstanceType<typeof mod.WebUIElement>;
+      Object.assign(missingHost, {
+        localName: 'pk-missing',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        hasAttribute: () => false,
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+        contains: () => false,
+      });
+      missingHost.connectedCallback();
+
+      // Phase 2 resolves: pk-route mounts cleanly without having been blocked; pk-missing is blocked once routeWait === 0.
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(mounted, ['pk-route']);
+      await assert.rejects(() => missingHost.$whenRendered(), /template metadata is unavailable|has not mounted/);
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('pk-shell');
+      regMod.aotRegistry.delete('pk-route');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('startRuntime keeps streaming SSR readyState === loading gate before Phase 1 and webui:entry-hydrated', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const smMod = await import('./streaming-mode.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const defs = new Map<string, CustomElementConstructor>();
+    const events: string[] = [];
+    const docListeners = new Map<string, (() => void)[]>();
+    let readyState = 'loading';
+    regMod.setAotRuntimeReady(false);
+    smMod.resetStreamingModeForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/stream' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (tag: string) => defs.get(tag),
+        define: (tag: string, c: CustomElementConstructor) => {
+          events.push(`define:${tag}`);
+          defs.set(tag, c);
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: {},
+        location: { pathname: '/stream' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        get readyState() { return readyState; },
+        head: null,
+        getElementById: () => null,
+        querySelector: (sel: string) => (sel.includes('webui-streaming') ? ({} as Element) : null),
+        querySelectorAll: () => [],
+        addEventListener: (type: string, fn: () => void) => {
+          const list = docListeners.get(type) ?? [];
+          list.push(fn);
+          docListeners.set(type, list);
+        },
+        removeEventListener() {},
+      },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      class StreamShell extends mod.WebUIElement {}
+      class StreamPage extends mod.WebUIElement {}
+      StreamShell.define('st-shell');
+      StreamPage.define('st-page');
+      const noop = () => {};
+      const mkSpec = () => ({
+        r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop },
+        bs: [{ h: '' }],
+      });
+      mod.startRuntime({
+        client: () => domMod._r1('st-shell', mkSpec(), undefined, 'b1'),
+        aotRoutes: async () => {
+          await routeGate;
+          domMod._r1('st-page', mkSpec(), undefined, 'b1');
+          return true;
+        },
+      });
+      // Streaming SSR while document is still loading: neither Phase 1 nor entry-hydrated runs yet.
+      assert.deepEqual(events, []);
+      assert.equal(mod.isAotRuntimeReady(), false);
+
+      // DOMContentLoaded fires while aotRoutes is still pending -> Phase 1 runs, Phase 2 waits.
+      readyState = 'interactive';
+      for (const fn of docListeners.get('DOMContentLoaded') ?? []) fn();
+      assert.deepEqual(events, ['define:st-shell', 'event:webui:entry-hydrated']);
+
+      // Now aotRoutes settles -> Phase 2 hydrates st-page.
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['define:st-shell', 'event:webui:entry-hydrated', 'define:st-page']);
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('st-shell');
+      regMod.aotRegistry.delete('st-page');
+      regMod.pendingDefinitions.delete('st-shell');
+      regMod.pendingDefinitions.delete('st-page');
+      regMod.setAotRuntimeReady(prevReady);
+      smMod.resetStreamingModeForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('SSR seedState seeds writable template-bound plain own fields while preserving getters, functions, and attributes', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    let setterCalled = 0;
+    const patched: Record<string, unknown> = {};
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: {
+          state: {
+            showNavPane: false,
+            extra: 'from-ssr',
+            onClick: 'not-a-fn',
+            forced: 'from-ssr',
+            unrelated: 'ignored',
+          },
+        },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent() { return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    try {
+      const noop = () => {};
+      const spec = {
+        tr: ['showNavPane', 'extra', 'onClick', 'forced'],
+        dk: ['showNavPane'],
+        r: {
+          h: { h: '' },
+          m: () => ({ c: null, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never),
+          y: (_h: unknown, rt: unknown) => ({
+            c: rt,
+            e: [],
+            t: [],
+            cd: [],
+            rp: [],
+            cl: [],
+            ev: [],
+            up: (host: Record<string, unknown>, _v: unknown, _s: unknown, key?: string) => {
+              if (key) patched[key] = host[key];
+            },
+          } as never),
+          p: noop,
+        },
+        bs: [{ h: '' }],
+      };
+      domMod._r1('seed-plain-host', spec, undefined, 'b1');
+      class SeedPlainHost extends mod.WebUIElement {
+        showNavPane = true;
+        onClick = () => 'ok';
+        forced = 'default';
+        unrelated = 'local';
+        get extra(): string { return 'getter'; }
+        set extra(_v: string) { setterCalled++; }
+      }
+      const host = Object.create(SeedPlainHost.prototype) as SeedPlainHost;
+      Object.assign(host, {
+        localName: 'seed-plain-host',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        showNavPane: true,
+        onClick: () => 'ok',
+        forced: 'default',
+        unrelated: 'local',
+        hasAttribute: (name: string) => name === 'forced',
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+      });
+      host.connectedCallback();
+      assert.equal(host.showNavPane, false, 'writable own data field in spec.tr must match SSR state');
+      assert.equal(setterCalled, 0, 'prototype setter must not be invoked by global SSR state');
+      assert.equal(typeof host.onClick, 'function', 'own function field must not be overwritten');
+      assert.equal(host.forced, 'default', 'attribute-backed field must not be overwritten by SSR state');
+      assert.equal(host.unrelated, 'local', 'field absent from spec.tr must not be overwritten');
+    } finally {
+      regMod.aotRegistry.delete('seed-plain-host');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('_rn and lastViewNode skip virtualized repeat ranges via rep.ve so trimmed SSR rows are never pinned', async () => {
+    const diffMod = await import('./element/diff.js');
+    // Build a linked sibling list: start -> repStart -> row0 -> row1 -> endSpacer -> endM -> after -> end
+    const parent = { nodeType: 1 } as unknown as ParentNode & Node;
+    const mk = (nodeType: number, tag: string) =>
+      ({ nodeType, tag, parentNode: parent, nextSibling: null as Node | null }) as unknown as Node & { tag: string };
+    const nodes = [
+      mk(8, 'if-start'),
+      mk(8, 'wr'),
+      mk(1, 'row-0'),
+      mk(1, 'row-1'),
+      mk(1, 'end-spacer'),
+      mk(8, '/wr'),
+      mk(1, 'after-sib'),
+      mk(8, 'if-end'),
+    ];
+    for (let i = 0; i < nodes.length - 1; i++) {
+      (nodes[i] as unknown as { nextSibling: Node }).nextSibling = nodes[i + 1];
+    }
+    const [ifStart, wr, , , endSpacer, endM, afterSib, ifEnd] = nodes;
+    const rep: import('./element/aot-types.js').AotGeneralRepeat = {
+      f: 1,
+      b: {} as never,
+      iv: 'row',
+      k: 0,
+      c: parent,
+      a: wr as unknown as Comment,
+      o: undefined as unknown as import('./element/aot-types.js').AotView,
+      col: 'rows',
+      rs: [],
+      ks: [],
+      nk: [],
+      ve: endM,
+    };
+    const owner: import('./element/aot-types.js').AotView = {
+      p: undefined, c: parent, n: [], t: [], cd: [], rp: [rep], up: () => {},
+    };
+    rep.o = owner;
+
+    // During SSR hydration (ve === endM), _rn skips row-0, row-1, end-spacer, and /wr:
+    const owned = diffMod._rn(ifStart, ifEnd, owner, new Set([endM]));
+    assert.deepEqual(owned, [wr, afterSib]);
+
+    // After hydration (ve === endSpacer), lastViewNode resolves to endSpacer when wr is the tail:
+    rep.ve = endSpacer;
+    owner.n = [wr];
+    assert.equal(diffMod.lastViewNode(owner), endSpacer);
+  });
+
+  test('_pb, _po, _ul, _evs (zero-closure event args), and clearTplCache/collectAotTemplates preserve exact semantics', async () => {
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    // 1. _ul handles nullish, arrays/objects, ASCII, multi-byte UTF-8, and non-strings identically.
+    assert.equal(domMod._ul(null), undefined);
+    assert.equal(domMod._ul(undefined), undefined);
+    assert.equal(domMod._ul(42), undefined);
+    assert.equal(domMod._ul([1, 2, 3]), 3);
+    assert.equal(domMod._ul('abc'), 3);
+    assert.equal(domMod._ul('é😀'), 6);
+
+    // 2. _pb and _po patch text, attr, bool, and !bool slots cleanly with partial-object guards.
+    const textNode = { data: '' } as unknown as CharacterData;
+    const attrs = new Map<string, string>();
+    const elNode = {
+      nodeType: 1,
+      localName: 'div',
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      hasAttribute: (k: string) => attrs.has(k),
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      removeAttribute: (k: string) => { attrs.delete(k); },
+    } as unknown as Element;
+    const host = {
+      title: 'Hi',
+      open: false,
+      obj: { label: 'Row', active: true },
+      $a: () => true,
+      $k: () => true,
+      $i: () => false,
+    } as unknown as import('./element/aot-types.js').AotHost;
+    domMod._pb(host, [textNode, elNode], undefined, undefined, false, [
+      'title', 0, 0,
+      'title', 1, 1, 'data-t',
+      'open', 1, 3, 'data-closed',
+    ]);
+    assert.equal(textNode.data, 'Hi');
+    assert.equal(attrs.get('data-t'), 'Hi');
+    assert.equal(attrs.has('data-closed'), true);
+
+    domMod._po(host, [textNode, elNode], { label: 'Partial' }, 1, [
+      0, 0, 'label',
+      1, 2, 'missingFlag', 'data-flag',
+    ]);
+    assert.equal(textNode.data, 'Partial');
+    assert.equal(attrs.has('data-flag'), false, 'partial guard must skip absent own keys');
+
+    // 3. _evs wires zero-closure literal + [lit, _U] dispatchers without creating closures.
+    const calls: unknown[][] = [];
+    const handlers = new Map<string, EventListenerObject>();
+    const evtTarget = {
+      nodeType: 1,
+      addEventListener: (ev: string, l: EventListenerObject) => { handlers.set(ev, l); },
+    } as unknown as Element;
+    const evtHost = {
+      onAct(...args: unknown[]) { calls.push(args); },
+      addEventListener: (ev: string, l: EventListenerObject) => { handlers.set(`host:${ev}`, l); },
+    } as unknown as import('./element/aot-types.js').AotHost;
+    const view = { p: undefined, c: null, n: [], t: [], cd: [], rp: [], up: () => {} };
+    domMod._evs(evtHost, view, undefined, evtTarget, [evtTarget, evtTarget], [
+      1, 'click', 'onAct', 'pin', 0,
+      -1, 'nav', 'onAct', ['tab-nav', domMod._U], 0,
+      1, 'toggle', 'onAct', false, 0,
+      1, 'reset', 'onAct', null, 0,
+    ]);
+    const fakeEv = { type: 'nav' } as Event;
+    handlers.get('click')!.handleEvent(fakeEv);
+    handlers.get('host:nav')!.handleEvent(fakeEv);
+    handlers.get('toggle')!.handleEvent(fakeEv);
+    handlers.get('reset')!.handleEvent(fakeEv);
+    assert.deepEqual(calls, [['pin'], ['tab-nav', fakeEv], [false], [null]]);
+
+    // 4. clearTplCache / collectAotTemplates / getTplCacheSize and automatic visibilitychange->hidden eviction.
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    let createCount = 0;
+    let visState: DocumentVisibilityState = 'visible';
+    const visListeners = new Set<EventListener>();
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        get visibilityState() { return visState; },
+        addEventListener: (ev: string, fn: EventListener) => { if (ev === 'visibilitychange') visListeners.add(fn); },
+        removeEventListener: (ev: string, fn: EventListener) => { if (ev === 'visibilitychange') visListeners.delete(fn); },
+        createElement: () => {
+          createCount++;
+          const content = { nodeType: 11, firstChild: null };
+          return { content, set innerHTML(_v: string) {} };
+        },
+        importNode: (n: Node) => n,
+      },
+    });
+    const boxA = { h: '<div>A</div>' };
+    const boxB = { h: '<div>B</div>' };
+    const noop = () => {};
+    const mkSpec = (box: { h: string }, tr?: readonly string[], dk?: unknown) => ({
+      r: { h: box, m: () => ({} as never), y: () => ({} as never), p: noop },
+      ...(tr ? { tr } : {}),
+      ...(dk !== undefined ? { dk: dk as readonly string[] } : {}),
+      bs: [box],
+    });
+    try {
+      domMod.clearTplCache();
+      assert.equal(domMod.getTplCacheSize(), 0);
+      assert.equal(visListeners.size, 0, 'must not attach visibilitychange listener while tplCache is empty');
+
+      domMod._r1('gc-live', mkSpec(boxA, ['a', 'b'], 1));
+      assert.strictEqual(regMod.aotRegistry.get('gc-live')?.dk, regMod.aotRegistry.get('gc-live')?.tr, 'dk: 1 must normalize to spec.tr');
+      domMod._r1('gc-stale', mkSpec(boxB));
+      domMod._clf(boxA, document, null, 0);
+      domMod._clf(boxB, document, null, 0);
+      assert.equal(createCount, 2);
+      assert.equal(domMod.getTplCacheSize(), 2);
+      assert.equal(visListeners.size, 1, 'must arm one visibilitychange listener once tplCache is populated');
+      // Re-cloning hits tplCache (no new <template> parse):
+      domMod._clf(boxA, document, null, 0);
+      assert.equal(createCount, 2);
+      // Selective collectAotTemplates keeps gc-live warm and evicts gc-stale:
+      const evicted = domMod.collectAotTemplates(new Set(['gc-live']));
+      assert.ok(evicted >= 1);
+      assert.equal(domMod.getTplCacheSize(), 1);
+      assert.equal(visListeners.size, 1);
+      assert.ok(regMod.aotRegistry.has('gc-stale'), 'aotRegistry must remain intact for SPA revisits');
+      domMod._clf(boxA, document, null, 0);
+      assert.equal(createCount, 2, 'live tag fragment must remain cached');
+      domMod._clf(boxB, document, null, 0);
+      assert.equal(createCount, 3, 'evicted stale tag re-parses on demand');
+      // Automatic visibilitychange -> hidden evicts all cached fragments and disarms listener:
+      visState = 'hidden';
+      for (const fn of [...visListeners]) fn({ type: 'visibilitychange' } as Event);
+      assert.equal(domMod.getTplCacheSize(), 0, 'hidden tab must auto-evict tplCache');
+      assert.equal(visListeners.size, 0, 'must disarm visibilitychange listener once tplCache empties');
+      // Re-populating arms again and clearTplCache evicts cleanly:
+      visState = 'visible';
+      domMod._clf(boxA, document, null, 0);
+      assert.equal(createCount, 4);
+      assert.equal(domMod.getTplCacheSize(), 1);
+      assert.equal(visListeners.size, 1);
+      assert.equal(domMod.clearTplCache(), 1);
+      assert.equal(domMod.getTplCacheSize(), 0);
+      assert.equal(visListeners.size, 0);
+    } finally {
+      regMod.aotRegistry.delete('gc-live');
+      regMod.aotRegistry.delete('gc-stale');
+      domMod.clearTplCache();
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('natively registered route-cohort host parks during routeWait while entry-cohort host mounts immediately', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lifeMod = await import('./lifecycle.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const mounted: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/native' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: { get: (t: string) => defs.get(t), define: (t: string, c: CustomElementConstructor) => { defs.set(t, c); } },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: { state: {} }, location: { pathname: '/native' }, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      const noop = () => {};
+      const mkSpec = (tag: string) => ({
+        r: {
+          h: { h: '' },
+          m: () => ({ c: null, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never),
+          y: (_h: unknown, rt: unknown) => { mounted.push(tag); return { c: rt, e: [], t: [], cd: [], rp: [], cl: [], ev: [], up: noop } as never; },
+          p: noop,
+        },
+        bs: [{ h: '' }],
+      });
+      mod.startRuntime({
+        client: () => domMod._r1('nc-entry', mkSpec('nc-entry'), undefined, 'b1'),
+        aotRoutes: async () => {
+          // Preloaded route spec arrives asynchronously after Phase 1 while sibling loader still keeps routeWait > 0:
+          await Promise.resolve();
+          domMod._r1('nc-route', mkSpec('nc-route'), undefined, 'b1');
+          await routeGate;
+          return true;
+        },
+      });
+      await Promise.resolve();
+      // Entry-cohort host connecting during routeWait mounts immediately:
+      const mkHost = (tag: string) => {
+        const h = Object.create(mod.WebUIElement.prototype) as InstanceType<typeof mod.WebUIElement>;
+        Object.assign(h, {
+          localName: tag, isConnected: true, shadowRoot: null, firstChild: { nodeType: 3 },
+          ownerDocument: document, hasAttribute: () => false, getRootNode: () => document,
+          parentNode: null, parentElement: null, assignedSlot: null,
+        });
+        return h;
+      };
+      mkHost('nc-entry').connectedCallback();
+      assert.deepEqual(mounted, ['nc-entry'], 'entry-cohort host must mount immediately during routeWait');
+
+      // Natively defined route-cohort host connecting during routeWait MUST park until Phase 2:
+      mkHost('nc-route').connectedCallback();
+      assert.deepEqual(mounted, ['nc-entry'], 'route-cohort host must stay parked until Phase 2 settles');
+
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(mounted, ['nc-entry', 'nc-route'], 'Phase 2 must hydrate parked route-cohort host');
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('nc-entry');
+      regMod.aotRegistry.delete('nc-route');
+      regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('Phase 2 respects an active upgradeDefer hold from a Phase 1 lazy activation before upgrading or running staticHosts', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lazyContract = await import('./element/lazy-contract.js');
+    const lifeMod = await import('./lifecycle.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const events: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/hold' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => { events.push(`define:${t}`); defs.set(t, c); },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: { state: {} },
+        location: { pathname: '/hold' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    let resolveRoute!: () => void;
+    const routeGate = new Promise<void>((r) => { resolveRoute = r; });
+    try {
+      const noop = () => {};
+      const mkSpec = () => ({ r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop }, bs: [{ h: '' }] });
+      class HoldShell extends mod.WebUIElement {}
+      class HoldLazyChild extends mod.WebUIElement {}
+      HoldShell.define('hd-shell');
+      mod.startRuntime({
+        client: () => domMod._r1('hd-shell', mkSpec(), undefined, 'b1'),
+        staticHosts: () => { events.push('static-hosts'); },
+        aotRoutes: async () => {
+          await routeGate;
+          domMod._r1('hd-child', mkSpec(), undefined, 'b1');
+          return true;
+        },
+      });
+      // Phase 1 shell enters an SSR <if lazy> upgradeDefer hold during routeWait:
+      lazyContract.aotUpgradeDeferHook!(1);
+      HoldLazyChild.define('hd-child');
+      // Route settles while upgradeDefer > 0: Phase 2 MUST wait for the hold to release!
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, ['define:hd-shell', 'event:webui:entry-hydrated']);
+
+      // Releasing the hold drains Phase 2 atomically, fires hydration-complete, then runs staticHosts:
+      lazyContract.aotUpgradeDeferHook!(-1);
+      assert.deepEqual(events, [
+        'define:hd-shell',
+        'event:webui:entry-hydrated',
+        'define:hd-child',
+        'event:webui:hydration-complete',
+      ]);
+      await new Promise((r) => setTimeout(r, 0));
+      assert.deepEqual(events, [
+        'define:hd-shell',
+        'event:webui:entry-hydrated',
+        'define:hd-child',
+        'event:webui:hydration-complete',
+        'static-hosts',
+      ]);
+    } finally {
+      resolveRoute();
+      await new Promise((r) => setTimeout(r, 0));
+      regMod.aotRegistry.delete('hd-shell');
+      regMod.aotRegistry.delete('hd-child');
+      regMod.pendingDefinitions.delete('hd-shell');
+      regMod.pendingDefinitions.delete('hd-child');
+      regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('deadline-time Phase 2 throw still releases hydrationEnd so webui:hydration-complete fires and late settle drops lease once', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lifeMod = await import('./lifecycle.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevLoc = (globalThis as { location?: unknown }).location;
+    const events: string[] = [];
+    const defs = new Map<string, CustomElementConstructor>();
+    const bag: { state?: Record<string, unknown>; _sl?: number; _rb?: () => void } = { state: { ok: 1 } };
+    regMod.setAotRuntimeReady(false);
+    lifeMod.__resetLifecycleForTests();
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { pathname: '/boom' } });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (tag: string) => defs.get(tag),
+        define: (tag: string, c: CustomElementConstructor) => {
+          defs.set(tag, c);
+          if (tag === 'bm-throw') throw new Error('phase2 boom');
+        },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: {
+        __webui: bag,
+        location: { pathname: '/boom' },
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent: (ev: Event) => { events.push(`event:${ev.type}`); return true; },
+      },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    let resolveStalled!: () => void;
+    const stalledGate = new Promise<void>((r) => { resolveStalled = r; });
+    try {
+      const noop = () => {};
+      const mkSpec = () => ({ r: { h: { h: '' }, m: () => ({} as never), y: () => ({} as never), p: noop }, bs: [{ h: '' }] });
+      class BoomChild extends mod.WebUIElement {}
+      mod.startRuntime({
+        client: () => domMod._r1('bm-shell', mkSpec(), undefined, 'b1'),
+        aotRoutes: async () => {
+          await Promise.resolve();
+          domMod._r1('bm-throw', mkSpec(), undefined, 'b1');
+          BoomChild.define('bm-throw');
+          await stalledGate;
+          return true;
+        },
+      });
+      await Promise.resolve();
+      assert.deepEqual(events, ['event:webui:entry-hydrated']);
+
+      // Advancing past 3s deadline throws from Phase 2, yet finally releases hydrationEnd -> hydration-complete fires!
+      assert.throws(() => t.mock.timers.tick(3_000), /phase2 boom/);
+      assert.deepEqual(events, ['event:webui:entry-hydrated', 'event:webui:hydration-complete']);
+      assert.equal(bag._sl, 1, 'SSR state lease remains held until late route settles');
+
+      // Late settle releases _sl once without double-firing hydration-complete:
+      resolveStalled();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(bag._sl, undefined);
+      assert.deepEqual(events, ['event:webui:entry-hydrated', 'event:webui:hydration-complete']);
+    } finally {
+      resolveStalled();
+      await Promise.resolve();
+      regMod.aotRegistry.delete('bm-shell');
+      regMod.aotRegistry.delete('bm-throw');
+      regMod.pendingDefinitions.delete('bm-throw');
+      regMod.setAotRuntimeReady(prevReady);
+      lifeMod.__resetLifecycleForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      Object.defineProperty(globalThis, 'location', { configurable: true, value: prevLoc });
+    }
+  });
+
+  test('multi-key dirty tracking deduplicates keys and preserves remaining keys across mid-batch disconnect or throw', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const schedMod = await import('./render-scheduler.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    const seen: string[] = [];
+    let failOn: string | null = null;
+    let disconnectOn: string | null = null;
+    try {
+      const noop = () => {};
+      const mkView = (rt: unknown) => ({
+        c: rt, n: [], t: [], cd: [], rp: [],
+        up: (h: { isConnected: boolean }, _v: unknown, _s: unknown, key?: string) => {
+          if (!key) return;
+          seen.push(key);
+          if (key === disconnectOn) h.isConnected = false;
+          if (key === failOn) throw new Error(`boom:${key}`);
+        },
+      });
+      const spec = {
+        tr: ['a', 'b', 'c'],
+        dk: ['a', 'b', 'c'],
+        r: { h: { h: '' }, m: () => mkView(null) as never, y: (_h: unknown, rt: unknown) => mkView(rt) as never, p: noop },
+        bs: [{ h: '' }],
+      };
+      domMod._r1('mk-dirty-host', spec, undefined, 'b1');
+      const host = Object.create(mod.WebUIElement.prototype) as InstanceType<typeof mod.WebUIElement>;
+      Object.assign(host, {
+        localName: 'mk-dirty-host',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        hasAttribute: () => false,
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+      });
+      host.connectedCallback();
+
+      // 1. Two-key + duplicate-key batch commits each key once in enqueue order.
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('b');
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('c');
+      host.$flush();
+      assert.deepEqual(seen, ['a', 'b', 'c']);
+
+      // 2. Throw mid-batch preserves remaining keys and re-enqueues them while connected.
+      seen.length = 0;
+      failOn = 'a';
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('b');
+      host[schedMod.REQUEST_UPDATE]('c');
+      assert.throws(() => host.$flush(), /boom:a/);
+      failOn = null;
+      host.$flush();
+      assert.deepEqual(seen, ['a', 'b', 'c']);
+
+      // 3. Mid-batch disconnect preserves remaining keys for reconnect without running them detached.
+      seen.length = 0;
+      disconnectOn = 'a';
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('b');
+      host.$flush();
+      assert.deepEqual(seen, ['a']);
+      disconnectOn = null;
+      (host as unknown as { isConnected: boolean }).isConnected = true;
+      host.connectedCallback();
+      assert.deepEqual(seen, ['a', 'b']);
+    } finally {
+      regMod.aotRegistry.delete('mk-dirty-host');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
+
+  test('_lt patches both Text nodes and sole-child Elements including empty, SSR _U, and non-Text fallback', async () => {
+    const domMod = await import('./element/dom.js');
+    // 1. Text node (nodeType === 3)
+    const textNode = { nodeType: 3, data: 'init' } as unknown as CharacterData;
+    assert.equal(domMod._lt(textNode, 'next', 'init'), 'next');
+    assert.equal(textNode.data, 'next');
+    assert.equal(domMod._lt(textNode, NaN, NaN), NaN);
+
+    // 2. Sole-child Element starting empty -> textContent creates Text child -> subsequent updates mutate data in place
+    let textContentWrites = 0;
+    const mkSoleEl = (initial: string | null) => {
+      let child: { nodeType: number; data: string; nextSibling: Node | null } | null =
+        initial === null ? null : { nodeType: 3, data: initial, nextSibling: null };
+      return {
+        nodeType: 1,
+        get firstChild() { return child; },
+        get textContent() { return child ? child.data : ''; },
+        set textContent(v: string) {
+          textContentWrites++;
+          child = v ? { nodeType: 3, data: v, nextSibling: null } : null;
+        },
+        setChild(c: typeof child) { child = c; },
+      };
+    };
+    const el = mkSoleEl(null);
+    assert.equal(domMod._lt(el as unknown as Node, 'alpha', ''), 'alpha');
+    assert.equal(el.textContent, 'alpha');
+    assert.equal(textContentWrites, 1);
+
+    // In-place Text.data update (no extra textContent replacement)
+    assert.equal(domMod._lt(el as unknown as Node, 'beta', 'alpha'), 'beta');
+    assert.equal(el.firstChild?.data, 'beta');
+    assert.equal(textContentWrites, 1);
+
+    // SSR sentinel `_U` skips write when existing SSR text matches and updates in place when it differs
+    assert.equal(domMod._lt(el as unknown as Node, 'beta', domMod._U), 'beta');
+    assert.equal(textContentWrites, 1);
+    assert.equal(domMod._lt(el as unknown as Node, 'gamma', domMod._U), 'gamma');
+    assert.equal(el.firstChild?.data, 'gamma');
+    assert.equal(textContentWrites, 1);
+
+    // Mutable object always returns `_U` and re-evaluates toString()
+    let tick = 1;
+    const mutable = { toString: () => `v${tick++}` };
+    assert.equal(domMod._lt(el as unknown as Node, mutable, domMod._U), domMod._U);
+    assert.equal(el.firstChild?.data, 'v1');
+    assert.equal(domMod._lt(el as unknown as Node, mutable, domMod._U), domMod._U);
+    assert.equal(el.firstChild?.data, 'v2');
+
+    // Non-Text child (e.g. externally injected Element) falls back cleanly to textContent
+    el.setChild({ nodeType: 1, data: 'span', nextSibling: null });
+    assert.equal(domMod._lt(el as unknown as Node, 'clean', 'v2'), 'clean');
+    assert.equal(el.firstChild?.nodeType, 3);
+    assert.equal(el.firstChild?.data, 'clean');
+    assert.equal(textContentWrites, 2);
+  });
+
+  test('keyed _forF handles disjoint numeric prepend without Map fallback and rejects overlapping duplicate prepend keys', async () => {
+    const diffMod = await import('./element/diff.js');
+    const nodes: Array<{ id: number; parentNode: unknown; nextSibling: unknown }> = [];
+    const anchor = { nodeType: 8, parentNode: null as unknown, nextSibling: null as unknown };
+    const syncLinks = () => {
+      anchor.nextSibling = nodes[0] ?? null;
+      for (let i = 0; i < nodes.length; i++) nodes[i].nextSibling = nodes[i + 1] ?? null;
+    };
+    const container = {
+      nodeType: 1,
+      ownerDocument: {
+        createDocumentFragment: () => {
+          const fragItems: typeof nodes = [];
+          return {
+            nodeType: 11,
+            appendChild(n: (typeof nodes)[number]) { fragItems.push(n); return n; },
+            _items: fragItems,
+          };
+        },
+      },
+      get firstChild() { return anchor; },
+      get lastChild() { return nodes[nodes.length - 1] ?? anchor; },
+      insertBefore(n: { nodeType: number; _items?: typeof nodes } & (typeof nodes)[number], ref: unknown) {
+        const idx = ref ? nodes.indexOf(ref as (typeof nodes)[number]) : nodes.length;
+        const pos = idx < 0 ? nodes.length : idx;
+        const batch = n.nodeType === 11 && n._items ? n._items : [n];
+        for (const item of batch) item.parentNode = container;
+        nodes.splice(pos, 0, ...batch);
+        syncLinks();
+        return n;
+      },
+      removeChild(n: (typeof nodes)[number]) {
+        const idx = nodes.indexOf(n);
+        if (idx >= 0) nodes.splice(idx, 1);
+        n.parentNode = null;
+        syncLinks();
+        return n;
+      },
+    };
+    anchor.parentNode = container;
+    const spec: import('./element/aot-types.js').AotLeafSpec = {
+      m: (v: unknown) => {
+        const item = v as { id: number };
+        const el = { id: item.id, parentNode: null, nextSibling: null };
+        return { n: el as unknown as Element, v: item };
+      },
+      p: (r, v) => {
+        const item = v as { id: number };
+        (r.n as unknown as { id: number }).id = item.id;
+        r.v = item;
+      },
+      y: () => null,
+    };
+    const host = { $i: () => false, $k: () => true } as unknown as import('./element/aot-types.js').AotHost;
+    const rep = diffMod._rf(spec, (v) => (v as { id: number }).id, container as unknown as ParentNode & Node, anchor as unknown as Comment, 'rows');
+
+    const base = [{ id: 1 }, { id: 2 }, { id: 3 }];
+    diffMod._forF(host, rep, base);
+    assert.deepEqual(nodes.map((n) => n.id), [1, 2, 3]);
+    const old0 = nodes[0];
+
+    // Disjoint higher numeric range prepended ([10, 11, 1, 2, 3]): preserves suffix node identity.
+    diffMod._forF(host, rep, [{ id: 10 }, { id: 11 }, ...base]);
+    assert.deepEqual(nodes.map((n) => n.id), [10, 11, 1, 2, 3]);
+    assert.strictEqual(nodes[2], old0);
+
+    // Overlapping duplicate key prepended ([1, 99, 10, 11, 1, 2, 3]): detected and falls back to positional reconciliation.
+    const prevWarn = console.warn;
+    console.warn = () => {};
+    try {
+      diffMod._forF(host, rep, [{ id: 1 }, { id: 99 }, ...rep.rs.map((r) => r.v)]);
+    } finally {
+      console.warn = prevWarn;
+    }
+    assert.deepEqual(nodes.map((n) => n.id), [1, 99, 10, 11, 1, 2, 3]);
+    assert.equal(rep.ks.length, 0, 'duplicate prepend keys must clear key cache and fall back positionally');
+  });
+
+  test('anchorless _rf supports mount, index-0 swap, append, bulk textContent clear, and _ufc/_forF(_U) fused teardown', async () => {
+    const diffMod = await import('./element/diff.js');
+    const domMod = await import('./element/dom.js');
+    type FakeNode = { nodeType: number; id?: number; data?: string; parentNode: unknown; nextSibling: FakeNode | null };
+    const nodes: FakeNode[] = [];
+    let textClears = 0;
+    const sync = () => {
+      for (let i = 0; i < nodes.length; i++) nodes[i].nextSibling = nodes[i + 1] ?? null;
+    };
+    const container = {
+      nodeType: 1,
+      isConnected: true,
+      ownerDocument: {
+        createDocumentFragment: () => {
+          const items: FakeNode[] = [];
+          return { nodeType: 11, appendChild(n: FakeNode) { items.push(n); return n; }, _items: items };
+        },
+      },
+      get firstChild() { return nodes[0] ?? null; },
+      get lastChild() { return nodes[nodes.length - 1] ?? null; },
+      set textContent(v: string) {
+        if (v === '') {
+          textClears++;
+          for (const n of nodes) { n.parentNode = null; n.nextSibling = null; }
+          nodes.length = 0;
+        }
+      },
+      insertBefore(n: FakeNode & { _items?: FakeNode[] }, ref: FakeNode | null) {
+        const batch = n.nodeType === 11 && n._items ? n._items : [n];
+        for (const item of batch) {
+          const old = nodes.indexOf(item);
+          if (old >= 0) nodes.splice(old, 1);
+          item.parentNode = container;
+        }
+        const pos = ref ? nodes.indexOf(ref) : nodes.length;
+        nodes.splice(pos < 0 ? nodes.length : pos, 0, ...batch);
+        sync();
+        return n;
+      },
+      removeChild(n: FakeNode) {
+        const idx = nodes.indexOf(n);
+        if (idx >= 0) nodes.splice(idx, 1);
+        n.parentNode = null;
+        n.nextSibling = null;
+        sync();
+        return n;
+      },
+    };
+    const spec: import('./element/aot-types.js').AotLeafSpec = {
+      m: (v: unknown) => {
+        const item = v as { id: number };
+        const el: FakeNode = { nodeType: 1, id: item.id, parentNode: null, nextSibling: null };
+        return { n: el as unknown as Element, v: item };
+      },
+      p: (r, v) => { (r.n as unknown as FakeNode).id = (v as { id: number }).id; r.v = v; },
+      y: () => null,
+    };
+    let known = true;
+    const host = { $i: () => !known, $k: () => known } as unknown as import('./element/aot-types.js').AotHost;
+    const rep = diffMod._rf(spec, (v) => (v as { id: number }).id, container as unknown as ParentNode & Node, null, 'rows');
+
+    const a = { id: 1 }, b = { id: 2 }, c = { id: 3 };
+    diffMod._forF(host, rep, [a, b, c]);
+    assert.deepEqual(nodes.map((n) => n.id), [1, 2, 3]);
+    const elA = nodes[0], elC = nodes[2];
+
+    // Swap index 0 with index 2 via syncLeafFastKeyed with rep.a === null
+    diffMod._forF(host, rep, [c, b, a]);
+    assert.deepEqual(nodes.map((n) => n.id), [3, 2, 1]);
+    assert.strictEqual(nodes[0], elC);
+    assert.strictEqual(nodes[2], elA);
+
+    // Forced teardown with `_U` clears via bulk `textContent = ''` even when collection is unknown/partial
+    known = false;
+    rep.y = false;
+    diffMod._forF(host, rep, domMod._U);
+    assert.equal(nodes.length, 0);
+    assert.equal(textClears, 1, 'anchorless clearRepeatBulk must wipe via container.textContent = ""');
+
+    // `_ufc` unwraps both empty `<!--wc--><!--/wc-->` and populated `<!--wc--><!--wr--><!--wi-->...<!--/wr--><!--/wc-->`
+    const cEnd1: FakeNode = { nodeType: 8, data: '/wc', parentNode: container, nextSibling: null };
+    const cStart1: FakeNode = { nodeType: 8, data: 'wc', parentNode: container, nextSibling: cEnd1 };
+    const stale1: Node[] = [];
+    const r1 = diffMod._ufc(cStart1 as unknown as Comment, cEnd1 as unknown as Comment, stale1);
+    assert.equal(r1?.start, cStart1 as unknown as Comment);
+    assert.equal(r1?.items.length, 0);
+    assert.equal(cStart1.data, '');
+    assert.deepEqual(stale1, [cEnd1 as unknown as Node]);
+
+    const cEnd2: FakeNode = { nodeType: 8, data: '/wc', parentNode: container, nextSibling: null };
+    const wrEnd: FakeNode = { nodeType: 8, data: '/wr', parentNode: container, nextSibling: cEnd2 };
+    const wi0: FakeNode = { nodeType: 8, data: 'wi', parentNode: container, nextSibling: wrEnd };
+    const wrStart: FakeNode = { nodeType: 8, data: 'wr', parentNode: container, nextSibling: wi0 };
+    const cStart2: FakeNode = { nodeType: 8, data: 'wc', parentNode: container, nextSibling: wrStart };
+    const stale2: Node[] = [];
+    const r2 = diffMod._ufc(cStart2 as unknown as Comment, cEnd2 as unknown as Comment, stale2);
+    assert.equal(r2?.start, wrStart as unknown as Comment);
+    assert.equal(r2?.end, wrEnd as unknown as Comment);
+    assert.deepEqual(r2?.items, [wi0 as unknown as Comment]);
+    assert.deepEqual(stale2, [cEnd2 as unknown as Node, cStart2 as unknown as Node]);
+  });
+
+  test('bitmask dirty dispatch (bm: 1) coalesces multi-key writes, ORs wildcard getters, and patches via _pb mask mode', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const schedMod = await import('./render-scheduler.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    const masks: Array<number | string | undefined> = [];
+    const t0 = { nodeType: 3, data: '' } as unknown as CharacterData;
+    const t1 = { nodeType: 3, data: '' } as unknown as CharacterData;
+    const pbTable = [1, 'a', 0, 0, 2, 'b', 1, 0];
+    try {
+      const noop = () => {};
+      const mkView = (rt: unknown) => ({
+        c: rt, n: [], t: [t0, t1], cd: [], rp: [],
+        up: (h: import('./element/aot-types.js').AotHost, v: import('./element/aot-types.js').AotView, s: undefined, k?: string) => {
+          masks.push(k as unknown as number | string | undefined);
+          if (typeof k === 'number') domMod._pb(h, v.t, s, k, false, pbTable);
+        },
+      });
+      class BmHost extends mod.WebUIElement {
+        get computed(): string { return 'derived'; }
+        protected override $on(): ReadonlySet<string> { return new Set(['a', 'b']); }
+      }
+      const spec = {
+        tr: ['a', 'b', 'computed'],
+        dk: ['a', 'b', 'computed'],
+        bm: 1 as const,
+        r: { h: { h: '' }, m: () => mkView(null) as never, y: (_h: unknown, rt: unknown) => mkView(rt) as never, p: noop },
+        bs: [{ h: '' }],
+      };
+      domMod._r1('bm-dispatch-host', spec, undefined, 'b1');
+      const host = Object.create(BmHost.prototype) as BmHost & Record<string, unknown>;
+      Object.assign(host, {
+        a: 'alpha',
+        b: 'beta',
+        localName: 'bm-dispatch-host',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        hasAttribute: () => false,
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+      });
+      host.connectedCallback();
+
+      // Multi-key write ('a' = 1, 'b' = 2) + wildcard ('computed' = 4) collapses into ONE up() call with mask 7.
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('b');
+      host.$flush();
+      assert.deepEqual(masks, [7]);
+      assert.equal(t0.data, 'alpha');
+      assert.equal(t1.data, 'beta');
+
+      // Unknown key with wildcard getter still triggers mask 4 without touching 'a' or 'b'.
+      masks.length = 0;
+      host.a = 'ignored';
+      host[schedMod.REQUEST_UPDATE]('unrelated');
+      host.$flush();
+      assert.deepEqual(masks, [4]);
+      assert.equal(t0.data, 'alpha');
+    } finally {
+      regMod.aotRegistry.delete('bm-dispatch-host');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
 });
+
 

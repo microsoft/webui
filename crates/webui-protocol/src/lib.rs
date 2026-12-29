@@ -55,9 +55,25 @@ pub mod proto {
     include!("gen_webui.rs");
 }
 
+// Compile-time guard verified on both 64-bit native and 32-bit wasm32 targets.
+const _: () = {
+    const MAX_FRAGMENT_BYTES: usize = if std::mem::size_of::<usize>() == 4 {
+        20
+    } else {
+        40
+    };
+    const MAX_CONDITION_BYTES: usize = if std::mem::size_of::<usize>() == 4 {
+        16
+    } else {
+        32
+    };
+    assert!(std::mem::size_of::<web_ui_fragment::Fragment>() <= MAX_FRAGMENT_BYTES);
+    assert!(std::mem::size_of::<WebUIFragment>() <= MAX_FRAGMENT_BYTES);
+    assert!(std::mem::size_of::<ConditionExpr>() <= MAX_CONDITION_BYTES);
+};
+
 // Re-export all generated types at the crate root.
 pub use plugin::FastElementData;
-pub use plugin::WebUIElementData;
 pub use proto::*;
 pub use wire::ProtobufMessage;
 
@@ -315,12 +331,14 @@ impl WebUiFragment {
         virtual_config: Option<VirtualRepeatConfig>,
     ) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::ForLoop(WebUiFragmentFor {
-                item: item.into(),
-                collection: collection.into(),
-                fragment_id: fragment_id.into(),
-                virtual_config: virtual_config.map(Box::new),
-            })),
+            fragment: Some(web_ui_fragment::Fragment::ForLoop(Box::new(
+                WebUiFragmentFor {
+                    item: item.into(),
+                    collection: collection.into(),
+                    fragment_id: fragment_id.into(),
+                    virtual_config: virtual_config.map(Box::new),
+                },
+            ))),
         }
     }
 
@@ -367,11 +385,13 @@ impl WebUiFragment {
     /// Create an if-condition fragment.
     pub fn if_cond(condition: ConditionExpr, fragment_id: impl Into<String>) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::IfCond(WebUiFragmentIf {
-                condition: Some(condition),
-                fragment_id: fragment_id.into(),
-                lazy: false,
-            })),
+            fragment: Some(web_ui_fragment::Fragment::IfCond(Box::new(
+                WebUiFragmentIf {
+                    condition: Some(condition),
+                    fragment_id: fragment_id.into(),
+                    lazy: false,
+                },
+            ))),
         }
     }
 
@@ -379,11 +399,13 @@ impl WebUiFragment {
     #[must_use]
     pub fn lazy_if(condition: ConditionExpr, fragment_id: impl Into<String>) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::IfCond(WebUiFragmentIf {
-                condition: Some(condition),
-                fragment_id: fragment_id.into(),
-                lazy: true,
-            })),
+            fragment: Some(web_ui_fragment::Fragment::IfCond(Box::new(
+                WebUiFragmentIf {
+                    condition: Some(condition),
+                    fragment_id: fragment_id.into(),
+                    lazy: true,
+                },
+            ))),
         }
     }
 
@@ -423,53 +445,53 @@ impl WebUiFragment {
     /// Create a simple dynamic attribute fragment (value is a single signal name).
     pub fn attribute(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::Attribute(
+            fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                 WebUiFragmentAttribute {
                     name: name.into(),
                     value: value.into(),
                     ..Default::default()
                 },
-            )),
+            ))),
         }
     }
 
     /// Create a template attribute fragment (mixed static + dynamic content).
     pub fn attribute_template(name: impl Into<String>, template: impl Into<String>) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::Attribute(
+            fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                 WebUiFragmentAttribute {
                     name: name.into(),
                     template: template.into(),
                     ..Default::default()
                 },
-            )),
+            ))),
         }
     }
 
     /// Create a complex attribute fragment (:-prefixed).
     pub fn attribute_complex(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::Attribute(
+            fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                 WebUiFragmentAttribute {
                     name: name.into(),
                     value: value.into(),
                     complex: true,
                     ..Default::default()
                 },
-            )),
+            ))),
         }
     }
 
     /// Create a boolean attribute fragment (?-prefixed) with a condition tree.
     pub fn attribute_boolean(name: impl Into<String>, condition_tree: ConditionExpr) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::Attribute(
+            fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
                 WebUiFragmentAttribute {
                     name: name.into(),
                     condition_tree: Some(condition_tree),
                     ..Default::default()
                 },
-            )),
+            ))),
         }
     }
 
@@ -486,19 +508,21 @@ impl WebUiFragment {
     /// Create a route fragment linking a URL path template to a fragment.
     pub fn route(path: impl Into<String>, fragment_id: impl Into<String>) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::Route(WebUiFragmentRoute {
-                path: path.into(),
-                fragment_id: fragment_id.into(),
-                keep_alive: false,
-                ..Default::default()
-            })),
+            fragment: Some(web_ui_fragment::Fragment::Route(Box::new(
+                WebUiFragmentRoute {
+                    path: path.into(),
+                    fragment_id: fragment_id.into(),
+                    keep_alive: false,
+                    ..Default::default()
+                },
+            ))),
         }
     }
 
     /// Create a route fragment from a pre-built `WebUiFragmentRoute`.
     pub fn route_from(route: WebUiFragmentRoute) -> Self {
         Self {
-            fragment: Some(web_ui_fragment::Fragment::Route(route)),
+            fragment: Some(web_ui_fragment::Fragment::Route(Box::new(route))),
         }
     }
 
@@ -535,11 +559,11 @@ impl ConditionExpr {
         right: impl Into<String>,
     ) -> Self {
         Self {
-            expr: Some(condition_expr::Expr::Predicate(Predicate {
+            expr: Some(condition_expr::Expr::Predicate(Box::new(Predicate {
                 left: left.into(),
                 operator: operator as i32,
                 right: right.into(),
-            })),
+            }))),
         }
     }
 
@@ -1314,72 +1338,50 @@ impl WebUiProtocol {
     pub fn validate(&self) -> Result<()> {
         self.validate_catalog()?;
         let fragments = &self.fragments;
+        let mut declaration_ids: Option<HashSet<u32>> = None;
+        let mut owner_names: Option<HashSet<(&str, &str)>> = None;
 
-        let invalid_ref = fragments.iter().find_map(|(_, fragment_list)| {
-            fragment_list
-                .fragments
-                .iter()
-                .find_map(|frag| match frag.fragment.as_ref() {
-                    Some(web_ui_fragment::Fragment::Component(comp))
-                        if !fragments.contains_key(&comp.fragment_id) =>
-                    {
-                        Some(ProtocolError::Validation(format!(
-                            "Component references non-existent fragment ID: {}",
-                            comp.fragment_id
-                        )))
-                    }
-                    Some(web_ui_fragment::Fragment::ForLoop(fl))
-                        if !fragments.contains_key(&fl.fragment_id) =>
-                    {
-                        Some(ProtocolError::Validation(format!(
-                            "For loop references non-existent fragment ID: {}",
-                            fl.fragment_id
-                        )))
-                    }
-                    Some(web_ui_fragment::Fragment::IfCond(ic))
-                        if !fragments.contains_key(&ic.fragment_id) =>
-                    {
-                        Some(ProtocolError::Validation(format!(
-                            "If condition references non-existent fragment ID: {}",
-                            ic.fragment_id
-                        )))
-                    }
-                    Some(web_ui_fragment::Fragment::Attribute(attr))
-                        if !attr.template.is_empty() && !fragments.contains_key(&attr.template) =>
-                    {
-                        Some(ProtocolError::Validation(format!(
-                            "Attribute references non-existent template fragment ID: {}",
-                            attr.template
-                        )))
-                    }
-                    Some(web_ui_fragment::Fragment::Boundary(boundary))
-                        if !fragments.contains_key(&boundary.owner_fragment_id) =>
-                    {
-                        Some(Self::missing_boundary_owner_error(boundary))
-                    }
-                    Some(web_ui_fragment::Fragment::Boundary(boundary))
-                        if !boundary.fallback_fragment_id.is_empty()
-                            && !fragments.contains_key(&boundary.fallback_fragment_id) =>
-                    {
-                        Some(Self::missing_boundary_fallback_error(boundary))
-                    }
-                    Some(web_ui_fragment::Fragment::Route(route)) => {
-                        Self::validate_route_references(route, fragments)
-                    }
-                    _ => None,
-                })
-        });
-
-        if let Some(err) = invalid_ref {
-            return Err(err);
-        }
-
-        let mut declaration_ids = HashSet::new();
-        let mut owner_names = HashSet::new();
         for fragment_list in fragments.values() {
             let mut open: Option<u32> = None;
             for fragment in &fragment_list.fragments {
                 match fragment.fragment.as_ref() {
+                    Some(web_ui_fragment::Fragment::Component(comp))
+                        if !fragments.contains_key(&comp.fragment_id) =>
+                    {
+                        return Err(ProtocolError::Validation(format!(
+                            "Component references non-existent fragment ID: {}",
+                            comp.fragment_id
+                        )));
+                    }
+                    Some(web_ui_fragment::Fragment::ForLoop(fl))
+                        if !fragments.contains_key(&fl.fragment_id) =>
+                    {
+                        return Err(ProtocolError::Validation(format!(
+                            "For loop references non-existent fragment ID: {}",
+                            fl.fragment_id
+                        )));
+                    }
+                    Some(web_ui_fragment::Fragment::IfCond(ic))
+                        if !fragments.contains_key(&ic.fragment_id) =>
+                    {
+                        return Err(ProtocolError::Validation(format!(
+                            "If condition references non-existent fragment ID: {}",
+                            ic.fragment_id
+                        )));
+                    }
+                    Some(web_ui_fragment::Fragment::Attribute(attr))
+                        if !attr.template.is_empty() && !fragments.contains_key(&attr.template) =>
+                    {
+                        return Err(ProtocolError::Validation(format!(
+                            "Attribute references non-existent template fragment ID: {}",
+                            attr.template
+                        )));
+                    }
+                    Some(web_ui_fragment::Fragment::Route(route)) => {
+                        if let Some(err) = Self::validate_route_references(route, fragments) {
+                            return Err(err);
+                        }
+                    }
                     Some(web_ui_fragment::Fragment::BoundaryEnd(declaration_id)) => {
                         match open.take() {
                             Some(open_id) if open_id == *declaration_id => {}
@@ -1389,6 +1391,14 @@ impl WebUiProtocol {
                         }
                     }
                     Some(web_ui_fragment::Fragment::Boundary(boundary)) => {
+                        if !fragments.contains_key(&boundary.owner_fragment_id) {
+                            return Err(Self::missing_boundary_owner_error(boundary));
+                        }
+                        if !boundary.fallback_fragment_id.is_empty()
+                            && !fragments.contains_key(&boundary.fallback_fragment_id)
+                        {
+                            return Err(Self::missing_boundary_fallback_error(boundary));
+                        }
                         if open.is_some() {
                             return Err(Self::unbalanced_boundary_tape_error(
                                 boundary.declaration_id,
@@ -1405,10 +1415,16 @@ impl WebUiProtocol {
                         {
                             return Err(Self::empty_boundary_key_error(boundary));
                         }
-                        if !declaration_ids.insert(boundary.declaration_id) {
+                        if !declaration_ids
+                            .get_or_insert_with(HashSet::new)
+                            .insert(boundary.declaration_id)
+                        {
                             return Err(Self::duplicate_boundary_id_error(boundary));
                         }
-                        if !owner_names.insert((&boundary.owner_fragment_id, &boundary.name)) {
+                        if !owner_names
+                            .get_or_insert_with(HashSet::new)
+                            .insert((boundary.owner_fragment_id.as_str(), boundary.name.as_str()))
+                        {
                             return Err(Self::duplicate_boundary_name_error(boundary));
                         }
                     }
@@ -1418,6 +1434,9 @@ impl WebUiProtocol {
             if let Some(declaration_id) = open {
                 return Err(Self::unterminated_boundary_tape_error(declaration_id));
             }
+        }
+        if !self.hydration_reads.is_empty() {
+            self.validate_hydration_reads()?;
         }
 
         Ok(())
@@ -3184,22 +3203,20 @@ mod tests {
     #[test]
     fn test_protobuf_route_fragment_all_fields() {
         let mut fragments = HashMap::new();
-        let route_frag = WebUiFragment {
-            fragment: Some(web_ui_fragment::Fragment::Route(WebUiFragmentRoute {
-                path: "/users/:id/posts/:postId".to_string(),
-                fragment_id: "user-posts".to_string(),
-                exact: true,
-                children: Vec::new(),
-                allowed_query: "action,to,subject".to_string(),
-                keep_alive: false,
-                cache_tags: vec!["user:{id}".to_string(), "posts".to_string()],
-                invalidates: vec!["posts".to_string(), "counts".to_string()],
-                pending_component: "loading-skeleton".to_string(),
-                error_component: "error-page".to_string(),
-                content_fragment_id: String::new(),
-                streaming_style_source: false,
-            })),
-        };
+        let route_frag = WebUiFragment::route_from(WebUiFragmentRoute {
+            path: "/users/:id/posts/:postId".to_string(),
+            fragment_id: "user-posts".to_string(),
+            exact: true,
+            children: Vec::new(),
+            allowed_query: "action,to,subject".to_string(),
+            keep_alive: false,
+            cache_tags: vec!["user:{id}".to_string(), "posts".to_string()],
+            invalidates: vec!["posts".to_string(), "counts".to_string()],
+            pending_component: "loading-skeleton".to_string(),
+            error_component: "error-page".to_string(),
+            content_fragment_id: String::new(),
+            streaming_style_source: false,
+        });
         fragments.insert(
             "main".to_string(),
             FragmentList {
@@ -3243,13 +3260,11 @@ mod tests {
     #[test]
     fn test_protobuf_route_no_fragment_id_roundtrip() {
         let mut fragments = HashMap::new();
-        let route_frag = WebUiFragment {
-            fragment: Some(web_ui_fragment::Fragment::Route(WebUiFragmentRoute {
-                path: "/old-path".to_string(),
-                keep_alive: false,
-                ..Default::default()
-            })),
-        };
+        let route_frag = WebUiFragment::route_from(WebUiFragmentRoute {
+            path: "/old-path".to_string(),
+            keep_alive: false,
+            ..Default::default()
+        });
         fragments.insert(
             "main".to_string(),
             FragmentList {
@@ -3284,13 +3299,34 @@ mod tests {
     }
 
     #[test]
-    fn test_fragment_size_stays_compact_with_boxed_virtual_config() {
-        // Optional rare sub-configs (such as `WebUiFragmentFor.virtual_config`) must stay boxed so
-        // they do not inflate every fragment in every decoded protocol.
+    fn test_fragment_size_stays_compact_with_boxed_variants() {
+        // Large/infrequent Fragment variants (`Route`, `Attribute`, `ForLoop`, `IfCond`,
+        // `Boundary`) and `Predicate` must stay boxed so every fragment slot in every
+        // decoded protocol stays compact (<= 40 B on 64-bit, <= 20 B on 32-bit/wasm32).
+        const MAX_FRAGMENT_BYTES: usize = if std::mem::size_of::<usize>() == 4 {
+            20
+        } else {
+            40
+        };
+        const MAX_CONDITION_BYTES: usize = if std::mem::size_of::<usize>() == 4 {
+            16
+        } else {
+            32
+        };
         assert!(
-            std::mem::size_of::<WebUIFragment>() <= 224,
-            "WebUIFragment grew to {} bytes (expected <= 224)",
+            std::mem::size_of::<web_ui_fragment::Fragment>() <= MAX_FRAGMENT_BYTES,
+            "Fragment grew to {} bytes (expected <= {MAX_FRAGMENT_BYTES})",
+            std::mem::size_of::<web_ui_fragment::Fragment>()
+        );
+        assert!(
+            std::mem::size_of::<WebUIFragment>() <= MAX_FRAGMENT_BYTES,
+            "WebUIFragment grew to {} bytes (expected <= {MAX_FRAGMENT_BYTES})",
             std::mem::size_of::<WebUIFragment>()
+        );
+        assert!(
+            std::mem::size_of::<ConditionExpr>() <= MAX_CONDITION_BYTES,
+            "ConditionExpr grew to {} bytes (expected <= {MAX_CONDITION_BYTES})",
+            std::mem::size_of::<ConditionExpr>()
         );
     }
 
@@ -3501,6 +3537,108 @@ mod tests {
         let bytes = protocol.to_protobuf().expect("encode deep conditions");
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode deep conditions cleanly");
         assert_eq!(protocol, decoded);
+    }
+
+    #[test]
+    fn test_boxed_fragment_variants_wire_roundtrip_and_merge() {
+        let mut fragments = HashMap::new();
+        let pred = ConditionExpr::predicate("count", ComparisonOperator::GreaterThanOrEqual, "2");
+        let compound = ConditionExpr::compound(
+            pred.clone(),
+            LogicalOperator::And,
+            ConditionExpr::negated(ConditionExpr::identifier("hidden")),
+        );
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::route_from(WebUiFragmentRoute {
+                        path: "/org/:id".to_string(),
+                        fragment_id: "org-shell".to_string(),
+                        exact: false,
+                        children: vec![WebUiFragmentRoute {
+                            path: "items".to_string(),
+                            fragment_id: "item-page".to_string(),
+                            exact: true,
+                            ..Default::default()
+                        }],
+                        allowed_query: "tab".to_string(),
+                        keep_alive: true,
+                        cache_tags: vec!["org:{id}".to_string()],
+                        invalidates: vec!["org-list".to_string()],
+                        pending_component: "org-shell".to_string(),
+                        error_component: "org-shell".to_string(),
+                        content_fragment_id: "item-page".to_string(),
+                        streaming_style_source: true,
+                    }),
+                    WebUIFragment::attribute_boolean("disabled", compound.clone()),
+                    WebUIFragment::for_loop_with_virtual(
+                        "row",
+                        "rows",
+                        "row-body",
+                        Some(VirtualRepeatConfig {
+                            row_size: 42.0,
+                            sticky_condition: Some(pred.clone()),
+                            ..Default::default()
+                        }),
+                    ),
+                    WebUIFragment::lazy_if(compound, "lazy-body"),
+                    WebUIFragment::boundary(1, "index.html", "hero", Some("heroKey".to_string())),
+                    WebUIFragment::raw("hello"),
+                    WebUIFragment::boundary_end(1),
+                ],
+                contains_boundary: true,
+            },
+        );
+        for id in ["org-shell", "item-page", "row-body", "lazy-body"] {
+            fragments.insert(
+                id.to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw(id)],
+                    contains_boundary: false,
+                },
+            );
+        }
+
+        let protocol = WebUIProtocol::new(fragments);
+        let bytes = protocol.to_protobuf().expect("encode boxed variants");
+        let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode boxed variants");
+        assert_eq!(protocol, decoded);
+        // Exact pre-reservation eliminates power-of-two capacity waste on FragmentList.
+        let decoded_entry = &decoded.fragments["index.html"].fragments;
+        assert_eq!(decoded_entry.capacity(), decoded_entry.len());
+
+        // Wire-level oneof merging across boxed variants: two occurrences of
+        // tag 6 (Attribute) must merge fields into the same boxed struct.
+        let merged_attr: &[u8] = &[
+            0x32, 0x04, 0x0a, 0x02, b'i', b'd', // field 6 (Attribute): { name = "id" }
+            0x32, 0x05, 0x12, 0x03, b'v', b'a',
+            b'l', // field 6 (Attribute): { value = "val" }
+        ];
+        let frag = WebUiFragment::decode_from_slice(merged_attr).expect("merge boxed attribute");
+        match frag.fragment {
+            Some(web_ui_fragment::Fragment::Attribute(attr)) => {
+                assert_eq!(attr.name, "id");
+                assert_eq!(attr.value, "val");
+            }
+            other => panic!("expected merged Attribute, got {other:?}"),
+        }
+
+        // Wire-level oneof merging for boxed Predicate (tag 1 inside ConditionExpr).
+        let merged_pred: &[u8] = &[
+            0x0a, 0x03, 0x0a, 0x01, b'a', // field 1 (Predicate): { left = "a" }
+            0x0a, 0x05, 0x10, 0x03, 0x1a, 0x01,
+            b'1', // field 1 (Predicate): { op = Equal, right = "1" }
+        ];
+        let expr = ConditionExpr::decode_from_slice(merged_pred).expect("merge boxed predicate");
+        match expr.expr {
+            Some(condition_expr::Expr::Predicate(p)) => {
+                assert_eq!(p.left, "a");
+                assert_eq!(p.operator, ComparisonOperator::Equal as i32);
+                assert_eq!(p.right, "1");
+            }
+            other => panic!("expected merged Predicate, got {other:?}"),
+        }
     }
 
     #[test]

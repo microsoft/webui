@@ -49,7 +49,7 @@ export interface AotListener extends EventListenerObject {
   readonly e: string;
   readonly c: boolean;
   readonly m: (...args: unknown[]) => unknown;
-  readonly d: 0 | 1 | ((h: AotHost, m: (...args: unknown[]) => unknown, ev: Event, s?: AotScope) => void);
+  readonly d: 0 | 1 | string | boolean | number | null | readonly unknown[] | ((h: AotHost, m: (...args: unknown[]) => unknown, ev: Event, s?: AotScope) => void);
   readonly s: AotScope | undefined;
 }
 
@@ -62,6 +62,28 @@ export type AotPatchFn = (
   requireKnown: boolean,
   full?: boolean,
 ) => void;
+
+/** Compact data-driven descriptor for shared `_bm`/`_by` mount & hydrate functions. */
+export type AotBlockDef = readonly [
+  /** bit 0: hasCE, bit 1: isRoot, bit 2: needsEls */
+  flags: number,
+  /** total target slots (`txLen + attrEls.length`) */
+  tc: number,
+  /** SSR layout array (`0` if `!has_inner_bindings`) */
+  layout?: readonly number[] | 0,
+  /** mount placeholder slots in `_ms` format (`0` if none) */
+  mountSlots?: readonly number[] | 0,
+  /** element indices for `v.t[txLen + j] = el` (`0` = root, `>0` = `_e[k]`; `0` if none) */
+  attrEls?: readonly number[] | 0,
+  /** SSR text hydrate tuples `[parentIdx, staticSuccessor, markerBoundary, ...]` (`0` if none) */
+  txHydrate?: readonly number[] | 0,
+  /** conditional entries `[spec, parentIdx, beforeIdx, ...]` or lazy getter for rare cycle (`0` if none) */
+  conds?: readonly (AotBlockSpec | string | number)[] | (() => readonly (AotBlockSpec | string | number)[]) | 0,
+  /** event table for `_evs` OR shared `_w` wire function (`0` if none) */
+  wire?: readonly unknown[] | ((h: AotHost, v: AotView, s: AotScope | undefined, rt: Node, e: readonly (Node | undefined)[] | null) => void) | 0,
+  /** non-virtual repeat entries `[kind, spec, itemVar, keyFn, parentIdx, beforeIdx, colPath, colRead, ...]` (`0` if none) */
+  reps?: readonly unknown[] | (() => readonly unknown[]) | 0,
+];
 
 /** Compiled general section descriptor (component root, `<if>`, or non-leaf `<for>`). */
 export interface AotBlockSpec {
@@ -87,6 +109,8 @@ export interface AotBlockSpec {
   readonly fs?: 3;
   /** Direct `<if lazy>` region IDs owned by this block (for trigger arming). */
   readonly lz?: readonly string[];
+  /** Compact payload consumed by shared zero-closure `_bm`/`_by`/`_stM` functions. */
+  readonly d?: AotBlockDef | number;
 }
 
 /** Compiler-emitted metadata for one `<if lazy>` region. */
@@ -97,8 +121,8 @@ export interface AotLazyRegionMeta {
   readonly o: string;
   /** Condition root path names (`$prefetch(path)`). */
   readonly p?: readonly string[];
-  /** Exclusive Link stylesheet hrefs to preload in parallel with the chunk. */
-  readonly s?: readonly string[];
+  /** Exclusive Link stylesheet hrefs (or numeric indices into `_rll` `hrefs` table) to preload. */
+  readonly s?: readonly (string | number)[];
 }
 
 /** Root section descriptor (`m` may be `0` when the compiler elided an SSR-only root). */
@@ -147,6 +171,8 @@ export interface AotLeafRepeat {
   vsk?: (host: AotHost, scope: AotScope) => boolean;
   /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
   vh?: unknown;
+  /** Tail DOM boundary node (`endM` during SSR hydration, then `s.es`) skipped by `_rn`/`lastViewNode`. */
+  ve?: Node | null;
 }
 
 /** General `<for>` repeat state (supports nested `<if>`, `<for>`, custom elements, events, refs). */
@@ -178,6 +204,8 @@ export interface AotGeneralRepeat {
   vst?: AotView;
   /** Opaque runtime virtualizer host state owned by `aot-virtual.js`. */
   vh?: unknown;
+  /** Tail DOM boundary node (`endM` during SSR hydration, then `s.es`) skipped by `_rn`/`lastViewNode`. */
+  ve?: Node | null;
 }
 
 export type AotRepeat = AotLeafRepeat | AotGeneralRepeat;
@@ -225,6 +253,8 @@ export interface AotComponentSpec {
   readonly dk?: readonly string[];
   /** Optional parallel slot-equivalence group IDs for `dk` (emitted only when two roots share identical slots). */
   readonly dg?: readonly number[];
+  /** Present (`1`) when root `r.p` accepts a 31-bit dirty-key bitmask (key `dk[i]` -> `1 << i`). */
+  readonly bm?: 1;
   /** Static HTML boxes owned by this component, frozen and registered at `registerAotTemplates` time. */
   readonly bs?: readonly AotHtmlBox[];
 }

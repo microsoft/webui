@@ -455,9 +455,6 @@ pub(crate) fn build_route_reachability_bits(protocol: &Protocol) -> Box<[u8]> {
         let Ok(slot) = u32::try_from(slot_idx) else {
             break;
         };
-        if protocol.render_fragments().has_routes(slot_idx) && set_bit(&mut bits, slot) {
-            work.push(slot);
-        }
         let Some(id) = protocol.fragment_id(slot) else {
             continue;
         };
@@ -465,6 +462,11 @@ pub(crate) fn build_route_reachability_bits(protocol: &Protocol) -> Box<[u8]> {
             continue;
         };
         for fragment in &list.fragments {
+            if matches!(fragment.fragment.as_ref(), Some(Fragment::Route(_)))
+                && set_bit(&mut bits, slot)
+            {
+                work.push(slot);
+            }
             if let Some(child_id) = static_child_fragment_id(fragment) {
                 if let Some(child_slot) = protocol.fragment_slot(child_id) {
                     if let Ok(child_idx) = usize::try_from(child_slot) {

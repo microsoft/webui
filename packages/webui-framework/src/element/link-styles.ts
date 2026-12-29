@@ -60,8 +60,6 @@ interface TemplateLinkStyleState {
   readonly d: readonly TemplateStylesheetDescriptor[];
   /** Active preload `<link>` elements. */
   p?: HTMLLinkElement[];
-  /** Earliest preload start timestamp. */
-  t?: number;
   ready: Promise<void>;
   /** Settled preload failure entries. */
   res?: readonly (LinkStyleFailure | undefined)[];
@@ -234,9 +232,10 @@ export function preloadComponentAssetStyles(
   ) return undefined;
 
   const preloads = (speculativeStylesheetPreloads ??= new Map());
+  const headPreloads = document.head.querySelectorAll?.<HTMLLinkElement>('link[rel="preload"][as="style"]');
   let pending: Promise<LinkStyleFailure | undefined>[] | undefined;
   for (let i = 0; i < hrefs.length; i++) {
-    if (hrefs[i].length === 0) continue;
+    if (!hrefs[i]) continue;
     const href = resolveAsset(hrefs[i]);
     const existing = preloads.get(href);
     if (existing) {
@@ -246,8 +245,13 @@ export function preloadComponentAssetStyles(
     // SSR emits equivalent document preloads before the client registry is
     // initialized. Reusing them avoids a second request when the router
     // announces the initial component catalog.
-    const headPreloads = document.head.querySelectorAll?.<HTMLLinkElement>('link[rel="preload"][as="style"]');
-    if (headPreloads && [...headPreloads].some(c => resolveHref(c.href) === href)) continue;
+    let found = false;
+    if (headPreloads) {
+      for (let j = 0; j < headPreloads.length; j++) {
+        if (resolveHref(headPreloads[j].href) === href) { found = true; break; }
+      }
+    }
+    if (found) continue;
 
     const link = createStylesheetPreload(href, undefined, priority);
     const preload: SpeculativeStylesheetPreload = {
@@ -349,7 +353,7 @@ export function installComponentLinkStyles(
   for (let i = 0; i < records.length; i++) {
     if (records[i].m) continue;
     records[i].m = true;
-    records[i].t = timingStartedAt;
+    records[i].t = Math.min(records[i].t, timingStartedAt);
     share = false;
   }
   if ((flags & COMPONENT_LINKS_NO_SHARE) !== 0) share = false;
@@ -481,16 +485,11 @@ export function installAotTemplateLinkStyles(
   let targets = view.t;
   const ls = view.ls;
   if (ls) {
-    if (Array.isArray(ls)) {
-      let extra: Node[] | undefined;
-      for (let i = 0; i < ls.length; i++) {
-        const l: AotListener | undefined = ls[i];
-        if (l && l.t !== host) (extra ??= []).push(l.t as Node);
-      }
-      if (extra) targets = [...targets, ...extra];
-    } else if (ls.t !== host) {
-      targets = [...targets, ls.t as Node];
+    let extra: Node[] | undefined;
+    for (const l of Array.isArray(ls) ? ls : [ls]) {
+      if (l && l.t !== host) (extra ??= []).push(l.t as Node);
     }
+    if (extra) targets = [...targets, ...extra];
   }
   const state = host as unknown as { $r?: AotView | null; $h?: boolean };
   return installTemplateLinkStyles(host, meta, host.shadowRoot, staging, targets, [
@@ -553,9 +552,6 @@ export function installTemplateLinkStyles(
   const settled = new Uint8Array(links.length);
   const listeners = new Array<EventListener>(links.length);
   const mountStartedAt = performanceNow();
-  const timingStartedAt = state.t === undefined
-    ? mountStartedAt
-    : Math.min(state.t, mountStartedAt);
   let remaining = 0;
   for (let i = 0; i < links.length; i++) {
     if (requiresNativeLoad(links[i])) remaining += 1;
@@ -635,7 +631,7 @@ export function installTemplateLinkStyles(
     removeStylesheetPreloads(state);
     clearActiveMount();
     if (!cancelled && !nativeOnly && !hasAuthoredStyle && state.d.length === links.length) {
-      const sheets = state.sh ?? constructNativeStylesheets(links, state.d, timingStartedAt);
+      const sheets = state.sh ?? constructNativeStylesheets(links, state.d, mountStartedAt);
       if (sheets && adoptPreparedSheets(root, (state.sh = sheets))) {
         deactivatePromotedLinks(links);
       } else {
@@ -854,7 +850,8 @@ function trackStylesheetPreload(
   startedAt: number,
 ): void {
   (state.p ??= []).push(preload);
-  state.t = state.t === undefined ? startedAt : Math.min(state.t, startedAt);
+  const record = componentLinkRecordFor(document, preload.href);
+  if (startedAt < record.t) record.t = startedAt;
 }
 
 function releaseStylesheetPreload(preload: HTMLLinkElement): void {
@@ -934,11 +931,14 @@ function constructNativeStylesheets(
   descriptors: readonly TemplateStylesheetDescriptor[],
   mountStartedAt: number,
 ): CSSStyleSheet[] | undefined {
+  const owner = links[0]?.ownerDocument ?? document;
   const sheets = new Array<CSSStyleSheet>(links.length);
   for (let i = 0; i < links.length; i++) {
     const link = links[i];
     if (unsupportedLinkReason(descriptors[i])) return undefined;
-    if (!hasUnredirectedNativeTiming(link, mountStartedAt)) return undefined;
+    const record = componentLinkRecordFor(owner, link.href);
+    if (mountStartedAt < record.t) record.t = mountStartedAt;
+    if (!hasUnredirectedNativeTiming(link, record.t)) return undefined;
     const sheet = constructReadableSheet(link, descriptors[i].med);
     if (!sheet) return undefined;
     sheets[i] = sheet;
@@ -946,20 +946,19 @@ function constructNativeStylesheets(
   return sheets;
 }
 
+function componentLinkRecordFor(owner: Document, href: string): ComponentLinkRecord {
+  let records = componentLinkRecords.get(owner);
+  if (!records) componentLinkRecords.set(owner, records = new Map());
+  let record = records.get(href);
+  if (!record) records.set(href, record = { a: false, t: Infinity, u: false, m: false });
+  return record;
+}
+
 function componentLinkRecordsFor(
   owner: Document,
   links: readonly HTMLLinkElement[],
 ): ComponentLinkRecord[] {
-  let records = componentLinkRecords.get(owner);
-  if (!records) componentLinkRecords.set(owner, records = new Map());
-  const result = new Array<ComponentLinkRecord>(links.length);
-  for (let i = 0; i < links.length; i++) {
-    const href = links[i].href;
-    let record = records.get(href);
-    if (!record) records.set(href, record = { a: false, t: Infinity, u: false, m: false });
-    result[i] = record;
-  }
-  return result;
+  return links.map(link => componentLinkRecordFor(owner, link.href));
 }
 
 /** Record which loaded links prove their Document's response is promotable. */

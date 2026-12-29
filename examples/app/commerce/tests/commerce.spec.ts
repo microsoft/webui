@@ -37,6 +37,7 @@ async function expectSoftNavigation(
   page: Page,
   action: () => Promise<unknown>,
 ): Promise<void> {
+  await waitForHydration(page);
   await page.evaluate(() => {
     (window as Window & { webuiSoftNavigationSentinel?: boolean })
       .webuiSoftNavigationSentinel = true;

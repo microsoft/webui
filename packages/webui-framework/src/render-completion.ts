@@ -149,9 +149,6 @@ export function unblockRenderWork(element: Element): void {
   }
 }
 
-/** Whether any high-priority activation or boundary render task is currently in flight. */
-export const hasPendingRenderTasks = (): boolean => !!pendingTasks?.size;
-
 export function queueRenderTask(task: RenderTask): void {
   addByKey(pendingTasks ??= new Map(), task.element, task);
   if (observingRender) renderState?.e(task.element, task, true);
@@ -339,7 +336,6 @@ function createRenderObserver() {
   let expectedRemovals: WeakMap<Work, Set<Completion>> | undefined;
   let removing: Set<Node> | undefined;
   let spareJ: Set<Work> | undefined;
-  const resolved = Promise.resolve();
   // A lone root needs no membership indexes until another observer or
   // descendant joins it. Keep the same opening microtask across promotion.
   let solo: Completion | undefined;
@@ -669,7 +665,7 @@ function createRenderObserver() {
     if (observingRender && active) {
       const s = removing = new Set<Node>();
       if (end === undefined) s.add(node);
-      else for (let n = node.nextSibling; n && n !== end; n = n.nextSibling) s.add(n);
+      else for (let n = end === node ? node.firstChild : node.nextSibling; n && n !== end; n = n.nextSibling) s.add(n);
     }
     return previous;
   }
@@ -757,12 +753,8 @@ function createRenderObserver() {
     try {
       // Only a positive containment shortcut; live ancestry remains authoritative.
       completion.q = element.shadowRoot ?? element;
-      if (solo === completion) {
-        void resolved.then(() => close(completion));
-      } else {
-        discoverPending(completion);
-        queueMicrotask(() => close(completion));
-      }
+      if (solo !== completion) discoverPending(completion);
+      queueMicrotask(() => close(completion));
     } catch (error) {
       if (solo === completion) promoteSolo();
       snapshot = undefined;

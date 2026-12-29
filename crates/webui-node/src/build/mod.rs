@@ -273,16 +273,33 @@ pub(super) fn js_build_result(
         (None, None)
     };
 
-    let (js_client_entry, js_client_routes_entry, js_client_files) =
+    let (js_client_entry, js_client_routes_entry, js_client_route_modules, js_client_files) =
         if let Some(output) = result.js_client_output {
+            let route_modules = (!output.route_modules.is_empty()).then(|| {
+                output
+                    .route_modules
+                    .into_iter()
+                    .map(|(k, mut mods)| {
+                        let mut entry = Vec::with_capacity(1 + mods.len());
+                        entry.push(k);
+                        entry.append(&mut mods);
+                        entry
+                    })
+                    .collect()
+            });
             let files: Vec<String> = output
                 .files
                 .into_iter()
                 .flat_map(|f| [f.path, f.content])
                 .collect();
-            (Some(output.entry), output.routes_entry, Some(files))
+            (
+                Some(output.entry),
+                output.routes_entry,
+                route_modules,
+                Some(files),
+            )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
     // Flatten css_files into alternating [filename, content, ...] for JS interop
@@ -364,6 +381,7 @@ pub(super) fn js_build_result(
         js_ssr_declaration,
         js_client_entry,
         js_client_routes_entry,
+        js_client_route_modules,
         js_client_files,
         warnings,
         protocol_shards,
