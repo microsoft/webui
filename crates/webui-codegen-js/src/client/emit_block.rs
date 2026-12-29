@@ -3968,8 +3968,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             CondPatchMode::Unified(desc_keys) if is_bm && desc_keys.len() >= 2 => Some(desc_keys),
             _ => None,
         };
+        let lazy_multi_bm = multi_bm_desc.filter(|_| is_lazy_cond);
         self.ctx.imports.need("_cond");
-        if multi_bm_desc.is_some() {
+        if let Some(dks) = lazy_multi_bm {
+            let desc_mask = self.keys_mask(dks);
+            let _ = write!(
+                out,
+                "{{const _wa=v.cd[{rt_ci}]?.up,_wh=_wa||_f?0:_m&{desc_mask};"
+            );
+        } else if multi_bm_desc.is_some() {
             let _ = write!(out, "{{const _wa=v.cd[{rt_ci}]?.up;");
         }
         self.emit_known_if_prefix(out, &c.cond.paths)?;
@@ -3982,36 +3989,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             CondPatchMode::Toggle => out.push_str(",rk,fl?1:0,void 0,fl);"),
             CondPatchMode::Cascade => out.push_str(",rk,1,void 0,true);"),
             CondPatchMode::Unified(desc_keys) => {
-                if let Some(dks) = multi_bm_desc.filter(|_| is_lazy_cond) {
-                    let desc_mask = self.keys_mask(dks);
-                    let _ = write!(out, ",rk,(_f||fl||(!_wa&&(_m&{desc_mask})))?1:0,");
-                } else {
-                    out.push_str(",rk,_f||fl?1:0,");
-                }
-                if desc_keys.is_empty() || multi_bm_desc.is_some() {
-                    out.push_str("void 0");
-                } else if is_bm {
-                    let dk = &desc_keys[0];
-                    if self.block.deps.len() == 1 {
-                        out.push_str("!_f?");
-                    } else {
-                        let bit = self.key_bit(dk).unwrap_or(0);
-                        let _ = write!(out, "(_m&{bit})?");
-                    }
-                    push_js_string(out, dk);
-                    out.push_str(":void 0");
-                } else {
-                    out.push('(');
-                    for (i, dk) in desc_keys.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str("||");
-                        }
-                        out.push_str("k===");
-                        push_js_string(out, dk);
-                    }
-                    out.push_str(")?k:void 0");
-                }
-                out.push_str(",_f||fl);");
+                self.emit_cond_unified_tail(out, desc_keys, is_lazy_cond);
             }
         }
         if let Some(desc_keys) = multi_bm_desc {
@@ -4026,6 +4004,50 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             out.push_str("}}");
         }
         Ok(())
+    }
+
+    fn emit_cond_unified_tail(&self, out: &mut String, desc_keys: &[String], is_lazy_cond: bool) {
+        let is_bm = self.is_bitmask();
+        let multi_bm = is_bm && desc_keys.len() >= 2;
+        let lazy_multi_bm = multi_bm && is_lazy_cond;
+        if lazy_multi_bm {
+            out.push_str(",rk,(_f||fl||(_wh&(_wh-1)))?1:0,");
+        } else {
+            out.push_str(",rk,_f||fl?1:0,");
+        }
+        if lazy_multi_bm {
+            out.push('(');
+            for dk in desc_keys {
+                let bit = self.key_bit(dk).unwrap_or(0);
+                let _ = write!(out, "_wh==={bit}?");
+                push_js_string(out, dk);
+                out.push(':');
+            }
+            out.push_str("void 0)");
+        } else if desc_keys.is_empty() || multi_bm {
+            out.push_str("void 0");
+        } else if is_bm {
+            let dk = &desc_keys[0];
+            if self.block.deps.len() == 1 {
+                out.push_str("!_f?");
+            } else {
+                let bit = self.key_bit(dk).unwrap_or(0);
+                let _ = write!(out, "(_m&{bit})?");
+            }
+            push_js_string(out, dk);
+            out.push_str(":void 0");
+        } else {
+            out.push('(');
+            for (i, dk) in desc_keys.iter().enumerate() {
+                if i > 0 {
+                    out.push_str("||");
+                }
+                out.push_str("k===");
+                push_js_string(out, dk);
+            }
+            out.push_str(")?k:void 0");
+        }
+        out.push_str(",_f||fl);");
     }
 
     fn emit_patch_repeat_stmt(

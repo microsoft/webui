@@ -2444,12 +2444,14 @@ fn bitmask_multi_descent_lazy_cond_cascades_pending_slot_and_keeps_per_key_dc_wh
         .expect("lazy-pair");
     assert!(
         comp.contains(",bm:1,")
-            && comp.contains("{const _wa=v.cd[0]?.up;")
-            && comp.contains("(_f||fl||(!_wa&&(_m&3)))?1:0")
+            && comp.contains("{const _wa=v.cd[0]?.up,_wh=_wa||_f?0:_m&3;")
+            && comp.contains("(_f||fl||(_wh&(_wh-1)))?1:0,(_wh===")
+            && comp.contains("?\"a\":")
+            && comp.contains("?\"b\":")
             && comp.contains("if(_wa&&!_f){")
             && comp.contains("_dc(h,v,0,\"a\",rk,fl);")
             && comp.contains("_dc(h,v,0,\"b\",rk,fl);"),
-        "expected pending lazy slot cascade on !_wa && (_m & 3) plus per-key _dc when mounted:\n{comp}"
+        "expected single-key descendKey + multi-bit cascade on pending lazy slot plus per-key _dc when mounted:\n{comp}"
     );
 }
 
