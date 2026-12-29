@@ -2,11 +2,23 @@
 // Licensed under the MIT license.
 
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { _r1 } from '@microsoft/webui-framework/aot-runtime.js';
 import { lightLinkStyles } from '@microsoft/webui-framework/styles/light-link.js';
-import { registerAotClient } from '../.webui/aot/entry.client.mjs';
+import {
+  componentStyles,
+  register,
+  tag,
+  template,
+} from '../.webui/aot/components/metric-card.client.mjs';
 import './metric-card/metric-card.js';
 
-startRuntime({ client: registerAotClient, styles: lightLinkStyles });
+// `/bench` dynamically compiles synthetic N-slot protocols at request time while
+// reusing this prebuilt client bundle, so skip `index.html`'s buildId check there.
+const registerClient = location.pathname === '/bench'
+  ? () => _r1(tag, template, componentStyles)
+  : register;
+
+startRuntime({ client: registerClient, styles: lightLinkStyles });
 
 // Populate the browser-capability pill and live commit timeline from
 // performance marks recorded unconditionally by the streaming coordinator.
