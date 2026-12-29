@@ -11,15 +11,24 @@ use crate::client::parse_meta::{BlockMeta, BlueprintMeta};
 use crate::js_str::{push_js_string, push_prop_access};
 use crate::CodegenError;
 
+/// Inputs describing one leaf `<for>` row block to emit.
+pub(crate) struct LeafRowSpec<'a> {
+    pub(crate) block: &'a BlockMeta,
+    pub(crate) bp: &'a BlueprintMeta,
+    pub(crate) cold_key_prop: Option<&'a str>,
+}
+
 /// Emit an ultra-fast monomorphic single-object leaf `<for>` row spec `_lf{ci}_{bi}`.
 pub(crate) fn emit_leaf_row_block(
     out: &mut String,
     ids: (usize, usize),
-    block: &BlockMeta,
-    bp: &BlueprintMeta,
+    spec: &LeafRowSpec<'_>,
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
     let (ci, bi) = ids;
+    let block = spec.block;
+    let bp = spec.bp;
+    let cold_key_prop = spec.cold_key_prop;
     imports.need("_el");
     imports.need("_U");
 
@@ -58,7 +67,6 @@ pub(crate) fn emit_leaf_row_block(
     }
     if prop_needs_str.iter().any(|&b| b) {
         imports.need("_s");
-        imports.need("_pr");
     }
     if prop_needs_bool.iter().any(|&(a, b)| a || b) {
         imports.need("_t");
@@ -70,22 +78,56 @@ pub(crate) fn emit_leaf_row_block(
         imports.need("_lb");
     }
 
-    let mut attr_slot_field: HashMap<usize, String> = HashMap::new();
+    // Inner element slots (`slot > 0`) bound exclusively to a repeat's identity key
+    // property (`cold_key_prop`) almost never mutate in `_lp`: unpinning them avoids
+    // retaining thousands of extra V8 DOM wrappers on live row objects while walking
+    // from `r.n` lazily on the cold update path.
+    let cold_pi = cold_key_prop.and_then(|kp| prop_idx_map.get(kp).copied());
+    let slot_count = bp.ops.len() + 1;
+    let mut slot_hot = vec![false; slot_count];
+    slot_hot[0] = true;
     for (ti, &slot) in bp.tx_s.iter().enumerate() {
-        if slot != 0 && slot_plan.sole_text[ti] {
-            attr_slot_field
-                .entry(slot)
-                .or_insert_with(|| format!("t{ti}"));
+        if slot < slot_count && (!slot_plan.sole_text[ti] || Some(tx_props[ti]) != cold_pi) {
+            slot_hot[slot] = true;
+        }
+    }
+    for (j, &slot) in bp.a_s.iter().enumerate() {
+        if slot < slot_count && Some(attr_props[j]) != cold_pi {
+            slot_hot[slot] = true;
+        }
+    }
+    let lazy_slot_expr =
+        |slot: usize| -> String { build_lazy_slot_walk(slot, &bp.ops, &slot_plan.walk_direct) };
+
+    let mut attr_slot_expr: HashMap<usize, String> = HashMap::new();
+    let mut tx_slot_expr: Vec<String> = Vec::with_capacity(bp.tx_s.len());
+    let mut pinned_tx: Vec<(usize, usize)> = Vec::new();
+    for (ti, &slot) in bp.tx_s.iter().enumerate() {
+        if slot_plan.sole_text[ti] && slot > 0 && !slot_hot[slot] {
+            let expr = lazy_slot_expr(slot);
+            attr_slot_expr.entry(slot).or_insert_with(|| expr.clone());
+            tx_slot_expr.push(expr);
+        } else {
+            let field = format!("r.t{ti}");
+            if slot != 0 && slot_plan.sole_text[ti] {
+                attr_slot_expr.entry(slot).or_insert_with(|| field.clone());
+            }
+            tx_slot_expr.push(field);
+            pinned_tx.push((ti, slot));
         }
     }
     let mut extra_el_slots: Vec<(usize, String)> = Vec::new();
     for &slot in &bp.a_s {
         if slot == 0 {
-            attr_slot_field.insert(0, "n".to_owned());
-        } else if let Entry::Vacant(entry) = attr_slot_field.entry(slot) {
-            let field = format!("e{}", extra_el_slots.len());
-            entry.insert(field.clone());
-            extra_el_slots.push((slot, field));
+            attr_slot_expr.insert(0, "r.n".to_owned());
+        } else if let Entry::Vacant(entry) = attr_slot_expr.entry(slot) {
+            if !slot_hot[slot] {
+                entry.insert(lazy_slot_expr(slot));
+            } else {
+                let field = format!("e{}", extra_el_slots.len());
+                entry.insert(format!("r.{field}"));
+                extra_el_slots.push((slot, field));
+            }
         }
     }
 
@@ -138,7 +180,10 @@ pub(crate) fn emit_leaf_row_block(
     }
     for (pi, &needs_str) in prop_needs_str.iter().enumerate() {
         if needs_str {
-            let _ = writeln!(out, "  const _s{pi}=_s(_v{pi});");
+            let _ = writeln!(
+                out,
+                "  const _s{pi}=typeof _v{pi}===\"string\"?_v{pi}:_s(_v{pi});"
+            );
         }
     }
     for (i, &pi) in tx_props.iter().enumerate() {
@@ -188,7 +233,7 @@ pub(crate) fn emit_leaf_row_block(
     }
 
     out.push_str("  return {n:_n0,v");
-    for (i, &slot) in bp.tx_s.iter().enumerate() {
+    for &(i, slot) in &pinned_tx {
         if slot_plan.sole_text[i] {
             let _ = write!(out, ",t{i}:_n{slot}");
         } else {
@@ -200,7 +245,7 @@ pub(crate) fn emit_leaf_row_block(
     }
     for (pi, &needs_str) in prop_needs_str.iter().enumerate() {
         if needs_str {
-            let _ = write!(out, ",ps{pi}:_pr(_v{pi})");
+            let _ = write!(out, ",ps{pi}:typeof _v{pi}===\"object\"&&_v{pi}?_U:_v{pi}");
         }
     }
     for (pi, &(norm, inv)) in prop_needs_bool.iter().enumerate() {
@@ -240,43 +285,45 @@ pub(crate) fn emit_leaf_row_block(
         if tx_for_prop.len() == 1 && attr_for_prop.is_empty() {
             uses_lt = true;
             let ti = tx_for_prop[0];
+            let target = &tx_slot_expr[ti];
             if slot_plan.sole_text[ti] {
                 uses_fc_tmp = true;
                 let _ = writeln!(
                     patch_body,
-                    "  if(_v{pi}!==r.ps{pi})r.ps{pi}=typeof _v{pi}===\"string\"&&typeof r.ps{pi}===\"string\"&&(_f=r.t{ti}.firstChild)?(_f.data=_v{pi}):_lt(r.t{ti},_v{pi},r.ps{pi});",
+                    "  if(_v{pi}!==r.ps{pi})r.ps{pi}=typeof _v{pi}===\"string\"&&typeof r.ps{pi}===\"string\"&&(_f={target}.firstChild)?(_f.data=_v{pi}):_lt({target},_v{pi},r.ps{pi});",
                 );
             } else {
                 let _ = writeln!(
                     patch_body,
-                    "  if(_v{pi}!==r.ps{pi})r.ps{pi}=typeof _v{pi}===\"string\"&&typeof r.ps{pi}===\"string\"?(r.t{ti}.data=_v{pi}):_lt(r.t{ti},_v{pi},r.ps{pi});",
+                    "  if(_v{pi}!==r.ps{pi})r.ps{pi}=typeof _v{pi}===\"string\"&&typeof r.ps{pi}===\"string\"?({target}.data=_v{pi}):_lt({target},_v{pi},r.ps{pi});",
                 );
             }
             continue;
         }
         let _ = writeln!(
             patch_body,
-            "  if(_v{pi}!==r.ps{pi}){{\n    const _q{pi}=_pr(_v{pi});\n    if(_q{pi}===_U||!Object.is(r.ps{pi},_q{pi})){{",
+            "  if(_v{pi}!==r.ps{pi}){{\n    const _q{pi}=typeof _v{pi}===\"object\"&&_v{pi}?_U:_v{pi};\n    if(_q{pi}===_U||!Object.is(r.ps{pi},_q{pi})){{",
         );
         let _ = writeln!(
             patch_body,
             "      const _s{pi}=typeof _v{pi}===\"string\"?_v{pi}:_s(_v{pi});"
         );
         for ti in tx_for_prop {
+            let target = &tx_slot_expr[ti];
             if slot_plan.sole_text[ti] {
                 uses_lt = true;
-                let _ = writeln!(patch_body, "      _lt(r.t{ti},_v{pi},r.ps{pi});");
+                let _ = writeln!(patch_body, "      _lt({target},_v{pi},r.ps{pi});");
             } else {
                 let _ = writeln!(
                     patch_body,
-                    "      if(typeof r.ps{pi}===\"string\"&&typeof _v{pi}===\"string\")r.t{ti}.data=_s{pi};else if(r.t{ti}.data!==_s{pi})r.t{ti}.data=_s{pi};"
+                    "      if(typeof r.ps{pi}===\"string\"&&typeof _v{pi}===\"string\"){target}.data=_s{pi};else if({target}.data!==_s{pi}){target}.data=_s{pi};"
                 );
             }
         }
         for j in attr_for_prop {
             let attr_name = block.attrs.get(j).map_or("", |a| a.name.as_str());
-            let field = attr_slot_field.get(&bp.a_s[j]).map_or("n", String::as_str);
-            let _ = write!(patch_body, "      _la(r.{field},");
+            let target = attr_slot_expr.get(&bp.a_s[j]).map_or("r.n", String::as_str);
+            let _ = write!(patch_body, "      _la({target},");
             push_js_string(&mut patch_body, attr_name);
             let _ = writeln!(patch_body, ",_v{pi},_s{pi},r.ps{pi});");
         }
@@ -300,8 +347,8 @@ pub(crate) fn emit_leaf_row_block(
             for (j, &api) in attr_props.iter().enumerate() {
                 if api == pi && bp.am.get(j).copied().unwrap_or(0) == 1 {
                     let attr_name = block.attrs.get(j).map_or("", |a| a.name.as_str());
-                    let field = attr_slot_field.get(&bp.a_s[j]).map_or("n", String::as_str);
-                    let _ = write!(out, "    _lb(r.{field},");
+                    let target = attr_slot_expr.get(&bp.a_s[j]).map_or("r.n", String::as_str);
+                    let _ = write!(out, "    _lb({target},");
                     push_js_string(out, attr_name);
                     let _ = writeln!(out, ",_bn{pi},r.pn{pi});");
                 }
@@ -317,8 +364,8 @@ pub(crate) fn emit_leaf_row_block(
             for (j, &api) in attr_props.iter().enumerate() {
                 if api == pi && bp.am.get(j).copied().unwrap_or(0) == 2 {
                     let attr_name = block.attrs.get(j).map_or("", |a| a.name.as_str());
-                    let field = attr_slot_field.get(&bp.a_s[j]).map_or("n", String::as_str);
-                    let _ = write!(out, "    _lb(r.{field},");
+                    let target = attr_slot_expr.get(&bp.a_s[j]).map_or("r.n", String::as_str);
+                    let _ = write!(out, "    _lb({target},");
                     push_js_string(out, attr_name);
                     let _ = writeln!(out, ",_bi{pi},r.pi{pi});");
                 }
@@ -339,7 +386,7 @@ pub(crate) fn emit_leaf_row_block(
         let _ = write!(out, "{op}");
     }
     out.push_str("]);\n  if(!_w)return null;\n  return {n:_w[0],v:kn?v:_U");
-    for (i, &slot) in bp.tx_s.iter().enumerate() {
+    for &(i, slot) in &pinned_tx {
         if slot_plan.sole_text[i] {
             let _ = write!(out, ",t{i}:_w[{slot}]");
             continue;
@@ -374,6 +421,42 @@ pub(crate) fn emit_leaf_row_block(
         "const _lf{ci}_{bi}={{m:_lm{ci}_{bi},p:_lp{ci}_{bi},y:_ly{ci}_{bi}}};"
     );
     Ok(())
+}
+
+fn build_lazy_slot_walk(slot: usize, ops: &[isize], walk_direct: &[bool]) -> String {
+    let mut steps: Vec<&str> = Vec::new();
+    let mut cur = slot;
+    while cur > 0 {
+        let idx = cur - 1;
+        let Some(&op) = ops.get(idx) else {
+            break;
+        };
+        let direct = walk_direct.get(idx).copied().unwrap_or(false);
+        let next = if op < 0 {
+            steps.push(if direct {
+                ".nextSibling"
+            } else {
+                ".nextElementSibling"
+            });
+            usize::try_from(!op).unwrap_or(0)
+        } else {
+            steps.push(if direct {
+                ".firstChild"
+            } else {
+                ".firstElementChild"
+            });
+            usize::try_from(op).unwrap_or(0)
+        };
+        if next >= cur {
+            break;
+        }
+        cur = next;
+    }
+    let mut out = String::from("r.n");
+    for step in steps.into_iter().rev() {
+        out.push_str(step);
+    }
+    out
 }
 
 struct LeafSlotPlan {
@@ -680,7 +763,12 @@ mod tests {
         };
         let mut out = String::new();
         let mut imports = RuntimeImports::default();
-        assert!(emit_leaf_row_block(&mut out, (0, 0), &block, &bp, &mut imports).is_ok());
+        let spec = LeafRowSpec {
+            block: &block,
+            bp: &bp,
+            cold_key_prop: Some("id"),
+        };
+        assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
 
         assert!(
             out.contains("_el(_lh0_0))"),
@@ -704,9 +792,59 @@ mod tests {
             "expected direct element capture without _ft in _ly: {out}"
         );
         assert!(
+            !out.contains("_pr(") && out.contains("typeof _v0===\"string\"?_v0:_s(_v0)"),
+            "expected inline string and primitive cache fast paths without _pr: {out}"
+        );
+        assert!(
             !out.contains("typeof _v0===\"object\"&&_v0!==null")
                 && !out.contains("typeof _v1===\"object\"&&_v1!==null"),
             "redundant non-null object guard should be omitted: {out}"
+        );
+    }
+
+    #[test]
+    fn leaf_row_unpins_key_bound_inner_slots_and_pins_mutable_slots() {
+        let mut block = make_block("<tr><td></td><td><a></a></td><td><button>x</button></td></tr>");
+        block.texts.push(TextRunMeta {
+            slot: TemplateSlot {
+                parent: 3,
+                before: 0,
+                order: 0,
+            },
+            parts: Vec::new(),
+            raw: false,
+            static_successor: 0,
+        });
+        block.attrs.push(AttrBindingMeta {
+            name: "data-rm".to_owned(),
+            kind: 0,
+            operand: AttrOperand::Parts(Vec::new()),
+        });
+        let bp = BlueprintMeta {
+            ops: vec![0, -2, 2, -3, 4],
+            tx_s: vec![1, 3],
+            a_s: vec![0, 5],
+            tk: vec!["id".to_owned(), "label".to_owned()],
+            ak: vec!["id".to_owned(), "id".to_owned()],
+            am: vec![0, 0],
+        };
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let spec = LeafRowSpec {
+            block: &block,
+            bp: &bp,
+            cold_key_prop: Some("id"),
+        };
+        assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
+        assert!(
+            !out.contains(",t0:") && !out.contains(",e0:") && out.contains(",t1:_n3"),
+            "key-bound inner slots should be unpinned while mutable label stays pinned: {out}"
+        );
+        assert!(
+            out.contains("_lt(r.n.firstChild,_v0,r.ps0)")
+                && out
+                    .contains("_la(r.n.firstChild.nextSibling.nextSibling.firstChild,\"data-rm\""),
+            "cold key slots should lazy-walk from r.n in _lp: {out}"
         );
     }
 
@@ -723,7 +861,12 @@ mod tests {
         };
         let mut out = String::new();
         let mut imports = RuntimeImports::default();
-        assert!(emit_leaf_row_block(&mut out, (0, 0), &block, &bp, &mut imports).is_ok());
+        let spec = LeafRowSpec {
+            block: &block,
+            bp: &bp,
+            cold_key_prop: None,
+        };
+        assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
 
         assert!(
             out.contains("_el(_lh0_0,[0],[1])"),

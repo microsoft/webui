@@ -2262,6 +2262,190 @@ describe('downstream Step 3 regressions', () => {
     assert.deepEqual(nodes.map((n) => n.id), [1, 99, 10, 11, 1, 2, 3]);
     assert.equal(rep.ks.length, 0, 'duplicate prepend keys must clear key cache and fall back positionally');
   });
+
+  test('anchorless _rf supports mount, index-0 swap, append, bulk textContent clear, and _ufc/_forF(_U) fused teardown', async () => {
+    const diffMod = await import('./element/diff.js');
+    const domMod = await import('./element/dom.js');
+    type FakeNode = { nodeType: number; id?: number; data?: string; parentNode: unknown; nextSibling: FakeNode | null };
+    const nodes: FakeNode[] = [];
+    let textClears = 0;
+    const sync = () => {
+      for (let i = 0; i < nodes.length; i++) nodes[i].nextSibling = nodes[i + 1] ?? null;
+    };
+    const container = {
+      nodeType: 1,
+      isConnected: true,
+      ownerDocument: {
+        createDocumentFragment: () => {
+          const items: FakeNode[] = [];
+          return { nodeType: 11, appendChild(n: FakeNode) { items.push(n); return n; }, _items: items };
+        },
+      },
+      get firstChild() { return nodes[0] ?? null; },
+      get lastChild() { return nodes[nodes.length - 1] ?? null; },
+      set textContent(v: string) {
+        if (v === '') {
+          textClears++;
+          for (const n of nodes) { n.parentNode = null; n.nextSibling = null; }
+          nodes.length = 0;
+        }
+      },
+      insertBefore(n: FakeNode & { _items?: FakeNode[] }, ref: FakeNode | null) {
+        const batch = n.nodeType === 11 && n._items ? n._items : [n];
+        for (const item of batch) {
+          const old = nodes.indexOf(item);
+          if (old >= 0) nodes.splice(old, 1);
+          item.parentNode = container;
+        }
+        const pos = ref ? nodes.indexOf(ref) : nodes.length;
+        nodes.splice(pos < 0 ? nodes.length : pos, 0, ...batch);
+        sync();
+        return n;
+      },
+      removeChild(n: FakeNode) {
+        const idx = nodes.indexOf(n);
+        if (idx >= 0) nodes.splice(idx, 1);
+        n.parentNode = null;
+        n.nextSibling = null;
+        sync();
+        return n;
+      },
+    };
+    const spec: import('./element/aot-types.js').AotLeafSpec = {
+      m: (v: unknown) => {
+        const item = v as { id: number };
+        const el: FakeNode = { nodeType: 1, id: item.id, parentNode: null, nextSibling: null };
+        return { n: el as unknown as Element, v: item };
+      },
+      p: (r, v) => { (r.n as unknown as FakeNode).id = (v as { id: number }).id; r.v = v; },
+      y: () => null,
+    };
+    let known = true;
+    const host = { $i: () => !known, $k: () => known } as unknown as import('./element/aot-types.js').AotHost;
+    const rep = diffMod._rf(spec, (v) => (v as { id: number }).id, container as unknown as ParentNode & Node, null, 'rows');
+
+    const a = { id: 1 }, b = { id: 2 }, c = { id: 3 };
+    diffMod._forF(host, rep, [a, b, c]);
+    assert.deepEqual(nodes.map((n) => n.id), [1, 2, 3]);
+    const elA = nodes[0], elC = nodes[2];
+
+    // Swap index 0 with index 2 via syncLeafFastKeyed with rep.a === null
+    diffMod._forF(host, rep, [c, b, a]);
+    assert.deepEqual(nodes.map((n) => n.id), [3, 2, 1]);
+    assert.strictEqual(nodes[0], elC);
+    assert.strictEqual(nodes[2], elA);
+
+    // Forced teardown with `_U` clears via bulk `textContent = ''` even when collection is unknown/partial
+    known = false;
+    rep.y = false;
+    diffMod._forF(host, rep, domMod._U);
+    assert.equal(nodes.length, 0);
+    assert.equal(textClears, 1, 'anchorless clearRepeatBulk must wipe via container.textContent = ""');
+
+    // `_ufc` unwraps both empty `<!--wc--><!--/wc-->` and populated `<!--wc--><!--wr--><!--wi-->...<!--/wr--><!--/wc-->`
+    const cEnd1: FakeNode = { nodeType: 8, data: '/wc', parentNode: container, nextSibling: null };
+    const cStart1: FakeNode = { nodeType: 8, data: 'wc', parentNode: container, nextSibling: cEnd1 };
+    const stale1: Node[] = [];
+    const r1 = diffMod._ufc(cStart1 as unknown as Comment, cEnd1 as unknown as Comment, stale1);
+    assert.equal(r1?.start, cStart1 as unknown as Comment);
+    assert.equal(r1?.items.length, 0);
+    assert.equal(cStart1.data, '');
+    assert.deepEqual(stale1, [cEnd1 as unknown as Node]);
+
+    const cEnd2: FakeNode = { nodeType: 8, data: '/wc', parentNode: container, nextSibling: null };
+    const wrEnd: FakeNode = { nodeType: 8, data: '/wr', parentNode: container, nextSibling: cEnd2 };
+    const wi0: FakeNode = { nodeType: 8, data: 'wi', parentNode: container, nextSibling: wrEnd };
+    const wrStart: FakeNode = { nodeType: 8, data: 'wr', parentNode: container, nextSibling: wi0 };
+    const cStart2: FakeNode = { nodeType: 8, data: 'wc', parentNode: container, nextSibling: wrStart };
+    const stale2: Node[] = [];
+    const r2 = diffMod._ufc(cStart2 as unknown as Comment, cEnd2 as unknown as Comment, stale2);
+    assert.equal(r2?.start, wrStart as unknown as Comment);
+    assert.equal(r2?.end, wrEnd as unknown as Comment);
+    assert.deepEqual(r2?.items, [wi0 as unknown as Comment]);
+    assert.deepEqual(stale2, [cEnd2 as unknown as Node, cStart2 as unknown as Node]);
+  });
+
+  test('bitmask dirty dispatch (bm: 1) coalesces multi-key writes, ORs wildcard getters, and patches via _pb mask mode', async () => {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const schedMod = await import('./render-scheduler.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    regMod.setAotRuntimeReady(true);
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    const masks: Array<number | string | undefined> = [];
+    const t0 = { nodeType: 3, data: '' } as unknown as CharacterData;
+    const t1 = { nodeType: 3, data: '' } as unknown as CharacterData;
+    const pbTable = [1, 'a', 0, 0, 2, 'b', 1, 0];
+    try {
+      const noop = () => {};
+      const mkView = (rt: unknown) => ({
+        c: rt, n: [], t: [t0, t1], cd: [], rp: [],
+        up: (h: import('./element/aot-types.js').AotHost, v: import('./element/aot-types.js').AotView, s: undefined, k?: string) => {
+          masks.push(k as unknown as number | string | undefined);
+          if (typeof k === 'number') domMod._pb(h, v.t, s, k, false, pbTable);
+        },
+      });
+      class BmHost extends mod.WebUIElement {
+        get computed(): string { return 'derived'; }
+        protected override $on(): ReadonlySet<string> { return new Set(['a', 'b']); }
+      }
+      const spec = {
+        tr: ['a', 'b', 'computed'],
+        dk: ['a', 'b', 'computed'],
+        bm: 1 as const,
+        r: { h: { h: '' }, m: () => mkView(null) as never, y: (_h: unknown, rt: unknown) => mkView(rt) as never, p: noop },
+        bs: [{ h: '' }],
+      };
+      domMod._r1('bm-dispatch-host', spec, undefined, 'b1');
+      const host = Object.create(BmHost.prototype) as BmHost & Record<string, unknown>;
+      Object.assign(host, {
+        a: 'alpha',
+        b: 'beta',
+        localName: 'bm-dispatch-host',
+        isConnected: true,
+        shadowRoot: null,
+        firstChild: { nodeType: 3 },
+        ownerDocument: document,
+        hasAttribute: () => false,
+        getRootNode: () => document,
+        parentNode: null,
+        parentElement: null,
+        assignedSlot: null,
+      });
+      host.connectedCallback();
+
+      // Multi-key write ('a' = 1, 'b' = 2) + wildcard ('computed' = 4) collapses into ONE up() call with mask 7.
+      host[schedMod.REQUEST_UPDATE]('a');
+      host[schedMod.REQUEST_UPDATE]('b');
+      host.$flush();
+      assert.deepEqual(masks, [7]);
+      assert.equal(t0.data, 'alpha');
+      assert.equal(t1.data, 'beta');
+
+      // Unknown key with wildcard getter still triggers mask 4 without touching 'a' or 'b'.
+      masks.length = 0;
+      host.a = 'ignored';
+      host[schedMod.REQUEST_UPDATE]('unrelated');
+      host.$flush();
+      assert.deepEqual(masks, [4]);
+      assert.equal(t0.data, 'alpha');
+    } finally {
+      regMod.aotRegistry.delete('bm-dispatch-host');
+      regMod.setAotRuntimeReady(prevReady);
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    }
+  });
 });
 
 

@@ -23,11 +23,13 @@ export class LazyDialog extends WebUIElement {
   dialog!: HTMLDialogElement;
   private request?: AbortController;
   private generation = 0;
+  private modalOpen = false;
 
   override hydratedCallback(): void {
     if (this.settingsReady) {
       void this.loadPreview();
       this.dialog.showModal();
+      this.modalOpen = true;
     }
   }
 
@@ -60,6 +62,7 @@ export class LazyDialog extends WebUIElement {
   async open(): Promise<void> {
     if (this.settingsReady) {
       if (!this.dialog.open) this.dialog.showModal();
+      this.modalOpen = true;
       return;
     }
     this.triggerElement.focus();
@@ -84,6 +87,7 @@ export class LazyDialog extends WebUIElement {
       await this.$whenRendered();
       if (generation !== this.generation) return;
       this.dialog.showModal();
+      this.modalOpen = true;
     } catch (error) {
       if (generation === this.generation && !request.signal.aborted) {
         console.error('Settings failed to load:', error);
@@ -96,6 +100,7 @@ export class LazyDialog extends WebUIElement {
   }
 
   dismiss(): void {
+    this.modalOpen = false;
     this.dialog.close();
     this.clear();
   }
@@ -117,7 +122,10 @@ export class LazyDialog extends WebUIElement {
   }
 
   onClosed(): void {
-    if (!this.dialog.open && this.settingsReady) this.clear();
+    if (this.modalOpen && !this.dialog.open && this.settingsReady) {
+      this.modalOpen = false;
+      this.clear();
+    }
   }
 
   changeDensity(event: Event): void {
