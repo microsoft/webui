@@ -372,7 +372,7 @@ webui build ./src --out ./dist --plugin webui --protocol-shards
 This writes `dist/protocol.bin` for servers plus `dist/protocol-shards/`
 (`shell.<sha256>.bin`, `shard.<group>.<sha256>.bin`, and `shards.json`). Both
 artifacts share the exact monolithic `buildId`, global component index, and
-global style inventory bit positions — so a page rendered by the server on first
+global style inventory bit positions - so a page rendered by the server on first
 load hands off `X-WebUI-Style-Inventory` cleanly to Service Worker partial
 navigations with zero duplicate stylesheet delivery.
 

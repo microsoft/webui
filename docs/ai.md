@@ -1616,6 +1616,10 @@ destroy before restarting.
 For interaction-deferred routing, statically import `routePreload` from
 `@microsoft/webui-delivery/router/preload.js`, call `prepare()` on the policy,
 and pass that same policy to `start()` after dynamically importing `router.js`.
+When a Service Worker is active, `routePreload()` also tags speculative partial
+fetches with `X-WebUI-Prefetch: 1` and notifies the worker with a
+`webui:warm-route` message so route shards (via the standalone
+`@microsoft/webui-delivery/sw-shards.js` entry) can warm before click.
 See [selecting router capabilities](/build/routing#selecting-router-capabilities)
 for the import/configuration pairs.
 Navigation caching defaults to a 4 MiB estimated decoded-data budget.
@@ -1999,6 +2003,9 @@ webui build ./src --out ./dist --plugin=webui --minify
 # Note: rejects protocols with <if lazy> or virtualized <for> repeats; omit and use native SSR for those (see CLI reference).
 webui build ./src --out ./dist --plugin=webui --emit-js-ssr
 
+# Optional: also emit route-split protocol shards for Service Workers / edge WASM hosts alongside protocol.bin
+webui build ./src --out ./dist --plugin=webui --protocol-shards
+
 # Inspect the compiled protocol
 webui inspect ./dist/protocol.bin
 ```
@@ -2035,6 +2042,17 @@ not the root:
   (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) without re-decoding
   `protocol.bin`, or call `emitJsSsr(protocolBytes, { plugin, defaultEntry })`
   to emit `{ code, declaration }` from existing `protocol.bin` bytes.
+- **Opt-in route-split protocol shards (Service Workers & edge WASM):** long-lived
+  servers should keep loading monolithic `protocol.bin`. For memory-constrained
+  Service Workers or hybrid Server-SSR + offline-SW apps, pass
+  `protocolShards: true` (or `{ routeGroups, offlineRoutes, sharedStrategy, splitLazyOverlays }`)
+  to `build()` / `prepared.finish()` (or `--protocol-shards` on `webui build`)
+  to emit `protocol-shards/` (`shards.json`, `shell.<hash>.bin`,
+  `shard.<group>.<hash>.bin`) alongside `protocol.bin` with matching `buildId`
+  and `X-WebUI-Style-Inventory` bit positions, and consume them in the worker
+  with `createShardedProtocol` from `@microsoft/webui-delivery/sw-shards.js`.
+  See [Route-split protocol sharding](/build/performance#opt-in-route-split-protocol-sharding-service-workers-edge-hosts)
+  and [WebAssembly sharding](/build/integrations/wasm#route-split-protocol-sharding).
 - **Generated client ES modules:** `build({ appDir, plugin: 'webui' })` and
   `prepareBuild({ appDir, plugin: 'webui' })` emit code-splittable client ES
   modules by default (`result.jsClientEntry`, optional
