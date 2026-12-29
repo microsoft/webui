@@ -9,8 +9,8 @@ use crate::{
 use serde_json::Value;
 use webui_expressions::{evaluate_bytecode_with_state_resolver, ExpressionError};
 use webui_protocol::compact::{
-    ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_KIND_COND, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE,
-    ATTR_KIND_VALUE,
+    ATTR_FLAG_COMPLEX, ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_KIND_COND, ATTR_KIND_MASK,
+    ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE,
 };
 use webui_protocol::{CompactOp, CompactProtocol, CondId, FragId, StrId};
 use webui_state::{StateArrayRef, StateKind, StateRef};
@@ -120,7 +120,20 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         if (flags & ATTR_FLAG_SKIP) != 0 {
             return Ok(());
         }
-        let name = protocol.body.prop_name(raw_name);
+        let raw_name_str = protocol.str(raw_name);
+        let complex_double_colon = cond_id.is_none()
+            && template_slot.is_none()
+            && (flags & ATTR_FLAG_RAW_VALUE) == 0
+            && (flags & ATTR_FLAG_COMPLEX) != 0
+            && !protocol.str(value_id).is_empty()
+            && raw_name_str.starts_with("::");
+        let prop_cow: std::borrow::Cow<'protocol, str> = if complex_double_colon {
+            std::borrow::Cow::Owned(webui_protocol::attrs::attribute_to_camel(
+                raw_name_str.trim_prefix(':').trim_prefix(':'),
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(protocol.body.prop_name(raw_name))
+        };
         let value_str = protocol.str(value_id);
         let owned = if !cond_id.is_none() {
             Some(Value::Bool(self.condition(protocol, cond_id)?))
@@ -139,23 +152,41 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
             self.locals(),
             self.state,
         ) {
-            target.owned.remove(name);
-            target
-                .borrowed
-                .insert(name, BorrowedScopeValue::Present(value));
+            match prop_cow {
+                std::borrow::Cow::Borrowed(name) => {
+                    target.owned.remove(name);
+                    target
+                        .borrowed
+                        .insert(name, BorrowedScopeValue::Present(value));
+                }
+                std::borrow::Cow::Owned(name) => {
+                    target.borrowed.remove(&name);
+                    target
+                        .owned
+                        .insert(name, ScopeEntry::Present(value.to_value()));
+                }
+            }
             return Ok(());
         } else if let Some(value) = self.resolve(value_str) {
             Some(value.to_value())
         } else {
-            target.owned.remove(name);
-            target.borrowed.insert(name, BorrowedScopeValue::Absent);
+            match prop_cow {
+                std::borrow::Cow::Borrowed(name) => {
+                    target.owned.remove(name);
+                    target.borrowed.insert(name, BorrowedScopeValue::Absent);
+                }
+                std::borrow::Cow::Owned(name) => {
+                    target.borrowed.remove(&name);
+                    target.owned.insert(name, ScopeEntry::Absent);
+                }
+            }
             return Ok(());
         };
         if let Some(value) = owned {
-            target.borrowed.remove(name);
+            target.borrowed.remove(prop_cow.as_ref());
             target
                 .owned
-                .insert(name.to_owned(), ScopeEntry::Present(value));
+                .insert(prop_cow.into_owned(), ScopeEntry::Present(value));
         }
         Ok(())
     }

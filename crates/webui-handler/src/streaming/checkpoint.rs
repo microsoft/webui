@@ -263,7 +263,7 @@ impl WebUIHandler {
                 style_roots,
                 style_inventory,
                 context.style_resource_index,
-                &context.style_chunk_index,
+                context.style_chunk_index,
             )?
         };
         {

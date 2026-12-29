@@ -32,7 +32,7 @@ use super::{
     SEC_CLIENT_FRAGS, SEC_COMPONENTS, SEC_HEADER, SEC_HYDRATION_READS, SEC_MODULE_PRELOADS,
     SEC_NAMED_ROOTS, SEC_ROUTES, SEC_STYLE_CHUNKS, SEC_STYLE_CLOSURES, SEC_TOKENS, SIGNAL_FLAG_RAW,
     SIGNAL_FLAG_RAW_TEXT_CONTEXT, SLOT_FLAG_CONTAINS_BOUNDARY, SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
-    SLOT_FLAG_HAS_ROUTES, SLOT_FLAG_MISSING,
+    SLOT_FLAG_HAS_ROUTES, SLOT_FLAG_MISSING, SLOT_FLAG_NAMED,
 };
 use crate::attrs::attribute_to_camel;
 use crate::enums::{
@@ -137,6 +137,18 @@ fn lower_protocol(ir: &WebUiProtocol) -> std::result::Result<CompactProtocol, Wu
     };
     lower_ctx.lower_all_slots(&frag_keys)?;
 
+    let named_roots: Box<[(StrId, FragId)]> = frag_keys
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| named_set.contains(**k))
+        .map(|(i, k)| (sid(&str_ids, k), FragId(u32::try_from(i).unwrap_or(0))))
+        .collect();
+    for &(_, fid) in &named_roots {
+        if let Some(flag) = lower_ctx.slot_flags.get_mut(fid.0 as usize) {
+            *flag |= SLOT_FLAG_NAMED;
+        }
+    }
+
     let (cond_tape, cond_offsets) = lower_ctx.conds.finish();
     let body = CompactBodyBlock {
         strings,
@@ -155,13 +167,6 @@ fn lower_protocol(ir: &WebUiProtocol) -> std::result::Result<CompactProtocol, Wu
         plugin_blob: lower_ctx.plugin_blob.into_boxed_slice(),
         virtual_configs: lower_ctx.virtual_configs.into_boxed_slice(),
     };
-
-    let named_roots: Box<[(StrId, FragId)]> = frag_keys
-        .iter()
-        .enumerate()
-        .filter(|(_, k)| named_set.contains(**k))
-        .map(|(i, k)| (sid(&str_ids, k), FragId(u32::try_from(i).unwrap_or(0))))
-        .collect();
 
     let (components, component_keys) = lower_components(ir, &comp_keys, &str_ids)?;
     let (style_closures, style_closure_tags, style_closure_chunks) =
@@ -767,41 +772,140 @@ impl<'a> LowerBodyCtx<'a> {
 /// Compile-time check matching `webui-handler::component_has_root_virtual_for`:
 /// whether a Light-DOM component directly hosts a root-level virtualized `<for>`
 /// (not wrapped in an inner HTML element, following `<if>` branches iteratively).
-fn component_has_root_virtual_for(protocol: &WebUiProtocol, root_id: &str) -> bool {
-    if protocol.component_uses_shadow_dom(root_id) {
-        return false;
+fn is_html_void_tag(name: &str) -> bool {
+    const VOID_TAGS: [&str; 14] = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    VOID_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag))
+}
+
+#[derive(Default)]
+struct TagDepthScanner {
+    depth: usize,
+    in_tag: bool,
+    closing: bool,
+    void_tag: bool,
+    quote: Option<u8>,
+    last_non_ws_slash: bool,
+}
+
+impl TagDepthScanner {
+    fn feed(&mut self, raw: &str) {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.in_tag {
+                i = self.advance_in_tag(bytes, i);
+                continue;
+            }
+            let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+                break;
+            };
+            i += rel;
+            if bytes[i..].starts_with(b"<!--") {
+                i = crate::html_scan::find_comment_end(bytes, i + 4);
+                continue;
+            }
+            i = self.enter_tag(raw, i);
+        }
     }
+
+    fn enter_tag(&mut self, raw: &str, start: usize) -> usize {
+        let bytes = raw.as_bytes();
+        let mut cursor = start + 1;
+        let closing = bytes.get(cursor) == Some(&b'/');
+        if closing {
+            cursor += 1;
+        }
+        if !bytes.get(cursor).is_some_and(u8::is_ascii_alphabetic) {
+            return start + 1;
+        }
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && !bytes[cursor].is_ascii_whitespace()
+            && bytes[cursor] != b'/'
+            && bytes[cursor] != b'>'
+        {
+            cursor += 1;
+        }
+        self.in_tag = true;
+        self.closing = closing;
+        self.void_tag = !closing && is_html_void_tag(&raw[name_start..cursor]);
+        self.quote = None;
+        self.last_non_ws_slash = false;
+        cursor
+    }
+
+    fn advance_in_tag(&mut self, bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = self.quote {
+                if b == q {
+                    self.quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => {
+                    self.quote = Some(b);
+                    self.last_non_ws_slash = false;
+                }
+                b'>' => {
+                    self.in_tag = false;
+                    if self.closing {
+                        self.depth = self.depth.saturating_sub(1);
+                    } else if !self.void_tag && !self.last_non_ws_slash {
+                        self.depth += 1;
+                    }
+                    return i + 1;
+                }
+                b'/' => self.last_non_ws_slash = true,
+                _ if !b.is_ascii_whitespace() => self.last_non_ws_slash = false,
+                _ => {}
+            }
+            i += 1;
+        }
+        i
+    }
+}
+
+fn component_has_root_virtual_for(protocol: &WebUiProtocol, root_id: &str) -> bool {
     let Some(root_list) = protocol.fragments.get(root_id) else {
         return false;
     };
-    let mut visited = HashSet::new();
-    let mut stack = vec![(root_list, false)];
-    while let Some((list, mut saw_inner_element)) = stack.pop() {
-        for item in &list.fragments {
-            match item.fragment.as_ref() {
-                Some(Fragment::Raw(r)) if r.value.as_bytes().contains(&b'<') => {
-                    // Opening tag after root wrapper starts an inner element.
-                    if r.value.contains('<') && !r.value.starts_with("</") {
-                        saw_inner_element = true;
-                    }
-                }
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(root_id);
+    let mut pending: Vec<&[crate::ir::WebUiFragment]> = Vec::new();
+    let mut current: &[crate::ir::WebUiFragment] = &root_list.fragments;
+    loop {
+        let mut scanner = TagDepthScanner::default();
+        for frag in current {
+            match frag.fragment.as_ref() {
+                Some(Fragment::Raw(raw)) => scanner.feed(&raw.value),
                 Some(Fragment::ForLoop(fl))
-                    if fl.virtual_config.is_some() && !saw_inner_element =>
+                    if scanner.depth == 0 && !scanner.in_tag && fl.virtual_config.is_some() =>
                 {
                     return true;
                 }
-                Some(Fragment::IfCond(ic))
-                    if !saw_inner_element && visited.insert(ic.fragment_id.as_str()) =>
+                Some(Fragment::IfCond(if_frag))
+                    if scanner.depth == 0
+                        && !scanner.in_tag
+                        && visited.insert(if_frag.fragment_id.as_str()) =>
                 {
-                    if let Some(sub) = protocol.fragments.get(&ic.fragment_id) {
-                        stack.push((sub, false));
+                    if let Some(sub) = protocol.fragments.get(&if_frag.fragment_id) {
+                        pending.push(&sub.fragments);
                     }
                 }
                 _ => {}
             }
         }
+        let Some(next) = pending.pop() else {
+            return false;
+        };
+        current = next;
     }
-    false
 }
 
 // ── WUP2 Binary Serialization ───────────────────────────────────────────

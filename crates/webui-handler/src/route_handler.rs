@@ -63,7 +63,12 @@ pub struct Protocol {
     component_asset_style_links: String,
     component_asset_style_hrefs: Vec<String>,
     component_index: HashMap<String, u32>,
+    /// Dense `CompId -> component_index` mapping (`u32::MAX` when unindexed),
+    /// ensuring `render_component_body` stays strictly in `component_index` namespace
+    /// for `prepared_shadow_styles` and `rendered_component_bits`.
+    comp_to_component_index: Box<[u32]>,
     style_resource_index: HashMap<String, u32>,
+    style_chunk_index: HashMap<String, u32>,
     has_style_only_inlined: bool,
     style_resources_requiring_escape: HashSet<String>,
     inline_style_source_ineligible: Box<[u8]>,
@@ -225,6 +230,17 @@ impl Protocol {
         // raw slices so runtime memory never retains both copies.
         protocol.asset_style_preloads = Box::default();
         protocol.asset_style_hrefs = Box::default();
+        let comp_to_component_index: Box<[u32]> = protocol
+            .components
+            .iter()
+            .map(|c| {
+                component_index
+                    .get(protocol.str(c.tag))
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            })
+            .collect();
+        let style_chunk_index = protocol.style_chunk_index_owned();
         Self {
             protocol,
             style_metadata_error,
@@ -235,7 +251,9 @@ impl Protocol {
             component_asset_style_links,
             component_asset_style_hrefs,
             component_index,
+            comp_to_component_index,
             style_resource_index,
+            style_chunk_index,
             has_style_only_inlined,
             style_resources_requiring_escape,
             inline_style_source_ineligible,
@@ -252,6 +270,16 @@ impl Protocol {
 
     pub(crate) fn protocol(&self) -> &CompactProtocol {
         &self.protocol
+    }
+
+    #[inline]
+    pub(crate) fn comp_to_component_index(&self) -> &[u32] {
+        &self.comp_to_component_index
+    }
+
+    #[inline]
+    pub(crate) fn style_chunk_index(&self) -> &HashMap<String, u32> {
+        &self.style_chunk_index
     }
 
     pub(crate) fn ensure_style_metadata(&self) -> Result<(), HandlerError> {
@@ -991,13 +1019,16 @@ impl Serialize for BorrowedStyleClosures<'_> {
     }
 }
 
-pub(crate) fn collect_borrowed_component_style_delta<'a>(
+pub(crate) fn collect_borrowed_component_style_delta<'a, S>(
     protocol: &'a CompactProtocol,
     roots: impl IntoIterator<Item = &'a str>,
     style_inventory: &[u8],
     style_resource_index: &HashMap<String, u32>,
-    chunk_index: &HashMap<&str, u32>,
-) -> Result<BorrowedComponentStyleDelta<'a>, HandlerError> {
+    chunk_index: &HashMap<S, u32>,
+) -> Result<BorrowedComponentStyleDelta<'a>, HandlerError>
+where
+    S: std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
     if protocol.style_closures.is_empty() {
         if protocol
             .components

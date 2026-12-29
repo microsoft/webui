@@ -235,6 +235,12 @@ pub(crate) fn decode_body_block(
     let slot_count = read_varint(input)? as usize;
     let slot_op_counts = read_u32_vec(input, slot_count)?;
     let slot_flags_slice = read_bytes(input, slot_count)?;
+    if slot_flags_slice
+        .iter()
+        .any(|&f| (f & !super::SLOT_FLAGS_WIRE_MASK) != 0)
+    {
+        return Err(WupError::InvalidFlag);
+    }
 
     let mut total_ops = 0u32;
     let mut slot_offsets = if slot_count == 0 {
@@ -620,6 +626,22 @@ fn validate_cross_section_refs(proto: &mut CompactProtocol) -> std::result::Resu
         }
     }
 
+    for &chunk_idx in &proto.style_closure_chunks {
+        if (chunk_idx as usize) >= proto.style_chunks.len() {
+            return Err(WupError::OutOfBoundsId);
+        }
+    }
+    // Synchronize `SLOT_FLAG_NAMED` strictly from validated `named_roots`.
+    for flag in &mut proto.body.slot_flags {
+        *flag &= !super::SLOT_FLAG_NAMED;
+    }
+    for &(_, fid) in &proto.named_roots {
+        if (fid.0 as usize) >= slot_count {
+            return Err(WupError::OutOfBoundsId);
+        }
+        proto.body.slot_flags[fid.0 as usize] |= super::SLOT_FLAG_NAMED;
+    }
+
     let mut seen_decl_ids: Option<HashSet<u32>> = None;
     let mut seen_owner_names: Option<HashSet<(u32, u32)>> = None;
 
@@ -627,6 +649,7 @@ fn validate_cross_section_refs(proto: &mut CompactProtocol) -> std::result::Resu
         let start = proto.body.slot_offsets[slot] as usize;
         let end = proto.body.slot_offsets[slot + 1] as usize;
         let mut open: Option<(u32, usize)> = None;
+        let mut has_routes = false;
         for op_idx in start..end {
             match proto.body.ops[op_idx] {
                 CompactOp::Component { target, comp, .. } => {
@@ -653,6 +676,7 @@ fn validate_cross_section_refs(proto: &mut CompactProtocol) -> std::result::Resu
                     if (r_idx as usize) >= route_count {
                         return Err(WupError::OutOfBoundsId);
                     }
+                    has_routes = true;
                 }
                 CompactOp::Boundary { idx, .. } => {
                     if (idx as usize) >= boundary_count || open.is_some() {
@@ -692,6 +716,9 @@ fn validate_cross_section_refs(proto: &mut CompactProtocol) -> std::result::Resu
         }
         if open.is_some() {
             return Err(WupError::UnbalancedBoundary);
+        }
+        if has_routes {
+            proto.body.slot_flags[slot] |= super::SLOT_FLAG_HAS_ROUTES;
         }
     }
 

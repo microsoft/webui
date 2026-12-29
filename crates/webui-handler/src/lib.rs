@@ -1134,7 +1134,7 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Empty (and allocation-free) for unbundled builds. Every style delivery
     /// path resolves closure members through this so they all agree on what a
     /// chunk already ships.
-    pub(crate) style_chunk_index: HashMap<&'protocol str, u32>,
+    pub(crate) style_chunk_index: &'protocol HashMap<String, u32>,
     /// Bitmask of effective CSS strategies present in the protocol.
     pub(crate) css_strategy_mask: u8,
     /// HTML emitted at the structural `head_end` boundary (before
@@ -3444,7 +3444,7 @@ impl WebUIHandler {
         for position in 0..unit_count {
             let unit = context
                 .protocol
-                .style_closure_unit(closure, &context.style_chunk_index, position)
+                .style_closure_unit(closure, context.style_chunk_index, position)
                 .ok_or_else(|| {
                     HandlerError::Invariant(format!(
                         "component style closure `{root}` references out-of-range unit {position}"
@@ -3667,7 +3667,7 @@ impl WebUIHandler {
             let Some(unit) =
                 context
                     .protocol
-                    .style_closure_unit(closure, &context.style_chunk_index, position)
+                    .style_closure_unit(closure, context.style_chunk_index, position)
             else {
                 continue;
             };
@@ -4017,8 +4017,22 @@ impl WebUIHandler {
         comp: CompId,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        let comp_bit_idx = (!comp.is_none())
-            .then_some(comp.0 as usize)
+        // Resolve the component's inventory `component_index` (not raw `CompId`),
+        // because `prepared_shadow_styles` and `sync_aot_streaming_bits` are indexed
+        // in `component_index` space which also includes `client_fragments` and
+        // hyphenated named roots.
+        let component_index = if !comp.is_none() {
+            context
+                .prepared_protocol
+                .comp_to_component_index()
+                .get(comp.0 as usize)
+                .copied()
+                .filter(|&idx| idx != u32::MAX)
+        } else {
+            context.component_index.get(fragment_id).copied()
+        };
+        let comp_bit_idx = component_index
+            .map(|idx| idx as usize)
             .filter(|&idx| idx < INLINE_RENDERED_COMPONENT_BITS);
         let fast_already_rendered = comp_bit_idx.is_some_and(|bit_idx| {
             let word = bit_idx / 64;
@@ -4032,8 +4046,9 @@ impl WebUIHandler {
             context.rendered_components.insert(fragment_id.to_string());
         }
 
-        let shadow_style_slot = if !context.prepared_shadow_styles.is_empty() && !comp.is_none() {
-            prepared_shadow_style_slot(context.prepared_shadow_styles, comp.0)
+        let shadow_style_slot = if !context.prepared_shadow_styles.is_empty() {
+            component_index
+                .and_then(|idx| prepared_shadow_style_slot(context.prepared_shadow_styles, idx))
                 .unwrap_or(NO_PREPARED_SHADOW_STYLE)
         } else {
             NO_PREPARED_SHADOW_STYLE
@@ -4401,7 +4416,11 @@ impl WebUIHandler {
         items: StateArrayRef<'state>,
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
-        let frag_id = context.protocol.slot_name(for_loop.target).unwrap_or("");
+        let frag_id = if context.plugin.is_some() {
+            context.protocol.slot_name(for_loop.target).unwrap_or("")
+        } else {
+            ""
+        };
         if let Some(plugin) = &mut context.plugin {
             plugin.on_for_start(frag_id, context.writer)?;
         }
@@ -4501,7 +4520,11 @@ impl WebUIHandler {
             None => Vec::new(),
         };
 
-        let frag_id = context.protocol.slot_name(for_loop.target).unwrap_or("");
+        let frag_id = if context.plugin.is_some() {
+            context.protocol.slot_name(for_loop.target).unwrap_or("")
+        } else {
+            ""
+        };
         if let Some(p) = &mut context.plugin {
             p.on_for_start(frag_id, context.writer)?;
         }
@@ -4889,7 +4912,7 @@ impl WebUIHandler {
                         style_roots,
                         &known_style_inventory,
                         context.style_resource_index,
-                        &context.style_chunk_index,
+                        context.style_chunk_index,
                     )?;
                 // Include CSS resources belonging to style-only compile-time
                 // inlined Light-DOM leaf components that are not in `reachable`.
@@ -5080,7 +5103,11 @@ impl WebUIHandler {
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
         let condition_met = self.evaluate_condition(cond, context)?;
-        let frag_id = context.protocol.slot_name(target).unwrap_or("");
+        let frag_id = if lazy || context.plugin.is_some() {
+            context.protocol.slot_name(target).unwrap_or("")
+        } else {
+            ""
+        };
 
         if let Some(p) = &mut context.plugin {
             p.on_if_start(frag_id, context.writer)?;
@@ -5204,7 +5231,6 @@ impl WebUIHandler {
                 }
             } else if complex_flag {
                 if context.collecting_component_attrs && !attr_skip {
-                    let prop_name = protocol.body.prop_name(name_id);
                     let state_backed_value = resolve_state_backed_value(
                         attr_value,
                         &context.loop_vars,
@@ -5215,16 +5241,44 @@ impl WebUIHandler {
                         },
                         context.state,
                     );
-                    if let Some(value) = state_backed_value {
-                        set_borrowed_component_attr(
-                            context,
-                            prop_name,
-                            BorrowedScopeValue::Present(value),
+                    if attr_name.starts_with("::") {
+                        // Match `component_attr_source`: complex branch strips leading `:` twice.
+                        let owned_prop = webui_protocol::attrs::attribute_to_camel(
+                            attr_name.trim_prefix(':').trim_prefix(':'),
                         );
-                    } else if let Some(value) = self.resolve_value_owned(attr_value, context) {
-                        set_owned_component_attr(context, prop_name, value);
+                        if let Some(value) = state_backed_value {
+                            context.component_borrowed_attrs.remove(&owned_prop);
+                            context
+                                .component_attrs
+                                .insert(owned_prop, ScopeEntry::Present(value.to_value()));
+                        } else if let Some(value) = self.resolve_value_owned(attr_value, context) {
+                            context.component_borrowed_attrs.remove(&owned_prop);
+                            context
+                                .component_attrs
+                                .insert(owned_prop, ScopeEntry::Present(value));
+                        } else {
+                            context.component_borrowed_attrs.remove(&owned_prop);
+                            context
+                                .component_attrs
+                                .insert(owned_prop, ScopeEntry::Absent);
+                        }
                     } else {
-                        set_borrowed_component_attr(context, prop_name, BorrowedScopeValue::Absent);
+                        let prop_name = protocol.body.prop_name(name_id);
+                        if let Some(value) = state_backed_value {
+                            set_borrowed_component_attr(
+                                context,
+                                prop_name,
+                                BorrowedScopeValue::Present(value),
+                            );
+                        } else if let Some(value) = self.resolve_value_owned(attr_value, context) {
+                            set_owned_component_attr(context, prop_name, value);
+                        } else {
+                            set_borrowed_component_attr(
+                                context,
+                                prop_name,
+                                BorrowedScopeValue::Absent,
+                            );
+                        }
                     }
                 }
             } else {
@@ -5475,7 +5529,7 @@ impl WebUIHandler {
             style_resources_requiring_escape: protocol.style_resources_requiring_escape(),
             inline_style_source_ineligible: protocol.inline_style_source_ineligible(),
             prepared_shadow_styles: protocol.prepared_shadow_styles(),
-            style_chunk_index: protocol.protocol().style_chunk_index(),
+            style_chunk_index: protocol.style_chunk_index(),
             css_strategy_mask: protocol.css_strategy_mask(),
             body_end_emitted: false,
             route_index: protocol.route_index(),
@@ -18895,5 +18949,137 @@ mod tests {
             mutating_html.contains("@view-transition{navigation:auto}"),
             "view-transition style still emits when enabled: {mutating_html}"
         );
+    }
+
+    #[test]
+    fn comp_id_and_component_index_divergence_preserves_shadow_and_light_bodies() {
+        // Adding a `client_fragments` entry whose key sorts before `b-light`
+        // shifts `component_index` relative to `CompId` (`b-light` gets CompId 0
+        // while `c-shadow` gets component_index 2, or vice versa). Static-link
+        // prepared Shadow DOM style must never leak into the Light-DOM component.
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><head>"),
+                    structural_fragment("head_end"),
+                    WebUIFragment::raw("</head><body><b-light>"),
+                    WebUIFragment::component("b-light"),
+                    WebUIFragment::raw("</b-light><c-shadow>"),
+                    WebUIFragment::component("c-shadow"),
+                    WebUIFragment::raw("</c-shadow></body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "b-light".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("LIGHT-BODY:"),
+                    WebUIFragment::signal("msg", false),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "c-shadow".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<template shadowrootmode=\"open\">"),
+                    structural_fragment("shadow_styles:c-shadow"),
+                    WebUIFragment::raw("SHADOW-STATIC</template>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.set_css_strategy(webui_protocol::CssStrategy::Link);
+        // `a-lazy` in client_fragments shifts component_index so CompId != component_index!
+        ir.client_fragments.insert(
+            "a-lazy".to_string(),
+            webui_protocol::ClientFragmentData {
+                owner: "b-light".to_string(),
+                entry: true,
+                ..Default::default()
+            },
+        );
+        ir.components.insert(
+            "b-light".to_string(),
+            webui_protocol::ComponentData {
+                uses_shadow_dom: false,
+                ..Default::default()
+            },
+        );
+        ir.components.insert(
+            "c-shadow".to_string(),
+            webui_protocol::ComponentData {
+                uses_shadow_dom: true,
+                css_href: "/c-shadow.css".to_string(),
+                ..Default::default()
+            },
+        );
+        ir.populate_style_closures(&["index.html"]);
+        let protocol = Protocol::new(ir);
+        let mut writer = TestWriter::new();
+        WebUIHandler::new()
+            .render(
+                &protocol,
+                &test_json!({"msg": "ok"}),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .expect("render with diverged CompId/component_index");
+        let html = writer.get_content();
+        assert!(
+            html.contains("<b-light>LIGHT-BODY:ok</b-light>"),
+            "html: {html}"
+        );
+        assert!(
+            html.contains("<c-shadow><template shadowrootmode=\"open\"><link rel=\"stylesheet\" href=\"&#x2F;c-shadow.css\" data-webui-resource=\"c-shadow\" data-webui-strategy=\"link\">SHADOW-STATIC</template></c-shadow>"),
+            "html: {html}"
+        );
+    }
+
+    #[test]
+    fn complex_double_colon_attribute_preserves_irregular_prop_name() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment {
+                        fragment: Some(Fragment::Attribute(Box::new(WebUIFragmentAttribute {
+                            name: "::readonly".to_string(),
+                            value: "locked".to_string(),
+                            complex: true,
+                            attr_start: true,
+                            ..Default::default()
+                        }))),
+                    },
+                    WebUIFragment::component("prop-host"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "prop-host".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::signal("readOnly", false)],
+                contains_boundary: false,
+            },
+        );
+        let protocol = Protocol::new(WebUIProtocol::new(fragments));
+        let mut writer = TestWriter::new();
+        WebUIHandler::new()
+            .render(
+                &protocol,
+                &test_json!({"locked": "YES"}),
+                &RenderOptions::new("index.html", "/"),
+                &mut writer,
+            )
+            .expect("render ::readonly");
+        assert_eq!(writer.get_content(), "YES");
     }
 }

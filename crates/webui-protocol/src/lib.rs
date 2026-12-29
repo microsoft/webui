@@ -3741,4 +3741,180 @@ mod tests {
             compact::shards::CompactShard::from_bytes(&shard_bytes).expect("decode shard");
         assert_eq!(shard, decoded_shard);
     }
+
+    #[test]
+    fn test_wup2_rejects_route_dag_and_oob_style_chunk_and_bad_slot_flags() {
+        // 1. Out-of-bounds style_closure_chunks must fail decode.
+        let mut proto = WebUIProtocol::default();
+        proto.fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("ok")],
+                contains_boundary: false,
+            },
+        );
+        proto.style_closures.insert(
+            "index.html".to_string(),
+            ComponentStyleClosure {
+                component_tags: Vec::new(),
+                style_chunks: vec![99],
+            },
+        );
+        let compact = CompactProtocol::from_ir(&proto).expect("lower");
+        let bytes = compact.to_bytes().expect("encode");
+        assert!(
+            CompactProtocol::from_bytes(&bytes).is_err(),
+            "out-of-bounds style_closure chunk index must be rejected during decode"
+        );
+
+        // 2. Diamond route DAG (two parents referencing the same child route) must fail decode.
+        let mut dag_proto = CompactProtocol::from_ir(&WebUIProtocol::new(HashMap::from([
+            (
+                "index.html".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::route_from(WebUiFragmentRoute {
+                        path: "/a".to_string(),
+                        fragment_id: "p-a".to_string(),
+                        children: vec![
+                            WebUiFragmentRoute {
+                                path: "b".to_string(),
+                                fragment_id: "p-a".to_string(),
+                                ..Default::default()
+                            },
+                            WebUiFragmentRoute {
+                                path: "c".to_string(),
+                                fragment_id: "p-a".to_string(),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    })],
+                    contains_boundary: false,
+                },
+            ),
+            (
+                "p-a".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("a")],
+                    contains_boundary: false,
+                },
+            ),
+        ])))
+        .expect("lower route tree");
+        // Point both children of route 0 to the same route index 1 (diamond DAG).
+        dag_proto.route_children = Box::from([1u32, 1u32]);
+        let dag_bytes = dag_proto.to_bytes().expect("encode dag");
+        assert!(
+            CompactProtocol::from_bytes(&dag_bytes).is_err(),
+            "diamond route DAG must be rejected to prevent O(2^N) traversal DoS"
+        );
+
+        // 3. Reserved slot_flags bit must fail decode.
+        let mut bad_flags = CompactProtocol::from_ir(&WebUIProtocol::new(HashMap::from([(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("ok")],
+                contains_boundary: false,
+            },
+        )])))
+        .expect("lower");
+        bad_flags.body.slot_flags[0] |= 0x80;
+        let bad_flag_bytes = bad_flags.to_bytes().expect("encode");
+        assert!(
+            CompactProtocol::from_bytes(&bad_flag_bytes).is_err(),
+            "reserved slot_flags bits must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_wup2_shard_patches_boundary_end_offset_and_rejects_dup_slots() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::boundary(0, "index.html", "hero", None),
+                    WebUIFragment::raw("hello"),
+                    WebUIFragment::boundary_end(0),
+                ],
+                contains_boundary: true,
+            },
+        );
+        let compact = CompactProtocol::from_ir(&WebUIProtocol::new(fragments)).expect("lower");
+        let shard = compact::shards::CompactShard {
+            build_id: "sha256:test".into(),
+            shard_id: 2,
+            name: "hero".into(),
+            depends_on: Box::default(),
+            global_slots: Box::from([0u32]),
+            body: compact.body,
+        };
+        let bytes = shard.to_bytes().expect("encode shard");
+        let decoded = compact::shards::CompactShard::from_bytes(&bytes).expect("decode shard");
+        assert_eq!(
+            decoded, shard,
+            "decoded shard must restore Boundary.end_offset"
+        );
+        assert!(matches!(
+            decoded.body.ops[0],
+            CompactOp::Boundary { end_offset: 2, .. }
+        ));
+
+        // Duplicate global_slots must be rejected.
+        let mut dup = decoded.clone();
+        dup.body.slot_offsets = Box::from([0u32, 3, 3]);
+        dup.body.slot_flags = Box::from([0u8, 0]);
+        dup.global_slots = Box::from([5u32, 5u32]);
+        let dup_bytes = dup.to_bytes().expect("encode dup shard");
+        assert!(compact::shards::CompactShard::from_bytes(&dup_bytes).is_err());
+    }
+
+    #[test]
+    fn test_wup2_root_virtual_for_handles_closed_siblings_comments_and_nested_wrappers() {
+        let vcfg = Some(VirtualRepeatConfig {
+            row_size: 40.0,
+            ..Default::default()
+        });
+        let mut fragments = HashMap::new();
+        // Preceding closed sibling + HTML comment + void tag -> still root-level virtual <for>.
+        fragments.insert(
+            "root-vlist".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!-- rows --><h2>Title</h2><hr>"),
+                    WebUIFragment::for_loop_with_virtual("row", "rows", "for-a", vcfg.clone()),
+                ],
+                contains_boundary: false,
+            },
+        );
+        // Raw chunk starting with `</span><div>` opens a wrapper -> NOT root-level virtual <for>.
+        fragments.insert(
+            "nested-vlist".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<span>hdr</span><div>"),
+                    WebUIFragment::for_loop_with_virtual("row", "rows", "for-b", vcfg),
+                    WebUIFragment::raw("</div>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert("for-a".to_string(), FragmentList::default());
+        fragments.insert("for-b".to_string(), FragmentList::default());
+
+        let compact = CompactProtocol::from_ir(&WebUIProtocol::new(fragments)).expect("lower");
+        let root_slot = compact.named_root("root-vlist").expect("root-vlist");
+        let nested_slot = compact.named_root("nested-vlist").expect("nested-vlist");
+        assert_ne!(
+            compact.body.slot_flags(root_slot.0 as usize) & compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
+            0,
+            "preceding closed sibling, comment, and void tag must preserve SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+        assert_eq!(
+            compact.body.slot_flags(nested_slot.0 as usize)
+                & compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
+            0,
+            "virtual <for> inside an open <div> wrapper must not set SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+    }
 }

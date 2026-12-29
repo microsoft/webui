@@ -101,7 +101,8 @@ proptest! {
     #[test]
     fn protocol_maps_conditions_and_packed_closures_roundtrip(
         tokens in prop::collection::vec(arb_ident(), 0..6),
-        chunks in prop::collection::vec(0u32..5000u32, 0..8),
+        chunk_count in 0usize..8usize,
+        raw_chunks in prop::collection::vec(0u32..8u32, 0..8),
         cond in arb_condition_expr(),
         comp_a in arb_component_data(),
         comp_b in arb_component_data(),
@@ -111,6 +112,14 @@ proptest! {
             Just(CssStrategy::Module),
         ],
     ) {
+        let chunks: Vec<u32> = if chunk_count == 0 {
+            Vec::new()
+        } else {
+            raw_chunks
+                .into_iter()
+                .map(|c| c % u32::try_from(chunk_count).unwrap_or(1))
+                .collect()
+        };
         let mut fragments = HashMap::new();
         fragments.insert(
             "index.html".to_string(),
@@ -136,6 +145,15 @@ proptest! {
         protocol.set_css_strategy(strategy);
         protocol.components.insert("a-card".to_string(), comp_a);
         protocol.components.insert("b-card".to_string(), comp_b);
+        for i in 0..chunk_count {
+            protocol.style_chunks.push(webui_protocol::StyleChunk {
+                name: format!("chunk-{i}"),
+                css: ".c{display:block}".to_string(),
+                css_href: format!("/chunk-{i}.css"),
+                component_tags: vec!["a-card".to_string()],
+                css_strategy: None,
+            });
+        }
         protocol.style_closures.insert(
             "index.html".to_string(),
             ComponentStyleClosure {

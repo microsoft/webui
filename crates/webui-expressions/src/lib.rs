@@ -181,14 +181,22 @@ fn eval_bytecode_impl<R: ValueResolver>(
             COND_OP_NOT => acc = !acc,
             COND_OP_AND_SKIP => {
                 let skip = read_cond_varint(tape, &mut pc)? as usize;
+                let target = pc.checked_add(skip).ok_or_else(malformed_bytecode_error)?;
+                if skip == 0 || target > tape.len() {
+                    return Err(malformed_bytecode_error());
+                }
                 if !acc {
-                    pc = pc.checked_add(skip).ok_or_else(malformed_bytecode_error)?;
+                    pc = target;
                 }
             }
             COND_OP_OR_SKIP => {
                 let skip = read_cond_varint(tape, &mut pc)? as usize;
+                let target = pc.checked_add(skip).ok_or_else(malformed_bytecode_error)?;
+                if skip == 0 || target > tape.len() {
+                    return Err(malformed_bytecode_error());
+                }
                 if acc {
-                    pc = pc.checked_add(skip).ok_or_else(malformed_bytecode_error)?;
+                    pc = target;
                 }
             }
             COND_OP_ERR_MIXED => return Err(ExpressionError::MixedOperators),
@@ -1600,6 +1608,27 @@ mod tests {
                     "err mismatch for {cond:?} on {state}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_bytecode_rejects_malformed_zero_and_oob_skip_jumps() {
+        let strings = StringPool::default();
+        let bad_tapes: &[&[u8]] = &[
+            &[COND_OP_LIT_FALSE, COND_OP_AND_SKIP, 50],
+            &[COND_OP_LIT_TRUE, COND_OP_AND_SKIP, 50],
+            &[COND_OP_LIT_FALSE, COND_OP_AND_SKIP, 0],
+            &[COND_OP_LIT_TRUE, COND_OP_OR_SKIP, 50],
+            &[COND_OP_LIT_FALSE, COND_OP_OR_SKIP, 0],
+        ];
+        for tape in bad_tapes {
+            assert!(
+                matches!(
+                    evaluate_bytecode_with_state_resolver(tape, &strings, |_| None),
+                    Err(ExpressionError::Evaluation(_))
+                ),
+                "malformed jump tape {tape:?} must return Evaluation error"
+            );
         }
     }
 }

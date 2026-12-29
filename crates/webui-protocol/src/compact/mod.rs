@@ -81,6 +81,14 @@ pub const SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR: u8 = 1 << 2;
 /// Sentinel slot emitted only for dangling target IDs in malformed/test protocols
 /// so runtime reports `MissingFragment(exact_name)` and `to_ir()` stays lossless.
 pub const SLOT_FLAG_MISSING: u8 = 1 << 3;
+/// Precomputed bit indicating this slot has an entry in `CompactProtocol.named_roots`
+/// so `slot_name(slot)` rejects unnamed `<if>`/`<for>` slots in O(1) without scanning.
+pub const SLOT_FLAG_NAMED: u8 = 1 << 4;
+pub(crate) const SLOT_FLAGS_WIRE_MASK: u8 = SLOT_FLAG_CONTAINS_BOUNDARY
+    | SLOT_FLAG_HAS_ROUTES
+    | SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR
+    | SLOT_FLAG_MISSING
+    | SLOT_FLAG_NAMED;
 
 // ── Signal flags (`CompactOp::Signal.flags`) ────────────────────────────
 pub const SIGNAL_FLAG_RAW: u8 = 1 << 0;
@@ -898,11 +906,12 @@ impl CompactProtocol {
         self.route_tags.get(s..e).unwrap_or(&[])
     }
 
-    /// Look up the authored string name of a fragment slot in O(1) when named.
+    /// Look up the authored string name of a fragment slot in O(1) for both named
+    /// canonical slots and unnamed synthetic slots.
     #[inline]
     #[must_use]
     pub fn slot_name(&self, slot: FragId) -> Option<&str> {
-        if slot.is_none() {
+        if slot.is_none() || (self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_NAMED) == 0 {
             return None;
         }
         if let Some(&(sid, fid)) = self.named_roots.get(slot.0 as usize) {
@@ -1012,6 +1021,25 @@ impl CompactProtocol {
         index
     }
 
+    /// Owned version of [`Self::style_chunk_index`] for once-per-protocol caching on `Protocol`.
+    #[must_use]
+    pub fn style_chunk_index_owned(&self) -> std::collections::HashMap<String, u32> {
+        let mut index = std::collections::HashMap::new();
+        for (pos, chunk) in self.style_chunks.iter().enumerate() {
+            let Ok(pos_u32) = u32::try_from(pos) else {
+                break;
+            };
+            let s = chunk.tags_start as usize;
+            let e = s.saturating_add(chunk.tags_len as usize);
+            let members = self.style_chunk_tags.get(s..e).unwrap_or(&[]);
+            index.reserve(members.len());
+            for &tag_id in members {
+                index.insert(self.str(tag_id).to_owned(), pos_u32);
+            }
+        }
+        index
+    }
+
     /// Number of delivery units `closure` walks in cascade order.
     #[inline]
     #[must_use]
@@ -1025,12 +1053,15 @@ impl CompactProtocol {
 
     /// Resolve one position of `closure` to the resource that delivers it.
     #[must_use]
-    pub fn style_closure_unit<'a>(
+    pub fn style_closure_unit<'a, S>(
         &'a self,
         closure: &CompactStyleClosure,
-        chunk_index: &std::collections::HashMap<&str, u32>,
+        chunk_index: &std::collections::HashMap<S, u32>,
         position: usize,
-    ) -> Option<crate::StyleClosureUnit<'a>> {
+    ) -> Option<crate::StyleClosureUnit<'a>>
+    where
+        S: std::borrow::Borrow<str> + Eq + std::hash::Hash,
+    {
         let chunks = self.style_closure_chunks(closure);
         let chunk_idx = if chunks.is_empty() {
             let tags = self.style_closure_tags(closure);

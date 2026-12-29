@@ -108,7 +108,12 @@ impl LazyIndex {
     }
 
     #[inline]
-    pub(super) fn steps(&self, slot: usize, ops: &[CompactOp]) -> &[Step] {
+    pub(super) fn steps(
+        &self,
+        slot: usize,
+        ops: &[CompactOp],
+        attr_ext: &[webui_protocol::compact::CompactAttrExt],
+    ) -> &[Step] {
         if self.flags.get(slot).copied().unwrap_or(0) == 0 {
             return &[];
         }
@@ -118,13 +123,17 @@ impl LazyIndex {
         if let Some(steps) = cell.get() {
             return steps;
         }
-        Self::init_steps_cold(cell, ops)
+        Self::init_steps_cold(cell, ops, attr_ext)
     }
 
     #[cold]
     #[inline(never)]
-    fn init_steps_cold<'a>(cell: &'a OnceLock<Box<[Step]>>, ops: &[CompactOp]) -> &'a [Step] {
-        cell.get_or_init(|| compile_steps(ops).into_boxed_slice())
+    fn init_steps_cold<'a>(
+        cell: &'a OnceLock<Box<[Step]>>,
+        ops: &[CompactOp],
+        attr_ext: &[webui_protocol::compact::CompactAttrExt],
+    ) -> &'a [Step] {
+        cell.get_or_init(|| compile_steps(ops, attr_ext).into_boxed_slice())
     }
 }
 
@@ -169,7 +178,10 @@ fn propagate(flags: &mut [u8], offsets: &[u32], parents: &[u32]) {
 
 #[cold]
 #[inline(never)]
-fn compile_steps(ops: &[CompactOp]) -> Vec<Step> {
+fn compile_steps(
+    ops: &[CompactOp],
+    attr_ext: &[webui_protocol::compact::CompactAttrExt],
+) -> Vec<Step> {
     let mut steps = Vec::new();
     let mut attributes: Option<u32> = None;
     for (position, &op) in ops.iter().enumerate() {
@@ -179,8 +191,13 @@ fn compile_steps(ops: &[CompactOp]) -> Vec<Step> {
             CompactOp::Attribute { flags, .. } if (flags & ATTR_FLAG_START) != 0 => {
                 attributes = Some(pos);
             }
-            CompactOp::AttributeExt(_) => {
-                // `attr_start` checked via `attr_ext` if ever needed; keep step start conservative.
+            CompactOp::AttributeExt(idx) => {
+                if attr_ext
+                    .get(idx as usize)
+                    .is_some_and(|ext| (ext.flags & ATTR_FLAG_START) != 0)
+                {
+                    attributes = Some(pos);
+                }
             }
             CompactOp::Component { .. } => {
                 steps.push(Step::Component {

@@ -398,7 +398,7 @@ mod tests {
             style_resources_requiring_escape: protocol.style_resources_requiring_escape(),
             inline_style_source_ineligible: protocol.inline_style_source_ineligible(),
             prepared_shadow_styles: protocol.prepared_shadow_styles(),
-            style_chunk_index: protocol.protocol().style_chunk_index(),
+            style_chunk_index: protocol.style_chunk_index(),
             css_strategy_mask: protocol.css_strategy_mask(),
             head_inject: None,
             body_inject: None,

@@ -235,6 +235,7 @@ pub(crate) fn decode_routes_sec(
         });
     }
 
+    let mut has_parent = vec![false; n];
     let mut route_children = Vec::new();
     for (idx, r) in routes.iter_mut().enumerate() {
         let start = u32::try_from(route_children.len()).map_err(|_| WupError::VarintOverflow)?;
@@ -244,8 +245,12 @@ pub(crate) fn decode_routes_sec(
         }
         for _ in 0..len {
             let child = read_varint(input)?;
-            // Pre-order DFS requires child index > parent index, guaranteeing acyclicity in O(1).
-            if (child as usize) <= idx || (child as usize) >= n {
+            // Pre-order DFS requires child index > parent index, guaranteeing acyclicity in O(1),
+            // and each route may have at most one parent (strict tree, never a diamond DAG).
+            if (child as usize) <= idx
+                || (child as usize) >= n
+                || std::mem::replace(&mut has_parent[child as usize], true)
+            {
                 return Err(WupError::InvalidRouteTree);
             }
             route_children.push(child);

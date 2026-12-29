@@ -1195,9 +1195,7 @@ impl ContinuationVm {
         }
         self.open_repeats = self.open_repeats.saturating_sub(1);
         if let Some(plugin) = context.plugin.as_mut() {
-            let fragment_id = protocol
-                .fragment_id(frame.slot)
-                .ok_or_else(|| unknown_fragment_slot_error(frame.slot))?;
+            let fragment_id = protocol.fragment_id(frame.slot).unwrap_or("");
             plugin.on_for_end(fragment_id, context.writer)?;
         }
         Ok(())

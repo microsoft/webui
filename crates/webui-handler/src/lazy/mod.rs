@@ -145,7 +145,12 @@ impl<'protocol, 'state> Selection<'protocol, 'state> {
                 matched,
             } => {
                 let ops = self.input.protocol.body.slot_ops(slot);
-                let Some(&step) = self.input.index.steps(slot, ops).get(next) else {
+                let Some(&step) = self
+                    .input
+                    .index
+                    .steps(slot, ops, &self.input.protocol.body.attr_ext)
+                    .get(next)
+                else {
                     return Ok(());
                 };
                 let consumed = match (step, matched) {

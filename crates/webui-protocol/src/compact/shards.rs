@@ -126,7 +126,7 @@ fn decode_shard_v2(input: &mut &[u8]) -> std::result::Result<CompactShard, WupEr
     }
 
     let (
-        Some(body),
+        Some(mut body),
         Some(ShardHeaderFields {
             build_id,
             shard_id,
@@ -141,6 +141,7 @@ fn decode_shard_v2(input: &mut &[u8]) -> std::result::Result<CompactShard, WupEr
     if global_slots.len() != body.slot_count() || build_id.is_empty() || name.is_empty() {
         return Err(WupError::InvalidStructure);
     }
+    validate_shard_body_and_slots(&mut body, &global_slots)?;
     Ok(CompactShard {
         build_id,
         shard_id,
@@ -149,4 +150,56 @@ fn decode_shard_v2(input: &mut &[u8]) -> std::result::Result<CompactShard, WupEr
         global_slots,
         body,
     })
+}
+
+/// Validate shard-local slot uniqueness, boundary nesting/balance (patching
+/// `end_offset`), and `SLOT_FLAG_HAS_ROUTES`.
+fn validate_shard_body_and_slots(
+    body: &mut CompactBodyBlock,
+    global_slots: &[u32],
+) -> std::result::Result<(), WupError> {
+    let mut seen_slots = std::collections::HashSet::with_capacity(global_slots.len());
+    for &gs in global_slots {
+        if !seen_slots.insert(gs) {
+            return Err(WupError::InvalidStructure);
+        }
+    }
+    let slot_count = body.slot_count();
+    for slot in 0..slot_count {
+        let start = body.slot_offsets[slot] as usize;
+        let end = body.slot_offsets[slot + 1] as usize;
+        let mut open: Option<usize> = None;
+        let mut has_routes = false;
+        for op_idx in start..end {
+            match body.ops[op_idx] {
+                super::CompactOp::Route(_) => has_routes = true,
+                super::CompactOp::Boundary { .. } => {
+                    if open.is_some() {
+                        return Err(WupError::UnbalancedBoundary);
+                    }
+                    open = Some(op_idx);
+                }
+                super::CompactOp::BoundaryEnd(_) => {
+                    let Some(open_op_idx) = open.take() else {
+                        return Err(WupError::UnbalancedBoundary);
+                    };
+                    let local_end =
+                        u32::try_from(op_idx - start).map_err(|_| WupError::VarintOverflow)?;
+                    if let super::CompactOp::Boundary { end_offset, .. } =
+                        &mut body.ops[open_op_idx]
+                    {
+                        *end_offset = local_end;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if open.is_some() {
+            return Err(WupError::UnbalancedBoundary);
+        }
+        if has_routes {
+            body.slot_flags[slot] |= super::SLOT_FLAG_HAS_ROUTES;
+        }
+    }
+    Ok(())
 }
