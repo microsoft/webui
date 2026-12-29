@@ -530,3 +530,194 @@ fn full_ssr_partial_nav_hybrid_handoff_lazy_and_streaming_match_monolith_byte_fo
         "sharded borrowed stream_response must match monolith byte-for-byte"
     );
 }
+
+#[test]
+fn non_shell_shard_dashed_and_complex_props_match_monolith() {
+    let dir = TempDir::new().expect("tempdir");
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Props</title></head><body><route path="/" component="app-shell"><route path="/mail" component="mail-page"></route><route path="/calendar" component="calendar-page"></route></route></body></html>"#,
+        ),
+        (
+            "app-shell.html",
+            "<template><main><outlet></outlet></main></template>",
+        ),
+        (
+            "mail-page.html",
+            r#"<template><mail-card card-title="Urgent Inbox" :detail-items="{{items}}"></mail-card></template>"#,
+        ),
+        (
+            "mail-card.html",
+            r#"<template><h2>{{cardTitle}}</h2><ul><for each="entry in detailItems"><li>{{entry}}</li></for></ul></template>"#,
+        ),
+        ("calendar-page.html", "<template><p>Calendar</p></template>"),
+    ];
+    for (name, content) in files {
+        fs::write(dir.path().join(name), content).expect("write fixture");
+    }
+
+    let built = build(BuildOptions {
+        app_dir: dir.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        protocol_shards: Some(ProtocolShardOptions::default()),
+        ..BuildOptions::default()
+    })
+    .expect("build sharded props fixture");
+    let shards_out = built.protocol_shards.as_ref().expect("shards output");
+
+    let mono = Arc::new(Protocol::from_protobuf(&built.protocol_bytes).expect("mono"));
+    let sharded =
+        Arc::new(Protocol::from_shell_protobuf(&shards_out.shell.bytes).expect("sharded"));
+    let mut route = sharded
+        .prepare_shard_route("index.html", "/mail", ShardPlanMode::Buffered)
+        .expect("prepare /mail");
+    assert!(
+        !route.required_shard_ids().is_empty(),
+        "mail route must live in a non-shell shard"
+    );
+    for &id in route.missing_shard_ids() {
+        let bytes = &shards_out
+            .shards
+            .iter()
+            .find(|s| s.id == id)
+            .expect("shard")
+            .bytes;
+        sharded.load_shard(id, bytes).expect("load shard");
+    }
+    assert!(route.refresh().expect("refresh"));
+
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let state = json!({ "items": ["alpha", "beta"] });
+    let mono_html = render_doc(&handler, &mono, &state, "/mail").expect("mono render");
+    let mut sharded_out = StringWriter(String::new());
+    route
+        .render_with(
+            &handler,
+            &state,
+            &RenderOptions::new("index.html", "/mail"),
+            &mut sharded_out,
+        )
+        .expect("sharded render");
+
+    assert!(
+        mono_html.contains("<h2>Urgent Inbox</h2>"),
+        "expected camelCased dataTitle prop: {mono_html}"
+    );
+    assert!(
+        mono_html.contains("<li>alpha</li>") && mono_html.contains("<li>beta</li>"),
+        "expected camelCased :detail-items complex prop: {mono_html}"
+    );
+    assert_eq!(
+        sharded_out.0, mono_html,
+        "non-shell shard dashed and :complex props must match monolith byte-for-byte"
+    );
+}
+
+#[test]
+fn sharded_streaming_fast_v2_if_with_boundary_pairs_start_and_end_markers() {
+    use webui_handler::plugin::fast_v2::FastV2HydrationPlugin;
+
+    let dir = TempDir::new().expect("tempdir");
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>FastStream</title></head><body><route path="/" component="app-shell"><route path="/mail" component="mail-page"></route><route path="/calendar" component="calendar-page"></route></route></body></html>"#,
+        ),
+        (
+            "app-shell.html",
+            r#"<f-template name="app-shell" shadowrootmode="open"><template><outlet></outlet></template></f-template>"#,
+        ),
+        (
+            "mail-page.html",
+            r#"<f-template name="mail-page" shadowrootmode="open"><template><f-when value="{{show}}"><boundary name="panel"><p>Ready {{msg}}</p></boundary></f-when></template></f-template>"#,
+        ),
+        (
+            "calendar-page.html",
+            r#"<f-template name="calendar-page" shadowrootmode="open"><template><p>Cal</p></template></f-template>"#,
+        ),
+    ];
+    for (name, content) in files {
+        fs::write(dir.path().join(name), content).expect("write fixture");
+    }
+
+    let built = build(BuildOptions {
+        app_dir: dir.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Shadow,
+        plugin: Some(Plugin::FastV2),
+        protocol_shards: Some(ProtocolShardOptions::default()),
+        ..BuildOptions::default()
+    })
+    .expect("build sharded fast-v2 fixture");
+    let shards_out = built.protocol_shards.as_ref().expect("shards output");
+
+    let sharded =
+        Arc::new(Protocol::from_shell_protobuf(&shards_out.shell.bytes).expect("sharded"));
+    let mut route = sharded
+        .prepare_shard_route("index.html", "/mail", ShardPlanMode::Streaming)
+        .expect("prepare streaming /mail");
+    for &id in route.missing_shard_ids() {
+        let bytes = &shards_out
+            .shards
+            .iter()
+            .find(|s| s.id == id)
+            .expect("shard")
+            .bytes;
+        sharded.load_shard(id, bytes).expect("load shard");
+    }
+    assert!(route.refresh().expect("refresh"));
+
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(FastV2HydrationPlugin::new())
+    }));
+    let mut session = route
+        .stream_response(
+            Arc::clone(&handler),
+            SessionOptions::new("index.html", "/mail"),
+        )
+        .expect("open sharded streaming session");
+    let state = json!({ "show": true, "msg": "hi" });
+    let mut output = String::new();
+    let s1 = session.start(&state).expect("start");
+    output.push_str(std::str::from_utf8(&s1.bytes).expect("utf8"));
+    let bid = s1.boundary.expect("expected boundary").instance_id;
+    let s2 = session
+        .resume(bid, &state, webui::BoundaryMode::Final)
+        .expect("resume");
+    output.push_str(std::str::from_utf8(&s2.bytes).expect("utf8"));
+    let s3 = session.advance().expect("finish");
+    output.push_str(std::str::from_utf8(&s3.bytes).expect("utf8"));
+    assert!(s3.done);
+
+    let starts: Vec<&str> = output
+        .match_indices("<!--fe-b$$start$$")
+        .map(|(i, _)| {
+            let tail = &output[i + "<!--fe-b$$start$$".len()..];
+            let end = tail.find("$$fe-b-->").expect("end of start marker");
+            &tail[..end]
+        })
+        .collect();
+    let ends: Vec<&str> = output
+        .match_indices("<!--fe-b$$end$$")
+        .map(|(i, _)| {
+            let tail = &output[i + "<!--fe-b$$end$$".len()..];
+            let end = tail.find("$$fe-b-->").expect("end of end marker");
+            &tail[..end]
+        })
+        .collect();
+    assert!(
+        !starts.is_empty(),
+        "expected FAST v2 <if> binding markers in sharded streaming output: {output}"
+    );
+    let mut sorted_starts = starts.clone();
+    let mut sorted_ends = ends.clone();
+    sorted_starts.sort_unstable();
+    sorted_ends.sort_unstable();
+    assert_eq!(
+        sorted_starts, sorted_ends,
+        "sharded streaming FAST v2 start/end marker payloads must match: {output}"
+    );
+}

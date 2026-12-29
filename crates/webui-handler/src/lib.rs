@@ -1320,10 +1320,15 @@ pub(crate) fn structural_signal_value(value: &str, flags: u8) -> Option<&str> {
 #[inline]
 pub(crate) fn plugin_fragment_id<'a>(
     protocol: &'a CompactProtocol,
+    #[cfg(feature = "shards")] resident: Option<&'a crate::shards::store::ResidentSnapshot>,
     slot: FragId,
     buf: &'a mut [u8; 16],
 ) -> &'a str {
-    if let Some(name) = protocol.slot_name(slot) {
+    #[cfg(feature = "shards")]
+    let resolved = resolve_slot_name(protocol, resident, slot);
+    #[cfg(not(feature = "shards"))]
+    let resolved = resolve_slot_name(protocol, slot);
+    if let Some(name) = resolved {
         return name;
     }
     let mut digits_buf = [0u8; 20];
@@ -4569,7 +4574,13 @@ impl WebUIHandler {
     ) -> Result<()> {
         let mut id_buf = [0u8; 16];
         let frag_id = if context.plugin.is_some() {
-            plugin_fragment_id(context.protocol, for_loop.target, &mut id_buf)
+            plugin_fragment_id(
+                context.protocol,
+                #[cfg(feature = "shards")]
+                context.resident_shards,
+                for_loop.target,
+                &mut id_buf,
+            )
         } else {
             ""
         };
@@ -4674,7 +4685,13 @@ impl WebUIHandler {
 
         let mut id_buf = [0u8; 16];
         let frag_id = if context.plugin.is_some() {
-            plugin_fragment_id(context.protocol, for_loop.target, &mut id_buf)
+            plugin_fragment_id(
+                context.protocol,
+                #[cfg(feature = "shards")]
+                context.resident_shards,
+                for_loop.target,
+                &mut id_buf,
+            )
         } else {
             ""
         };
@@ -5260,13 +5277,13 @@ impl WebUIHandler {
         let condition_met = self.evaluate_condition(cond, context)?;
         let mut id_buf = [0u8; 16];
         let frag_id = if lazy || context.plugin.is_some() {
-            #[cfg(feature = "shards")]
-            let resolved_name =
-                resolve_slot_name(context.protocol, context.resident_shards, target);
-            #[cfg(not(feature = "shards"))]
-            let resolved_name = resolve_slot_name(context.protocol, target);
-            resolved_name
-                .unwrap_or_else(|| plugin_fragment_id(context.protocol, target, &mut id_buf))
+            plugin_fragment_id(
+                context.protocol,
+                #[cfg(feature = "shards")]
+                context.resident_shards,
+                target,
+                &mut id_buf,
+            )
         } else {
             ""
         };

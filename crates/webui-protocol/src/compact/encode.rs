@@ -324,19 +324,7 @@ fn count_fragment_list_strings(list: &FragmentList, spb: &mut StringPoolBuilder)
                     count_condition_strings(c, |s| spb.count(s));
                 }
             }
-            Some(Fragment::Attribute(attr)) => {
-                if attr.attr_skip {
-                    spb.count(&attr.name);
-                } else {
-                    let stripped = attr.name.strip_prefix(':').unwrap_or(&attr.name);
-                    let camel = attribute_to_camel(stripped);
-                    spb.register_prop_override(&attr.name, camel);
-                }
-                spb.count(&attr.value);
-                if let Some(ref ct) = attr.condition_tree {
-                    count_condition_strings(ct, |s| spb.count(s));
-                }
-            }
+            Some(Fragment::Attribute(attr)) => count_attribute_strings(attr, spb),
             Some(Fragment::Boundary(b)) => {
                 spb.count(&b.owner_fragment_id);
                 spb.count(&b.name);
@@ -1099,15 +1087,23 @@ fn count_fragment_list_strings_body_only(list: &FragmentList, spb: &mut StringPo
                     count_condition_strings(c, |s| spb.count(s));
                 }
             }
-            Some(Fragment::Attribute(attr)) => {
-                spb.count(&attr.name);
-                spb.count(&attr.value);
-                if let Some(ref ct) = attr.condition_tree {
-                    count_condition_strings(ct, |s| spb.count(s));
-                }
-            }
+            Some(Fragment::Attribute(attr)) => count_attribute_strings(attr, spb),
             _ => {}
         }
+    }
+}
+
+fn count_attribute_strings(attr: &WebUiFragmentAttribute, spb: &mut StringPoolBuilder) {
+    if attr.attr_skip {
+        spb.count(&attr.name);
+    } else {
+        let stripped = attr.name.strip_prefix(':').unwrap_or(&attr.name);
+        let camel = attribute_to_camel(stripped);
+        spb.register_prop_override(&attr.name, camel);
+    }
+    spb.count(&attr.value);
+    if let Some(ref ct) = attr.condition_tree {
+        count_condition_strings(ct, |s| spb.count(s));
     }
 }
 

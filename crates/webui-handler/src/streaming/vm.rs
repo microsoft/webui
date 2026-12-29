@@ -661,6 +661,8 @@ impl ContinuationVm {
                         let mut id_buf = [0u8; 16];
                         let fragment_id = crate::plugin_fragment_id(
                             protocol.protocol(),
+                            #[cfg(feature = "shards")]
+                            context.resident_shards,
                             FragId(slot),
                             &mut id_buf,
                         );
@@ -1120,11 +1122,13 @@ impl ContinuationVm {
             record_checkpoint_tag(context, lazy_name);
         }
         let mut id_buf = [0u8; 16];
-        let frag_name = if !lazy_name.is_empty() {
-            lazy_name
-        } else {
-            crate::plugin_fragment_id(protocol.protocol(), target, &mut id_buf)
-        };
+        let frag_name = crate::plugin_fragment_id(
+            protocol.protocol(),
+            #[cfg(feature = "shards")]
+            context.resident_shards,
+            target,
+            &mut id_buf,
+        );
         if let Some(plugin) = context.plugin.as_mut() {
             plugin.on_if_start(frag_name, context.writer)?;
         }
@@ -1165,7 +1169,13 @@ impl ContinuationVm {
         };
         if let Some(plugin) = context.plugin.as_mut() {
             let mut id_buf = [0u8; 16];
-            let frag_name = crate::plugin_fragment_id(compact, for_loop.target, &mut id_buf);
+            let frag_name = crate::plugin_fragment_id(
+                compact,
+                #[cfg(feature = "shards")]
+                context.resident_shards,
+                for_loop.target,
+                &mut id_buf,
+            );
             plugin.on_for_start(frag_name, context.writer)?;
         }
         let saved_value = context.local_vars.remove(item_name);
@@ -1229,8 +1239,13 @@ impl ContinuationVm {
         self.open_repeats = self.open_repeats.saturating_sub(1);
         if let Some(plugin) = context.plugin.as_mut() {
             let mut id_buf = [0u8; 16];
-            let fragment_id =
-                crate::plugin_fragment_id(protocol.protocol(), FragId(frame.slot), &mut id_buf);
+            let fragment_id = crate::plugin_fragment_id(
+                protocol.protocol(),
+                #[cfg(feature = "shards")]
+                context.resident_shards,
+                FragId(frame.slot),
+                &mut id_buf,
+            );
             plugin.on_for_end(fragment_id, context.writer)?;
         }
         Ok(())
