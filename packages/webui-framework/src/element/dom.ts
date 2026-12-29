@@ -184,18 +184,9 @@ export function registerAotTemplates(
 ): void {
   checkBuildId(buildId);
   const keys = Object.keys(templates);
-  let hasNew = keys.length === 0;
-  for (let i = 0; i < keys.length; i++) {
-    if (aotRegistry.get(keys[i]) !== templates[keys[i]]) {
-      hasNew = true;
-      break;
-    }
-  }
-  if (!hasNew) return;
+  if (keys.length && keys.every((k) => aotRegistry.get(k) === templates[k])) return;
   if (componentStyles) applyAotStyles(componentStyles);
-  for (let i = 0; i < keys.length; i++) {
-    registerOneAot(keys[i], templates[keys[i]]);
-  }
+  for (let i = 0; i < keys.length; i++) registerOneAot(keys[i], templates[keys[i]]);
 }
 
 /** Unique sentinel for uncached SSR slots (distinct from `undefined` and `null`). */
@@ -761,16 +752,18 @@ export function _pb(
   h: AotHost,
   t: readonly (Node | undefined)[],
   s: AotScope | undefined,
-  k: string | undefined,
+  k: string | number | undefined,
   rk: boolean,
   d: readonly (number | string)[],
 ): void {
+  const isMask = typeof k === 'number';
   for (let i = 0; i < d.length; ) {
+    const bit = isMask ? (d[i++] as number) : 0;
     const root = d[i++] as string;
     const slot = d[i++] as number;
     const op = d[i++] as number;
     const attr = op ? (d[i++] as string) : '';
-    if ((k === void 0 || k === root) && (!rk || _hs(h, s, root))) {
+    if ((isMask ? (k & bit) : (k === void 0 || k === root)) && (!rk || _hs(h, s, root))) {
       const val = s
         ? _rs(h, s, root)
         : h.$ts

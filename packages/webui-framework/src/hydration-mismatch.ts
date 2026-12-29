@@ -181,13 +181,14 @@ export function reportAotHydrationMismatch(
     : createReadOnlyHostProxy(host, probeDoc);
   const mismatched: string[] = [];
   for (const path of writes) {
-    if (spec.dk && !spec.dk.includes(path)) continue;
+    const idx = spec.dk ? spec.dk.indexOf(path) : -1;
+    if (spec.dk && idx < 0) continue;
     const perPathFrag = ssrClone.cloneNode(true) as DocumentFragment;
     let probeView: AotView | undefined;
     try {
       probeView = hydrateRoot(proxyHost, spec.r, perPathFrag);
       const before = snapshotView(probeView);
-      probeView.up(proxyHost, probeView, void 0, path, true, false);
+      probeView.up(proxyHost, probeView, void 0, (spec.bm ? 1 << idx : path) as string, true, false);
       const after = snapshotView(probeView);
       if (!snapshotsEqual(before, after)) mismatched.push(path);
     } catch {

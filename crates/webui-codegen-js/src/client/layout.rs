@@ -344,3 +344,220 @@ pub(crate) fn can_unroll_mount_html(html: &str, layout: &[usize]) -> bool {
     }
     start_tags == layout.len() - 1
 }
+
+fn is_disallowed_empty_scan_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "svg"
+            | "math"
+            | "template"
+            | "noscript"
+            | "script"
+            | "style"
+            | "textarea"
+            | "title"
+            | "select"
+            | "optgroup"
+            | "option"
+            | "colgroup"
+            | "rb"
+            | "rt"
+            | "rtc"
+            | "rp"
+            | "outlet"
+            | "iframe"
+            | "xmp"
+            | "plaintext"
+    )
+}
+
+fn is_explicit_table_child(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "thead" | "tbody" | "tfoot" | "caption"
+    )
+}
+
+fn scan_start_tag_attrs(bytes: &[u8], start: usize) -> Option<(usize, bool, bool)> {
+    let len = bytes.len();
+    let mut cursor = start;
+    let mut quote: Option<u8> = None;
+    let mut last_non_ws = 0u8;
+    let mut has_is = false;
+    while cursor < len {
+        let b = bytes[cursor];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            cursor += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            last_non_ws = b;
+        } else if b == b'>' {
+            return Some((cursor + 1, last_non_ws == b'/', has_is));
+        } else {
+            if cursor > start
+                && bytes[cursor - 1].is_ascii_whitespace()
+                && cursor + 2 <= len
+                && bytes[cursor].eq_ignore_ascii_case(&b'i')
+                && bytes[cursor + 1].eq_ignore_ascii_case(&b's')
+                && (cursor + 2 == len
+                    || bytes[cursor + 2] == b'='
+                    || bytes[cursor + 2].is_ascii_whitespace()
+                    || bytes[cursor + 2] == b'>'
+                    || bytes[cursor + 2] == b'/')
+            {
+                has_is = true;
+            }
+            if !b.is_ascii_whitespace() {
+                last_non_ws = b;
+            }
+        }
+        cursor += 1;
+    }
+    None
+}
+
+struct EmptyScanFrame<'a> {
+    slot: usize,
+    tag: &'a str,
+    cls: u8,
+    has_content: bool,
+    eligible: bool,
+}
+
+/// Deterministically identify pre-order element indices `1..layout.len()` in `html`
+/// that are guaranteed to parse with exact 1:1 layout alignment and zero child nodes
+/// (no elements, no text/whitespace, no comments, and not a custom element or `<table>`).
+#[must_use]
+pub(crate) fn scan_empty_elements(html: &str, layout: &[usize]) -> Option<Vec<bool>> {
+    if layout.len() <= 1 {
+        return None;
+    }
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut is_empty = vec![false; layout.len()];
+    let mut stack: Vec<EmptyScanFrame<'_>> = Vec::with_capacity(16);
+    let mut open_mask: u8 = 0;
+    let mut open_p_depth: usize = 0;
+    let mut slot_count = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            while i < len && bytes[i] != b'<' {
+                i += 1;
+            }
+            if let Some(top) = stack.last_mut() {
+                top.has_content = true;
+            }
+            continue;
+        }
+        if i + 3 < len && &bytes[i..i + 4] == b"<!--" {
+            if let Some(top) = stack.last_mut() {
+                top.has_content = true;
+            }
+            i += 4;
+            while i + 2 < len && &bytes[i..i + 3] != b"-->" {
+                i += 1;
+            }
+            i = (i + 3).min(len);
+            continue;
+        }
+        if i + 1 >= len || bytes[i + 1] == b'!' || bytes[i + 1] == b'?' {
+            return None;
+        }
+        if bytes[i + 1] == b'/' {
+            let start = i + 2;
+            let mut end = start;
+            while end < len && !bytes[end].is_ascii_whitespace() && bytes[end] != b'>' {
+                end += 1;
+            }
+            let close_tag = &html[start..end];
+            let frame = stack.pop()?;
+            if !frame.tag.eq_ignore_ascii_case(close_tag) {
+                return None;
+            }
+            if frame.cls != 0 {
+                open_mask &= !(1u8 << frame.cls);
+            }
+            if frame.tag.eq_ignore_ascii_case("p") {
+                open_p_depth = open_p_depth.saturating_sub(1);
+            }
+            if !frame.has_content && frame.eligible {
+                is_empty[frame.slot] = true;
+            }
+            while end < len && bytes[end] != b'>' {
+                end += 1;
+            }
+            if end >= len {
+                return None;
+            }
+            i = end + 1;
+            continue;
+        }
+        let start = i + 1;
+        if !bytes[start].is_ascii_alphabetic() {
+            return None;
+        }
+        let mut end = start;
+        while end < len
+            && !bytes[end].is_ascii_whitespace()
+            && bytes[end] != b'>'
+            && bytes[end] != b'/'
+        {
+            end += 1;
+        }
+        let tag = &html[start..end];
+        if is_disallowed_empty_scan_tag(tag) {
+            return None;
+        }
+        if let Some(parent) = stack.last_mut() {
+            if parent.tag.eq_ignore_ascii_case("table") && !is_explicit_table_child(tag) {
+                return None;
+            }
+            parent.has_content = true;
+        }
+        if open_p_depth > 0 && is_p_auto_closing_tag(tag) {
+            return None;
+        }
+        let cls = auto_close_class(tag);
+        if cls != 0 && (open_mask & (1u8 << cls)) != 0 {
+            return None;
+        }
+        let (next_i, self_closing, has_is) = scan_start_tag_attrs(bytes, end)?;
+        let is_void = is_html_void_tag(tag);
+        if self_closing && !is_void {
+            return None;
+        }
+        slot_count += 1;
+        if slot_count >= layout.len() {
+            return None;
+        }
+        if !is_void {
+            if cls != 0 {
+                open_mask |= 1u8 << cls;
+            }
+            if tag.eq_ignore_ascii_case("p") {
+                open_p_depth += 1;
+            }
+            let eligible = !tag.contains('-') && !has_is && !tag.eq_ignore_ascii_case("table");
+            stack.push(EmptyScanFrame {
+                slot: slot_count,
+                tag,
+                cls,
+                has_content: false,
+                eligible,
+            });
+        }
+        i = next_i;
+    }
+
+    if !stack.is_empty() || slot_count != layout.len() - 1 {
+        return None;
+    }
+    Some(is_empty)
+}

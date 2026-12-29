@@ -53,7 +53,9 @@ test('preserves reentrant dirty roots and authored callback ordering', async ({ 
     suffixReads: element.reads.suffix,
     callbacks: element.callbacks,
   }));
-  expect(state).toEqual({ firstReads: 14, suffixReads: 2, callbacks: ['record', 'suffix'] });
+  // Bitmask dispatch coalesces `record` + reentrant `suffix` into a single root patch pass,
+  // evaluating the shared `.mixed` binding once instead of redundantly twice.
+  expect(state).toEqual({ firstReads: 13, suffixReads: 1, callbacks: ['record', 'suffix'] });
 });
 
 test('detached setState renders callback-derived bindings on same-turn reconnect', async ({ page }) => {

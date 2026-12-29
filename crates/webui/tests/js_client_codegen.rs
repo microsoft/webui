@@ -167,8 +167,8 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
         "expected unrolled firstChild/nextSibling walks:\n{bench_code}"
     );
 
-    // Compiled reactive root-key dispatch (no recursive self-calls)
-    assert!(bench_code.contains("k===\"rows\""));
+    // Compiled reactive root-key bitmask dispatch (no recursive self-calls)
+    assert!(bench_code.contains(",bm:1,") && bench_code.contains("if(_m&"));
     assert!(bench_code.contains("_forF("));
     assert!(bench_code.contains("_forG("));
 
@@ -2147,11 +2147,11 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
         "routes.client.mjs must wire lazy _lb loader for route boundaries:\n{routes_idx}"
     );
 
-    // 2. Entry uses _pb for >=3 root bindings, _ul() for .length, _evs with zero-closure literal/array args,
+    // 2. Entry uses _pb for >=4 root bindings (bitmask-guarded), _ul() for .length, _evs with zero-closure literal/array args,
     //    and shared _lh CSS href table with numeric indices for repeated lazy stylesheet hrefs.
     assert!(
-        entry.contains("_pb(h,v.t,s,k,rk,") && entry.contains("_ul(_r(h,\"items\"))"),
-        "expected _pb root table and compact _ul() length helper:\n{entry}"
+        entry.contains("_pb(h,v.t,s,_m,rk,") && entry.contains("_ul(_r(h,\"items\"))"),
+        "expected bitmask-guarded _pb root table and compact _ul() length helper:\n{entry}"
     );
     assert!(
         entry.contains("_db(_h0_r,_p0_r,[6,1,")
@@ -2159,15 +2159,15 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
             && !entry.contains("const _ea")
             && !entry.contains("function _m0_r(")
             && !entry.contains("function _y0_r(")
-            && entry.contains(",dk:1,"),
-        "expected _db batch event table, dk:1 reuse, and zero _ea/_m/_y closures:\n{entry}"
+            && entry.contains(",dk:1,bm:1,"),
+        "expected _db batch event table, dk:1/bm:1 reuse, and zero _ea/_m/_y closures:\n{entry}"
     );
     assert!(
         entry.contains("const _lh=[") && entry.contains("},_lh);"),
         "expected shared _lh href table with numeric indices in _rll:\n{entry}"
     );
 
-    // 3. Non-adjacent `m` slots in dash-page coalesce into ONE `k==="m"` block with ONE `_po(...)`.
+    // 3. Non-adjacent `m` slots in dash-page coalesce into ONE bitmask block with ONE `_po(...)`.
     let dash_path = out
         .route_modules
         .get("/")
@@ -2175,8 +2175,8 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
         .expect("dash route module");
     let dash = out.file(dash_path).expect("dash module");
     assert!(
-        dash.matches("k===\"m\"").count() == 1 && dash.contains("_po(h,v.t,_o,_u,"),
-        "non-adjacent object-member bindings on `m` must coalesce into one _po block:\n{dash}"
+        dash.matches("_po(h,v.t,_o,_u,").count() == 1 && dash.contains(",bm:1,"),
+        "non-adjacent object-member bindings on `m` must coalesce into one bitmask _po block:\n{dash}"
     );
 }
 
@@ -2228,16 +2228,16 @@ fn patch_tables_preserve_template_order_around_order_sensitive_bindings() {
         "multipart `type` must patch before `_po` sets `:value`:\n{po_fn}"
     );
 
-    // 2. _pb must execute AFTER multipart `type` attribute in template order.
+    // 2. `:value` / `data-a` / `data-b` run must execute AFTER multipart `type` attribute in template order.
     let pb_mod = out
         .file("aot/components/order-pb.client.mjs")
         .expect("order-pb");
     let pb_fn = &pb_mod[pb_mod.find("function _p0_r").expect("_p0_r")..];
     let pb_type_pos = pb_fn.find("\"type\"").expect("type attr in _p0_r");
-    let pb_call_pos = pb_fn.find("_pb(h,v.t,s,k,rk,").expect("_pb call in _p0_r");
+    let pb_val_pos = pb_fn.find("\"value\"").expect("value prop in _p0_r");
     assert!(
-        pb_type_pos < pb_call_pos,
-        "multipart `type` must patch before `_pb` sets `:value`:\n{pb_fn}"
+        pb_type_pos < pb_val_pos,
+        "multipart `type` must patch before `:value`:\n{pb_fn}"
     );
 
     // 3. Earlier `data-x="{{kind}}"` must not pull `:value="{{kind}}"` ahead of intervening `type="{{kind}}{{suffix}}"`.
@@ -2247,10 +2247,10 @@ fn patch_tables_preserve_template_order_around_order_sensitive_bindings() {
     let mix_fn = &mix_mod[mix_mod.find("function _p0_r").expect("_p0_r")..];
     let mix_data_x_pos = mix_fn.find("\"data-x\"").expect("data-x in _p0_r");
     let mix_type_pos = mix_fn.find("\"type\"").expect("type in _p0_r");
-    let mix_pb_pos = mix_fn.find("_pb(h,v.t,s,k,rk,").expect("_pb in _p0_r");
+    let mix_val_pos = mix_fn.find("\"value\"").expect("value in _p0_r");
     assert!(
-        mix_data_x_pos < mix_type_pos && mix_type_pos < mix_pb_pos,
-        "exact template order data-x < type < _pb(:value) must be preserved:\n{mix_fn}"
+        mix_data_x_pos < mix_type_pos && mix_type_pos < mix_val_pos,
+        "exact template order data-x < type < :value must be preserved:\n{mix_fn}"
     );
 
     // 4. Cross-element radio ordering: earlier `{{model.x}}` must not pull radio B's `:checked="{{model.b}}"`
@@ -2320,13 +2320,138 @@ fn data_blocks_repeat_keys_and_wc_descent_cases_compact_and_deduplicate() {
             && !panel.contains("!=null&&typeof v===\"object\""),
         "expected deduplicated inline _k0_0 key function:\n{panel}"
     );
-    // 3. Identical descent keys (`a1`, `a2`, `d1`, `d2`, `rows`) collapse into a single guard in `_p0_r`
-    //    so the empty-body `wc` conditional check is emitted once instead of 5 times.
+    // 3. Shared empty-body `wc` descent guard is factored into ONE `_wc0` helper in `_p0_r`
+    //    so `data==="wc"` is emitted once instead of 5 times across `a1`, `a2`, `d1`, `d2`, `rows`.
     let p0_r = &panel[panel.find("function _p0_r").expect("_p0_r")..];
     assert!(
         p0_r.matches("data===\"wc\"").count() == 1
-            && p0_r.contains("k===\"a1\"||k===\"a2\"||k===\"d1\"||k===\"d2\"||k===\"rows\""),
-        "expected empty-body wc descent guard to be deduplicated across shared descent keys in _p0_r:\n{p0_r}"
+            && p0_r.contains("const _wc0=")
+            && p0_r.contains("_wc0(\"a1\")")
+            && p0_r.contains("_wc0(\"rows\")"),
+        "expected empty-body wc descent guard to be deduplicated into _wc0 across shared descent keys in _p0_r:\n{p0_r}"
+    );
+}
+
+#[test]
+fn aot_client_opts_if_for_fusion_anchorless_bitmask_and_cold_leaf_key_slots() {
+    let mut big_roots_html = String::from("<div>");
+    for i in 0..33 {
+        big_roots_html.push_str(&format!("<span>{{{{k{i}}}}}</span>"));
+    }
+    big_roots_html.push_str("</div>");
+
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><opt-demo></opt-demo><many-keys></many-keys></body></html>",
+        ),
+        (
+            "opt-demo/opt-demo.html",
+            r#"<div>
+  <table><tbody data-list><for each="row in rows" key="{{row.id}}"><tr data-id="{{row.id}}"><td>{{row.id}}</td><td><a>{{row.label}}</a></td><td><button data-rm="{{row.id}}">x</button></td></tr></for></tbody></table>
+  <section data-fused><if condition="open"><for each="item in items" key="{{item.id}}"><article data-item="{{item.id}}"><h3>{{item.title}}</h3></article></for></if></section>
+  <section data-mixed><span>header</span><for each="m in mixed" key="{{m.id}}"><p>{{m.text}}</p></for></section>
+  <section data-not-fused><if condition="showCard"><b>card</b><for each="c in cards" key="{{c.id}}"><i>{{c.name}}</i></for></if></section>
+  <section data-lazy><if condition="lazyOpen" lazy><for each="z in lazyItems" key="{{z.id}}"><em>{{z.v}}</em></for></if></section>
+</div>"#,
+        ),
+        ("many-keys/many-keys.html", &big_roots_html),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("aot opts build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+    let demo = out
+        .file("aot/components/opt-demo.client.mjs")
+        .expect("opt-demo");
+    let many = out
+        .file("aot/components/many-keys.client.mjs")
+        .expect("many-keys");
+
+    // 1. `<if condition="open"><for each="item in items">` fuses into gated `_forF` (`kind >= 2`)
+    //    and elides the empty wrapper block (`h:""`), while sibling-text `<if>` and `<if lazy>` do NOT fuse.
+    assert!(
+        !demo.contains("{h:\"\"}")
+            && demo.contains(",_U,")
+            && demo.contains("\"open\"")
+            && demo.contains("opt-demo::lazy:@0"),
+        "expected <if><for> fusion without empty wrapper while keeping <if lazy> unfused:\n{demo}"
+    );
+
+    // 2. Sole-child `<for>` inside `<tbody>` and fused `<section data-fused>` are anchorless (`-1`),
+    //    while `<section data-mixed>` with static `<span>header</span>` stays anchored (`before >= 0`).
+    let b0_r = &demo[demo.find("const _b0_r=").expect("_b0_r")..];
+    assert!(
+        b0_r.contains(",-1,\"rows\"")
+            && b0_r.contains(",-1,\"items\"")
+            && !b0_r.contains(",-1,\"mixed\""),
+        "expected anchorless (-1) only on proven sole-child <for> containers:\n{b0_r}"
+    );
+
+    // 3. Bitmask dispatch (`bm:1`) for <= 31 roots, automatic string fallback (no `bm:1`) for 33 roots.
+    assert!(
+        demo.contains(",bm:1,") && demo.contains("const _f=k===void 0,_m=_f?-1:k;"),
+        "expected bitmask root dispatch for opt-demo:\n{demo}"
+    );
+    assert!(
+        !many.contains(",bm:1") && many.contains("_pb(h,v.t,s,k,rk,"),
+        "expected >31 root component to fall back to string dispatch:\n{many}"
+    );
+
+    // 4. Leaf row inlines string/primitive checks (no `_pr` import) and unpins cold key-only
+    //    inner slots (`row.id` in `<td>` and `<button>`) while keeping mutable `row.label` pinned.
+    assert!(
+        !demo.contains("_pr")
+            && demo.contains("typeof _v0===\"object\"&&_v0?_U:_v0")
+            && demo.contains("r.n.firstChild")
+            && !demo.contains(",e0:"),
+        "expected inline primitive checks and unpinned cold key slots in leaf row:\n{demo}"
+    );
+}
+
+#[test]
+fn bitmask_multi_descent_lazy_cond_cascades_pending_slot_and_keeps_per_key_dc_when_mounted() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><lazy-pair></lazy-pair></body></html>",
+        ),
+        (
+            "lazy-pair/lazy-pair.html",
+            r#"<div><if condition="a && b" lazy><span>{{a}} - {{b}}</span></if></div>"#,
+        ),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("lazy-pair build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+    let comp = out
+        .file("aot/components/lazy-pair.client.mjs")
+        .expect("lazy-pair");
+    assert!(
+        comp.contains(",bm:1,")
+            && comp.contains("{const _wa=v.cd[0]?.up,_wh=_wa||_f?0:_m&3;")
+            && comp.contains("(_f||fl||(_wh&(_wh-1)))?1:0,(_wh===")
+            && comp.contains("?\"a\":")
+            && comp.contains("?\"b\":")
+            && comp.contains("if(_wa&&!_f){")
+            && comp.contains("_dc(h,v,0,\"a\",rk,fl);")
+            && comp.contains("_dc(h,v,0,\"b\",rk,fl);"),
+        "expected single-key descendKey + multi-bit cascade on pending lazy slot plus per-key _dc when mounted:\n{comp}"
     );
 }
 
