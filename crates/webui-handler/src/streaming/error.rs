@@ -79,6 +79,7 @@ pub(super) fn generated_streaming_root_error(tag: &str) -> HandlerError {
     )
 }
 
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
 #[cold]
 #[inline(never)]
 pub(super) fn boundary_not_updatable_error(boundary_id: usize) -> HandlerError {
@@ -91,6 +92,7 @@ pub(super) fn boundary_not_updatable_error(boundary_id: usize) -> HandlerError {
     )
 }
 
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
 #[cold]
 #[inline(never)]
 pub(super) fn state_update_type_error() -> HandlerError {

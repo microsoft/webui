@@ -1107,17 +1107,6 @@ fn count_attribute_strings(attr: &WebUiFragmentAttribute, spb: &mut StringPoolBu
     }
 }
 
-/// Compile-time check matching `webui-handler::component_has_root_virtual_for`:
-/// whether a Light-DOM component directly hosts a root-level virtualized `<for>`
-/// (not wrapped in an inner HTML element, following `<if>` branches iteratively).
-fn is_html_void_tag(name: &str) -> bool {
-    const VOID_TAGS: [&str; 14] = [
-        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
-        "source", "track", "wbr",
-    ];
-    VOID_TAGS.iter().any(|tag| name.eq_ignore_ascii_case(tag))
-}
-
 #[derive(Default)]
 struct TagDepthScanner {
     depth: usize,
@@ -1169,7 +1158,7 @@ impl TagDepthScanner {
         }
         self.in_tag = true;
         self.closing = closing;
-        self.void_tag = !closing && is_html_void_tag(&raw[name_start..cursor]);
+        self.void_tag = !closing && crate::html_scan::is_void_element(&raw[name_start..cursor]);
         self.quote = None;
         self.last_non_ws_slash = false;
         cursor

@@ -4,7 +4,8 @@
 pub mod json_writer;
 mod owned;
 mod patched;
-mod small_sort;
+#[doc(hidden)]
+pub mod small_sort;
 mod source;
 mod tape;
 mod typed;

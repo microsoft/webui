@@ -17,6 +17,7 @@ use crate::route_handler::ComponentReachabilityIndex;
 use crate::STATE_INJECT_KEY;
 
 /// Maximum individual changed keys tracked before falling back to full-dirty.
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
 const MAX_TRACKED_CHANGED_KEYS: usize = 32;
 
 /// Minimum byte savings required before reusing a non-subset prior whole-key
@@ -52,6 +53,7 @@ impl ChangedStateKeys {
         self.keys.clear();
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     #[inline]
     pub(crate) fn record(&mut self, key: &str) {
         if self.all {

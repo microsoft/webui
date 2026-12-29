@@ -30,7 +30,7 @@ artifact:
 
 | Change Surface | Required Verification Artifact |
 |---|---|
-| **Parser, CSS, JSON tape, HTML scanner, or protobuf decoder** | `proptest` property test + `fuzz/corpus/` seed replayed in `verification/rust/tests/fuzz_corpus_replay.rs` |
+| **Parser, CSS, JSON tape, HTML scanner, or `WUP2` wire decoder** | `proptest` property test + `fuzz/corpus/` seed replayed in `verification/rust/tests/fuzz_corpus_replay.rs` |
 | **Pure bit-level, SWAR, bitset, or bounds-packed Rust kernel** | Unbounded **Verus** Z3 proof in `verification/verus/src/` + `proptest` against a naive reference |
 | **Async / concurrent / lifecycle state machine** (streaming, router, cache, lazy, virtualizer) | **Stateright** exhaustive model (Rust) or **TLA-ts / stateful `fast-check`** check (TS) covering `await`/abort/reconnect interleavings |
 | **Any `unsafe` block or C FFI (`webui-ffi`)** | Strict-provenance **Miri** (`-Zmiri-strict-provenance`) clean test in `crates/webui-ffi/tests/ffi_test.rs` |

@@ -65,7 +65,7 @@ every rule below to prevent SSR/hydration divergence.
   - **Precedence:** When an expression has both `> 5` logical operators and
     mixed `&&`/`||`, `TooManyOperators(total_logical_ops)` is checked **before**
     `MixedOperators`.
-- **Malformed protobuf nodes:** Empty `ConditionExpr` (`expr: None`), missing
+- **Malformed IR condition nodes:** Empty `ConditionExpr` (`expr: None`), missing
   `Not`/`Compound` children, `LogicalOperator::Unspecified`, and
   `ComparisonOperator::Unspecified` return `ExpressionError::Evaluation`.
 

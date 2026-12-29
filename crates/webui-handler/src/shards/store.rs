@@ -298,6 +298,14 @@ impl ShardedStore {
             &*self.directory,
             protocol.protocol(),
         )?;
+        if let Some(error) = crate::route_handler::validate_shard_shadow_style_hooks(
+            protocol.protocol(),
+            &shard.body,
+            &shard.global_slots,
+            &self.directory,
+        ) {
+            return Err(HandlerError::Invariant(error));
+        }
         let loaded = Arc::new(shard.body);
 
         let mut reg = lock_registry(&self.registry)?;
@@ -633,6 +641,7 @@ pub(crate) struct ShardedShellParts {
     pub(crate) route_reach_bits: Box<[u8]>,
     pub(crate) has_virtual_repeats: bool,
     pub(crate) misplaced_streaming_root_openings: bool,
+    pub(crate) shell_global_slots: Box<[u32]>,
     pub(crate) directory: Arc<ShardDirectory>,
 }
 
@@ -755,6 +764,7 @@ pub(crate) fn protocol_from_decoded_shell(
             route_reach_bits,
             has_virtual_repeats: shell.has_virtual_repeats,
             misplaced_streaming_root_openings: shell.misplaced_streaming_root_openings,
+            shell_global_slots: shell.shell_global_slots.into_boxed_slice(),
             directory: Arc::clone(&directory),
         },
     );

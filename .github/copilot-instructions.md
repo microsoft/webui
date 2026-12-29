@@ -10,7 +10,7 @@ Read and internalize these instructions at the start of every session. They are 
 
 Before suggesting or applying **any** change, read these files - they are the ground truth:
 
-1. **`DESIGN.md`** - The living high-level architecture for reimplementing WebUI in another technology. Treat its architectural boundaries and invariants as mandatory; use protobuf, source, tests, internal `specs/`, and public docs for exact schemas, APIs, and behavior.
+1. **`DESIGN.md`** - The living high-level architecture for reimplementing WebUI in another technology. Treat its architectural boundaries and invariants as mandatory; use `specs/protocol-wire.md`, source, tests, internal `specs/`, and public docs for exact schemas, APIs, and behavior.
 2. **`Cargo.toml`** (workspace root) - Workspace members, dependency versions, and release profile.
 3. **`clippy.toml`** - Lint policy (bans `unwrap`/`expect`, caps cognitive complexity at 20, limits function arguments to 5).
 4. **`deny.toml`** - Allowed licenses and advisory ignore-list.
@@ -45,7 +45,7 @@ Every decision - API design, data structure choice, algorithm, error path - must
 | **No recursion** in core algorithms | Use iterative loops with an explicit stack. Guard every stack/queue traversal over template, component, attribute, or route graphs with a `visited` set (or skip non-recursive edges) so cyclic/self-referential inputs always terminate. |
 | **No regular expressions** in core logic | Deterministic scanners are faster and more predictable. |
 | **Minimal runtime computation** | Move work to build time (the `webui build` CLI step) whenever possible. |
-| **Protobuf binary serialization** via `prost` | Zero-copy decoding; JSON is for `webui inspect` debugging only. |
+| **`WUP2` compact binary serialization** (`crates/webui-protocol/src/compact/`) | Flat arena decoding with zero runtime codec deps; JSON is for `webui inspect` debugging only. |
 | **Buffer consolidation** | Reuse buffers, pre-allocate, avoid unnecessary allocations. |
 | **Server vs. client reachability** | Never prune server-rendered state roots using a client template-inventory reachability set; server-only route-content fragments and template-less route components still read state during SSR and streaming. |
 
@@ -133,7 +133,7 @@ Every code change ships with tests. No exceptions.
 - Run the **targeted** crate first (`cargo test -p <crate>`), then the full workspace (`cargo test --workspace`).
 - Never remove, weaken, or `#[ignore]` an existing test unless the user explicitly asks.
 - Performance, caching, serialization, and codegen changes must include adversarial parity and edge-case tests — see the matrix in `skills/testing/SKILL.md`.
-- **Formal verification & Outside Harness (`specs/verification.md`):** Changes touching parsers/scanners/CSS/JSON/protobuf, pure bit-level/bounds kernels, async/concurrent state machines, `unsafe`/FFI, cross-layer directives/expressions, or retained browser structures must ship with the matching verification artifact (`proptest`/fuzz seed, Verus proof, Stateright/TLA-ts/`fast-check` model, Miri test, Level-1 black-box fixture + differential parity case, or WeakRef/CDP leak gate) as defined in `specs/verification.md`.
+- **Formal verification & Outside Harness (`specs/verification.md`):** Changes touching parsers/scanners/CSS/JSON/`WUP2` wire codecs, pure bit-level/bounds kernels, async/concurrent state machines, `unsafe`/FFI, cross-layer directives/expressions, or retained browser structures must ship with the matching verification artifact (`proptest`/fuzz seed, Verus proof, Stateright/TLA-ts/`fast-check` model, Miri test, Level-1 black-box fixture + differential parity case, or WeakRef/CDP leak gate) as defined in `specs/verification.md`.
 
 ---
 
@@ -162,7 +162,7 @@ The `docs/` directory is a VitePress site for external developers consuming WebU
 ## Skills
 
 - **Pull request** - `skills/pr/SKILL.md`
-- **Code review** - `skills/code-review/SKILL.md` (includes FFI safety and protobuf hygiene)
+- **Code review** - `skills/code-review/SKILL.md` (includes FFI safety and `WUP2` protocol hygiene)
 - **Error handling & diagnostics** - `skills/diagnostics/SKILL.md`
 - **Quality gate** - `skills/quality-gate/SKILL.md`
 - **Docs synchronization** - `skills/docs-sync/SKILL.md`
@@ -200,9 +200,9 @@ The FFI crate exposes WebUI to many host languages via a C-compatible ABI and re
 
 ---
 
-## Protobuf schema evolution
+## `WUP2` binary protocol evolution
 
-Schema changes cascade through protocol → handler → FFI → CLI and should optimize runtime performance first.
+Schema changes cascade through protocol (`crates/webui-protocol/src/compact/` & `specs/protocol-wire.md`) → handler → FFI → CLI and should optimize runtime performance first.
 
 - Use the protocol evolution checklist in: `skills/code-review/SKILL.md` (section 10).
 

@@ -801,7 +801,7 @@ fn build_prepared_build_and_standalone_emit_js_client_match_by_default(
     assert!(entry_src.contains("export function registerAotClient()"));
     assert!(entry_decl.contains("registerAotClient"));
 
-    // protocol.bin retains boolean `has_client_template` (template_json is removed from webui.proto).
+    // protocol.bin retains boolean `has_client_template` (template_json is not serialized in WUP2).
     let decoded = WebUIProtocol::from_protobuf(&built.protocol)?;
     assert!(decoded.components["item-list"].has_client_template);
 

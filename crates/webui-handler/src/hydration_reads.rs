@@ -78,6 +78,10 @@ pub(crate) struct ReadSelection<'a> {
 // Collections, conditions and other SSR inputs already retain whole roots.
 // Only independent event arguments add field paths; scope edges (including
 // closed lazy regions) keep the same input and never expand a repeat callsite.
+#[cfg_attr(
+    not(any(feature = "serde-json", feature = "streaming-tape")),
+    allow(dead_code)
+)]
 pub(crate) struct FrozenEventRoot {
     pub(crate) key: Box<str>,
     paths: Box<[Box<[OwnedReadField]>]>,
@@ -162,6 +166,7 @@ pub(crate) struct EventPaths<'a> {
 }
 
 impl FrozenEventRoot {
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     pub(crate) fn is_whole(&self) -> bool {
         self.paths.is_empty()
     }
@@ -256,6 +261,7 @@ pub(crate) fn snapshot_paths<F: ReadFieldView, P: AsRef<[F]>>(
 
 // Canonical paths are sorted and prefix-free. A length leaf is exclusive
 // exactly when neither neighbor reads the same parent.
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
 fn sole_length_path<F: ReadFieldView, P: AsRef<[F]>>(
     protocol: Option<&CompactProtocol>,
     paths: &[P],

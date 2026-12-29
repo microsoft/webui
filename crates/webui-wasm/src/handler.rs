@@ -171,10 +171,10 @@ pub struct Protocol {
 
 #[wasm_bindgen]
 impl Protocol {
-    /// Decode protobuf bytes once for repeated rendering.
+    /// Decode `WUP2` binary protocol bytes once for repeated rendering.
     ///
     /// Takes ownership of the copied wire buffer so it is freed back to the
-    /// WASM allocator immediately after protobuf decoding, before runtime
+    /// WASM allocator immediately after `WUP2` decoding, before runtime
     /// indices are allocated.
     #[wasm_bindgen(constructor)]
     pub fn new(protocol_bytes: Vec<u8>, plugin: Option<String>) -> Result<Protocol, JsValue> {
@@ -189,10 +189,10 @@ impl Protocol {
         })
     }
 
-    /// Decode a route-split shell envelope (`shell.<64-hex>.bin`).
+    /// Decode a route-split `WUSHL02` shell envelope (`shell.<64-hex>.bin`).
     ///
     /// Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
-    /// immediately after protobuf decode and before index construction.
+    /// immediately after `WUP2` decode and before index construction.
     #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = fromShell)]
     pub fn from_shell(shell_bytes: Vec<u8>, plugin: Option<String>) -> Result<Protocol, JsValue> {
@@ -1335,5 +1335,137 @@ mod tests {
                 .expect("output should be UTF-8")
                 .contains("<p>done</p>"));
         }
+    }
+
+    #[cfg(feature = "handler-shards")]
+    #[test]
+    fn from_shell_loads_renders_and_evicts_wup2_shards() {
+        use std::collections::HashMap;
+        use webui_protocol::shards::{
+            encode_protocol_shard_deterministic, encode_protocol_shell_deterministic,
+            lower_sharded_ir, sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+            SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_REACHES_ROUTE,
+        };
+        use webui_protocol::{
+            FragmentList, ProtocolShard, ProtocolShardDescriptor, ProtocolShell, ShardEdgeKind,
+            ShardFragmentInfo, WebUIFragment, WebUIFragmentRoute,
+        };
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<html><body>"),
+                    WebUIFragment::route_from(WebUIFragmentRoute {
+                        path: "/mail".to_string(),
+                        fragment_id: "mail-page".to_string(),
+                        ..Default::default()
+                    }),
+                    WebUIFragment::raw("</body></html>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "mail-page".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<main>"),
+                    WebUIFragment::signal("title", false),
+                    WebUIFragment::raw("</main>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.build_id =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+
+        let sorted_ids = vec!["index.html".to_string(), "mail-page".to_string()];
+        let owners = vec![0u32, 1u32];
+        let mut lowered = lower_sharded_ir(&ir, &sorted_ids, &owners, 1).expect("lower");
+        let (mail_slots, mail_body) = lowered.shard_bodies.remove(0);
+        let shard = ProtocolShard {
+            build_id: ir.build_id.as_str().into(),
+            shard_id: 1,
+            name: "mail".into(),
+            depends_on: Box::default(),
+            global_slots: mail_slots.into_boxed_slice(),
+            body: mail_body,
+        };
+        let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
+        let route_idx = lowered.route_idx_by_pos[&(0, 1)];
+        let shell = ProtocolShell {
+            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+            catalog: lowered.catalog,
+            entry_id: "index.html".to_string(),
+            shell_global_slots: lowered.shell_global_slots,
+            directory: vec![
+                ShardFragmentInfo {
+                    fragment_id: "index.html".to_string(),
+                    owner_shard: 0,
+                    local_slot: 0,
+                    edge_words: vec![1, ShardEdgeKind::Route as u32, route_idx],
+                    flags: SHARD_FLAG_REACHES_ROUTE | SHARD_FLAG_HAS_DIRECT_ROUTE,
+                    fragment_count: 3,
+                },
+                ShardFragmentInfo {
+                    fragment_id: "mail-page".to_string(),
+                    owner_shard: 1,
+                    local_slot: 0,
+                    edge_words: Vec::new(),
+                    flags: 0,
+                    fragment_count: 3,
+                },
+            ],
+            shards: vec![ProtocolShardDescriptor {
+                shard_id: 1,
+                name: "mail".to_string(),
+                href: format!(
+                    "protocol-shards/shard.mail.{}.bin",
+                    sha256_hex(&shard_bytes)
+                ),
+                content_hash: sha256_prefixed(&shard_bytes),
+                byte_length: u32::try_from(shard_bytes.len()).expect("len"),
+                depends_on: Vec::new(),
+                record_count: 1,
+            }],
+            boundaries: Vec::new(),
+            has_virtual_repeats: false,
+            misplaced_streaming_root_openings: false,
+        };
+        let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
+
+        let protocol = Protocol::from_shell(shell_bytes, Some("webui".to_string()))
+            .expect("from_shell succeeds");
+        assert!(protocol.is_sharded());
+        assert_eq!(protocol.build_id(), ir.build_id);
+        assert!(protocol.loaded_shards().is_empty());
+
+        let mut route = protocol
+            .prepare_shard_route("index.html", "/mail", Some("buffered".to_string()))
+            .expect("prepare route");
+        assert!(!route.is_ready());
+        assert_eq!(route.required_shard_ids(), vec![1]);
+        assert_eq!(route.missing_shard_ids(), vec![1]);
+
+        protocol
+            .load_shard(1, shard_bytes)
+            .expect("load_shard succeeds");
+        assert_eq!(protocol.loaded_shards(), vec![1]);
+        assert!(route.refresh().expect("refresh succeeds"));
+        assert!(route.is_ready());
+
+        let rendered = route
+            .render(r#"{"title":"Inbox"}"#, None)
+            .expect("sharded render succeeds");
+        assert!(rendered.contains("<main>Inbox</main>"), "{rendered}");
+        drop(route);
+
+        protocol.set_max_loaded_shards(Some(1));
+        assert!(protocol.evict_shard(1));
+        assert!(!protocol.evict_shard(1));
+        assert!(protocol.loaded_shards().is_empty());
     }
 }

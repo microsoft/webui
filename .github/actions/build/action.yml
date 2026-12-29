@@ -1,5 +1,5 @@
 name: Build WebUI
-description: Shared build steps for WebUI — installs protoc, Rust, optional wasm-pack, Node.js, pnpm, and optionally .NET, Go, or Dart.
+description: Shared build steps for WebUI — installs Rust, optional wasm-pack, Node.js, pnpm, and optionally .NET, Go, or Dart.
 
 inputs:
   shared-cache-key:
@@ -34,10 +34,6 @@ inputs:
     description: Install Dart SDK for native binding tests (for example 3.14)
     required: false
     default: ''
-  protoc-version:
-    description: Protobuf compiler version to install
-    required: false
-    default: '29.5'
   install-wasm-pack:
     description: Install prebuilt wasm-pack binary (automatically enabled when skip-build is false)
     required: false
@@ -56,102 +52,6 @@ runs:
       run: |
         Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE"
         Add-MpPreference -ExclusionPath "$env:USERPROFILE\.cargo"
-
-    - name: Install protoc (Linux)
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        set -euo pipefail
-        version="${{ inputs.protoc-version }}"
-        case "${version}:${{ runner.arch }}" in
-          29.5:X64)
-            archive="protoc-29.5-linux-x86_64.zip"
-            expected_sha256="a3f094363cd205c6f7af0d1b9305cb4c8517043f265cdb188f098cae93e8b217"
-            ;;
-          29.5:ARM64)
-            archive="protoc-29.5-linux-aarch_64.zip"
-            expected_sha256="25eb0848ff13a90a0b2d2a3b4a9d2babc7fbfe158f596c00d8c26a21028dd6f5"
-            ;;
-          *)
-            echo "::error::Unsupported protoc-version/arch '${version}/${{ runner.arch }}': pin its SHA-256 checksum in .github/actions/build/action.yml" >&2
-            exit 1
-            ;;
-        esac
-        url="https://github.com/protocolbuffers/protobuf/releases/download/v${version}/${archive}"
-        zip="$RUNNER_TEMP/protoc.zip"
-        dest="$RUNNER_TEMP/protoc"
-        curl -fsSL --retry 3 --retry-all-errors "$url" -o "$zip"
-        actual_sha256="$(sha256sum "$zip" | awk '{print $1}')"
-        if [[ "$actual_sha256" != "$expected_sha256" ]]; then
-          rm -f "$zip"
-          echo "::error::protoc archive SHA-256 mismatch: expected $expected_sha256, received $actual_sha256" >&2
-          exit 1
-        fi
-        rm -rf "$dest"
-        unzip -q -o "$zip" -d "$dest"
-        rm -f "$zip"
-        chmod +x "$dest/bin/protoc"
-        echo "$dest/bin" >> "$GITHUB_PATH"
-        echo "PROTOC=$dest/bin/protoc" >> "$GITHUB_ENV"
-
-    - name: Install protoc (macOS)
-      if: runner.os == 'macOS'
-      shell: bash
-      # Download the official universal binary (x86_64 + arm64) instead of
-      # running `brew install protobuf`, which compiles cmake/abseil/protobuf
-      # from C++ source on Intel macOS runners.
-      run: |
-        set -euo pipefail
-        version="${{ inputs.protoc-version }}"
-        case "$version" in
-          29.5)
-            expected_sha256="87f10476554cc93428df8cfc84cefb41205147bf2c3778e78fc1d6a600ccc978"
-            ;;
-          *)
-            echo "::error::Unsupported protoc-version '${version}': pin its SHA-256 checksum in .github/actions/build/action.yml" >&2
-            exit 1
-            ;;
-        esac
-        url="https://github.com/protocolbuffers/protobuf/releases/download/v${version}/protoc-${version}-osx-universal_binary.zip"
-        zip="$RUNNER_TEMP/protoc.zip"
-        dest="$RUNNER_TEMP/protoc"
-        curl -fsSL --retry 3 --retry-all-errors "$url" -o "$zip"
-        actual_sha256="$(shasum -a 256 "$zip" | awk '{print $1}')"
-        if [[ "$actual_sha256" != "$expected_sha256" ]]; then
-          rm -f "$zip"
-          echo "::error::protoc archive SHA-256 mismatch: expected $expected_sha256, received $actual_sha256" >&2
-          exit 1
-        fi
-        rm -rf "$dest"
-        unzip -q -o "$zip" -d "$dest"
-        rm -f "$zip"
-        chmod +x "$dest/bin/protoc"
-        echo "$dest/bin" >> "$GITHUB_PATH"
-        echo "PROTOC=$dest/bin/protoc" >> "$GITHUB_ENV"
-
-    - name: Install protoc (Windows)
-      if: runner.os == 'Windows'
-      shell: pwsh
-      run: |
-        $ErrorActionPreference = 'Stop'
-        $version = "${{ inputs.protoc-version }}"
-        if ($version -ne '29.5') {
-          throw "Unsupported protoc-version '$version': pin its SHA-256 checksum in .github/actions/build/action.yml"
-        }
-        $expectedSha256 = '633d3e555fc97f0a1f55b4adb03256cd94b8059e51e7abbae98ff39e58a9dfa5'
-        $url = "https://github.com/protocolbuffers/protobuf/releases/download/v$version/protoc-$version-win64.zip"
-        $zip = "$env:RUNNER_TEMP\protoc.zip"
-        $dest = "$env:RUNNER_TEMP\protoc"
-        Invoke-WebRequest -Uri $url -OutFile $zip
-        $actualSha256 = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
-        if (-not $actualSha256.Equals($expectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
-          Remove-Item $zip -Force
-          throw "protoc archive SHA-256 mismatch: expected $expectedSha256, received $actualSha256."
-        }
-        Expand-Archive -Path $zip -DestinationPath $dest -Force
-        Remove-Item $zip -Force
-        echo "$dest\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-        echo "PROTOC=$dest\bin\protoc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
 
     - name: Setup Rust
       uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

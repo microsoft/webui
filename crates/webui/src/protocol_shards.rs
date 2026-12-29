@@ -511,45 +511,68 @@ pub fn partition_protocol(
     })
 }
 
+fn route_prefix_and_probe(full: &str) -> (String, String) {
+    let mut literal_prefix = String::new();
+    let mut probe_path = String::new();
+    let mut hit_dynamic = false;
+    for seg in full.split('/').filter(|s| !s.is_empty()) {
+        if seg.starts_with(':') || seg.starts_with('*') {
+            hit_dynamic = true;
+            probe_path.push_str("/_");
+        } else {
+            if !hit_dynamic {
+                literal_prefix.push('/');
+                literal_prefix.push_str(seg);
+            }
+            probe_path.push('/');
+            probe_path.push_str(seg);
+        }
+    }
+    if literal_prefix.is_empty() {
+        literal_prefix.push('/');
+    }
+    if probe_path.is_empty() {
+        probe_path.push('/');
+    }
+    (literal_prefix, probe_path)
+}
+
 fn build_route_shard_hints(
     dir: &ShardDirectory,
     catalog: &webui_protocol::CompactProtocol,
     entry_slot: u32,
     routes: &[WebUIFragmentRoute],
 ) -> Vec<RouteShardHint> {
-    let mut paths: BTreeSet<String> = BTreeSet::new();
+    let mut probes_by_prefix: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut stack: Vec<(&WebUIFragmentRoute, String)> =
         routes.iter().map(|r| (r, String::new())).collect();
     while let Some((route, parent)) = stack.pop() {
         let full = join_route_path(&parent, &route.path);
         // Extract the static literal prefix (stopping before any `:param` or `*splat`)
-        // so parameterized routes like `/mail/thread/:id` produce a clean `/mail/thread` hint.
-        let mut literal_prefix = String::new();
-        for seg in full.split('/').filter(|s| !s.is_empty()) {
-            if seg.starts_with(':') || seg.starts_with('*') {
-                break;
-            }
-            literal_prefix.push('/');
-            literal_prefix.push_str(seg);
-        }
-        if literal_prefix.is_empty() {
-            literal_prefix.push('/');
-        }
-        paths.insert(literal_prefix);
+        // while probing parameterized routes with a synthetic segment (`/_`) so exact
+        // routes like `/product/:handle` still emit their `/product` 1-RTT shard hint.
+        let (literal_prefix, probe_path) = route_prefix_and_probe(&full);
+        let probes = probes_by_prefix.entry(literal_prefix.clone()).or_default();
+        probes.insert(probe_path);
+        probes.insert(literal_prefix);
         for child in &route.children {
             stack.push((child, full.clone()));
         }
     }
 
     // Deduplicate redundant child prefixes whose required shard set equals their parent's.
-    let mut raw_hints: Vec<RouteShardHint> = paths
+    let mut raw_hints: Vec<RouteShardHint> = probes_by_prefix
         .into_iter()
-        .filter_map(|prefix| {
-            let plan =
-                plan_route_shards(dir, catalog, entry_slot, &prefix, ShardPlanMode::Buffered);
-            (!plan.required_shards.is_empty()).then_some(RouteShardHint {
+        .filter_map(|(prefix, probes)| {
+            let mut shard_ids: BTreeSet<u32> = BTreeSet::new();
+            for probe in probes {
+                let plan =
+                    plan_route_shards(dir, catalog, entry_slot, &probe, ShardPlanMode::Buffered);
+                shard_ids.extend(plan.required_shards.iter().copied());
+            }
+            (!shard_ids.is_empty()).then_some(RouteShardHint {
                 prefix,
-                shard_ids: plan.required_shards.to_vec(),
+                shard_ids: shard_ids.into_iter().collect(),
             })
         })
         .collect();
@@ -1276,7 +1299,6 @@ mod tests {
     use crate::{build, build_to_disk, BuildOptions, CssStrategy, DomStrategy, Plugin};
     use tempfile::TempDir;
     use webui_protocol::shards::{decode_protocol_shard, decode_protocol_shell};
-    use webui_protocol::FragmentList;
 
     fn multi_route_app() -> TempDir {
         let dir = TempDir::new().expect("tempdir");

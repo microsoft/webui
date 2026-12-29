@@ -14,7 +14,7 @@ import 'package:path/path.dart' as p;
 //   thread-local error pointer getter, and O(1) fixed-size struct destructors
 //   as leaf calls.
 // - `isLeaf: false` transitions the OS thread into a Dart VM GC safepoint
-//   before entering Rust so renders, protobuf indexing, O(N) `Arc<Protocol>`
+//   before entering Rust so renders, `WUP2` indexing, O(N) `Arc<Protocol>`
 //   drops, and unbounded C-string `strlen`/copy helpers (`webui_free` via
 //   `CString::from_raw`, `webui_handler_set_nonce` via `CStr::from_ptr`) never
 //   stall stop-the-world garbage collection on sibling worker isolates.

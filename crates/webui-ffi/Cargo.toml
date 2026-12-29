@@ -29,6 +29,7 @@ cbindgen = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2", features = ["serde-json"] }
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", features = ["shards"] }
 serde_json = { workspace = true }
 

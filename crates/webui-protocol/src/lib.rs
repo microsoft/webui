@@ -58,13 +58,6 @@ mod content_identity;
 #[cfg(feature = "shards")]
 pub mod shards;
 
-/// Compatibility module re-exporting build-time IR and shared enums.
-#[cfg(feature = "compiler-ir")]
-pub mod proto {
-    pub use crate::enums::*;
-    pub use crate::ir::*;
-}
-
 // Compile-time guard verified on both 64-bit native and 32-bit wasm32 targets.
 #[cfg(feature = "compiler-ir")]
 const _: () = {

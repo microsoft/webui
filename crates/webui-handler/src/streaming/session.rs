@@ -13,9 +13,9 @@ use webui_state::StateRef;
 #[cfg(feature = "streaming-tape")]
 use webui_state::{JsonTape, OwnedJsonTape};
 
-use super::error::{
-    boundary_order_error, state_update_type_error, unresolved_deferred_boundaries_error,
-};
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+use super::error::state_update_type_error;
+use super::error::{boundary_order_error, unresolved_deferred_boundaries_error};
 use super::snapshot::SessionState;
 use super::state::{
     increment_state_revision, increment_streaming_record_sequence, StreamingProgress,
@@ -716,6 +716,7 @@ impl SessionCore {
         })
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     pub(crate) fn start(
         &mut self,
         call: SessionCall<'_, '_>,
@@ -736,6 +737,7 @@ impl SessionCore {
         self.run_step(call, StepGoal::NextBoundary, None)
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     pub(crate) fn resume(
         &mut self,
         call: SessionCall<'_, '_>,
@@ -923,6 +925,7 @@ impl SessionCore {
         )
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     fn update_state_ref(
         &mut self,
         call: SessionCall<'_, '_>,

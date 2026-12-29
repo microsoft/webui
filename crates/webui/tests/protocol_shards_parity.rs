@@ -721,3 +721,139 @@ fn sharded_streaming_fast_v2_if_with_boundary_pairs_start_and_end_markers() {
         "sharded streaming FAST v2 start/end marker payloads must match: {output}"
     );
 }
+
+#[test]
+fn shadow_dom_sharded_ssr_partial_nav_and_parameterized_route_hints_match_monolith() {
+    let dir = TempDir::new().expect("tempdir");
+    let files = [
+        (
+            "index.html",
+            concat!(
+                "<!DOCTYPE html><html><head><title>Shop</title></head><body>",
+                "<route path=\"/\" component=\"shop-shell\">",
+                "<route path=\"\" component=\"shop-home\" exact></route>",
+                "<route path=\"product/:handle\" component=\"shop-product\" exact></route>",
+                "<route path=\"about\" component=\"shop-about\" exact></route>",
+                "</route></body></html>",
+            ),
+        ),
+        (
+            "shop-shell.html",
+            "<template shadowrootmode=\"open\"><header>{{brand}}</header><main><outlet></outlet></main></template>",
+        ),
+        ("shop-shell.css", ":host { display: block; }"),
+        (
+            "shop-home.html",
+            "<section>Home {{headline}}</section>",
+        ),
+        ("shop-home.css", ":host { color: navy; }"),
+        (
+            "shop-product.html",
+            concat!(
+                "<template shadowrootmode=\"open\"><article><h1>{{product.name}}</h1>",
+                "<for each=\"row in rows\" virtual=\"fixed\" virtual-row-size=\"24px\">",
+                "<div key=\"{{row.id}}\">{{row.label}}</div></for></article></template>",
+            ),
+        ),
+        ("shop-product.css", ":host { padding: 8px; }"),
+        (
+            "shop-product.ts",
+            "import { WebUIElement, observable } from '@microsoft/webui-framework';\nexport class ShopProduct extends WebUIElement { @observable rows: Array<{ id: string; label: string }> = []; }\n",
+        ),
+        (
+            "shop-about.html",
+            "<p>About {{brand}}</p>",
+        ),
+        ("shop-about.css", ":host { font-size: 14px; }"),
+    ];
+    for (name, content) in files {
+        fs::write(dir.path().join(name), content).expect("write shadow fixture");
+    }
+
+    let built = build(BuildOptions {
+        app_dir: dir.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Shadow,
+        plugin: Some(Plugin::WebUI),
+        protocol_shards: Some(ProtocolShardOptions::default()),
+        ..BuildOptions::default()
+    })
+    .expect("build shadow sharded fixture");
+    let shards_out = built.protocol_shards.as_ref().expect("shards output");
+
+    // Parameterized exact route `/product/:handle` must emit a `/product` 1-RTT hint.
+    let product_shard = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "product")
+        .expect("product shard");
+    let product_hint = shards_out
+        .route_hints
+        .iter()
+        .find(|h| h.prefix == "/product")
+        .expect("expected /product routeHint for parameterized product/:handle route");
+    assert!(
+        product_hint.shard_ids.contains(&product_shard.id),
+        "expected /product hint to include product shard {}, got {:?}",
+        product_shard.id,
+        product_hint.shard_ids
+    );
+
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let mono = Arc::new(Protocol::from_protobuf(&built.protocol_bytes).expect("monolithic"));
+    let sharded = Arc::new(Protocol::from_shell_protobuf(&shards_out.shell.bytes).expect("shell"));
+
+    let state = json!({
+        "brand": "Contoso",
+        "headline": "Deals",
+        "product": { "name": "Laptop" },
+        "rows": [{ "id": "r1", "label": "Spec 1" }]
+    });
+    let state_json = serde_json::to_string(&state).expect("json");
+
+    for path in ["/", "/product/pro-laptop", "/about"] {
+        let mut route = sharded
+            .prepare_shard_route("index.html", path, ShardPlanMode::Buffered)
+            .expect("prepare shadow route");
+        for &id in route.missing_shard_ids() {
+            let bytes = &shards_out
+                .shards
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shard bytes")
+                .bytes;
+            sharded.load_shard(id, bytes).expect("load shadow shard");
+        }
+        assert!(route.refresh().expect("refresh shadow route"));
+
+        let mono_html = render_doc(&handler, &mono, &state, path).expect("mono shadow render");
+        let mut sharded_out = StringWriter(String::new());
+        route
+            .render_with(
+                &handler,
+                &state,
+                &RenderOptions::new("index.html", path),
+                &mut sharded_out,
+            )
+            .expect("sharded shadow render");
+        assert!(
+            sharded_out.0.contains("shadowrootmode=\"open\""),
+            "expected Shadow DOM markup on {path}"
+        );
+        assert_eq!(
+            sharded_out.0, mono_html,
+            "Shadow-DOM sharded SSR must match monolith byte-for-byte on {path}"
+        );
+
+        let mono_partial = mono
+            .render_partial_json(&state_json, "index.html", path, "")
+            .expect("mono shadow partial");
+        let sharded_partial = route
+            .render_partial_json(&state_json, "")
+            .expect("sharded shadow partial");
+        assert_eq!(
+            sharded_partial, mono_partial,
+            "Shadow-DOM sharded renderPartial must match monolith byte-for-byte on {path}"
+        );
+    }
+}

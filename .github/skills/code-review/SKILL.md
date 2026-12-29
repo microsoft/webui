@@ -75,7 +75,7 @@ Non-deterministic behavior is a correctness bug, even if it "usually works."
 
 | Check | Why |
 |-------|-----|
-| **`catch_unwind` on FFI exports** | Every `extern "C"` function must wrap its body in `std::panic::catch_unwind()`. Panics from transitive dependencies (serde, prost) crossing the FFI boundary are UB in unwind mode and abrupt termination in abort mode. |
+| **`catch_unwind` on FFI exports** | Every `extern "C"` function must wrap its body in `std::panic::catch_unwind()`. Panics from transitive dependencies crossing the FFI boundary are UB in unwind mode and abrupt termination in abort mode. |
 | **WASM panic hooks** | Install `console_error_panic_hook` (or equivalent) so panics produce diagnosable errors instead of opaque host traps. |
 | **Callback error propagation** | If a host callback (e.g., JS chunk writer) fails, stop processing immediately. Continuing to render after the sink has failed wastes CPU and can produce partial/corrupt output. |
 
@@ -281,18 +281,17 @@ When the change touches dev-server, API proxy, request handling, or package disc
 
 ## 10 - Protocol and schema hygiene
 
-When the change touches `.proto` files, serialization, or the binary protocol:
+When the change touches `WUP2` wire codecs (`crates/webui-protocol/src/compact/`), serialization, or the binary protocol:
 
 | Check | Why |
 |-------|-----|
-| **Field additions are backward-compatible** | New fields must have defaults that preserve old behavior. |
-| **Removed fields use `reserved`** | Prevents accidental reuse of field numbers. |
-| **Enum variants are exhaustive** | Match arms must handle unknown variants (use a default/unknown variant or `_` with a log). |
-| **No unnecessary nesting** | Flat structures decode faster than deeply nested ones. |
+| **Explicit fail-closed versioning** | Bump `PROTOCOL_V2_VERSION` or the 8-byte magic on any wire layout change (`specs/protocol-wire.md`); unknown section IDs and non-zero flags are rejected. |
+| **Enum variants are exhaustive** | Match arms must handle unknown variants (reject invalid wire values explicitly during decode). |
+| **No unnecessary nesting** | Flat CSR tables and 12-byte `CompactOp` entries decode faster than nested heap trees. |
 | **Measure payload size** | Before/after byte counts for representative inputs. Extra fields add decode overhead even when empty. |
-| **Prioritize decode speed** | Breaking field changes are allowed when they improve performance measurably. Remove unused fields and message shapes that add decode overhead. |
+| **Prioritize decode speed** | Breaking layout changes are allowed when they improve performance measurably. Remove unused fields and shapes that add decode overhead. |
 | **Cascade all layers** | Schema changes affect the whole stack: protocol -> handler -> FFI -> CLI. Update all in the same change. Run `cargo xtask build && cargo xtask test` to validate. |
-| **Update architecture when needed** | A change to the protocol graph or producer/consumer boundary updates `DESIGN.md`; field-level details belong in `.proto`, consumers, and tests. |
+| **Update architecture when needed** | A change to the protocol graph or producer/consumer boundary updates `DESIGN.md`; wire-format details belong in `specs/protocol-wire.md`, `crates/webui-protocol/src/compact/`, and tests. |
 
 ---
 
@@ -304,7 +303,7 @@ When the change touches `crates/webui-ffi` or C ABI signatures:
 |-------|-----|
 | **`# Safety` doc on every `extern "C" fn`** | Documents the invariants the caller must uphold. |
 | **`// SAFETY:` on every `unsafe` block** | Explains why the unsafe operation is sound. |
-| **`catch_unwind` wraps all FFI bodies** | Panics from transitive deps (serde, prost) crossing the boundary are UB in unwind mode. On panic, set last-error and return null. |
+| **`catch_unwind` wraps all FFI bodies** | Panics from transitive deps crossing the boundary are UB in unwind mode. On panic, set last-error and return null. |
 | **Validate all foreign inputs** | Null pointers, invalid UTF-8, out-of-range values - check before dereferencing. |
 | **No `unwrap()` or `expect()`** | Anywhere in the FFI code path, including error-handling helpers. |
 | **Minimal stable surface** | Prefer opaque pointers and integer error codes over exposing Rust layouts. |

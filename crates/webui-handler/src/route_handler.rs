@@ -227,10 +227,14 @@ impl Protocol {
         {
             prepare_shadow_styles(
                 &protocol,
-                &component_index,
-                effective_style_index,
-                &style_resources_requiring_escape,
-                &inline_style_source_ineligible,
+                &ShadowStylePrepContext {
+                    component_index: &component_index,
+                    style_resource_index: effective_style_index,
+                    style_resources_requiring_escape: &style_resources_requiring_escape,
+                    inline_style_source_ineligible: &inline_style_source_ineligible,
+                    #[cfg(feature = "shards")]
+                    shard_directory: None,
+                },
             )
         } else {
             Box::default()
@@ -285,10 +289,14 @@ impl Protocol {
 
     #[cfg(feature = "shards")]
     pub(crate) fn from_sharded_shell(
-        protocol: CompactProtocol,
+        mut protocol: CompactProtocol,
         parts: crate::shards::store::ShardedShellParts,
     ) -> Self {
-        let style_metadata_error = Self::validate_component_style_metadata(&protocol);
+        let style_metadata_error = Self::validate_sharded_shell_style_metadata(
+            &protocol,
+            &parts.directory,
+            &parts.shell_global_slots,
+        );
         let style_scan = scan_protocol_styles_with_declared(
             &protocol,
             !protocol.asset_style_preloads.is_empty(),
@@ -313,8 +321,7 @@ impl Protocol {
         } else {
             Ok(String::new())
         };
-        let component_index =
-            build_component_index_with_ids(&parts.directory.fragment_ids, &protocol);
+        let component_index = build_component_index(&protocol);
         let comp_to_component_index: Box<[u32]> = protocol
             .components
             .iter()
@@ -352,14 +359,19 @@ impl Protocol {
         {
             prepare_shadow_styles(
                 &protocol,
-                &component_index,
-                effective_style_index,
-                &style_resources_requiring_escape,
-                &inline_style_source_ineligible,
+                &ShadowStylePrepContext {
+                    component_index: &component_index,
+                    style_resource_index: effective_style_index,
+                    style_resources_requiring_escape: &style_resources_requiring_escape,
+                    inline_style_source_ineligible: &inline_style_source_ineligible,
+                    shard_directory: Some(&parts.directory),
+                },
             )
         } else {
             Box::default()
         };
+        protocol.asset_style_preloads = Box::default();
+        protocol.asset_style_hrefs = Box::default();
         Self {
             protocol,
             style_metadata_error,
@@ -1081,7 +1093,7 @@ impl Protocol {
         route_chain_matches(&chain.entries, request_path)
     }
 
-    fn validate_component_style_metadata(protocol: &CompactProtocol) -> Option<String> {
+    fn validate_style_closures_table(protocol: &CompactProtocol) -> Option<String> {
         if protocol.style_closures.is_empty() {
             let requires_closures = protocol.components.iter().any(|component| {
                 protocol.component_style_resource(component).0.is_some()
@@ -1114,70 +1126,49 @@ impl Protocol {
                 }
             }
         }
-        for slot in 0..protocol.body.slot_count() {
-            let slot_id = u32::try_from(slot).unwrap_or(u32::MAX);
-            let slot_name = protocol.slot_name(FragId(slot_id));
-            for &op in protocol.body.slot_ops(slot) {
-                let CompactOp::Signal { value, flags } = op else {
-                    continue;
-                };
-                let Some(root) = crate::structural_signal_value(protocol.str(value), flags)
-                    .and_then(|v| v.strip_prefix("shadow_styles:"))
-                else {
-                    continue;
-                };
-                let fragment_id = slot_name.unwrap_or("");
-                let Some(component) = protocol.component_by_tag(fragment_id) else {
-                    return Some(format!(
-                        "Shadow style hook `{root}` references unknown component `{fragment_id}`"
-                    ));
-                };
-                if root != fragment_id || !component.uses_shadow_dom() {
-                    return Some(format!(
-                        "Shadow style hook `{root}` does not match component fragment `{fragment_id}`"
-                    ));
-                }
-            }
+        None
+    }
+
+    fn validate_component_style_metadata(protocol: &CompactProtocol) -> Option<String> {
+        if let Some(error) = Self::validate_style_closures_table(protocol) {
+            return Some(error);
+        }
+        if protocol.style_closures.is_empty() {
+            return None;
+        }
+        validate_body_shadow_style_hooks(protocol, &protocol.body, |local_slot| {
+            let slot_id = u32::try_from(local_slot).unwrap_or(u32::MAX);
+            protocol.slot_name(FragId(slot_id))
+        })
+    }
+
+    #[cfg(feature = "shards")]
+    fn validate_sharded_shell_style_metadata(
+        protocol: &CompactProtocol,
+        directory: &crate::shards::ShardDirectory,
+        shell_global_slots: &[u32],
+    ) -> Option<String> {
+        if let Some(error) = Self::validate_style_closures_table(protocol) {
+            return Some(error);
+        }
+        if protocol.style_closures.is_empty() {
+            return None;
         }
         for component in &protocol.components {
             if !component.uses_shadow_dom() {
                 continue;
             }
             let tag = protocol.str(component.tag);
-            let Some(slot) = protocol.named_root(tag) else {
-                continue;
-            };
-            if protocol.style_closure(tag).is_none() {
+            if directory.slot(tag).is_some() && protocol.style_closure(tag).is_none() {
                 return Some(format!(
                     "component style closure metadata is missing Shadow root `{tag}`"
                 ));
             }
-            let hook_count = protocol
-                .body
-                .slot_ops(slot.0 as usize)
-                .iter()
-                .filter(|op| {
-                    matches!(
-                        **op,
-                        CompactOp::Signal { value, flags }
-                            if crate::structural_signal_value(protocol.str(value), flags)
-                                .and_then(|v| v.strip_prefix("shadow_styles:"))
-                                == Some(tag)
-                    )
-                })
-                .count();
-            if hook_count == 0 {
-                return Some(format!(
-                    "Shadow component `{tag}` is missing its compiler style insertion hook"
-                ));
-            }
-            if hook_count > 1 {
-                return Some(format!(
-                    "Shadow component `{tag}` emitted more than one style insertion hook"
-                ));
-            }
         }
-        None
+        validate_body_shadow_style_hooks(protocol, &protocol.body, |local_slot| {
+            let global_slot = *shell_global_slots.get(local_slot)?;
+            directory.slot_name(FragId(global_slot))
+        })
     }
 
     #[cfg(test)]
@@ -2296,34 +2287,7 @@ pub(crate) fn build_component_index(protocol: &CompactProtocol) -> HashMap<Strin
     index
 }
 
-#[cfg(feature = "shards")]
-fn build_component_index_with_ids(
-    global_ids: &[Arc<str>],
-    protocol: &CompactProtocol,
-) -> HashMap<String, u32> {
-    let mut sorted: Vec<&str> = global_ids
-        .iter()
-        .map(Arc::as_ref)
-        .filter(|key| key.contains('-'))
-        .chain(
-            protocol
-                .client_fragments
-                .iter()
-                .map(|cf| protocol.str(cf.id)),
-        )
-        .collect();
-    crate::small_sort::sort(&mut sorted);
-    sorted.dedup();
-    let mut index = HashMap::with_capacity(sorted.len());
-    for (i, name) in sorted.into_iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = i as u32;
-        index.insert(name.to_owned(), idx);
-    }
-    index
-}
-
-#[cfg(any(test, feature = "compiler-ir"))]
+#[cfg(any(test, all(feature = "compiler-ir", feature = "serde-json")))]
 fn has_style_only_inlined_components(protocol: &CompactProtocol) -> bool {
     protocol.components.iter().any(|component| {
         protocol.component_style_resource(component).0.is_some()
@@ -2331,7 +2295,7 @@ fn has_style_only_inlined_components(protocol: &CompactProtocol) -> bool {
     })
 }
 
-#[cfg(any(test, feature = "compiler-ir"))]
+#[cfg(any(test, all(feature = "compiler-ir", feature = "serde-json")))]
 pub(crate) fn build_style_resource_index(protocol: &CompactProtocol) -> HashMap<String, u32> {
     build_style_resource_index_with_inlined(protocol, has_style_only_inlined_components(protocol))
 }
@@ -2463,7 +2427,7 @@ fn scan_protocol_styles_with_declared(
     }
 }
 
-#[cfg(any(test, feature = "compiler-ir"))]
+#[cfg(any(test, all(feature = "compiler-ir", feature = "serde-json")))]
 pub(crate) fn build_style_escape_and_ineligible_resources(
     protocol: &CompactProtocol,
     style_resource_index: &HashMap<String, u32>,
@@ -2519,10 +2483,111 @@ impl PreparedShadowStyle {
     }
 }
 
-fn static_link_shell<'a>(protocol: &'a CompactProtocol, tag: &str) -> Option<(&'a str, &'a str)> {
-    let slot = protocol.named_root(tag)?;
+fn validate_body_shadow_style_hooks<'a>(
+    catalog: &CompactProtocol,
+    body: &webui_protocol::CompactBodyBlock,
+    resolve_local_name: impl Fn(usize) -> Option<&'a str>,
+) -> Option<String> {
+    for local_slot in 0..body.slot_count() {
+        let slot_name = resolve_local_name(local_slot);
+        let ops = body.slot_ops(local_slot);
+        let mut own_hook_count = 0usize;
+        for &op in ops {
+            let CompactOp::Signal { value, flags } = op else {
+                continue;
+            };
+            let Some(root) = crate::structural_signal_value(body.str(value), flags)
+                .and_then(|v| v.strip_prefix("shadow_styles:"))
+            else {
+                continue;
+            };
+            let fragment_id = slot_name.unwrap_or("");
+            let Some(component) = catalog.component_by_tag(fragment_id) else {
+                return Some(format!(
+                    "Shadow style hook `{root}` references unknown component `{fragment_id}`"
+                ));
+            };
+            if root != fragment_id || !component.uses_shadow_dom() {
+                return Some(format!(
+                    "Shadow style hook `{root}` does not match component fragment `{fragment_id}`"
+                ));
+            }
+            own_hook_count += 1;
+        }
+        if let Some(tag) = slot_name {
+            if let Some(component) = catalog.component_by_tag(tag) {
+                if component.uses_shadow_dom() {
+                    if catalog.style_closure(tag).is_none() {
+                        return Some(format!(
+                            "component style closure metadata is missing Shadow root `{tag}`"
+                        ));
+                    }
+                    if own_hook_count == 0 {
+                        return Some(format!(
+                            "Shadow component `{tag}` is missing its compiler style insertion hook"
+                        ));
+                    }
+                    if own_hook_count > 1 {
+                        return Some(format!(
+                            "Shadow component `{tag}` emitted more than one style insertion hook"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "shards")]
+pub(crate) fn validate_shard_shadow_style_hooks(
+    catalog: &CompactProtocol,
+    body: &webui_protocol::CompactBodyBlock,
+    global_slots: &[u32],
+    directory: &crate::shards::ShardDirectory,
+) -> Option<String> {
+    if catalog.style_closures.is_empty() {
+        return None;
+    }
+    validate_body_shadow_style_hooks(catalog, body, |local_slot| {
+        let global_slot = *global_slots.get(local_slot)?;
+        directory.slot_name(FragId(global_slot))
+    })
+}
+
+struct ShadowStylePrepContext<'a> {
+    component_index: &'a HashMap<String, u32>,
+    style_resource_index: &'a HashMap<String, u32>,
+    style_resources_requiring_escape: &'a HashSet<String>,
+    inline_style_source_ineligible: &'a [u8],
+    #[cfg(feature = "shards")]
+    shard_directory: Option<&'a crate::shards::ShardDirectory>,
+}
+
+fn static_link_shell<'a>(
+    protocol: &'a CompactProtocol,
+    tag: &str,
+    #[cfg(feature = "shards")] shard_dir: Option<&crate::shards::ShardDirectory>,
+) -> Option<(&'a str, &'a str)> {
+    let local_slot = {
+        #[cfg(feature = "shards")]
+        if let Some(dir) = shard_dir {
+            let global = dir.slot(tag)?;
+            let loc = dir.locations.get(global as usize)?;
+            if loc.owner != 0 {
+                return None;
+            }
+            loc.local_slot as usize
+        } else {
+            protocol.named_root(tag)?.0 as usize
+        }
+        #[cfg(not(feature = "shards"))]
+        {
+            protocol.named_root(tag)?.0 as usize
+        }
+    };
     let [CompactOp::Raw(open), CompactOp::Signal { value, flags }, CompactOp::Raw(close)] =
-        protocol.body.slot_ops(slot.0 as usize)
+        protocol.body.slot_ops(local_slot)
     else {
         return None;
     };
@@ -2535,11 +2600,12 @@ fn static_link_shell<'a>(protocol: &'a CompactProtocol, tag: &str) -> Option<(&'
 /// Prepare the tag for roots that own their entire unbundled closure.
 fn prepare_shadow_styles(
     protocol: &CompactProtocol,
-    component_index: &HashMap<String, u32>,
-    style_resource_index: &HashMap<String, u32>,
-    style_resources_requiring_escape: &HashSet<String>,
-    inline_style_source_ineligible: &[u8],
+    ctx: &ShadowStylePrepContext<'_>,
 ) -> Box<[PreparedShadowStyle]> {
+    let component_index = ctx.component_index;
+    let style_resource_index = ctx.style_resource_index;
+    let style_resources_requiring_escape = ctx.style_resources_requiring_escape;
+    let inline_style_source_ineligible = ctx.inline_style_source_ineligible;
     let mut budget = PREPARED_SHADOW_STYLE_LIMIT;
     let mut prepared = Vec::new();
     for component in &protocol.components {
@@ -2582,7 +2648,11 @@ fn prepare_shadow_styles(
             return Box::default();
         }
         let (open, close) = if strategy == CssStrategy::Link {
-            static_link_shell(protocol, tag)
+            #[cfg(feature = "shards")]
+            let shell = static_link_shell(protocol, tag, ctx.shard_directory);
+            #[cfg(not(feature = "shards"))]
+            let shell = static_link_shell(protocol, tag);
+            shell
                 .filter(|(open, close)| open.len() + close.len() <= html_budget - estimate)
                 .unwrap_or_default()
         } else {
@@ -3850,6 +3920,11 @@ fn collect_inventoryable_components_from_stack<'protocol>(
     let has_client_fragments = !protocol.client_fragments.is_empty();
     let mut component_ids: Vec<String> = Vec::new();
     while let Some(queued) = stack.pop() {
+        #[cfg(feature = "shards")]
+        let name = queued
+            .name
+            .or_else(|| crate::resolve_slot_name(protocol, walk.resident, queued.slot));
+        #[cfg(not(feature = "shards"))]
         let name = queued.name.or_else(|| protocol.slot_name(queued.slot));
         if let Some(id) = name.filter(|s| !s.is_empty()) {
             if (queued.inventoryable
@@ -3974,9 +4049,17 @@ fn collect_inventoryable_components_from_stack<'protocol>(
                         .as_ref()
                         .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
                     if is_selected && !route_frag.content_frag.is_none() {
+                        #[cfg(feature = "shards")]
+                        let content_name = crate::resolve_slot_name(
+                            protocol,
+                            walk.resident,
+                            route_frag.content_frag,
+                        );
+                        #[cfg(not(feature = "shards"))]
+                        let content_name = protocol.slot_name(route_frag.content_frag);
                         stack.push(QueuedFragment {
                             slot: route_frag.content_frag,
-                            name: protocol.slot_name(route_frag.content_frag),
+                            name: content_name,
                             inventoryable: false,
                             route_base: queued.route_base,
                         });
