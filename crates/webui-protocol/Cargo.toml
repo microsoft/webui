@@ -16,13 +16,17 @@ categories = ["encoding", "web-programming"]
 name = "webui_protocol"
 
 [features]
-default = ["serde"]
+default = ["serde", "compiler-ir"]
+# Mutable build-time compiler IR (`WebUIProtocol`) + WUP2 lowering/re-inflation.
+# Runtime-only hosts (`webui-wasm` handler, `webui-ffi`, `webui-node` runtime)
+# disable this feature so only the flat `CompactProtocol` arena is compiled.
+compiler-ir = []
 # Enable serde Serialize/Deserialize + JSON helpers on protocol types (disabled by tiny WASM runtime).
 serde = ["dep:serde", "dep:serde_json"]
 # Enable the build-time state-projection manifest contract and validation.
 projection-manifest = ["dep:sha2", "serde"]
 # Build-time artifact identity; runtime-only consumers use the stored identity.
-content-identity = ["dep:sha2", "serde"]
+content-identity = ["dep:sha2", "serde", "compiler-ir"]
 
 [dependencies]
 memchr = { workspace = true }

@@ -27,7 +27,7 @@ derive = ["microsoft-webui-state/derive"]
 packs = ["dep:sha2"]
 
 [dependencies]
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false, features = ["compiler-ir"] }
 microsoft-webui-expressions = { path = "../webui-expressions", version = "3.6.2" }
 microsoft-webui-state = { path = "../webui-state", version = "3.6.2", default-features = false }
 memchr = { workspace = true }

@@ -9,9 +9,14 @@ use std::borrow::Cow;
 use std::fmt;
 
 use serde_json::Value;
+use webui_protocol::compact::cond_bytecode::{
+    COND_OP_AND_SKIP, COND_OP_ERR_INVALID, COND_OP_ERR_MIXED, COND_OP_ERR_TOO_MANY, COND_OP_IDENT,
+    COND_OP_LIT_FALSE, COND_OP_LIT_TRUE, COND_OP_NOT, COND_OP_OR_SKIP, COND_OP_PRED_EQ,
+    COND_OP_PRED_GE, COND_OP_PRED_GT, COND_OP_PRED_LE, COND_OP_PRED_LT, COND_OP_PRED_NE,
+};
 use webui_protocol::{
     condition_expr, ComparisonOperator, CompoundCondition, ConditionExpr, LogicalOperator,
-    Predicate, PredicateOperand,
+    Predicate, PredicateOperand, StrId, StringPool,
 };
 use webui_state::{find_state_by_dotted_path, StateRef, StateSource};
 
@@ -79,6 +84,140 @@ where
     F: Fn(&str) -> Option<StateRef<'a>>,
 {
     evaluate_with_impl(condition, &StateRefResolver(resolver))
+}
+
+/// Evaluate a compiled `WUP2` condition bytecode slice against a zero-copy
+/// [`StateRef`] resolver closure using a single `bool` accumulator register
+/// (zero heap allocations, zero recursion, exact short-circuiting).
+pub fn evaluate_bytecode_with_state_resolver<'a, F>(
+    tape: &[u8],
+    strings: &StringPool,
+    resolver: F,
+) -> Result<bool>
+where
+    F: Fn(&str) -> Option<StateRef<'a>>,
+{
+    eval_bytecode_impl(tape, strings, &StateRefResolver(resolver))
+}
+
+#[inline]
+fn read_cond_varint(tape: &[u8], pc: &mut usize) -> Result<u32> {
+    let &first = tape.get(*pc).ok_or_else(malformed_bytecode_error)?;
+    *pc += 1;
+    if first < 0x80 {
+        return Ok(u32::from(first));
+    }
+    let mut val = u32::from(first & 0x7f);
+    let mut shift = 7u32;
+    loop {
+        let &b = tape.get(*pc).ok_or_else(malformed_bytecode_error)?;
+        *pc += 1;
+        if shift == 28 && b > 0x0f {
+            return Err(malformed_bytecode_error());
+        }
+        val |= u32::from(b & 0x7f) << shift;
+        if b < 0x80 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn malformed_bytecode_error() -> ExpressionError {
+    ExpressionError::Evaluation("Invalid condition bytecode".to_string())
+}
+
+fn eval_bytecode_impl<R: ValueResolver>(
+    tape: &[u8],
+    strings: &StringPool,
+    resolver: &R,
+) -> Result<bool> {
+    if tape.is_empty() {
+        return Err(ExpressionError::Evaluation(
+            "Empty condition expression".to_string(),
+        ));
+    }
+    let mut acc = false;
+    let mut pc = 0usize;
+    while pc < tape.len() {
+        let op = tape[pc];
+        pc += 1;
+        match op {
+            COND_OP_LIT_TRUE => acc = true,
+            COND_OP_LIT_FALSE => acc = false,
+            COND_OP_IDENT => {
+                let id = StrId(read_cond_varint(tape, &mut pc)?);
+                let path = strings.get(id);
+                acc = resolver.with_value(path, |val| val.is_some_and(StateRef::is_truthy));
+            }
+            COND_OP_PRED_GT..=COND_OP_PRED_LE => {
+                let left_id = StrId(read_cond_varint(tape, &mut pc)?);
+                let right_id = StrId(read_cond_varint(tape, &mut pc)?);
+                let cmp = match op {
+                    COND_OP_PRED_GT => ComparisonOperator::GreaterThan,
+                    COND_OP_PRED_LT => ComparisonOperator::LessThan,
+                    COND_OP_PRED_EQ => ComparisonOperator::Equal,
+                    COND_OP_PRED_NE => ComparisonOperator::NotEqual,
+                    COND_OP_PRED_GE => ComparisonOperator::GreaterThanOrEqual,
+                    _ => ComparisonOperator::LessThanOrEqual,
+                };
+                acc = eval_predicate_strs(
+                    strings.get(left_id),
+                    cmp,
+                    strings.get(right_id),
+                    resolver,
+                )?;
+            }
+            COND_OP_NOT => acc = !acc,
+            COND_OP_AND_SKIP => {
+                let skip = read_cond_varint(tape, &mut pc)? as usize;
+                if !acc {
+                    pc = pc.checked_add(skip).ok_or_else(malformed_bytecode_error)?;
+                }
+            }
+            COND_OP_OR_SKIP => {
+                let skip = read_cond_varint(tape, &mut pc)? as usize;
+                if acc {
+                    pc = pc.checked_add(skip).ok_or_else(malformed_bytecode_error)?;
+                }
+            }
+            COND_OP_ERR_MIXED => return Err(ExpressionError::MixedOperators),
+            COND_OP_ERR_TOO_MANY => {
+                let count = read_cond_varint(tape, &mut pc)? as usize;
+                return Err(ExpressionError::TooManyOperators(count));
+            }
+            COND_OP_ERR_INVALID => return Err(malformed_bytecode_error()),
+            _ => return Err(malformed_bytecode_error()),
+        }
+    }
+    Ok(acc)
+}
+
+fn eval_predicate_strs<R: ValueResolver>(
+    left: &str,
+    op: ComparisonOperator,
+    right: &str,
+    resolver: &R,
+) -> Result<bool> {
+    resolver.with_value(left, |left_opt| {
+        let Some(left_val) = left_opt else {
+            return Err(ExpressionError::MissingValue(left.to_owned()));
+        };
+        match PredicateOperand::classify(right) {
+            PredicateOperand::Path(path) => resolver.with_value(path, |right_opt| {
+                let Some(right_val) = right_opt else {
+                    return Err(ExpressionError::MissingValue(right.to_owned()));
+                };
+                compare_values(left_val, &op, right_val)
+            }),
+            literal => {
+                let right_val = parse_literal(literal, right)?;
+                compare_values(left_val, &op, right_val)
+            }
+        }
+    })
 }
 
 /// Evaluate a condition expression using a custom resolver for value lookups.
@@ -1340,5 +1479,107 @@ mod tests {
             ),
             Err(ExpressionError::TypeError(_))
         ));
+    }
+
+    #[test]
+    fn test_bytecode_short_circuit_and_parity() {
+        use std::collections::HashMap;
+        use webui_protocol::{
+            CompactOp, CompactProtocol, FragmentList, WebUIFragment, WebUIProtocol,
+        };
+
+        let eval_via_wup2 = |cond: &ConditionExpr, state: &Value| -> Result<bool> {
+            let mut frags = HashMap::new();
+            frags.insert(
+                "entry".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::if_cond(cond.clone(), "body")],
+                    contains_boundary: false,
+                },
+            );
+            frags.insert(
+                "body".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::raw("ok")],
+                    contains_boundary: false,
+                },
+            );
+            let compact = CompactProtocol::from_ir(&WebUIProtocol::new(frags)).expect("lower");
+            let slot = compact.named_root("entry").expect("entry");
+            let CompactOp::IfCond { cond: cid, .. } = compact.body.slot_ops(slot.0 as usize)[0]
+            else {
+                panic!("expected IfCond");
+            };
+            let tape = compact.body.cond_slice(cid).expect("cond tape");
+            evaluate_bytecode_with_state_resolver(tape, &compact.body.strings, |p| {
+                find_state_by_dotted_path(p, state)
+            })
+        };
+
+        let states = [
+            test_json!({}),
+            test_json!({ "item": { "count": 3 }, "a": true, "b": false, "c": true, "true": false }),
+            test_json!({ "item": { "count": 0 }, "a": false, "b": true, "c": false }),
+        ];
+        let cases = [
+            // Short-circuit AND: missing `item.count` must NOT fail when `item` is missing/falsy!
+            ConditionExpr::compound(
+                ConditionExpr::identifier("item"),
+                LogicalOperator::And,
+                ConditionExpr::predicate("item.count", ComparisonOperator::GreaterThan, "0"),
+            ),
+            // Short-circuit OR: missing `item.count` must NOT fail when `a` is truthy!
+            ConditionExpr::compound(
+                ConditionExpr::identifier("a"),
+                LogicalOperator::Or,
+                ConditionExpr::predicate("item.count", ComparisonOperator::Equal, "3"),
+            ),
+            // Nested negation over compound: !(a && b)
+            ConditionExpr::negated(ConditionExpr::compound(
+                ConditionExpr::identifier("a"),
+                LogicalOperator::And,
+                ConditionExpr::identifier("b"),
+            )),
+            // Right-nested compound: a && (b && c)
+            ConditionExpr::compound(
+                ConditionExpr::identifier("a"),
+                LogicalOperator::And,
+                ConditionExpr::compound(
+                    ConditionExpr::identifier("b"),
+                    LogicalOperator::And,
+                    ConditionExpr::identifier("c"),
+                ),
+            ),
+            // Boolean literal `true` does not resolve state key "true"
+            ConditionExpr::identifier("true"),
+            ConditionExpr::identifier("false"),
+            // Mixed operators error
+            ConditionExpr::compound(
+                ConditionExpr::compound(
+                    ConditionExpr::identifier("a"),
+                    LogicalOperator::And,
+                    ConditionExpr::identifier("b"),
+                ),
+                LogicalOperator::Or,
+                ConditionExpr::identifier("c"),
+            ),
+        ];
+
+        for state in &states {
+            for cond in &cases {
+                let expected = evaluate(cond, state);
+                let actual = eval_via_wup2(cond, state);
+                assert_eq!(
+                    actual.as_ref().ok(),
+                    expected.as_ref().ok(),
+                    "ok mismatch for {cond:?} on {state}"
+                );
+                assert_eq!(
+                    actual.as_ref().err().map(ToString::to_string),
+                    expected.as_ref().err().map(ToString::to_string),
+                    "err mismatch for {cond:?} on {state}"
+                );
+            }
+        }
     }
 }

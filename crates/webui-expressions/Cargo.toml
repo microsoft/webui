@@ -16,7 +16,7 @@ categories = ["web-programming", "parser-implementations"]
 name = "webui_expressions"
 
 [dependencies]
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false, features = ["compiler-ir"] }
 microsoft-webui-state = { path = "../webui-state", version = "3.6.2", default-features = false }
 serde_json = { workspace = true }
 
