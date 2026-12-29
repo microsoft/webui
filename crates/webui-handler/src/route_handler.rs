@@ -9,11 +9,15 @@
 //! attribute-template edges without evaluating runtime state.
 
 use crate::{route_matcher, route_renderer, HandlerError, StateSelection};
-use memchr::memchr2;
 use route_matcher::CompiledRouteIndex;
+#[cfg(feature = "serde-json")]
 use serde::ser::SerializeMap;
+#[cfg(feature = "serde-json")]
 use serde::Serialize;
+#[cfg(feature = "serde-json")]
 use serde_json::{Map, Value};
+use webui_protocol::byte_scan::find_byte2 as memchr2;
+use webui_state::write_json_str;
 
 mod event_json;
 mod raw_json;
@@ -79,7 +83,6 @@ pub struct Protocol {
     prepared_shadow_styles: Box<[PreparedShadowStyle]>,
     component_reachability: OnceLock<ComponentReachabilityIndex>,
     fragment_ids: Box<[Arc<str>]>,
-    fragment_slots: HashMap<Arc<str>, u32>,
     route_index: OnceLock<CompiledRouteIndex>,
     route_reachability_bits: OnceLock<Box<[u8]>>,
     boundary_declarations: OnceLock<BoundaryDeclarationIndex>,
@@ -181,9 +184,9 @@ impl Protocol {
         let component_asset_style_links =
             crate::serialize_component_asset_style_links(&component_asset_style_hrefs);
         let component_asset_style_manifest = if has_link_strategy {
-            crate::serialize_component_asset_style_manifest(&shadow_preloads).map_err(|error| {
-                format!("failed to serialize component asset style metadata: {error}")
-            })
+            Ok(crate::serialize_component_asset_style_manifest(
+                &shadow_preloads,
+            ))
         } else {
             Ok(String::new())
         };
@@ -228,12 +231,6 @@ impl Protocol {
             .map(|id| Arc::from(id.as_str()))
             .collect();
         crate::small_sort::sort(&mut fragment_ids);
-        let mut fragment_slots = HashMap::with_capacity(fragment_ids.len());
-        for (slot, id) in fragment_ids.iter().enumerate() {
-            // Record counts are bounded by the compiled graph, well inside u32.
-            #[allow(clippy::cast_possible_truncation)]
-            fragment_slots.insert(Arc::clone(id), slot as u32);
-        }
         let render_fragments = crate::RenderFragmentIndex::new(fragment_ids.len());
         Self {
             protocol,
@@ -252,7 +249,6 @@ impl Protocol {
             prepared_shadow_styles,
             component_reachability: OnceLock::new(),
             fragment_ids: fragment_ids.into_boxed_slice(),
-            fragment_slots,
             route_index: OnceLock::new(),
             route_reachability_bits: OnceLock::new(),
             boundary_declarations: OnceLock::new(),
@@ -277,7 +273,7 @@ impl Protocol {
         let style_scan = scan_protocol_styles_with_declared(
             &protocol,
             !component_asset_style_preloads.is_empty(),
-            |tag| parts.global_slots.contains_key(tag),
+            |tag| parts.directory.slot(tag).is_some(),
         );
         let css_strategy_mask = style_scan.css_strategy_mask;
         let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
@@ -292,9 +288,9 @@ impl Protocol {
         let component_asset_style_links =
             crate::serialize_component_asset_style_links(&component_asset_style_hrefs);
         let component_asset_style_manifest = if has_link_strategy {
-            crate::serialize_component_asset_style_manifest(&shadow_preloads).map_err(|error| {
-                format!("failed to serialize component asset style metadata: {error}")
-            })
+            Ok(crate::serialize_component_asset_style_manifest(
+                &shadow_preloads,
+            ))
         } else {
             Ok(String::new())
         };
@@ -353,7 +349,6 @@ impl Protocol {
             prepared_shadow_styles,
             component_reachability: OnceLock::new(),
             fragment_ids: parts.global_ids.into_boxed_slice(),
-            fragment_slots: parts.global_slots,
             route_index: crate::shards::store::initialized_once_lock(parts.route_index),
             route_reachability_bits: crate::shards::store::initialized_once_lock(
                 parts.route_reach_bits,
@@ -578,13 +573,7 @@ impl Protocol {
     #[inline(never)]
     fn init_lazy_index_cold(&self) -> Option<&crate::lazy::LazyIndex> {
         self.lazy_index
-            .get_or_init(|| {
-                crate::lazy::LazyIndex::new(
-                    &self.protocol,
-                    &self.fragment_ids,
-                    &self.fragment_slots,
-                )
-            })
+            .get_or_init(|| crate::lazy::LazyIndex::new(&self.protocol, &self.fragment_ids))
             .as_ref()
     }
 
@@ -675,7 +664,19 @@ impl Protocol {
     /// Continuation frames carry slots instead of owned IDs, so descending into
     /// a component, condition, or loop body allocates nothing.
     pub(crate) fn fragment_slot(&self, id: &str) -> Option<u32> {
-        self.fragment_slots.get(id).copied()
+        #[cfg(feature = "shards")]
+        if let Some(store) = self.shards.as_ref() {
+            return store.directory.slot(id);
+        } else if let Some(directory) = self.unloaded_directory.as_ref() {
+            return directory.slot(id);
+        }
+        let idx = self
+            .fragment_ids
+            .binary_search_by(|slot_id| slot_id.as_ref().cmp(id))
+            .ok()?;
+        // Record counts are bounded by the compiled graph, well inside u32.
+        #[allow(clippy::cast_possible_truncation)]
+        Some(idx as u32)
     }
 
     /// Borrow the compiled fragment record ID for a dense slot.
@@ -783,7 +784,7 @@ impl Protocol {
     #[doc(hidden)]
     #[must_use]
     pub fn has_fragment(&self, id: &str) -> bool {
-        self.fragment_slots.contains_key(id)
+        self.fragment_slot(id).is_some()
     }
 
     pub(crate) fn fragment_ids(&self) -> &[Arc<str>] {
@@ -852,21 +853,39 @@ impl Protocol {
         #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
     ) -> Result<String, HandlerError> {
         self.ensure_style_metadata()?;
-        if self.lazy_index().is_some_and(|index| {
+        if let Some(lazy_index) = self.lazy_index().filter(|index| {
             self.fragment_slot(entry_id)
                 .is_some_and(|slot| index.relevant(slot as usize, false))
         }) {
-            let state = serde_json::from_str(state_json)
-                .map_err(|error| invalid_state_json(&error.to_string()))?;
             #[cfg(feature = "shards")]
-            if let Some(snap) = resident {
-                return self.render_partial_with_snapshot(
-                    state,
-                    (entry_id, request_path, inventory_hex),
-                    snap,
-                );
-            }
-            return self.render_partial(state, entry_id, request_path, inventory_hex);
+            let render = self.render_fragments.resolve_with_resident(self, resident);
+            #[cfg(not(feature = "shards"))]
+            let render = self.render_fragments.resolve(self);
+            return webui_state::with_thread_local_tape(state_json, |tape| {
+                let active = crate::lazy::select(crate::lazy::SelectionInput {
+                    protocol: self.protocol(),
+                    render: &render,
+                    index: lazy_index,
+                    state: tape.root(),
+                    entry: entry_id,
+                    request_path,
+                    routes: self.route_index(),
+                })?;
+                #[cfg(feature = "shards")]
+                let mut index = self.request_index_with_resident(resident);
+                #[cfg(not(feature = "shards"))]
+                let mut index = self.request_index();
+                index.active_lazy = Some(&active);
+                let (response, state_selection, _) = render_partial_indexed_with_state(
+                    self.protocol(),
+                    entry_id,
+                    request_path,
+                    inventory_hex,
+                    &mut index,
+                )?;
+                serialize_partial_response(&response, state_json, &state_selection)
+            })
+            .unwrap_or_else(|error| Err(invalid_state_json(&error.to_string())));
         }
         #[cfg(feature = "shards")]
         let mut index = self.request_index_with_resident(resident);
@@ -879,7 +898,7 @@ impl Protocol {
             inventory_hex,
             &mut index,
         )?;
-        serialize_partial_response(response, state_json, &state_selection)
+        serialize_partial_response(&response, state_json, &state_selection)
     }
 
     /// Produce a complete partial-navigation response from parsed state.
@@ -887,6 +906,7 @@ impl Protocol {
     /// This ownership-taking variant moves selected values into the response
     /// instead of serializing and reparsing the complete state tree. Use it when
     /// the caller already owns a [`serde_json::Value`] for the request.
+    #[cfg(feature = "serde-json")]
     pub fn render_partial(
         &self,
         state: Value,
@@ -899,7 +919,7 @@ impl Protocol {
             .map_err(|error| partial_serialize_error(&error.to_string()))
     }
 
-    #[cfg(feature = "shards")]
+    #[cfg(all(feature = "shards", feature = "serde-json"))]
     pub(crate) fn render_partial_with_snapshot(
         &self,
         state: Value,
@@ -922,6 +942,7 @@ impl Protocol {
     /// # Errors
     ///
     /// Returns an error for invalid compiled style metadata or client inventory.
+    #[cfg(feature = "serde-json")]
     #[must_use = "handle preparation errors before serializing the navigation response"]
     pub fn prepare_partial(
         &self,
@@ -952,7 +973,7 @@ impl Protocol {
         )
     }
 
-    #[cfg(feature = "shards")]
+    #[cfg(all(feature = "shards", feature = "serde-json"))]
     pub(crate) fn prepare_partial_with_snapshot(
         &self,
         state: Value,
@@ -965,6 +986,7 @@ impl Protocol {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "serde-json")]
     fn prepare_partial_inner(
         &self,
         state: Value,
@@ -1017,7 +1039,10 @@ impl Protocol {
                 Err(_) => PartialAssetBase::InvalidRequestOverride,
             };
         let state = select_owned_state(state, &state_selection)?;
-        let response = PartialResponseWithState::new(response, state)?;
+        let response = PartialResponseWithState {
+            response: response.into_serde_map(),
+            state,
+        };
         Ok(PartialNavigation {
             response,
             matched,
@@ -1185,15 +1210,15 @@ struct ProtocolIndex {
     style_resource_index: HashMap<String, u32>,
 }
 
-struct ComponentAssets {
-    component_styles: Value,
-    templates: serde_json::Map<String, Value>,
-    static_hosts: Vec<String>,
+struct ComponentAssets<'a> {
+    component_styles: BorrowedComponentStyleDelta<'a>,
+    templates: Vec<(&'a str, &'a str)>,
+    static_hosts: Vec<&'a str>,
 }
 
 /// Build the versioned, tree-local component style metadata for the requested
 /// roots.
-#[cfg(test)]
+#[cfg(all(test, feature = "serde-json"))]
 pub(crate) fn collect_component_styles<'a>(
     protocol: &WebUIProtocol,
     roots: impl IntoIterator<Item = &'a str>,
@@ -1220,7 +1245,7 @@ impl StyleInventoryView<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "serde-json"))]
 pub(crate) fn collect_component_style_delta<'a>(
     protocol: &WebUIProtocol,
     roots: impl IntoIterator<Item = &'a str>,
@@ -1333,6 +1358,142 @@ impl<'a> BorrowedComponentStyleDelta<'a> {
     }
 }
 
+impl BorrowedComponentStyleDelta<'_> {
+    /// Serialize this component style delta directly as canonical compact JSON
+    /// into `out` without `serde::Serialize` monomorphization.
+    pub(crate) fn write_json(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(br#"{"closures":{"#);
+        for (idx, closure) in self.closures.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            write_json_str(out, closure.root);
+            out.extend_from_slice(b":[");
+            for (item_idx, &name) in self.ordered[closure.start..closure.end].iter().enumerate() {
+                if item_idx > 0 {
+                    out.push(b',');
+                }
+                write_json_str(out, name);
+            }
+            out.push(b']');
+        }
+        out.extend_from_slice(br#"},"resources":{"#);
+        for (idx, resource) in self.resources.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            write_json_str(out, resource.name);
+            out.push(b':');
+            write_borrowed_style_resource_json(out, resource);
+        }
+        out.extend_from_slice(br#"},"strategy":"#);
+        write_json_str(out, self.strategy.wire_name());
+        out.extend_from_slice(br#","version":1}"#);
+    }
+
+    #[cfg(feature = "serde-json")]
+    fn to_serde_value(&self) -> Value {
+        let mut closures = Map::with_capacity(self.closures.len());
+        for closure in &self.closures {
+            closures.insert(
+                closure.root.to_owned(),
+                Value::Array(
+                    self.ordered[closure.start..closure.end]
+                        .iter()
+                        .map(|&name| Value::String(name.to_owned()))
+                        .collect(),
+                ),
+            );
+        }
+        let mut resources = Map::with_capacity(self.resources.len());
+        for resource in &self.resources {
+            let mut entry = Map::with_capacity(4);
+            let value = match resource.resource {
+                Some(s) => Value::String(s.to_owned()),
+                None => Value::Null,
+            };
+            match resource.strategy {
+                CssStrategy::Link => {
+                    entry.insert("href".into(), value);
+                    entry.insert("kind".into(), Value::String("link".into()));
+                }
+                CssStrategy::Style => {
+                    entry.insert("css".into(), value);
+                    entry.insert("kind".into(), Value::String("style".into()));
+                }
+                CssStrategy::Module => {
+                    entry.insert("css".into(), value);
+                    entry.insert("kind".into(), Value::String("module".into()));
+                }
+            }
+            if let Some(members) = resource.members {
+                entry.insert(
+                    "members".into(),
+                    Value::Array(members.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if resource.strategy == CssStrategy::Module {
+                entry.insert("specifier".into(), Value::String(resource.name.to_owned()));
+            }
+            resources.insert(resource.name.to_owned(), Value::Object(entry));
+        }
+        let mut payload = Map::with_capacity(4);
+        payload.insert("closures".into(), Value::Object(closures));
+        payload.insert("resources".into(), Value::Object(resources));
+        payload.insert(
+            "strategy".into(),
+            Value::String(self.strategy.wire_name().to_owned()),
+        );
+        payload.insert("version".into(), Value::from(1));
+        Value::Object(payload)
+    }
+}
+
+fn write_borrowed_style_resource_json(out: &mut Vec<u8>, resource: &BorrowedStyleResource<'_>) {
+    out.push(b'{');
+    match resource.strategy {
+        CssStrategy::Link => {
+            out.extend_from_slice(br#""href":"#);
+            write_opt_json_str(out, resource.resource);
+            out.extend_from_slice(br#","kind":"link""#);
+        }
+        CssStrategy::Style => {
+            out.extend_from_slice(br#""css":"#);
+            write_opt_json_str(out, resource.resource);
+            out.extend_from_slice(br#","kind":"style""#);
+        }
+        CssStrategy::Module => {
+            out.extend_from_slice(br#""css":"#);
+            write_opt_json_str(out, resource.resource);
+            out.extend_from_slice(br#","kind":"module""#);
+        }
+    }
+    if let Some(members) = resource.members {
+        out.extend_from_slice(br#","members":["#);
+        for (idx, member) in members.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            write_json_str(out, member);
+        }
+        out.push(b']');
+    }
+    if resource.strategy == CssStrategy::Module {
+        out.extend_from_slice(br#","specifier":"#);
+        write_json_str(out, resource.name);
+    }
+    out.push(b'}');
+}
+
+#[inline]
+fn write_opt_json_str(out: &mut Vec<u8>, value: Option<&str>) {
+    match value {
+        Some(s) => write_json_str(out, s),
+        None => out.extend_from_slice(b"null"),
+    }
+}
+
+#[cfg(feature = "serde-json")]
 impl Serialize for BorrowedComponentStyleDelta<'_> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -1358,10 +1519,12 @@ impl Serialize for BorrowedComponentStyleDelta<'_> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 struct BorrowedStyleResources<'a> {
     resources: &'a [BorrowedStyleResource<'a>],
 }
 
+#[cfg(feature = "serde-json")]
 impl Serialize for BorrowedStyleResources<'_> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -1375,10 +1538,12 @@ impl Serialize for BorrowedStyleResources<'_> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 struct BorrowedStyleResourceValue<'a> {
     resource: &'a BorrowedStyleResource<'a>,
 }
 
+#[cfg(feature = "serde-json")]
 impl Serialize for BorrowedStyleResourceValue<'_> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -1419,11 +1584,13 @@ impl Serialize for BorrowedStyleResourceValue<'_> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 struct BorrowedStyleClosures<'a> {
     closures: &'a [BorrowedStyleClosure<'a>],
     ordered: &'a [&'a str],
 }
 
+#[cfg(feature = "serde-json")]
 impl Serialize for BorrowedStyleClosures<'_> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -1566,7 +1733,7 @@ pub(crate) fn is_style_root(protocol: &WebUIProtocol, root: &str) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "serde-json"))]
 fn collect_component_styles_for_inventory<'a>(
     protocol: &WebUIProtocol,
     roots: impl IntoIterator<Item = &'a str>,
@@ -1584,6 +1751,7 @@ fn collect_component_styles_for_inventory<'a>(
     )
 }
 
+#[cfg(all(test, feature = "serde-json"))]
 fn collect_component_styles_inner<'a>(
     protocol: &WebUIProtocol,
     roots: impl IntoIterator<Item = &'a str>,
@@ -1743,6 +1911,7 @@ fn covered_components<'a>(
     covered
 }
 
+#[cfg(all(test, feature = "serde-json"))]
 fn component_styles_payload(
     strategy: webui_protocol::CssStrategy,
     mut resources: serde_json::Map<String, Value>,
@@ -1816,7 +1985,9 @@ impl<'a> RequestProtocolIndex<'a> {
 
 pub(crate) enum BoundaryDeclarationIndex {
     Dense(Box<[Option<BoundaryDeclaration>]>),
-    Sparse(HashMap<u32, BoundaryDeclaration>),
+    // Sorted by `declaration_id` so sparse hand-crafted IDs avoid pulling in
+    // `HashMap<u32, BoundaryDeclaration>` while keeping O(log N) lookup.
+    Sparse(Box<[(u32, BoundaryDeclaration)]>),
 }
 
 impl BoundaryDeclarationIndex {
@@ -1824,7 +1995,12 @@ impl BoundaryDeclarationIndex {
     fn get(&self, declaration_id: u32) -> Option<&BoundaryDeclaration> {
         match self {
             Self::Dense(table) => table.get(declaration_id as usize)?.as_ref(),
-            Self::Sparse(map) => map.get(&declaration_id),
+            Self::Sparse(entries) => {
+                let idx = entries
+                    .binary_search_by_key(&declaration_id, |(id, _)| *id)
+                    .ok()?;
+                Some(&entries[idx].1)
+            }
         }
     }
 }
@@ -1833,8 +2009,8 @@ impl BoundaryDeclarationIndex {
 /// of every boundary declaration into a declaration-ID index.
 ///
 /// Compiler-emitted dense IDs (`0..N`) use a flat slice for zero-hash lookup;
-/// sparse hand-crafted IDs fall back to a map sized by entry count so loading
-/// a sparse declaration never reserves space proportional to the largest ID.
+/// sparse hand-crafted IDs fall back to a sorted slice sized by entry count so
+/// loading a sparse declaration never reserves space proportional to the largest ID.
 fn build_boundary_declarations(
     protocol: &WebUIProtocol,
     uses_link_strategy: bool,
@@ -1859,9 +2035,9 @@ fn build_boundary_declarations(
         Vec::new()
     };
     let mut sparse = if use_dense {
-        HashMap::new()
+        Vec::new()
     } else {
-        HashMap::with_capacity(entry_count)
+        Vec::with_capacity(entry_count)
     };
     for list in protocol.fragments.values() {
         let frags = &list.fragments;
@@ -1888,15 +2064,21 @@ fn build_boundary_declarations(
             };
             if use_dense {
                 dense[boundary.declaration_id as usize] = Some(entry);
+            } else if let Some(slot) = sparse
+                .iter_mut()
+                .find(|(id, _)| *id == boundary.declaration_id)
+            {
+                slot.1 = entry;
             } else {
-                sparse.insert(boundary.declaration_id, entry);
+                sparse.push((boundary.declaration_id, entry));
             }
         }
     }
     if use_dense {
         BoundaryDeclarationIndex::Dense(dense.into_boxed_slice())
     } else {
-        BoundaryDeclarationIndex::Sparse(sparse)
+        crate::small_sort::sort_by_key(&mut sparse, |(id, _)| *id);
+        BoundaryDeclarationIndex::Sparse(sparse.into_boxed_slice())
     }
 }
 
@@ -2069,6 +2251,7 @@ fn build_component_index_with_ids(
     index
 }
 
+#[cfg(any(test, feature = "serde-json"))]
 fn has_style_only_inlined_components(protocol: &WebUIProtocol) -> bool {
     protocol.components.iter().any(|(tag, component)| {
         protocol
@@ -2080,6 +2263,7 @@ fn has_style_only_inlined_components(protocol: &WebUIProtocol) -> bool {
 }
 
 /// Build the exact resource-ID index used by streaming style deduplication.
+#[cfg(any(test, feature = "serde-json"))]
 pub(crate) fn build_style_resource_index(protocol: &WebUIProtocol) -> HashMap<String, u32> {
     build_style_resource_index_with_inlined(protocol, has_style_only_inlined_components(protocol))
 }
@@ -2221,6 +2405,7 @@ fn scan_protocol_styles_with_declared(
     }
 }
 
+#[cfg(any(test, feature = "serde-json"))]
 pub(crate) fn build_style_escape_and_ineligible_resources(
     protocol: &WebUIProtocol,
     style_resource_index: &HashMap<String, u32>,
@@ -2561,14 +2746,14 @@ fn intern_hydration_projections(
 
     let mut key_ids = Vec::new();
     let mut runs = Vec::with_capacity(names.len());
-    let mut owner_runs: HashMap<&str, HydrationRun> = HashMap::new();
+    let mut owner_runs: Vec<(&str, HydrationRun)> = Vec::new();
     for name in names {
         let owner = protocol
             .client_fragments
             .get(name)
             .map_or(name.as_str(), |data| data.owner.as_str());
-        if let Some(run) = owner_runs.get(owner) {
-            runs.push(*run);
+        if let Ok(pos) = owner_runs.binary_search_by(|(k, _)| (*k).cmp(owner)) {
+            runs.push(owner_runs[pos].1);
             continue;
         }
         let Some(component) = protocol.components.get(owner) else {
@@ -2601,7 +2786,9 @@ fn intern_hydration_projections(
             (Ok(start), Ok(len)) if len != u32::MAX => HydrationRun { start, len },
             _ => HydrationRun::FULL_STATE,
         };
-        owner_runs.insert(owner, run);
+        if let Err(pos) = owner_runs.binary_search_by(|(k, _)| (*k).cmp(owner)) {
+            owner_runs.insert(pos, (owner, run));
+        }
         runs.push(run);
     }
     (keys, key_ids, runs)
@@ -2619,13 +2806,14 @@ fn collect_direct_component_dependencies(
 ) -> (Vec<u32>, bool) {
     let mut work = vec![ComponentDependencyWork::Fragment(root)];
     let mut visited_fragments = HashSet::new();
-    let mut seen_components = HashSet::new();
+    let mut seen_components: Vec<u32> = Vec::new();
     let mut dependencies = Vec::new();
     let mut has_route = false;
     if let Some(fragment) = protocol.client_fragments.get(root) {
         for dependency in &fragment.dependencies {
             if let Some(&index) = component_index.get(dependency) {
-                if seen_components.insert(index) {
+                if let Err(pos) = seen_components.binary_search(&index) {
+                    seen_components.insert(pos, index);
                     dependencies.push(index);
                 }
             }
@@ -2635,7 +2823,8 @@ fn collect_direct_component_dependencies(
     while let Some(item) = work.pop() {
         match item {
             ComponentDependencyWork::Component(index) => {
-                if seen_components.insert(index) {
+                if let Err(pos) = seen_components.binary_search(&index) {
+                    seen_components.insert(pos, index);
                     dependencies.push(index);
                 }
             }
@@ -2935,22 +3124,6 @@ pub(crate) fn encode_inventory_into(inv: &[u8], out: &mut String) {
     }
 }
 
-pub(crate) fn style_inventory(
-    styles: &Value,
-    index: &HashMap<String, u32>,
-) -> Result<String, HandlerError> {
-    let mut bits = Vec::new();
-    if let Some(resources) = styles.get("resources").and_then(Value::as_object) {
-        for name in resources.keys() {
-            let slot = index.get(name).ok_or_else(|| {
-                HandlerError::Invariant(format!("style resource '{name}' has no inventory index"))
-            })?;
-            set_component(&mut bits, *slot);
-        }
-    }
-    Ok(encode_inventory(&bits))
-}
-
 pub(crate) fn borrowed_style_inventory_into(
     styles: &BorrowedComponentStyleDelta<'_>,
     index: &HashMap<String, u32>,
@@ -3018,37 +3191,25 @@ pub(crate) fn get_needed_components_for_request(
 }
 
 fn serialize_partial_response(
-    response: Value,
+    response: &PartialResponseBody<'_>,
     state_json: &str,
     state_selection: &NavigationState<'_>,
 ) -> Result<String, HandlerError> {
     let state = select_raw_state(state_json, state_selection)?;
-    let response = PartialResponseWithState::new(response, state)?;
-    event_json::serialize(response, state_selection.events.as_ref())
+    event_json::serialize(response, state, state_selection.events.as_ref())
 }
 
 fn validate_json(json: &str) -> Result<(), HandlerError> {
-    validate_json_inner(json).map_err(|error| invalid_state_json(&error.to_string()))
+    raw_json::validate_json(json).map_err(|error| invalid_state_json(&error.to_string()))
 }
 
-fn validate_json_inner(json: &str) -> serde_json::Result<()> {
-    raw_json::validate_json(json)
-}
-
+#[cfg(feature = "serde-json")]
 struct PartialResponseWithState<State> {
     response: Map<String, Value>,
     state: State,
 }
 
-impl<State> PartialResponseWithState<State> {
-    fn new(response: Value, state: State) -> Result<Self, HandlerError> {
-        let Value::Object(response) = response else {
-            return Err(partial_response_not_object());
-        };
-        Ok(Self { response, state })
-    }
-}
-
+#[cfg(feature = "serde-json")]
 impl<State: Serialize> Serialize for PartialResponseWithState<State> {
     fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
     where
@@ -3082,6 +3243,7 @@ fn select_raw_state<'de>(
             None
         }
         StateSelection::Keys(keys) => Some(keys.as_slice()),
+        #[cfg(feature = "serde-json")]
         StateSelection::BorrowedKeys(keys) => Some(*keys),
         // Key-ID projections are produced only by the streaming continuation,
         // which serializes through `write_selected_state` and never reaches
@@ -3246,12 +3408,6 @@ fn unexpected_key_id_selection() -> HandlerError {
 #[inline(never)]
 fn partial_serialize_error(message: &str) -> HandlerError {
     HandlerError::Rendering(format!("failed to serialize partial response: {message}"))
-}
-
-#[cold]
-#[inline(never)]
-fn partial_response_not_object() -> HandlerError {
-    HandlerError::Invariant("partial response must serialize as a JSON object".to_string())
 }
 
 /// Collect request-reachable components in deterministic first-discovery order.
@@ -3466,11 +3622,18 @@ type VisitedKey<'protocol> = (&'protocol str, Option<u32>);
 
 #[inline]
 fn mark_fragment_visited<'protocol>(
-    visited: &mut HashSet<VisitedKey<'protocol>>,
+    visited: &mut Vec<VisitedKey<'protocol>>,
     queued: &QueuedFragment<'protocol>,
     route_sensitive: bool,
 ) -> bool {
-    visited.insert((queued.id, route_sensitive.then_some(queued.route_base)))
+    let key = (queued.id, route_sensitive.then_some(queued.route_base));
+    match visited.binary_search(&key) {
+        Ok(_) => false,
+        Err(pos) => {
+            visited.insert(pos, key);
+            true
+        }
+    }
 }
 
 /// Shared context for route child walkers, bundling common parameters
@@ -3619,7 +3782,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
     arena: &mut RouteBaseArena,
 ) -> Vec<String> {
     let request_path = walk.request_path;
-    let mut visited_fragments = HashSet::new();
+    let mut visited_fragments = Vec::new();
     let route_sensitive = request_path.is_some();
     // Preserve first-discovery (document/traversal) order so Link-strategy
     // CSS `<link>` tags are emitted in source order, not alphabetically.
@@ -3936,7 +4099,7 @@ pub fn collect_nested_route_params(
     let route_index = protocol.route_index();
     let protocol = protocol.protocol();
     let mut all_params = HashMap::new();
-    let mut visited_fragments = HashSet::new();
+    let mut visited_fragments = Vec::new();
     let mut arena = RouteBaseArena::new();
     let mut stack = vec![QueuedFragment {
         id: entry_id,
@@ -4103,7 +4266,7 @@ fn collect_inventory_and_chain<'a>(
     request_path: &str,
     index: &mut RequestProtocolIndex<'a>,
 ) -> Result<(Vec<String>, Vec<RouteChainEntry>), HandlerError> {
-    let mut visited_fragments = HashSet::new();
+    let mut visited_fragments = Vec::new();
     // Deduped ordered collection: `filter_needed_components` now takes a
     // slice of unique names. Order is irrelevant for this consumer
     // (`render_partial` re-sorts in `collect_component_assets`), but the
@@ -4388,7 +4551,7 @@ fn render_partial_metadata(
 /// active route are retained. Authored components use their explicit
 /// navigation surface (`@observable + @attr + template roots`); scriptless
 /// templates use compiled template roots.
-#[cfg(test)]
+#[cfg(all(test, feature = "serde-json"))]
 fn render_partial(
     protocol: &WebUIProtocol,
     state: Value,
@@ -4398,30 +4561,28 @@ fn render_partial(
 ) -> Result<Value, HandlerError> {
     let mut index = ProtocolIndex::new(protocol);
     let mut request_index = index.request_index();
-    let (mut response, state_selection, _) = render_partial_indexed_with_state(
+    let (response, state_selection, _) = render_partial_indexed_with_state(
         protocol,
         entry_id,
         request_path,
         inventory_hex,
         &mut request_index,
     )?;
-    let response = response
-        .as_object_mut()
-        .ok_or_else(partial_response_not_object)?;
+    let mut response = response.into_serde_map();
     response.insert("state".into(), select_owned_state(state, &state_selection)?);
-    Ok(Value::Object(std::mem::take(response)))
+    Ok(Value::Object(response))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "serde-json"))]
 fn render_partial_indexed<'a>(
     protocol: &'a WebUIProtocol,
     entry_id: &'a str,
-    request_path: &str,
+    request_path: &'a str,
     inventory_hex: &str,
     index: &mut RequestProtocolIndex<'a>,
 ) -> Result<Value, HandlerError> {
     render_partial_indexed_with_state(protocol, entry_id, request_path, inventory_hex, index)
-        .map(|(response, _, _)| response)
+        .map(|(response, _, _)| Value::Object(response.into_serde_map()))
 }
 
 struct NavigationState<'a> {
@@ -4429,13 +4590,175 @@ struct NavigationState<'a> {
     events: Option<ReadSelection<'a>>,
 }
 
+pub(super) struct PartialResponseBody<'a> {
+    build_id: &'a str,
+    style_inventory: String,
+    component_styles: BorrowedComponentStyleDelta<'a>,
+    templates: Vec<(&'a str, &'a str)>,
+    static_hosts: Vec<&'a str>,
+    path: &'a str,
+    chain: Vec<RouteChainEntry>,
+    cache_tags: Vec<String>,
+}
+
+impl PartialResponseBody<'_> {
+    /// Emit all non-`state` fields followed by trailing commas so the caller
+    /// appends `"state":...}` directly into the same output buffer.
+    pub(super) fn write_fields_json(&self, out: &mut Vec<u8>) {
+        if crate::serde_json_preserves_order() {
+            self.write_build_id(out);
+            self.write_style_inventory(out);
+            self.write_component_styles(out);
+            self.write_templates(out);
+            self.write_static_hosts(out);
+            self.write_path(out);
+            self.write_chain(out);
+            self.write_cache_tags(out);
+        } else {
+            self.write_build_id(out);
+            self.write_cache_tags(out);
+            self.write_chain(out);
+            self.write_component_styles(out);
+            self.write_path(out);
+            self.write_static_hosts(out);
+            self.write_style_inventory(out);
+            self.write_templates(out);
+        }
+    }
+
+    fn write_build_id(&self, out: &mut Vec<u8>) {
+        if !self.build_id.is_empty() {
+            out.extend_from_slice(br#""buildId":"#);
+            write_json_str(out, self.build_id);
+            out.push(b',');
+        }
+    }
+
+    fn write_style_inventory(&self, out: &mut Vec<u8>) {
+        if !self.build_id.is_empty() || !self.style_inventory.is_empty() {
+            out.extend_from_slice(br#""styleInventory":"#);
+            write_json_str(out, &self.style_inventory);
+            out.push(b',');
+        }
+    }
+
+    fn write_component_styles(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(br#""componentStyles":"#);
+        self.component_styles.write_json(out);
+        out.push(b',');
+    }
+
+    fn write_templates(&self, out: &mut Vec<u8>) {
+        if !self.templates.is_empty() {
+            out.extend_from_slice(br#""templates":{"#);
+            for (idx, &(tag, html)) in self.templates.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_json_str(out, tag);
+                out.push(b':');
+                write_json_str(out, html);
+            }
+            out.extend_from_slice(b"},");
+        }
+    }
+
+    fn write_static_hosts(&self, out: &mut Vec<u8>) {
+        if !self.static_hosts.is_empty() {
+            out.extend_from_slice(br#""staticHosts":["#);
+            for (idx, host) in self.static_hosts.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_json_str(out, host);
+            }
+            out.extend_from_slice(b"],");
+        }
+    }
+
+    fn write_path(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(br#""path":"#);
+        write_json_str(out, self.path);
+        out.push(b',');
+    }
+
+    fn write_chain(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(br#""chain":["#);
+        for (idx, entry) in self.chain.iter().enumerate() {
+            if idx > 0 {
+                out.push(b',');
+            }
+            entry.write_json(out);
+        }
+        out.extend_from_slice(b"],");
+    }
+
+    fn write_cache_tags(&self, out: &mut Vec<u8>) {
+        if !self.cache_tags.is_empty() {
+            out.extend_from_slice(br#""cacheTags":["#);
+            for (idx, tag) in self.cache_tags.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_json_str(out, tag);
+            }
+            out.extend_from_slice(b"],");
+        }
+    }
+
+    #[cfg(feature = "serde-json")]
+    fn into_serde_map(self) -> Map<String, Value> {
+        let mut result = Map::with_capacity(8);
+        if !self.build_id.is_empty() {
+            result.insert("buildId".into(), Value::String(self.build_id.to_owned()));
+        }
+        if !self.build_id.is_empty() || !self.style_inventory.is_empty() {
+            result.insert("styleInventory".into(), Value::String(self.style_inventory));
+        }
+        result.insert(
+            "componentStyles".into(),
+            self.component_styles.to_serde_value(),
+        );
+        if !self.templates.is_empty() {
+            let mut tmpl = Map::with_capacity(self.templates.len());
+            for (tag, html) in self.templates {
+                tmpl.insert(tag.to_owned(), Value::String(html.to_owned()));
+            }
+            result.insert("templates".into(), Value::Object(tmpl));
+        }
+        if !self.static_hosts.is_empty() {
+            result.insert(
+                "staticHosts".into(),
+                Value::Array(
+                    self.static_hosts
+                        .into_iter()
+                        .map(|s| Value::String(s.to_owned()))
+                        .collect(),
+                ),
+            );
+        }
+        result.insert("path".into(), Value::String(self.path.to_owned()));
+        result.insert(
+            "chain".into(),
+            Value::Array(self.chain.iter().map(RouteChainEntry::to_json).collect()),
+        );
+        if !self.cache_tags.is_empty() {
+            result.insert(
+                "cacheTags".into(),
+                Value::Array(self.cache_tags.into_iter().map(Value::String).collect()),
+            );
+        }
+        result
+    }
+}
+
 fn render_partial_indexed_with_state<'a>(
     protocol: &'a WebUIProtocol,
     entry_id: &'a str,
-    request_path: &str,
+    request_path: &'a str,
     inventory_hex: &str,
     index: &mut RequestProtocolIndex<'a>,
-) -> Result<(Value, NavigationState<'a>, bool), HandlerError> {
+) -> Result<(PartialResponseBody<'a>, NavigationState<'a>, bool), HandlerError> {
     // Single-pass walk: collect both inventory components and route chain.
     let (component_ids, mut chain) =
         collect_inventory_and_chain(protocol, entry_id, request_path, index)?;
@@ -4472,45 +4795,40 @@ fn render_partial_indexed_with_state<'a>(
 
     let tag_refs: Vec<&str> = component_ids.iter().map(String::as_str).collect();
     let assets = collect_component_assets(protocol, &tag_refs, &client_style_inventory, index)?;
+    let style_inv = borrowed_style_inventory(&assets.component_styles, index.style_resource_index)?;
 
-    let chain_array = Value::Array(chain.iter().map(RouteChainEntry::to_json).collect());
-
-    let mut result = serde_json::Map::with_capacity(7);
-    let style_inv = style_inventory(&assets.component_styles, index.style_resource_index)?;
-    if !protocol.build_id.is_empty() {
-        result.insert("buildId".into(), Value::String(protocol.build_id.clone()));
-    }
-    if !protocol.build_id.is_empty() || !style_inv.is_empty() {
-        result.insert("styleInventory".into(), Value::String(style_inv));
-    }
-    result.insert("componentStyles".into(), assets.component_styles);
-    if !assets.templates.is_empty() {
-        result.insert("templates".into(), Value::Object(assets.templates));
-    }
-    if !assets.static_hosts.is_empty() {
-        result.insert(
-            "staticHosts".into(),
-            Value::Array(assets.static_hosts.into_iter().map(Value::String).collect()),
-        );
-    }
-    result.insert("path".into(), Value::String(request_path.to_string()));
-    result.insert("chain".into(), chain_array);
-    if !all_resolved_tags.is_empty() {
+    let cache_tags = if all_resolved_tags.is_empty() {
+        Vec::new()
+    } else {
         let mut seen = HashSet::new();
-        let deduped: Vec<Value> = all_resolved_tags
+        all_resolved_tags
             .into_iter()
             .filter(|t| seen.insert(t.clone()))
-            .map(Value::String)
-            .collect();
-        result.insert("cacheTags".into(), Value::Array(deduped));
-    }
-    Ok((Value::Object(result), state_selection, matched))
+            .collect()
+    };
+
+    Ok((
+        PartialResponseBody {
+            build_id: protocol.build_id.as_str(),
+            style_inventory: style_inv,
+            component_styles: assets.component_styles,
+            templates: assets.templates,
+            static_hosts: assets.static_hosts,
+            path: request_path,
+            chain,
+            cache_tags,
+        },
+        state_selection,
+        matched,
+    ))
 }
 
 /// Maximum number of HTTP `Link` preload hints emitted on a partial response.
+#[cfg(feature = "serde-json")]
 const MAX_PARTIAL_PRELOAD_HINTS: usize = 16;
 
 /// Asset base resolved for a prepared partial navigation.
+#[cfg(feature = "serde-json")]
 enum PartialAssetBase {
     /// Request-effective base (validated `$webui.assetBase` override, else build default).
     Effective(Option<String>),
@@ -4522,6 +4840,7 @@ enum PartialAssetBase {
 ///
 /// Returned by [`Protocol::prepare_partial`]. Its JSON representation preserves
 /// the complete partial-navigation schema; the match status is not serialized.
+#[cfg(feature = "serde-json")]
 #[must_use]
 pub struct PartialNavigation {
     response: PartialResponseWithState<Value>,
@@ -4529,12 +4848,14 @@ pub struct PartialNavigation {
     asset_base: PartialAssetBase,
 }
 
+#[cfg(feature = "serde-json")]
 impl serde::Serialize for PartialNavigation {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.response.serialize(serializer)
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl PartialNavigation {
     /// Whether the request matched an application route rather than only its shell.
     #[must_use]
@@ -4620,6 +4941,7 @@ impl PartialNavigation {
     }
 }
 
+#[cfg(feature = "serde-json")]
 fn is_safe_link_header_uri(value: &str) -> bool {
     value.bytes().all(|byte| {
         (0x21..=0x7E).contains(&byte)
@@ -4627,12 +4949,14 @@ fn is_safe_link_header_uri(value: &str) -> bool {
     })
 }
 
+#[cfg(feature = "serde-json")]
 fn is_anchored_link_uri(value: &str) -> bool {
     (value.starts_with('/') && !value.starts_with("//"))
         || value.starts_with("https://")
         || value.starts_with("http://")
 }
 
+#[cfg(feature = "serde-json")]
 fn push_partial_link_href(out: &mut String, base: Option<&str>, href: &str) {
     if let Some(base) = base.filter(|_| crate::is_base_relative(href)) {
         out.push_str(base);
@@ -4658,6 +4982,7 @@ pub(crate) fn route_chain_matches(chain: &[RouteChainEntry], request_path: &str)
     }
 }
 
+#[cfg(feature = "serde-json")]
 fn select_owned_state(
     state: Value,
     selection: &NavigationState<'_>,
@@ -4757,28 +5082,46 @@ fn render_action_response_indexed(
 }
 
 /// Shared helper: collect style metadata, FAST legacy templates, and scriptless static-host tags.
-fn collect_component_assets(
-    protocol: &WebUIProtocol,
+fn collect_component_assets<'a>(
+    protocol: &'a WebUIProtocol,
     tags: &[&str],
     client_style_inventory: &[u8],
     index: &mut RequestProtocolIndex<'_>,
-) -> Result<ComponentAssets, HandlerError> {
-    let component_styles = collect_component_styles_inner(
+) -> Result<ComponentAssets<'a>, HandlerError> {
+    let chunk_index = protocol.style_chunk_index();
+    let borrowed_tags: Vec<&'a str> = tags
+        .iter()
+        .filter_map(|tag| {
+            protocol
+                .components
+                .get_key_value(*tag)
+                .map(|(k, _)| k.as_str())
+                .or_else(|| {
+                    protocol
+                        .style_closures
+                        .get_key_value(*tag)
+                        .map(|(k, _)| k.as_str())
+                })
+                .or_else(|| {
+                    protocol
+                        .fragments
+                        .get_key_value(*tag)
+                        .map(|(k, _)| k.as_str())
+                })
+        })
+        .collect();
+    let component_styles = collect_borrowed_component_style_delta(
         protocol,
-        tags.iter()
-            .copied()
-            .filter(|tag| is_style_root(protocol, tag)),
-        Some(StyleInventoryView {
-            bits: client_style_inventory,
-            index: index.style_resource_index,
-            chunks_are_indexed: true,
-        }),
+        borrowed_tags.iter().copied(),
+        client_style_inventory,
+        index.style_resource_index,
+        &chunk_index,
     )?;
-    let mut tmpl_map = serde_json::Map::new();
+    let mut templates = Vec::new();
     let mut static_hosts = Vec::new();
 
     // Sort for deterministic output (reproducible responses, cache keys)
-    let mut sorted_tags: Vec<&str> = tags.to_vec();
+    let mut sorted_tags = borrowed_tags;
     crate::small_sort::sort(&mut sorted_tags);
 
     for tag in sorted_tags {
@@ -4787,21 +5130,18 @@ fn collect_component_assets(
         };
         if payload.has_webui_template {
             if payload.is_template_host {
-                static_hosts.push(tag.to_string());
+                static_hosts.push(tag);
             }
             continue;
         }
         if !payload.legacy_html.is_empty() {
-            tmpl_map.insert(
-                tag.to_string(),
-                Value::String(payload.legacy_html.to_owned()),
-            );
+            templates.push((tag, payload.legacy_html));
         }
     }
 
     Ok(ComponentAssets {
         component_styles,
-        templates: tmpl_map,
+        templates,
         static_hosts,
     })
 }
@@ -4839,7 +5179,66 @@ pub(crate) struct RouteChainPlan {
 }
 
 impl RouteChainEntry {
+    /// Serialize this entry directly as canonical compact JSON bytes into `out`
+    /// with keys in deterministic alphabetical order.
+    pub(crate) fn write_json(&self, out: &mut Vec<u8>) {
+        out.push(b'{');
+        if !self.allowed_query.is_empty() {
+            out.extend_from_slice(br#""allowedQuery":"#);
+            write_json_str(out, &self.allowed_query);
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""component":"#);
+        write_json_str(out, &self.component);
+        if !self.error_component.is_empty() {
+            out.extend_from_slice(br#","errorComponent":"#);
+            write_json_str(out, &self.error_component);
+        }
+        if self.exact {
+            out.extend_from_slice(br#","exact":true"#);
+        }
+        if !self.invalidates.is_empty() {
+            out.extend_from_slice(br#","invalidates":["#);
+            for (idx, item) in self.invalidates.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_json_str(out, item);
+            }
+            out.push(b']');
+        }
+        if self.keep_alive {
+            out.extend_from_slice(br#","keepAlive":true"#);
+        }
+        if !self.params.is_empty() {
+            let mut pairs: Vec<(&str, &str)> = self
+                .params
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            crate::small_sort::sort_by_key(&mut pairs, |(k, _)| *k);
+            out.extend_from_slice(br#","params":{"#);
+            for (idx, &(k, v)) in pairs.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_json_str(out, k);
+                out.push(b':');
+                write_json_str(out, v);
+            }
+            out.push(b'}');
+        }
+        out.extend_from_slice(br#","path":"#);
+        write_json_str(out, &self.path);
+        if !self.pending_component.is_empty() {
+            out.extend_from_slice(br#","pendingComponent":"#);
+            write_json_str(out, &self.pending_component);
+        }
+        out.push(b'}');
+    }
+
     /// Serialize this entry to a JSON value ready for inclusion in a partial response.
+    #[cfg(feature = "serde-json")]
     #[must_use]
     pub fn to_json(&self) -> Value {
         // Insert keys in alphabetical order so output stays byte-identical
@@ -4953,7 +5352,7 @@ fn collect_route_chain_plan_inner(
 ) -> RouteChainPlan {
     let mut chain = Vec::new();
     let mut document_style_targets = Vec::new();
-    let mut visited_fragments = HashSet::new();
+    let mut visited_fragments: Vec<(String, String)> = Vec::new();
     let mut stack = vec![RouteChainWork {
         id: entry_id.to_string(),
         route_base: "/".to_string(),
@@ -4961,10 +5360,18 @@ fn collect_route_chain_plan_inner(
     }];
 
     while let Some(queued) = stack.pop() {
-        if queued.id.is_empty()
-            || !visited_fragments.insert((queued.id.clone(), queued.route_base.clone()))
-        {
+        if queued.id.is_empty() {
             continue;
+        }
+        match visited_fragments.binary_search_by(|(id, base)| {
+            id.as_str()
+                .cmp(queued.id.as_str())
+                .then_with(|| base.as_str().cmp(queued.route_base.as_str()))
+        }) {
+            Ok(_) => continue,
+            Err(pos) => {
+                visited_fragments.insert(pos, (queued.id.clone(), queued.route_base.clone()))
+            }
         }
 
         #[cfg(feature = "shards")]
@@ -5204,7 +5611,7 @@ mod tests {
             (r#"{"h":"<p>Body</p>","v":"\uD83D\uDE00"}"#, true),
         ] {
             assert_eq!(
-                validate_json_inner(json).is_ok(),
+                validate_json(json).is_ok(),
                 valid,
                 "validation mismatch for {json:?}"
             );
@@ -5825,7 +6232,7 @@ mod tests {
                 for padding in 0..128 {
                     let json = format!("[{}{number}]", " ".repeat(padding));
                     assert_eq!(
-                        validate_json_inner(&json).is_ok(),
+                        validate_json(&json).is_ok(),
                         expected,
                         "validation mismatch for {number} after {padding} spaces"
                     );

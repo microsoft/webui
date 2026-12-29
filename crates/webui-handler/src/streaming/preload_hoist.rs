@@ -38,7 +38,7 @@ use crate::{ResponseWriter, Result};
 pub(crate) fn may_contain_link_tag(html: &str) -> bool {
     let bytes = html.as_bytes();
     let mut pos = 0;
-    while let Some(rel) = memchr::memchr(b'<', &bytes[pos..]) {
+    while let Some(rel) = webui_protocol::byte_scan::find_byte(b'<', &bytes[pos..]) {
         let start = pos + rel + 1;
         if bytes.len() >= start + 4
             && bytes[start].eq_ignore_ascii_case(&b'l')
@@ -168,7 +168,7 @@ pub(super) fn extract_hoisted_links(
     let mut preloaded_styles = StylePreloadSet::new();
 
     while index < bytes.len() {
-        let Some(rel) = memchr::memchr(b'<', &bytes[index..]) else {
+        let Some(rel) = webui_protocol::byte_scan::find_byte(b'<', &bytes[index..]) else {
             break;
         };
         index += rel;
@@ -361,7 +361,7 @@ fn write_double_quoted_attr(out: &mut String, name: &str, value: &str) {
     out.push_str("=\"");
     let bytes = value.as_bytes();
     let mut cursor = 0usize;
-    while let Some(rel) = memchr::memchr(b'"', &bytes[cursor..]) {
+    while let Some(rel) = webui_protocol::byte_scan::find_byte(b'"', &bytes[cursor..]) {
         let idx = cursor + rel;
         out.push_str(&value[cursor..idx]);
         out.push_str("&quot;");
@@ -412,7 +412,8 @@ fn write_style_preload_link(
 }
 
 fn find_gt(bytes: &[u8], pos: usize) -> usize {
-    memchr::memchr(b'>', &bytes[pos..]).map_or(bytes.len(), |rel| pos + rel + 1)
+    webui_protocol::byte_scan::find_byte(b'>', &bytes[pos..])
+        .map_or(bytes.len(), |rel| pos + rel + 1)
 }
 
 #[cfg(test)]

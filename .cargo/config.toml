@@ -1,6 +1,12 @@
 [alias]
 xtask = "run --package xtask --"
 
+[target.wasm32-unknown-unknown]
+# WebUI enforces strictly iterative (non-recursive) core algorithms, so the
+# default 1 MiB lld shadow stack wastes ~960 KiB of initial linear memory per
+# WASM instance. 64 KiB leaves ample headroom for iterative render frames.
+rustflags = ["-C", "link-arg=-zstack-size=65536"]
+
 [registry]
 # Match the dependency cooldown used for GitHub Actions. Locked versions
 # are unaffected; urgent updates can set CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow.

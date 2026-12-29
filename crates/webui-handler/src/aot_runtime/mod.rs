@@ -342,7 +342,7 @@ impl<'a, 'protocol, 'state: 'a> AotStreamingProps<'a, 'protocol, 'state> {
         }
         if let Some(entry) = self.owned.get(name) {
             return match entry {
-                crate::ScopeEntry::Present(v) => PropValue::Value(StateRef::from_json_value(v)),
+                crate::ScopeEntry::Present(v) => PropValue::Value(v.as_state_ref()),
                 crate::ScopeEntry::Absent => PropValue::Absent,
             };
         }
@@ -643,7 +643,7 @@ pub fn write_dynamic_value_attr<W: ResponseWriter + ?Sized>(
 ) -> Result<()> {
     match value.kind() {
         StateKind::Str(s) => {
-            if memchr::memchr(b'\r', s.as_bytes()).is_none() {
+            if webui_protocol::byte_scan::find_byte(b'\r', s.as_bytes()).is_none() {
                 return writer.write_prefixed_escaped_attribute(" value=\"", s);
             }
             write_value_attr_with_cr(writer, s)
@@ -1018,7 +1018,10 @@ fn parse_string_number(s: &str) -> Result<f64> {
 #[cold]
 #[inline(never)]
 fn non_numeric_error(val: StateRef<'_>) -> HandlerError {
-    HandlerError::Evaluation(format!("Type error: Cannot convert to number: {val:?}"))
+    HandlerError::Evaluation(format!(
+        "Type error: Cannot convert to number: {}",
+        val.kind_name()
+    ))
 }
 
 /// Maximum integer magnitude represented exactly in IEEE 754 `f64` (`2^53`).

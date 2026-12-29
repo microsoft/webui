@@ -15,23 +15,51 @@ mod tests;
 #[cfg(feature = "streaming-tape")]
 use std::sync::Arc;
 
+#[cfg(feature = "serde-json")]
 use serde_json::{Map, Value};
-use webui_state::StateRef;
 #[cfg(feature = "streaming-tape")]
 use webui_state::{JsonTape, OwnedJsonTape};
+use webui_state::{StateObject, StateRef};
 
+#[cfg(all(feature = "streaming-tape", feature = "serde-json"))]
+use self::overlay::event_root_unchanged;
 #[cfg(feature = "streaming-tape")]
-use self::overlay::{event_root_unchanged, TapeSessionState};
+use self::overlay::TapeSessionState;
 #[cfg(feature = "streaming-tape")]
 use self::overlay_view::TapeOverlayView;
 #[cfg(feature = "streaming-tape")]
 use self::project::{classify_tape_projection, project_tape_to_owned, TapeProjectionPlan};
 use super::session::SessionStateInput;
+#[cfg(feature = "serde-json")]
 use super::state::{overlay_full_state, overlay_full_state_owned, overlay_selected_state};
 use super::state_ref::ChangedStateKeys;
 use super::vm::ContinuationStatePlan;
+#[cfg(feature = "serde-json")]
 use crate::hydration_reads::SnapshotInput;
-use crate::{HandlerError, Result};
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+use crate::HandlerError;
+use crate::Result;
+
+struct EmptySessionObject;
+
+impl StateObject for EmptySessionObject {
+    #[inline]
+    fn state_len(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    fn state_get(&self, _key: &str) -> Option<StateRef<'_>> {
+        None
+    }
+
+    #[inline]
+    fn state_entry_at(&self, _index: usize) -> Option<(&str, StateRef<'_>)> {
+        None
+    }
+}
+
+static EMPTY_SESSION_OBJECT: EmptySessionObject = EmptySessionObject;
 
 /// Retained top-level state for a progressive streaming session.
 ///
@@ -40,6 +68,8 @@ use crate::{HandlerError, Result};
 /// without cloning its subtrees and record only changed top-level keys in a
 /// sparse overlay.
 pub(crate) enum SessionState {
+    Empty,
+    #[cfg(feature = "serde-json")]
     Json(Value),
     #[cfg(feature = "streaming-tape")]
     Tape(Box<TapeSessionState>),
@@ -47,11 +77,13 @@ pub(crate) enum SessionState {
 
 impl SessionState {
     pub(crate) fn empty() -> Self {
-        Self::Json(Value::Object(Map::new()))
+        Self::Empty
     }
 
     pub(crate) fn view(&self) -> SessionStateView<'_> {
         match self {
+            Self::Empty => SessionStateView::Empty(std::marker::PhantomData),
+            #[cfg(feature = "serde-json")]
             Self::Json(value) => SessionStateView::Json(value),
             #[cfg(feature = "streaming-tape")]
             Self::Tape(tape_state) => tape_state.view(),
@@ -62,15 +94,22 @@ impl SessionState {
     pub(crate) fn retained_base_tape(&self) -> Option<&Arc<OwnedJsonTape>> {
         match self {
             Self::Tape(tape_state) => Some(tape_state.retained_base_tape()),
+            Self::Empty => None,
+            #[cfg(feature = "serde-json")]
             Self::Json(_) => None,
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "serde-json"))]
     #[allow(clippy::panic)]
     pub(crate) fn as_json(&self) -> &Value {
         match self {
             Self::Json(value) => value,
+            Self::Empty => {
+                static EMPTY: std::sync::LazyLock<Value> =
+                    std::sync::LazyLock::new(|| Value::Object(Map::new()));
+                &EMPTY
+            }
             #[cfg(feature = "streaming-tape")]
             Self::Tape(_) => panic!("expected Json session state in test"),
         }
@@ -79,13 +118,19 @@ impl SessionState {
     pub(crate) fn init(
         &mut self,
         state: SessionStateInput<'_>,
-        plan: &ContinuationStatePlan,
+        #[allow(unused_variables)] plan: &ContinuationStatePlan,
     ) -> Result<()> {
         match state {
+            #[cfg(all(not(feature = "serde-json"), not(feature = "streaming-tape")))]
+            SessionStateInput::Empty(_) => {
+                *self = Self::Empty;
+                Ok(())
+            }
             #[cfg(feature = "streaming-tape")]
             SessionStateInput::Tape(tape) => self.init_tape(tape, plan),
             #[cfg(feature = "streaming-tape")]
             SessionStateInput::BorrowedTape(tape) => self.init_borrowed_tape(tape, plan),
+            #[cfg(feature = "serde-json")]
             SessionStateInput::Borrowed(value) => {
                 if plan.requires_full_state {
                     *self = Self::Json(value.clone());
@@ -103,6 +148,7 @@ impl SessionState {
                     Ok(())
                 }
             }
+            #[cfg(feature = "serde-json")]
             SessionStateInput::Owned(mut value) => {
                 if plan.requires_full_state {
                     *self = Self::Json(value);
@@ -197,6 +243,21 @@ impl SessionState {
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         match self {
+            Self::Empty => {
+                let prev_empty = true;
+                self.init(state, plan)?;
+                let now_empty = matches!(self, Self::Empty)
+                    || self
+                        .view()
+                        .as_state_ref()
+                        .as_object()
+                        .is_some_and(|o| o.is_empty());
+                if prev_empty && !now_empty {
+                    changed_keys.mark_all();
+                    return Ok(true);
+                }
+                Ok(false)
+            }
             #[cfg(feature = "streaming-tape")]
             Self::Tape(tape_state) => {
                 if tape_state.base_is_non_object() {
@@ -208,6 +269,7 @@ impl SessionState {
                 }
                 tape_state.overlay_tracking(state, plan, changed_keys)
             }
+            #[cfg(feature = "serde-json")]
             Self::Json(frozen) => overlay_into_json(frozen, state, plan, changed_keys),
         }
     }
@@ -222,10 +284,12 @@ impl SessionState {
             return Ok(false);
         }
         match state {
+            #[cfg(feature = "serde-json")]
             SessionStateInput::Borrowed(Value::Object(source)) => {
                 *self = Self::Json(Value::Object(source.clone()));
                 Ok(true)
             }
+            #[cfg(feature = "serde-json")]
             SessionStateInput::Owned(Value::Object(source)) => {
                 *self = Self::Json(Value::Object(source));
                 Ok(true)
@@ -251,11 +315,13 @@ impl SessionState {
                 }
                 Ok(true)
             }
+            #[cfg(feature = "serde-json")]
             SessionStateInput::Borrowed(_) | SessionStateInput::Owned(_) => Ok(false),
         }
     }
 }
 
+#[cfg(feature = "serde-json")]
 fn overlay_into_json(
     frozen: &mut Value,
     state: SessionStateInput<'_>,
@@ -288,6 +354,7 @@ fn overlay_into_json(
     }
 }
 
+#[cfg(feature = "serde-json")]
 fn overlay_selected_json(
     frozen: &mut Value,
     source: SnapshotInput<'_>,
@@ -302,6 +369,8 @@ fn overlay_selected_json(
 
 /// Zero-allocation borrowed view of [`SessionState`] for a single streaming step.
 pub(crate) enum SessionStateView<'a> {
+    Empty(std::marker::PhantomData<&'a ()>),
+    #[cfg(feature = "serde-json")]
     Json(&'a Value),
     #[cfg(feature = "streaming-tape")]
     TapeDirect(&'a OwnedJsonTape),
@@ -313,6 +382,8 @@ impl SessionStateView<'_> {
     #[inline]
     pub(crate) fn as_state_ref(&self) -> StateRef<'_> {
         match self {
+            Self::Empty(_) => StateRef::from_object(&EMPTY_SESSION_OBJECT),
+            #[cfg(feature = "serde-json")]
             Self::Json(value) => StateRef::from_json_value(value),
             #[cfg(feature = "streaming-tape")]
             Self::TapeDirect(tape) => tape.root(),
@@ -321,17 +392,19 @@ impl SessionStateView<'_> {
         }
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     pub(crate) fn as_json_value(&self) -> Option<&Value> {
         match self {
             Self::Json(value) => Some(value),
+            Self::Empty(_) => None,
             #[cfg(feature = "streaming-tape")]
             Self::TapeDirect(_) | Self::TapeOverlay(_) => None,
         }
     }
 }
 
-#[cfg(feature = "streaming-tape")]
+#[cfg(all(feature = "streaming-tape", feature = "serde-json"))]
 #[inline]
 fn overlay_tape_whole_key_into_json(
     target: &mut Map<String, Value>,
@@ -350,7 +423,7 @@ fn overlay_tape_whole_key_into_json(
     false
 }
 
-#[cfg(feature = "streaming-tape")]
+#[cfg(all(feature = "streaming-tape", feature = "serde-json"))]
 #[inline]
 fn overlay_tape_event_root_into_json(
     target: &mut Map<String, Value>,
@@ -375,7 +448,7 @@ fn overlay_tape_event_root_into_json(
     false
 }
 
-#[cfg(feature = "streaming-tape")]
+#[cfg(all(feature = "streaming-tape", feature = "serde-json"))]
 fn overlay_tape_into_json(
     frozen: &mut Value,
     tape_view: JsonTape<'_>,
@@ -428,7 +501,7 @@ fn overlay_tape_into_json(
     Ok(changed)
 }
 
-#[cfg(feature = "streaming-tape")]
+#[cfg(all(feature = "streaming-tape", feature = "serde-json"))]
 fn overlay_full_tape_into_json(
     frozen: &mut Value,
     source: webui_state::StateObjectRef<'_>,
@@ -459,6 +532,7 @@ fn overlay_full_tape_into_json(
     changed
 }
 
+#[cfg(feature = "serde-json")]
 #[cold]
 #[inline(never)]
 fn non_object_snapshot_error() -> HandlerError {

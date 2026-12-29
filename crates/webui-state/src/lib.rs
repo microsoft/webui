@@ -1,17 +1,27 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+pub mod json_writer;
+mod owned;
 mod patched;
 mod small_sort;
 mod source;
 mod tape;
 mod typed;
 
+#[cfg(feature = "serde-json")]
 use std::borrow::Cow;
+#[cfg(feature = "serde-json")]
 use std::sync::LazyLock;
 
+#[cfg(feature = "serde-json")]
 use serde_json::Value;
 
+pub use json_writer::{
+    write_json_bool, write_json_f64, write_json_i64, write_json_str, write_json_u64,
+    write_state_ref_json,
+};
+pub use owned::{OwnedNumber, OwnedObject, OwnedValue};
 pub use patched::PatchedStateObject;
 pub use source::{
     float_equals_i64, float_equals_u64, format_i64_bytes, format_u64_bytes, StateArrayIter,
@@ -20,7 +30,7 @@ pub use source::{
 #[doc(hidden)]
 pub use tape::LINEAR_OBJECT_MAX as TAPE_LINEAR_OBJECT_MAX;
 pub use tape::{
-    with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
+    unescape_json_string, with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
     MAX_RETAINED_TAPE_BYTES,
 };
 #[doc(hidden)]
@@ -45,6 +55,7 @@ pub mod __derive {
 /// than sorting keys lexicographically.
 #[must_use]
 #[inline]
+#[cfg(feature = "serde-json")]
 pub fn serde_json_preserves_order() -> bool {
     static PRESERVES: LazyLock<bool> = LazyLock::new(|| {
         let mut map = serde_json::Map::new();
@@ -55,9 +66,20 @@ pub fn serde_json_preserves_order() -> bool {
     *PRESERVES
 }
 
-#[cfg(test)]
+/// Without `serde-json`, objects always use canonical lexicographical key order
+/// (allowing LLVM to constant-fold and eliminate preserve-order code paths).
+#[must_use]
+#[inline]
+#[cfg(not(feature = "serde-json"))]
+pub const fn serde_json_preserves_order() -> bool {
+    false
+}
+
+#[cfg(feature = "serde-json")]
+use source::json_object_member;
+use source::StateRefRepr;
+#[cfg(all(test, feature = "serde-json"))]
 use source::LINEAR_MEMBER_LOOKUP_MAX;
-use source::{json_object_member, StateRefRepr};
 
 /// Finds a value in any [`StateSource`] by dotted path, returning a zero-copy
 /// [`StateRef`] with zero heap allocations (including for synthetic `.length`).
@@ -79,9 +101,11 @@ pub fn find_state_by_dotted_path<'a, S: StateSource + ?Sized>(
 #[inline]
 pub fn find_in_state_ref<'a>(path: &str, current: StateRef<'a>) -> Option<StateRef<'a>> {
     match current.0 {
+        #[cfg(feature = "serde-json")]
         StateRefRepr::JsonObject(map) => find_in_json_map(path, map),
         StateRefRepr::TapeObject(obj) => obj.lookup_dotted_path(path),
         StateRefRepr::DynObject(obj) => find_in_dyn_object(path, obj),
+        #[cfg(feature = "serde-json")]
         StateRefRepr::JsonArray(arr) => {
             (path.split('.').next() == Some("length")).then(|| StateRef::uint(arr.len() as u64))
         }
@@ -97,6 +121,7 @@ pub fn find_in_state_ref<'a>(path: &str, current: StateRef<'a>) -> Option<StateR
     }
 }
 
+#[cfg(feature = "serde-json")]
 #[inline]
 fn find_in_json_map<'a>(
     path: &str,
@@ -130,6 +155,7 @@ fn find_in_dyn_object<'a>(path: &str, obj: &'a dyn StateObject) -> Option<StateR
     for part in parts {
         match current.0 {
             StateRefRepr::DynObject(inner) => current = inner.state_get(part)?,
+            #[cfg(feature = "serde-json")]
             StateRefRepr::JsonObject(map) => {
                 current = StateRef::from_json_value(json_object_member(map, part)?);
             }
@@ -137,6 +163,7 @@ fn find_in_dyn_object<'a>(path: &str, obj: &'a dyn StateObject) -> Option<StateR
             StateRefRepr::DynArray(arr) if part == "length" => {
                 return Some(StateRef::uint(arr.state_len() as u64));
             }
+            #[cfg(feature = "serde-json")]
             StateRefRepr::JsonArray(arr) if part == "length" => {
                 return Some(StateRef::uint(arr.len() as u64));
             }
@@ -157,6 +184,7 @@ fn find_in_dyn_object<'a>(path: &str, obj: &'a dyn StateObject) -> Option<StateR
 /// Most lookups borrow directly from `state`. Synthetic values such as array
 /// and string `.length` are returned as owned values because they do not exist
 /// in the source JSON tree.
+#[cfg(feature = "serde-json")]
 #[must_use]
 pub fn find_value_by_dotted_path_ref<'a>(path: &str, state: &'a Value) -> Option<Cow<'a, Value>> {
     let mut current_value: &Value = state;
@@ -185,12 +213,13 @@ pub fn find_value_by_dotted_path_ref<'a>(path: &str, state: &'a Value) -> Option
 ///
 /// Prefer [`find_value_by_dotted_path_ref`] in render-time hot paths so state
 /// values can be borrowed without cloning.
+#[cfg(feature = "serde-json")]
 #[must_use]
 pub fn find_value_by_dotted_path(path: &str, state: &Value) -> Option<Value> {
     find_value_by_dotted_path_ref(path, state).map(Cow::into_owned)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "serde-json"))]
 mod tests {
     use super::*;
     use webui_test_utils::test_json;

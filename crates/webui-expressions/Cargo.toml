@@ -15,13 +15,18 @@ categories = ["web-programming", "parser-implementations"]
 [lib]
 name = "webui_expressions"
 
+[features]
+default = ["serde-json"]
+serde-json = ["dep:serde_json", "microsoft-webui-state/serde-json"]
+
 [dependencies]
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
 microsoft-webui-state = { path = "../webui-state", version = "3.6.2", default-features = false }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
-microsoft-webui-state = { path = "../webui-state", version = "3.6.2", features = ["derive"] }
+microsoft-webui-state = { path = "../webui-state", version = "3.6.2", features = ["derive", "serde-json"] }
+serde_json = { workspace = true }
 microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.2" }
 criterion = { workspace = true }
 

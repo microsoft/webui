@@ -4,14 +4,13 @@
 //! Iterative continuation VM for runtime boundary discovery.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use serde_json::Value;
 use webui_protocol::{
     web_ui_fragment::Fragment, WebUIFragmentBoundary, WebUIFragmentComponent, WebUIFragmentFor,
     WebUIFragmentIf, WebUiFragmentRoute,
 };
+use webui_state::OwnedValue;
 
 use super::checkpoint::RangeRecord;
 use super::error::{
@@ -117,7 +116,9 @@ pub(crate) struct ContinuationVm {
     capture_pool: Vec<RecordCapture>,
     next_boundary_id: u32,
     next_span_id: u32,
-    keyed_instances: HashMap<u32, HashSet<BoundaryKey>>,
+    // Sorted `(declaration_id, key)` pairs bounded by `MAX_KEYED_INSTANCES` (512).
+    // Replaces `HashMap<u32, HashSet<BoundaryKey>>` to avoid two nested hash tables.
+    keyed_instances: Vec<(u32, BoundaryKey)>,
     keyed_instance_count: usize,
     /// Fixed 64-byte bitsets covering `MAX_BOUNDARY_OCCURRENCES = 512` with zero heap allocation.
     committed_bits: [u64; 8],
@@ -251,7 +252,7 @@ struct MatchedRoute {
 struct RepeatFrame {
     slot: u32,
     item_name: Box<str>,
-    items: std::vec::IntoIter<Value>,
+    items: std::vec::IntoIter<OwnedValue>,
     index: usize,
     saved_value: Option<crate::ScopeEntry>,
 }
@@ -301,7 +302,7 @@ impl ContinuationVm {
             capture_pool: Vec::new(),
             next_boundary_id: 0,
             next_span_id: 0,
-            keyed_instances: HashMap::new(),
+            keyed_instances: Vec::new(),
             keyed_instance_count: 0,
             committed_bits: [0; 8],
             updatable_bits: [0; 8],
@@ -1221,7 +1222,7 @@ impl ContinuationVm {
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
         let items = match handler.resolve_value_owned(&for_loop.collection, context) {
-            Some(Value::Array(items)) => items,
+            Some(webui_state::OwnedValue::Array(items)) => items,
             Some(_) => return Err(non_array_collection_error(&for_loop.collection)),
             None => Vec::new(),
         };
@@ -1232,7 +1233,7 @@ impl ContinuationVm {
         if !items.is_empty() {
             context.local_vars.insert(
                 for_loop.item.clone(),
-                crate::ScopeEntry::Present(Value::Null),
+                crate::ScopeEntry::Present(webui_state::OwnedValue::Null),
             );
         }
         self.open_repeats = self
@@ -1340,16 +1341,18 @@ impl ContinuationVm {
             if self.keyed_instance_count >= MAX_KEYED_INSTANCES {
                 return Err(keyed_instance_limit_error(MAX_KEYED_INSTANCES));
             }
-            let keys = self
-                .keyed_instances
-                .entry(boundary.declaration_id)
-                .or_default();
-            if !keys.insert(key.clone()) {
-                return Err(duplicate_boundary_key_error(
-                    boundary.declaration_id,
-                    &boundary.name,
-                    &key.diagnostic(),
-                ));
+            let decl_id = boundary.declaration_id;
+            match self.keyed_instances.binary_search_by(|(id, existing)| {
+                id.cmp(&decl_id).then_with(|| existing.cmp_key(key))
+            }) {
+                Ok(_) => {
+                    return Err(duplicate_boundary_key_error(
+                        boundary.declaration_id,
+                        &boundary.name,
+                        &key.diagnostic(),
+                    ));
+                }
+                Err(pos) => self.keyed_instances.insert(pos, (decl_id, key.clone())),
             }
             self.keyed_instance_count += 1;
         }
@@ -1433,8 +1436,55 @@ impl ContinuationVm {
             ));
         };
         match value {
-            Value::String(value) => Ok(Some(BoundaryKey::String(value))),
-            Value::Number(value) => Ok(Some(BoundaryKey::Number(value))),
+            webui_state::OwnedValue::Str(value) => {
+                Ok(Some(BoundaryKey::String(value.into_string())))
+            }
+            webui_state::OwnedValue::Int(v) => {
+                #[cfg(feature = "serde-json")]
+                {
+                    Ok(Some(BoundaryKey::Number(v.into())))
+                }
+                #[cfg(not(feature = "serde-json"))]
+                {
+                    Ok(Some(BoundaryKey::Number(webui_state::OwnedNumber::Int(v))))
+                }
+            }
+            webui_state::OwnedValue::Uint(v) => {
+                #[cfg(feature = "serde-json")]
+                {
+                    Ok(Some(BoundaryKey::Number(v.into())))
+                }
+                #[cfg(not(feature = "serde-json"))]
+                {
+                    Ok(Some(BoundaryKey::Number(webui_state::OwnedNumber::Uint(v))))
+                }
+            }
+            webui_state::OwnedValue::Float(v) => {
+                #[cfg(feature = "serde-json")]
+                {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| Some(BoundaryKey::Number(n)))
+                        .ok_or_else(|| {
+                            invalid_boundary_key_error(
+                                boundary.declaration_id,
+                                &boundary.name,
+                                "the expression resolved to a non-finite number",
+                            )
+                        })
+                }
+                #[cfg(not(feature = "serde-json"))]
+                {
+                    webui_state::OwnedNumber::from_f64(v)
+                        .map(|n| Some(BoundaryKey::Number(n)))
+                        .ok_or_else(|| {
+                            invalid_boundary_key_error(
+                                boundary.declaration_id,
+                                &boundary.name,
+                                "the expression resolved to a non-finite number",
+                            )
+                        })
+                }
+            }
             _ => Err(invalid_boundary_key_error(
                 boundary.declaration_id,
                 &boundary.name,
@@ -1646,10 +1696,17 @@ impl ContinuationVm {
         context.writer.write("<")?;
         context.writer.write(&tag)?;
         if let Some(plugin) = context.plugin.as_ref() {
+            #[cfg(feature = "serde-json")]
             crate::plugin::dispatch_route_component_state(
                 plugin.as_ref(),
                 (context.state, context.root_json_value),
                 &context.materialized_route_state,
+                context.writer,
+            )?;
+            #[cfg(not(feature = "serde-json"))]
+            crate::plugin::dispatch_route_component_state(
+                plugin.as_ref(),
+                context.state,
                 context.writer,
             )?;
         }
@@ -1902,6 +1959,7 @@ fn route_chain_limit_error() -> HandlerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use webui_protocol::{FragmentList, WebUIFragment, WebUIProtocol};
 
     /// A hand-built protocol that puts a boundary in a repeat body is rejected

@@ -4,9 +4,9 @@
 //! Zero-clone sharded [`Protocol`] store, per-shard compiled execution slices,
 //! lightweight 32-byte [`ResidentSnapshot`] pinning, and bounded LRU eviction.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "serde-json")]
 use serde_json::Value;
 use webui_protocol::shards::{
     decode_protocol_shard_with_view, decode_protocol_shell, BorrowedShardFragmentInfo,
@@ -628,6 +628,7 @@ impl PreparedShardRoute {
     }
 
     /// Produce a partial-navigation JSON response from a parsed JSON [`Value`].
+    #[cfg(feature = "serde-json")]
     pub fn render_partial(&self, state: Value, style_inventory: &str) -> Result<String> {
         let snap = self.require_snapshot()?;
         self.protocol.render_partial_with_snapshot(
@@ -688,7 +689,6 @@ fn lock_registry(mutex: &Mutex<ShardRegistry>) -> Result<std::sync::MutexGuard<'
 
 pub(crate) struct ShardedShellParts {
     pub(crate) global_ids: Vec<Arc<str>>,
-    pub(crate) global_slots: HashMap<Arc<str>, u32>,
     pub(crate) route_index: CompiledRouteIndex,
     pub(crate) lazy_index: Option<LazyIndex>,
     pub(crate) boundary_index: BoundaryDeclarationIndex,
@@ -743,14 +743,17 @@ fn build_sharded_boundary_index(
         }
         BoundaryDeclarationIndex::Dense(dense.into_boxed_slice())
     } else {
-        let mut sparse = HashMap::with_capacity(boundaries.len());
+        let mut sparse = Vec::with_capacity(boundaries.len());
         for info in boundaries {
-            sparse.insert(
-                info.declaration_id,
-                boundary_info_to_decl(info, fragment_ids),
-            );
+            let entry = boundary_info_to_decl(info, fragment_ids);
+            if let Some(slot) = sparse.iter_mut().find(|(id, _)| *id == info.declaration_id) {
+                slot.1 = entry;
+            } else {
+                sparse.push((info.declaration_id, entry));
+            }
         }
-        BoundaryDeclarationIndex::Sparse(sparse)
+        crate::small_sort::sort_by_key(&mut sparse, |(id, _)| *id);
+        BoundaryDeclarationIndex::Sparse(sparse.into_boxed_slice())
     }
 }
 
@@ -816,7 +819,6 @@ pub(crate) fn protocol_from_decoded_shell(
 
     let route_index = CompiledRouteIndex::from_route_records(&shell.routes);
     let global_ids: Vec<Arc<str>> = directory.fragment_ids.to_vec();
-    let global_slots = directory.fragment_slots.clone();
     let lazy_index = build_sharded_lazy_index(&directory);
     let boundary_index = build_sharded_boundary_index(&shell.boundaries, &directory.fragment_ids);
     let route_reach_bits = build_sharded_route_reachability_bits(&directory);
@@ -825,7 +827,6 @@ pub(crate) fn protocol_from_decoded_shell(
         catalog,
         ShardedShellParts {
             global_ids,
-            global_slots,
             route_index,
             lazy_index,
             boundary_index,

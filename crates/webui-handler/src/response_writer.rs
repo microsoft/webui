@@ -157,7 +157,7 @@ macro_rules! bytes_response_writer_methods {
         fn write_u64(&mut self, value: u64) -> $crate::Result<()> {
             let mut buf = [0u8; 20];
             self.$field
-                .extend_from_slice($crate::aot_runtime::format_u64_bytes(value, &mut buf));
+                .extend_from_slice($crate::format_u64_bytes(value, &mut buf));
             Ok(())
         }
 
@@ -165,7 +165,7 @@ macro_rules! bytes_response_writer_methods {
         fn write_i64(&mut self, value: i64) -> $crate::Result<()> {
             let mut buf = [0u8; 21];
             self.$field
-                .extend_from_slice($crate::aot_runtime::format_i64_bytes(value, &mut buf));
+                .extend_from_slice($crate::format_i64_bytes(value, &mut buf));
             Ok(())
         }
 

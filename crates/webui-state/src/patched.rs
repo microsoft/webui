@@ -54,7 +54,8 @@ impl<'a> PatchedStateObject<'a> {
             extra_patch_entries.push(PatchedEntry { key, raw, value });
         };
 
-        if let Some(patch_map) = patch.as_json_map() {
+        #[cfg(feature = "serde-json")]
+        let handled_json_patch = if let Some(patch_map) = patch.as_json_map() {
             for (key, value) in patch_map {
                 let key = key.as_str();
                 if base.contains_key(key) {
@@ -63,6 +64,14 @@ impl<'a> PatchedStateObject<'a> {
                     push_extra(key, None, StateRef::from_json_value(value));
                 }
             }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "serde-json"))]
+        let handled_json_patch = false;
+        if handled_json_patch {
+            // Already populated from serde_json::Map above.
         } else if patch.is_tape() && patch.len() <= crate::TAPE_LINEAR_OBJECT_MAX {
             // Small tape patches have O(1) slice-backed `entry_at`; looping directly
             // avoids `dyn FnMut` indirect calls on tiny override-only patches.
@@ -153,6 +162,7 @@ impl<'a> PatchedStateObject<'a> {
         None
     }
 
+    #[cfg(feature = "serde-json")]
     fn sorted_json_entry_at(
         &self,
         map: &'a serde_json::Map<String, serde_json::Value>,
@@ -271,6 +281,7 @@ impl<'s> StateObject for PatchedStateObject<'s> {
         if self.base.is_tape() {
             return self.sorted_tape_entry_at(index);
         }
+        #[cfg(feature = "serde-json")]
         if let Some(map) = self.base.as_json_map() {
             return self.sorted_json_entry_at(map, index);
         }

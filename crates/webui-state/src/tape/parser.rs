@@ -3,11 +3,12 @@
 
 //! Iterative RFC 8259 JSON parser writing directly into a flat [`TapeArena`].
 
+#[cfg(feature = "serde-json")]
+use super::OBJ_BINARY_SEARCH_SLOTS;
 use super::{
     hash_key_bytes, TapeArena, TapeError, TapeKind, TapeMember, TapeNode, TapeObjectHeader,
     EMPTY_INDEX_SLOT, KEY_ESCAPED_FLAG, LINEAR_OBJECT_MAX, MAX_HASH_PROBES, MAX_TAPE_INPUT_LEN,
-    NODE_NON_COMPACT, OBJ_BINARY_SEARCH_MEMBERS, OBJ_BINARY_SEARCH_SLOTS, OBJ_HAS_RAW_DUPLICATES,
-    OBJ_HAS_WEBUI_KEY,
+    NODE_NON_COMPACT, OBJ_BINARY_SEARCH_MEMBERS, OBJ_HAS_RAW_DUPLICATES, OBJ_HAS_WEBUI_KEY,
 };
 use crate::serde_json_preserves_order;
 
@@ -90,6 +91,86 @@ struct Parser<'a> {
     preserve_order: bool,
     arena: &'a mut TapeArena,
     scratch: &'a mut ParseScratch,
+}
+
+/// Decode a quoted RFC 8259 JSON string literal (including leading and trailing `"`).
+pub fn unescape_json_string(raw_with_quotes: &str) -> Result<String, TapeError> {
+    let bytes = raw_with_quotes.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' {
+        return Err(unexpected_token(0, "expected JSON string"));
+    }
+    let content_start = 1;
+    let first_stop = scan_plain_string(bytes, content_start);
+    match bytes.get(first_stop).copied() {
+        Some(b'"') if first_stop + 1 == bytes.len() => {
+            Ok(raw_with_quotes[content_start..first_stop].to_owned())
+        }
+        Some(b'"') => Err(trailing_characters(first_stop + 1)),
+        Some(b'\\') => {
+            let mut out = String::with_capacity(raw_with_quotes.len().saturating_sub(2));
+            out.push_str(&raw_with_quotes[content_start..first_stop]);
+            let mut cursor = first_stop;
+            loop {
+                cursor += 1;
+                let Some(&esc) = bytes.get(cursor) else {
+                    return Err(unexpected_eof(cursor));
+                };
+                match esc {
+                    b'"' => {
+                        out.push('"');
+                        cursor += 1;
+                    }
+                    b'\\' => {
+                        out.push('\\');
+                        cursor += 1;
+                    }
+                    b'/' => {
+                        out.push('/');
+                        cursor += 1;
+                    }
+                    b'b' => {
+                        out.push('\x08');
+                        cursor += 1;
+                    }
+                    b'f' => {
+                        out.push('\x0c');
+                        cursor += 1;
+                    }
+                    b'n' => {
+                        out.push('\n');
+                        cursor += 1;
+                    }
+                    b'r' => {
+                        out.push('\r');
+                        cursor += 1;
+                    }
+                    b't' => {
+                        out.push('\t');
+                        cursor += 1;
+                    }
+                    b'u' => {
+                        let (ch, next) = decode_unicode_escape(bytes, cursor)?;
+                        out.push(ch);
+                        cursor = next;
+                    }
+                    _ => return Err(invalid_escape(cursor)),
+                }
+                let next_stop = scan_plain_string(bytes, cursor);
+                if next_stop > cursor {
+                    out.push_str(&raw_with_quotes[cursor..next_stop]);
+                }
+                match bytes.get(next_stop).copied() {
+                    Some(b'"') if next_stop + 1 == bytes.len() => return Ok(out),
+                    Some(b'"') => return Err(trailing_characters(next_stop + 1)),
+                    Some(b'\\') => cursor = next_stop,
+                    Some(_) => return Err(control_char_error(next_stop)),
+                    None => return Err(unexpected_eof(next_stop)),
+                }
+            }
+        }
+        Some(_) => Err(control_char_error(first_stop)),
+        None => Err(unexpected_eof(first_stop)),
+    }
 }
 
 pub(crate) fn parse_into(
@@ -479,10 +560,17 @@ impl Parser<'_> {
         dup_mask: u128,
         keys_sorted: bool,
     ) -> (u32, u32, u32, bool) {
-        if !self.preserve_order {
+        if !serde_json_preserves_order() {
             return self.finalize_large_object_sorted(members_mark, dup_mask, keys_sorted);
         }
-        self.finalize_large_object_preserve_order(members_mark)
+        #[cfg(feature = "serde-json")]
+        {
+            self.finalize_large_object_preserve_order(members_mark)
+        }
+        #[cfg(not(feature = "serde-json"))]
+        {
+            self.finalize_large_object_sorted(members_mark, dup_mask, keys_sorted)
+        }
     }
 
     fn finalize_large_object_sorted(
@@ -533,6 +621,7 @@ impl Parser<'_> {
         }
     }
 
+    #[cfg(feature = "serde-json")]
     fn finalize_large_object_preserve_order(
         &mut self,
         members_mark: usize,
@@ -595,6 +684,7 @@ impl Parser<'_> {
 
     #[cold]
     #[inline(never)]
+    #[cfg(feature = "serde-json")]
     fn finalize_large_object_preserve_order_sorted_slots(
         &mut self,
         members_mark: usize,

@@ -49,6 +49,18 @@ serde_json = "1"
 
 The crate is published as `microsoft-webui` on crates.io; the bare `webui` name is owned by an unrelated project. Cargo's default rename rules mean items remain importable as `use webui::...` because the crate sets `[lib] name = "webui"` internally.
 
+**Direct `microsoft-webui-handler` consumers with `default-features = false`:**
+`serde` and `serde_json` support in `microsoft-webui-handler` (along with
+`microsoft-webui-state` and `microsoft-webui-expressions`) is gated behind the
+`serde-json` Cargo feature, which is enabled by default. Hosts that depend on
+`microsoft-webui-handler` directly with `default-features = false` and call
+`serde_json::Value`-typed APIs (`Protocol::render_partial`,
+`Protocol::prepare_partial`, or `Value`-backed streaming `start`/`resume`) must
+opt in with `features = ["serde-json"]` — or migrate to the zero-`serde`
+JSON-text `render_partial_json` (ungated) and `JsonTape` streaming methods
+(`start_tape` / `resume_tape`, which require `features = ["streaming-tape"]`
+when default features are disabled).
+
 ## Scaffold an application
 
 With the native toolchain and Cargo installed:

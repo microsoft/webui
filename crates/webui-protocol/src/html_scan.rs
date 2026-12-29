@@ -90,7 +90,7 @@ impl<'a> Iterator for HtmlAttrs<'a> {
                 let quote = bytes[self.cursor];
                 self.cursor += 1;
                 let val_start = self.cursor;
-                let val_end = memchr::memchr(quote, &bytes[val_start..])
+                let val_end = crate::byte_scan::find_byte(quote, &bytes[val_start..])
                     .map_or(bytes.len(), |rel| val_start + rel);
                 self.cursor = if val_end < bytes.len() {
                     val_end + 1
@@ -117,13 +117,13 @@ impl<'a> Iterator for HtmlAttrs<'a> {
 #[must_use]
 pub fn find_tag_close(bytes: &[u8], mut pos: usize) -> Option<usize> {
     while pos < bytes.len() {
-        let rel = memchr::memchr3(b'>', b'"', b'\'', &bytes[pos..])?;
+        let rel = crate::byte_scan::find_byte3(b'>', b'"', b'\'', &bytes[pos..])?;
         let idx = pos + rel;
         let b = bytes[idx];
         if b == b'>' {
             return Some(idx);
         }
-        let next = memchr::memchr(b, &bytes[idx + 1..])?;
+        let next = crate::byte_scan::find_byte(b, &bytes[idx + 1..])?;
         pos = idx + 1 + next + 1;
     }
     None
@@ -262,7 +262,7 @@ fn has_self_closing_slash(bytes: &[u8], attr_start: usize, close: usize) -> bool
 pub fn find_comment_end(bytes: &[u8], after_open: usize) -> usize {
     let mut cursor = after_open;
     while cursor + 2 < bytes.len() {
-        let Some(rel) = memchr::memchr(b'-', &bytes[cursor..bytes.len() - 2]) else {
+        let Some(rel) = crate::byte_scan::find_byte(b'-', &bytes[cursor..bytes.len() - 2]) else {
             break;
         };
         let pos = cursor + rel;
@@ -280,7 +280,7 @@ pub fn find_comment_end(bytes: &[u8], after_open: usize) -> usize {
 pub fn find_cdata_end(bytes: &[u8], after_open: usize) -> usize {
     let mut cursor = after_open;
     while cursor + 2 < bytes.len() {
-        let Some(rel) = memchr::memchr(b']', &bytes[cursor..bytes.len() - 2]) else {
+        let Some(rel) = crate::byte_scan::find_byte(b']', &bytes[cursor..bytes.len() - 2]) else {
             break;
         };
         let pos = cursor + rel;
@@ -581,7 +581,7 @@ fn find_script_close(bytes: &[u8], content_start: usize) -> usize {
 
     while cursor < bytes.len() {
         if state == ScriptScanState::Normal {
-            let Some(rel) = memchr::memchr(b'<', &bytes[cursor..]) else {
+            let Some(rel) = crate::byte_scan::find_byte(b'<', &bytes[cursor..]) else {
                 break;
             };
             let pos = cursor + rel;
@@ -600,7 +600,7 @@ fn find_script_close(bytes: &[u8], content_start: usize) -> usize {
             }
             cursor = pos + 1;
         } else {
-            let Some(rel) = memchr::memchr2(b'<', b'-', &bytes[cursor..]) else {
+            let Some(rel) = crate::byte_scan::find_byte2(b'<', b'-', &bytes[cursor..]) else {
                 break;
             };
             let (next, closed) = step_script_escaped(bytes, cursor + rel, &mut state);
@@ -627,7 +627,7 @@ pub fn find_raw_text_close(bytes: &[u8], content_start: usize, tag_name: &str) -
     let tag_bytes = tag_name.as_bytes();
     let mut cursor = content_start;
     while cursor < bytes.len() {
-        let Some(rel) = memchr::memchr(b'<', &bytes[cursor..]) else {
+        let Some(rel) = crate::byte_scan::find_byte(b'<', &bytes[cursor..]) else {
             break;
         };
         let pos = cursor + rel;

@@ -131,7 +131,8 @@ pub(crate) trait WireMessage: Default {
     }
 
     /// Merge all fields remaining in `input` into `self`.
-    #[inline]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn merge_wire(&mut self, input: &mut &[u8], depth: u8) -> Result<(), WireError> {
         if depth > MAX_RECURSION_DEPTH {
             return Err(WireError::RecursionLimit);
@@ -357,7 +358,8 @@ fn encode_map_entry<V: WireMessage>(tag: u32, key: &str, value: &V, buf: &mut Ve
 
 // ── Decoding primitives ────────────────────────────────────────────
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_varint(input: &mut &[u8]) -> Result<u64, WireError> {
     let bytes = *input;
     let Some(&b0) = bytes.first() else {
@@ -401,7 +403,8 @@ fn read_varint_slow(input: &mut &[u8]) -> Result<u64, WireError> {
     })
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_tag(input: &mut &[u8]) -> Result<(u32, u8), WireError> {
     let key = read_varint(input)?;
     // Protobuf field keys are 32-bit unsigned integers (29-bit field number + 3-bit wire type).
@@ -417,7 +420,8 @@ pub(crate) fn read_tag(input: &mut &[u8]) -> Result<(u32, u8), WireError> {
     Ok((tag, wire_type))
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_len_slice<'a>(
     wire_type: u8,
     input: &mut &'a [u8],
@@ -434,20 +438,23 @@ pub(crate) fn read_len_slice<'a>(
     Ok(head)
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_string(wire_type: u8, input: &mut &[u8]) -> Result<String, WireError> {
     let slice = read_len_slice(wire_type, input)?;
     let s = std::str::from_utf8(slice).map_err(|_| WireError::InvalidUtf8)?;
     Ok(s.to_owned())
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_bytes(wire_type: u8, input: &mut &[u8]) -> Result<Vec<u8>, WireError> {
     let slice = read_len_slice(wire_type, input)?;
     Ok(slice.to_vec())
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_bool(wire_type: u8, input: &mut &[u8]) -> Result<bool, WireError> {
     if wire_type != WIRE_VARINT {
         return Err(WireError::ExpectedVarintBool);
@@ -455,7 +462,8 @@ pub(crate) fn read_bool(wire_type: u8, input: &mut &[u8]) -> Result<bool, WireEr
     Ok(read_varint(input)? != 0)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_u32(wire_type: u8, input: &mut &[u8]) -> Result<u32, WireError> {
     if wire_type != WIRE_VARINT {
         return Err(WireError::ExpectedVarintU32);
@@ -464,7 +472,8 @@ pub(crate) fn read_u32(wire_type: u8, input: &mut &[u8]) -> Result<u32, WireErro
     Ok(read_varint(input)? as u32)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_i32(wire_type: u8, input: &mut &[u8]) -> Result<i32, WireError> {
     if wire_type != WIRE_VARINT {
         return Err(WireError::ExpectedVarintI32);
@@ -473,7 +482,8 @@ pub(crate) fn read_i32(wire_type: u8, input: &mut &[u8]) -> Result<i32, WireErro
     Ok(read_varint(input)? as i32)
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn read_f64(wire_type: u8, input: &mut &[u8]) -> Result<f64, WireError> {
     if wire_type != WIRE_64BIT {
         return Err(WireError::ExpectedFixed64);
@@ -487,7 +497,8 @@ pub(crate) fn read_f64(wire_type: u8, input: &mut &[u8]) -> Result<f64, WireErro
     Ok(f64::from_le_bytes(arr))
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn merge_u32_repeated(
     wire_type: u8,
     input: &mut &[u8],
@@ -508,7 +519,8 @@ pub(crate) fn merge_u32_repeated(
     }
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn merge_message_field<M: WireMessage>(
     wire_type: u8,
     input: &mut &[u8],
@@ -520,7 +532,8 @@ pub(crate) fn merge_message_field<M: WireMessage>(
         .merge_wire(&mut sub, depth + 1)
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn merge_message_boxed_field<M: WireMessage>(
     wire_type: u8,
     input: &mut &[u8],
@@ -535,7 +548,8 @@ pub(crate) fn merge_message_boxed_field<M: WireMessage>(
 /// Count length-delimited top-level occurrences of tags `< N` in a single pass
 /// so root maps/vecs can pre-reserve exact capacity without repeated rehashing.
 /// Stops early on malformed input; the real decode pass reports the error.
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn count_len_fields_array<const N: usize>(mut input: &[u8]) -> [usize; N] {
     let mut counts = [0usize; N];
     while !input.is_empty() {
@@ -577,7 +591,8 @@ pub(crate) fn count_len_fields_array<const N: usize>(mut input: &[u8]) -> [usize
 /// Count length-delimited occurrences of `target_tag` in a sub-message slice so
 /// repeated-message fields can reserve exact capacity without power-of-two growth.
 /// Stops early on any malformed input; the real decode pass reports the error.
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn count_len_fields(mut input: &[u8], target_tag: u32) -> usize {
     let mut count = 0usize;
     while !input.is_empty() {
@@ -616,7 +631,8 @@ pub(crate) fn count_len_fields(mut input: &[u8], target_tag: u32) -> usize {
     count
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn merge_message_repeated<M: WireMessage>(
     wire_type: u8,
     input: &mut &[u8],
@@ -631,60 +647,67 @@ pub(crate) fn merge_message_repeated<M: WireMessage>(
     Ok(())
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn merge_string_message_map<V: WireMessage>(
     wire_type: u8,
     input: &mut &[u8],
     map: &mut HashMap<String, V>,
     depth: u8,
 ) -> Result<(), WireError> {
-    let mut sub = read_len_slice(wire_type, input)?;
+    let sub = read_len_slice(wire_type, input)?;
     if depth + 1 > MAX_RECURSION_DEPTH {
         return Err(WireError::RecursionLimit);
     }
-    // Fast path: standard protobuf writes key (tag 1) followed by value (tag 2).
-    // Decode `V` directly in place inside the HashMap entry to avoid stack moves.
-    let saved = sub;
+    if let Some((key, mut vsub)) = try_read_fast_map_entry(sub)? {
+        let entry = map.entry(key).or_default();
+        *entry = V::default();
+        if vsub.is_empty() {
+            return Ok(());
+        }
+        return entry.merge_wire(&mut vsub, depth + 2);
+    }
+    let (key, value_slices) = read_slow_map_entry(sub, depth)?;
+    let mut value = V::default();
+    for mut vsub in value_slices {
+        value.merge_wire(&mut vsub, depth + 2)?;
+    }
+    map.insert(key, value);
+    Ok(())
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn try_read_fast_map_entry(mut sub: &[u8]) -> Result<Option<(String, &[u8])>, WireError> {
     if let Ok((1, wt1)) = read_tag(&mut sub) {
         let key = read_string(wt1, &mut sub)?;
         if sub.is_empty() {
-            map.insert(key, V::default());
-            return Ok(());
+            return Ok(Some((key, &[])));
         }
         if let Ok((2, wt2)) = read_tag(&mut sub) {
-            let mut vsub = read_len_slice(wt2, &mut sub)?;
+            let vsub = read_len_slice(wt2, &mut sub)?;
             if sub.is_empty() {
-                let entry = map.entry(key).or_default();
-                *entry = V::default();
-                return entry.merge_wire(&mut vsub, depth + 2);
+                return Ok(Some((key, vsub)));
             }
         }
     }
-    merge_string_message_map_slow(saved, map, depth)
+    Ok(None)
 }
 
 #[cold]
 #[inline(never)]
-fn merge_string_message_map_slow<V: WireMessage>(
-    mut sub: &[u8],
-    map: &mut HashMap<String, V>,
-    depth: u8,
-) -> Result<(), WireError> {
+fn read_slow_map_entry(mut sub: &[u8], depth: u8) -> Result<(String, Vec<&[u8]>), WireError> {
     let mut key = String::new();
-    let mut value = V::default();
+    let mut value_slices = Vec::new();
     while !sub.is_empty() {
         let (field_tag, field_wt) = read_tag(&mut sub)?;
         match field_tag {
             1 => key = read_string(field_wt, &mut sub)?,
-            2 => {
-                let mut vsub = read_len_slice(field_wt, &mut sub)?;
-                value.merge_wire(&mut vsub, depth + 2)?;
-            }
+            2 => value_slices.push(read_len_slice(field_wt, &mut sub)?),
             _ => skip_field(field_tag, field_wt, &mut sub, depth + 1)?,
         }
     }
-    map.insert(key, value);
-    Ok(())
+    Ok((key, value_slices))
 }
 
 /// Skip an unknown protobuf field iteratively (zero recursion; bounded group

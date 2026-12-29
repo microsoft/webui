@@ -3,7 +3,7 @@
 
 //! Route-scoped continuation state key and event-read collector.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use webui_protocol::{
     condition_expr, web_ui_fragment::Fragment, ConditionExpr, InitialStateStrategy,
@@ -133,7 +133,7 @@ struct KeyCollector<'a, 'req> {
     limit: usize,
     keys: HashSet<String>,
     pending: Vec<WalkItem<'a>>,
-    visited_server: HashMap<(&'a str, usize), VisitedLoopScope<'a>>,
+    visited_server: Vec<((&'a str, usize), VisitedLoopScope<'a>)>,
     visited_client_components: HashSet<&'a str>,
     visited_client_fragments: HashSet<&'a str>,
     visited_hydration_roots: HashSet<&'a str>,
@@ -168,7 +168,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 route_depth: 0,
                 loop_scope: LoopScope::empty(),
             }],
-            visited_server: HashMap::new(),
+            visited_server: Vec::new(),
             visited_client_components: HashSet::new(),
             visited_client_fragments: HashSet::new(),
             visited_hydration_roots: HashSet::new(),
@@ -296,19 +296,27 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         // intersection up to `MAX_SCOPE_REFINEMENTS` times to preserve outer
         // bindings guaranteed across all callers, widening to empty only if an
         // adversarial deeply-nested shared body exceeds the refinement cap.
-        let effective_scope = match self.visited_server.get_mut(&(id, base_segments)) {
-            None => {
+        let visit_key = (id, base_segments);
+        let effective_scope = match self
+            .visited_server
+            .binary_search_by(|(key, _)| key.cmp(&visit_key))
+        {
+            Err(pos) => {
                 self.visited_server.insert(
-                    (id, base_segments),
-                    VisitedLoopScope {
-                        scope: loop_scope.clone(),
-                        refinements: 0,
-                    },
+                    pos,
+                    (
+                        visit_key,
+                        VisitedLoopScope {
+                            scope: loop_scope.clone(),
+                            refinements: 0,
+                        },
+                    ),
                 );
                 loop_scope
             }
-            Some(entry) if entry.scope.is_subset_of(&loop_scope) => return Ok(()),
-            Some(entry) => {
+            Ok(pos) if self.visited_server[pos].1.scope.is_subset_of(&loop_scope) => return Ok(()),
+            Ok(pos) => {
+                let entry = &mut self.visited_server[pos].1;
                 let next_scope = if entry.refinements < MAX_SCOPE_REFINEMENTS {
                     entry.refinements += 1;
                     entry.scope.intersect(&loop_scope)
@@ -826,11 +834,11 @@ pub(super) fn collect_state_keys_with_context<'a>(
 
 #[inline]
 pub(crate) fn boundary_key_path(raw: &str) -> &str {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim_ascii();
     trimmed
         .strip_prefix("{{")
         .and_then(|value| value.strip_suffix("}}"))
-        .map_or(trimmed, str::trim)
+        .map_or(trimmed, str::trim_ascii)
 }
 
 #[cold]

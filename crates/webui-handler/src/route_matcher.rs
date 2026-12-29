@@ -35,6 +35,8 @@ pub(crate) enum SegmentPattern {
     Splat(String),
 }
 
+type CompiledRouteEntry = (Box<str>, Box<[SegmentPattern]>);
+
 /// Immutable index of pre-compiled authored route patterns.
 ///
 /// Absolute paths are matched from the request root. Relative paths reuse the
@@ -42,14 +44,16 @@ pub(crate) enum SegmentPattern {
 /// route segments, so request values never become cache keys.
 #[derive(Debug)]
 pub(crate) struct CompiledRouteIndex {
-    patterns: HashMap<String, Vec<SegmentPattern>>,
+    // Sorted by authored route template string; avoids `HashMap<String, Vec<SegmentPattern>>`
+    // hash-table overhead and codegen while keeping O(log N) lookup.
+    patterns: Box<[CompiledRouteEntry]>,
 }
 
 impl CompiledRouteIndex {
     /// Compile every authored route path in the protocol.
     #[must_use]
     pub(crate) fn new(protocol: &WebUIProtocol) -> Self {
-        let mut patterns = HashMap::new();
+        let mut raw_paths: Vec<&str> = Vec::new();
         let mut pending = Vec::new();
 
         for fragment_list in protocol.fragments.values() {
@@ -61,11 +65,17 @@ impl CompiledRouteIndex {
         }
 
         while let Some(route) = pending.pop() {
-            patterns
-                .entry(route.path.clone())
-                .or_insert_with(|| parse_template(&route.path));
+            raw_paths.push(route.path.as_str());
             pending.extend(route.children.iter());
         }
+
+        crate::small_sort::sort(&mut raw_paths);
+        raw_paths.dedup();
+        let patterns = raw_paths
+            .into_iter()
+            .map(|path| (Box::from(path), parse_template(path).into_boxed_slice()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
 
         Self { patterns }
     }
@@ -73,14 +83,14 @@ impl CompiledRouteIndex {
     #[must_use]
     pub(crate) fn empty() -> Self {
         Self {
-            patterns: HashMap::new(),
+            patterns: Box::new([]),
         }
     }
 
     #[cfg(feature = "shards")]
     #[must_use]
     pub(crate) fn from_route_records(records: &[webui_protocol::ShardRouteRecord]) -> Self {
-        let mut patterns = HashMap::new();
+        let mut raw_paths: Vec<&str> = Vec::new();
         let mut pending = Vec::new();
         for rec in records {
             if let Some(route) = rec.route.as_ref() {
@@ -88,11 +98,16 @@ impl CompiledRouteIndex {
             }
         }
         while let Some(route) = pending.pop() {
-            patterns
-                .entry(route.path.clone())
-                .or_insert_with(|| parse_template(&route.path));
+            raw_paths.push(route.path.as_str());
             pending.extend(route.children.iter());
         }
+        crate::small_sort::sort(&mut raw_paths);
+        raw_paths.dedup();
+        let patterns = raw_paths
+            .into_iter()
+            .map(|path| (Box::from(path), parse_template(path).into_boxed_slice()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self { patterns }
     }
 
@@ -101,7 +116,11 @@ impl CompiledRouteIndex {
     }
 
     fn get(&self, template: &str) -> Option<&[SegmentPattern]> {
-        self.patterns.get(template).map(Vec::as_slice)
+        let idx = self
+            .patterns
+            .binary_search_by(|(pattern, _)| pattern.as_ref().cmp(template))
+            .ok()?;
+        Some(&self.patterns[idx].1)
     }
 }
 

@@ -1766,7 +1766,6 @@ dependencies = [
 name = "microsoft-webui-handler"
 version = "3.6.2"
 dependencies = [
- "memchr",
  "microsoft-webui-expressions",
  "microsoft-webui-protocol",
  "microsoft-webui-state",
@@ -1790,6 +1789,7 @@ dependencies = [
  "microsoft-webui-state-derive",
  "serde",
  "serde_json",
+ "zmij",
 ]
 
 [[package]]

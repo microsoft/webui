@@ -16,18 +16,23 @@ categories = ["web-programming"]
 name = "webui_state"
 
 [features]
-default = ["derive"]
+default = ["derive", "serde-json"]
 derive = ["dep:microsoft-webui-state-derive"]
 # Direct StateRef borrowing from OwnedJsonTape (used by streaming-tape hosts).
 owned-tape-ref = []
+# Optional `serde` / `serde_json::Value` adapter for native Rust hosts.
+# Runtime-only WASM/FFI hosts disable this and use `JsonTape` + `OwnedValue`.
+serde-json = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 microsoft-webui-state-derive = { path = "../webui-state-derive", version = "3.6.2", optional = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+zmij = { workspace = true }
 
 [dev-dependencies]
 microsoft-webui-test-utils = { path = "../webui-test-utils", version = "3.6.2" }
+serde_json = { workspace = true }
 criterion = { workspace = true }
 
 [[bench]]
