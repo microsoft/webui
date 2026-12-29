@@ -109,7 +109,7 @@ use std::fmt;
 #[cfg(test)]
 use std::fmt::Write as _;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 #[cfg(feature = "serde-json")]
 pub use streaming::StreamingState;
 use streaming::{
@@ -1798,7 +1798,7 @@ impl TagDepthScanner {
                 i = self.advance_in_tag(bytes, i);
                 continue;
             }
-            let Some(rel) = memchr::memchr(b'<', &bytes[i..]) else {
+            let Some(rel) = webui_protocol::byte_scan::find_byte(b'<', &bytes[i..]) else {
                 break;
             };
             i += rel;
@@ -2434,11 +2434,11 @@ impl std::io::Write for ScriptSafeIoWriter<'_> {
             return Ok(buf.len());
         }
         // Fast path: most JSON chunks contain no `<` byte at all.
-        if let Some(first_lt) = memchr::memchr(b'<', slice) {
+        if let Some(first_lt) = webui_protocol::byte_scan::find_byte(b'<', slice) {
             let mut pos = 0usize;
             let mut scan = first_lt;
             while scan < slice.len() {
-                if let Some(rel) = memchr::memchr(b'<', &slice[scan..]) {
+                if let Some(rel) = webui_protocol::byte_scan::find_byte(b'<', &slice[scan..]) {
                     let lt = scan + rel;
                     if lt + 1 == slice.len() {
                         self.emit_bytes(&slice[pos..lt])?;
@@ -2478,13 +2478,13 @@ impl std::io::Write for ScriptSafeIoWriter<'_> {
 #[inline]
 fn escape_script_close_in_place(buf: &mut Vec<u8>, start: usize) {
     let slice = &buf[start..];
-    let Some(first_lt) = memchr::memchr(b'<', slice) else {
+    let Some(first_lt) = webui_protocol::byte_scan::find_byte(b'<', slice) else {
         return;
     };
     // Count `</` occurrences inside `slice[first_lt..]`; exit early if none.
     let mut extra = 0usize;
     let mut scan = first_lt;
-    while let Some(rel) = END_TAG_OPENER.find(&slice[scan..]) {
+    while let Some(rel) = webui_protocol::byte_scan::find_end_tag_opener(&slice[scan..]) {
         extra += 1;
         scan += rel + 2;
     }
@@ -2569,11 +2569,6 @@ where
     write_script_safe_json_str(writer, json)
 }
 
-/// `</` finder shared by every call, so short template strings don't pay to
-/// build one per call.
-static END_TAG_OPENER: LazyLock<memchr::memmem::Finder<'static>> =
-    LazyLock::new(|| memchr::memmem::Finder::new(b"</"));
-
 pub(crate) fn write_script_safe_json_str(
     writer: &mut dyn ResponseWriter,
     json: &str,
@@ -2583,14 +2578,15 @@ pub(crate) fn write_script_safe_json_str(
     // don't stop at every opening or self-closing tag.
     let bytes = json.as_bytes();
     let mut start = 0;
-    if let Some(first) = memchr::memchr(b'<', bytes) {
-        for offset in END_TAG_OPENER.find_iter(&bytes[first..]) {
-            let index = first + offset;
+    if let Some(mut scan) = webui_protocol::byte_scan::find_byte(b'<', bytes) {
+        while let Some(offset) = webui_protocol::byte_scan::find_end_tag_opener(&bytes[scan..]) {
+            let index = scan + offset;
             if index > start {
                 writer.write(&json[start..index])?;
             }
             writer.write("<\\/")?;
             start = index + 2;
+            scan = start;
         }
     }
     if start < json.len() {

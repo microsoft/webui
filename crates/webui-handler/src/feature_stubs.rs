@@ -167,7 +167,7 @@ pub mod mpa {
 #[cfg(not(feature = "lazy-regions"))]
 pub(crate) mod lazy {
     use crate::{route_matcher, ResolvedRenderFragmentIndex, Result};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use std::sync::Arc;
     use webui_protocol::WebUIProtocol;
     use webui_state::StateRef;
@@ -178,11 +178,7 @@ pub(crate) mod lazy {
 
     impl LazyIndex {
         #[inline]
-        pub(crate) fn new(
-            _protocol: &WebUIProtocol,
-            _fragment_ids: &[Arc<str>],
-            _fragment_slots: &HashMap<Arc<str>, u32>,
-        ) -> Option<Self> {
+        pub(crate) fn new(_protocol: &WebUIProtocol, _fragment_ids: &[Arc<str>]) -> Option<Self> {
             None
         }
 

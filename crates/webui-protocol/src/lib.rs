@@ -16,6 +16,9 @@ use wire::WireMessage;
 /// Zero-dependency Protobuf 3 wire encoder/decoder.
 pub(crate) mod wire;
 
+/// Byte-scanning helpers (SIMD `memchr` on native, zero-dep on `wasm32`).
+pub mod byte_scan;
+
 /// Shared zero-allocation HTML5 byte scanner primitives.
 pub mod html_scan;
 
@@ -1321,8 +1324,8 @@ impl WebUiProtocol {
                 .map_err(|error| ProtocolError::Validation(error.to_string()))?;
         }
         let fragments = &self.fragments;
-        let mut declaration_ids: Option<HashSet<u32>> = None;
-        let mut owner_names: Option<HashSet<(&str, &str)>> = None;
+        let mut declaration_ids: Vec<u32> = Vec::new();
+        let mut owner_names: Vec<(&str, &str)> = Vec::new();
 
         for fragment_list in fragments.values() {
             let mut open: Option<u32> = None;
@@ -1388,27 +1391,25 @@ impl WebUiProtocol {
                             ));
                         }
                         open = Some(boundary.declaration_id);
-                        if boundary.name.trim().is_empty() {
+                        if boundary.name.trim_ascii().is_empty() {
                             return Err(Self::empty_boundary_name_error(boundary));
                         }
                         if boundary
                             .key
                             .as_ref()
-                            .is_some_and(|key| key.trim().is_empty())
+                            .is_some_and(|key| key.trim_ascii().is_empty())
                         {
                             return Err(Self::empty_boundary_key_error(boundary));
                         }
-                        if !declaration_ids
-                            .get_or_insert_with(HashSet::new)
-                            .insert(boundary.declaration_id)
-                        {
-                            return Err(Self::duplicate_boundary_id_error(boundary));
+                        match declaration_ids.binary_search(&boundary.declaration_id) {
+                            Ok(_) => return Err(Self::duplicate_boundary_id_error(boundary)),
+                            Err(pos) => declaration_ids.insert(pos, boundary.declaration_id),
                         }
-                        if !owner_names
-                            .get_or_insert_with(HashSet::new)
-                            .insert((boundary.owner_fragment_id.as_str(), boundary.name.as_str()))
-                        {
-                            return Err(Self::duplicate_boundary_name_error(boundary));
+                        let owner_name =
+                            (boundary.owner_fragment_id.as_str(), boundary.name.as_str());
+                        match owner_names.binary_search(&owner_name) {
+                            Ok(_) => return Err(Self::duplicate_boundary_name_error(boundary)),
+                            Err(pos) => owner_names.insert(pos, owner_name),
                         }
                     }
                     _ => {}

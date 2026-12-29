@@ -645,7 +645,7 @@ pub(crate) fn select_checked<'a, 'b>(
 #[derive(Default)]
 struct EventSearch {
     pending: Vec<u32>,
-    seen: HashSet<u32>,
+    seen: Vec<u32>,
 }
 
 impl EventSearch {
@@ -659,8 +659,9 @@ impl EventSearch {
         self.seen.clear();
         self.pending.push(node);
         while let Some(id) = self.pending.pop() {
-            if !self.seen.insert(id) {
-                continue;
+            match self.seen.binary_search(&id) {
+                Ok(_) => continue,
+                Err(pos) => self.seen.insert(pos, id),
             }
             let node = plan.nodes.get(id as usize).ok_or_else(invalid_plan)?;
             if node.reads_event {

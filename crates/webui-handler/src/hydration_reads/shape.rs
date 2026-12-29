@@ -75,7 +75,7 @@ impl<'a> ReadSelection<'a> {
             compact_lengths: false,
             todo: Vec::new(),
             frames: Vec::new(),
-            seen: HashSet::new(),
+            seen: Vec::new(),
         };
         walk.output.push(b'{');
         let mut first = true;
@@ -196,7 +196,7 @@ struct Walk<'a, 's, 'o> {
     compact_lengths: bool,
     todo: Vec<Read<'a>>,
     frames: Vec<Frame<'s>>,
-    seen: HashSet<(*const HydrationReadPlan, u32)>,
+    seen: Vec<(*const HydrationReadPlan, u32)>,
 }
 
 impl<'a, 's> Walk<'a, 's, '_> {
@@ -250,9 +250,11 @@ impl<'a, 's> Walk<'a, 's, '_> {
     }
 
     fn expand_scope(&mut self, selector: Selector<'a>) -> Result<()> {
-        if !self.seen.insert(selector.identity()) {
+        let id = selector.identity();
+        if self.seen.contains(&id) {
             return Ok(());
         }
+        self.seen.push(id);
         let node = selector
             .plan
             .nodes

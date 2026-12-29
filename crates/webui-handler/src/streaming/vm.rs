@@ -4,7 +4,6 @@
 //! Iterative continuation VM for runtime boundary discovery.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use webui_protocol::{
@@ -111,7 +110,9 @@ pub(crate) struct ContinuationVm {
     capture_pool: Vec<RecordCapture>,
     next_boundary_id: u32,
     next_span_id: u32,
-    keyed_instances: HashMap<u32, HashSet<BoundaryKey>>,
+    // Sorted `(declaration_id, key)` pairs bounded by `MAX_KEYED_INSTANCES` (512).
+    // Replaces `HashMap<u32, HashSet<BoundaryKey>>` to avoid two nested hash tables.
+    keyed_instances: Vec<(u32, BoundaryKey)>,
     keyed_instance_count: usize,
     /// Fixed 64-byte bitsets covering `MAX_BOUNDARY_OCCURRENCES = 512` with zero heap allocation.
     committed_bits: [u64; 8],
@@ -296,7 +297,7 @@ impl ContinuationVm {
             capture_pool: Vec::new(),
             next_boundary_id: 0,
             next_span_id: 0,
-            keyed_instances: HashMap::new(),
+            keyed_instances: Vec::new(),
             keyed_instance_count: 0,
             committed_bits: [0; 8],
             updatable_bits: [0; 8],
@@ -1313,16 +1314,18 @@ impl ContinuationVm {
             if self.keyed_instance_count >= MAX_KEYED_INSTANCES {
                 return Err(keyed_instance_limit_error(MAX_KEYED_INSTANCES));
             }
-            let keys = self
-                .keyed_instances
-                .entry(boundary.declaration_id)
-                .or_default();
-            if !keys.insert(key.clone()) {
-                return Err(duplicate_boundary_key_error(
-                    boundary.declaration_id,
-                    &boundary.name,
-                    &key.diagnostic(),
-                ));
+            let decl_id = boundary.declaration_id;
+            match self.keyed_instances.binary_search_by(|(id, existing)| {
+                id.cmp(&decl_id).then_with(|| existing.cmp_key(key))
+            }) {
+                Ok(_) => {
+                    return Err(duplicate_boundary_key_error(
+                        boundary.declaration_id,
+                        &boundary.name,
+                        &key.diagnostic(),
+                    ));
+                }
+                Err(pos) => self.keyed_instances.insert(pos, (decl_id, key.clone())),
             }
             self.keyed_instance_count += 1;
         }
@@ -1891,6 +1894,7 @@ fn route_chain_limit_error() -> HandlerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use webui_protocol::{FragmentList, WebUIFragment, WebUIProtocol};
 
     /// A hand-built protocol that puts a boundary in a repeat body is rejected

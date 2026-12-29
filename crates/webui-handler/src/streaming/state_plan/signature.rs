@@ -4,7 +4,6 @@
 //! Zero-allocation static matched-route signature computation for continuation
 //! state plan caching.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use webui_protocol::{web_ui_fragment::Fragment, WebUiFragmentRoute};
@@ -29,7 +28,7 @@ const MAX_ROUTE_SIGNATURE_VISITS: usize = 4_096;
 /// One static `<route>` selection recorded in deterministic walk order,
 /// including its incoming and outgoing route-base segment counts so shared
 /// routed fragments visited under distinct bases never collide in cache.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) struct RouteSelectionKey {
     owner_slot: u32,
     index: u32,
@@ -135,12 +134,12 @@ impl<'a> PathSegmentsBuf<'a> {
 }
 
 /// Stack-inline visited set for `(slot, base_segments)` during route-signature
-/// matching, spilling to a `HashSet` only when more than 8 route-bearing slots
-/// are visited.
+/// matching, spilling to a sorted `Vec` only when more than 8 route-bearing
+/// slots are visited.
 struct SignatureVisited {
     inline: [(u32, usize); 8],
     len: usize,
-    overflow: Option<HashSet<(u32, usize)>>,
+    overflow: Option<Vec<(u32, usize)>>,
 }
 
 impl SignatureVisited {
@@ -154,7 +153,13 @@ impl SignatureVisited {
 
     fn insert(&mut self, item: (u32, usize)) -> bool {
         if let Some(set) = self.overflow.as_mut() {
-            return set.insert(item);
+            return match set.binary_search(&item) {
+                Ok(_) => false,
+                Err(pos) => {
+                    set.insert(pos, item);
+                    true
+                }
+            };
         }
         if self.inline[..self.len].contains(&item) {
             return false;
@@ -164,9 +169,16 @@ impl SignatureVisited {
             self.len += 1;
             return true;
         }
-        let mut set = HashSet::with_capacity(self.inline.len() * 2);
-        set.extend(self.inline[..self.len].iter().copied());
-        let inserted = set.insert(item);
+        let mut set = Vec::with_capacity(self.inline.len() * 2);
+        set.extend_from_slice(&self.inline[..self.len]);
+        crate::small_sort::sort(&mut set);
+        let inserted = match set.binary_search(&item) {
+            Ok(_) => false,
+            Err(pos) => {
+                set.insert(pos, item);
+                true
+            }
+        };
         self.overflow = Some(set);
         inserted
     }

@@ -3,7 +3,6 @@
 
 //! Sparse top-level overlay over an immutable `Arc<OwnedJsonTape>`.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 #[cfg(feature = "serde-json")]
@@ -28,7 +27,7 @@ use crate::{HandlerError, Result};
 /// standalone `OwnedJsonTape` rather than materializing a `serde_json::Value`.
 const STANDALONE_VALUE_TAPE_MIN_BYTES: usize = 2048;
 
-/// Maximum override count searched linearly before building a `HashMap` index.
+/// Maximum override count searched linearly before building a sorted index.
 const LINEAR_OVERRIDE_MAX: usize = 16;
 
 pub(crate) struct TapeSessionState {
@@ -42,9 +41,10 @@ pub(crate) struct TapeSessionState {
     /// are visible from `base`.
     pub(super) base_allowed_keys: Option<Box<[Box<str>]>>,
     pub(super) overrides: Vec<TapeOverride>,
-    /// Lazy key-to-index map populated once `overrides.len() > LINEAR_OVERRIDE_MAX`
-    /// so wide-object overlays stay O(1) per lookup instead of degrading to O(N^2).
-    pub(super) override_index: Option<HashMap<Box<str>, usize>>,
+    /// Lazy sorted index of `overrides` positions populated once
+    /// `overrides.len() > LINEAR_OVERRIDE_MAX` so wide-object overlays stay
+    /// O(log N) per lookup without cloning keys or pulling in `HashMap<Box<str>, usize>`.
+    pub(super) override_index: Option<Vec<usize>>,
     /// Indices into `overrides` for keys absent from the visible `base`, kept
     /// sorted when `!serde_json_preserves_order()` so iteration matches
     /// `serde_json::Map`.
@@ -173,7 +173,10 @@ impl TapeSessionState {
     #[inline]
     fn find_override_pos(&self, key: &str) -> Option<usize> {
         if let Some(index) = self.override_index.as_ref() {
-            return index.get(key).copied();
+            let slot = index
+                .binary_search_by(|&pos| self.overrides[pos].key.as_ref().cmp(key))
+                .ok()?;
+            return Some(index[slot]);
         }
         self.overrides.iter().position(|e| e.key.as_ref() == key)
     }
@@ -1068,7 +1071,10 @@ impl TapeSessionState {
             value: Some(value),
         });
         if let Some(index) = self.override_index.as_mut() {
-            index.insert(Box::from(key), new_index);
+            let overrides = &self.overrides;
+            if let Err(slot) = index.binary_search_by(|&pos| overrides[pos].key.as_ref().cmp(key)) {
+                index.insert(slot, new_index);
+            }
         } else if self.overrides.len() > LINEAR_OVERRIDE_MAX {
             self.rebuild_override_index();
         }
@@ -1092,10 +1098,9 @@ impl TapeSessionState {
         }
         let mut index = self.override_index.take().unwrap_or_default();
         index.clear();
-        index.reserve(self.overrides.len());
-        for (pos, entry) in self.overrides.iter().enumerate() {
-            index.insert(entry.key.clone(), pos);
-        }
+        index.extend(0..self.overrides.len());
+        let overrides = &self.overrides;
+        crate::small_sort::sort_by(&mut index, |&a, &b| overrides[a].key.cmp(&overrides[b].key));
         self.override_index = Some(index);
     }
 

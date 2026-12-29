@@ -58,7 +58,6 @@ packs = ["dep:sha2", "serde-json"]
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }
 microsoft-webui-expressions = { path = "../webui-expressions", version = "3.6.2", default-features = false }
 microsoft-webui-state = { path = "../webui-state", version = "3.6.2", default-features = false }
-memchr = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }

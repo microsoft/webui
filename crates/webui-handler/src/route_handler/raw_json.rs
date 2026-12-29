@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use memchr::{memchr, memchr2};
 use std::borrow::Cow;
 use std::fmt;
+use webui_protocol::byte_scan::{find_byte as memchr, find_byte2 as memchr2};
 
 const MAX_JSON_DEPTH: usize = 128;
 

@@ -1138,7 +1138,7 @@ pub(crate) fn state_ref_to_usize(value: Option<StateRef<'_>>) -> Option<usize> {
                 Some(f.floor() as usize)
             }
         }
-        StateKind::Str(s) => s.trim().parse::<usize>().ok(),
+        StateKind::Str(s) => s.trim_ascii().parse::<usize>().ok(),
         _ => None,
     }
 }

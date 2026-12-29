@@ -3,11 +3,12 @@
 
 //! Iterative RFC 8259 JSON parser writing directly into a flat [`TapeArena`].
 
+#[cfg(feature = "serde-json")]
+use super::OBJ_BINARY_SEARCH_SLOTS;
 use super::{
     hash_key_bytes, TapeArena, TapeError, TapeKind, TapeMember, TapeNode, TapeObjectHeader,
     EMPTY_INDEX_SLOT, KEY_ESCAPED_FLAG, LINEAR_OBJECT_MAX, MAX_HASH_PROBES, MAX_TAPE_INPUT_LEN,
-    NODE_NON_COMPACT, OBJ_BINARY_SEARCH_MEMBERS, OBJ_BINARY_SEARCH_SLOTS, OBJ_HAS_RAW_DUPLICATES,
-    OBJ_HAS_WEBUI_KEY,
+    NODE_NON_COMPACT, OBJ_BINARY_SEARCH_MEMBERS, OBJ_HAS_RAW_DUPLICATES, OBJ_HAS_WEBUI_KEY,
 };
 use crate::serde_json_preserves_order;
 
@@ -559,10 +560,17 @@ impl Parser<'_> {
         dup_mask: u128,
         keys_sorted: bool,
     ) -> (u32, u32, u32, bool) {
-        if !self.preserve_order {
+        if !serde_json_preserves_order() {
             return self.finalize_large_object_sorted(members_mark, dup_mask, keys_sorted);
         }
-        self.finalize_large_object_preserve_order(members_mark)
+        #[cfg(feature = "serde-json")]
+        {
+            self.finalize_large_object_preserve_order(members_mark)
+        }
+        #[cfg(not(feature = "serde-json"))]
+        {
+            self.finalize_large_object_sorted(members_mark, dup_mask, keys_sorted)
+        }
     }
 
     fn finalize_large_object_sorted(
@@ -613,6 +621,7 @@ impl Parser<'_> {
         }
     }
 
+    #[cfg(feature = "serde-json")]
     fn finalize_large_object_preserve_order(
         &mut self,
         members_mark: usize,
@@ -675,6 +684,7 @@ impl Parser<'_> {
 
     #[cold]
     #[inline(never)]
+    #[cfg(feature = "serde-json")]
     fn finalize_large_object_preserve_order_sorted_slots(
         &mut self,
         members_mark: usize,

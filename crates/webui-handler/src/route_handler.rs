@@ -9,7 +9,6 @@
 //! attribute-template edges without evaluating runtime state.
 
 use crate::{route_matcher, route_renderer, HandlerError, StateSelection};
-use memchr::memchr2;
 use route_matcher::CompiledRouteIndex;
 #[cfg(feature = "serde-json")]
 use serde::ser::SerializeMap;
@@ -17,6 +16,7 @@ use serde::ser::SerializeMap;
 use serde::Serialize;
 #[cfg(feature = "serde-json")]
 use serde_json::{Map, Value};
+use webui_protocol::byte_scan::find_byte2 as memchr2;
 use webui_state::write_json_str;
 
 mod event_json;
@@ -83,7 +83,6 @@ pub struct Protocol {
     prepared_shadow_styles: Box<[PreparedShadowStyle]>,
     component_reachability: OnceLock<ComponentReachabilityIndex>,
     fragment_ids: Box<[Arc<str>]>,
-    fragment_slots: HashMap<Arc<str>, u32>,
     route_index: OnceLock<CompiledRouteIndex>,
     route_reachability_bits: OnceLock<Box<[u8]>>,
     boundary_declarations: OnceLock<BoundaryDeclarationIndex>,
@@ -228,12 +227,6 @@ impl Protocol {
             .map(|id| Arc::from(id.as_str()))
             .collect();
         crate::small_sort::sort(&mut fragment_ids);
-        let mut fragment_slots = HashMap::with_capacity(fragment_ids.len());
-        for (slot, id) in fragment_ids.iter().enumerate() {
-            // Record counts are bounded by the compiled graph, well inside u32.
-            #[allow(clippy::cast_possible_truncation)]
-            fragment_slots.insert(Arc::clone(id), slot as u32);
-        }
         let render_fragments = crate::RenderFragmentIndex::new(fragment_ids.len());
         Self {
             protocol,
@@ -252,7 +245,6 @@ impl Protocol {
             prepared_shadow_styles,
             component_reachability: OnceLock::new(),
             fragment_ids: fragment_ids.into_boxed_slice(),
-            fragment_slots,
             route_index: OnceLock::new(),
             route_reachability_bits: OnceLock::new(),
             boundary_declarations: OnceLock::new(),
@@ -299,13 +291,7 @@ impl Protocol {
     #[inline(never)]
     fn init_lazy_index_cold(&self) -> Option<&crate::lazy::LazyIndex> {
         self.lazy_index
-            .get_or_init(|| {
-                crate::lazy::LazyIndex::new(
-                    &self.protocol,
-                    &self.fragment_ids,
-                    &self.fragment_slots,
-                )
-            })
+            .get_or_init(|| crate::lazy::LazyIndex::new(&self.protocol, &self.fragment_ids))
             .as_ref()
     }
 
@@ -387,7 +373,13 @@ impl Protocol {
     /// Continuation frames carry slots instead of owned IDs, so descending into
     /// a component, condition, or loop body allocates nothing.
     pub(crate) fn fragment_slot(&self, id: &str) -> Option<u32> {
-        self.fragment_slots.get(id).copied()
+        let idx = self
+            .fragment_ids
+            .binary_search_by(|slot_id| slot_id.as_ref().cmp(id))
+            .ok()?;
+        // Record counts are bounded by the compiled graph, well inside u32.
+        #[allow(clippy::cast_possible_truncation)]
+        Some(idx as u32)
     }
 
     /// Borrow the compiled fragment record ID for a dense slot.
@@ -485,7 +477,9 @@ impl Protocol {
     #[doc(hidden)]
     #[must_use]
     pub fn has_fragment(&self, id: &str) -> bool {
-        self.fragment_slots.contains_key(id)
+        self.fragment_ids
+            .binary_search_by(|slot_id| slot_id.as_ref().cmp(id))
+            .is_ok()
     }
 
     pub(crate) fn fragment_ids(&self) -> &[Arc<str>] {
@@ -1525,7 +1519,9 @@ struct RequestProtocolIndex<'a> {
 
 enum BoundaryDeclarationIndex {
     Dense(Box<[Option<BoundaryDeclaration>]>),
-    Sparse(HashMap<u32, BoundaryDeclaration>),
+    // Sorted by `declaration_id` so sparse hand-crafted IDs avoid pulling in
+    // `HashMap<u32, BoundaryDeclaration>` while keeping O(log N) lookup.
+    Sparse(Box<[(u32, BoundaryDeclaration)]>),
 }
 
 impl BoundaryDeclarationIndex {
@@ -1533,7 +1529,12 @@ impl BoundaryDeclarationIndex {
     fn get(&self, declaration_id: u32) -> Option<&BoundaryDeclaration> {
         match self {
             Self::Dense(table) => table.get(declaration_id as usize)?.as_ref(),
-            Self::Sparse(map) => map.get(&declaration_id),
+            Self::Sparse(entries) => {
+                let idx = entries
+                    .binary_search_by_key(&declaration_id, |(id, _)| *id)
+                    .ok()?;
+                Some(&entries[idx].1)
+            }
         }
     }
 }
@@ -1542,8 +1543,8 @@ impl BoundaryDeclarationIndex {
 /// of every boundary declaration into a declaration-ID index.
 ///
 /// Compiler-emitted dense IDs (`0..N`) use a flat slice for zero-hash lookup;
-/// sparse hand-crafted IDs fall back to a map sized by entry count so loading
-/// a sparse declaration never reserves space proportional to the largest ID.
+/// sparse hand-crafted IDs fall back to a sorted slice sized by entry count so
+/// loading a sparse declaration never reserves space proportional to the largest ID.
 fn build_boundary_declarations(
     protocol: &WebUIProtocol,
     uses_link_strategy: bool,
@@ -1568,9 +1569,9 @@ fn build_boundary_declarations(
         Vec::new()
     };
     let mut sparse = if use_dense {
-        HashMap::new()
+        Vec::new()
     } else {
-        HashMap::with_capacity(entry_count)
+        Vec::with_capacity(entry_count)
     };
     for list in protocol.fragments.values() {
         let frags = &list.fragments;
@@ -1597,15 +1598,21 @@ fn build_boundary_declarations(
             };
             if use_dense {
                 dense[boundary.declaration_id as usize] = Some(entry);
+            } else if let Some(slot) = sparse
+                .iter_mut()
+                .find(|(id, _)| *id == boundary.declaration_id)
+            {
+                slot.1 = entry;
             } else {
-                sparse.insert(boundary.declaration_id, entry);
+                sparse.push((boundary.declaration_id, entry));
             }
         }
     }
     if use_dense {
         BoundaryDeclarationIndex::Dense(dense.into_boxed_slice())
     } else {
-        BoundaryDeclarationIndex::Sparse(sparse)
+        crate::small_sort::sort_by_key(&mut sparse, |(id, _)| *id);
+        BoundaryDeclarationIndex::Sparse(sparse.into_boxed_slice())
     }
 }
 
@@ -2206,14 +2213,14 @@ fn intern_hydration_projections(
 
     let mut key_ids = Vec::new();
     let mut runs = Vec::with_capacity(names.len());
-    let mut owner_runs: HashMap<&str, HydrationRun> = HashMap::new();
+    let mut owner_runs: Vec<(&str, HydrationRun)> = Vec::new();
     for name in names {
         let owner = protocol
             .client_fragments
             .get(name)
             .map_or(name.as_str(), |data| data.owner.as_str());
-        if let Some(run) = owner_runs.get(owner) {
-            runs.push(*run);
+        if let Ok(pos) = owner_runs.binary_search_by(|(k, _)| (*k).cmp(owner)) {
+            runs.push(owner_runs[pos].1);
             continue;
         }
         let Some(component) = protocol.components.get(owner) else {
@@ -2246,7 +2253,9 @@ fn intern_hydration_projections(
             (Ok(start), Ok(len)) if len != u32::MAX => HydrationRun { start, len },
             _ => HydrationRun::FULL_STATE,
         };
-        owner_runs.insert(owner, run);
+        if let Err(pos) = owner_runs.binary_search_by(|(k, _)| (*k).cmp(owner)) {
+            owner_runs.insert(pos, (owner, run));
+        }
         runs.push(run);
     }
     (keys, key_ids, runs)
@@ -2264,13 +2273,14 @@ fn collect_direct_component_dependencies(
 ) -> (Vec<u32>, bool) {
     let mut work = vec![ComponentDependencyWork::Fragment(root)];
     let mut visited_fragments = HashSet::new();
-    let mut seen_components = HashSet::new();
+    let mut seen_components: Vec<u32> = Vec::new();
     let mut dependencies = Vec::new();
     let mut has_route = false;
     if let Some(fragment) = protocol.client_fragments.get(root) {
         for dependency in &fragment.dependencies {
             if let Some(&index) = component_index.get(dependency) {
-                if seen_components.insert(index) {
+                if let Err(pos) = seen_components.binary_search(&index) {
+                    seen_components.insert(pos, index);
                     dependencies.push(index);
                 }
             }
@@ -2280,7 +2290,8 @@ fn collect_direct_component_dependencies(
     while let Some(item) = work.pop() {
         match item {
             ComponentDependencyWork::Component(index) => {
-                if seen_components.insert(index) {
+                if let Err(pos) = seen_components.binary_search(&index) {
+                    seen_components.insert(pos, index);
                     dependencies.push(index);
                 }
             }
@@ -2990,11 +3001,18 @@ type VisitedKey<'protocol> = (&'protocol str, Option<u32>);
 
 #[inline]
 fn mark_fragment_visited<'protocol>(
-    visited: &mut HashSet<VisitedKey<'protocol>>,
+    visited: &mut Vec<VisitedKey<'protocol>>,
     queued: &QueuedFragment<'protocol>,
     route_sensitive: bool,
 ) -> bool {
-    visited.insert((queued.id, route_sensitive.then_some(queued.route_base)))
+    let key = (queued.id, route_sensitive.then_some(queued.route_base));
+    match visited.binary_search(&key) {
+        Ok(_) => false,
+        Err(pos) => {
+            visited.insert(pos, key);
+            true
+        }
+    }
 }
 
 /// Shared context for route child walkers, bundling common parameters
@@ -3095,7 +3113,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
     arena: &mut RouteBaseArena,
 ) -> Vec<String> {
     let request_path = walk.request_path;
-    let mut visited_fragments = HashSet::new();
+    let mut visited_fragments = Vec::new();
     let route_sensitive = request_path.is_some();
     // Preserve first-discovery (document/traversal) order so Link-strategy
     // CSS `<link>` tags are emitted in source order, not alphabetically.
@@ -3404,7 +3422,7 @@ pub fn collect_nested_route_params(
     let route_index = protocol.route_index();
     let protocol = protocol.protocol();
     let mut all_params = HashMap::new();
-    let mut visited_fragments = HashSet::new();
+    let mut visited_fragments = Vec::new();
     let mut arena = RouteBaseArena::new();
     let mut stack = vec![QueuedFragment {
         id: entry_id,
@@ -3571,7 +3589,7 @@ fn collect_inventory_and_chain<'protocol>(
     request_path: &str,
     index: &mut RequestProtocolIndex<'_>,
 ) -> (Vec<String>, Vec<RouteChainEntry>) {
-    let mut visited_fragments = HashSet::new();
+    let mut visited_fragments = Vec::new();
     // Deduped ordered collection: `filter_needed_components` now takes a
     // slice of unique names. Order is irrelevant for this consumer
     // (`render_partial` re-sorts in `collect_component_assets`), but the
@@ -4627,7 +4645,7 @@ pub(crate) fn collect_route_chain_plan(
 ) -> RouteChainPlan {
     let mut chain = Vec::new();
     let mut document_style_targets = Vec::new();
-    let mut visited_fragments = HashSet::new();
+    let mut visited_fragments: Vec<(String, String)> = Vec::new();
     let mut stack = vec![RouteChainWork {
         id: entry_id.to_string(),
         route_base: "/".to_string(),
@@ -4635,10 +4653,18 @@ pub(crate) fn collect_route_chain_plan(
     }];
 
     while let Some(queued) = stack.pop() {
-        if queued.id.is_empty()
-            || !visited_fragments.insert((queued.id.clone(), queued.route_base.clone()))
-        {
+        if queued.id.is_empty() {
             continue;
+        }
+        match visited_fragments.binary_search_by(|(id, base)| {
+            id.as_str()
+                .cmp(queued.id.as_str())
+                .then_with(|| base.as_str().cmp(queued.route_base.as_str()))
+        }) {
+            Ok(_) => continue,
+            Err(pos) => {
+                visited_fragments.insert(pos, (queued.id.clone(), queued.route_base.clone()))
+            }
         }
 
         let Some(frag_list) = protocol.fragments.get(&queued.id) else {

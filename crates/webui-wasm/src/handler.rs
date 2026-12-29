@@ -4,9 +4,6 @@
 //! Handler-only WASM exports.
 
 use crate::error::WasmError;
-#[cfg(feature = "handler-streaming")]
-use js_sys::Uint8Array;
-use js_sys::{Array, Function, Object, Reflect};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
@@ -22,18 +19,52 @@ use webui_handler::{
 #[cfg(test)]
 use webui_protocol::WebUIProtocol;
 
+/// Minimal direct JS interop bindings avoiding the `js-sys` dependency tree
+/// (`js-sys`, `futures-util`, `futures-core`, `futures-task`, `pin-project-lite`,
+/// `slab`, `once_cell`) in handler-only WASM builds.
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = Object)]
+    pub type JsObject;
+
+    #[wasm_bindgen(js_name = Function)]
+    pub type JsFunction;
+
+    #[wasm_bindgen(method, catch, js_name = call)]
+    fn call1(this: &JsFunction, this_arg: &JsValue, arg1: &JsValue) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = Reflect, catch, js_name = get)]
+    fn reflect_get(target: &JsValue, key: &JsValue) -> Result<JsValue, JsValue>;
+}
+
+#[cfg(feature = "handler-streaming")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(constructor, js_class = "Object")]
+    fn new_js_object() -> JsObject;
+
+    #[wasm_bindgen(js_name = Uint8Array)]
+    type JsUint8Array;
+
+    #[wasm_bindgen(constructor, js_class = "Uint8Array")]
+    fn new_uint8_array_from_slice(data: &[u8]) -> JsUint8Array;
+
+    #[wasm_bindgen(js_namespace = Reflect, catch, js_name = set)]
+    fn reflect_set(target: &JsValue, key: &JsValue, value: &JsValue) -> Result<bool, JsValue>;
+}
+
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 
 webui_handler::define_string_response_writer!(StringWriter, content);
 
 /// A writer that batches rendered fragments before crossing into JavaScript.
 struct CallbackWriter<'a> {
-    on_chunk: &'a Function,
+    on_chunk: &'a JsFunction,
     buffer: String,
 }
 
 impl<'a> CallbackWriter<'a> {
-    fn new(on_chunk: &'a Function) -> Self {
+    fn new(on_chunk: &'a JsFunction) -> Self {
         Self {
             on_chunk,
             buffer: String::with_capacity(STREAM_CHUNK_SIZE),
@@ -144,7 +175,7 @@ impl Protocol {
 
     /// Render from an existing JSON string.
     #[wasm_bindgen(js_name = render)]
-    pub fn render(&self, state_json: &str, options: Option<Object>) -> Result<String, JsValue> {
+    pub fn render(&self, state_json: &str, options: Option<JsObject>) -> Result<String, JsValue> {
         let options =
             parse_render_options(options).map_err(|error| JsValue::from_str(&error.to_string()))?;
         self.render_json(state_json, &options)
@@ -156,8 +187,8 @@ impl Protocol {
     pub fn render_stream(
         &self,
         state_json: &str,
-        on_chunk: &Function,
-        options: Option<Object>,
+        on_chunk: &JsFunction,
+        options: Option<JsObject>,
     ) -> Result<(), JsValue> {
         let options =
             parse_render_options(options).map_err(|error| JsValue::from_str(&error.to_string()))?;
@@ -185,15 +216,8 @@ impl Protocol {
 
     /// Return CSS token names in build order.
     #[wasm_bindgen(js_name = tokens)]
-    pub fn tokens(&self) -> Result<JsValue, JsValue> {
-        let tokens = self.inner.tokens();
-        let array = Array::new_with_length(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
-        for (idx, token) in tokens.iter().enumerate() {
-            if let Ok(index) = u32::try_from(idx) {
-                array.set(index, JsValue::from_str(token));
-            }
-        }
-        Ok(array.into())
+    pub fn tokens(&self) -> Vec<String> {
+        self.inner.tokens().to_vec()
     }
 
     /// Open a host-driven progressive response for a streaming entry.
@@ -207,7 +231,7 @@ impl Protocol {
         &self,
         entry: String,
         request_path: String,
-        options: Option<Object>,
+        options: Option<JsObject>,
     ) -> Result<StreamingSession, JsValue> {
         let mut session_options = SessionOptions::new(entry, request_path);
         if let Some(options) = options {
@@ -258,7 +282,7 @@ pub struct StreamingSession {
 impl StreamingSession {
     /// Render until the first runtime boundary occurrence or terminal.
     #[wasm_bindgen(js_name = start)]
-    pub fn start(&mut self, state_json: &str) -> Result<Object, JsValue> {
+    pub fn start(&mut self, state_json: &str) -> Result<JsObject, JsValue> {
         let state = session_tape(state_json)?;
         let step = self.inner.start_tape(state).map_err(streaming_error)?;
         stream_step_object(step)
@@ -274,7 +298,7 @@ impl StreamingSession {
         instance_id: u32,
         state_json: &str,
         mode: Option<String>,
-    ) -> Result<Object, JsValue> {
+    ) -> Result<JsObject, JsValue> {
         let mode = parse_boundary_mode(mode.as_deref())?;
         let step = with_thread_local_tape(state_json, |tape| {
             self.inner
@@ -295,7 +319,7 @@ impl StreamingSession {
         &mut self,
         instance_id: u32,
         mode: Option<String>,
-    ) -> Result<Object, JsValue> {
+    ) -> Result<JsObject, JsValue> {
         let mode = parse_boundary_mode(mode.as_deref())?;
         let step = self
             .inner
@@ -307,7 +331,7 @@ impl StreamingSession {
     /// Advance past a committed boundary, defer a pending boundary out of order,
     /// or emit the terminal record once all deferred boundaries have resumed.
     #[wasm_bindgen(js_name = advance)]
-    pub fn advance(&mut self) -> Result<Object, JsValue> {
+    pub fn advance(&mut self) -> Result<JsObject, JsValue> {
         let step = self.inner.advance().map_err(streaming_error)?;
         stream_step_object(step)
     }
@@ -335,9 +359,9 @@ impl StreamingSession {
 }
 
 #[cfg(feature = "handler-streaming")]
-fn stream_step_object(step: HandlerStreamStep) -> Result<Object, JsValue> {
-    let result = Object::new();
-    let bytes = Uint8Array::from(step.bytes.as_slice());
+fn stream_step_object(step: HandlerStreamStep) -> Result<JsObject, JsValue> {
+    let result = JsObject::new_js_object();
+    let bytes = JsUint8Array::new_uint8_array_from_slice(step.bytes.as_slice());
     set_object_property(&result, "bytes", bytes.as_ref())?;
     set_object_property(&result, "done", &JsValue::from_bool(step.done))?;
     if let Some(boundary) = step.boundary {
@@ -348,8 +372,8 @@ fn stream_step_object(step: HandlerStreamStep) -> Result<Object, JsValue> {
 }
 
 #[cfg(feature = "handler-streaming")]
-fn boundary_object(boundary: BoundaryDescriptor) -> Result<Object, JsValue> {
-    let result = Object::new();
+fn boundary_object(boundary: BoundaryDescriptor) -> Result<JsObject, JsValue> {
+    let result = JsObject::new_js_object();
     set_object_property(
         &result,
         "instanceId",
@@ -384,8 +408,8 @@ fn boundary_key_value(key: BoundaryKey) -> Result<JsValue, JsValue> {
 }
 
 #[cfg(feature = "handler-streaming")]
-fn set_object_property(object: &Object, key: &str, value: &JsValue) -> Result<(), JsValue> {
-    let written = Reflect::set(object.as_ref(), &JsValue::from_str(key), value)
+fn set_object_property(object: &JsObject, key: &str, value: &JsValue) -> Result<(), JsValue> {
+    let written = reflect_set(object.as_ref(), &JsValue::from_str(key), value)
         .map_err(|_| JsValue::from_str(&format!("failed to set StreamStep '{key}' property")))?;
     if written {
         Ok(())
@@ -420,8 +444,8 @@ fn streaming_error(error: HandlerError) -> JsValue {
 }
 
 #[cfg(feature = "handler-streaming")]
-fn optional_string_property(options: &Object, key: &str) -> Result<Option<String>, JsValue> {
-    let value = Reflect::get(options, &JsValue::from_str(key))
+fn optional_string_property(options: &JsObject, key: &str) -> Result<Option<String>, JsValue> {
+    let value = reflect_get(options.as_ref(), &JsValue::from_str(key))
         .map_err(|_| JsValue::from_str(&format!("failed to read '{key}' option")))?;
     if value.is_undefined() || value.is_null() {
         return Ok(None);
@@ -491,7 +515,7 @@ fn render_protocol_to_callback_value<S: StateSource + ?Sized>(
     protocol: &HandlerProtocol,
     state: &S,
     options: &WasmRenderOptions,
-    on_chunk: &Function,
+    on_chunk: &JsFunction,
 ) -> Result<(), WasmError> {
     let mut writer = CallbackWriter::new(on_chunk);
     handler.render(
@@ -510,7 +534,7 @@ pub(crate) fn parse_optional_plugin(
     plugin.map(HandlerPluginKind::parse).transpose()
 }
 
-fn parse_render_options(options: Option<Object>) -> Result<WasmRenderOptions, WasmError> {
+fn parse_render_options(options: Option<JsObject>) -> Result<WasmRenderOptions, WasmError> {
     let mut parsed = WasmRenderOptions::default();
     let Some(options) = options else {
         return Ok(parsed);
@@ -526,7 +550,7 @@ fn parse_render_options(options: Option<Object>) -> Result<WasmRenderOptions, Wa
 }
 
 fn optional_string_field(options: &JsValue, field: &str) -> Result<Option<String>, WasmError> {
-    let value = Reflect::get(options, &JsValue::from_str(field)).map_err(|_| {
+    let value = reflect_get(options, &JsValue::from_str(field)).map_err(|_| {
         WasmError::InvalidOptions(format!("failed to read `{field}` from options object"))
     })?;
     if value.is_null() || value.is_undefined() {

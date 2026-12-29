@@ -120,6 +120,50 @@ impl BoundaryKey {
             Self::Number(value) => value.to_string(),
         }
     }
+
+    /// Exact total order consistent with `PartialEq`/`Eq` on `BoundaryKey`.
+    pub(crate) fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::String(a), Self::String(b)) => a.cmp(b),
+            (Self::String(_), Self::Number(_)) => Ordering::Less,
+            (Self::Number(_), Self::String(_)) => Ordering::Greater,
+            (Self::Number(a), Self::Number(b)) => Self::cmp_number(a, b),
+        }
+    }
+
+    #[cfg(feature = "serde-json")]
+    fn cmp_number(a: &Number, b: &Number) -> std::cmp::Ordering {
+        let key = |n: &Number| -> (u8, u64) {
+            if let Some(u) = n.as_u64() {
+                (0, u)
+            } else if let Some(i) = n.as_i64() {
+                (1, i.cast_unsigned() ^ (1u64 << 63))
+            } else {
+                let f = n.as_f64().unwrap_or(0.0);
+                // `serde_json::Number` compares floats with `==`, where `-0.0 == 0.0`.
+                (2, if f == 0.0 { 0 } else { f.to_bits() })
+            }
+        };
+        key(a).cmp(&key(b))
+    }
+
+    #[cfg(not(feature = "serde-json"))]
+    fn cmp_number(
+        a: &webui_state::OwnedNumber,
+        b: &webui_state::OwnedNumber,
+    ) -> std::cmp::Ordering {
+        let key = |n: &webui_state::OwnedNumber| -> (u8, u64) {
+            if let Some(u) = n.as_u64() {
+                (0, u)
+            } else if let Some(i) = n.as_i64() {
+                (1, i.cast_unsigned() ^ (1u64 << 63))
+            } else {
+                (2, n.as_f64().map_or(0, f64::to_bits))
+            }
+        };
+        key(a).cmp(&key(b))
+    }
 }
 
 /// Borrowed or owned JSON state supplied to a streaming step.

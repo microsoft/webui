@@ -33,9 +33,10 @@ impl<'a> TapeOverlayView<'a> {
     #[inline]
     fn find_override(&self, key: &str) -> Option<&'a TapeOverride> {
         if let Some(index) = self.state.override_index.as_ref() {
-            return index
-                .get(key)
-                .and_then(|&pos| self.state.overrides.get(pos));
+            let slot = index
+                .binary_search_by(|&pos| self.state.overrides[pos].key.as_ref().cmp(key))
+                .ok()?;
+            return self.state.overrides.get(index[slot]);
         }
         self.state
             .overrides

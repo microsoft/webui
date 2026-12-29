@@ -38,7 +38,7 @@ handler-lite = [
 handler-streaming = ["handler-lite", "microsoft-webui-handler/streaming-tape"]
 # Partial-navigation exports (`renderPartial`).
 handler-partial = ["handler-lite"]
-parser = ["dep:microsoft-webui-parser", "dep:serde-wasm-bindgen", "dep:serde_json", "microsoft-webui-protocol/serde", "microsoft-webui-protocol/projection-manifest", "microsoft-webui-protocol/content-identity"]
+parser = ["dep:microsoft-webui-parser", "dep:js-sys", "dep:serde-wasm-bindgen", "dep:serde_json", "microsoft-webui-protocol/serde", "microsoft-webui-protocol/projection-manifest", "microsoft-webui-protocol/content-identity"]
 
 [dependencies]
 microsoft-webui-parser = { path = "../webui-parser", version = "3.6.2", default-features = false, optional = true }
@@ -47,7 +47,7 @@ microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", defa
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true }
-js-sys = { workspace = true }
+js-sys = { workspace = true, optional = true }
 serde-wasm-bindgen = { workspace = true, optional = true }
 
 [lints]

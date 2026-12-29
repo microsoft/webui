@@ -643,7 +643,7 @@ pub fn write_dynamic_value_attr<W: ResponseWriter + ?Sized>(
 ) -> Result<()> {
     match value.kind() {
         StateKind::Str(s) => {
-            if memchr::memchr(b'\r', s.as_bytes()).is_none() {
+            if webui_protocol::byte_scan::find_byte(b'\r', s.as_bytes()).is_none() {
                 return writer.write_prefixed_escaped_attribute(" value=\"", s);
             }
             write_value_attr_with_cr(writer, s)

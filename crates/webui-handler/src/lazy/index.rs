@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use webui_protocol::{web_ui_fragment::Fragment, WebUIFragment, WebUIProtocol, WebUiFragmentRoute};
 
@@ -27,11 +26,7 @@ pub(super) enum Step {
 }
 
 impl LazyIndex {
-    pub(crate) fn new(
-        protocol: &WebUIProtocol,
-        ids: &[Arc<str>],
-        slots: &HashMap<Arc<str>, u32>,
-    ) -> Option<Self> {
+    pub(crate) fn new(protocol: &WebUIProtocol, ids: &[Arc<str>]) -> Option<Self> {
         if !protocol.fragments.values().any(|list| {
             list.fragments.iter().any(|fragment| {
                 matches!(fragment.fragment.as_ref(), Some(Fragment::IfCond(condition)) if condition.lazy)
@@ -72,7 +67,9 @@ impl LazyIndex {
             #[allow(clippy::cast_possible_truncation)]
             let parent = slot as u32;
             for target in &targets {
-                if let Some(&child) = slots.get(*target) {
+                if let Ok(child_idx) = ids.binary_search_by(|k| k.as_ref().cmp(*target)) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let child = child_idx as u32;
                     in_degree[child as usize] += 1;
                     edges.push((child, parent));
                 }
