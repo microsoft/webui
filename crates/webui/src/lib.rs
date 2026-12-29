@@ -35,6 +35,7 @@ mod lazy_scripts;
 mod module_preload;
 mod prepared_build;
 mod projection;
+pub mod protocol_shards;
 pub mod runtime_features;
 pub mod server;
 mod source_projection;
@@ -51,6 +52,11 @@ pub use error::WebUIError;
 pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule, GeneratedSidecar};
 pub use prepared_build::{prepare_build, PreparedBuild};
+pub use protocol_shards::{
+    partition_protocol, write_protocol_shards, OfflineRouteRecipe, ProtocolArtifact,
+    ProtocolShardArtifact, ProtocolShardGroup, ProtocolShardOptions, ProtocolShardSharedStrategy,
+    ProtocolShardsOutput, ProtocolShardsReport, RouteShardHint, DEFAULT_PROTOCOL_SHARDS_DIR,
+};
 pub use runtime_features::{
     derive_runtime_features, derive_runtime_features_for_entry, refine_runtime_features_for_source,
     runtime_defines, source_may_create_client_elements, FEATURE_ALL, FEATURE_CLIENT_MOUNT,
@@ -444,6 +450,12 @@ pub struct BuildOptions {
     /// Optional runtime import specifier override for emitted split AOT client
     /// ES modules (defaults to [`DEFAULT_CLIENT_RUNTIME_SPECIFIER`]).
     pub js_client_runtime_specifier: Option<String>,
+    /// Optional opt-in route-split protocol sharding configuration.
+    ///
+    /// When `Some`, emits a versioned `ProtocolShell`, independently loadable
+    /// `ProtocolShard` binaries, and `shards.json` alongside monolithic
+    /// `protocol.bin` from the exact same finalized protocol.
+    pub protocol_shards: Option<ProtocolShardOptions>,
 }
 
 impl BuildOptions {
@@ -481,6 +493,7 @@ impl Default for BuildOptions {
             projection_manifests: Vec::new(),
             keep_client_templates: false,
             js_client_runtime_specifier: None,
+            protocol_shards: None,
         }
     }
 }
@@ -562,6 +575,9 @@ pub struct BuildResult {
     /// structured location/snippet/`help:` data as errors; the entry point
     /// decides how to present (and color) them.
     pub warnings: Vec<Diagnostic>,
+    /// Emitted route-split protocol shell, shard binaries, and `shards.json`
+    /// manifest when [`BuildOptions::protocol_shards`] was enabled.
+    pub protocol_shards: Option<ProtocolShardsOutput>,
     /// Build statistics.
     pub stats: BuildStats,
 }
@@ -658,6 +674,9 @@ pub fn build_to_disk(mut options: BuildOptions, out_dir: &Path) -> Result<BuildS
         write_js_client_files(&modules_dir, client_out)?;
     }
     write_lazy_packs(out_dir, &result.lazy_pack_files)?;
+    if let Some(shards) = result.protocol_shards.as_ref() {
+        write_protocol_shards(out_dir, shards)?;
+    }
 
     Ok(result.stats)
 }
@@ -1639,6 +1658,18 @@ fn validate_output_file_names(
         let file_name = OsString::from(name);
         if !names.insert(file_name.clone()) {
             return Err(output_file_collision_error(&file_name));
+        }
+    }
+    if let Some(shards) = result.protocol_shards.as_ref() {
+        let manifest_href = format!("{}/shards.json", shards.out_dir);
+        for href in std::iter::once(shards.shell.href.as_str())
+            .chain(std::iter::once(manifest_href.as_str()))
+            .chain(shards.shards.iter().map(|s| s.href.as_str()))
+        {
+            let file_name = OsString::from(href);
+            if !names.insert(file_name.clone()) {
+                return Err(output_file_collision_error(&file_name));
+            }
         }
     }
     Ok(())

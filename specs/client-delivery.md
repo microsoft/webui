@@ -44,11 +44,16 @@ guides; `DESIGN.md` owns the high-level browser boundaries.
   available before the first response.
 - Progressive HTML coordination is a separate opt-in graph. It shares style
   and state data contracts, not route-state framing or navigation cancellation.
-- The delivery package has two tasks: routing and shared resources. The
-  `router/preload.js` subpath exports the same intent policy as `router.js`
-  without a static dependency on the navigation engine. Their pure named
-  exports do not install features; private
-  implementation-file layout is not the public API.
+- The delivery package has two main-thread tasks — routing and shared resources —
+  plus a standalone zero-import Service Worker subpath (`@microsoft/webui-delivery/sw-shards.js`)
+  that contributes zero bytes to browser bundles. The `router/preload.js` subpath
+  exports the same intent policy as `router.js` without a static dependency on the
+  navigation engine; speculative partial requests set `X-WebUI-Prefetch: 1` so
+  Service Workers and servers can warm route shards alongside navigation-ready
+  partials, and `RoutePreload.warm(path)` emits an optional `webui:warm-route`
+  Service Worker hint for explicit programmatic prewarming. Their pure named
+  exports do not install features; private implementation-file layout is not the
+  public API.
 
 The framework's side-effect allowlist retains every explicit installer,
 including streaming failure and resume-hook modules, and excludes pure API modules.

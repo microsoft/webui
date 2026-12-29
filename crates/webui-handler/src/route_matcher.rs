@@ -87,6 +87,30 @@ impl CompiledRouteIndex {
         }
     }
 
+    #[cfg(feature = "shards")]
+    #[must_use]
+    pub(crate) fn from_route_records(records: &[webui_protocol::ShardRouteRecord]) -> Self {
+        let mut raw_paths: Vec<&str> = Vec::new();
+        let mut pending = Vec::new();
+        for rec in records {
+            if let Some(route) = rec.route.as_ref() {
+                pending.push(route);
+            }
+        }
+        while let Some(route) = pending.pop() {
+            raw_paths.push(route.path.as_str());
+            pending.extend(route.children.iter());
+        }
+        crate::small_sort::sort(&mut raw_paths);
+        raw_paths.dedup();
+        let patterns = raw_paths
+            .into_iter()
+            .map(|path| (Box::from(path), parse_template(path).into_boxed_slice()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { patterns }
+    }
+
     pub(crate) fn has_routes(&self) -> bool {
         !self.patterns.is_empty()
     }

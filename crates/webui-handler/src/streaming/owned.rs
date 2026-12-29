@@ -140,6 +140,8 @@ pub struct StreamStep {
 pub struct StreamingSession {
     handler: Arc<WebUIHandler>,
     protocol: Arc<Protocol>,
+    #[cfg(feature = "shards")]
+    resident: Option<Arc<crate::shards::store::ResidentSnapshot>>,
     options: SessionOptions,
     core: SessionCore,
     sink: BufferSink,
@@ -157,6 +159,39 @@ impl StreamingSession {
         protocol: Arc<Protocol>,
         options: SessionOptions,
     ) -> Result<Self> {
+        #[cfg(feature = "shards")]
+        let resident = protocol
+            .snapshot_for_route(
+                &options.entry_id,
+                &options.request_path,
+                crate::shards::ShardPlanMode::Streaming,
+            )?
+            .map(Arc::new);
+        Self::new_inner(
+            handler,
+            protocol,
+            options,
+            #[cfg(feature = "shards")]
+            resident,
+        )
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn new_with_resident(
+        handler: Arc<WebUIHandler>,
+        protocol: Arc<Protocol>,
+        options: SessionOptions,
+        resident: Option<Arc<crate::shards::store::ResidentSnapshot>>,
+    ) -> Result<Self> {
+        Self::new_inner(handler, protocol, options, resident)
+    }
+
+    fn new_inner(
+        handler: Arc<WebUIHandler>,
+        protocol: Arc<Protocol>,
+        options: SessionOptions,
+        #[cfg(feature = "shards")] resident: Option<Arc<crate::shards::store::ResidentSnapshot>>,
+    ) -> Result<Self> {
         let _ = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory.as_deref(),
@@ -165,6 +200,15 @@ impl StreamingSession {
             &protocol.protocol().build_id,
             options.style_inventory.as_deref(),
         )?;
+        #[cfg(feature = "shards")]
+        let mut core = SessionCore::new_with_resident(
+            &handler,
+            &protocol,
+            &options.entry_id,
+            &options.request_path,
+            resident.as_deref(),
+        )?;
+        #[cfg(not(feature = "shards"))]
         let mut core = SessionCore::new(
             &handler,
             &protocol,
@@ -175,6 +219,8 @@ impl StreamingSession {
         Ok(Self {
             handler,
             protocol,
+            #[cfg(feature = "shards")]
+            resident,
             options,
             core,
             sink: BufferSink::default(),
@@ -451,6 +497,8 @@ impl StreamingSession {
             SessionCall {
                 handler: &self.handler,
                 protocol: &self.protocol,
+                #[cfg(feature = "shards")]
+                resident: self.resident.as_deref(),
                 options: &options,
                 writer: &mut sink,
             },

@@ -266,14 +266,222 @@ pub unsafe extern "C" fn webui_protocol_create(
 ///
 /// # Safety
 ///
-/// `protocol_ptr` must be a pointer returned by [`webui_protocol_create`], or
-/// `NULL` for a no-op.
+/// `protocol_ptr` must be a pointer returned by [`webui_protocol_create`] or
+/// [`webui_protocol_create_from_shell`], or `NULL` for a no-op.
 #[no_mangle]
 pub unsafe extern "C" fn webui_protocol_destroy(protocol_ptr: *mut webui_protocol_t) {
     if !protocol_ptr.is_null() {
         // SAFETY: The caller guarantees this pointer came from
-        // `webui_protocol_create` and has not already been destroyed.
+        // `webui_protocol_create` or `webui_protocol_create_from_shell` and has
+        // not already been destroyed.
         let _ = unsafe { Box::from_raw(protocol_ptr as *mut ProtocolContext) };
+    }
+}
+
+/// Create a sharded WebUI protocol handle from a `shell.<64-hex>.bin` envelope.
+///
+/// Destroy the returned handle with [`webui_protocol_destroy`]. Returns `NULL`
+/// on error; call [`webui_last_error`] for details.
+///
+/// # Safety
+///
+/// `shell_data` must point to `shell_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn webui_protocol_create_from_shell(
+    shell_data: *const u8,
+    shell_len: usize,
+) -> *mut webui_protocol_t {
+    clear_last_error();
+    if shell_data.is_null() {
+        set_last_error("shell_data is null");
+        return std::ptr::null_mut();
+    }
+
+    match std::panic::catch_unwind(|| {
+        // SAFETY: The caller guarantees that `shell_data..shell_data+shell_len` is readable.
+        let bytes = unsafe { std::slice::from_raw_parts(shell_data, shell_len) };
+        match Protocol::from_shell_protobuf(bytes) {
+            Ok(protocol) => {
+                Box::into_raw(Box::new(ProtocolContext::new(protocol))) as *mut webui_protocol_t
+            }
+            Err(error) => {
+                set_last_error(format!("failed to parse protocol shell: {error}"));
+                std::ptr::null_mut()
+            }
+        }
+    }) {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            set_last_error("panic in webui_protocol_create_from_shell");
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Verify SHA-256 + directory integrity and load one shard binary into a
+/// sharded protocol handle (idempotent).
+///
+/// Returns `0` on success, or `-1` on error (inspect [`webui_last_error`]).
+///
+/// # Safety
+///
+/// * `protocol_ptr` must be a valid pointer returned by [`webui_protocol_create_from_shell`].
+/// * `shard_data` must point to `shard_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn webui_protocol_load_shard(
+    protocol_ptr: *const webui_protocol_t,
+    shard_id: u32,
+    shard_data: *const u8,
+    shard_len: usize,
+) -> i32 {
+    clear_last_error();
+    if protocol_ptr.is_null() {
+        set_last_error("protocol_ptr is null");
+        return -1;
+    }
+    if shard_data.is_null() {
+        set_last_error("shard_data is null");
+        return -1;
+    }
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `protocol_ptr` is valid and `shard_data` is readable.
+        let ctx = unsafe { &*(protocol_ptr as *const ProtocolContext) };
+        let bytes = unsafe { std::slice::from_raw_parts(shard_data, shard_len) };
+        match ctx.protocol.load_shard(shard_id, bytes) {
+            Ok(()) => 0,
+            Err(error) => {
+                set_last_error(error.to_string());
+                -1
+            }
+        }
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            set_last_error("panic in webui_protocol_load_shard");
+            -1
+        }
+    }
+}
+
+/// Evict a resident non-shell shard from a sharded protocol handle.
+///
+/// Returns `1` if the shard was evicted, `0` if not loaded (or shell 0), or
+/// `-1` if `protocol_ptr` is null.
+///
+/// # Safety
+///
+/// `protocol_ptr` must be a valid pointer returned by [`webui_protocol_create_from_shell`].
+#[no_mangle]
+pub unsafe extern "C" fn webui_protocol_evict_shard(
+    protocol_ptr: *const webui_protocol_t,
+    shard_id: u32,
+) -> i32 {
+    clear_last_error();
+    if protocol_ptr.is_null() {
+        set_last_error("protocol_ptr is null");
+        return -1;
+    }
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees `protocol_ptr` is valid.
+        let ctx = unsafe { &*(protocol_ptr as *const ProtocolContext) };
+        i32::from(ctx.protocol.evict_shard(shard_id))
+    })) {
+        Ok(code) => code,
+        Err(_) => {
+            set_last_error("panic in webui_protocol_evict_shard");
+            -1
+        }
+    }
+}
+
+/// Return a JSON array of missing shard descriptors for `(entry_id, request_path)`
+/// (`streaming != 0` uses conservative streaming preflight; `0` uses buffered mode).
+///
+/// Free the returned C string with [`webui_free`]. Returns `NULL` on error.
+///
+/// # Safety
+///
+/// * `protocol_ptr` must be a valid pointer returned by [`webui_protocol_create_from_shell`].
+/// * `entry_id` and `request_path` must be valid null-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn webui_protocol_missing_shards_for_route(
+    protocol_ptr: *const webui_protocol_t,
+    entry_id: *const c_char,
+    request_path: *const c_char,
+    streaming: i32,
+) -> *mut c_char {
+    clear_last_error();
+    if protocol_ptr.is_null() || entry_id.is_null() || request_path.is_null() {
+        set_last_error("protocol_ptr, entry_id, and request_path must be non-null");
+        return std::ptr::null_mut();
+    }
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Caller guarantees non-null valid pointers and null-terminated UTF-8 strings.
+        let ctx = unsafe { &*(protocol_ptr as *const ProtocolContext) };
+        let Ok(entry) = unsafe { CStr::from_ptr(entry_id) }.to_str() else {
+            set_last_error("entry_id is not valid UTF-8");
+            return std::ptr::null_mut();
+        };
+        let Ok(path) = unsafe { CStr::from_ptr(request_path) }.to_str() else {
+            set_last_error("request_path is not valid UTF-8");
+            return std::ptr::null_mut();
+        };
+        let mode = if streaming != 0 {
+            webui_handler::ShardPlanMode::Streaming
+        } else {
+            webui_handler::ShardPlanMode::Buffered
+        };
+        let missing = match ctx.protocol.missing_shards_for_route(entry, path, mode) {
+            Ok(list) => list,
+            Err(error) => {
+                set_last_error(error.to_string());
+                return std::ptr::null_mut();
+            }
+        };
+        let mut json = Vec::with_capacity(missing.len() * 128 + 2);
+        json.push(b'[');
+        for (idx, s) in missing.iter().enumerate() {
+            if idx > 0 {
+                json.push(b',');
+            }
+            json.extend_from_slice(br#"{"id":"#);
+            webui_handler::write_json_u64(&mut json, u64::from(s.id));
+            json.extend_from_slice(br#","name":"#);
+            webui_handler::write_json_str(&mut json, s.name);
+            json.extend_from_slice(br#","href":"#);
+            webui_handler::write_json_str(&mut json, s.href);
+            json.extend_from_slice(br#","contentHash":"#);
+            webui_handler::write_json_str(&mut json, s.content_hash);
+            json.extend_from_slice(br#","byteLength":"#);
+            webui_handler::write_json_u64(&mut json, u64::from(s.byte_length));
+            json.extend_from_slice(br#","dependsOn":["#);
+            for (dep_idx, &dep) in s.depends_on.iter().enumerate() {
+                if dep_idx > 0 {
+                    json.push(b',');
+                }
+                webui_handler::write_json_u64(&mut json, u64::from(dep));
+            }
+            json.extend_from_slice(br#"],"recordCount":"#);
+            webui_handler::write_json_u64(&mut json, u64::from(s.record_count));
+            json.push(b'}');
+        }
+        json.push(b']');
+        match CString::new(json) {
+            Ok(cstr) => cstr.into_raw(),
+            Err(_) => {
+                set_last_error("missing shards JSON contained interior NUL byte");
+                std::ptr::null_mut()
+            }
+        }
+    })) {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            set_last_error("panic in webui_protocol_missing_shards_for_route");
+            std::ptr::null_mut()
+        }
     }
 }
 

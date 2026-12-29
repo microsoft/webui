@@ -290,6 +290,8 @@ pub struct StreamStatus {
 pub struct StreamingResponse<'a, W: FlushWriter + ?Sized> {
     handler: &'a WebUIHandler,
     protocol: &'a Protocol,
+    #[cfg(feature = "shards")]
+    resident: Option<crate::shards::store::ResidentSnapshot>,
     options: RenderOptions<'a>,
     sink: StreamingSink<'a, W>,
     pub(crate) core: SessionCore,
@@ -333,15 +335,36 @@ impl WebUIHandler {
             &protocol.protocol().build_id,
             options.style_inventory,
         )?;
+        #[cfg(feature = "shards")]
+        let resident = protocol.snapshot_for_route(
+            options.entry_id,
+            options.request_path,
+            crate::shards::ShardPlanMode::Streaming,
+        )?;
         let mut core = if one_shot {
             SessionCore::new_one_shot(self, protocol, options.entry_id)?
         } else {
-            SessionCore::new(self, protocol, options.entry_id, options.request_path)?
+            #[cfg(feature = "shards")]
+            {
+                SessionCore::new_with_resident(
+                    self,
+                    protocol,
+                    options.entry_id,
+                    options.request_path,
+                    resident.as_ref(),
+                )?
+            }
+            #[cfg(not(feature = "shards"))]
+            {
+                SessionCore::new(self, protocol, options.entry_id, options.request_path)?
+            }
         };
         core.set_client_style_inventory(client_style_inventory_bits);
         Ok(StreamingResponse {
             handler: self,
             protocol,
+            #[cfg(feature = "shards")]
+            resident,
             options: RenderOptions {
                 entry_id: options.entry_id,
                 request_path: options.request_path,
@@ -495,6 +518,8 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
         let Self {
             handler,
             protocol,
+            #[cfg(feature = "shards")]
+            resident,
             options,
             sink,
             core,
@@ -504,6 +529,8 @@ impl<W: FlushWriter + ?Sized> StreamingResponse<'_, W> {
             SessionCall {
                 handler,
                 protocol,
+                #[cfg(feature = "shards")]
+                resident: resident.as_ref(),
                 options,
                 writer: sink,
             },
@@ -586,6 +613,8 @@ struct DeferredScratch {
 pub(crate) struct SessionCall<'call, 'data> {
     pub(crate) handler: &'call WebUIHandler,
     pub(crate) protocol: &'data Protocol,
+    #[cfg(feature = "shards")]
+    pub(crate) resident: Option<&'data crate::shards::store::ResidentSnapshot>,
     pub(crate) options: &'call RenderOptions<'data>,
     pub(crate) writer: &'call mut dyn ResponseWriter,
 }
@@ -595,13 +624,50 @@ impl SessionCore {
         self.streaming.client_style_inventory_bits = style_inv;
     }
 
+    #[cfg(not(feature = "shards"))]
     pub(crate) fn new(
         handler: &WebUIHandler,
         protocol: &Protocol,
         entry_id: &str,
         request_path: &str,
     ) -> Result<Self> {
-        if !protocol.protocol().fragments.contains_key(entry_id) {
+        #[cfg(feature = "shards")]
+        {
+            let resident = protocol.snapshot_for_route(
+                entry_id,
+                request_path,
+                crate::shards::ShardPlanMode::Streaming,
+            )?;
+            Self::new_with_resident(handler, protocol, entry_id, request_path, resident.as_ref())
+        }
+        #[cfg(not(feature = "shards"))]
+        {
+            if !protocol.has_fragment(entry_id) {
+                return Err(HandlerError::MissingFragment(entry_id.to_string()));
+            }
+            let render =
+                PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
+            let reads_route_state = render
+                .plugin
+                .as_ref()
+                .is_some_and(|p| p.reads_route_component_state());
+            let mut state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
+            if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
+                state_plan = ContinuationStatePlan::full_state_for_route_plugin();
+            }
+            Self::from_parts(protocol, entry_id, render, Some(state_plan))
+        }
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn new_with_resident(
+        handler: &WebUIHandler,
+        protocol: &Protocol,
+        entry_id: &str,
+        request_path: &str,
+        resident: Option<&crate::shards::store::ResidentSnapshot>,
+    ) -> Result<Self> {
+        if !protocol.has_fragment(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
         let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
@@ -609,7 +675,18 @@ impl SessionCore {
             .plugin
             .as_ref()
             .is_some_and(|p| p.reads_route_component_state());
-        let mut state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
+        let mut state_plan = if let Some(snap) = resident {
+            crate::streaming::state_plan::PreparedContinuationStatePlan::new_for_request_with_resident(
+                protocol,
+                entry_id,
+                request_path,
+                snap,
+            )
+            .resolve()
+            .map(Arc::clone)?
+        } else {
+            protocol.continuation_state_plan(entry_id, request_path)?
+        };
         if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
             state_plan = ContinuationStatePlan::full_state_for_route_plugin();
         }
@@ -621,7 +698,7 @@ impl SessionCore {
         protocol: &Protocol,
         entry_id: &str,
     ) -> Result<Self> {
-        if !protocol.protocol().fragments.contains_key(entry_id) {
+        if !protocol.has_fragment(entry_id) {
             return Err(HandlerError::MissingFragment(entry_id.to_string()));
         }
         let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
@@ -972,6 +1049,8 @@ impl SessionCore {
         let SessionCall {
             handler,
             protocol,
+            #[cfg(feature = "shards")]
+            resident,
             options,
             writer: real_writer,
         } = call;
@@ -1014,6 +1093,8 @@ impl SessionCore {
             let direct_call = SessionCall {
                 handler,
                 protocol,
+                #[cfg(feature = "shards")]
+                resident,
                 options,
                 writer: real_writer,
             };
@@ -1051,6 +1132,8 @@ impl SessionCore {
             let dispatch_call = SessionCall {
                 handler,
                 protocol,
+                #[cfg(feature = "shards")]
+                resident,
                 options,
                 writer: &mut dispatch,
             };
@@ -1160,6 +1243,8 @@ impl SessionCore {
     ) -> Result<T> {
         let SessionCall {
             protocol,
+            #[cfg(feature = "shards")]
+            resident,
             options,
             writer,
             ..
@@ -1173,6 +1258,11 @@ impl SessionCore {
         let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
         let mut context = WebUIProcessContext {
             protocol: protocol.protocol(),
+            #[cfg(feature = "shards")]
+            render_fragments: protocol
+                .render_fragments()
+                .resolve_with_resident(protocol, resident),
+            #[cfg(not(feature = "shards"))]
             render_fragments: protocol.render_fragments().resolve(protocol),
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),

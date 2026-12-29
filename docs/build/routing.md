@@ -354,6 +354,51 @@ fetch. Start framework-specific hydration from `onIntent`. WebUI Framework calls
 `wakeInteractionHydration()` from that callback; FAST uses its own hydration
 readiness signal. The router imports neither runtime.
 
+### Service Worker protocol shards
+
+When a Service Worker renders routes with WASM using opt-in `--protocol-shards`
+builds, `routePreload()` automatically tags speculative partial requests with
+`X-WebUI-Prefetch: 1` on hover/focus, and calling `preload.warm(path)` posts
+`{ type: 'webui:warm-route', path, buildId }` to `navigator.serviceWorker.controller`
+so destination route shards warm before the user clicks.
+
+Import the standalone worker helper `@microsoft/webui-delivery/sw-shards.js`
+inside the Service Worker (never imported by main-thread bundles):
+
+```ts
+import {
+  createShardedProtocol,
+  isPrefetchRequest,
+} from '@microsoft/webui-delivery/sw-shards.js';
+import { Protocol } from './webui_wasm_handler.js';
+import manifest from './protocol-shards/shards.json' with { type: 'json' };
+
+const shards = createShardedProtocol({
+  Protocol,
+  manifest,
+  maxShards: 3,
+  warmMode: 'protocol', // or 'cache-only' for offline-fallback workers
+});
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(shards.precacheToDisk({ mode: 'offline-routes' }));
+});
+
+self.addEventListener('message', (event) => {
+  shards.handleWarmMessage(event);
+});
+```
+
+`createShardedProtocol` exposes `ensureShell()`, `ensureRoute(path, mode?)`,
+`withPreparedRoute(path, mode, fn)`, `renderBuffered(path, stateJson, options?)`,
+`renderPartial(path, stateJson, styleInventory?)`, `precacheToDisk(options?)`,
+`handleWarmMessage(event)`, `purgeStaleCaches()`, `release()`, and `stats()`,
+alongside `isPrefetchRequest(request)` and `isMissingShardError(error)`. For
+hybrid apps where the server handles online SSR and the Service Worker handles
+offline fallback, use `precacheToDisk({ mode: 'offline-routes' })` and
+`warmMode: 'cache-only'` so WASM stays unloaded while online, then call
+`release()` after reconnecting.
+
 ### Route Loaders
 
 Define a static `loader()` method on a component class to fetch data from a custom source instead of using server-provided state:

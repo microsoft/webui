@@ -1,0 +1,664 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
+import { test } from 'node:test';
+import {
+  createShardedProtocol,
+  isMissingShardError,
+  isPrefetchRequest,
+  type PreparedShardRouteHandle,
+  type ProtocolShardManifest,
+  type ShardedWasmProtocol,
+} from './sw-shards.js';
+
+function sha256(bytes: Uint8Array): string {
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+}
+
+function makeMemoryCaches(): CacheStorage {
+  const buckets = new Map<string, Map<string, ArrayBuffer>>();
+  return {
+    async open(name: string) {
+      let map = buckets.get(name);
+      if (!map) {
+        map = new Map();
+        buckets.set(name, map);
+      }
+      const cache: Cache = {
+        async match(req: RequestInfo | URL) {
+          const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+          const buf = map!.get(key);
+          return buf ? new Response(buf.slice(0)) : undefined;
+        },
+        async put(req: RequestInfo | URL, resp: Response) {
+          const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+          map!.set(key, await resp.arrayBuffer());
+        },
+        async delete(req: RequestInfo | URL) {
+          const key = typeof req === 'string' ? req : req instanceof URL ? req.href : req.url;
+          return map!.delete(key);
+        },
+        async keys() {
+          return [...map!.keys()].map((k) => new Request(`https://example.test${k}`));
+        },
+      } as unknown as Cache;
+      return cache;
+    },
+    async keys() {
+      return [...buckets.keys()];
+    },
+    async delete(name: string) {
+      return buckets.delete(name);
+    },
+    async has(name: string) {
+      return buckets.has(name);
+    },
+    async match() {
+      return undefined;
+    },
+  };
+}
+
+function buildTestFixture() {
+  const shellBytes = new Uint8Array([0, 87, 85, 83, 72, 76, 48, 49, 1, 2, 3]);
+  const mailBytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 10, 20]);
+  const overlayBytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 30, 40, 50]);
+  const manifest: ProtocolShardManifest = {
+    schema: 'webui.protocol-shards/v1',
+    buildId: 'sha256:build111',
+    entry: 'index.html',
+    shell: {
+      href: 'protocol-shards/shell.aaa.bin',
+      contentHash: sha256(shellBytes),
+      byteLength: shellBytes.byteLength,
+    },
+    shards: [
+      {
+        id: 1,
+        name: 'mail',
+        href: 'protocol-shards/shard.mail.bbb.bin',
+        contentHash: sha256(mailBytes),
+        byteLength: mailBytes.byteLength,
+        dependsOn: [],
+        recordCount: 2,
+      },
+      {
+        id: 2,
+        name: 'overlays',
+        href: 'protocol-shards/shard.overlays.ccc.bin',
+        contentHash: sha256(overlayBytes),
+        byteLength: overlayBytes.byteLength,
+        dependsOn: [],
+        recordCount: 1,
+      },
+    ],
+    offlineRoutes: [{ path: '/mail', shardIds: [1] }],
+  };
+
+  const payloads = new Map<string, Uint8Array>([
+    [`/${manifest.shell.href}`, shellBytes],
+    [`/${manifest.shards[0].href}`, mailBytes],
+    [`/${manifest.shards[1].href}`, overlayBytes],
+  ]);
+
+  let fetchCalls = 0;
+  let maxInFlightDecodes = 0;
+  let activeDecodes = 0;
+  let protocolConstructs = 0;
+  let protocolFrees = 0;
+
+  const fetchImpl = (async (input: RequestInfo | URL) => {
+    fetchCalls += 1;
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const bytes = payloads.get(url);
+    if (!bytes) return new Response(null, { status: 404 });
+    return new Response(bytes.slice(0));
+  }) as typeof fetch;
+
+  class MockProtocol implements ShardedWasmProtocol {
+    readonly loaded = new Set<number>();
+    freed = false;
+    maxCap: number | undefined;
+
+    static fromShell(_bytes: Uint8Array): MockProtocol {
+      protocolConstructs += 1;
+      return new MockProtocol();
+    }
+
+    buildId(): string {
+      return manifest.buildId;
+    }
+
+    loadShard(id: number): void {
+      activeDecodes += 1;
+      maxInFlightDecodes = Math.max(maxInFlightDecodes, activeDecodes);
+      this.loaded.add(id);
+      activeDecodes -= 1;
+    }
+
+    evictShard(id: number): boolean {
+      return this.loaded.delete(id);
+    }
+
+    loadedShards(): Uint32Array {
+      return new Uint32Array([...this.loaded]);
+    }
+
+    setMaxLoadedShards(cap?: number): void {
+      this.maxCap = cap;
+    }
+
+    prepareShardRoute(_entry: string, path: string): PreparedShardRouteHandle {
+      const req = path.startsWith('/mail') ? [1] : [];
+      let missing = req.filter((id) => !this.loaded.has(id));
+      const self = this;
+      return {
+        requiredShardIds: () => new Uint32Array(req),
+        missingShardIds: () => new Uint32Array(missing),
+        isReady: () => missing.length === 0,
+        refresh: () => {
+          missing = req.filter((id) => !self.loaded.has(id));
+          return missing.length === 0;
+        },
+        render: (stateJson: string, options?: { nonce?: string }) => {
+          if (stateJson.includes('"overlay":true') && !self.loaded.has(2)) {
+            const err = Object.assign(new Error('missing overlays'), {
+              code: 'WEBUI_MISSING_SHARD' as const,
+              shardId: 2,
+              shardName: 'overlays',
+            });
+            throw err;
+          }
+          const nonceTag = options?.nonce ? `:nonce=${options.nonce}` : '';
+          return `<html>${path}:${stateJson}${nonceTag}</html>`;
+        },
+        renderPartial: (stateJson: string, inv: string) => {
+          if (stateJson.includes('"overlay":true') && !self.loaded.has(2)) {
+            const err = Object.assign(new Error('missing overlays'), {
+              code: 'WEBUI_MISSING_SHARD' as const,
+              shardId: 2,
+              shardName: 'overlays',
+            });
+            throw err;
+          }
+          return JSON.stringify({ path, inv, loaded: [...self.loaded] });
+        },
+        free() {},
+      };
+    }
+
+    free(): void {
+      this.freed = true;
+      protocolFrees += 1;
+    }
+  }
+
+  return {
+    manifest,
+    fetchImpl,
+    MockProtocol,
+    counters: () => ({
+      fetchCalls,
+      maxInFlightDecodes,
+      protocolConstructs,
+      protocolFrees,
+    }),
+  };
+}
+
+test('precacheToDisk caches shell and offlineRoutes with 0 WASM instantiation', async () => {
+  const { manifest, fetchImpl, MockProtocol, counters } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl,
+  });
+
+  const cached = await manager.precacheToDisk({ mode: 'offline-routes' });
+  assert.equal(cached, 2); // shell + mail (NOT overlays!)
+  assert.equal(counters().protocolConstructs, 0);
+
+  const st = await manager.stats();
+  assert.equal(st.wasmLoaded, false);
+  assert.equal(st.cachedShardCount, 2);
+});
+
+test('renderPartial deduplicates concurrent loads and auto-retries typed WEBUI_MISSING_SHARD once', async () => {
+  const { manifest, fetchImpl, MockProtocol, counters } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl,
+    maxShards: 2,
+  });
+
+  // Concurrent warm + render for /mail deduplicates shard 1 fetch!
+  const [r1, r2] = await Promise.all([
+    manager.renderPartial('/mail', '{"overlay":false}', 'inv-page1'),
+    manager.renderPartial('/mail', '{"overlay":false}', 'inv-page1'),
+  ]);
+  assert.equal(r1, r2);
+  assert.equal(counters().fetchCalls, 2); // 1 shell + 1 mail shard (deduplicated!)
+  assert.equal(counters().maxInFlightDecodes, 1);
+
+  // Dynamically active cross-shard lazy overlay triggers 1 bounded retry for shard 2!
+  const withOverlay = await manager.renderPartial('/mail', '{"overlay":true}', 'inv-page1');
+  const parsed = JSON.parse(withOverlay) as { loaded: number[] };
+  assert.deepEqual(parsed.loaded.sort(), [1, 2]);
+});
+
+test('withPreparedRoute is strictly single-execution and release() waits for active leases', async () => {
+  const { manifest, fetchImpl, MockProtocol, counters } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl,
+  });
+
+  let sideEffects = 0;
+  let releaseCalledBeforeLeaseDone = false;
+  let signalLeaseAcquired!: () => void;
+  const leaseAcquired = new Promise<void>((r) => {
+    signalLeaseAcquired = r;
+  });
+  let finishLease!: () => void;
+  const leaseGate = new Promise<void>((r) => {
+    finishLease = r;
+  });
+
+  const activeWork = manager.withPreparedRoute('/mail', 'buffered', async () => {
+    sideEffects += 1;
+    signalLeaseAcquired();
+    await leaseGate;
+    assert.equal(counters().protocolFrees, 0, 'must not free while lease is active');
+    return 'done';
+  });
+
+  // Deterministically wait until the route lease is active before starting release().
+  await leaseAcquired;
+  const releasePromise = manager.release().then(() => {
+    releaseCalledBeforeLeaseDone = counters().protocolFrees === 1;
+  });
+  finishLease();
+
+  assert.equal(await activeWork, 'done');
+  await releasePromise;
+  assert.equal(sideEffects, 1);
+  assert.equal(releaseCalledBeforeLeaseDone, true);
+  assert.equal(counters().protocolFrees, 1);
+});
+
+test('handleWarmMessage ignores mismatched buildId, isPrefetchRequest detects headers, and purgeStaleCaches cleans old buckets', async () => {
+  const { manifest, fetchImpl, MockProtocol, counters } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+  await cachesImpl.open('webui-shards-old000');
+
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl,
+    warmMode: 'cache-only',
+  });
+
+  const staleHandled = manager.handleWarmMessage({
+    data: { type: 'webui:warm-route', path: '/mail', buildId: 'sha256:stale' },
+  });
+  assert.equal(staleHandled, true);
+  assert.equal(counters().fetchCalls, 0);
+
+  let waitPromise: Promise<unknown> | undefined;
+  const validHandled = manager.handleWarmMessage({
+    data: { type: 'webui:warm-route', path: '/mail', buildId: manifest.buildId },
+    waitUntil(p) {
+      waitPromise = p;
+    },
+  });
+  assert.equal(validHandled, true);
+  await waitPromise;
+  assert.equal(counters().protocolConstructs, 0); // cache-only mode does not wake WASM!
+
+  const deleted = await manager.purgeStaleCaches();
+  assert.equal(deleted, 1);
+
+  assert.equal(
+    isPrefetchRequest(new Request('https://example.test/mail', { headers: { 'X-WebUI-Prefetch': '1' } })),
+    true,
+  );
+  assert.equal(
+    isPrefetchRequest(new Request('https://example.test/mail', { headers: { 'Sec-Purpose': 'prefetch' } })),
+    true,
+  );
+  assert.equal(isPrefetchRequest(new Request('https://example.test/mail')), false);
+  assert.equal(
+    isMissingShardError(Object.assign(new Error('x'), { code: 'WEBUI_MISSING_SHARD', shardId: 1 })),
+    true,
+  );
+  assert.equal(isMissingShardError(new Error('other')), false);
+});
+
+test('routeHints fetches shell and initial route shard in parallel (1 RTT) and renderBuffered forwards nonce', async () => {
+  const { manifest, fetchImpl, MockProtocol } = buildTestFixture();
+  const hintedManifest: ProtocolShardManifest = {
+    ...manifest,
+    routeHints: [{ prefix: '/mail', shardIds: [1] }],
+  };
+  const cachesImpl = makeMemoryCaches();
+  const requestedUrls: string[] = [];
+  let signalBothStarted!: () => void;
+  const bothStarted = new Promise<void>((r) => {
+    signalBothStarted = r;
+  });
+  let releaseShell!: () => void;
+  const shellGate = new Promise<void>((r) => {
+    releaseShell = r;
+  });
+
+  const parallelFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    requestedUrls.push(url);
+    if (requestedUrls.length === 2) {
+      signalBothStarted();
+    }
+    if (url.includes('shell')) {
+      await shellGate;
+    }
+    return fetchImpl(input, init);
+  };
+
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest: hintedManifest,
+    fetchImpl: parallelFetch,
+    cachesImpl,
+  });
+
+  const renderPromise = manager.renderBuffered('/mail', '{"overlay":false}', {
+    nonce: 'csp-abc',
+  });
+
+  // Deterministically wait until shard 1 has started while shell is still blocked!
+  await bothStarted;
+  assert.equal(requestedUrls.length, 2, 'shell and hinted shard must start in parallel (1 RTT)');
+  assert.ok(requestedUrls[0].includes('shell'), 'shell.bin must be requested first');
+  assert.ok(requestedUrls.some((u) => u.includes('shard.mail')));
+
+  releaseShell();
+  const html = await renderPromise;
+  assert.equal(html, '<html>/mail:{"overlay":false}:nonce=csp-abc</html>');
+  assert.equal(requestedUrls.length, 2, 'hinted shard must not be fetched twice');
+});
+
+test('maxShards: 2 does not livelock when buffered render retries a dynamic overlay shard', async () => {
+  const bytesByPath = new Map<string, Uint8Array>([
+    ['/protocol-shards/shell.aaa.bin', new TextEncoder().encode('shell-bytes')],
+    ['/protocol-shards/shard.common.111.bin', new TextEncoder().encode('common-bytes')],
+    ['/protocol-shards/shard.mail.222.bin', new TextEncoder().encode('mail-bytes')],
+    ['/protocol-shards/shard.overlays.333.bin', new TextEncoder().encode('overlays-bytes')],
+  ]);
+  const manifest: ProtocolShardManifest = {
+    schema: 'webui.protocol-shards/v1',
+    buildId: 'sha256:livelock-test',
+    entry: 'index.html',
+    shell: {
+      href: 'protocol-shards/shell.aaa.bin',
+      contentHash: 'sha256:d9d51d21990da94f17a7f7ce8b441c6a142e998bef5e1a7bc5b22f4935e29143',
+      byteLength: bytesByPath.get('/protocol-shards/shell.aaa.bin')!.byteLength,
+    },
+    shards: [
+      {
+        id: 1,
+        name: 'common',
+        href: 'protocol-shards/shard.common.111.bin',
+        contentHash: 'sha256:111',
+        byteLength: bytesByPath.get('/protocol-shards/shard.common.111.bin')!.byteLength,
+        dependsOn: [],
+        recordCount: 2,
+      },
+      {
+        id: 2,
+        name: 'mail',
+        href: 'protocol-shards/shard.mail.222.bin',
+        contentHash: 'sha256:222',
+        byteLength: bytesByPath.get('/protocol-shards/shard.mail.222.bin')!.byteLength,
+        dependsOn: [1],
+        recordCount: 4,
+      },
+      {
+        id: 3,
+        name: 'overlays',
+        href: 'protocol-shards/shard.overlays.333.bin',
+        contentHash: 'sha256:333',
+        byteLength: bytesByPath.get('/protocol-shards/shard.overlays.333.bin')!.byteLength,
+        dependsOn: [1],
+        recordCount: 2,
+      },
+    ],
+    routeHints: [{ prefix: '/mail', shardIds: [1, 2] }],
+  };
+
+  const startedUrls: string[] = [];
+  let signalAllThreeStarted!: () => void;
+  const allThreeStarted = new Promise<void>((r) => {
+    signalAllThreeStarted = r;
+  });
+  let releaseShell!: () => void;
+  const shellGate = new Promise<void>((r) => {
+    releaseShell = r;
+  });
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    startedUrls.push(url);
+    if (startedUrls.length === 3) {
+      signalAllThreeStarted();
+    }
+    if (url.includes('shell')) await shellGate;
+    const path = new URL(url, 'https://example.test').pathname;
+    const body = bytesByPath.get(path);
+    if (!body) return new Response(null, { status: 404 });
+    return new Response(body.slice().buffer, { status: 200 });
+  };
+
+  let prepareCount = 0;
+  let maxCap: number | undefined;
+  class ReservationAwareProtocol implements ShardedWasmProtocol {
+    readonly loaded = new Set<number>();
+    readonly lru: number[] = [];
+    readonly reservations = new Map<number, number>();
+    static fromShell(): ReservationAwareProtocol {
+      return new ReservationAwareProtocol();
+    }
+    buildId(): string {
+      return manifest.buildId;
+    }
+    loadShard(id: number): void {
+      if (!this.loaded.has(id)) {
+        // Mirror Rust `evict_lru_to_fit`: evict ONLY unreserved shards while at/over cap.
+        while (maxCap !== undefined && this.loaded.size >= maxCap) {
+          const idx = this.lru.findIndex((cand) => (this.reservations.get(cand) ?? 0) === 0);
+          if (idx === -1) break;
+          const [evicted] = this.lru.splice(idx, 1);
+          this.loaded.delete(evicted);
+        }
+        this.loaded.add(id);
+      }
+      const existing = this.lru.indexOf(id);
+      if (existing !== -1) this.lru.splice(existing, 1);
+      this.lru.push(id);
+    }
+    evictShard(id: number): boolean {
+      return this.loaded.delete(id);
+    }
+    loadedShards(): Uint32Array {
+      return new Uint32Array([...this.loaded]);
+    }
+    setMaxLoadedShards(cap?: number): void {
+      maxCap = cap;
+    }
+    prepareShardRoute(): PreparedShardRouteHandle {
+      prepareCount += 1;
+      const req = [1, 2];
+      for (const id of req) {
+        this.reservations.set(id, (this.reservations.get(id) ?? 0) + 1);
+      }
+      let missing = req.filter((id) => !this.loaded.has(id));
+      let freed = false;
+      const self = this;
+      return {
+        requiredShardIds: () => new Uint32Array(req),
+        missingShardIds: () => new Uint32Array(missing),
+        isReady: () => missing.length === 0,
+        refresh: () => {
+          missing = req.filter((id) => !self.loaded.has(id));
+          return missing.length === 0;
+        },
+        render: () => {
+          if (!self.loaded.has(1) || !self.loaded.has(2)) {
+            throw new Error('required shard was evicted during retry!');
+          }
+          if (!self.loaded.has(3)) {
+            throw Object.assign(new Error('missing overlays'), {
+              code: 'WEBUI_MISSING_SHARD' as const,
+              shardId: 3,
+              shardName: 'overlays',
+            });
+          }
+          return '<html>ok-with-overlay</html>';
+        },
+        free: () => {
+          if (freed) return;
+          freed = true;
+          for (const id of req) {
+            self.reservations.set(id, Math.max(0, (self.reservations.get(id) ?? 1) - 1));
+          }
+        },
+      };
+    }
+    free(): void {}
+  }
+
+  const manager = createShardedProtocol({
+    Protocol: ReservationAwareProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl: makeMemoryCaches(),
+    maxShards: 2,
+  });
+
+  const htmlPromise = manager.renderBuffered('/mail/inbox', '{}');
+  // Under default maxConcurrentFetches=4, shell + common + mail ALL start in parallel (1 RTT)!
+  await allThreeStarted;
+  assert.equal(startedUrls.length, 3, 'shell + common + mail must all overlap in 1 RTT by default');
+  assert.ok(startedUrls[0].includes('shell'), 'shell.bin must start first');
+
+  releaseShell();
+  assert.equal(await htmlPromise, '<html>ok-with-overlay</html>');
+  assert.equal(prepareCount, 1, 'retry must hold the single PreparedShardRoute reservation open');
+});
+
+test('throwing prepareShardRoute and release() racing a pending request never leak leases', async () => {
+  const { manifest, fetchImpl, MockProtocol, counters } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+  let failNextPrepare = true;
+
+  class FlakyPrepareProtocol extends MockProtocol {
+    static override fromShell(bytes: Uint8Array): FlakyPrepareProtocol {
+      const base = MockProtocol.fromShell(bytes);
+      Object.setPrototypeOf(base, FlakyPrepareProtocol.prototype);
+      return base as FlakyPrepareProtocol;
+    }
+    override prepareShardRoute(
+      entry: string,
+      path: string,
+    ): PreparedShardRouteHandle {
+      if (failNextPrepare) {
+        failNextPrepare = false;
+        throw new Error('bad entry');
+      }
+      return super.prepareShardRoute(entry, path);
+    }
+  }
+
+  const manager = createShardedProtocol({
+    Protocol: FlakyPrepareProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl,
+    maxShards: 0, // normalized to unlimited
+  });
+
+  // 1. Synchronous throw in prepareShardRoute must not leak activeLeases.
+  await assert.rejects(() => manager.renderBuffered('/mail', '{}'), /bad entry/);
+  // Subsequent release() must resolve immediately (not hang waiting on leaked lease).
+  await manager.release();
+  assert.equal(counters().protocolFrees, 1);
+
+  // 2. release() racing a pending withPreparedRoute after ensureShell() resolves must
+  //    re-initialize cleanly without touching the freed handle or hanging release().
+  await manager.ensureShell();
+  const pendingRender = manager.renderBuffered('/mail', '{"overlay":false}');
+  await manager.release();
+  const html = await pendingRender;
+  assert.equal(html, '<html>/mail:{"overlay":false}</html>');
+  await manager.release();
+  assert.equal(counters().protocolFrees, 3);
+});
+
+test('cache-only warm scopes to routeHints, skips redundant re-hashing, and swallows fetch errors', async () => {
+  const { manifest, fetchImpl, MockProtocol } = buildTestFixture();
+  const hintedManifest: ProtocolShardManifest = {
+    ...manifest,
+    offlineRoutes: [],
+    routeHints: [{ prefix: '/mail', shardIds: [1] }],
+  };
+  const cachesImpl = makeMemoryCaches();
+  const fetched: string[] = [];
+  let failNetwork = false;
+  const trackingFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    fetched.push(url);
+    if (failNetwork) {
+      return new Response(null, { status: 503 });
+    }
+    return fetchImpl(input, init);
+  };
+
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest: hintedManifest,
+    fetchImpl: trackingFetch,
+    cachesImpl,
+    warmMode: 'cache-only',
+  });
+
+  let wait1: Promise<unknown> | undefined;
+  manager.handleWarmMessage({
+    data: { type: 'webui:warm-route', path: '/mail/inbox', buildId: hintedManifest.buildId },
+    waitUntil(p) {
+      wait1 = p;
+    },
+  });
+  await wait1;
+  // Must only fetch shell + hinted shard 1 (NOT shard 2 overlays!).
+  assert.equal(fetched.length, 2);
+  assert.ok(fetched.every((u) => !u.includes('overlays')));
+
+  // Failed background warm must never produce an unhandled rejection.
+  failNetwork = true;
+  let wait2: Promise<unknown> | undefined;
+  manager.handleWarmMessage({
+    data: { type: 'webui:warm-route', path: '/unknown', buildId: hintedManifest.buildId },
+    waitUntil(p) {
+      wait2 = p;
+    },
+  });
+  await wait2;
+});

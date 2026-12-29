@@ -19,8 +19,9 @@ pub use prepared_build::{prepare_build, JsFinishBuildOptions, JsPreparedBuild};
 pub use types::{
     JsBuildOptions, JsBuildResult, JsBuildStats, JsChunkGroup, JsChunkGroupComponent,
     JsCssBundleOptions, JsCssBundleTier, JsCssManifest, JsCssManifestChunk, JsGeneratedDeclaration,
-    JsGeneratedModule, JsLazyPackFile, JsProjectionManifest, JsRequiredCapabilities, JsSsrOptions,
-    JsSsrOutput,
+    JsGeneratedModule, JsLazyPackFile, JsProjectionManifest, JsProtocolArtifact,
+    JsProtocolShardArtifact, JsProtocolShardGroup, JsProtocolShardOptions, JsProtocolShardsOutput,
+    JsProtocolShardsReport, JsRequiredCapabilities, JsSsrOptions, JsSsrOutput,
 };
 
 pub(super) struct JsEmitConfig {
@@ -84,6 +85,47 @@ pub(super) fn resolve_build_js_ssr_plugin(
         Some(other) => Err(NapiError::from_reason(format!(
             "Build error: emitJsSsr is supported for plain SSR and plugin: \"webui\", not plugin: \"{other}\"."
         ))),
+    }
+}
+
+pub(super) fn convert_protocol_shard_options(
+    raw: Option<Either<bool, JsProtocolShardOptions>>,
+) -> napi::Result<Option<Option<webui::ProtocolShardOptions>>> {
+    match raw {
+        None => Ok(None),
+        Some(Either::A(false)) => Ok(Some(None)),
+        Some(Either::A(true)) => Ok(Some(Some(webui::ProtocolShardOptions::default()))),
+        Some(Either::B(opts)) => {
+            let shared_strategy = match opts.shared_strategy.as_deref() {
+                None | Some("common") => webui::ProtocolShardSharedStrategy::CommonShard,
+                Some("shell") => webui::ProtocolShardSharedStrategy::Shell,
+                Some(other) => {
+                    return Err(NapiError::from_reason(format!(
+                        "Invalid protocolShards.sharedStrategy '{other}': expected \"common\" or \"shell\"."
+                    )));
+                }
+            };
+            let route_groups = opts
+                .route_groups
+                .unwrap_or_default()
+                .into_iter()
+                .map(|g| webui::ProtocolShardGroup {
+                    name: g.name,
+                    prefixes: g.prefixes,
+                    lazy_regions: g.lazy_regions.unwrap_or_default(),
+                })
+                .collect();
+            let defaults = webui::ProtocolShardOptions::default();
+            Ok(Some(Some(webui::ProtocolShardOptions {
+                route_groups,
+                shared_strategy,
+                split_lazy_overlays: opts
+                    .split_lazy_overlays
+                    .unwrap_or(defaults.split_lazy_overlays),
+                offline_routes: opts.offline_routes.unwrap_or_default(),
+                out_dir: opts.out_dir.unwrap_or(defaults.out_dir),
+            })))
+        }
     }
 }
 
@@ -181,6 +223,7 @@ fn build_options(options: JsBuildOptions) -> napi::Result<webui::BuildOptions> {
         projection_manifests,
         keep_client_templates: options.keep_client_templates.unwrap_or(false),
         js_client_runtime_specifier: options.js_client_runtime_specifier,
+        protocol_shards: convert_protocol_shard_options(options.protocol_shards)?.flatten(),
     };
 
     Ok(build_options)
@@ -284,6 +327,45 @@ pub(super) fn js_build_result(
     let css_manifest = js_css_manifest(&result.css_manifest);
     let warnings: Vec<String> = result.warnings.iter().map(|d| d.to_string()).collect();
 
+    let protocol_shards = result.protocol_shards.map(|out| JsProtocolShardsOutput {
+        out_dir: out.out_dir,
+        shell: JsProtocolArtifact {
+            href: out.shell.href,
+            content_hash: out.shell.content_hash,
+            byte_length: out.shell.byte_length as u32,
+            bytes: Buffer::from(out.shell.bytes),
+        },
+        shards: out
+            .shards
+            .into_iter()
+            .map(|s| JsProtocolShardArtifact {
+                id: s.id,
+                name: s.name,
+                href: s.href,
+                content_hash: s.content_hash,
+                byte_length: s.byte_length as u32,
+                depends_on: s.depends_on,
+                record_count: s.record_count,
+                bytes: Buffer::from(s.bytes),
+            })
+            .collect(),
+        manifest_json: out.manifest_json,
+        report: JsProtocolShardsReport {
+            monolithic_bytes: out.report.monolithic_bytes as u32,
+            shell_bytes: out.report.shell_bytes as u32,
+            shell_catalog_bytes: out.report.shell_catalog_bytes as u32,
+            shell_directory_bytes: out.report.shell_directory_bytes as u32,
+            shell_bodies_bytes: out.report.shell_bodies_bytes as u32,
+            total_shard_bytes: out.report.total_shard_bytes as u32,
+            shard_sizes: out
+                .report
+                .shard_sizes
+                .into_iter()
+                .map(|(k, v)| (k, v as u32))
+                .collect(),
+        },
+    });
+
     Ok(JsBuildResult {
         protocol: Buffer::from(result.protocol_bytes),
         css_files,
@@ -302,6 +384,7 @@ pub(super) fn js_build_result(
         js_client_route_modules,
         js_client_files,
         warnings,
+        protocol_shards,
         stats: JsBuildStats {
             duration_ms: result.stats.duration.as_secs_f64() * 1000.0,
             fragment_count: result.stats.fragment_count as u32,

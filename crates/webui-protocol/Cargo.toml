@@ -23,6 +23,8 @@ serde = ["dep:serde", "dep:serde_json"]
 projection-manifest = ["dep:sha2", "serde"]
 # Build-time artifact identity; runtime-only consumers use the stored identity.
 content-identity = ["dep:sha2", "serde"]
+# Opt-in route-split protocol shell/shard envelopes and SHA-256 verification.
+shards = ["dep:sha2"]
 
 [dependencies]
 serde = { workspace = true, features = ["derive"], optional = true }

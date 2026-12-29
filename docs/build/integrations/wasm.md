@@ -91,6 +91,61 @@ For a service-worker example that drives a progressive session and prepares
 theme CSS at build time, see
 [Serverless Architecture](/build/serverless-architecture).
 
+### Route-split protocol sharding
+
+When a build runs with `--protocol-shards` (or `protocolShards` in
+`@microsoft/webui/build.js`), the handler bundle can load only the compact shell
+and the active route's shards on demand instead of decoding the full
+`protocol.bin`:
+
+```js
+import init, { Protocol } from './wasm/handler/webui_wasm_handler.js';
+
+await init();
+
+const manifest = await (await fetch('/protocol-shards/shards.json')).json();
+const shellBytes = new Uint8Array(await (await fetch(`/${manifest.shell.href}`)).arrayBuffer());
+const protocol = Protocol.fromShell(shellBytes, 'webui');
+protocol.setMaxLoadedShards(3);
+
+const shardsById = new Map(manifest.shards.map((s) => [s.id, s]));
+const route = protocol.prepareShardRoute('index.html', '/mail', 'buffered');
+try {
+  for (const shardId of route.missingShardIds()) {
+    const desc = shardsById.get(shardId);
+    const bytes = new Uint8Array(await (await fetch(`/${desc.href}`)).arrayBuffer());
+    protocol.loadShard(shardId, bytes);
+  }
+  route.refresh();
+  const html = route.render(stateJson, { nonce });
+} finally {
+  route.free();
+}
+```
+
+| API | Description |
+|-----|-------------|
+| `Protocol.fromShell(shellBytes, plugin?)` | Construct a sharded `Protocol` from `shell.<hash>.bin` |
+| `protocol.isSharded()` / `protocol.buildId()` | Check sharded mode and read the build's content `buildId` |
+| `protocol.prepareShardRoute(entry, requestPath, mode?)` | Plan and pin required shards for a route (`"buffered"` or `"streaming"`); returns a `PreparedShardRoute` |
+| `protocol.loadShard(shardId, shardBytes)` | Verify and load one shard binary (idempotent) |
+| `protocol.evictShard(shardId)` / `protocol.loadedShards()` | Evict a resident non-shell shard or inspect loaded shard IDs |
+| `protocol.setMaxLoadedShards(cap?)` | Configure an automatic LRU residency cap on non-shell shards |
+| `route.requiredShardIds()` / `route.missingShardIds()` / `route.isReady()` | Inspect required and missing non-shell shard IDs |
+| `route.refresh()` | Refresh residency after calling `protocol.loadShard()` without rematching |
+| `route.render(stateJson, options?)` | Render full HTML with optional `{ nonce, headInject, bodyInject, inventory, styleInventory }` |
+| `route.renderPartial(stateJson, styleInventory)` | Render a partial-navigation JSON response |
+| `route.streamResponse(options?)` | Open a progressive `StreamingSession` pinned to the prepared route |
+| `route.free()` | Release the route handle and its shard reservations |
+
+If an active `<if lazy>` region belongs to an unloaded shard, `render()` or
+`renderPartial()` throws an error with `code === 'WEBUI_MISSING_SHARD'` and
+`shardId`, `shardName`, `href`, and `fragmentId` properties. In Service Workers,
+prefer the standalone
+[`@microsoft/webui-delivery/sw-shards.js`](/build/routing#service-worker-protocol-shards)
+helper (`createShardedProtocol`), which handles Cache Storage, 1-RTT `routeHints`
+boot, speculative `webui:warm-route` prefetch, dynamic retry, and `release()`.
+
 ### `StreamingSession`
 
 `streamResponse()` opens a runtime-discovered session that maps directly onto a

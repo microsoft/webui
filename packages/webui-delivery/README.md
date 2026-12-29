@@ -12,6 +12,7 @@ npm install @microsoft/webui-delivery
 | `router.js` | Server-authoritative navigation and optional route policies |
 | `router/preload.js` | Prepare link intent before dynamically importing `router.js` |
 | `resources.js` | Shared JSON/NDJSON transport and resource registration |
+| `sw-shards.js` | Standalone Service Worker manager for opt-in route-split protocol shards (`createShardedProtocol`, `isPrefetchRequest`, `isMissingShardError`) |
 
 Lazy `<if lazy>` regions do not use this package: the build compiles them into
 code-split `aot/lazy/*.client.mjs` ES modules registered by each owning

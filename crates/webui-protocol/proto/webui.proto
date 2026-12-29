@@ -548,3 +548,100 @@ enum ComparisonOperator {
   GREATER_THAN_OR_EQUAL = 5;
   LESS_THAN_OR_EQUAL = 6;
 }
+
+// ── Route-Split Protocol Sharding Envelopes (v1) ──────────────────
+// Separate versioned envelopes prefixed on disk with invalid-tag magic bytes
+// so monolithic `WebUIProtocol::from_protobuf()` always rejects them cleanly.
+
+// Global shell envelope retaining the authoritative logical graph directory,
+// global catalogs (with empty `catalog.fragments`), route declarations,
+// precomputed global facts, shard descriptors, and shell-owned bodies (shard 0).
+message ProtocolShell {
+  uint32 schema_version = 1;
+  WebUIProtocol catalog = 2;
+  string entry_id = 3;
+  repeated ShardFragmentInfo directory = 4;
+  repeated ShardFragmentBody shell_bodies = 5;
+  repeated ProtocolShardDescriptor shards = 6;
+  repeated ShardBoundaryInfo boundaries = 7;
+  bool has_virtual_repeats = 8;
+  bool misplaced_streaming_root_openings = 9;
+  repeated ShardRouteRecord routes = 10;
+}
+
+// Compact logical graph metadata for one global fragment slot.
+// Array position in `ProtocolShell.directory` equals the dense global slot.
+message ShardFragmentInfo {
+  string fragment_id = 1;
+  uint32 owner_shard = 2;
+  uint32 local_slot = 3;
+  // Packed triples `[position, edge_kind, operand]` referencing global slots
+  // or `ProtocolShell.routes` indices for `SHARD_EDGE_ROUTE`.
+  repeated uint32 edge_words = 4;
+  // Bitmask: bit0 HAS_LAZY, bit1 HAS_OUTLET, bit2 CONTAINS_BOUNDARY,
+  // bit3 ROOT_VIRTUAL_REPEAT, bit4 REACHES_ROUTE, bit5 HAS_DIRECT_ROUTE.
+  uint32 flags = 5;
+  uint32 fragment_count = 6;
+}
+
+// Separate route declaration record referenced by `SHARD_EDGE_ROUTE` operands.
+message ShardRouteRecord {
+  WebUIFragmentRoute route = 1;
+}
+
+enum ShardEdgeKind {
+  SHARD_EDGE_UNSPECIFIED = 0;
+  SHARD_EDGE_COMPONENT = 1;
+  SHARD_EDGE_IF = 2;
+  SHARD_EDGE_LAZY_IF = 3;
+  SHARD_EDGE_FOR = 4;
+  SHARD_EDGE_ATTRIBUTE = 5;
+  SHARD_EDGE_ROUTE = 6;
+  SHARD_EDGE_OUTLET = 7;
+  SHARD_EDGE_BOUNDARY_FALLBACK = 8;
+}
+
+// Precomputed global streaming boundary summary derived from the complete
+// protocol before partitioning.
+message ShardBoundaryInfo {
+  uint32 declaration_id = 1;
+  uint32 record_slot = 2;
+  uint32 owner_slot = 3;
+  string name = 4;
+  bool may_emit_link = 5;
+  ShardBoundaryClass hydration_class = 6;
+}
+
+enum ShardBoundaryClass {
+  SHARD_BOUNDARY_UNSPECIFIED = 0;
+  SHARD_BOUNDARY_STATIC_SCRIPTLESS = 1;
+  SHARD_BOUNDARY_STATIC_INTERACTIVE = 2;
+  SHARD_BOUNDARY_CONDITIONAL = 3;
+}
+
+// Metadata and integrity digest for one independently loadable shard binary.
+message ProtocolShardDescriptor {
+  uint32 shard_id = 1;
+  string name = 2;
+  string href = 3;
+  string content_hash = 4;
+  uint32 byte_length = 5;
+  repeated uint32 depends_on = 6;
+  uint32 record_count = 7;
+}
+
+// One fragment list body paired with its authoritative dense global slot.
+message ShardFragmentBody {
+  uint32 global_slot = 1;
+  FragmentList body = 2;
+}
+
+// Standalone wire payload for `shard.<name>.<64-hex>.bin`.
+message ProtocolShard {
+  uint32 schema_version = 1;
+  string build_id = 2;
+  uint32 shard_id = 3;
+  string name = 4;
+  repeated uint32 depends_on = 5;
+  repeated ShardFragmentBody bodies = 6;
+}

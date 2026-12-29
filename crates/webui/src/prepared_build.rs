@@ -400,6 +400,19 @@ impl PreparedBuild {
         Ok(())
     }
 
+    /// Finalize the retained compilation, overriding [`BuildOptions::protocol_shards`]
+    /// for late shard configuration before serializing artifacts.
+    pub fn finish_with_protocol_shards(
+        mut self,
+        projection_manifests: Vec<ProjectionManifestSource>,
+        protocol_shards: Option<Option<crate::ProtocolShardOptions>>,
+    ) -> Result<BuildResult, WebUIError> {
+        if let Some(override_opts) = protocol_shards {
+            self.options.protocol_shards = override_opts;
+        }
+        self.finish(projection_manifests)
+    }
+
     /// Finalize the retained compilation, deriving WebUI state from source if
     /// no managed bundle proof was supplied.
     ///
@@ -494,6 +507,19 @@ impl PreparedBuild {
             }
         }
         let protocol_bytes = self.raw.protocol.to_protobuf()?;
+        let protocol_shards = self
+            .options
+            .protocol_shards
+            .as_ref()
+            .map(|shard_opts| {
+                crate::protocol_shards::partition_protocol(
+                    &self.raw.protocol,
+                    &self.options.entry,
+                    protocol_bytes.len(),
+                    shard_opts,
+                )
+            })
+            .transpose()?;
         let metafile = if self.options.metafile
             && (self.raw.asset_metafile.is_some()
                 || !self.lazy_pack_files.is_empty()
@@ -533,6 +559,7 @@ impl PreparedBuild {
             component_templates: self.raw.component_templates,
             client_fragment_templates,
             warnings: self.raw.warnings,
+            protocol_shards,
             stats,
         })
     }

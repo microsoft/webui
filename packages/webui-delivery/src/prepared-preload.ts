@@ -245,6 +245,7 @@ async function fetchRawPartial(
   try {
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      'X-WebUI-Prefetch': '1',
     };
     if (styleInventory) headers['X-WebUI-Style-Inventory'] = styleInventory;
     const response = await fetch(path, { headers, signal });
