@@ -115,7 +115,7 @@ export class Protocol {
     /**
      * Return CSS token names in build order.
      */
-    tokens(): any;
+    tokens(): string[];
 }
 
 /**
@@ -183,18 +183,18 @@ export interface InitOutput {
     readonly __wbg_protocol_free: (a: number, b: number) => void;
     readonly __wbg_streamingsession_free: (a: number, b: number) => void;
     readonly preparedshardroute_isReady: (a: number) => number;
-    readonly preparedshardroute_missingShardIds: (a: number) => number;
+    readonly preparedshardroute_missingShardIds: (a: number, b: number) => void;
     readonly preparedshardroute_refresh: (a: number, b: number) => void;
     readonly preparedshardroute_render: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly preparedshardroute_renderPartial: (a: number, b: number, c: number, d: number, e: number, f: number) => void;
-    readonly preparedshardroute_requiredShardIds: (a: number) => number;
+    readonly preparedshardroute_requiredShardIds: (a: number, b: number) => void;
     readonly preparedshardroute_streamResponse: (a: number, b: number, c: number) => void;
     readonly protocol_buildId: (a: number, b: number) => void;
     readonly protocol_evictShard: (a: number, b: number) => number;
     readonly protocol_fromShell: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly protocol_isSharded: (a: number) => number;
     readonly protocol_loadShard: (a: number, b: number, c: number, d: number, e: number) => void;
-    readonly protocol_loadedShards: (a: number) => number;
+    readonly protocol_loadedShards: (a: number, b: number) => void;
     readonly protocol_new: (a: number, b: number, c: number, d: number, e: number) => void;
     readonly protocol_prepareShardRoute: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => void;
     readonly protocol_render: (a: number, b: number, c: number, d: number, e: number) => void;

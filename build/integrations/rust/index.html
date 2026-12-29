@@ -76,7 +76,16 @@ the release-matched <a href="/webui/start/installation#native-toolchain">native 
 with its native TypeScript compiler.</p><p>For a Rust application host, add the rendering library:</p><code-block><template shadowrootmode="open"><link rel="stylesheet" href="code-block.css" data-webui-resource="code-block" data-webui-strategy="link"><div class="wrapper"><button class="copy-btn" aria-label="Copy code">Copy</button><slot></slot></div></template><pre class="code-block"><code>[dependencies]
 microsoft-webui = "*" # see https://crates.io/crates/microsoft-webui for latest version
 serde_json = "1"
-</code></pre></code-block><p>The crate is published as <code>microsoft-webui</code> on crates.io; the bare <code>webui</code> name is owned by an unrelated project. Cargo's default rename rules mean items remain importable as <code>use webui::...</code> because the crate sets <code>[lib] name = "webui"</code> internally.</p><h2 id="scaffold-an-application">Scaffold an application <a class="header-anchor" href="/webui/build/integrations/rust/#scaffold-an-application" aria-label="Link to Scaffold an application">#</a></h2><p>With the native toolchain and Cargo installed:</p><code-block><template shadowrootmode="open"><link rel="stylesheet" href="code-block.css" data-webui-resource="code-block" data-webui-strategy="link"><div class="wrapper"><button class="copy-btn" aria-label="Copy code">Copy</button><slot></slot></div></template><pre class="code-block"><code>webui init my-app --server rust --no-interactive
+</code></pre></code-block><p>The crate is published as <code>microsoft-webui</code> on crates.io; the bare <code>webui</code> name is owned by an unrelated project. Cargo's default rename rules mean items remain importable as <code>use webui::...</code> because the crate sets <code>[lib] name = "webui"</code> internally.</p><p><strong>Direct <code>microsoft-webui-handler</code> consumers with <code>default-features = false</code>:</strong><code>serde</code> and <code>serde_json</code> support in <code>microsoft-webui-handler</code> (along with
+<code>microsoft-webui-state</code> and <code>microsoft-webui-expressions</code>) is gated behind the
+<code>serde-json</code> Cargo feature, which is enabled by default. Hosts that depend on
+<code>microsoft-webui-handler</code> directly with <code>default-features = false</code> and call
+<code>serde_json::Value</code>-typed APIs (<code>Protocol::render_partial</code>,
+<code>Protocol::prepare_partial</code>, or <code>Value</code>-backed streaming <code>start</code>/<code>resume</code>) must
+opt in with <code>features = ["serde-json"]</code> — or migrate to the zero-<code>serde</code>
+JSON-text <code>render_partial_json</code> (ungated) and <code>JsonTape</code> streaming methods
+(<code>start_tape</code> / <code>resume_tape</code>, which require <code>features = ["streaming-tape"]</code>
+when default features are disabled).</p><h2 id="scaffold-an-application">Scaffold an application <a class="header-anchor" href="/webui/build/integrations/rust/#scaffold-an-application" aria-label="Link to Scaffold an application">#</a></h2><p>With the native toolchain and Cargo installed:</p><code-block><template shadowrootmode="open"><link rel="stylesheet" href="code-block.css" data-webui-resource="code-block" data-webui-strategy="link"><div class="wrapper"><button class="copy-btn" aria-label="Copy code">Copy</button><slot></slot></div></template><pre class="code-block"><code>webui init my-app --server rust --no-interactive
 cd my-app
 webui app check
 webui app dev
