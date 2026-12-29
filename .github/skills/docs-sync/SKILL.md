@@ -18,7 +18,7 @@ Use this skill whenever a change touches user-visible behavior, APIs, or contrac
 | Routing behavior | `docs/build/routing.md` + `docs/ai.md` |
 | State management or path resolution | `docs/learn/state-management/index.md` |
 | Handler API (Rust, Node, FFI) | `docs/build/integrations/` |
-| Protocol fields or fragment types | `crates/webui-protocol/proto/webui.proto` + consumers/tests; `DESIGN.md` only if the graph or ownership model changes |
+| Protocol fields or fragment types | `specs/protocol-wire.md` + `crates/webui-protocol/src/compact/` + consumers/tests; `DESIGN.md` only if the graph or ownership model changes |
 | Internal subsystem or cross-language contract | Relevant `specs/` reference + producer/consumer tests; `DESIGN.md` only if the architecture changes |
 | Plugin system (parser or handler) | `docs/reference/plugins/index.md`; `DESIGN.md` if plugin responsibilities change |
 | Performance characteristics | `docs/build/performance.md` |

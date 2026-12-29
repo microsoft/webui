@@ -159,33 +159,49 @@ pub(crate) fn emit_route_files(
     }
 
     let mut exported_paths: HashSet<&str> = HashSet::with_capacity(routes.len());
-    loader_js.push_str("];\nconst _d=new Set();\nexport const routeLoaders={\n");
+    let mut route_entries: Vec<(&str, Vec<usize>)> = Vec::with_capacity(routes.len());
+    let mut has_empty_chain = false;
+    let mut has_multi_chain = false;
     for (idx, route) in routes.iter().enumerate() {
         if exported_paths.insert(route.path.as_str()) {
-            loader_js.push_str("  ");
-            push_js_string(&mut loader_js, &route.path);
             let chain = collect_route_chain_loaders(routes, &plan.route_loader_idx, idx);
-            match chain.as_slice() {
-                [] => {
-                    loader_js.push_str(":()=>Promise.resolve({routePath:");
-                    push_js_string(&mut loader_js, &route.path);
-                    loader_js.push_str(",registerRoute(){}}),\n");
+            if chain.is_empty() {
+                has_empty_chain = true;
+            } else if chain.len() > 1 {
+                has_multi_chain = true;
+            }
+            route_entries.push((route.path.as_str(), chain));
+        }
+    }
+    loader_js.push_str("];\nconst _d=new Set();\n");
+    if has_empty_chain {
+        loader_js.push_str("const _n=(p)=>()=>Promise.resolve({routePath:p,registerRoute(){}});\n");
+    }
+    if has_multi_chain {
+        loader_js.push_str(
+            "const _c=(p,...a)=>()=>Promise.all(a.map((i)=>_l[i]())).then((ms)=>({routePath:p,registerRoute(){_rb(()=>{for(let i=0;i<ms.length;i++)ms[i].registerRoute();});}}));\n",
+        );
+    }
+    loader_js.push_str("export const routeLoaders={\n");
+    for (path, chain) in route_entries {
+        loader_js.push_str("  ");
+        push_js_string(&mut loader_js, path);
+        match chain.as_slice() {
+            [] => {
+                loader_js.push_str(":_n(");
+                push_js_string(&mut loader_js, path);
+                loader_js.push_str("),\n");
+            }
+            [li] => {
+                let _ = writeln!(loader_js, ":_l[{li}],");
+            }
+            many => {
+                loader_js.push_str(":_c(");
+                push_js_string(&mut loader_js, path);
+                for &li in many {
+                    let _ = write!(loader_js, ",{li}");
                 }
-                [li] => {
-                    let _ = writeln!(loader_js, ":_l[{li}],");
-                }
-                many => {
-                    loader_js.push_str(":()=>Promise.all([");
-                    for (mi, &li) in many.iter().enumerate() {
-                        if mi > 0 {
-                            loader_js.push(',');
-                        }
-                        let _ = write!(loader_js, "_l[{li}]()");
-                    }
-                    loader_js.push_str("]).then((ms)=>({routePath:");
-                    push_js_string(&mut loader_js, &route.path);
-                    loader_js.push_str(",registerRoute(){_rb(()=>{for(let i=0;i<ms.length;i++)ms[i].registerRoute();});}})),\n");
-                }
+                loader_js.push_str("),\n");
             }
         }
     }

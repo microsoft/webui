@@ -296,7 +296,13 @@ pub fn find_cdata_end(bytes: &[u8], after_open: usize) -> usize {
 #[inline]
 #[must_use]
 pub fn is_void_element(tag_name: &str) -> bool {
-    let bytes = tag_name.as_bytes();
+    is_void_element_bytes(tag_name.as_bytes())
+}
+
+/// Byte-slice variant of [`is_void_element`] (zero-allocation ASCII case fold).
+#[inline]
+#[must_use]
+pub fn is_void_element_bytes(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > 6 {
         return false;
     }

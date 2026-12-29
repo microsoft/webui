@@ -11,15 +11,17 @@ use super::state::StateUpdatePlan;
 use super::state_ref::{commit_range_state, plan_range_state_ref, RangeStateInput, StateRefDelta};
 use super::{flush_streaming_transport, streaming_state, MarkerBuffer};
 use crate::plugin::WebUiTemplatePayload;
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+use crate::write_selected_state;
 use crate::{
-    collect_hydration_key_ids_into, write_selected_state, write_webui_bootstrap, HandlerError,
-    HydrationKeySelection, Result, StateSelection, WebUIHandler, WebUIProcessContext,
-    WebUiBootstrap, WebUiBootstrapState,
+    collect_hydration_key_ids_into, write_webui_bootstrap, HandlerError, HydrationKeySelection,
+    Result, StateSelection, WebUIHandler, WebUIProcessContext, WebUiBootstrap, WebUiBootstrapState,
 };
 use webui_protocol::CssStrategy;
 
 pub(super) const RECORD_KIND_FINAL_CHECKPOINT: usize = 0;
 pub(super) const RECORD_KIND_UPDATABLE_CHECKPOINT: usize = 1;
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
 pub(super) const RECORD_KIND_STATE_UPDATE: usize = 2;
 pub(super) const RECORD_KIND_SPAN_COMPLETION: usize = 3;
 pub(super) const RECORD_KIND_TERMINAL: usize = 4;
@@ -553,6 +555,7 @@ impl WebUIHandler {
             .write("{}]</script><webui-hydrate></webui-hydrate>")
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     pub(super) fn emit_streaming_state_update(
         &self,
         record_sequence: usize,

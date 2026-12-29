@@ -46,5 +46,9 @@ wasm-bindgen = { workspace = true }
 js-sys = { workspace = true, optional = true }
 serde-wasm-bindgen = { workspace = true, optional = true }
 
+[dev-dependencies]
+microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2", default-features = false, features = ["compiler-ir"] }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false, features = ["compiler-ir"] }
+
 [lints]
 workspace = true

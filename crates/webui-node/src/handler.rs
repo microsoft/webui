@@ -6,8 +6,8 @@
 //! Provides high-performance server-side rendering by compiling the Rust
 //! WebUI handler directly into a `.node` native addon — no C ABI intermediary.
 //!
-//! The `Protocol` class decodes pre-compiled protobuf data from `webui build`
-//! once and provides buffered and streaming render methods.
+//! The `Protocol` class decodes pre-compiled `WUP2` binary protocol data from
+//! `webui build` once and provides buffered and streaming render methods.
 //!
 //! ## Usage (from Node.js)
 //!

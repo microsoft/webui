@@ -276,19 +276,12 @@ mod tests {
     }
 
     #[test]
-    fn build_action_uses_verified_prebuilt_protoc_and_wasm_pack() {
+    fn build_action_uses_verified_prebuilt_wasm_pack_without_protoc() {
         let action = include_str!("../../.github/actions/build/action.yml");
         assert!(
-            !action
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.starts_with('#'))
-                .any(|line| line.contains("brew install protobuf")),
-            "macOS CI must use prebuilt protoc instead of compiling from source via Homebrew"
+            !action.contains("protoc") && !action.contains("protobuf"),
+            "WUP2 builds must not install protoc or protobuf"
         );
-        assert!(action.contains("osx-universal_binary.zip"));
-        assert!(action.contains("linux-x86_64.zip"));
-        assert!(action.contains("win64.zip"));
         assert!(action.contains("wasm-bindgen/wasm-pack/releases/download/"));
         assert!(action.contains("expected_sha256="));
         assert!(action.contains("expectedSha256"));

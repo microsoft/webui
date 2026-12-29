@@ -1186,7 +1186,7 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     assert!(profile_route.contains("_r1(\"profile-view\""));
     assert!(!profile_route.contains("account-shell"));
     assert!(!profile_route.contains("settings-view"));
-    assert!(routes_idx.contains("\"/account/profile\":()=>Promise.all([_l[0](),_l[1]()])"));
+    assert!(routes_idx.contains("\"/account/profile\":_c(\"/account/profile\",0,1)"));
 
     // Valid custom-element tag containing `.` emits a safe unique module stem while preserving tag name.
     let mut dotted_proto = built.protocol.clone();

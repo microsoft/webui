@@ -116,7 +116,7 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
     );
 
     // Build-time AOT client JS elides hero-header's root h while protocol.bin
-    // retains only the boolean `has_client_template` flag (template_json is removed from webui.proto).
+    // retains only the boolean `has_client_template` flag (template_json is not serialized in WUP2).
     assert!(built.protocol.components["hero-header"].has_client_template);
     let hero_client = built
         .js_client_output

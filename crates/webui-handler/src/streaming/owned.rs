@@ -529,6 +529,7 @@ impl StreamingSession {
             match hint_kind {
                 StepHint::Resume => self.resume_capacity_hint = capped,
                 StepHint::Advance => self.advance_capacity_hint = capped,
+                #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
                 StepHint::None => {}
             }
         }
@@ -542,6 +543,7 @@ impl StreamingSession {
 
 #[derive(Clone, Copy)]
 enum StepHint {
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     None,
     Resume,
     Advance,

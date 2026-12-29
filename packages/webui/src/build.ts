@@ -318,7 +318,7 @@ export interface BuildOptions {
   /**
    * Emit a self-contained AOT JavaScript ESM SSR module (`jsSsr`) and its
    * TypeScript declaration (`jsSsrDeclaration`) directly from the compiled
-   * protocol in memory without re-decoding protobuf bytes.
+   * protocol in memory without re-decoding `WUP2` binary bytes.
    */
   emitJsSsr?: boolean;
   /**
@@ -483,7 +483,7 @@ export interface CapabilityCheckResult {
 
 /** Compiler output to publish with the browser bundle. */
 export interface BuildResult {
-  /** Serialized protobuf protocol. */
+  /** Serialized `WUP2` binary protocol. */
   protocol: Buffer;
   /** CSS files as alternating filename/content pairs. */
   cssFiles: string[];

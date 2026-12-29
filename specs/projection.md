@@ -90,7 +90,7 @@ depend on projection; preparation and finalization share their original payloads
 
 ### Template-owned narrow hydration state
 
-The protobuf hydration read graph is separate from the JavaScript proof and
+The protocol hydration read graph is separate from the JavaScript proof and
 the whole-root navigation surface. One node describes one lexical name in one
 compiled template section. A scope edge passes the same value into another
 section; a repeat edge passes the items of its collection path and shadows the

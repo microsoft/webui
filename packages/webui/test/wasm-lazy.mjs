@@ -47,7 +47,7 @@ try {
   assert.deepEqual(native.lazyPackFiles[0].scripts, ['./lazy-card.ts']);
   const nativeProtocol = new Protocol(native.protocol, { plugin: 'webui' });
   const nativeClosed = nativeProtocol.render(JSON.parse(closedState)).toString('utf8');
-  assert.ok(nativeClosed.includes(packUrl));
+  assert.ok(!nativeClosed.includes('"templates":'));
   assert.ok(!nativeClosed.includes('Inline'));
 
   const handler = await loadWasm('handler');
@@ -78,7 +78,7 @@ try {
   const browser = new combined.Protocol(app.protocol, 'webui');
   try {
     const closed = browser.render(closedState);
-    assert.ok(closed.includes(packUrl));
+    assert.ok(!closed.includes('"templates":'));
     assert.ok(!closed.includes('Inline'));
     assert.ok(browser.render(openState).includes('Inline'));
   } finally {
@@ -90,7 +90,7 @@ try {
   try {
     // Pack paths stay relative; the browser resolves them against assetBase.
     const closed = cdnProtocol.render(closedState);
-    assert.ok(closed.includes(`"${packUrl}"`));
+    assert.ok(!closed.includes('"templates":'));
     assert.ok(closed.includes('"assetBase":"https://cdn.example.com/app/"'));
     assert.ok(
       closed.includes('<meta name="webui-asset-base" content="https:&#x2F;&#x2F;cdn.example.com&#x2F;app&#x2F;">'),

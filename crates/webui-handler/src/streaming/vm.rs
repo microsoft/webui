@@ -339,6 +339,7 @@ impl ContinuationVm {
         Ok(())
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     pub(crate) fn validate_update(&self, instance_id: BoundaryInstanceId) -> Result<usize> {
         let index = instance_id.index()?;
         let word = index >> 6;

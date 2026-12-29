@@ -488,25 +488,7 @@ fn is_conservative_html_tag(tag: &[u8]) -> bool {
     )
 }
 
-fn is_html_void_tag(tag: &[u8]) -> bool {
-    matches!(
-        tag.to_ascii_lowercase().as_slice(),
-        b"area"
-            | b"base"
-            | b"br"
-            | b"col"
-            | b"embed"
-            | b"hr"
-            | b"img"
-            | b"input"
-            | b"link"
-            | b"meta"
-            | b"param"
-            | b"source"
-            | b"track"
-            | b"wbr"
-    )
-}
+use webui_protocol::html_scan::is_void_element_bytes as is_html_void_tag;
 
 fn find_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;

@@ -22,7 +22,7 @@ mode, or deferred memory/accessibility gate.
 
 1. **Zero cost for non-virtualized applications.** Pages and components without
    virtualized `<for>` loops pay **0 B** (raw, minified, and gzip) on the
-   default `buffered` runtime bundle, **0 B** in `#webui-data` and protobuf
+   default `buffered` runtime bundle, **0 B** in `#webui-data` and `protocol.bin`
    wire payloads, and **0** runtime branches on ordinary `<for>` reconciliation.
 2. **Optimize client memory first (Blink C++ + V8 heap + ArrayBuffer).**
    Retained DOM nodes, `LayoutObject`s, `AXObject`s, and JS bindings scale with

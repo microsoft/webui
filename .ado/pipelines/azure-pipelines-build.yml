@@ -179,8 +179,6 @@ stages:
         workingDirectory: '$(Build.SourcesDirectory)'
         script: |
           set -euo pipefail
-          sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
           export PNPM_HOME="$HOME/.local/share/pnpm"
@@ -236,8 +234,6 @@ stages:
         workingDirectory: '$(Build.SourcesDirectory)'
         script: |
           set -euo pipefail
-          sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler
           rustup toolchain install 1.100.0 --profile minimal
           CARGO_HOME="$CARGO_CACHE_HOME" cargo +1.100.0 xtask build-wasm
       env:
@@ -354,28 +350,6 @@ stages:
           : "${TARGET_TRIPLE:?TARGET_TRIPLE is required}"
           : "${ARTIFACT_NAME:?ARTIFACT_NAME is required}"
 
-          # Download the official universal binary (x86_64 + arm64) instead of
-          # running `brew install protobuf`, which compiles cmake/abseil/protobuf
-          # from C++ source on Intel macOS runners.
-          protoc_version="29.5"
-          protoc_expected_sha256="87f10476554cc93428df8cfc84cefb41205147bf2c3778e78fc1d6a600ccc978"
-          protoc_url="https://github.com/protocolbuffers/protobuf/releases/download/v${protoc_version}/protoc-${protoc_version}-osx-universal_binary.zip"
-          protoc_zip="$AGENT_TEMPDIRECTORY/protoc.zip"
-          protoc_dest="$AGENT_TEMPDIRECTORY/protoc"
-          curl --proto "=https" --tlsv1.2 -fsSL --retry 3 --retry-all-errors "$protoc_url" -o "$protoc_zip"
-          protoc_actual_sha256="$(shasum -a 256 "$protoc_zip" | awk '{print $1}')"
-          if [[ "$protoc_actual_sha256" != "$protoc_expected_sha256" ]]; then
-            rm -f "$protoc_zip"
-            echo "##vso[task.logissue type=error]protoc archive SHA-256 mismatch: expected $protoc_expected_sha256, received $protoc_actual_sha256" >&2
-            exit 1
-          fi
-          rm -rf "$protoc_dest"
-          unzip -q -o "$protoc_zip" -d "$protoc_dest"
-          rm -f "$protoc_zip"
-          chmod +x "$protoc_dest/bin/protoc"
-          export PATH="$protoc_dest/bin:$PATH"
-          export PROTOC="$protoc_dest/bin/protoc"
-
           rustup toolchain install 1.100.0 --profile minimal --target "$TARGET_TRIPLE"
 
           CARGO_HOME="$CARGO_CACHE_HOME" cargo +1.100.0 xtask publish-build \
@@ -458,23 +432,6 @@ stages:
           }
           if (-not $env:RELEASE_VERSION) {
               throw 'RELEASE_VERSION is required.'
-          }
-
-          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
-              $version = '29.5'
-              $expectedSha256 = '633d3e555fc97f0a1f55b4adb03256cd94b8059e51e7abbae98ff39e58a9dfa5'
-              $zip = "$env:AGENT_TEMP_DIRECTORY\protoc.zip"
-              $dest = "$env:AGENT_TEMP_DIRECTORY\protoc"
-              Invoke-WebRequest `
-                  -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v$version/protoc-$version-win64.zip" `
-                  -OutFile $zip
-              $actualSha256 = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
-              if (-not $actualSha256.Equals($expectedSha256, [System.StringComparison]::OrdinalIgnoreCase)) {
-                  Remove-Item $zip -Force
-                  throw "protoc archive SHA-256 mismatch: expected $expectedSha256, received $actualSha256."
-              }
-              Expand-Archive -Path $zip -DestinationPath $dest -Force
-              $env:PATH = "$dest\bin;$env:PATH"
           }
 
           rustup toolchain install 1.100.0 --profile minimal --target $env:TARGET_TRIPLE
@@ -635,8 +592,6 @@ stages:
           set -euo pipefail
           : "${RELEASE_VERSION:?RELEASE_VERSION is required}"
           : "${SOURCE_DATE_EPOCH:?SOURCE_DATE_EPOCH is required}"
-          sudo apt-get update -q
-          sudo apt-get install -y -q protobuf-compiler
           rustup toolchain install 1.100.0 --profile minimal
           export PNPM_HOME="$HOME/.local/share/pnpm"
           export PATH="$PNPM_HOME/bin:$PATH"

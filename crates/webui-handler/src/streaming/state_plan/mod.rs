@@ -49,6 +49,10 @@ pub(crate) const MAX_CACHED_ROUTE_STATE_PLANS: usize = 256;
 ///
 /// Invariant: `keys` and `events` are each sorted in ascending lexicographic
 /// key order, deduplicated, and strictly disjoint.
+#[cfg_attr(
+    not(any(feature = "serde-json", feature = "streaming-tape")),
+    allow(dead_code)
+)]
 pub(crate) struct ContinuationStatePlan {
     pub(crate) keys: Box<[Box<str>]>,
     pub(super) events: Box<[crate::hydration_reads::FrozenEventRoot]>,
@@ -72,11 +76,13 @@ impl ContinuationStatePlan {
         }))
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     #[inline]
     pub(crate) fn contains_key(&self, key: &str) -> bool {
         self.keys.binary_search_by(|k| k.as_ref().cmp(key)).is_ok()
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     #[inline]
     pub(crate) fn find_event(&self, key: &str) -> Option<&crate::hydration_reads::FrozenEventRoot> {
         if self.events.is_empty() {
@@ -88,6 +94,7 @@ impl ContinuationStatePlan {
             .map(|idx| &self.events[idx])
     }
 
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     #[inline]
     pub(crate) fn total_key_count(&self) -> usize {
         self.keys.len().saturating_add(self.events.len())

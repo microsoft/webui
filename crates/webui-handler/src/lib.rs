@@ -38,7 +38,11 @@ pub(crate) mod route_renderer;
 pub mod shards;
 #[cfg(feature = "shards")]
 pub use shards::{MissingShardError, PreparedShardRoute, ShardPlanMode, ShardRef};
-pub(crate) mod small_sort;
+pub(crate) mod small_sort {
+    pub(crate) use webui_state::small_sort::{
+        sort, sort_unstable_by as sort_by, sort_unstable_by_key as sort_by_key,
+    };
+}
 pub(crate) mod streaming;
 mod template_assets;
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
@@ -1099,7 +1103,7 @@ pub(crate) fn resolve_slot_name<'a>(
 }
 
 /// Name that a component prop is derived from for an attribute fragment (build-time codegen helper).
-#[cfg(feature = "compiler-ir")]
+#[cfg(any(test, all(feature = "compiler-ir", feature = "serde-json")))]
 pub(crate) fn component_attr_source(attribute: &webui_protocol::WebUIFragmentAttribute) -> &str {
     let takes_complex_branch = attribute.condition_tree.is_none()
         && attribute.template.is_empty()
@@ -1178,12 +1182,11 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Cached [`HandlerPlugin::active_hooks`] bitmask for the active plugin (0 when none).
     pub(crate) plugin_hooks: u8,
     /// Current position in the route tree for outlet-based rendering.
-    /// Contains the children of the currently matched route fragment.
+    /// Contains the child route indices of the currently matched route.
     ///
-    /// A matched route's `children` is a recursive prost subtree, so the
-    /// borrowed variant avoids deep-cloning the whole remaining route tree on
-    /// every matched route of every request. Only a suspended streaming
-    /// continuation, which outlives the borrow, materializes the owned variant.
+    /// Borrowing a slice avoids allocating a `Vec` on every matched route of
+    /// every request; only a suspended streaming continuation, which outlives
+    /// the borrow, materializes the owned variant.
     pub(crate) route_children: RouteChildren<'protocol>,
     /// Entry fragment ID — used to compute the initial inventory at head_end.
     /// Borrowed from `RenderOptions<'a>::entry_id` — zero-copy.
@@ -1672,7 +1675,7 @@ fn component_attr_name(name: &str) -> String {
 ///
 /// Used while preparing the render fragment index so a protocol with thousands
 /// of attribute fragments grows one arena instead of allocating per name.
-#[cfg(any(test, feature = "compiler-ir"))]
+#[cfg(any(test, all(feature = "compiler-ir", feature = "serde-json")))]
 pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
     let stripped = name.trim_prefix(':');
     // Same conversion as `webui_protocol::attrs::attribute_to_camel`, written
@@ -4517,7 +4520,7 @@ impl WebUIHandler {
                 "Shadow component `{component}` lost its active style root"
             ))
         })?;
-        if !context.protocol.body.virtual_configs.is_empty() {
+        if context.prepared_protocol.has_virtual_repeats() {
             context
                 .virtual_ssr
                 .trim_shadow_stack(context.shadow_style_roots.len());

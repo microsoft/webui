@@ -21,7 +21,7 @@ public sealed class Protocol : IDisposable
     /// <summary>
     /// Decodes and indexes a compiled WebUI protocol.
     /// </summary>
-    /// <param name="protocol">Pre-compiled protobuf protocol bytes.</param>
+    /// <param name="protocol">Pre-compiled `WUP2` binary protocol bytes.</param>
     /// <exception cref="ArgumentNullException">
     /// Thrown when <paramref name="protocol"/> is <see langword="null"/>.
     /// </exception>

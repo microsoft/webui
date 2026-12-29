@@ -511,45 +511,88 @@ pub fn partition_protocol(
     })
 }
 
+fn route_prefix_and_probe(full: &str) -> (String, String) {
+    let mut literal_prefix = String::new();
+    let mut probe_path = String::new();
+    let mut hit_dynamic = false;
+    for seg in full.split('/').filter(|s| !s.is_empty()) {
+        if seg.starts_with(':') || seg.starts_with('*') {
+            hit_dynamic = true;
+            probe_path.push_str("/_");
+        } else {
+            if !hit_dynamic {
+                literal_prefix.push('/');
+                literal_prefix.push_str(seg);
+            }
+            probe_path.push('/');
+            probe_path.push_str(seg);
+        }
+    }
+    if literal_prefix.is_empty() {
+        literal_prefix.push('/');
+    }
+    if probe_path.is_empty() {
+        probe_path.push('/');
+    }
+    (literal_prefix, probe_path)
+}
+
 fn build_route_shard_hints(
     dir: &ShardDirectory,
     catalog: &webui_protocol::CompactProtocol,
     entry_slot: u32,
     routes: &[WebUIFragmentRoute],
 ) -> Vec<RouteShardHint> {
-    let mut paths: BTreeSet<String> = BTreeSet::new();
+    let mut static_prefixes: BTreeSet<String> = BTreeSet::new();
+    let mut param_probes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut stack: Vec<(&WebUIFragmentRoute, String)> =
         routes.iter().map(|r| (r, String::new())).collect();
     while let Some((route, parent)) = stack.pop() {
         let full = join_route_path(&parent, &route.path);
-        // Extract the static literal prefix (stopping before any `:param` or `*splat`)
-        // so parameterized routes like `/mail/thread/:id` produce a clean `/mail/thread` hint.
-        let mut literal_prefix = String::new();
-        for seg in full.split('/').filter(|s| !s.is_empty()) {
-            if seg.starts_with(':') || seg.starts_with('*') {
-                break;
-            }
-            literal_prefix.push('/');
-            literal_prefix.push_str(seg);
+        let (literal_prefix, probe_path) = route_prefix_and_probe(&full);
+        if probe_path == literal_prefix {
+            static_prefixes.insert(literal_prefix);
+        } else {
+            param_probes
+                .entry(literal_prefix)
+                .or_default()
+                .insert(probe_path);
         }
-        if literal_prefix.is_empty() {
-            literal_prefix.push('/');
-        }
-        paths.insert(literal_prefix);
         for child in &route.children {
             stack.push((child, full.clone()));
         }
     }
 
+    // Plan each static prefix directly, and only probe parameterized routes under
+    // `literal_prefix` when no direct static route owns that prefix (so deeper
+    // parameterized sub-routes like `mail/:folderId/id/:threadId` do not cause
+    // false prefetches for a static `/mail` or `/mail/inbox` shell route).
+    let mut probes_by_prefix: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for prefix in &static_prefixes {
+        probes_by_prefix
+            .entry(prefix.clone())
+            .or_default()
+            .insert(prefix.clone());
+    }
+    for (prefix, probes) in param_probes {
+        if !static_prefixes.contains(&prefix) {
+            probes_by_prefix.entry(prefix).or_default().extend(probes);
+        }
+    }
+
     // Deduplicate redundant child prefixes whose required shard set equals their parent's.
-    let mut raw_hints: Vec<RouteShardHint> = paths
+    let mut raw_hints: Vec<RouteShardHint> = probes_by_prefix
         .into_iter()
-        .filter_map(|prefix| {
-            let plan =
-                plan_route_shards(dir, catalog, entry_slot, &prefix, ShardPlanMode::Buffered);
-            (!plan.required_shards.is_empty()).then_some(RouteShardHint {
+        .filter_map(|(prefix, probes)| {
+            let mut shard_ids: BTreeSet<u32> = BTreeSet::new();
+            for probe in probes {
+                let plan =
+                    plan_route_shards(dir, catalog, entry_slot, &probe, ShardPlanMode::Buffered);
+                shard_ids.extend(plan.required_shards.iter().copied());
+            }
+            (!shard_ids.is_empty()).then_some(RouteShardHint {
                 prefix,
-                shard_ids: plan.required_shards.to_vec(),
+                shard_ids: shard_ids.into_iter().collect(),
             })
         })
         .collect();
@@ -1276,7 +1319,6 @@ mod tests {
     use crate::{build, build_to_disk, BuildOptions, CssStrategy, DomStrategy, Plugin};
     use tempfile::TempDir;
     use webui_protocol::shards::{decode_protocol_shard, decode_protocol_shell};
-    use webui_protocol::FragmentList;
 
     fn multi_route_app() -> TempDir {
         let dir = TempDir::new().expect("tempdir");
@@ -1502,5 +1544,77 @@ mod tests {
             ..BuildOptions::default()
         });
         assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn parameterized_subroutes_do_not_pollute_static_prefix_hints() {
+        let dir = TempDir::new().expect("tempdir");
+        let files = [
+            (
+                "index.html",
+                concat!(
+                    "<!DOCTYPE html><html><head><title>App</title></head><body>",
+                    "<route path=\"/\" component=\"app-shell\">",
+                    "<route path=\"\" component=\"inbox-page\" exact></route>",
+                    "<route path=\"mail\" component=\"inbox-page\" exact></route>",
+                    "<route path=\"mail/inbox\" component=\"inbox-page\" exact></route>",
+                    "<route path=\"mail/:folderId/id/:threadId\" component=\"thread-page\" exact></route>",
+                    "<route path=\"mail/compose/:draftId?\" component=\"compose-page\" exact></route>",
+                    "<route path=\"calendar\" component=\"calendar-page\" exact></route>",
+                    "</route></body></html>",
+                ),
+            ),
+            (
+                "app-shell.html",
+                "<template><header>Nav</header><outlet></outlet></template>",
+            ),
+            ("inbox-page.html", "<template><p>Inbox</p></template>"),
+            ("thread-page.html", "<template><p>Thread</p></template>"),
+            ("compose-page.html", "<template><p>Compose</p></template>"),
+            ("calendar-page.html", "<template><p>Cal</p></template>"),
+        ];
+        for (name, content) in files {
+            fs::write(dir.path().join(name), content).expect("write fixture");
+        }
+        let built = build(BuildOptions {
+            app_dir: dir.path().to_path_buf(),
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            protocol_shards: Some(ProtocolShardOptions {
+                route_groups: vec![
+                    ProtocolShardGroup {
+                        name: "mail".to_string(),
+                        prefixes: vec!["/mail".to_string()],
+                        lazy_regions: Vec::new(),
+                    },
+                    ProtocolShardGroup {
+                        name: "calendar".to_string(),
+                        prefixes: vec!["/calendar".to_string()],
+                        lazy_regions: Vec::new(),
+                    },
+                ],
+                ..ProtocolShardOptions::default()
+            }),
+            ..BuildOptions::default()
+        })
+        .expect("build");
+        let shards_out = built.protocol_shards.as_ref().expect("shards");
+        // `/mail` has a direct static route owned by the shell (`inbox-page`), so deeper
+        // `mail/:folderId/id/:threadId` must NOT pollute `/mail` with the `mail` shard.
+        assert!(
+            !shards_out.route_hints.iter().any(|h| h.prefix == "/mail"),
+            "static shell `/mail` must not be polluted by deeper parameterized sub-routes: {:?}",
+            shards_out.route_hints
+        );
+        // Pure parameterized prefix `/mail/compose` (no direct static route) still emits a hint.
+        assert!(
+            shards_out
+                .route_hints
+                .iter()
+                .any(|h| h.prefix == "/mail/compose" && !h.shard_ids.is_empty()),
+            "expected `/mail/compose` hint, got: {:?}",
+            shards_out.route_hints
+        );
     }
 }

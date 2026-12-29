@@ -130,25 +130,7 @@ pub(crate) fn html_may_have_custom_elements(html: &str) -> bool {
     false
 }
 
-fn is_html_void_tag(tag: &str) -> bool {
-    matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
-}
+use webui_protocol::html_scan::is_void_element as is_html_void_tag;
 
 fn is_p_auto_closing_tag(tag: &str) -> bool {
     matches!(

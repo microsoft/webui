@@ -11,8 +11,8 @@ use proptest::prelude::*;
 use webui_parser::plugin::webui::WebUIParserPlugin;
 use webui_parser::plugin::ParserPluginArtifacts;
 use webui_parser::{ComponentRegistration, HtmlParser};
-use webui_protocol::proto::FragmentList;
 use webui_protocol::web_ui_fragment::Fragment;
+use webui_protocol::FragmentList;
 
 const PRESERVING_TAGS: &[&str] = &["pre", "listing", "textarea", "xmp"];
 const ORDINARY_TAGS: &[&str] = &["div", "section", "article"];

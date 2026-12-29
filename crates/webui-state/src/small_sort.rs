@@ -6,9 +6,19 @@
 
 use std::cmp::Ordering;
 
+/// Unstable sort in-place in ascending `Ord` order.
+#[inline]
+pub fn sort<T: Ord>(slice: &mut [T]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    slice.sort_unstable();
+
+    #[cfg(target_arch = "wasm32")]
+    heapsort_by(slice, T::cmp);
+}
+
 /// Unstable sort in-place using a comparator.
 #[inline]
-pub(crate) fn sort_unstable_by<T, F>(slice: &mut [T], compare: F)
+pub fn sort_unstable_by<T, F>(slice: &mut [T], compare: F)
 where
     F: FnMut(&T, &T) -> Ordering,
 {
@@ -21,7 +31,7 @@ where
 
 /// Unstable sort in-place by key.
 #[inline]
-pub(crate) fn sort_unstable_by_key<T, K, F>(slice: &mut [T], key: F)
+pub fn sort_unstable_by_key<T, K, F>(slice: &mut [T], key: F)
 where
     K: Ord,
     F: FnMut(&T) -> K,
@@ -38,7 +48,7 @@ where
 
 /// Stable sort in-place using a comparator (preserves equal-element input order).
 #[inline]
-pub(crate) fn sort_by<T: Copy, F>(slice: &mut [T], compare: F)
+pub fn sort_by<T: Copy, F>(slice: &mut [T], compare: F)
 where
     F: FnMut(&T, &T) -> Ordering,
 {

@@ -3050,11 +3050,19 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let has_key_group = chunks
             .iter()
             .any(|ch| matches!(ch, UnifiedChunk::KeyGroup { .. }));
+        let has_zero_mask_group = is_bm
+            && chunks.iter().any(|ch| {
+                matches!(
+                    ch,
+                    UnifiedChunk::KeyGroup { keys, .. }
+                        if keys.is_empty() || self.keys_mask(keys) == 0
+                )
+            });
         let has_pb_run = chunks.iter().any(|ch| matches!(ch, UnifiedChunk::PbRun(_)));
         let needs_f = if single_key.is_some() {
             c_len > 0 || r_len > 0
         } else if is_bm {
-            c_len > 0 || r_len > 0 || !descent_cases.is_empty()
+            c_len > 0 || r_len > 0 || !descent_cases.is_empty() || has_zero_mask_group
         } else {
             has_key_group || !descent_cases.is_empty()
         };
@@ -3363,7 +3371,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             if !omit_key_guard {
                 if self.is_bitmask() {
                     let mask = self.keys_mask(keys);
-                    let _ = writeln!(pb.body, "  if(_m&{mask}){{");
+                    if mask == 0 {
+                        pb.body.push_str("  if(_f){\n");
+                    } else {
+                        let _ = writeln!(pb.body, "  if(_m&{mask}){{");
+                    }
                 } else {
                     pb.body.push_str("  if(_f");
                     for key in keys {

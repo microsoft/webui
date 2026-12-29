@@ -252,7 +252,7 @@ that loads the release `microsoft-webui-node` artifact through the
 public `@microsoft/webui` API. Unlike a Rust benchmark, it includes
 V8/N-API string and callback crossings:
 
-- **Protocol construction:** Node `Buffer` to protobuf decode/index after the addon is loaded
+- **Protocol construction:** Node `Buffer` to `WUP2` binary decode/index after the addon is loaded
 - **JSON-string render:** N-API conversion, JSON parse, Rust render,
   and the returned UTF-8 Node `Buffer`
 - **Object render:** the same path plus public-wrapper

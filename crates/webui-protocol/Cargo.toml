@@ -9,7 +9,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
-keywords = ["webui", "protocol", "protobuf", "binary", "serialization"]
+keywords = ["webui", "protocol", "wup2", "binary", "serialization"]
 categories = ["encoding", "web-programming"]
 
 [lib]
