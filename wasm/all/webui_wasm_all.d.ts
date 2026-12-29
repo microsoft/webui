@@ -55,10 +55,10 @@ export class Protocol {
      */
     evictShard(shard_id: number): boolean;
     /**
-     * Decode a route-split shell envelope (`shell.<64-hex>.bin`).
+     * Decode a route-split `WUSHL02` shell envelope (`shell.<64-hex>.bin`).
      *
      * Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
-     * immediately after protobuf decode and before index construction.
+     * immediately after `WUP2` decode and before index construction.
      */
     static fromShell(shell_bytes: Uint8Array, plugin?: string | null): Protocol;
     /**
@@ -76,10 +76,10 @@ export class Protocol {
      */
     loadedShards(): Uint32Array;
     /**
-     * Decode protobuf bytes once for repeated rendering.
+     * Decode `WUP2` binary protocol bytes once for repeated rendering.
      *
      * Takes ownership of the copied wire buffer so it is freed back to the
-     * WASM allocator immediately after protobuf decoding, before runtime
+     * WASM allocator immediately after `WUP2` decoding, before runtime
      * indices are allocated.
      */
     constructor(protocol_bytes: Uint8Array, plugin?: string | null);
