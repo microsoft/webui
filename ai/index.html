@@ -1338,7 +1338,8 @@ changing the source files. Relative links start from the Markdown source
 directory; root-relative links start at <code>contentDir</code>. Query strings, fragments,
 and <code>basePath</code> are preserved. See
 <a href="/webui/reference/webui-press#markdown-page-links">Markdown page links</a>.</p><h2 id="server-integration">Server integration <a class="header-anchor" href="/webui/ai/#server-integration" aria-label="Link to Server integration">#</a></h2><p>Choose a supported <a href="/webui/build/integrations/">host binding</a>, load <code>protocol.bin</code>
-once, and reuse it with JSON state per request. Native bindings need a
+once, and reuse it with JSON state per request. In Rust, load it with
+<a href="/webui/build/integrations/rust"><code>Protocol::from_bytes</code></a>. Native bindings need a
 compatible platform library; WASM is a separate browser-hosted option. Rust
 hosts that prefer peak throughput over runtime <code>protocol.bin</code> hot-loading can
 also opt into build-time AOT codegen via <code>microsoft-webui-codegen-rust</code> in

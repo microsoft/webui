@@ -721,12 +721,12 @@ export function buildApp(files, entry, options) {
 }
 
 /**
- * Build protocol protobuf bytes from virtual files without rendering.
+ * Build WUP2 protocol bytes from virtual files without rendering.
  *
  * `dom` accepts `"shadow"` (default) or `"light"` for unwrapped components;
  * authored open Shadow roots remain Shadow in either mode.
  *
- * Returns the serialized `WebUIProtocol` as protobuf bytes. Templates with
+ * Returns the compiled WebUI protocol as WUP2 bytes. Templates with
  * lazy regions also need their template packs; use `buildApp` from the
  * combined WASM build, which returns both.
  * @param {any} files
@@ -830,7 +830,7 @@ function __wbg_get_imports() {
             const ret = getObject(arg0).call(getObject(arg1));
             return addHeapObject(ret);
         }, arguments); },
-        __wbg_call_7a4dd15c9d1acb6c: function() { return handleError(function (arg0, arg1, arg2) {
+        __wbg_call_1ef554f5897089f2: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = getObject(arg0).call(getObject(arg1), getObject(arg2));
             return addHeapObject(ret);
         }, arguments); },
@@ -842,7 +842,7 @@ function __wbg_get_imports() {
             const ret = Object.entries(getObject(arg0));
             return addHeapObject(ret);
         },
-        __wbg_get_b68290b59fa891c0: function() { return handleError(function (arg0, arg1) {
+        __wbg_get_52f06c922bbaf155: function() { return handleError(function (arg0, arg1) {
             const ret = Reflect.get(getObject(arg0), getObject(arg1));
             return addHeapObject(ret);
         }, arguments); },
@@ -928,15 +928,15 @@ function __wbg_get_imports() {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
             return addHeapObject(ret);
         },
-        __wbg_new_js_error_181820bd6313e2d5: function(arg0, arg1) {
+        __wbg_new_js_error_97fbf4eb9bc8d796: function(arg0, arg1) {
             const ret = new Error(getStringFromWasm0(arg0, arg1));
             return addHeapObject(ret);
         },
-        __wbg_new_js_object_103b63729a9d3eab: function() {
+        __wbg_new_js_object_28e72cedd7c18df5: function() {
             const ret = new Object();
             return addHeapObject(ret);
         },
-        __wbg_new_uint8_array_from_slice_60f63426a8be481a: function(arg0, arg1) {
+        __wbg_new_uint8_array_from_slice_b319d4c319c3c412: function(arg0, arg1) {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
             return addHeapObject(ret);
         },
@@ -951,7 +951,7 @@ function __wbg_get_imports() {
         __wbg_prototypesetcall_de8e0d9553586985: function(arg0, arg1, arg2) {
             Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), getObject(arg2));
         },
-        __wbg_set_48257e9d48a438e1: function() { return handleError(function (arg0, arg1, arg2) {
+        __wbg_set_40aed4418551eb5b: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = Reflect.set(getObject(arg0), getObject(arg1), getObject(arg2));
             return ret;
         }, arguments); },

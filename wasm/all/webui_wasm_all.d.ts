@@ -199,12 +199,12 @@ export class StreamingSession {
 export function buildApp(files: any, entry: string, options?: any | null): any;
 
 /**
- * Build protocol protobuf bytes from virtual files without rendering.
+ * Build WUP2 protocol bytes from virtual files without rendering.
  *
  * `dom` accepts `"shadow"` (default) or `"light"` for unwrapped components;
  * authored open Shadow roots remain Shadow in either mode.
  *
- * Returns the serialized `WebUIProtocol` as protobuf bytes. Templates with
+ * Returns the compiled WebUI protocol as WUP2 bytes. Templates with
  * lazy regions also need their template packs; use `buildApp` from the
  * combined WASM build, which returns both.
  */

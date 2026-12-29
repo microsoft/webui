@@ -14,7 +14,7 @@ WebAssembly bindings for the [WebUI](https://github.com/microsoft/webui) framewo
 | `parser` | `webui_wasm_parser.js` | `build_protocol` |
 | `all` | `webui_wasm_all.js` | Parser and handler exports |
 
-The default feature is `all`, which powers the online playground. Consumers that only need to render prebuilt protobuf protocol bytes should use the `handler` (or minimal `handler-lite`) bundle to avoid shipping parser code. Browser WASM bundles support plain SSR and the `"webui"` hydration plugin only (FAST plugins are excluded).
+The default feature is `all`, which powers the online playground. Consumers that only need to render a prebuilt `protocol.bin` should use the `handler` (or minimal `handler-lite`) bundle to avoid shipping parser code. Browser WASM bundles support plain SSR and the `"webui"` hydration plugin only (FAST plugins are excluded).
 
 Construct `Protocol` once from protocol bytes. It exposes `render`,
 `renderStream`, `renderPartial`, `tokens`, and `streamResponse`.
