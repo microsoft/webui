@@ -296,8 +296,8 @@ fn run(args: &BuildArgs) -> Result<()> {
     let result = webui::build(build_options).with_context(|| "Build failed")?;
     let js_ssr_source = match js_ssr_plugin {
         Some(plugin) => Some(
-            webui::emit_js_ssr(
-                &result.protocol,
+            webui::emit_js_ssr_from_protobuf(
+                &result.protocol_bytes,
                 &webui::JsSsrOptions {
                     default_entry: args.app_args.entry.clone(),
                     plugin,
