@@ -551,11 +551,6 @@ export function _lb(el: Element, name: string, val: boolean, prev: unknown): voi
   }
 }
 
-/** Cacheable primitive value or `_U` sentinel for non-null objects. */
-export function _pr(v: unknown): unknown {
-  return v == null || typeof v !== 'object' ? v : _U;
-}
-
 /** Patch a string attribute (`null`/`undefined` removes it). */
 export function _sa(node: Node | undefined, name: string, value: unknown): void {
   const el = node as Element | undefined;

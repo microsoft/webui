@@ -38,6 +38,7 @@ import {
 } from './element/diff.js';
 import {
   _mv,
+  _rs,
   containsAcrossShadow as hasDesc,
   deepActiveElement as activeEl,
   EMPTY,
@@ -187,9 +188,7 @@ function toInt(v: unknown, fb: number): number {
 }
 
 function readPath(h: AotHost, path: string, sc?: AotScope): unknown {
-  const d = path.indexOf('.'), r = d < 0 ? path : path.slice(0, d);
-  for (let c = sc; c; c = c.p) if (c.n === r) return d < 0 ? c.v : dotWalk(c.v, path, d + 1);
-  const b = h.$a(r) ? (h as unknown as Record<string, unknown>)[r] : h.$ts?.[r];
+  const d = path.indexOf('.'), b = _rs(h, sc, d < 0 ? path : path.slice(0, d));
   return d < 0 ? b : dotWalk(b, path, d + 1);
 }
 
@@ -275,20 +274,16 @@ function setRowAria(el: Element | null, g: number, tot: number, isList: boolean,
 const getSeeds = (): VirtualSeedV1[] | undefined =>
   typeof window < 'u' ? (window.__webui as { virtualSeeds?: VirtualSeedV1[] } | undefined)?.virtualSeeds : undefined;
 
-function takeSeed(id: number): VirtualSeedV1 | undefined {
-  const arr = Number.isFinite(id) ? getSeeds() : undefined;
+function parseSeed(el: Element): VirtualSeedV1 | undefined {
+  const raw = el.getAttribute('data-wv-seed');
+  if (!raw) return;
+  el.removeAttribute('data-wv-seed');
+  const id = Number(raw), arr = Number.isFinite(id) ? getSeeds() : undefined;
   const i = Array.isArray(arr) ? arr.findIndex((s) => s?.id === id) : -1;
   if (i < 0) return;
   const s = arr!.splice(i, 1)[0];
   if (!arr!.length) delete (window.__webui as Record<string, unknown>).virtualSeeds;
   return s;
-}
-
-function parseSeed(el: Element): VirtualSeedV1 | undefined {
-  const raw = el.getAttribute('data-wv-seed');
-  if (!raw) return;
-  el.removeAttribute('data-wv-seed');
-  return takeSeed(Number(raw));
 }
 
 function snapSeeds(root: ParentNode | null | undefined, doc?: Document | null): void {
