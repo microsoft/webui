@@ -5,11 +5,11 @@
 //!
 //! This module handles the evaluation of condition expressions in WebUI templates.
 
-#[cfg(feature = "compiler-ir")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 use std::borrow::Cow;
 use std::fmt;
 
-#[cfg(feature = "compiler-ir")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 use serde_json::Value;
 use webui_protocol::compact::cond_bytecode::{
     COND_OP_AND_SKIP, COND_OP_ERR_INVALID, COND_OP_ERR_MIXED, COND_OP_ERR_TOO_MANY, COND_OP_IDENT,
@@ -64,7 +64,7 @@ pub type Result<T> = std::result::Result<T, ExpressionError>;
 ///
 /// Missing identifier paths are falsy operands. Missing values used by
 /// comparison predicates remain evaluation errors.
-#[cfg(feature = "compiler-ir")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 pub fn evaluate(condition: &ConditionExpr, state: &Value) -> Result<bool> {
     evaluate_state(condition, state)
 }
@@ -242,7 +242,7 @@ fn eval_predicate_strs<R: ValueResolver>(
 /// returns the resolved value. This allows callers to provide merged views
 /// (e.g., local variables overlaid on global state) without cloning the
 /// entire state tree.
-#[cfg(feature = "compiler-ir")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 pub fn evaluate_with_resolver<'a, F>(condition: &ConditionExpr, resolver: F) -> Result<bool>
 where
     F: Fn(&str) -> Option<Cow<'a, Value>>,
@@ -266,10 +266,10 @@ where
     }
 }
 
-#[cfg(feature = "compiler-ir")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 struct CowValueResolver<F>(F);
 
-#[cfg(feature = "compiler-ir")]
+#[cfg(all(feature = "compiler-ir", feature = "serde-json"))]
 impl<'a, F> ValueResolver for CowValueResolver<F>
 where
     F: Fn(&str) -> Option<Cow<'a, Value>>,
@@ -565,7 +565,11 @@ fn extract_number(val: StateRef<'_>) -> Result<f64> {
 #[cold]
 #[inline(never)]
 fn non_numeric_error(val: StateRef<'_>) -> ExpressionError {
-    ExpressionError::TypeError(format!("Cannot convert to number: {val:?}"))
+    let kind = val.kind_name();
+    let mut msg = String::with_capacity("Cannot convert to number: ".len() + kind.len());
+    msg.push_str("Cannot convert to number: ");
+    msg.push_str(kind);
+    ExpressionError::TypeError(msg)
 }
 
 fn parse_string_number(s: &str) -> Result<f64> {

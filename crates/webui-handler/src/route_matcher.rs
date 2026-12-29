@@ -35,6 +35,8 @@ pub(crate) enum SegmentPattern {
     Splat(String),
 }
 
+type CompiledRouteEntry = (Box<str>, Box<[SegmentPattern]>);
+
 /// Immutable index of pre-compiled authored route patterns.
 ///
 /// Absolute paths are matched from the request root. Relative paths reuse the
@@ -42,27 +44,34 @@ pub(crate) enum SegmentPattern {
 /// route segments, so request values never become cache keys.
 #[derive(Debug)]
 pub(crate) struct CompiledRouteIndex {
-    patterns: HashMap<String, Vec<SegmentPattern>>,
+    // Sorted by authored route template string; avoids `HashMap<String, Vec<SegmentPattern>>`
+    // hash-table overhead and codegen while keeping O(log N) lookup.
+    patterns: Box<[CompiledRouteEntry]>,
 }
 
 impl CompiledRouteIndex {
     /// Compile every authored route path in the compact protocol.
     #[must_use]
     pub(crate) fn new(protocol: &CompactProtocol) -> Self {
-        let mut patterns = HashMap::with_capacity(protocol.routes.len());
-        for route in &protocol.routes {
-            let path = protocol.str(route.path);
-            if !patterns.contains_key(path) {
-                patterns.insert(path.to_owned(), parse_template(path));
-            }
-        }
+        let mut raw_paths: Vec<&str> = protocol
+            .routes
+            .iter()
+            .map(|route| protocol.str(route.path))
+            .collect();
+        crate::small_sort::sort(&mut raw_paths);
+        raw_paths.dedup();
+        let patterns = raw_paths
+            .into_iter()
+            .map(|path| (Box::from(path), parse_template(path).into_boxed_slice()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self { patterns }
     }
 
     #[must_use]
     pub(crate) fn empty() -> Self {
         Self {
-            patterns: HashMap::new(),
+            patterns: Box::new([]),
         }
     }
 
@@ -71,7 +80,11 @@ impl CompiledRouteIndex {
     }
 
     fn get(&self, template: &str) -> Option<&[SegmentPattern]> {
-        self.patterns.get(template).map(Vec::as_slice)
+        let idx = self
+            .patterns
+            .binary_search_by(|(pattern, _)| pattern.as_ref().cmp(template))
+            .ok()?;
+        Some(&self.patterns[idx].1)
     }
 }
 

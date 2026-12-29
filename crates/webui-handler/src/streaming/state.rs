@@ -3,12 +3,16 @@
 
 //! Request-local state shared by the continuation VM and wire serializer.
 
+#[cfg(feature = "serde-json")]
 use crate::hydration_reads::SnapshotInput;
+#[cfg(feature = "serde-json")]
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 use super::root::{ComponentHostOrigin, PendingStreamingRoot};
-use super::state_ref::{ChangedStateKeys, RangeStateHistory};
+#[cfg(feature = "serde-json")]
+use super::state_ref::ChangedStateKeys;
+use super::state_ref::RangeStateHistory;
 use super::streaming_boundary_error;
 use crate::{route_handler, HandlerError, Result, WebUIProcessContext};
 
@@ -213,11 +217,13 @@ impl StreamingProgress {
         self.record_inline_style_source_index(index, ineligible)
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     pub(crate) fn has_active_boundary(&self) -> bool {
         self.active_boundary.is_some()
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     pub(crate) fn current_span_id(&self) -> Option<u32> {
         self.current_span
@@ -266,6 +272,7 @@ impl<'data, 'progress> StreamingRenderState<'data, 'progress> {
         }
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     pub(crate) fn component_name(&self, index: u32) -> Option<&'data str> {
         self.component_reachability.name(index)
@@ -301,6 +308,7 @@ pub(super) fn increment_streaming_record_sequence(
     Ok(())
 }
 
+#[cfg(feature = "serde-json")]
 impl SnapshotInput<'_> {
     fn overlay(self, target: &mut Map<String, Value>, key: &str) -> bool {
         let slot = match target.get_mut(key) {
@@ -313,6 +321,7 @@ impl SnapshotInput<'_> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 #[inline]
 fn overlay_whole_key(
     target: &mut Map<String, Value>,
@@ -327,6 +336,7 @@ fn overlay_whole_key(
     false
 }
 
+#[cfg(feature = "serde-json")]
 #[inline]
 fn overlay_event_root(
     target: &mut Map<String, Value>,
@@ -349,6 +359,7 @@ fn overlay_event_root(
     false
 }
 
+#[cfg(feature = "serde-json")]
 #[inline]
 fn overlay_selected_entry(
     target: &mut Map<String, Value>,
@@ -379,6 +390,7 @@ fn overlay_selected_entry(
 /// tree for data the snapshot already holds. Keys that do change reuse their
 /// existing entry, letting [`serde_json::Value::clone_from`] reuse the previous
 /// value's buffers.
+#[cfg(feature = "serde-json")]
 pub(super) fn overlay_selected_state(
     target: &mut Map<String, Value>,
     mut input: SnapshotInput<'_>,
@@ -447,6 +459,7 @@ pub(super) fn overlay_selected_state(
 /// Same patch semantics as [`overlay_selected_state`]: omitted keys keep their
 /// snapshot value, nothing is removed, and an unchanged subtree is neither
 /// copied nor reallocated.
+#[cfg(feature = "serde-json")]
 pub(crate) fn overlay_full_state(
     frozen: &mut serde_json::Value,
     state: &serde_json::Value,
@@ -484,6 +497,7 @@ pub(crate) fn overlay_full_state(
 }
 
 /// Move every top-level caller-owned value into the continuation snapshot.
+#[cfg(feature = "serde-json")]
 pub(crate) fn overlay_full_state_owned(
     frozen: &mut serde_json::Value,
     state: serde_json::Value,

@@ -23,15 +23,18 @@ crate-type = ["cdylib", "rlib"]
 default = ["all"]
 all = ["handler", "parser", "microsoft-webui-handler/packs", "dep:serde"]
 handler = ["handler-lite", "handler-streaming", "handler-partial", "handler-shards", "microsoft-webui-handler/streaming-tape"]
-# Minimal buffered SSR + WebUI hydration handler (`Protocol::new`, `render`, `renderStream`, `tokens`).
-handler-lite = ["dep:microsoft-webui-handler"]
+# Ultra-compact pure buffered SSR + WebUI hydration (`Protocol::new`, `render`, `renderStream`, `tokens`),
+# omitting optional virtual-SSR, MPA speculation rules, lazy-region selection, and narrow read plans.
+handler-core = ["dep:microsoft-webui-handler", "microsoft-webui-handler/slim-core"]
+# Minimal full-feature buffered SSR + WebUI hydration handler (`Protocol::new`, `render`, `renderStream`, `tokens`).
+handler-lite = ["handler-core", "microsoft-webui-handler/full-ssr"]
 # Progressive `StreamingSession` exports (`Protocol::streamResponse`).
 handler-streaming = ["handler-lite", "microsoft-webui-handler/streaming-tape"]
 # Partial-navigation exports (`renderPartial`).
-handler-partial = ["handler-lite", "dep:serde_json"]
+handler-partial = ["handler-lite"]
 # Opt-in route-split protocol sharding (`Protocol.fromShell`, `prepareShardRoute`, `loadShard`, `evictShard`).
 handler-shards = ["handler-lite", "microsoft-webui-handler/shards", "microsoft-webui-protocol/shards"]
-parser = ["dep:microsoft-webui-parser", "dep:serde-wasm-bindgen", "dep:serde_json", "microsoft-webui-protocol/serde", "microsoft-webui-protocol/projection-manifest", "microsoft-webui-protocol/content-identity"]
+parser = ["dep:microsoft-webui-parser", "dep:js-sys", "dep:serde-wasm-bindgen", "dep:serde_json", "microsoft-webui-protocol/serde", "microsoft-webui-protocol/projection-manifest", "microsoft-webui-protocol/content-identity"]
 
 [dependencies]
 microsoft-webui-parser = { path = "../webui-parser", version = "3.6.2", default-features = false, optional = true }
@@ -40,7 +43,7 @@ microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", defa
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true }
-js-sys = { workspace = true }
+js-sys = { workspace = true, optional = true }
 serde-wasm-bindgen = { workspace = true, optional = true }
 
 [lints]

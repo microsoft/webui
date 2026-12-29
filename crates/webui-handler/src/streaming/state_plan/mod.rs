@@ -20,7 +20,6 @@ mod signature;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -118,6 +117,7 @@ impl ContinuationStatePlan {
 
     /// True when iterating `incoming_len` entries of a `serde_json::Map`
     /// (`BTreeMap`) and binary-searching `self` beats `plan_len` map lookups.
+    #[cfg(feature = "serde-json")]
     #[inline]
     pub(crate) fn prefer_incoming_scan_for_json(&self, incoming_len: usize) -> bool {
         let plan_len = self.total_key_count();
@@ -283,13 +283,16 @@ impl EntryContinuationPlan {
 }
 
 struct CachedRoutePlan {
+    key: Arc<[RouteSelectionKey]>,
     plan: PreparedContinuationStatePlan,
     referenced: AtomicBool,
 }
 
 struct RoutePlanCacheInner {
-    entries: HashMap<Arc<[RouteSelectionKey]>, CachedRoutePlan>,
-    ring: Vec<Arc<[RouteSelectionKey]>>,
+    // Ring slots hold entries in Clock-hand order; `order` stores slot indices
+    // sorted by `slots[slot].key` for O(log N) lookup without `HashMap` bloat.
+    slots: Vec<CachedRoutePlan>,
+    order: Vec<usize>,
     clock_hand: usize,
     capacity: usize,
 }
@@ -297,11 +300,23 @@ struct RoutePlanCacheInner {
 impl RoutePlanCacheInner {
     fn new(capacity: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            ring: Vec::new(),
+            slots: Vec::new(),
+            order: Vec::new(),
             clock_hand: 0,
             capacity,
         }
+    }
+
+    #[inline]
+    fn find_slot(&self, key: &[RouteSelectionKey]) -> std::result::Result<usize, usize> {
+        self.order
+            .binary_search_by(|&slot| self.slots[slot].key.as_ref().cmp(key))
+    }
+
+    #[inline]
+    fn get(&self, key: &[RouteSelectionKey]) -> Option<&CachedRoutePlan> {
+        let pos = self.find_slot(key).ok()?;
+        Some(&self.slots[self.order[pos]])
     }
 
     fn get_or_insert(
@@ -309,7 +324,8 @@ impl RoutePlanCacheInner {
         key: Arc<[RouteSelectionKey]>,
         plan: PreparedContinuationStatePlan,
     ) -> Result<Arc<ContinuationStatePlan>> {
-        if let Some(existing) = self.entries.get(key.as_ref()) {
+        if let Ok(pos) = self.find_slot(key.as_ref()) {
+            let existing = &self.slots[self.order[pos]];
             mark_referenced(&existing.referenced);
             return existing.plan.resolve().map(Arc::clone);
         }
@@ -318,15 +334,18 @@ impl RoutePlanCacheInner {
             return result;
         }
         let cached = CachedRoutePlan {
+            key,
             plan,
             referenced: AtomicBool::new(true),
         };
-        if self.entries.len() < self.capacity {
-            self.ring.push(Arc::clone(&key));
-            self.entries.insert(key, cached);
+        if self.slots.len() < self.capacity {
+            let slot = self.slots.len();
+            let insert_pos = self.find_slot(cached.key.as_ref()).unwrap_or_else(|p| p);
+            self.slots.push(cached);
+            self.order.insert(insert_pos, slot);
             return result;
         }
-        let ring_len = self.ring.len();
+        let ring_len = self.slots.len();
         if ring_len == 0 {
             return result;
         }
@@ -335,14 +354,13 @@ impl RoutePlanCacheInner {
         loop {
             let slot = self.clock_hand % ring_len;
             self.clock_hand = (slot + 1) % ring_len;
-            let should_evict = self
-                .entries
-                .get(&self.ring[slot])
-                .is_none_or(|entry| !entry.referenced.swap(false, Ordering::Relaxed));
-            if should_evict {
-                let evicted = std::mem::replace(&mut self.ring[slot], Arc::clone(&key));
-                self.entries.remove(&evicted);
-                self.entries.insert(key, cached);
+            if !self.slots[slot].referenced.swap(false, Ordering::Relaxed) {
+                if let Ok(old_pos) = self.find_slot(self.slots[slot].key.as_ref()) {
+                    self.order.remove(old_pos);
+                }
+                let new_pos = self.find_slot(cached.key.as_ref()).unwrap_or_else(|p| p);
+                self.slots[slot] = cached;
+                self.order.insert(new_pos, slot);
                 return result;
             }
         }
@@ -397,7 +415,7 @@ impl RouteScopedPlanCache {
             .map(Arc::clone);
         }
         if let Ok(guard) = self.cache.read() {
-            if let Some(cached) = guard.entries.get(signature.as_slice()) {
+            if let Some(cached) = guard.get(signature.as_slice()) {
                 mark_referenced(&cached.referenced);
                 return cached.plan.resolve().map(Arc::clone);
             }
@@ -412,7 +430,7 @@ impl RouteScopedPlanCache {
 
     #[cfg(test)]
     pub(crate) fn cached_len(&self) -> usize {
-        self.cache.read().map_or(0, |guard| guard.entries.len())
+        self.cache.read().map_or(0, |guard| guard.slots.len())
     }
 }
 

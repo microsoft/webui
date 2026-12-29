@@ -10,8 +10,11 @@ use std::hash::BuildHasher;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(feature = "serde-json")]
 use serde::ser::{SerializeMap, SerializeSeq};
+#[cfg(feature = "serde-json")]
 use serde::{Serialize, Serializer};
+#[cfg(feature = "serde-json")]
 use serde_json::{Map, Number, Value};
 
 use crate::tape::{TapeObj, TapeSeq};
@@ -21,8 +24,10 @@ use crate::tape::{TapeObj, TapeSeq};
 /// State objects reached from templates are usually small records (list items,
 /// nested settings). Comparing a handful of keys is cheaper than hashing or
 /// tree-walking the lookup key.
+#[cfg(feature = "serde-json")]
 pub(crate) const LINEAR_MEMBER_LOOKUP_MAX: usize = 8;
 
+#[cfg(feature = "serde-json")]
 #[inline]
 pub(crate) fn json_object_member<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
     if map.len() <= LINEAR_MEMBER_LOOKUP_MAX {
@@ -50,8 +55,10 @@ pub(crate) enum StateRefRepr<'a> {
     Float(f64),
     Str(&'a str),
     /// Borrowed `serde_json::Value::Array`.
+    #[cfg(feature = "serde-json")]
     JsonArray(&'a [Value]),
     /// Borrowed `serde_json::Value::Object`.
+    #[cfg(feature = "serde-json")]
     JsonObject(&'a Map<String, Value>),
     TapeArray(TapeSeq<'a>),
     TapeObject(TapeObj<'a>),
@@ -78,6 +85,7 @@ pub struct StateArrayRef<'a>(pub(crate) StateArrayRepr<'a>);
 
 #[derive(Clone, Copy)]
 pub(crate) enum StateArrayRepr<'a> {
+    #[cfg(feature = "serde-json")]
     Json(&'a [Value]),
     Tape(TapeSeq<'a>),
     Dyn(&'a dyn StateSeq),
@@ -89,6 +97,7 @@ pub struct StateObjectRef<'a>(pub(crate) StateObjectRepr<'a>);
 
 #[derive(Clone, Copy)]
 pub(crate) enum StateObjectRepr<'a> {
+    #[cfg(feature = "serde-json")]
     Json(&'a Map<String, Value>),
     Tape(TapeObj<'a>),
     Dyn(&'a dyn StateObject),
@@ -103,6 +112,7 @@ pub trait StateSource {
 
     /// Borrow the underlying [`serde_json::Value`] directly when this source
     /// already is a `serde_json::Value`, avoiding cloning for legacy `&Value` hooks.
+    #[cfg(feature = "serde-json")]
     #[must_use]
     #[inline]
     fn as_json_value(&self) -> Option<&Value> {
@@ -272,6 +282,7 @@ impl<'a> StateRef<'a> {
     #[inline]
     pub fn from_array_ref(array: StateArrayRef<'a>) -> Self {
         match array.0 {
+            #[cfg(feature = "serde-json")]
             StateArrayRepr::Json(slice) => Self(StateRefRepr::JsonArray(slice)),
             StateArrayRepr::Tape(seq) => Self(StateRefRepr::TapeArray(seq)),
             StateArrayRepr::Dyn(seq) => Self(StateRefRepr::DynArray(seq)),
@@ -283,6 +294,7 @@ impl<'a> StateRef<'a> {
     #[inline]
     pub fn from_object_ref(object: StateObjectRef<'a>) -> Self {
         match object.0 {
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => Self(StateRefRepr::JsonObject(map)),
             StateObjectRepr::Tape(obj) => Self(StateRefRepr::TapeObject(obj)),
             StateObjectRepr::Dyn(obj) => Self(StateRefRepr::DynObject(obj)),
@@ -290,6 +302,7 @@ impl<'a> StateRef<'a> {
     }
 
     /// Construct a [`StateRef`] directly from a [`serde_json::Value`].
+    #[cfg(feature = "serde-json")]
     #[must_use]
     #[inline]
     pub fn from_json_value(value: &'a Value) -> Self {
@@ -334,9 +347,11 @@ impl<'a> StateRef<'a> {
             StateRefRepr::Uint(u) => StateKind::Uint(u),
             StateRefRepr::Float(f) => StateKind::Float(f),
             StateRefRepr::Str(s) => StateKind::Str(s),
+            #[cfg(feature = "serde-json")]
             StateRefRepr::JsonArray(s) => StateKind::Array(StateArrayRef(StateArrayRepr::Json(s))),
             StateRefRepr::TapeArray(s) => StateKind::Array(StateArrayRef(StateArrayRepr::Tape(s))),
             StateRefRepr::DynArray(s) => StateKind::Array(StateArrayRef(StateArrayRepr::Dyn(s))),
+            #[cfg(feature = "serde-json")]
             StateRefRepr::JsonObject(m) => {
                 StateKind::Object(StateObjectRef(StateObjectRepr::Json(m)))
             }
@@ -398,6 +413,25 @@ impl<'a> StateRef<'a> {
         }
     }
 
+    /// Returns a static human-readable type name for diagnostics without
+    /// pulling in `core::fmt::Debug` / `core::unicode` formatting tables.
+    #[must_use]
+    #[inline]
+    pub fn kind_name(self) -> &'static str {
+        match self.0 {
+            StateRefRepr::Null => "null",
+            StateRefRepr::Bool(_) => "boolean",
+            StateRefRepr::Int(_) | StateRefRepr::Uint(_) | StateRefRepr::Float(_) => "number",
+            StateRefRepr::Str(_) => "string",
+            #[cfg(feature = "serde-json")]
+            StateRefRepr::JsonArray(_) => "array",
+            StateRefRepr::TapeArray(_) | StateRefRepr::DynArray(_) => "array",
+            #[cfg(feature = "serde-json")]
+            StateRefRepr::JsonObject(_) => "object",
+            StateRefRepr::TapeObject(_) | StateRefRepr::DynObject(_) => "object",
+        }
+    }
+
     /// Returns the numeric value as `f64` if this is a number.
     #[must_use]
     #[inline]
@@ -415,6 +449,7 @@ impl<'a> StateRef<'a> {
     #[inline]
     pub fn as_array(self) -> Option<StateArrayRef<'a>> {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateRefRepr::JsonArray(s) => Some(StateArrayRef(StateArrayRepr::Json(s))),
             StateRefRepr::TapeArray(s) => Some(StateArrayRef(StateArrayRepr::Tape(s))),
             StateRefRepr::DynArray(s) => Some(StateArrayRef(StateArrayRepr::Dyn(s))),
@@ -427,6 +462,7 @@ impl<'a> StateRef<'a> {
     #[inline]
     pub fn as_object(self) -> Option<StateObjectRef<'a>> {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateRefRepr::JsonObject(m) => Some(StateObjectRef(StateObjectRepr::Json(m))),
             StateRefRepr::TapeObject(o) => Some(StateObjectRef(StateObjectRepr::Tape(o))),
             StateRefRepr::DynObject(o) => Some(StateObjectRef(StateObjectRepr::Dyn(o))),
@@ -448,12 +484,32 @@ impl<'a> StateRef<'a> {
             StateRefRepr::Uint(u) => u != 0,
             StateRefRepr::Float(f) => f != 0.0,
             StateRefRepr::Str(s) => !s.is_empty(),
+            #[cfg(feature = "serde-json")]
             StateRefRepr::JsonArray(s) => !s.is_empty(),
             StateRefRepr::TapeArray(s) => !s.is_empty(),
             StateRefRepr::DynArray(s) => !s.state_is_empty(),
+            #[cfg(feature = "serde-json")]
             StateRefRepr::JsonObject(m) => !m.is_empty(),
             StateRefRepr::TapeObject(o) => !o.is_empty(),
             StateRefRepr::DynObject(o) => !o.state_is_empty(),
+        }
+    }
+
+    /// Append canonical JSON bytes for a tape-backed array or object directly
+    /// into `out`, copying validated raw slices for every canonical leaf/subtree.
+    /// Returns `true` if handled by the tape fast path, or `false` if this value
+    /// is not tape-backed.
+    pub fn write_tape_canonical_json_bytes(self, out: &mut Vec<u8>) -> bool {
+        match self.0 {
+            StateRefRepr::TapeArray(seq) => {
+                seq.write_canonical_json_into(out);
+                true
+            }
+            StateRefRepr::TapeObject(obj) => {
+                obj.write_canonical_json_into(out);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -461,21 +517,12 @@ impl<'a> StateRef<'a> {
     /// array or object directly into `out`, copying validated raw slices for
     /// every canonical leaf/subtree. Returns `Ok(true)` if handled by the tape
     /// fast path, or `Ok(false)` if this value is not tape-backed.
+    #[cfg(feature = "serde-json")]
     pub fn write_tape_canonical_json(
         self,
         out: &mut Vec<u8>,
     ) -> std::result::Result<bool, serde_json::Error> {
-        match self.0 {
-            StateRefRepr::TapeArray(seq) => {
-                seq.write_canonical_json_into(out)?;
-                Ok(true)
-            }
-            StateRefRepr::TapeObject(obj) => {
-                obj.write_canonical_json_into(out)?;
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
+        Ok(self.write_tape_canonical_json_bytes(out))
     }
 
     /// Returns a compact, validated raw JSON span when backed directly by a
@@ -497,7 +544,14 @@ impl<'a> StateRef<'a> {
         self.as_object()?.get(key)
     }
 
+    /// Materialize this borrowed value into an owned [`crate::OwnedValue`] iteratively.
+    #[must_use]
+    pub fn to_owned_value(self) -> crate::OwnedValue {
+        crate::OwnedValue::from_state_ref(self)
+    }
+
     /// Materialize this borrowed value into an owned [`serde_json::Value`] iteratively.
+    #[cfg(feature = "serde-json")]
     #[must_use]
     pub fn to_value(self) -> Value {
         let mut stack = Vec::new();
@@ -643,30 +697,15 @@ fn format_i64_stack(value: i64, buf: &mut [u8; 48]) -> &str {
 #[cold]
 #[inline(never)]
 pub(crate) fn format_f64_stack(value: f64, buf: &mut [u8; 48]) -> Option<&str> {
-    use std::fmt::Write as _;
-
-    struct SliceFmt<'a> {
-        buf: &'a mut [u8; 48],
-        len: usize,
+    if !value.is_finite() {
+        return None;
     }
-    impl fmt::Write for SliceFmt<'_> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            let bytes = s.as_bytes();
-            let end = self.len.checked_add(bytes.len()).ok_or(fmt::Error)?;
-            self.buf
-                .get_mut(self.len..end)
-                .ok_or(fmt::Error)?
-                .copy_from_slice(bytes);
-            self.len = end;
-            Ok(())
-        }
-    }
-
-    let number = Number::from_f64(value)?;
-    let mut writer = SliceFmt { buf, len: 0 };
-    write!(&mut writer, "{number}").ok()?;
-    let len = writer.len;
-    std::str::from_utf8(&buf[..len]).ok()
+    let mut zbuf = zmij::Buffer::new();
+    let formatted = zbuf.format_finite(value);
+    let bytes = formatted.as_bytes();
+    let dst = buf.get_mut(..bytes.len())?;
+    dst.copy_from_slice(bytes);
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
 #[cold]
@@ -720,6 +759,7 @@ fn deep_equals<'l, 'r>(left: StateRef<'l>, right: StateRef<'r>) -> bool {
     true
 }
 
+#[cfg(feature = "serde-json")]
 enum BuildFrame<'a> {
     Array {
         arr: StateArrayRef<'a>,
@@ -740,6 +780,7 @@ enum BuildFrame<'a> {
     },
 }
 
+#[cfg(feature = "serde-json")]
 fn enter_to_value<'a>(value: StateRef<'a>, stack: &mut Vec<BuildFrame<'a>>) -> Option<Value> {
     match value.0 {
         StateRefRepr::Null => Some(Value::Null),
@@ -790,6 +831,7 @@ fn enter_to_value<'a>(value: StateRef<'a>, stack: &mut Vec<BuildFrame<'a>>) -> O
     }
 }
 
+#[cfg(feature = "serde-json")]
 fn drain_to_value_stack(mut stack: Vec<BuildFrame<'_>>) -> Value {
     let mut completed: Option<Value> = None;
     while let Some(top) = stack.last_mut() {
@@ -887,15 +929,31 @@ fn strict_shallow_equals<const ALLOW_RAW_SCAN: bool>(
                 None
             }
         }
-        (
-            StateRefRepr::JsonArray(_) | StateRefRepr::TapeArray(_) | StateRefRepr::DynArray(_),
-            StateRefRepr::JsonArray(_) | StateRefRepr::TapeArray(_) | StateRefRepr::DynArray(_),
-        )
-        | (
-            StateRefRepr::JsonObject(_) | StateRefRepr::TapeObject(_) | StateRefRepr::DynObject(_),
-            StateRefRepr::JsonObject(_) | StateRefRepr::TapeObject(_) | StateRefRepr::DynObject(_),
-        ) => None,
+        (a, b) if a.is_array_repr() && b.is_array_repr() => None,
+        (a, b) if a.is_object_repr() && b.is_object_repr() => None,
         _ => Some(false),
+    }
+}
+
+impl StateRefRepr<'_> {
+    #[inline]
+    fn is_array_repr(self) -> bool {
+        match self {
+            #[cfg(feature = "serde-json")]
+            Self::JsonArray(_) => true,
+            Self::TapeArray(_) | Self::DynArray(_) => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn is_object_repr(self) -> bool {
+        match self {
+            #[cfg(feature = "serde-json")]
+            Self::JsonObject(_) => true,
+            Self::TapeObject(_) | Self::DynObject(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -973,6 +1031,7 @@ impl fmt::Debug for StateRef<'_> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 impl Serialize for StateRef<'_> {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -1003,6 +1062,7 @@ impl Serialize for StateRef<'_> {
     }
 }
 
+#[cfg(feature = "serde-json")]
 fn serialize_array_ref<S: Serializer>(
     array: StateArrayRef<'_>,
     serializer: S,
@@ -1016,6 +1076,7 @@ fn serialize_array_ref<S: Serializer>(
     seq.end()
 }
 
+#[cfg(feature = "serde-json")]
 fn serialize_object_ref<S: Serializer>(
     object: StateObjectRef<'_>,
     serializer: S,
@@ -1035,12 +1096,28 @@ fn serialize_object_ref<S: Serializer>(
     map.end()
 }
 
+struct EmptyStateSeq;
+
+impl StateSeq for EmptyStateSeq {
+    #[inline]
+    fn state_len(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    fn state_get(&self, _index: usize) -> Option<StateRef<'_>> {
+        None
+    }
+}
+
+static EMPTY_STATE_SEQ: EmptyStateSeq = EmptyStateSeq;
+
 impl<'a> StateArrayRef<'a> {
     /// Construct an empty borrowed array reference.
     #[must_use]
     #[inline]
     pub const fn empty() -> StateArrayRef<'static> {
-        StateArrayRef(StateArrayRepr::Json(&[]))
+        StateArrayRef(StateArrayRepr::Dyn(&EMPTY_STATE_SEQ))
     }
 
     /// Number of elements in the array.
@@ -1048,6 +1125,7 @@ impl<'a> StateArrayRef<'a> {
     #[inline]
     pub fn len(self) -> usize {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateArrayRepr::Json(slice) => slice.len(),
             StateArrayRepr::Tape(seq) => seq.len(),
             StateArrayRepr::Dyn(seq) => seq.state_len(),
@@ -1066,6 +1144,7 @@ impl<'a> StateArrayRef<'a> {
     #[inline]
     pub fn get(self, index: usize) -> Option<StateRef<'a>> {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateArrayRepr::Json(slice) => slice.get(index).map(StateRef::from_json_value),
             StateArrayRepr::Tape(seq) => seq.get(index),
             StateArrayRepr::Dyn(seq) => seq.state_get(index),
@@ -1094,6 +1173,7 @@ impl<'a> StateArrayRef<'a> {
     }
 
     /// Returns the underlying `serde_json::Value` slice if backed by `serde_json`.
+    #[cfg(feature = "serde-json")]
     #[must_use]
     #[inline]
     pub fn as_json_slice(self) -> Option<&'a [Value]> {
@@ -1150,6 +1230,7 @@ impl<'a> StateObjectRef<'a> {
     #[inline]
     pub fn len(self) -> usize {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => map.len(),
             StateObjectRepr::Tape(obj) => obj.len(),
             StateObjectRepr::Dyn(obj) => obj.state_len(),
@@ -1168,6 +1249,7 @@ impl<'a> StateObjectRef<'a> {
     #[inline]
     pub fn get(self, key: &str) -> Option<StateRef<'a>> {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => {
                 json_object_member(map, key).map(StateRef::from_json_value)
             }
@@ -1184,6 +1266,7 @@ impl<'a> StateObjectRef<'a> {
     pub fn get_hinted(self, key: &str, hint: &mut u32) -> Option<StateRef<'a>> {
         match self.0 {
             StateObjectRepr::Tape(obj) => obj.get_hinted(key, hint),
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => {
                 json_object_member(map, key).map(StateRef::from_json_value)
             }
@@ -1198,6 +1281,7 @@ impl<'a> StateObjectRef<'a> {
         match self.0 {
             StateObjectRepr::Tape(obj) => obj.get_with_raw(key),
             StateObjectRepr::Dyn(obj) => obj.state_get_with_raw(key),
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => {
                 json_object_member(map, key).map(|v| (StateRef::from_json_value(v), None))
             }
@@ -1211,6 +1295,7 @@ impl<'a> StateObjectRef<'a> {
         match self.0 {
             StateObjectRepr::Tape(obj) => obj.get_compact_raw_json(key),
             StateObjectRepr::Dyn(obj) => obj.state_get_with_raw(key).and_then(|(_, raw)| raw),
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(_) => None,
         }
     }
@@ -1233,6 +1318,7 @@ impl<'a> StateObjectRef<'a> {
     #[inline]
     pub fn contains_key(self, key: &str) -> bool {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => map.contains_key(key),
             StateObjectRepr::Tape(obj) => obj.contains_key(key),
             StateObjectRepr::Dyn(obj) => obj.state_contains_key(key),
@@ -1247,6 +1333,7 @@ impl<'a> StateObjectRef<'a> {
     pub fn has_webui_key(self) -> bool {
         match self.0 {
             StateObjectRepr::Tape(obj) => obj.has_webui_key(),
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => map.contains_key("$webui"),
             StateObjectRepr::Dyn(obj) => obj.state_contains_key("$webui"),
         }
@@ -1276,6 +1363,7 @@ impl<'a> StateObjectRef<'a> {
     #[inline]
     pub fn supports_raw_json(self) -> bool {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(_) => false,
             StateObjectRepr::Tape(_) => true,
             StateObjectRepr::Dyn(obj) => obj.state_supports_raw_json(),
@@ -1283,6 +1371,7 @@ impl<'a> StateObjectRef<'a> {
     }
 
     /// Returns the underlying `serde_json::Map` if backed by `serde_json`.
+    #[cfg(feature = "serde-json")]
     #[must_use]
     #[inline]
     pub fn as_json_map(self) -> Option<&'a Map<String, Value>> {
@@ -1296,6 +1385,7 @@ impl<'a> StateObjectRef<'a> {
     #[must_use]
     pub fn entry_at(self, index: usize) -> Option<(&'a str, StateRef<'a>)> {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => map
                 .iter()
                 .nth(index)
@@ -1308,6 +1398,7 @@ impl<'a> StateObjectRef<'a> {
     /// Visit every `(key, value)` entry without heap allocation.
     pub fn for_each_entry(self, visitor: &mut dyn FnMut(&'a str, StateRef<'a>)) {
         match self.0 {
+            #[cfg(feature = "serde-json")]
             StateObjectRepr::Json(map) => {
                 for (key, value) in map {
                     visitor(key.as_str(), StateRef::from_json_value(value));
@@ -1360,6 +1451,7 @@ impl<'a> StateObjectRef<'a> {
 // Built-in StateSource / StateObject / StateSeq implementations
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "serde-json")]
 impl StateSource for Value {
     #[inline]
     fn as_state_ref(&self) -> StateRef<'_> {
@@ -1481,6 +1573,7 @@ impl<T: StateSource + ?Sized> StateSource for &T {
         (**self).as_state_ref()
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     fn as_json_value(&self) -> Option<&Value> {
         (**self).as_json_value()
@@ -1493,6 +1586,7 @@ impl<T: StateSource + ?Sized> StateSource for &mut T {
         (**self).as_state_ref()
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     fn as_json_value(&self) -> Option<&Value> {
         (**self).as_json_value()
@@ -1505,6 +1599,7 @@ impl<T: StateSource + ?Sized> StateSource for Box<T> {
         (**self).as_state_ref()
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     fn as_json_value(&self) -> Option<&Value> {
         (**self).as_json_value()
@@ -1517,6 +1612,7 @@ impl<T: StateSource + ?Sized> StateSource for Arc<T> {
         (**self).as_state_ref()
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     fn as_json_value(&self) -> Option<&Value> {
         (**self).as_json_value()
@@ -1529,6 +1625,7 @@ impl<T: StateSource + ?Sized> StateSource for Rc<T> {
         (**self).as_state_ref()
     }
 
+    #[cfg(feature = "serde-json")]
     #[inline]
     fn as_json_value(&self) -> Option<&Value> {
         (**self).as_json_value()

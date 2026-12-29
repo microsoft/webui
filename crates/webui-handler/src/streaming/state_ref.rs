@@ -886,6 +886,7 @@ fn push_object_entries<'a>(
     total: &mut usize,
     stack: &mut Vec<StateRef<'a>>,
 ) {
+    #[cfg(feature = "serde-json")]
     if let Some(json_map) = map.as_json_map() {
         for (k, v) in json_map.iter().take(limit) {
             *total = total.saturating_add(k.len().saturating_add(3));

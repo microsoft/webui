@@ -3,14 +3,12 @@
 
 use std::collections::HashSet;
 
-use serde::{
-    ser::{SerializeMap, SerializeSeq},
-    Serialize, Serializer,
-};
-use serde_json::Value;
 use webui_protocol::compact::{CompactReadField, CompactReadPath, CompactReadPlan};
 use webui_protocol::CompactProtocol;
-use webui_state::{StateArrayRef, StateKind, StateObjectRef, StateRef};
+use webui_state::{
+    write_json_str, write_json_u64, write_state_ref_json, StateArrayRef, StateKind, StateObjectRef,
+    StateRef,
+};
 
 use super::{compact_string_length, invalid_plan, scope_is_active, ReadSelection, Selector};
 use crate::{write_script_safe_json_str, HandlerError, KeyView, ResponseWriter, Result};
@@ -50,6 +48,7 @@ impl<'a> ReadSelection<'a> {
         self.write_json_ordered(scratch, state, whole, false)
     }
 
+    #[cfg(feature = "serde-json")]
     pub(crate) fn write_partial_json(
         &self,
         scratch: &mut Vec<u8>,
@@ -78,7 +77,7 @@ impl<'a> ReadSelection<'a> {
             compact_lengths: false,
             todo: Vec::new(),
             frames: Vec::new(),
-            seen: HashSet::new(),
+            seen: Vec::new(),
         };
         walk.output.push(b'{');
         let mut first = true;
@@ -95,11 +94,11 @@ impl<'a> ReadSelection<'a> {
                     if let Some(raw) = raw {
                         walk.output.extend_from_slice(raw.as_bytes());
                     } else {
-                        json(walk.output, &value)?;
+                        write_state_ref_json(walk.output, value);
                     }
                 }
             }
-            for (&name, selectors) in &self.roots {
+            for &(name, ref selectors) in &self.roots {
                 if name == crate::STATE_INJECT_KEY {
                     continue;
                 }
@@ -115,7 +114,7 @@ impl<'a> ReadSelection<'a> {
             while all.peek().is_some() || narrow.peek().is_some() {
                 let (name, selectors) = if all
                     .peek()
-                    .is_some_and(|name| narrow.peek().is_none_or(|(key, _)| name <= *key))
+                    .is_some_and(|name| narrow.peek().is_none_or(|(key, _)| name <= key))
                 {
                     (all.next().ok_or_else(invalid_plan)?, None)
                 } else {
@@ -133,7 +132,7 @@ impl<'a> ReadSelection<'a> {
                     } else if let Some(raw) = raw {
                         walk.output.extend_from_slice(raw.as_bytes());
                     } else {
-                        json(walk.output, &value)?;
+                        write_state_ref_json(walk.output, value);
                     }
                 }
             }
@@ -187,20 +186,10 @@ impl<'a> Read<'a> {
     }
 }
 
-struct StringLength {
-    length: usize,
-}
-
-impl Serialize for StringLength {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("StringLength", 1)?;
-        state.serialize_field("length", &self.length)?;
-        state.end()
-    }
+fn write_string_length_json(out: &mut Vec<u8>, length: usize) {
+    out.extend_from_slice(br#"{"length":"#);
+    write_json_u64(out, length as u64);
+    out.push(b'}');
 }
 
 struct Walk<'a, 's, 'o> {
@@ -210,7 +199,7 @@ struct Walk<'a, 's, 'o> {
     compact_lengths: bool,
     todo: Vec<Read<'a>>,
     frames: Vec<Frame<'s>>,
-    seen: HashSet<(*const CompactReadPlan, u32)>,
+    seen: Vec<(*const CompactReadPlan, u32)>,
 }
 
 impl<'a, 's> Walk<'a, 's, '_> {
@@ -266,9 +255,11 @@ impl<'a, 's> Walk<'a, 's, '_> {
     }
 
     fn expand_scope(&mut self, selector: Selector<'a>) -> Result<()> {
-        if !self.seen.insert(selector.identity()) {
+        let id = selector.identity();
+        if self.seen.contains(&id) {
             return Ok(());
         }
+        self.seen.push(id);
         let hr = &self.protocol.hydration_reads;
         let node = hr
             .plan_nodes(selector.plan)
@@ -307,7 +298,8 @@ impl<'a, 's> Walk<'a, 's, '_> {
                 self.output.extend_from_slice(raw.as_bytes());
                 return Ok(());
             }
-            return json(self.output, &value);
+            write_state_ref_json(self.output, value);
+            return Ok(());
         }
         let protocol = self.protocol;
         let reads = &mut self.todo[start..];
@@ -325,15 +317,14 @@ impl<'a, 's> Walk<'a, 's, '_> {
             StateKind::Array(items) => {
                 if let Some(fields) = flat_item_fields(protocol, reads, items)? {
                     self.todo.truncate(start);
-                    return json(
+                    write_flat_items_json(
                         self.output,
-                        &FlatItems {
-                            protocol,
-                            items,
-                            fields,
-                            compact_lengths: self.compact_lengths && fields.len() == 1,
-                        },
+                        protocol,
+                        items,
+                        fields,
+                        self.compact_lengths && fields.len() == 1,
                     );
+                    return Ok(());
                 }
                 crate::small_sort::sort_by_key(reads, |read| read.array_slot());
                 let each_end = start + reads.partition_point(|read| read.path.is_empty());
@@ -350,14 +341,14 @@ impl<'a, 's> Walk<'a, 's, '_> {
                     && compact_string_length(text.len())
                     && reads.iter().all(|r| r.reads_length(protocol));
                 self.todo.truncate(start);
-                return if compact {
-                    json(self.output, &StringLength { length: text.len() })
+                if compact {
+                    write_string_length_json(self.output, text.len());
                 } else if let Some(raw) = raw {
                     self.output.extend_from_slice(raw.as_bytes());
-                    Ok(())
                 } else {
-                    json(self.output, text)
-                };
+                    write_json_str(self.output, text);
+                }
+                return Ok(());
             }
             _ => {
                 self.todo.truncate(start);
@@ -366,9 +357,11 @@ impl<'a, 's> Walk<'a, 's, '_> {
                         self.output.extend_from_slice(raw.as_bytes());
                         return Ok(());
                     }
-                    return json(self.output, &value);
+                    write_state_ref_json(self.output, value);
+                    return Ok(());
                 }
-                return json(self.output, &Value::Null);
+                self.output.extend_from_slice(b"null");
+                return Ok(());
             }
         };
         self.frames.push(Frame { start, kind });
@@ -409,65 +402,54 @@ fn flat_item_fields<'a>(
     .then_some(values))
 }
 
-struct FlatItems<'a> {
-    protocol: &'a CompactProtocol,
-    items: StateArrayRef<'a>,
-    fields: &'a [CompactReadPath],
+fn write_flat_items_json(
+    out: &mut Vec<u8>,
+    protocol: &CompactProtocol,
+    items: StateArrayRef<'_>,
+    fields: &[CompactReadPath],
     compact_lengths: bool,
-}
-
-impl Serialize for FlatItems<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.items.len()))?;
-        let hr = &self.protocol.hydration_reads;
-        let keep_strings = self
-            .fields
-            .iter()
-            .any(|read| is_length_read(self.protocol, hr.path_fields(read)));
-        for item in self.items.iter() {
-            seq.serialize_element(&FlatFields {
-                protocol: self.protocol,
-                item,
-                fields: self.fields,
-                keep_strings,
-                compact_lengths: self.compact_lengths,
-            })?;
+) {
+    let hr = &protocol.hydration_reads;
+    let keep_strings = fields
+        .iter()
+        .any(|read| is_length_read(protocol, hr.path_fields(read)));
+    out.push(b'[');
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
         }
-        seq.end()
-    }
-}
-
-struct FlatFields<'a> {
-    protocol: &'a CompactProtocol,
-    item: StateRef<'a>,
-    fields: &'a [CompactReadPath],
-    keep_strings: bool,
-    compact_lengths: bool,
-}
-
-impl Serialize for FlatFields<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let item = match self.item.kind() {
-            StateKind::Object(item) => item,
-            StateKind::Str(text) if self.keep_strings => {
-                return if self.compact_lengths && compact_string_length(text.len()) {
-                    StringLength { length: text.len() }.serialize(serializer)
+        match item.kind() {
+            StateKind::Object(obj) => {
+                out.push(b'{');
+                let mut first = true;
+                for read in fields {
+                    let field = protocol.str(hr.path_fields(read)[0].key);
+                    if let Some((value, raw)) = obj.get_with_raw(field) {
+                        if !std::mem::replace(&mut first, false) {
+                            out.push(b',');
+                        }
+                        write_json_str(out, field);
+                        out.push(b':');
+                        if let Some(raw) = raw {
+                            out.extend_from_slice(raw.as_bytes());
+                        } else {
+                            write_state_ref_json(out, value);
+                        }
+                    }
+                }
+                out.push(b'}');
+            }
+            StateKind::Str(text) if keep_strings => {
+                if compact_lengths && compact_string_length(text.len()) {
+                    write_string_length_json(out, text.len());
                 } else {
-                    serializer.serialize_str(text)
-                };
+                    write_json_str(out, text);
+                }
             }
-            _ => return serializer.serialize_none(),
-        };
-        let hr = &self.protocol.hydration_reads;
-        let mut map = serializer.serialize_map(None)?;
-        for read in self.fields {
-            let field = self.protocol.str(hr.path_fields(read)[0].key);
-            if let Some(value) = item.get(field) {
-                map.serialize_entry(field, &value)?;
-            }
+            _ => out.extend_from_slice(b"null"),
         }
-        map.end()
     }
+    out.push(b']');
 }
 
 struct Frame<'s> {
@@ -590,19 +572,9 @@ fn write_field(out: &mut Vec<u8>, first: &mut bool, name: &str) -> Result<()> {
     if !std::mem::replace(first, false) {
         out.push(b',');
     }
-    json(out, name)?;
+    write_json_str(out, name);
     out.push(b':');
     Ok(())
-}
-
-fn json(out: &mut Vec<u8>, value: &(impl Serialize + ?Sized)) -> Result<()> {
-    serde_json::to_writer(out, value).map_err(json_writer_error)
-}
-
-#[cold]
-#[inline(never)]
-fn json_writer_error(error: serde_json::Error) -> HandlerError {
-    HandlerError::Rendering(format!("failed to serialize hydration state: {error}"))
 }
 
 #[cold]

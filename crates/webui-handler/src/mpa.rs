@@ -10,7 +10,7 @@
 //! Strictly opt-in for MPA apps that do not load `WebUIRouter`. Iterative,
 //! zero recursion, zero regular expressions.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 #[cfg(feature = "compiler-ir")]
 use webui_protocol::WebUIProtocol;
@@ -110,8 +110,8 @@ pub(crate) fn collect_mpa_route_patterns_compact(
     protocol: &CompactProtocol,
     entry_slot: FragId,
 ) -> MpaRoutePatterns {
-    let mut allow: BTreeSet<String> = BTreeSet::new();
-    let mut exclude: BTreeSet<String> = BTreeSet::new();
+    let mut allow: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
     let mut visited_records: HashSet<FragId> = HashSet::new();
     let mut record_stack: Vec<FragId> = vec![entry_slot];
 
@@ -137,10 +137,11 @@ pub(crate) fn collect_mpa_route_patterns_compact(
         }
     }
 
-    MpaRoutePatterns {
-        allow: allow.into_iter().collect(),
-        exclude: exclude.into_iter().collect(),
-    }
+    crate::small_sort::sort(&mut allow);
+    allow.dedup();
+    crate::small_sort::sort(&mut exclude);
+    exclude.dedup();
+    MpaRoutePatterns { allow, exclude }
 }
 
 /// Collect sorted, deduplicated safe GET route patterns AND auto-excluded
@@ -166,8 +167,8 @@ pub(crate) fn collect_mpa_route_patterns_from_directory(
     catalog: &CompactProtocol,
     entry_id: &str,
 ) -> MpaRoutePatterns {
-    let mut allow: BTreeSet<String> = BTreeSet::new();
-    let mut exclude: BTreeSet<String> = BTreeSet::new();
+    let mut allow: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
     let Some(entry_slot) = directory.slot(entry_id) else {
         return MpaRoutePatterns::default();
     };
@@ -199,10 +200,11 @@ pub(crate) fn collect_mpa_route_patterns_from_directory(
             }
         }
     }
-    MpaRoutePatterns {
-        allow: allow.into_iter().collect(),
-        exclude: exclude.into_iter().collect(),
-    }
+    crate::small_sort::sort(&mut allow);
+    allow.dedup();
+    crate::small_sort::sort(&mut exclude);
+    exclude.dedup();
+    MpaRoutePatterns { allow, exclude }
 }
 
 /// Collect sorted, deduplicated URLPattern `href_matches` globs for all
@@ -220,8 +222,8 @@ pub fn collect_get_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> V
 fn collect_compact_route_patterns(
     protocol: &CompactProtocol,
     root_idx: u32,
-    allow: &mut BTreeSet<String>,
-    exclude: &mut BTreeSet<String>,
+    allow: &mut Vec<String>,
+    exclude: &mut Vec<String>,
 ) {
     let mut stack: Vec<(String, bool, u32)> = vec![("/".to_string(), false, root_idx)];
     while let Some((prefix, parent_mutating, route_idx)) = stack.pop() {
@@ -233,9 +235,11 @@ fn collect_compact_route_patterns(
             parent_mutating || route.invalidates_len > 0 || path_looks_mutating(&joined);
         if let Some(pattern) = route_path_to_url_pattern(&joined) {
             if is_mutating {
-                exclude.insert(pattern);
+                exclude.push(pattern);
             } else if route.exact() || route.children_len == 0 {
-                allow.insert(pattern);
+                // Only add leaf routes or exact routes so a catch-all "/" shell
+                // does not silently match excluded child mutation routes.
+                allow.push(pattern);
             }
         }
         for &child_idx in protocol.route_child_indices(route) {
@@ -315,13 +319,16 @@ pub fn write_mpa_head_tags_with_excludes(
             "},{\"not\":{\"selector_matches\":\"[data-no-speculate], [rel~=nofollow], [download]\"}}",
         )?;
         if !auto_excludes.is_empty() || !config.exclude_patterns.is_empty() {
-            let mut merged: BTreeSet<&str> = BTreeSet::new();
+            let mut merged: Vec<&str> =
+                Vec::with_capacity(auto_excludes.len() + config.exclude_patterns.len());
             for pat in auto_excludes {
-                merged.insert(pat.as_str());
+                merged.push(pat.as_str());
             }
             for pat in &config.exclude_patterns {
-                merged.insert(pat.as_str());
+                merged.push(pat.as_str());
             }
+            crate::small_sort::sort(&mut merged);
+            merged.dedup();
             writer.write(",{\"not\":{\"href_matches\":[")?;
             for (idx, item) in merged.into_iter().enumerate() {
                 if idx > 0 {

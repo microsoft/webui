@@ -129,11 +129,9 @@ pub fn camel_to_kebab(name: &str) -> String {
     }
     let mut result = String::with_capacity(name.len() + 4);
     for ch in name.chars() {
-        if ch.is_uppercase() && !result.is_empty() {
+        if ch.is_ascii_uppercase() && !result.is_empty() {
             result.push('-');
-            for lc in ch.to_lowercase() {
-                result.push(lc);
-            }
+            result.push(ch.to_ascii_lowercase());
         } else {
             result.push(ch);
         }
@@ -165,7 +163,7 @@ pub fn attribute_to_camel(name: &str) -> String {
         if ch == '-' {
             capitalize_next = true;
         } else if capitalize_next {
-            result.extend(ch.to_uppercase());
+            result.push(ch.to_ascii_uppercase());
             capitalize_next = false;
         } else {
             result.push(ch);

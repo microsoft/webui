@@ -213,7 +213,7 @@ pub fn append_escaped_to_bytes(output: &mut Vec<u8>, input: &str) {
 
 /// Emit a form value without losing carriage returns during HTML parsing.
 pub(crate) fn write_value_attribute(writer: &mut dyn ResponseWriter, value: &str) -> Result<()> {
-    if memchr::memchr(b'\r', value.as_bytes()).is_none() {
+    if webui_protocol::byte_scan::find_byte(b'\r', value.as_bytes()).is_none() {
         return writer.write_escaped_attribute("value", value);
     }
     write_value_with_carriage_returns(writer, value)

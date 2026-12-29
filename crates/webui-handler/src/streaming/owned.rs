@@ -5,13 +5,17 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "serde-json")]
 use serde_json::Value;
 #[cfg(feature = "streaming-tape")]
 use webui_state::{JsonTape, OwnedJsonTape};
 
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+use super::session::SessionStateInput;
+#[cfg(feature = "serde-json")]
+use super::session::StreamingState;
 use super::session::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryMode, SessionCall, SessionCore,
-    SessionStateInput, StreamStatus, StreamingState,
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryMode, SessionCall, SessionCore, StreamStatus,
 };
 use super::StreamingSink;
 use crate::route_handler::Protocol;
@@ -237,6 +241,7 @@ impl StreamingSession {
     ///
     /// Pass an owned [`Value`] to move it into the continuation, or a reference
     /// to retain caller ownership and clone only the required projection.
+    #[cfg(feature = "serde-json")]
     pub fn start<'state>(
         &mut self,
         state: impl Into<StreamingState<'state>>,
@@ -247,6 +252,7 @@ impl StreamingSession {
 
     /// Render until the first runtime boundary occurrence or terminal, leaving
     /// the emitted bytes in the session's reusable buffer ([`Self::last_bytes`]).
+    #[cfg(feature = "serde-json")]
     pub fn start_in_place<'state>(
         &mut self,
         state: impl Into<StreamingState<'state>>,
@@ -264,6 +270,15 @@ impl StreamingSession {
         })
     }
 
+    /// Render until the first runtime boundary occurrence or terminal using an
+    /// immutable parsed JSON tape, leaving bytes in [`Self::last_bytes`].
+    #[cfg(feature = "streaming-tape")]
+    pub fn start_tape_in_place(&mut self, state: Arc<OwnedJsonTape>) -> Result<StreamStatus> {
+        self.run_in_place(0, move |core, call| {
+            core.start(call, SessionStateInput::Tape(state))
+        })
+    }
+
     /// Commit the pending or deferred occurrence through its checkpoint, then stop.
     ///
     /// The returned bytes hold that occurrence's record and nothing that
@@ -277,6 +292,7 @@ impl StreamingSession {
     /// Pass an owned [`Value`] to move changed subtrees, or a reference to retain
     /// caller ownership. Equal values preserve the prior state-reference base.
     /// Use [`Self::resume_current`] when no state changed.
+    #[cfg(feature = "serde-json")]
     pub fn resume<'state>(
         &mut self,
         instance_id: BoundaryInstanceId,
@@ -291,6 +307,7 @@ impl StreamingSession {
     }
 
     /// Commit the pending or deferred occurrence, leaving bytes in [`Self::last_bytes`].
+    #[cfg(feature = "serde-json")]
     pub fn resume_in_place<'state>(
         &mut self,
         instance_id: BoundaryInstanceId,
@@ -330,6 +347,25 @@ impl StreamingSession {
     ) -> Result<StreamStep> {
         let hint = self.resume_capacity_hint;
         self.step(hint, StepHint::Resume, move |core, call| {
+            core.resume(
+                call,
+                instance_id,
+                SessionStateInput::BorrowedTape(state),
+                mode,
+            )
+        })
+    }
+
+    /// Commit the pending or deferred occurrence using a borrowed JSON tape,
+    /// leaving bytes in [`Self::last_bytes`].
+    #[cfg(feature = "streaming-tape")]
+    pub fn resume_borrowed_tape_in_place(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        state: JsonTape<'_>,
+        mode: BoundaryMode,
+    ) -> Result<StreamStatus> {
+        self.run_in_place(0, move |core, call| {
             core.resume(
                 call,
                 instance_id,
@@ -394,6 +430,7 @@ impl StreamingSession {
     /// before [`Self::advance`] or while resolving deferred occurrences), so a
     /// host can revise any committed updatable occurrence while the response
     /// stays open.
+    #[cfg(feature = "serde-json")]
     pub fn update(&mut self, instance_id: BoundaryInstanceId, patch: &Value) -> Result<Vec<u8>> {
         self.run_in_place(0, |core, call| core.update(call, instance_id, patch))?;
         Ok(std::mem::take(&mut self.sink.bytes))
@@ -412,7 +449,20 @@ impl StreamingSession {
         Ok(std::mem::take(&mut self.sink.bytes))
     }
 
+    /// Emit a state update using a borrowed JSON tape, leaving bytes in [`Self::last_bytes`].
+    #[cfg(feature = "streaming-tape")]
+    pub fn update_borrowed_tape_in_place(
+        &mut self,
+        instance_id: BoundaryInstanceId,
+        patch: JsonTape<'_>,
+    ) -> Result<()> {
+        self.run_in_place(0, |core, call| {
+            core.update_borrowed_tape(call, instance_id, patch)
+        })
+    }
+
     /// Emit a state update, leaving bytes in [`Self::last_bytes`].
+    #[cfg(feature = "serde-json")]
     pub fn update_in_place(
         &mut self,
         instance_id: BoundaryInstanceId,

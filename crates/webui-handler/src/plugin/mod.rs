@@ -163,6 +163,7 @@ pub trait HandlerPlugin: Send {
     /// Called when emitting a matched route component's opening tag.
     /// Plugins can write framework-specific attributes before the closing `>`.
     /// The default is a no-op.
+    #[cfg(feature = "serde-json")]
     fn write_route_component_state(
         &self,
         _state: &serde_json::Value,
@@ -274,6 +275,7 @@ pub trait HandlerPlugin: Send {
 
 /// Dispatch route-component attribute emission for `plugin` without cloning
 /// `serde_json::Value` inputs and materializing non-JSON state at most once per render.
+#[cfg(feature = "serde-json")]
 pub(crate) fn dispatch_route_component_state(
     plugin: &dyn HandlerPlugin,
     state: (webui_state::StateRef<'_>, Option<&serde_json::Value>),
@@ -293,6 +295,17 @@ pub(crate) fn dispatch_route_component_state(
     }
     let owned = materialized_cache.get_or_init(|| state_ref.to_value());
     plugin.write_route_component_state(owned, writer)
+}
+
+#[cfg(not(feature = "serde-json"))]
+pub(crate) fn dispatch_route_component_state(
+    plugin: &dyn HandlerPlugin,
+    state_ref: webui_state::StateRef<'_>,
+    writer: &mut dyn ResponseWriter,
+) -> Result<()> {
+    plugin
+        .write_route_component_state_ref(state_ref, writer)
+        .unwrap_or(Ok(()))
 }
 
 /// Default template emission: write each non-empty template verbatim.

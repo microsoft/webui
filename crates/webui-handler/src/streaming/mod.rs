@@ -23,19 +23,21 @@ use crate::{
 };
 
 pub(crate) use error::streaming_boundary_error;
-pub(crate) use inventory::{
-    record_checkpoint_tag, record_checkpoint_tag_index, streaming_template_already_sent,
-};
+#[cfg(feature = "serde-json")]
+pub(crate) use inventory::record_checkpoint_tag_index;
+pub(crate) use inventory::{record_checkpoint_tag, streaming_template_already_sent};
 pub use owned::{BufferSink, SessionOptions, StreamStep, StreamingSession};
 pub(crate) use root::{
     consume_streaming_component_root, ensure_no_pending_streaming_root,
     has_misplaced_streaming_root_openings, prepare_generated_streaming_root,
     validate_pending_streaming_root, validate_streaming_root_opening, ComponentHostOrigin,
 };
+#[cfg(feature = "serde-json")]
+pub use session::StreamingState;
 pub use session::{
     BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, SpanInstanceId,
-    StreamStatus, StreamingResponse, StreamingState, MAX_BOUNDARY_OCCURRENCES,
-    MAX_CONTINUATION_DEPTH, MAX_KEYED_INSTANCES, MAX_SPAN_NESTING,
+    StreamStatus, StreamingResponse, MAX_BOUNDARY_OCCURRENCES, MAX_CONTINUATION_DEPTH,
+    MAX_KEYED_INSTANCES, MAX_SPAN_NESTING,
 };
 pub(crate) use state::StreamingRenderState;
 pub(crate) use state_plan::{

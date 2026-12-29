@@ -122,7 +122,9 @@ fn push_whole_projected_entry<'a>(
         entries.push(ProjectedEntry::Raw(key, raw));
         return Ok(());
     }
-    let serialized = serde_json::to_string(&val).map_err(projection_serialize_error)?;
+    let mut buf = Vec::new();
+    webui_state::write_state_ref_json(&mut buf, val);
+    let serialized = String::from_utf8(buf).map_err(projection_utf8_error)?;
     *approx_bytes = approx_bytes.saturating_add(key.len() + serialized.len() + 4);
     entries.push(ProjectedEntry::Owned(key, serialized));
     Ok(())
@@ -140,8 +142,8 @@ fn push_event_projected_entry<'a>(
     if root.is_whole() {
         return push_whole_projected_entry(entries, approx_bytes, key, raw, val);
     }
-    let projected = root.snapshot_state_ref(val);
-    let serialized = serde_json::to_string(&projected).map_err(projection_serialize_error)?;
+    let projected = root.snapshot_state_ref_owned(val);
+    let serialized = projected.to_json_string();
     *approx_bytes = approx_bytes.saturating_add(key.len() + serialized.len() + 4);
     entries.push(ProjectedEntry::Owned(key, serialized));
     Ok(())
@@ -268,14 +270,22 @@ fn push_json_key(out: &mut String, key: &str) -> Result<()> {
         out.push('"');
         return Ok(());
     }
-    let escaped = serde_json::to_string(key).map_err(projection_serialize_error)?;
-    out.push_str(&escaped);
+    let mut buf = Vec::with_capacity(key.len() + 8);
+    webui_state::write_json_str(&mut buf, key);
+    let escaped = std::str::from_utf8(&buf).map_err(projection_str_utf8_error)?;
+    out.push_str(escaped);
     Ok(())
 }
 
 #[cold]
 #[inline(never)]
-fn projection_serialize_error(error: serde_json::Error) -> HandlerError {
+fn projection_utf8_error(error: std::string::FromUtf8Error) -> HandlerError {
+    HandlerError::Invariant(format!("failed to serialize projected state: {error}"))
+}
+
+#[cold]
+#[inline(never)]
+fn projection_str_utf8_error(error: std::str::Utf8Error) -> HandlerError {
     HandlerError::Invariant(format!("failed to serialize projected state: {error}"))
 }
 

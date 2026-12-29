@@ -2181,7 +2181,6 @@ name = "microsoft-webui-handler"
 version = "3.6.2"
 dependencies = [
  "criterion",
- "memchr",
  "microsoft-webui-expressions",
  "microsoft-webui-parser",
  "microsoft-webui-protocol",
@@ -2281,6 +2280,7 @@ dependencies = [
  "microsoft-webui-test-utils",
  "serde",
  "serde_json",
+ "zmij",
 ]
 
 [[package]]

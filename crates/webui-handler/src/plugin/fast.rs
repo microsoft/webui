@@ -8,9 +8,12 @@
 //! public path available.
 
 use crate::{format_plain_json_scalar, ResponseWriter, Result, ScalarBuffer};
+#[cfg(feature = "serde-json")]
 use serde_json::Value;
 use webui_protocol::attrs::camel_to_kebab;
-use webui_state::{StateKind, StateRef, StateSource};
+#[cfg(feature = "serde-json")]
+use webui_state::StateSource;
+use webui_state::{StateKind, StateRef};
 
 pub use super::fast_v2::FastV2HydrationPlugin;
 
@@ -24,6 +27,7 @@ pub use super::fast_v2::FastV2HydrationPlugin;
 )]
 pub type FastHydrationPlugin = super::fast_v2::FastV2HydrationPlugin;
 
+#[cfg(feature = "serde-json")]
 pub(crate) fn write_route_component_state(
     state: &Value,
     writer: &mut dyn ResponseWriter,

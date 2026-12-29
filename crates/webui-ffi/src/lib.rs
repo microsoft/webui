@@ -18,7 +18,6 @@
 //! retrieve a human-readable error message. The error string is valid until the next
 //! FFI call on the same thread (follows the POSIX `dlerror()` pattern).
 
-use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
@@ -442,36 +441,34 @@ pub unsafe extern "C" fn webui_protocol_missing_shards_for_route(
                 return std::ptr::null_mut();
             }
         };
-        let mut json = String::with_capacity(missing.len() * 128 + 2);
-        json.push('[');
+        let mut json = Vec::with_capacity(missing.len() * 128 + 2);
+        json.push(b'[');
         for (idx, s) in missing.iter().enumerate() {
             if idx > 0 {
-                json.push(',');
+                json.push(b',');
             }
-            let Ok(name_json) = serde_json::to_string(s.name) else {
-                set_last_error("failed to serialize shard name");
-                return std::ptr::null_mut();
-            };
-            let Ok(href_json) = serde_json::to_string(s.href) else {
-                set_last_error("failed to serialize shard href");
-                return std::ptr::null_mut();
-            };
-            let Ok(hash_json) = serde_json::to_string(s.content_hash) else {
-                set_last_error("failed to serialize shard contentHash");
-                return std::ptr::null_mut();
-            };
-            let Ok(deps_json) = serde_json::to_string(s.depends_on) else {
-                set_last_error("failed to serialize shard dependsOn");
-                return std::ptr::null_mut();
-            };
-            use std::fmt::Write as _;
-            let _ = write!(
-                json,
-                "{{\"id\":{},\"name\":{name_json},\"href\":{href_json},\"contentHash\":{hash_json},\"byteLength\":{},\"dependsOn\":{deps_json},\"recordCount\":{}}}",
-                s.id, s.byte_length, s.record_count
-            );
+            json.extend_from_slice(br#"{"id":"#);
+            webui_handler::write_json_u64(&mut json, u64::from(s.id));
+            json.extend_from_slice(br#","name":"#);
+            webui_handler::write_json_str(&mut json, s.name);
+            json.extend_from_slice(br#","href":"#);
+            webui_handler::write_json_str(&mut json, s.href);
+            json.extend_from_slice(br#","contentHash":"#);
+            webui_handler::write_json_str(&mut json, s.content_hash);
+            json.extend_from_slice(br#","byteLength":"#);
+            webui_handler::write_json_u64(&mut json, u64::from(s.byte_length));
+            json.extend_from_slice(br#","dependsOn":["#);
+            for (dep_idx, &dep) in s.depends_on.iter().enumerate() {
+                if dep_idx > 0 {
+                    json.push(b',');
+                }
+                webui_handler::write_json_u64(&mut json, u64::from(dep));
+            }
+            json.extend_from_slice(br#"],"recordCount":"#);
+            webui_handler::write_json_u64(&mut json, u64::from(s.record_count));
+            json.push(b'}');
         }
-        json.push(']');
+        json.push(b']');
         match CString::new(json) {
             Ok(cstr) => cstr.into_raw(),
             Err(_) => {
@@ -1161,10 +1158,17 @@ pub unsafe extern "C" fn webui_streaming_session_start(
         // SAFETY: The caller guarantees exclusive access to a live session.
         let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
         // SAFETY: The caller guarantees the string is readable and terminated.
-        let Some(state) = (unsafe { streaming_json_arg(state_json, "state_json") }) else {
+        let Some(text) = (unsafe { utf8_arg(state_json, "state_json") }) else {
             return false;
         };
-        match context.session.start_in_place(state) {
+        let state = match webui_handler::OwnedJsonTape::parse_str(text) {
+            Ok(tape) => Arc::new(tape),
+            Err(error) => {
+                set_last_error(format!("failed to parse state_json: {error}"));
+                return false;
+            }
+        };
+        match context.session.start_tape_in_place(state) {
             Ok(status) => {
                 // SAFETY: The caller guarantees `out_step` is writable.
                 unsafe { populate_step_view(context, status, out_step) }
@@ -1216,23 +1220,29 @@ pub unsafe extern "C" fn webui_streaming_session_resume(
         // SAFETY: The caller guarantees exclusive access to a live session.
         let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
         // SAFETY: The caller guarantees the string is readable and terminated.
-        let Some(state) = (unsafe { streaming_json_arg(state_json, "state_json") }) else {
+        let Some(text) = (unsafe { utf8_arg(state_json, "state_json") }) else {
             return false;
         };
-        match context.session.resume_in_place(
-            BoundaryInstanceId::from_raw(instance_id),
-            state,
-            mode,
-        ) {
-            Ok(status) => {
-                // SAFETY: The caller guarantees `out_step` is writable.
-                unsafe { populate_step_view(context, status, out_step) }
+        let step_result = with_thread_local_tape(text, |tape| {
+            context.session.resume_borrowed_tape_in_place(
+                BoundaryInstanceId::from_raw(instance_id),
+                *tape,
+                mode,
+            )
+        });
+        let status = match step_result {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                set_last_error(error.to_string());
+                return false;
             }
             Err(error) => {
-                set_last_error(error.to_string());
-                false
+                set_last_error(format!("failed to parse state_json: {error}"));
+                return false;
             }
-        }
+        };
+        // SAFETY: The caller guarantees `out_step` is writable.
+        unsafe { populate_step_view(context, status, out_step) }
     })) {
         Ok(ok) => ok,
         Err(_) => {
@@ -1397,15 +1407,24 @@ pub unsafe extern "C" fn webui_streaming_session_update(
         // SAFETY: The caller guarantees exclusive access to the live session.
         let context = unsafe { &mut *(session_ptr as *mut StreamingSessionContext) };
         // SAFETY: The caller guarantees the string is readable and terminated.
-        let Some(patch) = (unsafe { streaming_json_arg(patch_json, "patch_json") }) else {
+        let Some(text) = (unsafe { utf8_arg(patch_json, "patch_json") }) else {
             return false;
         };
-        if let Err(error) = context
-            .session
-            .update_in_place(BoundaryInstanceId::from_raw(instance_id), &patch)
-        {
-            set_last_error(error.to_string());
-            return false;
+        let update_result = with_thread_local_tape(text, |tape| {
+            context
+                .session
+                .update_borrowed_tape_in_place(BoundaryInstanceId::from_raw(instance_id), *tape)
+        });
+        match update_result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                set_last_error(error.to_string());
+                return false;
+            }
+            Err(error) => {
+                set_last_error(format!("failed to parse patch_json: {error}"));
+                return false;
+            }
         }
         let bytes = context.session.last_bytes();
         // SAFETY: The caller guarantees `out_bytes` and `out_len` are writable.
@@ -1502,23 +1521,6 @@ fn streaming_boundary_mode(mode: webui_boundary_mode_t) -> Option<BoundaryMode> 
                 "invalid boundary mode {mode}; expected WEBUI_BOUNDARY_MODE_FINAL (0) \
                  or WEBUI_BOUNDARY_MODE_UPDATABLE (1)"
             ));
-            None
-        }
-    }
-}
-
-/// Parse one required JSON string argument.
-///
-/// # Safety
-///
-/// `value` must be non-null, null-terminated, and readable for this call.
-unsafe fn streaming_json_arg(value: *const c_char, name: &str) -> Option<Value> {
-    // SAFETY: The caller guarantees the string pointer is valid and terminated.
-    let text = unsafe { utf8_arg(value, name) }?;
-    match serde_json::from_str(text) {
-        Ok(value) => Some(value),
-        Err(error) => {
-            set_last_error(format!("failed to parse {name}: {error}"));
             None
         }
     }

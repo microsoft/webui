@@ -20,7 +20,8 @@ Ordinary native SSR does not require browser WASM or a browser download of
 | Variant | Import path | Exports | Use when |
 |---------|-------------|---------|----------|
 | Handler | `wasm/handler/webui_wasm_handler.js` | `Protocol` (full SSR, streaming, partial nav) | You already have protocol bytes and need full rendering + streaming + partial navigation |
-| Handler Lite (`handler-lite` Cargo feature) | Custom `wasm-pack` build | `Protocol` (`render`, `renderStream`, `tokens`) | You only need buffered SSR + WebUI hydration in the smallest possible WASM bundle |
+| Handler Lite (`handler-lite` Cargo feature) | Custom `wasm-pack` build | `Protocol` (`render`, `renderStream`, `tokens`) | You only need buffered SSR + WebUI hydration (with virtual repeat, MPA, lazy, and read-plan projection) |
+| Handler Core (`handler-core` Cargo feature) | Custom `wasm-pack` build | `Protocol` (`render`, `renderStream`, `tokens`) | You want the smallest pure buffered SSR + WebUI hydration bundle without optional virtual-SSR, MPA, lazy-region, or narrow read-plan features |
 | Parser | `wasm/parser/webui_wasm_parser.js` | `build_protocol` | You need to compile virtual browser files into protocol bytes |
 | All | `wasm/all/webui_wasm_all.js` | Parser and handler exports, plus `buildApp` | You need both sides in one module, such as the docs playground |
 

@@ -6,14 +6,13 @@ use crate::{
     resolve_value_from_sources, BorrowedScope, BorrowedScopeValue, HandlerError, LocalValueSources,
     LoopBinding, Result, ScalarBuffer, ScopeEntry, ScopeMap, VisibleLoopScope,
 };
-use serde_json::Value;
 use webui_expressions::{evaluate_bytecode_with_state_resolver, ExpressionError};
 use webui_protocol::compact::{
     ATTR_FLAG_COMPLEX, ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_KIND_COND, ATTR_KIND_MASK,
     ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE,
 };
 use webui_protocol::{CompactBodyBlock, CompactOp, CompactProtocol, CondId, FragId, StrId};
-use webui_state::{StateArrayRef, StateKind, StateRef};
+use webui_state::{write_state_ref_json, OwnedValue, StateArrayRef, StateKind, StateRef};
 
 pub(super) struct Scope<'protocol, 'state> {
     pub(super) owned: ScopeMap,
@@ -142,15 +141,15 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         };
         let value_str = body.str(value_id);
         let owned = if !cond_id.is_none() {
-            Some(Value::Bool(self.condition(body, cond_id)?))
+            Some(OwnedValue::Bool(self.condition(body, cond_id)?))
         } else if !template_slot.is_none() {
             #[cfg(feature = "shards")]
             let rendered = self.template_attribute(protocol, resident, template_slot)?;
             #[cfg(not(feature = "shards"))]
             let rendered = self.template_attribute(protocol, template_slot)?;
-            Some(Value::String(rendered))
+            Some(OwnedValue::from(rendered))
         } else if (flags & ATTR_FLAG_RAW_VALUE) != 0 {
-            Some(Value::String(value_str.to_owned()))
+            Some(OwnedValue::from(value_str))
         } else if value_str.is_empty() {
             None
         } else if let Some(value) = resolve_state_backed_value(
@@ -171,12 +170,12 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
                     target.borrowed.remove(&name);
                     target
                         .owned
-                        .insert(name, ScopeEntry::Present(value.to_value()));
+                        .insert(name, ScopeEntry::Present(value.to_owned_value()));
                 }
             }
             return Ok(());
         } else if let Some(value) = self.resolve(value_str) {
-            Some(value.to_value())
+            Some(value.to_owned_value())
         } else {
             match prop_cow {
                 std::borrow::Cow::Borrowed(name) => {
@@ -230,8 +229,12 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
                                 if let Some(text) = format_plain_json_scalar(&mut scratch, resolved)
                                 {
                                     value.push_str(text);
-                                } else if let Ok(serialized) = serde_json::to_string(&resolved) {
-                                    value.push_str(&serialized);
+                                } else {
+                                    let mut buf = Vec::new();
+                                    write_state_ref_json(&mut buf, resolved);
+                                    if let Ok(serialized) = std::str::from_utf8(&buf) {
+                                        value.push_str(serialized);
+                                    }
                                 }
                             }
                         }
