@@ -10,28 +10,23 @@
 #[doc(hidden)]
 pub mod aot_runtime;
 pub mod css_module;
-#[cfg(any(
-    not(feature = "virtual-ssr"),
-    not(feature = "mpa"),
-    not(feature = "lazy-regions"),
-    not(feature = "hydration-reads"),
-))]
+#[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 mod feature_stubs;
 pub(crate) mod html_encode;
-#[cfg(feature = "hydration-reads")]
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 mod hydration_reads;
-#[cfg(not(feature = "hydration-reads"))]
+#[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 use feature_stubs::hydration_reads;
-#[cfg(feature = "lazy-regions")]
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 mod lazy;
-#[cfg(not(feature = "lazy-regions"))]
+#[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 use feature_stubs::lazy;
 mod lazy_pack;
 #[cfg(feature = "packs")]
 pub mod lazy_packs;
-#[cfg(feature = "mpa")]
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 pub mod mpa;
-#[cfg(not(feature = "mpa"))]
+#[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 pub use feature_stubs::mpa;
 pub mod plugin;
 mod render_capacity;
@@ -42,9 +37,9 @@ pub(crate) mod route_renderer;
 pub(crate) mod small_sort;
 pub(crate) mod streaming;
 mod template_assets;
-#[cfg(feature = "virtual-ssr")]
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 pub(crate) mod virtual_ssr;
-#[cfg(not(feature = "virtual-ssr"))]
+#[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 pub(crate) use feature_stubs::virtual_ssr;
 
 #[doc(hidden)]

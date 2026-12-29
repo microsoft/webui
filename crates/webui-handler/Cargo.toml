@@ -16,43 +16,31 @@ categories = ["web-programming", "template-engine"]
 name = "webui_handler"
 
 [features]
-default = [
-    "streaming-tape",
-    "fast-plugins",
-    "derive",
-    "serde-json",
-    "virtual-ssr",
-    "mpa",
-    "lazy-regions",
-    "hydration-reads",
-]
+default = ["streaming-tape", "fast-plugins", "derive", "serde-json"]
 # Retain immutable OwnedJsonTape snapshots across streaming steps (host bindings).
-streaming-tape = ["microsoft-webui-state/owned-tape-ref", "hydration-reads"]
+streaming-tape = ["microsoft-webui-state/owned-tape-ref", "full-ssr"]
 # FAST v2/v3 hydration marker plugins (omitted by browser WASM handler builds).
 fast-plugins = []
 # Re-export `#[derive(WebUIState)]` proc-macros for Rust hosts.
 derive = ["microsoft-webui-state/derive"]
-# Windowed virtualized `<for>` SSR spacers, styles, and hydration seeds.
-virtual-ssr = []
-# Zero-JS MPA `<script type="speculationrules">` and view-transition preset.
-mpa = []
-# `<if lazy>` conditional lazy-region runtime selection.
-lazy-regions = []
-# Fine-grained hydration read-plan projection for event-only state keys.
-hydration-reads = []
 # Optional `serde` / `serde_json::Value` host API adapter (omitted by WASM/FFI runtimes).
 serde-json = [
     "dep:serde",
     "dep:serde_json",
     "microsoft-webui-state/serde-json",
     "microsoft-webui-expressions/serde-json",
-    "virtual-ssr",
-    "mpa",
-    "lazy-regions",
-    "hydration-reads",
+    "full-ssr",
 ]
 # Build-time content-addressed lazy-region packs; runtime hosts never need them.
 packs = ["dep:sha2", "serde-json"]
+# Opt-out size profile used by `microsoft-webui-wasm`'s `handler-core` build to
+# omit virtual-SSR, MPA speculation rules, lazy-region selection, and narrow
+# hydration read plans. Ordinary hosts — including `default-features = false` —
+# keep all SSR features enabled unconditionally.
+slim-core = []
+# Additive override so Cargo feature unification (`--all-features`, or combining
+# `handler-lite`/`handler` with `handler-core`) always keeps full SSR features.
+full-ssr = []
 
 [dependencies]
 microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", default-features = false }

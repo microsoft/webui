@@ -24,10 +24,10 @@ use webui_protocol::WebUIProtocol;
 /// `slab`, `once_cell`) in handler-only WASM builds.
 #[wasm_bindgen]
 extern "C" {
-    #[wasm_bindgen(js_name = Object)]
+    #[wasm_bindgen(js_name = Object, typescript_type = "object")]
     pub type JsObject;
 
-    #[wasm_bindgen(js_name = Function)]
+    #[wasm_bindgen(js_name = Function, typescript_type = "Function")]
     pub type JsFunction;
 
     #[wasm_bindgen(method, catch, js_name = call)]
@@ -43,7 +43,7 @@ extern "C" {
     #[wasm_bindgen(constructor, js_class = "Object")]
     fn new_js_object() -> JsObject;
 
-    #[wasm_bindgen(js_name = Uint8Array)]
+    #[wasm_bindgen(js_name = Uint8Array, typescript_type = "Uint8Array")]
     type JsUint8Array;
 
     #[wasm_bindgen(constructor, js_class = "Uint8Array")]

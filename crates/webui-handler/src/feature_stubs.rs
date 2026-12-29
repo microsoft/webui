@@ -5,7 +5,6 @@
 //! in minimal WASM builds (`handler-core`).
 #![allow(dead_code)]
 
-#[cfg(not(feature = "virtual-ssr"))]
 pub(crate) mod virtual_ssr {
     use crate::{HandlerError, ResponseWriter, Result, WebUIHandler, WebUIProcessContext};
     use webui_protocol::{VirtualRepeatConfig, WebUIFragmentFor};
@@ -83,9 +82,8 @@ pub(crate) mod virtual_ssr {
     }
 }
 
-#[cfg(not(feature = "mpa"))]
 pub mod mpa {
-    use crate::{ResponseWriter, Result};
+    use crate::{HandlerError, ResponseWriter, Result};
     use webui_protocol::WebUIProtocol;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -139,7 +137,9 @@ pub mod mpa {
         _config: &MpaNavigationConfig,
         _nonce: Option<&str>,
     ) -> Result<()> {
-        Ok(())
+        Err(HandlerError::Rendering(
+            "mpa feature is disabled in this handler-core build".to_string(),
+        ))
     }
 
     #[inline]
@@ -150,7 +150,9 @@ pub mod mpa {
         _config: &MpaNavigationConfig,
         _nonce: Option<&str>,
     ) -> Result<()> {
-        Ok(())
+        Err(HandlerError::Rendering(
+            "mpa feature is disabled in this handler-core build".to_string(),
+        ))
     }
 
     #[must_use]
@@ -164,7 +166,6 @@ pub mod mpa {
     }
 }
 
-#[cfg(not(feature = "lazy-regions"))]
 pub(crate) mod lazy {
     use crate::{route_matcher, ResolvedRenderFragmentIndex, Result};
     use std::collections::HashSet;
@@ -207,7 +208,6 @@ pub(crate) mod lazy {
     }
 }
 
-#[cfg(not(feature = "hydration-reads"))]
 pub(crate) mod hydration_reads {
     use crate::{KeyView, ResponseWriter, Result};
     use std::collections::HashSet;
