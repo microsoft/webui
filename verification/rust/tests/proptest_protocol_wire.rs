@@ -1,21 +1,23 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Property tests for the zero-dependency Protobuf 3 wire codec in `webui-protocol`.
+//! Property tests for the `WUP2` compact binary wire codec in `webui-protocol`.
 //!
-//! Covers randomized round-trips (maps, optional zero enum/u32 values, packed
-//! repeated u32, oneof variants, nested conditions, deterministic encoding)
-//! plus adversarial raw-byte decoding (no panics, 29-bit field-number cap,
-//! group tag matching, and recursion limits).
+//! Covers randomized round-trips (named/synthetic slots, optional zero enum
+//! values, packed style closures, flat route trees, nested/mixed/>5-op
+//! conditions, deterministic encoding, shell/shard round-trips) plus
+//! adversarial raw-byte and valid-magic mutated decoding (no panics, strict
+//! section ordering, bounds validation, and allocation-bomb rejection).
 
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
 
 use proptest::prelude::*;
+use webui_protocol::compact::shards::CompactShard;
 use webui_protocol::{
-    ComparisonOperator, ComponentData, ComponentStyleClosure, ConditionExpr, CssStrategy,
-    FragmentList, LogicalOperator, ProtobufMessage, StateProjectionMode, WebUIFragment,
+    CompactOp, CompactProtocol, ComparisonOperator, ComponentData, ComponentStyleClosure,
+    ConditionExpr, CssStrategy, FragmentList, LogicalOperator, StateProjectionMode, WebUIFragment,
     WebUIProtocol,
 };
 
@@ -89,9 +91,11 @@ proptest! {
 
     #[test]
     fn component_data_optional_zero_and_fields_roundtrip(comp in arb_component_data()) {
-        let encoded = comp.encode_to_vec();
-        let decoded = ComponentData::decode_from_slice(&encoded).expect("decode ComponentData");
-        prop_assert_eq!(decoded, comp);
+        let mut protocol = WebUIProtocol::default();
+        protocol.components.insert("x-comp".to_string(), comp.clone());
+        let encoded = protocol.to_protobuf().expect("encode WUP2");
+        let decoded = WebUIProtocol::from_protobuf(&encoded).expect("decode WUP2");
+        prop_assert_eq!(decoded.components.get("x-comp"), Some(&comp));
     }
 
     #[test]
@@ -144,17 +148,45 @@ proptest! {
         let det2 = protocol.to_protobuf_deterministic().expect("det encode 2");
         prop_assert_eq!(&det1, &det2, "deterministic encoding must be reproducible");
 
-        let decoded = WebUIProtocol::from_protobuf(&det1).expect("decode deterministic");
-        prop_assert_eq!(decoded, protocol);
+        let compact = CompactProtocol::from_bytes(&det1).expect("decode compact");
+        let decoded = compact.to_ir();
+        // Named roots keep exact keys; internal synthetic `<if>` branch gets `~f{slot:06}`
+        // and re-encoding must be 100% idempotent byte-for-byte.
+        let det3 = decoded.to_protobuf().expect("re-encode decoded IR");
+        prop_assert_eq!(&det1, &det3, "WUP2 encode -> to_ir -> encode must be byte-idempotent");
+        prop_assert_eq!(decoded.components, protocol.components);
+        prop_assert_eq!(decoded.style_closures, protocol.style_closures);
+        prop_assert_eq!(decoded.tokens, protocol.tokens);
+        prop_assert_eq!(decoded.css_strategy, protocol.css_strategy);
     }
 
     #[test]
     fn arbitrary_bytes_never_panic_on_decode(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
-        if let Ok(decoded) = WebUIProtocol::from_protobuf(&bytes) {
-            let reencoded = decoded.to_protobuf().expect("re-encode valid decoded protocol");
-            let redecoded = WebUIProtocol::from_protobuf(&reencoded).expect("re-decode");
-            prop_assert_eq!(decoded, redecoded);
+        if let Ok(compact) = CompactProtocol::from_bytes(&bytes) {
+            let reencoded = compact.to_bytes().expect("re-encode valid decoded compact");
+            let redecoded = CompactProtocol::from_bytes(&reencoded).expect("re-decode");
+            prop_assert_eq!(compact, redecoded);
         }
+        let _ = CompactShard::from_bytes(&bytes);
+    }
+
+    #[test]
+    fn mutated_wup2_header_bytes_never_panic(
+        magic_kind in 0u8..3u8,
+        tail in prop::collection::vec(any::<u8>(), 0..256),
+    ) {
+        let magic: &[u8; 8] = match magic_kind {
+            0 => b"\x00WUPR002",
+            1 => b"\x00WUSHL02",
+            _ => b"\x00WUSHD02",
+        };
+        let mut buf = Vec::with_capacity(12 + tail.len());
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&tail);
+        let _ = CompactProtocol::from_bytes(&buf);
+        let _ = CompactShard::from_bytes(&buf);
     }
 
     #[test]
@@ -181,30 +213,59 @@ proptest! {
         let protocol = WebUIProtocol::new(fragments);
         let bytes = protocol.to_protobuf().expect("encode");
         let decoded = WebUIProtocol::from_protobuf(&bytes).expect("decode");
-        prop_assert_eq!(decoded, protocol);
+        let reencoded = decoded.to_protobuf().expect("re-encode");
+        prop_assert_eq!(bytes, reencoded);
     }
 }
 
 #[test]
 fn component_optional_zero_vs_none_is_preserved() {
-    let with_none = ComponentData {
-        navigation_mode: None,
-        ..Default::default()
-    };
-    let with_zero = ComponentData {
-        navigation_mode: Some(StateProjectionMode::None as i32),
-        ..Default::default()
-    };
-    assert_eq!(
-        ComponentData::decode_from_slice(&with_none.encode_to_vec())
-            .expect("decode none")
-            .navigation_mode,
-        None
+    let mut proto = WebUIProtocol::default();
+    proto.components.insert(
+        "c-none".to_string(),
+        ComponentData {
+            navigation_mode: None,
+            ..Default::default()
+        },
     );
+    proto.components.insert(
+        "c-zero".to_string(),
+        ComponentData {
+            navigation_mode: Some(StateProjectionMode::None as i32),
+            ..Default::default()
+        },
+    );
+    let decoded = WebUIProtocol::from_protobuf(&proto.to_protobuf().expect("encode"))
+        .expect("decode");
+    assert_eq!(decoded.components["c-none"].navigation_mode, None);
+    assert_eq!(decoded.components["c-zero"].navigation_mode, Some(0));
+    assert_eq!(std::mem::size_of::<CompactOp>(), 12);
+}
+
+#[test]
+fn compact_shard_v2_roundtrip_preserves_structure() {
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment::raw("<main>shard</main>")],
+        },
+    );
+    let base = CompactProtocol::from_ir(&WebUIProtocol::new(fragments)).expect("lower");
+
+    let shard = CompactShard {
+        build_id: "sha256:test".into(),
+        shard_id: 7,
+        name: "route-mail".into(),
+        depends_on: Box::from([0u32, 3u32]),
+        global_slots: Box::from([42u32]),
+        body: base.body,
+    };
+    let shard_bytes = shard.to_bytes().expect("encode shard");
+    assert_eq!(&shard_bytes[..8], b"\x00WUSHD02");
     assert_eq!(
-        ComponentData::decode_from_slice(&with_zero.encode_to_vec())
-            .expect("decode zero")
-            .navigation_mode,
-        Some(0)
+        CompactShard::from_bytes(&shard_bytes).expect("decode shard"),
+        shard
     );
 }

@@ -59,16 +59,32 @@ fn replay_fuzz_parser_html_corpus() {
 
 #[test]
 fn replay_fuzz_protocol_decode_corpus() {
+    use webui_protocol::compact::shards::CompactShard;
+    use webui_protocol::CompactProtocol;
+
     let mut seeds = corpus_files("fuzz_protocol_decode");
     assert!(!seeds.is_empty(), "expected protocol_decode fuzz seeds");
-    // Always exercise malformed/truncated varint and wire-type payloads too.
+    // Exercise empty, legacy v1 bytes, malformed varints, and adversarial WUP2 headers/sections.
     seeds.push(vec![]);
     seeds.push(vec![0xff, 0xff, 0xff, 0xff, 0x0f]);
     seeds.push(vec![0x0a, 0x99, 0x01, 0x00]);
+    // Valid magic + wrong version (99)
+    seeds.push(b"\x00WUPR002\x63\x00\x00\x00".to_vec());
+    // Valid magic + non-zero flags
+    seeds.push(b"\x00WUPR002\x02\x00\x01\x00".to_vec());
+    // Valid magic + duplicate section IDs (0x01, 0x01)
+    seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x01\x00\x01\x00".to_vec());
+    // Valid magic + descending section IDs (0x02 then 0x01)
+    seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x02\x00\x01\x00".to_vec());
+    // Valid magic + allocation-bomb section length (u32::MAX varint)
+    seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x01\xff\xff\xff\xff\x0f".to_vec());
+    // Valid magic + invalid UTF-8 string pool in SEC_BODY_BLOCK (0x02)
+    seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x02\x06\x01\x02\xff\xfe\x00\x00".to_vec());
     for data in seeds {
-        if let Ok(proto) = WebUIProtocol::from_protobuf(&data) {
-            let _ = Protocol::new(proto);
+        if let Ok(compact) = CompactProtocol::from_bytes(&data) {
+            let _ = compact.to_ir();
         }
+        let _ = CompactShard::from_bytes(&data);
         let _ = Protocol::from_protobuf(&data);
     }
 }
