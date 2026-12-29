@@ -1513,3 +1513,339 @@ impl WireMessage for IdentifierCondition {
         _ => crate::wire::skip_field(tag, wire_type, input, depth),
     } }
 }
+
+// ── Route-Split Protocol Sharding Envelopes (v1) ──────────────────
+
+/// Global shell envelope retaining the authoritative logical graph directory,
+/// global catalogs, route declarations, precomputed global facts, shard
+/// descriptors, and shell-owned bodies (shard 0).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ProtocolShell {
+    pub schema_version: u32,
+    pub catalog: Option<WebUiProtocol>,
+    pub entry_id: String,
+    pub directory: Vec<ShardFragmentInfo>,
+    pub shell_bodies: Vec<ShardFragmentBody>,
+    pub shards: Vec<ProtocolShardDescriptor>,
+    pub boundaries: Vec<ShardBoundaryInfo>,
+    pub has_virtual_repeats: bool,
+    pub misplaced_streaming_root_openings: bool,
+    pub routes: Vec<ShardRouteRecord>,
+}
+
+/// Compact logical graph metadata for one global fragment slot.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ShardFragmentInfo {
+    pub fragment_id: String,
+    pub owner_shard: u32,
+    pub local_slot: u32,
+    pub edge_words: Vec<u32>,
+    pub flags: u32,
+    pub fragment_count: u32,
+}
+
+/// Separate route declaration record referenced by `SHARD_EDGE_ROUTE` operands.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ShardRouteRecord {
+    pub route: Option<WebUiFragmentRoute>,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(i32)]
+pub enum ShardEdgeKind {
+    #[default]
+    Unspecified = 0,
+    Component = 1,
+    If = 2,
+    LazyIf = 3,
+    For = 4,
+    Attribute = 5,
+    Route = 6,
+    Outlet = 7,
+    BoundaryFallback = 8,
+}
+impl ShardEdgeKind {
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SHARD_EDGE_UNSPECIFIED",
+            Self::Component => "SHARD_EDGE_COMPONENT",
+            Self::If => "SHARD_EDGE_IF",
+            Self::LazyIf => "SHARD_EDGE_LAZY_IF",
+            Self::For => "SHARD_EDGE_FOR",
+            Self::Attribute => "SHARD_EDGE_ATTRIBUTE",
+            Self::Route => "SHARD_EDGE_ROUTE",
+            Self::Outlet => "SHARD_EDGE_OUTLET",
+            Self::BoundaryFallback => "SHARD_EDGE_BOUNDARY_FALLBACK",
+        }
+    }
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "SHARD_EDGE_UNSPECIFIED" => Some(Self::Unspecified),
+            "SHARD_EDGE_COMPONENT" => Some(Self::Component),
+            "SHARD_EDGE_IF" => Some(Self::If),
+            "SHARD_EDGE_LAZY_IF" => Some(Self::LazyIf),
+            "SHARD_EDGE_FOR" => Some(Self::For),
+            "SHARD_EDGE_ATTRIBUTE" => Some(Self::Attribute),
+            "SHARD_EDGE_ROUTE" => Some(Self::Route),
+            "SHARD_EDGE_OUTLET" => Some(Self::Outlet),
+            "SHARD_EDGE_BOUNDARY_FALLBACK" => Some(Self::BoundaryFallback),
+            _ => None,
+        }
+    }
+    #[must_use]
+    pub fn is_valid(value: i32) -> bool {
+        Self::try_from(value).is_ok()
+    }
+}
+impl TryFrom<i32> for ShardEdgeKind {
+    type Error = i32;
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Unspecified),
+            1 => Ok(Self::Component),
+            2 => Ok(Self::If),
+            3 => Ok(Self::LazyIf),
+            4 => Ok(Self::For),
+            5 => Ok(Self::Attribute),
+            6 => Ok(Self::Route),
+            7 => Ok(Self::Outlet),
+            8 => Ok(Self::BoundaryFallback),
+            other => Err(other),
+        }
+    }
+}
+impl From<ShardEdgeKind> for i32 {
+    fn from(value: ShardEdgeKind) -> i32 {
+        value as i32
+    }
+}
+
+/// Precomputed global streaming boundary summary.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ShardBoundaryInfo {
+    pub declaration_id: u32,
+    pub record_slot: u32,
+    pub owner_slot: u32,
+    pub name: String,
+    pub may_emit_link: bool,
+    pub hydration_class: i32,
+}
+
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(i32)]
+pub enum ShardBoundaryClass {
+    #[default]
+    Unspecified = 0,
+    StaticScriptless = 1,
+    StaticInteractive = 2,
+    Conditional = 3,
+}
+impl ShardBoundaryClass {
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SHARD_BOUNDARY_UNSPECIFIED",
+            Self::StaticScriptless => "SHARD_BOUNDARY_STATIC_SCRIPTLESS",
+            Self::StaticInteractive => "SHARD_BOUNDARY_STATIC_INTERACTIVE",
+            Self::Conditional => "SHARD_BOUNDARY_CONDITIONAL",
+        }
+    }
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        match value {
+            "SHARD_BOUNDARY_UNSPECIFIED" => Some(Self::Unspecified),
+            "SHARD_BOUNDARY_STATIC_SCRIPTLESS" => Some(Self::StaticScriptless),
+            "SHARD_BOUNDARY_STATIC_INTERACTIVE" => Some(Self::StaticInteractive),
+            "SHARD_BOUNDARY_CONDITIONAL" => Some(Self::Conditional),
+            _ => None,
+        }
+    }
+    #[must_use]
+    pub fn is_valid(value: i32) -> bool {
+        Self::try_from(value).is_ok()
+    }
+}
+impl TryFrom<i32> for ShardBoundaryClass {
+    type Error = i32;
+    fn try_from(value: i32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Unspecified),
+            1 => Ok(Self::StaticScriptless),
+            2 => Ok(Self::StaticInteractive),
+            3 => Ok(Self::Conditional),
+            other => Err(other),
+        }
+    }
+}
+impl From<ShardBoundaryClass> for i32 {
+    fn from(value: ShardBoundaryClass) -> i32 {
+        value as i32
+    }
+}
+
+/// Metadata and integrity digest for one independently loadable shard binary.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct ProtocolShardDescriptor {
+    pub shard_id: u32,
+    pub name: String,
+    pub href: String,
+    pub content_hash: String,
+    pub byte_length: u32,
+    pub depends_on: Vec<u32>,
+    pub record_count: u32,
+}
+
+/// One fragment list body paired with its authoritative dense global slot.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ShardFragmentBody {
+    pub global_slot: u32,
+    pub body: Option<FragmentList>,
+}
+
+/// Standalone wire payload for `shard.<name>.<64-hex>.bin`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct ProtocolShard {
+    pub schema_version: u32,
+    pub build_id: String,
+    pub shard_id: u32,
+    pub name: String,
+    pub depends_on: Vec<u32>,
+    pub bodies: Vec<ShardFragmentBody>,
+}
+
+impl WireMessage for ProtocolShell {
+    fn encode_wire(&self, buf: &mut Vec<u8>) {
+        crate::wire::encode_u32(1, self.schema_version, buf);
+        crate::wire::encode_message_opt(2, &self.catalog, buf);
+        crate::wire::encode_string(3, &self.entry_id, buf);
+        crate::wire::encode_message_repeated(4, &self.directory, buf);
+        crate::wire::encode_message_repeated(5, &self.shell_bodies, buf);
+        crate::wire::encode_message_repeated(6, &self.shards, buf);
+        crate::wire::encode_message_repeated(7, &self.boundaries, buf);
+        crate::wire::encode_bool(8, self.has_virtual_repeats, buf);
+        crate::wire::encode_bool(9, self.misplaced_streaming_root_openings, buf);
+        crate::wire::encode_message_repeated(10, &self.routes, buf);
+    }
+    fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
+        1 => { self.schema_version = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        2 => crate::wire::merge_message_field(wire_type, input, &mut self.catalog, depth),
+        3 => { self.entry_id = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        4 => crate::wire::merge_message_repeated(wire_type, input, &mut self.directory, depth),
+        5 => crate::wire::merge_message_repeated(wire_type, input, &mut self.shell_bodies, depth),
+        6 => crate::wire::merge_message_repeated(wire_type, input, &mut self.shards, depth),
+        7 => crate::wire::merge_message_repeated(wire_type, input, &mut self.boundaries, depth),
+        8 => { self.has_virtual_repeats = crate::wire::read_bool(wire_type, input)?; Ok(()) }
+        9 => { self.misplaced_streaming_root_openings = crate::wire::read_bool(wire_type, input)?; Ok(()) }
+        10 => crate::wire::merge_message_repeated(wire_type, input, &mut self.routes, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
+    } }
+}
+impl WireMessage for ShardFragmentInfo {
+    fn encode_wire(&self, buf: &mut Vec<u8>) {
+        crate::wire::encode_string(1, &self.fragment_id, buf);
+        crate::wire::encode_u32(2, self.owner_shard, buf);
+        crate::wire::encode_u32(3, self.local_slot, buf);
+        crate::wire::encode_u32_packed(4, &self.edge_words, buf);
+        crate::wire::encode_u32(5, self.flags, buf);
+        crate::wire::encode_u32(6, self.fragment_count, buf);
+    }
+    fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
+        1 => { self.fragment_id = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        2 => { self.owner_shard = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        3 => { self.local_slot = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        4 => crate::wire::merge_u32_repeated(wire_type, input, &mut self.edge_words),
+        5 => { self.flags = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        6 => { self.fragment_count = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
+    } }
+}
+impl WireMessage for ShardRouteRecord {
+    fn encode_wire(&self, buf: &mut Vec<u8>) {
+        crate::wire::encode_message_opt(1, &self.route, buf);
+    }
+    fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
+        1 => crate::wire::merge_message_field(wire_type, input, &mut self.route, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
+    } }
+}
+impl ShardBoundaryInfo {
+    #[must_use] pub fn hydration_class(&self) -> ShardBoundaryClass { ShardBoundaryClass::try_from(self.hydration_class).unwrap_or_default() }
+    pub fn set_hydration_class(&mut self, value: ShardBoundaryClass) { self.hydration_class = value as i32; }
+}
+impl WireMessage for ShardBoundaryInfo {
+    fn encode_wire(&self, buf: &mut Vec<u8>) {
+        crate::wire::encode_u32(1, self.declaration_id, buf);
+        crate::wire::encode_u32(2, self.record_slot, buf);
+        crate::wire::encode_u32(3, self.owner_slot, buf);
+        crate::wire::encode_string(4, &self.name, buf);
+        crate::wire::encode_bool(5, self.may_emit_link, buf);
+        crate::wire::encode_i32(6, self.hydration_class, buf);
+    }
+    fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
+        1 => { self.declaration_id = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        2 => { self.record_slot = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        3 => { self.owner_slot = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        4 => { self.name = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        5 => { self.may_emit_link = crate::wire::read_bool(wire_type, input)?; Ok(()) }
+        6 => { self.hydration_class = crate::wire::read_i32(wire_type, input)?; Ok(()) }
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
+    } }
+}
+impl WireMessage for ProtocolShardDescriptor {
+    fn encode_wire(&self, buf: &mut Vec<u8>) {
+        crate::wire::encode_u32(1, self.shard_id, buf);
+        crate::wire::encode_string(2, &self.name, buf);
+        crate::wire::encode_string(3, &self.href, buf);
+        crate::wire::encode_string(4, &self.content_hash, buf);
+        crate::wire::encode_u32(5, self.byte_length, buf);
+        crate::wire::encode_u32_packed(6, &self.depends_on, buf);
+        crate::wire::encode_u32(7, self.record_count, buf);
+    }
+    fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
+        1 => { self.shard_id = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        2 => { self.name = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        3 => { self.href = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        4 => { self.content_hash = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        5 => { self.byte_length = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        6 => crate::wire::merge_u32_repeated(wire_type, input, &mut self.depends_on),
+        7 => { self.record_count = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
+    } }
+}
+impl WireMessage for ShardFragmentBody {
+    fn encode_wire(&self, buf: &mut Vec<u8>) {
+        crate::wire::encode_u32(1, self.global_slot, buf);
+        crate::wire::encode_message_opt(2, &self.body, buf);
+    }
+    fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
+        1 => { self.global_slot = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        2 => crate::wire::merge_message_field(wire_type, input, &mut self.body, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
+    } }
+}
+impl WireMessage for ProtocolShard {
+    fn encode_wire(&self, buf: &mut Vec<u8>) {
+        crate::wire::encode_u32(1, self.schema_version, buf);
+        crate::wire::encode_string(2, &self.build_id, buf);
+        crate::wire::encode_u32(3, self.shard_id, buf);
+        crate::wire::encode_string(4, &self.name, buf);
+        crate::wire::encode_u32_packed(5, &self.depends_on, buf);
+        crate::wire::encode_message_repeated(6, &self.bodies, buf);
+    }
+    fn merge_field(&mut self, tag: u32, wire_type: u8, input: &mut &[u8], depth: u8) -> Result<(), crate::wire::WireError> { match tag {
+        1 => { self.schema_version = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        2 => { self.build_id = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        3 => { self.shard_id = crate::wire::read_u32(wire_type, input)?; Ok(()) }
+        4 => { self.name = crate::wire::read_string(wire_type, input)?; Ok(()) }
+        5 => crate::wire::merge_u32_repeated(wire_type, input, &mut self.depends_on),
+        6 => crate::wire::merge_message_repeated(wire_type, input, &mut self.bodies, depth),
+        _ => crate::wire::skip_field(tag, wire_type, input, depth),
+    } }
+}

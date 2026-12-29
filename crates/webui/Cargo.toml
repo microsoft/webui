@@ -20,8 +20,8 @@ cli = ["microsoft-webui-parser/cli"]
 
 [dependencies]
 microsoft-webui-parser = { path = "../webui-parser", version = "3.6.2" }
-microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", features = ["projection-manifest", "content-identity"] }
-microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2", features = ["packs"] }
+microsoft-webui-protocol = { path = "../webui-protocol", version = "3.6.2", features = ["projection-manifest", "content-identity", "shards"] }
+microsoft-webui-handler = { path = "../webui-handler", version = "3.6.2", features = ["packs", "shards"] }
 microsoft-webui-codegen-js = { path = "../webui-codegen-js", version = "3.6.2" }
 microsoft-webui-discovery = { path = "../webui-discovery", version = "3.6.2" }
 microsoft-webui-tokens = { path = "../webui-tokens", version = "3.6.2" }

@@ -38,10 +38,11 @@ export class ResourceRequest {
 }
 
 /** Resource availability is build-scoped; state freshness is not inferred from it. */
-export function resourceHeaders(accept: string): Record<string, string> {
+export function resourceHeaders(accept: string, speculative?: boolean): Record<string, string> {
   const runtime = window.__webui;
   const headers: Record<string, string> = { Accept: accept };
   if (runtime?.styleInventory) headers['X-WebUI-Style-Inventory'] = runtime.styleInventory;
   if (runtime?.buildId) headers['X-WebUI-Build'] = runtime.buildId;
+  if (speculative) headers['X-WebUI-Prefetch'] = '1';
   return headers;
 }

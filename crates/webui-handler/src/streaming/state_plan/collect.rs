@@ -107,9 +107,13 @@ enum WalkItem<'a> {
     ClientOnlyFragment(&'a str),
 }
 
-pub(super) struct RouteWalkContext<'req> {
+pub(super) struct RouteWalkContext<'a, 'req> {
     pub(super) route_index: &'req CompiledRouteIndex,
     pub(super) reachability: Option<(&'req Protocol, &'req [u8])>,
+    #[cfg(feature = "shards")]
+    pub(super) resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    #[cfg(not(feature = "shards"))]
+    pub(super) _marker: std::marker::PhantomData<&'a ()>,
 }
 
 /// Maximum strict-intersection refinements per `(fragment, base_segments)`
@@ -125,7 +129,7 @@ struct VisitedLoopScope<'a> {
 struct KeyCollector<'a, 'req> {
     protocol: &'a WebUIProtocol,
     request_segments: Option<PathSegmentsBuf<'req>>,
-    routes: RouteWalkContext<'req>,
+    routes: RouteWalkContext<'a, 'req>,
     limit: usize,
     keys: HashSet<String>,
     pending: Vec<WalkItem<'a>>,
@@ -143,7 +147,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         protocol: &'a WebUIProtocol,
         entry_id: &'a str,
         request_path: Option<&'req str>,
-        routes: RouteWalkContext<'req>,
+        routes: RouteWalkContext<'a, 'req>,
         limit: usize,
     ) -> Self {
         let requires_full_state =
@@ -316,6 +320,17 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             }
         };
         self.visited_hydration_roots.insert(id);
+        #[cfg(feature = "shards")]
+        let list = if let Some(res) = self.routes.resident {
+            res.fragment_by_id(id)?
+                .ok_or_else(|| HandlerError::MissingFragment(id.to_string()))?
+        } else {
+            self.protocol
+                .fragments
+                .get(id)
+                .ok_or_else(|| HandlerError::MissingFragment(id.to_string()))?
+        };
+        #[cfg(not(feature = "shards"))]
         let list = self
             .protocol
             .fragments
@@ -403,6 +418,32 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             Some(Fragment::IfCond(if_cond)) => {
                 if let Some(condition) = if_cond.condition.as_ref() {
                     self.collect_condition_keys(condition, scope);
+                }
+                #[cfg(feature = "shards")]
+                if if_cond.lazy {
+                    if let Some(res) = self.routes.resident {
+                        if res.fragment_by_id(&if_cond.fragment_id).is_err() {
+                            if let Some(cf) =
+                                self.protocol.client_fragments.get(&if_cond.fragment_id)
+                            {
+                                match cf
+                                    .state_mode
+                                    .and_then(|m| StateProjectionMode::try_from(m).ok())
+                                {
+                                    Some(StateProjectionMode::All) => {
+                                        self.requires_full_state = true;
+                                    }
+                                    Some(StateProjectionMode::Keys) => {
+                                        for key in &cf.state_keys {
+                                            self.insert_path_key(key, &LoopScope::empty());
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            return;
+                        }
+                    }
                 }
                 self.pending.push(WalkItem::ServerFragment {
                     id: &if_cond.fragment_id,
@@ -600,7 +641,14 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         if !self.visited_client_components.insert(id) {
             return Ok(());
         }
-        if !self.protocol.fragments.contains_key(id)
+        #[cfg(feature = "shards")]
+        let has_frag = self.routes.resident.map_or_else(
+            || self.protocol.fragments.contains_key(id),
+            |r| r.directory.slot(id).is_some(),
+        );
+        #[cfg(not(feature = "shards"))]
+        let has_frag = self.protocol.fragments.contains_key(id);
+        if !has_frag
             && !self.protocol.components.contains_key(id)
             && !self.protocol.client_fragments.contains_key(id)
         {
@@ -621,7 +669,15 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         if !self.visited_client_fragments.insert(id) {
             return;
         }
-        let Some(list) = self.protocol.fragments.get(id) else {
+        #[cfg(feature = "shards")]
+        let list = if let Some(res) = self.routes.resident {
+            res.fragment_by_id(id).ok().flatten()
+        } else {
+            self.protocol.fragments.get(id)
+        };
+        #[cfg(not(feature = "shards"))]
+        let list = self.protocol.fragments.get(id);
+        let Some(list) = list else {
             return;
         };
         for fragment in &list.fragments {
@@ -749,16 +805,20 @@ pub(super) fn collect_state_keys_for_request(
         RouteWalkContext {
             route_index,
             reachability: None,
+            #[cfg(feature = "shards")]
+            resident: None,
+            #[cfg(not(feature = "shards"))]
+            _marker: std::marker::PhantomData,
         },
         limit,
     )
 }
 
-pub(super) fn collect_state_keys_with_context(
-    protocol: &WebUIProtocol,
-    entry_id: &str,
+pub(super) fn collect_state_keys_with_context<'a>(
+    protocol: &'a WebUIProtocol,
+    entry_id: &'a str,
     request_path: Option<&str>,
-    routes: RouteWalkContext<'_>,
+    routes: RouteWalkContext<'a, '_>,
     limit: usize,
 ) -> Result<ContinuationStatePlan> {
     KeyCollector::new(protocol, entry_id, request_path, routes, limit).finish()

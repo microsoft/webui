@@ -38,10 +38,16 @@ pub use style_filename::{
     css_strategy_for_template_paths, parse_component_style_filename, COMPONENT_STYLE_SUFFIXES,
 };
 
-#[cfg(any(feature = "content-identity", feature = "projection-manifest"))]
+#[cfg(any(
+    feature = "content-identity",
+    feature = "projection-manifest",
+    feature = "shards"
+))]
 mod build_hash;
 #[cfg(feature = "content-identity")]
 mod content_identity;
+#[cfg(feature = "shards")]
+pub mod shards;
 
 /// Protobuf types mirroring `proto/webui.proto` with zero-dependency wire codecs.
 pub mod proto {
@@ -1291,9 +1297,10 @@ impl WebUiProtocol {
 // ── Serialization / deserialization / validation ────────────────────────
 
 impl WebUiProtocol {
-    /// Validate protocol invariants (CSS strategy, asset base, fragment/route
-    /// references, hydration read plans, and balanced boundary tapes).
-    pub fn validate(&self) -> Result<()> {
+    /// Validate catalog-only invariants (CSS strategy, asset base, and
+    /// hydration read plans). Used by both monolithic `validate()` and
+    /// sharded `ProtocolShell` validation where `fragments` is intentionally empty.
+    pub(crate) fn validate_catalog(&self) -> Result<()> {
         CssStrategy::try_from(self.css_strategy).map_err(|_| {
             ProtocolError::Validation(format!("unknown CSS strategy value: {}", self.css_strategy))
         })?;
@@ -1320,6 +1327,16 @@ impl WebUiProtocol {
             validate_asset_base(&self.asset_base)
                 .map_err(|error| ProtocolError::Validation(error.to_string()))?;
         }
+        if !self.hydration_reads.is_empty() {
+            self.validate_hydration_reads()?;
+        }
+        Ok(())
+    }
+
+    /// Validate protocol invariants (CSS strategy, asset base, fragment/route
+    /// references, hydration read plans, and balanced boundary tapes).
+    pub fn validate(&self) -> Result<()> {
+        self.validate_catalog()?;
         let fragments = &self.fragments;
         let mut declaration_ids: Option<HashSet<u32>> = None;
         let mut owner_names: Option<HashSet<(&str, &str)>> = None;
@@ -1417,9 +1434,6 @@ impl WebUiProtocol {
             if let Some(declaration_id) = open {
                 return Err(Self::unterminated_boundary_tape_error(declaration_id));
             }
-        }
-        if !self.hydration_reads.is_empty() {
-            self.validate_hydration_reads()?;
         }
 
         Ok(())

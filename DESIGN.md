@@ -234,7 +234,14 @@ shareable `Protocol`. This runtime object builds indexes and caches that do
 not belong on the serialized message. A host loads it once, shares it across
 requests, and creates separate render contexts for state, route, nonce,
 inventory, writer, and plugin instance. No render should decode or re-index
-the protocol per request.
+the protocol per request. Long-lived servers continue loading the single
+monolithic `protocol.bin` by default; memory-constrained Service Worker and
+edge hosts may opt into route-split sharding (`protocol-shards/shell.<hash>.bin`,
+`shard.<group>.<hash>.bin`, and `shards.json`) emitted alongside `protocol.bin`
+from the same finalized artifact. The shell retains the immutable global
+logical graph, route declarations, catalogs, and monolithic `build_id` while
+loading and evicting route fragment bodies on demand so partial-navigation
+inventories remain identical across server and Service Worker renders.
 
 The compiler assigns an artifact identity over the complete protocol content.
 Availability bits are meaningful only for that identity. A response from another

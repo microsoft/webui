@@ -630,7 +630,8 @@ progressive flushes and boundary checkpoints.
 |----------|-------------|
 | `build(options)` | Build templates into a protocol. Returns `BuildResult` |
 | `prepare_build(options)` | Compile once and retain a `PreparedBuild` across client bundling; `finish(manifests)` consumes it and returns `BuildResult` |
-| `build_to_disk(options, out_dir)` | Build and write `protocol.bin` and CSS files to `out_dir`, and generated client ES modules and component ESM inputs to `modules_out` (default `out_dir`) |
+| `build_to_disk(options, out_dir)` | Build and write `protocol.bin` (and `protocol-shards/` when `protocol_shards` is configured) and CSS files to `out_dir`, and generated client ES modules and component ESM inputs to `modules_out` (default `out_dir`) |
+| `write_protocol_shards(out_dir, output)` | Write immutable content-hashed shell/shard binaries and atomically publish `shards.json` |
 | `inspect(path)` | Read a protocol file and return JSON |
 | `inspect_bytes(bytes)` | Convert protocol bytes to JSON |
 
@@ -652,6 +653,7 @@ progressive flushes and boundary checkpoints.
 | `css_file_name_template` | `String` | `"[name].[ext]"` | Emitted filename template for Link-mode CSS. Tokens: `[name]`, `[hash]`, `[ext]` |
 | `asset_base` | `Option<String>` | `None` | Public URL or path ending in `/` that maps to the build output. Stored in the protocol; requests override it with `$webui.assetBase`. Checked by `webui::validate_asset_base` |
 | `theme` | `Option<TokenFile>` | `None` | Loaded design-token theme used to validate unresolved CSS tokens during build |
+| `protocol_shards` | `Option<ProtocolShardOptions>` | `None` | Opt-in route-split protocol sharding (`out_dir`, `shared_strategy`, `route_groups`, `lazy_regions`, `offline_routes`, `split_lazy_overlays`); populates `BuildResult::protocol_shards` alongside monolithic `protocol.bin` |
 
 Unwrapped components default to generated open Shadow roots. Set
 `DomStrategy::Light` to make unwrapped components global Light DOM; authored
@@ -846,4 +848,5 @@ the writer and avoids the per-chunk buffer.
 | `ClientDisconnected` | Streaming receiver dropped; caller should abort the render. |
 | `StreamTimeout` | `with_flush_timeout` deadline exceeded; ops should alert on slow-loris patterns. |
 | `MissingFragment(String)` | `entry_id` not found in the protocol. |
+| `MissingShard(Box<MissingShardError>)` | *(requires `shards` feature)* Required or active `<if lazy>` shard is not yet loaded in a sharded `Protocol` (`shard_id`, `shard_name`, `href`, `fragment_id`). |
 | `TypeError(String)` / `Evaluation(String)` | Template/expression runtime errors. |

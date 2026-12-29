@@ -12,6 +12,7 @@ import {
   focusPreloadPath,
   pointerPreloadPath,
   warmFromLinkHeader,
+  warmServiceWorkerRoute,
   type TrackedWarmLink,
 } from './preload-path.js';
 import { PreparedRoutePreload, type PreparedRoutePreloadOptions } from './prepared-preload.js';
@@ -26,6 +27,8 @@ const noop = (): void => {};
 export interface RoutePreload {
   readonly prepared: PreparedRoutePreload | undefined;
   prepare(): void;
+  /** Explicitly notify an active Service Worker to warm route shards (`webui:warm-route`). */
+  warm(path: string): void;
   destroy(): void;
   install(context: PreloadContext): () => void;
 }
@@ -45,6 +48,9 @@ export function routePreload(options: PreparedRoutePreloadOptions = {}): RoutePr
     prepare() {
       if (active) throw new Error('[Router] Prepare intent preloading before router.start(), not after it.');
       prepared ??= new PreparedRoutePreload(options);
+    },
+    warm(path: string) {
+      warmServiceWorkerRoute(path, window.__webui?.buildId);
     },
     destroy,
     install(context) {

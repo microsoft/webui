@@ -11,7 +11,12 @@ import type { PartialTransport } from '@microsoft/webui-delivery/resources.js';
 test('delivery exposes two tasks, a split router preload entry and no compatibility facade', () => {
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(manifest.name, '@microsoft/webui-delivery');
-  assert.deepEqual(Object.keys(manifest.exports).sort(), ['./resources.js', './router.js', './router/preload.js']);
+  assert.deepEqual(Object.keys(manifest.exports).sort(), [
+    './resources.js',
+    './router.js',
+    './router/preload.js',
+    './sw-shards.js',
+  ]);
   for (const entry of [
     '@microsoft/webui-delivery', '@microsoft/webui-delivery/core.js',
     '@microsoft/webui-delivery/preload.js', '@microsoft/webui-delivery/lazy-ndjson.js',

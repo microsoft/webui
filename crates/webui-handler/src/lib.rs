@@ -22,6 +22,10 @@ mod response_writer;
 pub mod route_handler;
 pub mod route_matcher;
 pub(crate) mod route_renderer;
+#[cfg(feature = "shards")]
+pub mod shards;
+#[cfg(feature = "shards")]
+pub use shards::{MissingShardError, PreparedShardRoute, ShardPlanMode, ShardRef};
 pub(crate) mod small_sort;
 pub(crate) mod streaming;
 mod template_assets;
@@ -172,6 +176,11 @@ pub enum HandlerError {
 
     /// A malformed protocol emitted streaming initialization more than once.
     DuplicateStreamingHeadStart,
+
+    /// A sharded protocol render attempted to read a declared fragment whose
+    /// owning shard is not currently resident.
+    #[cfg(feature = "shards")]
+    MissingShard(Box<shards::MissingShardError>),
 }
 
 impl fmt::Display for HandlerError {
@@ -208,6 +217,8 @@ impl fmt::Display for HandlerError {
             Self::DuplicateStreamingHeadStart => {
                 f.write_str("streaming protocol emitted duplicate `head_start` signals")
             }
+            #[cfg(feature = "shards")]
+            Self::MissingShard(err) => write!(f, "{err}"),
         }
     }
 }
@@ -1153,13 +1164,13 @@ struct RenderFragmentMetadata {
 }
 
 /// Per-slot render plan compiled lazily on first visit to a fragment list.
-struct PreparedFragmentSlot {
-    metadata: Box<[RenderFragmentMetadata]>,
+pub(crate) struct PreparedFragmentSlot {
+    pub(crate) metadata: Box<[RenderFragmentMetadata]>,
     /// Prepared component prop names for this fragment list, empty when the
     /// list has no non-skipped component attribute fragments.
-    attr_names: Box<str>,
-    has_routes: bool,
-    has_root_virtual_for: bool,
+    pub(crate) attr_names: Box<str>,
+    pub(crate) has_routes: bool,
+    pub(crate) has_root_virtual_for: bool,
 }
 
 /// Build-time render plan for every fragment list in a protocol, compiled
@@ -1188,6 +1199,8 @@ pub(crate) struct ResolvedRenderFragmentIndex<'protocol> {
     /// large one never falls back to hashing the fragment ID on every descent.
     spilled: OnceCell<Box<[Cell<Option<ResolvedSlotEntry<'protocol>>>]>>,
     protocol: &'protocol Protocol,
+    #[cfg(feature = "shards")]
+    resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
 }
 
 fn prepare_fragment_metadata(
@@ -1256,7 +1269,7 @@ fn prepare_fragment_metadata(
 
 #[cold]
 #[inline(never)]
-fn compile_fragment_slot(
+pub(crate) fn compile_fragment_slot(
     id: &str,
     list: &FragmentList,
     protocol: &Protocol,
@@ -1303,6 +1316,17 @@ impl RenderFragmentIndex {
         }
     }
 
+    /// Allocate a lightweight shell-global [`RenderFragmentIndex`] with a
+    /// precomputed `has_virtual_repeats` flag (sharded shells store fragment
+    /// bodies and lazy per-slot plans directly inside each [`LoadedShard`]).
+    #[cfg(feature = "shards")]
+    pub(crate) fn new_sharded_global(has_virtual_repeats: bool) -> Self {
+        Self {
+            slots: Box::default(),
+            has_virtual_repeats: crate::shards::store::initialized_once_lock(has_virtual_repeats),
+        }
+    }
+
     #[inline]
     fn get_or_init_slot(
         &self,
@@ -1333,6 +1357,10 @@ impl RenderFragmentIndex {
     /// Whether fragment `slot` directly contains at least one `<route>` fragment.
     #[inline]
     pub(crate) fn has_routes(&self, slot: usize, protocol: &Protocol) -> bool {
+        #[cfg(feature = "shards")]
+        if let Some(store) = protocol.sharded_store() {
+            return store.has_direct_route(slot);
+        }
         let Some(id) = protocol.fragment_ids().get(slot) else {
             return false;
         };
@@ -1366,6 +1394,7 @@ impl RenderFragmentIndex {
             .count()
     }
 
+    #[cfg_attr(feature = "shards", allow(dead_code))]
     pub(crate) fn resolve<'protocol>(
         &'protocol self,
         protocol: &'protocol Protocol,
@@ -1374,6 +1403,22 @@ impl RenderFragmentIndex {
             cache: std::array::from_fn(|_| Cell::new(None)),
             spilled: OnceCell::new(),
             protocol,
+            #[cfg(feature = "shards")]
+            resident: None,
+        }
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn resolve_with_resident<'protocol>(
+        &'protocol self,
+        protocol: &'protocol Protocol,
+        resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
+    ) -> ResolvedRenderFragmentIndex<'protocol> {
+        ResolvedRenderFragmentIndex {
+            cache: std::array::from_fn(|_| Cell::new(None)),
+            spilled: OnceCell::new(),
+            protocol,
+            resident,
         }
     }
 }
@@ -1390,6 +1435,16 @@ impl<'protocol> ResolvedRenderFragmentIndex<'protocol> {
         } else {
             self.protocol.fragment_slot(id).map(|slot| slot as usize)
         }
+    }
+
+    pub(crate) fn id(&self, index: usize) -> Option<&'protocol str> {
+        self.protocol.fragment_ids().get(index).map(AsRef::as_ref)
+    }
+
+    #[cfg(feature = "shards")]
+    #[inline]
+    pub(crate) fn resident(&self) -> Option<&'protocol crate::shards::store::ResidentSnapshot> {
+        self.resident
     }
 
     /// Memo slot for `index`, spilling past the inline cache on demand.
@@ -1425,6 +1480,10 @@ impl<'protocol> ResolvedRenderFragmentIndex<'protocol> {
     #[inline(never)]
     fn resolve_entry_miss(&self, index: usize) -> Option<ResolvedSlotEntry<'protocol>> {
         let id = self.protocol.fragment_ids().get(index)?;
+        #[cfg(feature = "shards")]
+        if let Some(res) = self.resident {
+            return res.resolve_entry(index, id.as_ref(), self.protocol);
+        }
         let fragment_list = self.protocol.protocol().fragments.get(id.as_ref())?;
         let prepared = self.protocol.render_fragments().get_or_init_slot(
             index,
@@ -1845,7 +1904,7 @@ impl TagDepthScanner {
     }
 }
 
-fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
+pub(crate) fn component_has_root_virtual_for(protocol: &WebUIProtocol, tag: &str) -> bool {
     let Some(list) = protocol.fragments.get(tag) else {
         return false;
     };
@@ -2198,7 +2257,7 @@ pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
 #[cold]
 #[inline(never)]
 pub(crate) fn collect_style_only_inlined_assets<'protocol>(
-    protocol: &'protocol WebUIProtocol,
+    protocol: (&'protocol WebUIProtocol, &ResolvedRenderFragmentIndex<'_>),
     rendered_components: &HashSet<String>,
     component_styles: &crate::route_handler::BorrowedComponentStyleDelta<'_>,
     outputs: (
@@ -2207,13 +2266,14 @@ pub(crate) fn collect_style_only_inlined_assets<'protocol>(
         &mut Vec<(&'protocol str, &'protocol str)>,
     ),
 ) {
+    let (protocol, render_index) = protocol;
     let (css_hrefs, style_specs, deferred_modules) = outputs;
     for resource in component_styles.resource_names() {
         let Some((tag, component)) = protocol.components.get_key_value(resource) else {
             continue;
         };
         let tag = tag.as_str();
-        if protocol.fragments.contains_key(tag) {
+        if render_index.index(tag).is_some() {
             continue;
         }
         match protocol.component_data_css_strategy(component) {
@@ -3680,6 +3740,12 @@ fn borrowed_state_array<'state>(
     find_in_state_ref(path, state)?.as_array()
 }
 
+struct RenderTarget<'a> {
+    protocol: &'a Protocol,
+    #[cfg(feature = "shards")]
+    resident: Option<&'a shards::store::ResidentSnapshot>,
+}
+
 impl WebUIHandler {
     /// Create a new WebUI handler with no plugin.
     pub fn new() -> Self {
@@ -4226,6 +4292,15 @@ impl WebUIHandler {
 
     pub(crate) fn ensure_request_route_chain(context: &mut WebUIProcessContext) {
         if context.route_chain.is_none() {
+            #[cfg(feature = "shards")]
+            let plan = crate::route_handler::collect_route_chain_plan_with_resident(
+                context.protocol,
+                context.entry_id,
+                context.request_path,
+                context.route_index,
+                context.render_fragments.resident(),
+            );
+            #[cfg(not(feature = "shards"))]
             let plan = crate::route_handler::collect_route_chain_plan(
                 context.protocol,
                 context.entry_id,
@@ -4356,6 +4431,15 @@ impl WebUIHandler {
 
     fn request_reachable_components(context: &WebUIProcessContext) -> Result<Vec<String>> {
         let Some(index) = context.render_fragments.protocol.lazy_index() else {
+            #[cfg(feature = "shards")]
+            return Ok(route_handler::collect_reachable_with_lazy_and_resident(
+                context.protocol,
+                (context.entry_id, context.request_path),
+                context.route_index,
+                None,
+                context.render_fragments.resident(),
+            ));
+            #[cfg(not(feature = "shards"))]
             return Ok(
                 route_handler::collect_reachable_component_order_for_request(
                     context.protocol,
@@ -4374,6 +4458,15 @@ impl WebUIHandler {
             request_path: context.request_path,
             routes: context.route_index,
         })?;
+        #[cfg(feature = "shards")]
+        return Ok(route_handler::collect_reachable_with_lazy_and_resident(
+            context.protocol,
+            (context.entry_id, context.request_path),
+            context.route_index,
+            Some(&active),
+            context.render_fragments.resident(),
+        ));
+        #[cfg(not(feature = "shards"))]
         Ok(route_handler::collect_reachable_with_lazy(
             context.protocol,
             context.entry_id,
@@ -5544,7 +5637,7 @@ impl WebUIHandler {
                 let mut deferred_inlined_modules: Vec<(&str, &str)> = Vec::new();
                 if context.has_style_only_inlined && (has_link_strategy || has_module_strategy) {
                     collect_style_only_inlined_assets(
-                        context.protocol,
+                        (context.protocol, &context.render_fragments),
                         &context.rendered_components,
                         &component_styles,
                         (
@@ -6044,9 +6137,73 @@ impl WebUIHandler {
         options: &RenderOptions<'a>,
         writer: &'a mut dyn ResponseWriter,
     ) -> Result<()> {
+        #[cfg(feature = "shards")]
+        if let Some(snapshot) = protocol.snapshot_for_route(
+            options.entry_id,
+            options.request_path,
+            shards::ShardPlanMode::Buffered,
+        )? {
+            return self
+                .render_state_inner(
+                    RenderTarget {
+                        protocol,
+                        resident: Some(&snapshot),
+                    },
+                    state,
+                    options,
+                    writer,
+                )
+                .map_err(|err| protocol.upgrade_missing_fragment_error(err));
+        }
+        self.render_state_inner(
+            RenderTarget {
+                protocol,
+                #[cfg(feature = "shards")]
+                resident: None,
+            },
+            state,
+            options,
+            writer,
+        )
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn render_with_snapshot<'a, S: StateSource + ?Sized>(
+        &self,
+        target: (&'a Protocol, &'a shards::store::ResidentSnapshot),
+        state: &'a S,
+        options: &RenderOptions<'a>,
+        writer: &'a mut dyn ResponseWriter,
+    ) -> Result<()> {
+        let (protocol, snapshot) = target;
+        self.render_state_inner(
+            RenderTarget {
+                protocol,
+                resident: Some(snapshot),
+            },
+            (state.as_state_ref(), state.as_json_value()),
+            options,
+            writer,
+        )
+        .map_err(|err| protocol.upgrade_missing_fragment_error(err))
+    }
+
+    fn render_state_inner<'a>(
+        &self,
+        target: RenderTarget<'a>,
+        state: (StateRef<'a>, Option<&'a Value>),
+        options: &RenderOptions<'a>,
+        writer: &'a mut dyn ResponseWriter,
+    ) -> Result<()> {
+        let protocol = target.protocol;
         let (state, root_json_value) = state;
         protocol.ensure_style_metadata()?;
         let document = protocol.protocol();
+        #[cfg(feature = "shards")]
+        let render_fragments = protocol
+            .render_fragments()
+            .resolve_with_resident(protocol, target.resident);
+        #[cfg(not(feature = "shards"))]
         let render_fragments = protocol.render_fragments().resolve(protocol);
         let Some(entry_index) = render_fragments.index(options.entry_id) else {
             return Err(HandlerError::MissingFragment(options.entry_id.to_string()));

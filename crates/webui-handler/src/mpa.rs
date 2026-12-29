@@ -136,6 +136,55 @@ pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> M
     }
 }
 
+/// Collect MPA route patterns directly from a sharded protocol's shell directory
+/// and global route table without requiring fragment bodies in `protocol.fragments`.
+#[cfg(feature = "shards")]
+#[must_use]
+pub(crate) fn collect_mpa_route_patterns_from_directory(
+    directory: &crate::shards::planner::ShardDirectory,
+    routes: &[webui_protocol::ShardRouteRecord],
+    entry_id: &str,
+) -> MpaRoutePatterns {
+    let mut allow: BTreeSet<String> = BTreeSet::new();
+    let mut exclude: BTreeSet<String> = BTreeSet::new();
+    let Some(entry_slot) = directory.slot(entry_id) else {
+        return MpaRoutePatterns::default();
+    };
+    let mut visited = vec![false; directory.records.len()];
+    let mut stack = vec![entry_slot];
+    while let Some(slot) = stack.pop() {
+        let idx = slot as usize;
+        if visited.get(idx).copied().unwrap_or(true) {
+            continue;
+        }
+        visited[idx] = true;
+        for &[_, kind_u32, operand] in directory.edges(slot) {
+            let kind =
+                webui_protocol::ShardEdgeKind::try_from(i32::try_from(kind_u32).unwrap_or(0))
+                    .unwrap_or(webui_protocol::ShardEdgeKind::Unspecified);
+            match kind {
+                webui_protocol::ShardEdgeKind::Route => {
+                    if let Some(route) = routes.get(operand as usize).and_then(|r| r.route.as_ref())
+                    {
+                        collect_route_patterns_iterative(route, &mut allow, &mut exclude);
+                    }
+                }
+                webui_protocol::ShardEdgeKind::Component
+                | webui_protocol::ShardEdgeKind::If
+                | webui_protocol::ShardEdgeKind::LazyIf
+                | webui_protocol::ShardEdgeKind::For => {
+                    stack.push(operand);
+                }
+                _ => {}
+            }
+        }
+    }
+    MpaRoutePatterns {
+        allow: allow.into_iter().collect(),
+        exclude: exclude.into_iter().collect(),
+    }
+}
+
 /// Collect sorted, deduplicated URLPattern `href_matches` globs for all
 /// declared non-mutating GET `<route>` definitions reachable from `entry_id`.
 ///
