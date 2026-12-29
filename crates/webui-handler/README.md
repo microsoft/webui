@@ -81,8 +81,10 @@ By default, `microsoft-webui-handler` enables `streaming-tape`, `fast-plugins`,
 - `serde-json` *(default)*: Enables `serde` and `serde_json::Value` host APIs
   (`Protocol::render_partial`, `Protocol::prepare_partial`, and `Value`-backed
   streaming `start`/`resume`). Hosts that set `default-features = false` and
-  call those `Value`-typed APIs must add `features = ["serde-json"]` (or switch
-  to the zero-`serde` `render_partial_json` and `JsonTape` streaming methods).
+  call those `Value`-typed APIs must add `features = ["serde-json"]` — or
+  migrate to `render_partial_json` (ungated) and the `JsonTape` streaming
+  methods (`start_tape` / `resume_tape`, which require
+  `features = ["streaming-tape"]` when default features are disabled).
 - `streaming-tape` *(default)*: Retains immutable `OwnedJsonTape` snapshots
   across streaming steps.
 - `fast-plugins` *(default)*: Includes FAST v2/v3 hydration marker plugins.

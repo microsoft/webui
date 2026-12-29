@@ -57,8 +57,9 @@ The crate is published as `microsoft-webui` on crates.io; the bare `webui` name 
 `serde_json::Value`-typed APIs (`Protocol::render_partial`,
 `Protocol::prepare_partial`, or `Value`-backed streaming `start`/`resume`) must
 opt in with `features = ["serde-json"]` — or migrate to the zero-`serde`
-JSON-text / `JsonTape` methods (`render_partial_json`, `start_tape`,
-`resume_tape_in_place`).
+JSON-text `render_partial_json` (ungated) and `JsonTape` streaming methods
+(`start_tape` / `resume_tape`, which require `features = ["streaming-tape"]`
+when default features are disabled).
 
 ## Scaffold an application
 
