@@ -1162,7 +1162,7 @@ The `--out` folder will contain:
 
 ```
 dist/
-├── protocol.bin        # The WebUI protocol (protobuf binary)
+├── protocol.bin        # The WebUI protocol (WUP2 compact binary)
 ├── my-card.css         # Component CSS (Link strategy or .link.css override)
 └── nav-bar.css         # Component CSS (Link strategy or .link.css override)
 ```

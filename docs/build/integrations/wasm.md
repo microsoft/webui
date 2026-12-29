@@ -215,7 +215,7 @@ render time separately.
 
 | Aspect | Server (CLI / Rust / Node) | WASM (Browser) |
 |--------|---------------------------|----------------|
-| Protocol format | Protobuf binary | Protobuf bytes |
+| Protocol format | `WUP2` compact binary | `WUP2` binary bytes |
 | CSS strategy | Link by default, Style or Module when configured, plus per-component overrides | Style by default for virtual file builds; supports `.style.css` and `.module.css` overrides and rejects `.link.css` |
 | File I/O | Filesystem and component discovery sources | Virtual file map |
 | Streaming | Supported by native handlers | `Protocol.renderStream()` calls a batched JavaScript callback, and `Protocol.streamResponse()` returns progressive chunks |

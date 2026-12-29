@@ -49,7 +49,7 @@ every rule below to prevent SSR/hydration divergence.
 
 ## Condition expression grammar & operator limits
 
-- Allowed AST nodes (`ConditionExpr` in `webui.proto`):
+- Allowed AST nodes (`ConditionExpr` in `crates/webui-protocol/src/ir.rs`, lowered to short-circuiting single-register bytecode in `WUP2` `cond_tape` — see [`specs/protocol-wire.md`](protocol-wire.md)):
   - `Identifier(path)` — literal `"true"` => `true`, `"false"` => `false`; any
     other path resolves via dotted lookup, where **missing paths evaluate to
     `false`** (not an error).

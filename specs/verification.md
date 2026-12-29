@@ -55,7 +55,7 @@ artifact:
 ## Clean-Room Rewrite Go / No-Go Criteria
 
 A subsystem is eligible for clean-room replacement only when:
-1. Its observable contract is documented in `specs/*.md` (and `webui.proto` for wire-compatible rewrites).
+1. Its observable contract is documented in `specs/*.md` (including [`specs/protocol-wire.md`](protocol-wire.md) for wire-compatible rewrites).
 2. 100% of its behavioral contract passes through Level-1 (and, if drop-in, Level-2) Outside Harness suites across Chromium, Firefox, and WebKit.
 3. Cross-engine differential & property oracles pass >= 10,000 randomized inputs with zero unexplained drift.
 4. Fuzzing, Miri (on any `unsafe`), Stateright, and Verus proofs pass with zero crashes, UB, or invariant violations.

@@ -207,27 +207,37 @@ fragment graph but different client payloads and marker conventions.
 
 ### The binary protocol
 
-`WebUIProtocol` is the generated protobuf build/wire model. It contains:
+`protocol.bin` uses **`WUP2`**, WebUI's section-tagged compact binary container
+and flat runtime arena (`CompactProtocol`), replacing build-time Protobuf wire
+framing while keeping a plain build-time IR (`WebUIProtocol`, gated behind the
+`compiler-ir` feature) for parser, codegen, and `webui inspect` tooling. It
+contains:
 
-- A map of entry/component fragment records, with typed operations for raw
-  content, bindings, attributes, conditions, loops, components, routes,
-  outlets, plugin data, and boundaries.
-- Per-component client-template data, effective DOM/work policy, and
+- A shared self-contained `CompactBodyBlock`: one contiguous UTF-8 `StringPool`,
+  precomputed camelCase attribute prop overrides, dense `FragId` fragment slots
+  with precomputed per-slot flags, a single flat 12-byte `CompactOp` arena for
+  raw content, bindings, attributes, conditions, loops, components, routes,
+  outlets, plugin data, and boundaries, plus a single-register short-circuiting
+  condition bytecode tape.
+- Per-component client-template flags, effective DOM/work policy, and
   hydration/navigation state surfaces.
 - Build-wide token inventory, default CSS delivery policy with optional
   per-component and per-chunk overrides honored across SSR, generated renderers,
   and the client, ordered style resources, optional preload hints, and other
   precomputed render metadata.
 
-References connect records without copying component bodies into every use.
-Routes are nested in the fragment graph, not maintained in a parallel global
-route registry. Streaming boundary declarations sit inside their owner's
-record; response-local occurrences are discovered only when rendering that
-path. The on-disk format is protobuf, not JSON. `webui inspect` may expose JSON
-for debugging, but hosts render the binary artifact. Schema evolution must
-preserve or explicitly change producer/consumer compatibility; removed field
-numbers are reserved. `crates/webui-protocol/proto/webui.proto` is the exact
-schema, including field numbers and enum values.
+References connect records via dense integer IDs (`StrId`, `FragId`, `CompId`,
+`CondId`) without copying component bodies or storing synthetic internal
+fragment names on the wire. Routes are flattened into indexed child slices
+referencing the fragment graph, not maintained in a parallel global route
+registry. Streaming boundary declarations sit inside their owner's record;
+response-local occurrences are discovered only when rendering that path. The
+on-disk format is `WUP2` binary (`\x00WUPR002` monolithic, `\x00WUSHD02`
+route-split shards), not JSON. `webui inspect` may reconstruct and expose JSON
+for debugging, but hosts render `CompactProtocol` directly with zero
+`compiler-ir` runtime tax. Stale or unknown binary headers fail fast with an
+actionable rebuild error. [`specs/protocol-wire.md`](specs/protocol-wire.md)
+and `crates/webui-protocol/src/compact/` define the exact binary layout.
 
 At startup, the handler wraps the decoded build model in an immutable,
 shareable `Protocol`. This runtime object builds indexes and caches that do
@@ -713,7 +723,7 @@ engineering another; they are not public application-authoring guides.
 
 | Question | Current authoritative source |
 | --- | --- |
-| Protobuf fields and fragment shapes | `crates/webui-protocol/proto/webui.proto` |
+| Binary protocol (`WUP2`) wire layout and shard primitives | [`specs/protocol-wire.md`](specs/protocol-wire.md); `crates/webui-protocol/src/compact/` |
 | Projection boundary, manifest identity, and hash contract | [`specs/projection.md`](specs/projection.md); `crates/webui-{projection,client-build}/src/`, `crates/webui-protocol/src/projection_manifest.rs` |
 | Component asset ownership, registration, and publication | [`specs/component-assets.md`](specs/component-assets.md); `crates/webui/src/component_assets/`, `crates/webui/src/component_asset_output.rs`, `packages/webui-framework/src/component-asset/` |
 | Parser directives, inlining, and build diagnostics | [`specs/template-syntax-and-diagnostics.md`](specs/template-syntax-and-diagnostics.md); `crates/webui-parser/src/`, `docs/learn/directives/` |
