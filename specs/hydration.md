@@ -48,7 +48,7 @@ Compile metadata        Inject SSR markers         existing DOM,
 4. **`$mount` decides client-or-SSR.** If a shadow root exists or the element already has children, the framework treats the DOM as SSR. Otherwise it parses the static template HTML (`meta.h`) into a detached staging root, upgrades custom elements, wires bindings, applies the first binding pass, and only then appends the nodes. Child `connectedCallback` methods see initial parent `:` property bindings.
 5. **`$applySSRState` seeds observables.** Backing fields (`_count`, `_title`, ...) are written directly from `window.__webui.state` so reactive bindings observe values that match the painted DOM.
 6. **`$hydrate` walks the DOM once.** One marker-aware pre-order pass numbers the subtree; text, attribute, conditional, repeat, and event bindings then resolve by index. The attribute pass also transfers known complex `:` values. An unupgraded compiled WebUI child holds those values behind a weak key and consumes them after bootstrap but before its own binding walk, without a promise or strong retained element reference.
-7. **Stale markers are removed.** Item markers (`<!--wi-->`) and closing markers (`<!--/wc-->`, `<!--/wr-->`) are deleted; start markers (`<!--wc-->`, `<!--wr-->`) stay as anchors for runtime updates.
+7. **Stale markers are removed.** Item markers (`<!--wi-->`) and closing markers (`<!--/wc-->`, `<!--/wr-->`) are deleted; start markers (`<!--wc-->`, `<!--wr-->`) stay as anchors for runtime updates, except on compiler-proven anchorless sole-child `<for>` blocks whose opening marker is also stripped.
 8. **Reactive updates dispatch directly through compiled `dp` tables.** No per-instance path-index `Map` is built or invalidated on structural changes; subsequent updates are O(affected bindings).
 
 Compiled client templates strip HTML-namespace `<noscript>` bodies to empty
@@ -477,7 +477,7 @@ nodes across the load gate so reconnecting does not lose ownership.
 
 `<!--/wc-->`, `<!--/wr-->`, and `<!--wi-->` must remain in the DOM for the **entire** hydration pass, because the walk uses marker pairs to skip block content. Removing a closing marker mid-pass corrupts later resolution calls. The framework collects them into a `staleMarkers` array and deletes them after `$finalize` (events + refs).
 
-`<!--wc-->` and `<!--wr-->` start markers are kept after hydration as runtime anchors. They are the insertion points used when the condition flips or the repeat collection grows.
+`<!--wc-->` and `<!--wr-->` start markers are kept after hydration as runtime anchors. They are the insertion points used when the condition flips or the repeat collection grows. When the AOT compiler statically proves a non-virtual `<for>` (including a fused `<if><for>`) is the sole child of an empty non-custom, non-`<table>` static container element (`beforeIndex = -1`), client mount omits the anchor comment node altogether and SSR hydration strips its opening marker as stale too; bulk clear then wipes the container via `container.textContent = ''` with zero persistent comment-node churn (preserving `$whenRendered()` expected-removal tracking for general repeats).
 
 The removed closing markers make structural SSR hydration intentionally
 one-shot. If delayed disconnect cleanup destroys a hydrated binding graph,
@@ -799,20 +799,19 @@ this.count = 5
 ```
 
 Updates are coalesced via `queueMicrotask`. Multiple synchronous setter calls inside a single tick produce one DOM pass.
-One dirty path is stored directly; a second distinct path promotes the batch
-to a set. The current batch is detached before applying it, so reentrant writes
-form a subsequent batch. A failed binding preserves only unprocessed paths and
-new writes, not an automatic retry of the failing path.
+Pure-DOM component roots with at most 31 reactive roots (and no `{{{raw}}}` bindings, complex `:prop` bindings, or root custom elements that require per-key write-order isolation across throws or mid-batch disconnects) compile with a 31-bit root dirty-key bitmask (`bm: 1`): multi-key writes OR into a single integer on `$dp`, wildcard getters OR into the same mask, and the root patch runs in one pass with zero string comparisons or array allocations. Components with more than 31 roots, raw HTML, `:prop`, or root custom elements fall back automatically to string dispatch (`string | string[] | null` on `$dp`, storing a single key directly and promoting only on a second distinct key). The current batch is detached before applying it, so reentrant writes form a subsequent batch. A failed binding preserves only unprocessed paths and new writes, not an automatic retry of the failing path.
 
 ### Why this is fast
 
-- `meta.dp[root]` is an O(1) static lookup shared across every instance of the component.
+- `meta.dp[root]` is an O(1) static lookup shared across every instance of the component, compiled into integer bitmask guards (`bm: 1`) on eligible component roots.
 - Structural changes (`<if>` toggle, `<for>` insert/remove) never invalidate or rebuild any per-instance dependency index (`$changeStructure()` is O(1)).
 - Flat `instance.targets[slot]` eliminates per-binding JS wrapper objects, cutting JS heap and GC work on large lists and wide component trees.
 - Pre-split `meta.p` path arrays and a dotless compiled-string fast path let hot bindings resolve single-segment roots without `indexOf('.')` scanning and traverse multi-segment paths without string slicing.
-- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip any reused row satisfying `Object.is(prevItem, nextItem)` (`fs: 3`, for primitives and objects alike, including deep paths, `:prop`, and nested `<for>`) in O(1) — including reusing cached keys on keyed `fs: 3` repeats without re-extracting the key property on verified unchanged rows or prefix/suffix slices. Replace the changed item object when a row's bound values or key property change. Legacy v8 blocks carrying `fs: 1 | 2` or omitting `fs` (e.g., rows whose subtree binds a native live form-control property to `itemVar` or a derived nested loop alias), unknown-to-known SSR transitions, partial-scope transitions, retries after a failed update, deferred-write SSR replays, full refreshes, shared collection-root descents, and virtualized `<for>` visible windows always reconcile.
+- Collection-only `<for>` updates rebind reused row scopes before DOM placement, dispatch through `row.meta.dp[itemVar]` when present (skipping outer-scope bindings while falling back to full updates on legacy v8 blocks omitting `dp[itemVar]`), and skip any reused row satisfying `Object.is(prevItem, nextItem)` (`fs: 3`, for primitives and objects alike, including deep paths, `:prop`, and nested `<for>`) in O(1) - including reusing cached keys on keyed `fs: 3` repeats without re-extracting the key property on verified unchanged rows or prefix/suffix slices. Replace the changed item object when a row's bound values or key property change. Legacy v8 blocks carrying `fs: 1 | 2` or omitting `fs` (e.g., rows whose subtree binds a native live form-control property to `itemVar` or a derived nested loop alias), unknown-to-known SSR transitions, partial-scope transitions, retries after a failed update, deferred-write SSR replays, full refreshes, shared collection-root descents, and virtualized `<for>` visible windows always reconcile.
+- Eligible leaf `<for>` rows compile into monomorphic single-object specs (`_lf`) that clone a cached prototype element, walk whitespace/comment-free children directly via `.firstChild`/`.nextSibling`, write sole-child text containers via `textContent` on mount and in-place `Text.data` on updates (avoiding pre-inserted empty `Text` nodes), inline string/primitive-cache fast paths, and lazy-walk cold inner DOM slots bound exclusively to a repeat's compile-time `key` property instead of pinning their V8 wrappers on every row.
+- Non-lazy `<if>` blocks without `<else>` that wrap a sole child leaf `<for>` fuse at compile time into a single gated leaf repeat (eliminating the empty wrapper block, extra `AotView`, and double patch pass), while proven sole-child non-virtual `<for>` blocks run anchorless (`beforeIndex = -1`) for single `container.textContent = ''` bulk clears.
 - Contiguous newly created `<for>` rows (`>= 2` rows in positional mount/append or keyed middle/prepend runs) are coalesced into a single `DocumentFragment` insertion in forward document order, issuing one live `insertBefore` and preserving forward `connectedCallback()` ordering.
-- Single-path dirty tracking needs no collection allocation.
+- Bitmask (`bm: 1`) and single-path dirty tracking need zero collection allocations.
 
 ---
 
@@ -932,6 +931,15 @@ On reactive flip:
 
 - `false → true`: clone the block template under the anchor, wire it via the client-created path, run an immediate flush.
 - `true → false`: tear down the existing `TemplateInstance`, remove its nodes, keep the anchor.
+
+When a non-lazy `<if>` (without `<else>`) wraps a sole child leaf `<for>` with
+no sibling static markup, bindings, refs, or events, the AOT client compiler
+fuses them into a single gated leaf repeat (omitting the empty wrapper block).
+During SSR hydration, `_ufc` unwraps the `<!--wc-->`..`<!--/wc-->` pair and
+adopts any inner `<!--wr-->`..`<!--/wr-->` and `<!--wi-->` markers in place,
+preserving full parity for both SSR-open and SSR-closed states; flipping the
+condition to false forces repeat teardown (`_U` sentinel) even when collection
+state is unknown or partial.
 
 ---
 

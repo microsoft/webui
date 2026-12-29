@@ -14,8 +14,9 @@ npm install @microsoft/webui-delivery
 | `resources.js` | Shared JSON/NDJSON transport and resource registration |
 
 Lazy `<if lazy>` regions do not use this package: the build compiles them into
-code-split `aot/lazy/*.client.mjs` ES modules wired through `aot/lazy.client.mjs`
-and loaded automatically by `@microsoft/webui-framework`.
+code-split `aot/lazy/*.client.mjs` ES modules registered by each owning
+component module (`aot/components/<owner>.client.mjs`, or `aot/entry.client.mjs`
+when inlined into entry) and loaded automatically by `@microsoft/webui-framework`.
 
 ## Routing
 
