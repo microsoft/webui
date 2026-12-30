@@ -134,9 +134,9 @@ test('SVG noscript retains descendants, refs, events, and bindings while foreign
     const host = document.querySelector('#html-encoding') as { $s?: { r?: { h?: { h?: string } } } } | null;
     return host?.$s?.r?.h?.h ?? '';
   });
-  expect(compiledHtml).toContain('<noscript class="svg-noscript">');
-  expect(compiledHtml).toContain('<g class="svg-noscript-group">');
-  expect(compiledHtml).toContain('<text class="svg-noscript-label"></text>');
+  expect(compiledHtml).toContain('<noscript class=svg-noscript>');
+  expect(compiledHtml).toContain('<g class=svg-noscript-group>');
+  expect(compiledHtml).toContain('<text class=svg-noscript-label></text>');
   expect(compiledHtml).toContain('<noscript data-foreign-noscript></noscript>');
   expect(compiledHtml).not.toContain('docked');
 

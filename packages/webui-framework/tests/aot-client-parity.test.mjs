@@ -2365,3 +2365,249 @@ test("nested $flush() inside parent <if>/<for> commits child <if>, general <for>
   }
 });
 
+test("Checkpoint 1 Chromium DOM & runtime parity: HTML5 unquoted/SVG/MathML/void DOM equivalence, _db :prop + w-ref, _dd bitmask descent, 2-hop _o1/_po, and derived routeLoaders", async () => {
+  const dual = await compileAotApp({
+    dom: "light",
+    css: "style",
+    initialState: {
+      items: ["alpha", "beta"],
+      cfg: { mode: "compact" },
+      vm: {
+        brief: { title: "Hello", subtitle: "Sub", badge: "NEW" },
+        meta: { deep: { label: "Deep-1" } },
+      },
+      k1: "A",
+      k2: "B",
+      k3: "C",
+      k4: "D",
+      open: true,
+      d1: "One",
+      d2: "Two",
+      d3: "Three",
+    },
+    componentImports: [
+      "cp1-child/cp1-child.ts",
+      "cp1-host/cp1-host.ts",
+    ],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><cp1-host></cp1-host><script type="module" src="/app.js"></script></body></html>`,
+      "cp1-child/cp1-child.html": `<template><div class="child-box" data-mode="{{config.mode}}"><span>{{items.length}}</span></div></template>`,
+      "cp1-child/cp1-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class Cp1Child extends WebUIElement {
+          @observable items: string[] = [];
+          @observable config: { mode?: string } = {};
+        }
+        Cp1Child.define("cp1-child");
+      `,
+      "cp1-host/cp1-host.html": `<template>
+        <div class="surface" data-empty="" data-title="{{vm.brief.title}}" data-sub="{{vm.brief.subtitle}}" data-badge="{{vm.brief.badge}}">
+          <input w-ref={fieldRef} type="text" name="q" disabled="" />
+          <a class="home-link" href="/">Root</a>
+          <a class="search-link" href="./search?a=1&b=2">Search</a>
+          <svg class="ic" width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M1 2" fill="none" /><use href="/icons.svg#mail"></use></svg>
+          <math><mrow><mi>x</mi><mo>=</mo><mn>1</mn></mrow></math>
+          <cp1-child w-ref={childRef} :items="{{items}}" :config="{{cfg}}"></cp1-child>
+          <span class="deep-val">{{vm.meta.deep.label}}</span>
+          <p class="pb-row"><span>{{k1}}</span><span>{{k2}}</span><span>{{k3}}</span><span>{{k4}}</span></p>
+          <if condition="open"><div class="dd-box" w-ref={innerRef}><em>{{d1}}</em><em>{{d2}}</em><em>{{d3}}</em></div></if>
+        </div>
+      </template>`,
+      "cp1-host/cp1-host.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class Cp1Host extends WebUIElement {
+          fieldRef?: HTMLInputElement;
+          childRef?: HTMLElement & { items: string[]; config: { mode?: string } };
+          innerRef?: HTMLElement;
+          @observable items: string[] = [];
+          @observable cfg: { mode?: string } = {};
+          @observable vm: {
+            brief?: { title?: string; subtitle?: string; badge?: string };
+            meta?: { deep?: { label?: string } };
+          } = {};
+          @observable k1 = "";
+          @observable k2 = "";
+          @observable k3 = "";
+          @observable k4 = "";
+          @observable open = true;
+          @observable d1 = "";
+          @observable d2 = "";
+          @observable d3 = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__CP1_HOST__ = this;
+          }
+        }
+        Cp1Host.define("cp1-host");
+      `,
+    },
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__CP1_HOST__));
+
+    const res = await page.evaluate(async () => {
+      const serializeTree = (root) => {
+        const walk = (n) => {
+          if (n.nodeType === 3) return { t: 3, v: n.data };
+          if (n.nodeType === 1) {
+            const attrs = [...n.attributes]
+              .map((a) => [a.name, a.value])
+              .sort((a, b) => a[0].localeCompare(b[0]));
+            return {
+              t: 1,
+              tag: n.localName,
+              ns: n.namespaceURI,
+              attrs,
+              ch: [...n.childNodes].map(walk),
+            };
+          }
+          return null;
+        };
+        return [...root.childNodes].map(walk).filter(Boolean);
+      };
+
+      // 1. Direct Chromium HTML5 DOM equivalence across unquoted attrs, empty attrs,
+      //    void elements, SVG self-closing tags, foreignObject, and MathML.
+      const pairs = [
+        [
+          '<div class="bench-row" data-empty="" aria-label="Hello world"><input type="hidden" name="id" /><a href="/">Home</a><a href="./search">Search</a></div>',
+          '<div class=bench-row data-empty aria-label="Hello world"><input type=hidden name=id><a href="/">Home</a><a href=./search>Search</a></div>',
+        ],
+        [
+          '<svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M1 2" fill="none" /><use href="/icons.svg#mail"></use></svg>',
+          '<svg width=16 height=16 viewBox="0 0 20 20" fill=currentColor aria-hidden=true><path d="M1 2" fill=none /><use href=/icons.svg#mail></use></svg>',
+        ],
+        [
+          '<svg><foreignObject><input type="text" disabled="" /></foreignObject><rect data-a="" /><a href="https://x.test/?a=1&b=2"></a></svg>',
+          '<svg><foreignObject><input type=text disabled></foreignObject><rect data-a/><a href="https://x.test/?a=1&b=2"></a></svg>',
+        ],
+        [
+          '<math><mrow><mi class="var">x</mi><mo>=</mo><mn>42</mn></mrow></math>',
+          '<math><mrow><mi class=var>x</mi><mo>=</mo><mn>42</mn></mrow></math>',
+        ],
+      ];
+      const htmlParity = pairs.map(([raw, compact]) => {
+        const t1 = document.createElement("template");
+        const t2 = document.createElement("template");
+        t1.innerHTML = raw;
+        t2.innerHTML = compact;
+        return JSON.stringify(serializeTree(t1.content)) === JSON.stringify(serializeTree(t2.content));
+      });
+
+      // 2. Verify SSR hydration via `_db` refs tuple, `:prop` prime, and client mount clone!
+      const host = window.__CP1_HOST__;
+      const ssrChildLen = host.childRef?.querySelector("span")?.textContent;
+      const ssrChildMode = host.childRef?.querySelector(".child-box")?.getAttribute("data-mode");
+      const ssrRefsOk = host.fieldRef?.tagName === "INPUT"
+        && host.fieldRef.disabled === true
+        && host.childRef?.localName === "cp1-child"
+        && host.innerRef?.className === "dd-box";
+
+      // 3. Mutate 2-hop `_o1`/`_po`, 4-seg `_ob`, `_pb`, `_dd` descent, `:prop`, and toggle `<if>`!
+      host.items = ["a", "b", "c", "d"];
+      host.cfg = { mode: "expanded" };
+      host.vm = {
+        brief: { title: "Updated", subtitle: "Sub2", badge: "HOT" },
+        meta: { deep: { label: "Deep-2" } },
+      };
+      host.k1 = "X";
+      host.k4 = "Z";
+      host.d1 = "Eins";
+      host.d3 = "Drei";
+      await host.$whenRendered();
+      const updated = {
+        childLen: host.childRef?.querySelector("span")?.textContent,
+        childMode: host.childRef?.querySelector(".child-box")?.getAttribute("data-mode"),
+        title: host.querySelector(".surface")?.getAttribute("data-title"),
+        sub: host.querySelector(".surface")?.getAttribute("data-sub"),
+        badge: host.querySelector(".surface")?.getAttribute("data-badge"),
+        deep: host.querySelector(".deep-val")?.textContent,
+        pb: [...host.querySelectorAll(".pb-row span")].map((s) => s.textContent),
+        dd: [...host.querySelectorAll(".dd-box em")].map((s) => s.textContent),
+        svgUseNs: host.querySelector("use")?.namespaceURI,
+        svgUseHref: host.querySelector("use")?.getAttribute("href"),
+        homeHref: host.querySelector(".home-link")?.getAttribute("href"),
+        emptyAttr: host.querySelector(".surface")?.getAttribute("data-empty"),
+      };
+
+      // Toggle `<if>` off -> `innerRef` must clear cleanly via `_db` refs teardown, then back on!
+      host.open = false;
+      await host.$whenRendered();
+      const refCleared = host.innerRef === undefined;
+      host.open = true;
+      await host.$whenRendered();
+      const refRestored = host.innerRef?.className === "dd-box";
+
+      // Client-side fresh mount (exercises `_bm` with compacted HTML5, refs tuple, and `:prop`)!
+      const fresh = document.createElement("cp1-host");
+      fresh.items = ["one"];
+      fresh.cfg = { mode: "fresh" };
+      fresh.vm = { brief: { title: "Fresh", subtitle: "FSub", badge: "F" }, meta: { deep: { label: "DF" } } };
+      fresh.k1 = "1"; fresh.k2 = "2"; fresh.k3 = "3"; fresh.k4 = "4";
+      fresh.open = true;
+      fresh.d1 = "A1"; fresh.d2 = "A2"; fresh.d3 = "A3";
+      document.body.appendChild(fresh);
+      await fresh.$whenRendered();
+      const freshCheck = {
+        refOk: fresh.fieldRef?.tagName === "INPUT" && fresh.innerRef?.className === "dd-box",
+        childMode: fresh.childRef?.querySelector(".child-box")?.getAttribute("data-mode"),
+        childLen: fresh.childRef?.querySelector("span")?.textContent,
+        svgUseNs: fresh.querySelector("use")?.namespaceURI,
+        svgUseHref: fresh.querySelector("use")?.getAttribute("href"),
+        deep: fresh.querySelector(".deep-val")?.textContent,
+      };
+      fresh.remove();
+
+      return { htmlParity, ssrChildLen, ssrChildMode, ssrRefsOk, updated, refCleared, refRestored, freshCheck };
+    });
+
+    assert.deepEqual(res.htmlParity, [true, true, true, true], "Chromium HTML5 DOM must be 100% identical before & after compaction");
+    assert.equal(res.ssrChildLen, "2");
+    assert.equal(res.ssrChildMode, "compact");
+    assert.equal(res.ssrRefsOk, true);
+    assert.deepEqual(res.updated, {
+      childLen: "4",
+      childMode: "expanded",
+      title: "Updated",
+      sub: "Sub2",
+      badge: "HOT",
+      deep: "Deep-2",
+      pb: ["X", "B", "C", "Z"],
+      dd: ["Eins", "Two", "Drei"],
+      svgUseNs: "http://www.w3.org/2000/svg",
+      svgUseHref: "/icons.svg#mail",
+      homeHref: "/",
+      emptyAttr: "",
+    });
+    assert.equal(res.refCleared, true);
+    assert.equal(res.refRestored, true);
+    assert.deepEqual(res.freshCheck, {
+      refOk: true,
+      childMode: "fresh",
+      childLen: "1",
+      svgUseNs: "http://www.w3.org/2000/svg",
+      svgUseHref: "/icons.svg#mail",
+      deep: "DF",
+    });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+

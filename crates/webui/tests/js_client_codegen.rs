@@ -107,7 +107,15 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
     .unwrap();
 
     let templates = build_template_jsons(&result);
-    let out = emit_js_client(&result.protocol, &templates, &JsClientOptions::default()).unwrap();
+    let out = emit_js_client(
+        &result.protocol,
+        &templates,
+        &JsClientOptions {
+            minify: true,
+            ..JsClientOptions::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         result
             .js_client_output
@@ -149,11 +157,11 @@ fn emits_monomorphic_zero_eval_client_module_for_keyed_and_recursive_templates()
 
     // Monomorphic item.prop and host.prop access in each component's own split module
     assert!(
-        bench_code.contains("_o.id"),
-        "expected monomorphic _o.id access:\n{bench_code}"
+        bench_code.contains("_o?.id"),
+        "expected monomorphic _o?.id access:\n{bench_code}"
     );
-    assert!(bench_code.contains("_o.label"));
-    assert!(bench_code.contains("_o.selected"));
+    assert!(bench_code.contains("_o?.label"));
+    assert!(bench_code.contains("_o?.selected"));
     assert!(bench_code.contains("_r(h,\"headerText\")"));
     assert!(leaf_code.contains("_r(h,\"value\")"));
     assert!(
@@ -229,8 +237,11 @@ fn emits_events_refs_forms_raw_html_and_styles_catalog() {
     assert!(decl.contains("from \"./custom-aot.js\";"));
     assert!(code.contains("_ev("), "expected event wiring");
     assert!(
-        code.contains("_sp("),
-        "expected native form property patching"
+        code.contains("_sp(")
+            || (code.contains("_pb(")
+                && code.contains(",5,\"value\"")
+                && code.contains(",6,\"checked\"")),
+        "expected native form property patching via _sp or _pb ops 5/6:\n{code}"
     );
     assert!(code.contains("_raw("), "expected raw HTML patching");
     assert!(code.contains("h.inputEl="), "expected w-ref assignment");
@@ -583,7 +594,7 @@ NestedLink.define("nested-link");"#,
         .file("aot/components/nested-link.client.mjs")
         .expect("nested-link module");
     assert!(
-        nested_a_code.contains("_db(_h0_r,_p0_r,[6,1,")
+        nested_a_code.contains("_db(\"<a href=/c><span></span><a href=/u></a></a>\",_p0_r,[6,1,")
             && !nested_a_code.contains("firstElementChild"),
         "nested <a> must use document-order _els walk via _db (flags & 4) rather than unrolled firstElementChild, got:\n{nested_a_code}"
     );
@@ -1102,11 +1113,13 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     assert!(shell_mod.contains("\"app-shell\":{kind:\"style\""));
     assert!(!shell_mod.contains("admin-page"));
 
-    // Dynamic import() loader map covers both routes in declaration order via hierarchical _matchLoaders.
+    // Dynamic import() loader map covers both routes in declaration order via hierarchical _matchLoaders
+    // and derives tree-shakeable routeLoaders without duplicating route path strings.
     assert!(routes_idx.contains("()=>import(\"./routes/index.client.mjs\")"));
     assert!(routes_idx.contains("()=>import(\"./routes/admin.client.mjs\")"));
-    assert!(routes_idx.contains("\"/\":_l[0]"));
-    assert!(routes_idx.contains("\"/admin\":_l[1]"));
+    assert!(routes_idx.contains("export const routeLoaders=/*#__PURE__*/_bL();"));
+    assert!(routes_idx.contains("[\"/\",0,0]"));
+    assert!(routes_idx.contains("[\"/admin\",0,1]"));
     assert!(routes_idx.contains("_matchLoaders(p)"));
 }
 
@@ -1163,19 +1176,16 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     .expect("nested emit");
     let routes_idx = out.file("aot/routes.client.mjs").expect("routes loader");
 
-    // Server-exact path joining: `./profile` -> `/account/profile`, absolute `/settings` -> `/settings`
-    assert!(routes_idx.contains("\"/account/profile\":"));
-    assert!(routes_idx.contains("\"/settings\":"));
-    assert!(!routes_idx.contains("\"/account/settings\":"));
-    assert!(!routes_idx.contains("\"/account/./profile\":"));
-
-    // Dynamic route pattern emits segment matcher `_matchLoaders(p)`
-    assert!(routes_idx.contains("\"/users/:id\":"));
+    // Server-exact path joining & hierarchical route table (no duplicate routeLoaders string keys).
+    assert!(routes_idx.contains("[\"/account\",0,0,[[1,2]]]"));
+    assert!(routes_idx.contains("[\"./profile\",0,1]"));
+    assert!(routes_idx.contains("[\"/settings\",0,2]"));
+    assert!(routes_idx.contains("[\"/users/:id\",0,3]"));
+    assert!(routes_idx.contains("export const routeLoaders=/*#__PURE__*/_bL();"));
     assert!(routes_idx.contains("_matchLoaders(p)"));
 
     // Per-level delta route modules: parent `/account` owns `account-shell`, child `/account/profile`
-    // owns only `profile-view` (without duplicating `account-shell` or leaking sibling `settings-view`),
-    // and `routeLoaders["/account/profile"]` loads both ancestor and leaf loaders together.
+    // owns only `profile-view` (without duplicating `account-shell` or leaking sibling `settings-view`).
     let account_route = out
         .file("aot/routes/account.client.mjs")
         .expect("account parent route module");
@@ -1186,7 +1196,15 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     assert!(profile_route.contains("_r1(\"profile-view\""));
     assert!(!profile_route.contains("account-shell"));
     assert!(!profile_route.contains("settings-view"));
-    assert!(routes_idx.contains("\"/account/profile\":_c(\"/account/profile\",0,1)"));
+    assert_eq!(
+        out.route_modules.get("/account/profile").map(Vec::as_slice),
+        Some(
+            &[
+                "aot/routes/account.client.mjs".to_owned(),
+                "aot/routes/account-profile.client.mjs".to_owned()
+            ][..]
+        )
+    );
 
     // Valid custom-element tag containing `.` emits a safe unique module stem while preserving tag name.
     let mut dotted_proto = built.protocol.clone();
@@ -1265,10 +1283,13 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         .file("aot/routes.client.mjs")
         .expect("reused routes.client.mjs");
     // Parent `/a` owns `shell-view` at loader index `0`; child `b` reuses it with an empty
-    // delta (`-1`) and `routeLoaders["/a/b"]` resolves directly to `_l[0]`.
+    // delta (`-1`) and omits redundant empty `[]` on leaf `_routes` tuple.
     assert!(reused_routes.contains("[\"/a\",0,0,[[1]]]"));
-    assert!(reused_routes.contains("[\"b\",1,-1,[]]"));
-    assert!(reused_routes.contains("\"/a/b\":_l[0]"));
+    assert!(reused_routes.contains("[\"b\",1,-1]"));
+    assert_eq!(
+        reused_out.route_modules.get("/a/b").map(Vec::as_slice),
+        Some(&["aot/routes/a.client.mjs".to_owned()][..])
+    );
 
     // Entry-HTML `<if lazy>` registers SSR-rendered components in `aot/entry.client.mjs`
     // while component-scoped `<if lazy>` keeps its child components in split lazy chunks.
@@ -1394,8 +1415,8 @@ fn component_asset_roots_with_css_bundle_avoids_stale_style_chunk_indices() {
         .file("aot/components/asset-dialog.client.mjs")
         .expect("asset-dialog AOT module");
     assert!(
-        dialog_mod.contains("_cl(\"asset-dialog\",[\"asset-dialog\",\"asset-dialog.css\",\"asset-detail\",\"asset-detail.css\"])"),
-        "asset-dialog must inline its own per-component Link style closure via _cl, not a stale chunk:\n{dialog_mod}"
+        dialog_mod.contains("_cl(\"asset-dialog\",[0,\"asset-dialog.css\",\"asset-detail\",\"asset-detail.css\"])"),
+        "asset-dialog must inline its own per-component Link style closure via _cl with 0 self-id shorthand, not a stale chunk:\n{dialog_mod}"
     );
     assert!(
         !dialog_mod.contains("_chunk-"),
@@ -1479,17 +1500,17 @@ fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_laz
         "expected 1 _cond for root 4-key <if> and 1 _cond for nested item.active <if>:\n{home}"
     );
 
-    // 2. Static `<if>` branch uses shared `_stb(...)` descriptor instead of 3 closures.
+    // 2. Static `<if>` branch uses shared `_stb(...)` descriptor directly with compacted HTML string.
     assert!(
-        home.contains("_stb(_h0_"),
-        "expected shared _stb static-block descriptor:\n{home}"
+        home.contains("_stb(\"<div class=empty>Nothing yet</div>\")"),
+        "expected shared _stb static-block descriptor with compacted HTML:\n{home}"
     );
 
     // 3. `<for>` block deduplicates 4 attributes on the same `<div>` into 1 `v.t[]` element slot,
-    //    hoists `_sv`, and batches simple member bindings via `_po(...)` without array path literals.
+    //    hoists `_sv` via `_ob(s?.v)`, and batches simple member bindings via `_po(...)` without array path literals.
     assert!(
-        home.contains("const _sv=s&&s.v!=null&&typeof s.v===\"object\"?s.v:void 0;"),
-        "expected hoisted _sv object guard:\n{home}"
+        home.contains("const _sv=_ob(s?.v);"),
+        "expected compact hoisted _sv via _ob(s?.v):\n{home}"
     );
     assert!(
         home.contains("_po(h,v.t,_sv,_u,")
@@ -1499,7 +1520,8 @@ fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_laz
     );
     // 1 text slot + 1 deduplicated attr target slot = tc == 2 (not 1 + 4 = 5).
     assert!(
-        home.contains("_db(_h0_1,_p0_1,[4,2,") && !home.contains("function _m0_1("),
+        home.contains("_db(\"<div><span></span></div>\",_p0_1,[4,2,")
+            && !home.contains("function _m0_1("),
         "expected data-driven _db block with deduplicated tc=2 (1 text + 1 unique attr element):\n{home}"
     );
 
@@ -1575,6 +1597,9 @@ fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_
         }
     }
 
+    let shared_mod = client
+        .file("aot/_shared.client.mjs")
+        .expect("_shared module");
     let tile_mod = client
         .file("aot/components/tile-grid.client.mjs")
         .expect("tile-grid module");
@@ -1582,20 +1607,21 @@ fn css_bundle_pruned_member_components_reference_chunk_style_module_not_missing_
         .file("aot/components/suggestion-card.client.mjs")
         .expect("suggestion-card module");
     assert!(
-        tile_mod.contains("_cl(\"tile-grid\",[\"_chunk-")
-            && card_mod.contains("_cl(\"suggestion-card\",[\"_chunk-"),
-        "bundled member components must inline their merged chunk Link resource via _cl:\ntile={tile_mod}\ncard={card_mod}"
+        shared_mod.contains("export const _sm0=[\"_chunk-")
+            && tile_mod.contains("_cl(\"tile-grid\",[_sm0])")
+            && card_mod.contains("_cl(\"suggestion-card\",[_sm0])"),
+        "bundled member components must share their merged chunk Link tuple via _shared _sm0:\nshared={shared_mod}\ntile={tile_mod}\ncard={card_mod}"
     );
     // Also verify zero-closure _db event table (no _m/_y/_w duplication) and hoisted `rk&&!_hs` guard on `tile-grid`.
     assert!(
-        tile_mod.contains("_db(_h0_r,_p0_r,[6,2,")
+        tile_mod.contains("_db(\"<div class=tiles><button>A</button><button>B</button><button>C</button><span></span></div>\",_p0_r,[6,2,")
             && tile_mod.contains(
                 "[2,\"click\",\"onA\",0,0,3,\"click\",\"onB\",0,0,4,\"click\",\"onC\",0,0]"
             )
             && !tile_mod.contains("function _m0_r(")
             && !tile_mod.contains("function _y0_r(")
-            && tile_mod.contains(",dk:1,"),
-        "expected data-driven _db wiring and dk:1 reuse on tile-grid:\n{tile_mod}"
+            && tile_mod.contains(",dk:1,bm:1}"),
+        "expected data-driven _db wiring and dk:1/bm:1 reuse on tile-grid:\n{tile_mod}"
     );
     assert!(
         tile_mod.contains("if(!rk||_hs(h,s,\"label\")){")
@@ -2139,7 +2165,7 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
     assert!(
         boundaries.contains("_r1(\"page-skeleton\"")
             && boundaries.contains("_r1(\"route-error\"")
-            && boundaries.contains("_stb(_h"),
+            && boundaries.contains("_stb(\"<div class=skel>Loading...</div>\",2)"),
         "boundaries module must inline boundary components and use _stb for static root page-skeleton:\n{boundaries}"
     );
     assert!(
@@ -2154,12 +2180,12 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
         "expected bitmask-guarded _pb root table and compact _ul() length helper:\n{entry}"
     );
     assert!(
-        entry.contains("_db(_h0_r,_p0_r,[6,1,")
+        entry.contains(",_p0_r,[6,1,")
             && entry.contains("[\"nav\",_U]")
             && !entry.contains("const _ea")
             && !entry.contains("function _m0_r(")
             && !entry.contains("function _y0_r(")
-            && entry.contains(",dk:1,bm:1,"),
+            && entry.contains(",dk:1,bm:1"),
         "expected _db batch event table, dk:1/bm:1 reuse, and zero _ea/_m/_y closures:\n{entry}"
     );
     assert!(
@@ -2175,7 +2201,7 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
         .expect("dash route module");
     let dash = out.file(dash_path).expect("dash module");
     assert!(
-        dash.matches("_po(h,v.t,_o,_u,").count() == 1 && dash.contains(",bm:1,"),
+        dash.matches("_po(h,v.t,_o,_u,").count() == 1 && dash.contains(",bm:1"),
         "non-adjacent object-member bindings on `m` must coalesce into one bitmask _po block:\n{dash}"
     );
 }
@@ -2313,12 +2339,12 @@ fn data_blocks_repeat_keys_and_wc_descent_cases_compact_and_deduplicate() {
             && !panel.contains("function _y0_"),
         "expected all non-virtual blocks to compile to zero-closure _db:\n{panel}"
     );
-    // 2. Identical repeat key functions (`row.id` & `item.id`) deduplicate to one inline `_k0_0`.
+    // 2. Identical repeat key functions (`row.id` & `item.id`) deduplicate to one inline `_k0`.
     assert!(
-        panel.contains("const _k0_0=v=>v&&typeof v===\"object\"?v.id:void 0;")
-            && panel.matches("const _k0_").count() == 1
+        panel.contains("const _k0=v=>v&&typeof v===\"object\"?v.id:void 0;")
+            && panel.matches("const _k").count() == 1
             && !panel.contains("!=null&&typeof v===\"object\""),
-        "expected deduplicated inline _k0_0 key function:\n{panel}"
+        "expected deduplicated inline _k0 key function:\n{panel}"
     );
     // 3. Shared empty-body `wc` descent guard is factored into ONE `_wc0` helper in `_p0_r`
     //    so `data==="wc"` is emitted once instead of 5 times across `a1`, `a2`, `d1`, `d2`, `rows`.
@@ -2443,7 +2469,7 @@ fn bitmask_multi_descent_lazy_cond_cascades_pending_slot_and_keeps_per_key_dc_wh
         .file("aot/components/lazy-pair.client.mjs")
         .expect("lazy-pair");
     assert!(
-        comp.contains(",bm:1,")
+        comp.contains(",bm:1}")
             && comp.contains("{const _wa=v.cd[0]?.up,_wh=_wa||_f?0:_m&3;")
             && comp.contains("(_f||fl||(_wh&(_wh-1)))?1:0,(_wh===")
             && comp.contains("?\"a\":")
@@ -2508,5 +2534,140 @@ fn owner_block_lazy_export_does_not_collide_with_runtime_ob_import() {
                 "import {_eb as _ownerBlocks} from \"../components/lazy-owner.client.mjs\";"
             ),
         "owner-block lazy exports must use _eb:\nowner={owner}\nlazy={lazy_mod}"
+    );
+}
+
+#[test]
+fn checkpoint1_compaction_db_prop_refs_dd_subhoist_html5_and_minify() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><prop-host></prop-host><deep-card></deep-card><static-ce-host></static-ce-host><dyn-ce-host></dyn-ce-host></body></html>",
+        ),
+        (
+            "prop-host/prop-host.html",
+            r#"<template>
+  <child-box w-ref={childBox} :items="{{items}}" :config="{{cfg}}"></child-box>
+  <input w-ref={fieldEl} type="text" disabled="" />
+  <if condition="showBody"><span>{{a}}</span><span>{{b}}</span><span>{{c}}</span></if>
+</template>"#,
+        ),
+        ("prop-host/prop-host.ts", "export class PropHost {}"),
+        (
+            "child-box/child-box.html",
+            r#"<template><div class="box">{{title}}</div></template>"#,
+        ),
+        ("child-box/child-box.ts", "export class ChildBox {}"),
+        (
+            "deep-card/deep-card.html",
+            r#"<template>
+  <div class="card-wrap" data-title="{{vm.brief.title}}" data-sub="{{vm.brief.subtitle}}" data-badge="{{vm.brief.badge}}">
+    <h2>{{vm.brief.title}}</h2>
+    <p>{{vm.brief.note}}</p>
+    <span data-extra="{{vm.meta.extra.deep}}">{{vm.meta.extra.label}}</span>
+    <svg width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M1 2" fill="none" /><use href="/icons.svg#doc"></use></svg>
+  </div>
+</template>"#,
+        ),
+        ("deep-card/deep-card.ts", "export class DeepCard {}"),
+        (
+            "static-ce-host/static-ce-host.html",
+            r#"<template>
+  <div class="wrap">
+    <child-box></child-box>
+    <span>{{k1}}</span><span>{{k2}}</span><span>{{k3}}</span><span>{{k4}}</span>
+    <if condition="open"><p>{{d1}} {{d2}} {{d3}}</p></if>
+  </div>
+</template>"#,
+        ),
+        ("static-ce-host/static-ce-host.ts", "export class StaticCeHost {}"),
+        (
+            "dyn-ce-host/dyn-ce-host.html",
+            r#"<template><child-box data-x="{{x}}"></child-box></template>"#,
+        ),
+        ("dyn-ce-host/dyn-ce-host.ts", "export class DynCeHost {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        minify: true,
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .expect("checkpoint1 build");
+
+    let out = built.js_client_output.as_ref().expect("AOT client");
+
+    // 1. `:prop` (`kind==1`) + `w-ref` compiles to zero-closure `_db(...)` with compact refs tuple
+    //    and flat prime array `[0,"items",0,0,"config","cfg"]` (zero `_m*`, `_y*`, `_w*` closures!).
+    let prop_host = out
+        .file("aot/components/prop-host.client.mjs")
+        .expect("prop-host");
+    assert!(
+        prop_host.contains("_db(")
+            && !prop_host.contains("function _m0_")
+            && !prop_host.contains("function _y0_")
+            && !prop_host.contains("function _w0_")
+            && prop_host.contains("[_wr,0,1,\"childBox\",2,\"fieldEl\"]")
+            && prop_host.contains("[_pr,0,\"items\",0,0,\"config\",\"cfg\"]"),
+        "expected _db with refs tuple and flat :prop prime array on prop-host:\n{prop_host}"
+    );
+    // HTML5 void-tag & empty-attr compaction: `<input type=text disabled>` (no `=""`, no ` />`).
+    assert!(
+        prop_host.contains("<input type=text disabled>"),
+        "expected compacted HTML5 void tag and empty boolean attr:\n{prop_host}"
+    );
+    // Hoisted scope guard: nested `_p0_0` must NOT repeat `if(h.$us&&s&&!_sk(s))return;`.
+    assert!(
+        !prop_host.contains("_sk("),
+        "nested _p* must rely on runtime caller scope guard, not emit per-fn _sk:\n{prop_host}"
+    );
+
+    // 2. Deep 3+-segment paths use `_ob(...)?.prop` (no `!=null&&typeof _a==="object"`),
+    //    2-hop sub-object hoisting (`_u1`, `_o1`, `_po`), and SVG HTML5 compaction with single-quoted JS string.
+    let deep_card = out
+        .file("aot/components/deep-card.client.mjs")
+        .expect("deep-card");
+    assert!(
+        !deep_card.contains("!=null&&typeof _a===\"object\"")
+            && deep_card.matches("const _u1=_u>1?2:_ho(_o,\"brief\")?1:0").count() == 1
+            && deep_card.contains("{const _u1=_u>1?2:_ho(_o,\"brief\")?1:0;if(_u1){const _o1=_ob(_o?.brief);_po(h,v.t,_o1,_u1,")
+            && deep_card.contains("{const _u1=_u>1?2:_ho(_o,\"meta\")?1:0;if(_u1){const _o1=_ob(_o?.meta);"),
+        "expected coalesced block-scoped 2-hop _u1/_o1/_po sub-object hoists for brief and meta on deep-card:\n{deep_card}"
+    );
+    assert!(
+        deep_card.contains("'<div class=card-wrap>")
+            && deep_card.contains("<svg width=16 height=16 viewBox=\"0 0 20 20\" fill=currentColor aria-hidden=true><path d=\"M1 2\" fill=none /><use href=/icons.svg#doc></use></svg>")
+            && !deep_card.contains("<\\/"),
+        "expected single-quoted JS HTML literal, unquoted SVG attrs, preserved SVG ` />`, and no `<\\/` escapes:\n{deep_card}"
+    );
+
+    // 3. Precise `bm:1` eligibility: component with static `<child-box>` gets `bm:1`, key-indexed `_pb`,
+    //    and O(popcount) `_dd` bitmask descent; component binding a dynamic attr on `<child-box>` stays non-bitmask.
+    let static_ce = out
+        .file("aot/components/static-ce-host.client.mjs")
+        .expect("static-ce-host");
+    let dyn_ce = out
+        .file("aot/components/dyn-ce-host.client.mjs")
+        .expect("dyn-ce-host");
+    assert!(
+        static_ce.contains(",bm:1,")
+            && static_ce.contains("_dd(h,v,_m&")
+            && static_ce.contains("_pb(h,v.t,s,_m,rk,")
+            && !static_ce.contains("\"k1\",0,0"),
+        "static-CE component must get bm:1, key-indexed _pb (no root name strings), and _dd descent:\n{static_ce}"
+    );
+    assert!(
+        !dyn_ce.contains(",bm:1"),
+        "component with dynamic attribute targeting a custom element must stay non-bitmask:\n{dyn_ce}"
+    );
+
+    // 4. `--minify` strips banner comments and leading 2-space indentation.
+    assert!(
+        !prop_host.contains("// Generated by") && !prop_host.contains("\n  "),
+        "expected --minify to strip banner comments and indentation:\n{prop_host}"
     );
 }

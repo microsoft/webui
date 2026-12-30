@@ -124,4 +124,34 @@ proptest! {
         let (proto_neg, jsons_neg) = protocol_with_template_json("dp-box", json_neg);
         prop_assert!(emit_js_client(&proto_neg, &jsons_neg, &JsClientOptions::default()).is_err());
     }
+
+    /// Arbitrary HTML/SVG/MathML attribute combinations under both default and
+    /// `--minify` modes must never panic, never leak raw `</script` breakouts,
+    /// and never emit `eval(`.
+    #[test]
+    fn html5_compaction_and_minify_never_panic_or_leak_script_breakout(
+        tag in prop::sample::select(vec!["div", "input", "svg", "path", "math", "textarea", "style", "a", "button"]),
+        attr_val in "[a-zA-Z0-9 _./:=<>\"'`&;#\\-\\n\\t]{0,40}",
+        self_closing in any::<bool>(),
+        minify in any::<bool>(),
+    ) {
+        let close = if self_closing { " />" } else { ">hello</script></div>" };
+        let html = format!("<{tag} data-v=\"{attr_val}\" disabled=\"\"{close}");
+        let json = serde_json::json!({
+            "v": 8,
+            "h": html,
+            "l": [3, 0],
+        }).to_string();
+        let (proto, jsons) = protocol_with_template_json("compact-prop", json);
+        let opts = JsClientOptions {
+            minify,
+            ..JsClientOptions::default()
+        };
+        if let Ok(output) = emit_js_client(&proto, &jsons, &opts) {
+            for file in &output.files {
+                prop_assert!(!file.content.contains("eval("));
+                prop_assert!(!file.content.to_ascii_lowercase().contains("</script"));
+            }
+        }
+    }
 }

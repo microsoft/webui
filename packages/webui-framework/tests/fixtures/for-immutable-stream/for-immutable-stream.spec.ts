@@ -49,8 +49,9 @@ test.describe('for Object.is row skipping, direct key, DocumentFragment batching
       const origMount = turnSpec.m;
       turnSpec.m = (...args: unknown[]) => {
         const s = args[1] as { v?: { id?: string } } | undefined;
-        if (s?.v?.id) flushedIds.push(s.v.id);
-        const view = origMount(...args);
+        const before = flushedIds.length;
+        const view = origMount.apply(turnSpec, args);
+        if (flushedIds.length === before && s?.v?.id) flushedIds.push(s.v.id);
         view.up = wrappedPatch as (...args: unknown[]) => void;
         return view;
       };

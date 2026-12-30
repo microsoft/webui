@@ -112,6 +112,80 @@ impl LazyHrefPool {
     }
 }
 
+fn region_has_owner_prefix(region_id: &str, owner_tag: &str) -> bool {
+    region_id
+        .strip_prefix(owner_tag)
+        .is_some_and(|rest| rest.starts_with("::"))
+}
+
+struct LazyMetaSpec<'a> {
+    region_id: &'a str,
+    owner_tag: &'a str,
+    trigger: u8,
+    paths: &'a [String],
+}
+
+fn emit_compact_lazy_meta_value(
+    out: &mut String,
+    spec: &LazyMetaSpec<'_>,
+    hrefs: (&[String], Option<&mut LazyHrefPool>),
+) {
+    let (href_list, mut pool) = hrefs;
+    let emit_t = spec.trigger != 4;
+    let emit_o = !region_has_owner_prefix(spec.region_id, spec.owner_tag);
+    if !emit_t && !emit_o && spec.paths.is_empty() && href_list.is_empty() {
+        out.push('0');
+        return;
+    }
+    out.push('{');
+    let mut first = true;
+    if emit_t {
+        let _ = write!(out, "t:{}", spec.trigger);
+        first = false;
+    }
+    if emit_o {
+        if !first {
+            out.push(',');
+        }
+        out.push_str("o:");
+        push_js_string(out, spec.owner_tag);
+        first = false;
+    }
+    if !spec.paths.is_empty() {
+        if !first {
+            out.push(',');
+        }
+        out.push_str("p:[");
+        for (pi, p) in spec.paths.iter().enumerate() {
+            if pi > 0 {
+                out.push(',');
+            }
+            push_js_string(out, p);
+        }
+        out.push(']');
+        first = false;
+    }
+    if !href_list.is_empty() {
+        if !first {
+            out.push(',');
+        }
+        out.push_str("s:[");
+        for (hi, h) in href_list.iter().enumerate() {
+            if hi > 0 {
+                out.push(',');
+            }
+            if let Some(p) = pool.as_deref_mut() {
+                let idx = p.intern(h);
+                let _ = write!(out, "{idx}");
+            } else {
+                push_js_string(out, h);
+            }
+        }
+        out.push(']');
+    }
+    out.push('}');
+}
+
 /// Emit per-component `_rll(...)` (and optional `_rls(...)`) statements inside
 /// a component or inlined owner module so startup/route chunks never eagerly load
 /// unrelated routes' lazy manifests.
@@ -161,39 +235,22 @@ pub(crate) fn emit_owner_lazy_statements(
             out.push(',');
         }
         push_js_string(out, &e.region_id);
-        let _ = write!(out, ":{{t:{},o:", e.trigger);
-        push_js_string(out, &e.owner_tag);
-        if !e.paths.is_empty() {
-            out.push_str(",p:[");
-            for (pi, p) in e.paths.iter().enumerate() {
-                if pi > 0 {
-                    out.push(',');
-                }
-                push_js_string(out, p);
-            }
-            out.push(']');
-        }
-        if !e.hrefs.is_empty() {
-            out.push_str(",s:[");
-            for (hi, h) in e.hrefs.iter().enumerate() {
-                if hi > 0 {
-                    out.push(',');
-                }
-                if use_shared_pool {
-                    if let Some(pool) = shared_hrefs.as_deref_mut() {
-                        let idx = pool.intern(h);
-                        let _ = write!(out, "{idx}");
-                    }
-                } else if let Some(pool) = local_pool.as_mut() {
-                    let idx = pool.intern(h);
-                    let _ = write!(out, "{idx}");
-                } else {
-                    push_js_string(out, h);
-                }
-            }
-            out.push(']');
-        }
-        out.push('}');
+        out.push(':');
+        let active_pool = if use_shared_pool {
+            shared_hrefs.as_deref_mut()
+        } else {
+            local_pool.as_mut()
+        };
+        emit_compact_lazy_meta_value(
+            out,
+            &LazyMetaSpec {
+                region_id: &e.region_id,
+                owner_tag: &e.owner_tag,
+                trigger: e.trigger,
+                paths: &e.paths,
+            },
+            (&e.hrefs, active_pool),
+        );
     }
     if use_shared_pool {
         out.push_str("},_lh);");
@@ -213,25 +270,30 @@ pub(crate) fn emit_owner_lazy_statements(
     let has_scripts = entries.iter().any(|e| !e.scripts.is_empty());
     if has_scripts {
         imports.need("_rls");
-        let mut unique_scripts: BTreeMap<&str, String> = BTreeMap::new();
+        let mut unique_scripts: BTreeMap<&str, (String, usize)> = BTreeMap::new();
         for e in entries {
             for (tag, spec) in &e.scripts {
                 unique_scripts
                     .entry(tag.as_str())
-                    .or_insert_with(|| adjust_specifier_for_subdir(spec, in_subdir));
+                    .and_modify(|(_, c)| *c += 1)
+                    .or_insert_with(|| (adjust_specifier_for_subdir(spec, in_subdir), 1));
             }
         }
-        let _ = write!(out, "const _ls{ci}={{");
-        for (i, (tag, spec)) in unique_scripts.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
+        let share_table = unique_scripts.values().any(|(_, c)| *c >= 2);
+        if share_table {
+            let _ = write!(out, "const _ls{ci}={{");
+            for (i, (tag, (spec, _))) in unique_scripts.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_js_string(out, tag);
+                out.push_str(":()=>import(");
+                push_js_string(out, spec);
+                out.push(')');
             }
-            push_js_string(out, tag);
-            out.push_str(":()=>import(");
-            push_js_string(out, spec);
-            out.push(')');
+            out.push_str("};");
         }
-        out.push_str("};_rls({");
+        out.push_str("_rls({");
         let mut first = true;
         for e in entries {
             if e.scripts.is_empty() {
@@ -243,13 +305,20 @@ pub(crate) fn emit_owner_lazy_statements(
             first = false;
             push_js_string(out, &e.region_id);
             out.push_str(":[");
-            for (si, (tag, _)) in e.scripts.iter().enumerate() {
+            for (si, (tag, spec)) in e.scripts.iter().enumerate() {
                 if si > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "_ls{ci}[");
-                push_js_string(out, tag);
-                out.push(']');
+                if share_table {
+                    let _ = write!(out, "_ls{ci}[");
+                    push_js_string(out, tag);
+                    out.push(']');
+                } else {
+                    let adj = adjust_specifier_for_subdir(spec, in_subdir);
+                    out.push_str("()=>import(");
+                    push_js_string(out, &adj);
+                    out.push(')');
+                }
             }
             out.push(']');
         }
@@ -324,39 +393,22 @@ fn emit_lazy_meta_entry(
     info: Option<&LazyTriggerInfo>,
     hrefs: (&[String], Option<&mut LazyHrefPool>),
 ) {
-    let (href_list, mut pool) = hrefs;
     let trigger = info.map_or(4, |t| t.trigger);
     let paths = info.map_or(&[][..], |t| t.paths.as_slice());
     out.push_str("  ");
     push_js_string(out, region_id);
-    let _ = write!(out, ":{{t:{trigger},o:");
-    push_js_string(out, owner_tag);
-    if !paths.is_empty() {
-        out.push_str(",p:[");
-        for (i, p) in paths.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            push_js_string(out, p);
-        }
-        out.push(']');
-    }
-    if !href_list.is_empty() {
-        out.push_str(",s:[");
-        for (i, h) in href_list.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            if let Some(p) = pool.as_deref_mut() {
-                let idx = p.intern(h);
-                let _ = write!(out, "{idx}");
-            } else {
-                push_js_string(out, h);
-            }
-        }
-        out.push(']');
-    }
-    out.push_str("},\n");
+    out.push(':');
+    emit_compact_lazy_meta_value(
+        out,
+        &LazyMetaSpec {
+            region_id,
+            owner_tag,
+            trigger,
+            paths,
+        },
+        hrefs,
+    );
+    out.push_str(",\n");
 }
 
 pub(crate) fn plan_lazy_files(
@@ -650,7 +702,13 @@ fn emit_one_lazy_region(
     let mut mod_state = MultiCompModuleState::default();
     mod_state.imports.need("_rlz");
     let mut body = String::with_capacity(1024);
-    emit_block::emit_lazy_fragment(&mut body, &r.meta, &external_blocks, &mut mod_state.imports)?;
+    let has_lbs = emit_block::emit_lazy_fragment(
+        &mut body,
+        &r.meta,
+        &external_blocks,
+        &mut mod_state.fn_pools,
+        &mut mod_state.imports,
+    )?;
 
     let style_plan = ctx.comp_style_plans.get(&r.region_id);
     register_style_runtime_imports(style_plan, ctx.style_units, &mut mod_state.imports);
@@ -693,6 +751,7 @@ fn emit_one_lazy_region(
             needs_css_strategy: mod_state.needs_css_strategy,
             in_subdir: true,
             standalone_ids: &mod_state.standalone_style_ids,
+            shared_link_ids: &mod_state.shared_link_ids,
         },
         ctx.style_units,
     );
@@ -730,6 +789,7 @@ fn emit_one_lazy_region(
             );
         }
     }
+    mod_state.fn_pools.emit_decls(&mut mod_js);
     mod_js.push_str(&inlined_bodies);
     mod_js.push_str(&body);
     append_component_styles_binding(
@@ -751,10 +811,11 @@ fn emit_one_lazy_region(
     for li in 0..r.lazy_deps.len() {
         let _ = write!(mod_js, "_l{li}();");
     }
-    if style_plan.is_some() {
-        mod_js.push_str("_rlz(regionId,_b0_r,_lbs,componentStyles);}\n");
-    } else {
-        mod_js.push_str("_rlz(regionId,_b0_r,_lbs);}\n");
+    match (has_lbs, style_plan.is_some()) {
+        (true, true) => mod_js.push_str("_rlz(regionId,_b0_r,_lbs,componentStyles);}\n"),
+        (true, false) => mod_js.push_str("_rlz(regionId,_b0_r,_lbs);}\n"),
+        (false, true) => mod_js.push_str("_rlz(regionId,_b0_r,0,componentStyles);}\n"),
+        (false, false) => mod_js.push_str("_rlz(regionId,_b0_r);}\n"),
     }
 
     files.push(JsClientFile {

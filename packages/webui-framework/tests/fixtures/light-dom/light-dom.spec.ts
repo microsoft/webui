@@ -30,7 +30,7 @@ test('SSR-hydrated noscript keeps exact post-noscript bindings without hydration
     const host = el as unknown as { $s?: { r?: { h?: { h?: string } } } };
     return host.$s?.r?.h?.h ?? '';
   });
-  expect(compiledHtml).toContain('<noscript data-fallback="density"></noscript>');
+  expect(compiledHtml).toContain('<noscript data-fallback=density></noscript>');
   expect(compiledHtml).not.toContain('docked');
   expect(compiledHtml).not.toContain('255, 0, 255');
 

@@ -205,6 +205,7 @@ fn emit_default_js_client(
         entry: options.entry.clone(),
         runtime_specifier,
         lazy_scripts,
+        minify: options.minify,
     };
     let output = if let Some(asset_proto) = raw.unpruned_asset_protocol.as_ref() {
         // Merge asset-only roots (and their transitive deps/styles) onto a clone

@@ -3,7 +3,7 @@
 
 //! Per-route split AOT client ES module and hierarchical loader emission.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::client::styles::{emit_multi_style_imports, MultiStyleImportSpec};
@@ -148,64 +148,20 @@ pub(crate) fn emit_route_files(
         push_js_string(&mut table_entries, &route.raw_path);
         match loader_idx {
             Some(li) => {
-                let _ = write!(table_entries, ",{},{li},", u8::from(route.exact));
+                let _ = write!(table_entries, ",{},{li}", u8::from(route.exact));
             }
             None => {
-                let _ = write!(table_entries, ",{},-1,", u8::from(route.exact));
+                let _ = write!(table_entries, ",{},-1", u8::from(route.exact));
             }
         }
-        push_route_groups_literal(&mut table_entries, &route.child_groups);
+        if !route.child_groups.is_empty() {
+            table_entries.push(',');
+            push_route_groups_literal(&mut table_entries, &route.child_groups);
+        }
         table_entries.push_str("],\n");
     }
 
-    let mut exported_paths: HashSet<&str> = HashSet::with_capacity(routes.len());
-    let mut route_entries: Vec<(&str, Vec<usize>)> = Vec::with_capacity(routes.len());
-    let mut has_empty_chain = false;
-    let mut has_multi_chain = false;
-    for (idx, route) in routes.iter().enumerate() {
-        if exported_paths.insert(route.path.as_str()) {
-            let chain = collect_route_chain_loaders(routes, &plan.route_loader_idx, idx);
-            if chain.is_empty() {
-                has_empty_chain = true;
-            } else if chain.len() > 1 {
-                has_multi_chain = true;
-            }
-            route_entries.push((route.path.as_str(), chain));
-        }
-    }
-    loader_js.push_str("];\nconst _d=new Set();\n");
-    if has_empty_chain {
-        loader_js.push_str("const _n=(p)=>()=>Promise.resolve({routePath:p,registerRoute(){}});\n");
-    }
-    if has_multi_chain {
-        loader_js.push_str(
-            "const _c=(p,...a)=>()=>Promise.all(a.map((i)=>_l[i]())).then((ms)=>({routePath:p,registerRoute(){_rb(()=>{for(let i=0;i<ms.length;i++)ms[i].registerRoute();});}}));\n",
-        );
-    }
-    loader_js.push_str("export const routeLoaders={\n");
-    for (path, chain) in route_entries {
-        loader_js.push_str("  ");
-        push_js_string(&mut loader_js, path);
-        match chain.as_slice() {
-            [] => {
-                loader_js.push_str(":_n(");
-                push_js_string(&mut loader_js, path);
-                loader_js.push_str("),\n");
-            }
-            [li] => {
-                let _ = writeln!(loader_js, ":_l[{li}],");
-            }
-            many => {
-                loader_js.push_str(":_c(");
-                push_js_string(&mut loader_js, path);
-                for &li in many {
-                    let _ = write!(loader_js, ",{li}");
-                }
-                loader_js.push_str("),\n");
-            }
-        }
-    }
-    loader_js.push_str("};\nconst _rootGroups=");
+    loader_js.push_str("];\nconst _d=new Set();\nconst _rootGroups=");
     push_route_groups_literal(&mut loader_js, &module_graph.root_groups);
     loader_js.push_str(";\nconst _routes=[\n");
     loader_js.push_str(&table_entries);
@@ -222,11 +178,14 @@ pub(crate) fn emit_route_files(
 
     loader_js.push_str(
         "];\n\
+function _j(b,c){b=b||\"/\";if(!c)return b;if(c[0]===\"/\")return c;if(c.startsWith(\"./\"))c=c.slice(2);return !c?b:(b.endsWith(\"/\")?b:b+\"/\")+c;}\n\
+function _bL(){const o={},n=p=>()=>Promise.resolve({routePath:p,registerRoute(){}}),m=(p,a)=>()=>Promise.all(a.map(i=>_l[i]())).then(ms=>({routePath:p,registerRoute(){_rb(()=>{for(let i=0;i<ms.length;i++)ms[i].registerRoute();});}})),stk=[];for(let g=_rootGroups.length-1;g>=0;g--){const grp=_rootGroups[g];for(let i=grp.length-1;i>=0;i--)stk.push(grp[i],\"\",[]);}while(stk.length){const ch=stk.pop(),bp=stk.pop(),idx=stk.pop(),r=_routes[idx],fp=_j(bp,r[0]),li=r[2],nc=li>=0&&!ch.includes(li)?ch.concat(li):ch;if(!Object.hasOwn(o,fp))o[fp]=!nc.length?n(fp):nc.length===1?_l[nc[0]]:m(fp,nc);const cgs=r[3];if(cgs)for(let g=cgs.length-1;g>=0;g--){const grp=cgs[g];for(let i=grp.length-1;i>=0;i--)stk.push(grp[i],fp,nc);}}return o;}\n\
+export const routeLoaders=/*#__PURE__*/_bL();\n\
 function _segs(p){const s=p.split(\"/\");const o=[];for(let i=0;i<s.length;i++)if(s[i])o.push(s[i]);return o;}\n\
 function _validSeg(s){if(!s.includes(\"%\"))return s!==\"..\"&&!s.includes(\"\\0\");try{const d=decodeURIComponent(s);return d!==\"..\"&&!d.includes(\"\\0\");}catch{return false;}}\n\
 function _matchOne(pat,ps,base,ex){const rel=!pat||!pat.startsWith(\"/\"),off=rel?base:0;if(off>ps.length)return null;const ks=_segs(pat.startsWith(\"./\")?pat.slice(2):pat);let spec=off,ri=off;for(let pi=0;pi<ks.length;pi++){const seg=ks[pi];if(seg[0]===\"*\"){for(;ri<ps.length;ri++)if(!_validSeg(ps[ri]))return null;}else if(seg[0]===\":\"&&seg.endsWith(\"?\")){if(ri<ps.length){if(!_validSeg(ps[ri]))return null;ri++;}}else if(seg[0]===\":\"){if(ri>=ps.length||!_validSeg(ps[ri]))return null;ri++;}else{if(ri>=ps.length||ps[ri]!==seg)return null;spec++;ri++;}}if(ex&&ri<ps.length)return null;return [spec,ri];}\n\
 function _pick(grp,ps,base){let win=-1,wSpec=-1,wCons=base;for(let i=0;i<grp.length;i++){const idx=grp[i],e=_routes[idx],m=_matchOne(e[0],ps,base,e[1]);if(m&&m[0]>wSpec){win=idx;wSpec=m[0];wCons=m[1];}}return win<0?null:[win,wCons];}\n\
-function _matchLoaders(p){const ps=_segs(p),out=[],stk=[];for(let g=_rootGroups.length-1;g>=0;g--){const hit=_pick(_rootGroups[g],ps,0);if(hit)stk.push(hit[0],hit[1]);}while(stk.length){const base=stk.pop(),idx=stk.pop(),c=_routes[idx],cgs=c[3];out.push(c[2]);for(let g=cgs.length-1;g>=0;g--){const hit=_pick(cgs[g],ps,base);if(hit)stk.push(hit[0],hit[1]);}}return out;}\n",
+function _matchLoaders(p){const ps=_segs(p),out=[],stk=[];for(let g=_rootGroups.length-1;g>=0;g--){const hit=_pick(_rootGroups[g],ps,0);if(hit)stk.push(hit[0],hit[1]);}while(stk.length){const base=stk.pop(),idx=stk.pop(),c=_routes[idx],cgs=c[3];out.push(c[2]);if(cgs)for(let g=cgs.length-1;g>=0;g--){const hit=_pick(cgs[g],ps,base);if(hit)stk.push(hit[0],hit[1]);}}return out;}\n",
     );
     if has_boundaries {
         loader_js.push_str("const _bt=[");
@@ -301,6 +260,7 @@ fn emit_one_route_module(
             needs_css_strategy: mod_state.needs_css_strategy,
             in_subdir: true,
             standalone_ids: &mod_state.standalone_style_ids,
+            shared_link_ids: &mod_state.shared_link_ids,
         },
         ctx.style_units,
     );
@@ -312,6 +272,7 @@ fn emit_one_route_module(
         );
     }
     mod_state.lazy_hrefs.emit_const(&mut route_js);
+    mod_state.fn_pools.emit_decls(&mut route_js);
     route_js.push_str(&inlined_bodies);
     route_js.push_str("\nexport const routePath=");
     push_js_string(&mut route_js, &umod.primary_path);
@@ -369,6 +330,7 @@ fn emit_boundary_module(
             needs_css_strategy: mod_state.needs_css_strategy,
             in_subdir: true,
             standalone_ids: &mod_state.standalone_style_ids,
+            shared_link_ids: &mod_state.shared_link_ids,
         },
         ctx.style_units,
     );
@@ -380,6 +342,7 @@ fn emit_boundary_module(
         );
     }
     mod_state.lazy_hrefs.emit_const(&mut js);
+    mod_state.fn_pools.emit_decls(&mut js);
     js.push_str(&inlined_bodies);
     js.push_str("\nexport const routePath=\"_boundaries\";\nlet _done;\nexport function registerRoute(){if(_done)return;_done=1;");
     js.push_str(&reg_stmts);

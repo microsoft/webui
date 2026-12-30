@@ -13,6 +13,7 @@ mod emit_block;
 mod emit_leaf;
 mod expr;
 mod graph;
+mod html_compact;
 mod layout;
 mod lazy;
 mod parse_meta;
@@ -55,6 +56,9 @@ pub struct JsClientOptions {
     /// (or bare package specifiers). When non-empty, `aot/lazy.client.mjs`
     /// automatically wires `_rls(...)` alongside `_rll(...)`.
     pub lazy_scripts: BTreeMap<String, Vec<(String, String)>>,
+    /// When true, strip banner comments, leading indentation, and unnecessary
+    /// line breaks from emitted `.client.mjs` modules.
+    pub minify: bool,
 }
 
 impl Default for JsClientOptions {
@@ -63,6 +67,7 @@ impl Default for JsClientOptions {
             entry: DEFAULT_CLIENT_ENTRY.to_owned(),
             runtime_specifier: DEFAULT_CLIENT_RUNTIME_SPECIFIER.to_owned(),
             lazy_scripts: BTreeMap::new(),
+            minify: false,
         }
     }
 }
@@ -235,6 +240,14 @@ pub fn emit_client(
         &mut files,
     )?;
 
+    if options.minify {
+        for file in &mut files {
+            if file.path.ends_with(".client.mjs") {
+                file.content = minify_emitted_client_js(&file.content);
+            }
+        }
+    }
+
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(JsClientOutput {
         entry: AOT_ENTRY_MODULE_PATH.to_owned(),
@@ -242,6 +255,30 @@ pub fn emit_client(
         route_modules: route_out.route_modules,
         files,
     })
+}
+
+/// Deterministic, zero-regex formatter for `--minify` `.client.mjs` output.
+///
+/// Every JS string literal emitted by this crate escapes embedded newlines as
+/// `\n`, so every source line starts outside any string literal. Stripping
+/// `//` comment lines, blank lines, leading indentation, and redundant line
+/// breaks after `;`, `{`, `}`, `,`, `[`, `:` preserves 100% ESM validity.
+fn minify_emitted_client_js(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for raw_line in code.lines() {
+        let line = raw_line.trim_start_matches(' ');
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if let Some(&prev) = out.as_bytes().last() {
+            if !matches!(prev, b';' | b'{' | b'}' | b',' | b'[' | b':') {
+                out.push('\n');
+            }
+        }
+        out.push_str(line);
+    }
+    out.push('\n');
+    out
 }
 
 fn collect_emittable_components<'a>(
@@ -409,9 +446,11 @@ pub(crate) struct ComponentEmitCtx<'a> {
 #[derive(Default)]
 pub(crate) struct MultiCompModuleState<'a> {
     pub(crate) imports: RuntimeImports,
+    pub(crate) fn_pools: emit_block::SharedFnPools,
     pub(crate) needs_build_id: bool,
     pub(crate) needs_css_strategy: bool,
     pub(crate) standalone_style_ids: BTreeMap<&'a str, usize>,
+    pub(crate) shared_link_ids: BTreeSet<usize>,
     pub(crate) lazy_hrefs: lazy::LazyHrefPool,
 }
 
@@ -424,7 +463,13 @@ impl<'a> MultiCompModuleState<'a> {
         let Some(plan) = plan else {
             return;
         };
-        if !plan.is_pure_link(units) {
+        if plan.is_pure_link(units) {
+            for uid in &plan.unit_ids {
+                if let Some(idx) = units.get(uid.as_str()).and_then(|u| u.shared_link_idx) {
+                    self.shared_link_ids.insert(idx);
+                }
+            }
+        } else {
             self.needs_css_strategy = true;
             for uid in &plan.unit_ids {
                 if units.get(uid.as_str()).is_some_and(|u| u.standalone) {
@@ -444,7 +489,7 @@ pub(crate) struct InlinedComponentOut {
 }
 
 /// Compile one single-owner component directly into its sole owning module (`entry`,
-/// `routes/<slug>`, or `lazy/<slug>`) using distinct `_h{ci}_...`/`_c{ci}`/`_cs{ci}` symbols.
+/// `routes/<slug>`, or `lazy/<slug>`) using distinct `_b{ci}_...`/`_c{ci}` symbols.
 pub(crate) fn compile_inlined_component<'a>(
     tag: &str,
     ci: usize,
@@ -472,6 +517,7 @@ pub(crate) fn compile_inlined_component<'a>(
             ssr_only_html,
             exported_blocks: &empty_exports,
         },
+        &mut state.fn_pools,
         &mut state.imports,
     )?;
 
@@ -481,14 +527,21 @@ pub(crate) fn compile_inlined_component<'a>(
         .filter(|p| !p.unit_ids.is_empty());
     styles::register_style_runtime_imports(style_plan, ctx.style_units, &mut state.imports);
     state.record_style_plan(style_plan, ctx.style_units);
-    let style_var = format!("const _cs{ci}");
-    styles::append_component_styles_binding(
-        &mut body,
-        (&style_var, tag),
-        style_plan,
-        ctx.style_units,
-        &state.standalone_style_ids,
-    );
+    let style_inline_kind = match style_plan {
+        None => 0u8,
+        Some(p) if p.is_pure_link(ctx.style_units) => 1u8,
+        Some(_) => {
+            let style_var = format!("const _cs{ci}");
+            styles::append_component_styles_binding(
+                &mut body,
+                (&style_var, tag),
+                style_plan,
+                ctx.style_units,
+                &state.standalone_style_ids,
+            );
+            2u8
+        }
+    };
 
     let mut reg_stmt = String::with_capacity(96);
     if let Some(entries) = ctx.owner_lazy.get(tag) {
@@ -502,7 +555,19 @@ pub(crate) fn compile_inlined_component<'a>(
     }
     reg_stmt.push_str("_r1(");
     push_js_string(&mut reg_stmt, tag);
-    let _ = write!(reg_stmt, ",_c{ci},_cs{ci},buildId);");
+    let _ = write!(reg_stmt, ",_c{ci},");
+    match style_inline_kind {
+        0 => reg_stmt.push('0'),
+        1 => {
+            if let Some(plan) = style_plan {
+                styles::emit_pure_link_expr(&mut reg_stmt, tag, plan, ctx.style_units);
+            }
+        }
+        _ => {
+            let _ = write!(reg_stmt, "_cs{ci}");
+        }
+    }
+    reg_stmt.push_str(",buildId);");
     Ok(InlinedComponentOut { body, reg_stmt })
 }
 
@@ -649,6 +714,7 @@ fn emit_entry_file(
             needs_css_strategy: mod_state.needs_css_strategy,
             in_subdir: false,
             standalone_ids: &mod_state.standalone_style_ids,
+            shared_link_ids: &mod_state.shared_link_ids,
         },
         ctx.style_units,
     );
@@ -663,6 +729,7 @@ fn emit_entry_file(
         );
     }
     mod_state.lazy_hrefs.emit_const(&mut entry_js);
+    mod_state.fn_pools.emit_decls(&mut entry_js);
     entry_js.push_str(&inlined_bodies);
     entry_js.push_str("\nexport {buildId};\nlet _done;\nexport function registerAotClient(){if(_done)return;_done=1;");
     if has_lazy {
@@ -719,27 +786,67 @@ fn emit_component_asset_styles_file(
     if map.is_empty() {
         return;
     }
-    let mut out = String::with_capacity(256 + map.len() * 64);
+    let mut out = String::with_capacity(256 + map.len() * 48);
     out.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n");
     out.push_str(
         "// Stylesheet preload closures for programmatically imported AOT components.\n\n",
     );
-    out.push_str("export const componentAssetStyles={");
-    for (i, (root, hrefs)) in map.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    let mut total_refs = 0usize;
+    let mut href_list: Vec<&str> = Vec::new();
+    let mut href_idx: HashMap<&str, usize> = HashMap::new();
+    for hrefs in map.values() {
+        total_refs += hrefs.len();
+        for &h in hrefs {
+            if !href_idx.contains_key(h) {
+                let idx = href_list.len();
+                href_list.push(h);
+                href_idx.insert(h, idx);
+            }
         }
-        push_js_string(&mut out, root);
-        out.push_str(":[");
-        for (j, href) in hrefs.iter().enumerate() {
-            if j > 0 {
+    }
+    if href_list.len() < total_refs {
+        out.push_str("const _h=[");
+        for (i, &h) in href_list.iter().enumerate() {
+            if i > 0 {
                 out.push(',');
             }
-            push_js_string(&mut out, href);
+            push_js_string(&mut out, h);
         }
-        out.push(']');
+        out.push_str("];\nconst _m={");
+        for (i, (root, hrefs)) in map.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(&mut out, root);
+            out.push_str(":[");
+            for (j, &h) in hrefs.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}", href_idx[h]);
+            }
+            out.push(']');
+        }
+        out.push_str("};\nexport const componentAssetStyles=Object.fromEntries(Object.entries(_m).map(([k,v])=>[k,v.map(i=>_h[i])]));\n");
+    } else {
+        out.push_str("export const componentAssetStyles={");
+        for (i, (root, hrefs)) in map.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_js_string(&mut out, root);
+            out.push_str(":[");
+            for (j, href) in hrefs.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                push_js_string(&mut out, href);
+            }
+            out.push(']');
+        }
+        out.push_str("};\n");
     }
-    out.push_str("};\nexport function preloadComponentAssetStyles(root,priority){const h=componentAssetStyles[root];return h&&typeof window<\"u\"?window.__webuiPreloadStyles?.(h,priority):void 0;}\n");
+    out.push_str("export function preloadComponentAssetStyles(root,priority){const h=componentAssetStyles[root];return h&&typeof window<\"u\"?window.__webuiPreloadStyles?.(h,priority):void 0;}\n");
     files.push(JsClientFile {
         path: "aot/component-assets.client.mjs".to_owned(),
         content: out,

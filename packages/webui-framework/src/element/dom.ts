@@ -144,20 +144,17 @@ export function _re(tag: string, buildId?: string): void {
 /** Compact Link-mode `ComponentStyles` builder for inlined component/lazy style closures. */
 export function _cl(
   owner: string,
-  entries: readonly (string | readonly string[])[],
+  entries: readonly (string | 0 | readonly (string | readonly string[])[])[],
 ): ComponentStyles {
   const resources: ComponentStyles['resources'] = Object.create(null);
   const closure: string[] = [];
   for (let i = 0; i < entries.length; ) {
-    const id = entries[i++] as string;
-    const href = entries[i++] as string;
-    const next = entries[i];
-    if (Array.isArray(next)) {
-      i++;
-      resources[id] = { kind: 'link', href, members: next as string[] };
-    } else {
-      resources[id] = { kind: 'link', href };
-    }
+    const f = entries[i++];
+    const tuple = Array.isArray(f);
+    const id = ((tuple ? f[0] : f) || owner) as string;
+    const href = (tuple ? f[1] : entries[i++]) as string;
+    const members = (tuple ? f[2] : Array.isArray(entries[i]) ? entries[i++] : void 0) as string[] | undefined;
+    resources[id] = members ? { kind: 'link', href, members } : { kind: 'link', href };
     closure.push(id);
   }
   return { version: 1, strategy: 'link', resources, closures: { [owner]: closure } };
@@ -167,7 +164,7 @@ export function _cl(
 export function _r1(
   tag: string,
   spec: AotComponentSpec,
-  componentStyles?: ComponentStyles,
+  componentStyles?: ComponentStyles | 0,
   buildId?: string,
 ): void {
   checkBuildId(buildId);
@@ -371,14 +368,14 @@ export function _clf(
   const ns = ctx && !(ctx instanceof HTMLElement) ? ctx.namespaceURI : null;
   let staging: DocumentFragment | Element;
   if (!ns || ns === HTML_NS) {
-    staging = doc.importNode(getTplFrag(box), true);
+    staging = box.h ? doc.importNode(getTplFrag(box), true) : doc.createDocumentFragment();
   } else {
     const wrap = doc.createElementNS(ns, ctx!.localName);
     if (hasHtmlEncoding(ctx!)) wrap.setAttribute('encoding', HTML_ENC);
-    wrap.appendChild(doc.importNode(getTplFrag(box, ctx), true));
+    if (box.h) wrap.appendChild(doc.importNode(getTplFrag(box, ctx), true));
     staging = wrap;
   }
-  if (hasCE) customElements.upgrade(staging);
+  if (hasCE && box.h) customElements.upgrade(staging);
   return staging;
 }
 
@@ -478,9 +475,7 @@ export function _ro(host: AotHost, key: string): Record<string, unknown> | undef
 
 /** Resolve a dynamic scope root across linked `AotScope` frames, falling back to host. */
 export function _rs(host: AotHost, scope: AotScope | undefined, key: string): unknown {
-  for (let cur = scope; cur; cur = cur.p) {
-    if (cur.n === key) return cur.v;
-  }
+  for (; scope; scope = scope.p) if (scope.n === key) return scope.v;
   return host.$ts ? _r(host, key) : (host as unknown as Record<string, unknown>)[key];
 }
 
@@ -491,9 +486,7 @@ export function _rso(host: AotHost, scope: AotScope | undefined, key: string): R
 
 /** Check whether all frames in `scope` have known state. */
 export function _sk(scope: AotScope | undefined): boolean {
-  for (let cur = scope; cur; cur = cur.p) {
-    if (cur.k === false) return false;
-  }
+  for (; scope; scope = scope.p) if (scope.k === false) return false;
   return true;
 }
 
@@ -742,6 +735,53 @@ function applyBinding(
   else _sp(h, t[slot], attr, !_t(val));
 }
 
+/** Tree-shakeable SSR hydration prime helper for simple single-root host `:prop` bindings (`spec[0] === _pr`). */
+export function _pr(
+  h: AotHost,
+  v: AotView,
+  s: AotScope | undefined,
+  spec: readonly unknown[],
+): void {
+  for (let i = 1; i < spec.length; i += 3) {
+    const sl = spec[i] as number;
+    const nm = spec[i + 1] as string;
+    const p = (spec[i + 2] || nm) as string;
+    if (v.t[sl] && h.$k(p, s)) _sc(v.t[sl], nm, _r(h, p), false);
+  }
+}
+
+/** Tree-shakeable `w-ref` + optional events wiring helper for `_db` blocks (`spec = [_wr, eventsOr0, elemIdx, refName, ...]`). */
+export function _wr(
+  h: AotHost,
+  v: AotView,
+  s: AotScope | undefined,
+  rt: Node,
+  e: readonly (Node | undefined)[] | null,
+  spec: readonly unknown[],
+  isRoot: number,
+): void {
+  const ev = spec[1] as readonly unknown[] | 0;
+  if (ev) _evs(h, v, s, rt, e, ev);
+  const rfs = isRoot ? void 0 : new Array<string | Node>(spec.length - 2);
+  let k = 0;
+  for (let i = 2; i < spec.length; i += 2) {
+    const idx = spec[i] as number;
+    const el = idx ? e?.[idx] : rt;
+    if (el?.nodeType === 1) {
+      const name = spec[i + 1] as string;
+      (h as unknown as Record<string, unknown>)[name] = el;
+      if (rfs) {
+        rfs[k++] = name;
+        rfs[k++] = el;
+      }
+    }
+  }
+  if (k) {
+    rfs!.length = k;
+    v.rf = rfs;
+  }
+}
+
 /** Batch patch simple single-segment root bindings from a module-level descriptor table. */
 export function _pb(
   h: AotHost,
@@ -752,9 +792,11 @@ export function _pb(
   d: readonly (number | string)[],
 ): void {
   const isMask = typeof k === 'number';
+  const dk = isMask && typeof d[1] === 'number' ? (h as unknown as { $s?: AotComponentSpec }).$s?.dk : void 0;
   for (let i = 0; i < d.length; ) {
-    const bit = isMask ? (d[i++] as number) : 0;
-    const root = d[i++] as string;
+    const a = d[i++];
+    const bit = dk ? 1 << (a as number) : isMask ? (a as number) : 0;
+    const root = (dk ? dk[a as number] : isMask ? d[i++] : a) as string;
     const slot = d[i++] as number;
     const op = d[i++] as number;
     const attr = op ? (d[i++] as string) : '';
@@ -909,7 +951,7 @@ export function parentOf(n: Node | null): Node | null {
 }
 
 export function containsAcrossShadow(ancestor: Node, descendant: Node | null): boolean {
-  for (let cur = descendant; cur; cur = parentOf(cur)) if (cur === ancestor) return true;
+  for (; descendant; descendant = parentOf(descendant)) if (descendant === ancestor) return true;
   return false;
 }
 

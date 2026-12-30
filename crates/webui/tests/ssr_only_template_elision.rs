@@ -125,7 +125,9 @@ fn ssr_only_component_elides_root_h_in_initial_ssr_but_preserves_protocol_and_cl
         .file("aot/components/hero-header.client.mjs")
         .expect("hero-header AOT module");
     assert!(
-        hero_client.contains("const _h0_r={h:\"\"};") && hero_client.contains(",se:1"),
+        hero_client.contains("const _b0_r=_db(0,")
+            && !hero_client.contains("<header")
+            && hero_client.contains(",se:1"),
         "SSR-only hero-header AOT module must elide root HTML:\n{hero_client}"
     );
 

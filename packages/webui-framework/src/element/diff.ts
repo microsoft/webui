@@ -23,6 +23,7 @@ import {
   _mv,
   _r,
   _rm,
+  _sk,
   _ssi,
   _t,
   _U,
@@ -38,6 +39,7 @@ import { aotVirtualEngine } from '../virtual-contract.js';
 import type {
   AotBlockDef,
   AotBlockSpec,
+  AotComponentSpec,
   AotGeneralRepeat,
   AotHost,
   AotHtmlBox,
@@ -60,7 +62,7 @@ declare const __WEBUI_DEV__: boolean;
 
 const EMPTY_ITEMS: readonly unknown[] = [];
 let warnedMissingVirtual = false;
-const noopPatch: AotPatchFn = () => {};
+const _noop: AotPatchFn = () => {};
 let virtualFallbackHydrate:
   | ((
     host: AotHost,
@@ -98,9 +100,8 @@ function findRootRepeat(root: AotView, start: Node): AotRepeat | undefined {
   let cur: AotView | undefined = root;
   let stack: AotView[] | undefined;
   while (cur) {
-    for (let i = 0; i < cur.rp.length; i++) if (cur.rp[i].a === start) return cur.rp[i];
-    for (let i = 0; i < cur.cd.length; i++) {
-      const slot = cur.cd[i];
+    for (const r of cur.rp) if (r.a === start) return r;
+    for (const slot of cur.cd) {
       if (slot && (slot as AotView).up && (slot as AotView).c === container) {
         (stack ??= []).push(slot as AotView);
       }
@@ -677,27 +678,32 @@ export function _cond(
   truthy: boolean,
   spec: AotBlockSpec | string,
   requireKnown: boolean,
-  cascade: number,
-  descendKey: string | undefined,
-  full?: boolean,
+  cascade: boolean | number = 1,
+  descendKey?: string,
+  full: boolean = !!cascade,
 ): void {
+  let cas = cascade ? 1 : 0;
   const q = condQ[0];
   if (condQ[3]) {
-    q.push(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
+    q.push(host, owner, idx, truthy, spec, requireKnown, cas, descendKey, full);
     return;
   }
   condQ[3] = 1;
   try {
-    runCondStep(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
-    while (condQ[2] < q.length) {
+    for (;;) {
+      runCondStep(host, owner, idx, truthy, spec, requireKnown, cas, descendKey, full);
       let c = condQ[2];
+      if (c >= q.length) break;
       condQ[2] = c + 9;
-      runCondStep(
-        q[c++] as AotHost, q[c++] as AotView, q[c++] as number,
-        q[c++] as boolean, q[c++] as AotBlockSpec | string,
-        q[c++] as boolean, q[c++] as number,
-        q[c++] as string | undefined, q[c] as boolean | undefined,
-      );
+      host = q[c++] as AotHost;
+      owner = q[c++] as AotView;
+      idx = q[c++] as number;
+      truthy = q[c++] as boolean;
+      spec = q[c++] as AotBlockSpec | string;
+      requireKnown = q[c++] as boolean;
+      cas = q[c++] as number;
+      descendKey = q[c++] as string | undefined;
+      full = q[c] as boolean;
     }
   } finally {
     q.length = condQ[2] = condQ[1];
@@ -708,29 +714,34 @@ export function _cond(
 const patchQ: QueueState = [[], 0, 0, 0];
 
 function runViewPatch(
-  host: AotHost,
-  view: AotView,
-  scope: AotScope | undefined,
+  h: AotHost,
+  v: AotView,
+  s: AotScope | undefined,
   k: string | undefined,
   rk: boolean,
   fl?: boolean,
-  clearMode?: boolean,
+  cm?: boolean,
 ): void {
   const q = patchQ[0];
   if (patchQ[3]) {
-    q.push(host, view, scope, k, rk, fl, clearMode);
+    q.push(h, v, s, k, rk, fl, cm);
     return;
   }
   patchQ[3] = 1;
   try {
-    view.up(host, view, scope, k, rk, fl);
-    if (clearMode && scope) scope.u = 0;
-    while (patchQ[2] < q.length) {
+    for (;;) {
+      if (!h.$us || _sk(s)) v.up(h, v, s, k, rk, fl);
+      if (cm && s) s.u = 0;
       let c = patchQ[2];
+      if (c >= q.length) break;
       patchQ[2] = c + 7;
-      const h = q[c++] as AotHost, v = q[c++] as AotView, s = q[c++] as AotScope | undefined;
-      v.up(h, v, s, q[c++] as string | undefined, q[c++] as boolean, q[c++] as boolean | undefined);
-      if (q[c] && s) s.u = 0;
+      h = q[c++] as AotHost;
+      v = q[c++] as AotView;
+      s = q[c++] as AotScope | undefined;
+      k = q[c++] as string | undefined;
+      rk = q[c++] as boolean;
+      fl = q[c++] as boolean | undefined;
+      cm = q[c] as boolean | undefined;
     }
   } finally {
     q.length = patchQ[2] = patchQ[1];
@@ -754,6 +765,26 @@ export function _dr(host: AotHost, owner: AotView, idx: number, k: string, rk: b
       const child = rep.rs[i];
       runViewPatch(host, child, child.s, k, rk, fl);
     }
+  }
+}
+
+/** O(popcount) bitmask descent dispatcher reading key names directly from `host.$s.dk`. */
+export function _dd(
+  host: AotHost,
+  owner: AotView,
+  mask: number,
+  slot: number,
+  rk: boolean,
+  fl?: boolean,
+): void {
+  const dk = (host as unknown as { $s?: AotComponentSpec }).$s?.dk;
+  if (!dk) return;
+  while (mask) {
+    const bit = mask & -mask;
+    mask ^= bit;
+    const key = dk[31 - Math.clz32(bit)];
+    if (slot < 0) _dr(host, owner, ~slot, key, rk, fl);
+    else _dc(host, owner, slot, key, rk, fl);
   }
 }
 
@@ -943,7 +974,7 @@ function hydrateVirtualFallback(
             }
           }
         } else {
-          rep.rs.push({ p: rep.o, c: parent, n: staleRows, t: EMPTY, cd: EMPTY, rp: EMPTY, up: noopPatch });
+          rep.rs.push({ p: rep.o, c: parent, n: staleRows, t: EMPTY, cd: EMPTY, rp: EMPTY, up: _noop });
           if (rep.k) rep.ks.push(Symbol() as unknown as AotKey);
         }
       }
@@ -1151,8 +1182,9 @@ function syncLeafFastKeyed(
 // ── Unified Positional & Keyed Core (Leaf + General) ────────────────
 
 export function createEntry(host: AotHost, rep: AotRepeat, item: unknown, container: ParentNode & Node): AotLeafRow | AotView {
-  if (rep.f === 0) return rep.b.m(item);
-  return rep.b.m(host, { n: rep.iv, v: item, p: rep.s, b: rep.b, k: true, pr: rep.r }, rep.o, container);
+  return rep.f === 0
+    ? rep.b.m(item)
+    : rep.b.m(host, { n: rep.iv, v: item, p: rep.s, b: rep.b, k: true, pr: rep.r }, rep.o, container);
 }
 
 export function rebindEntry(rep: AotRepeat, entry: AotLeafRow | AotView, item: unknown, full?: boolean): boolean {
@@ -1578,14 +1610,15 @@ export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved
   }
   repeatQ[3] = 1;
   try {
-    runGeneralRepeat(host, rep, resolved, full);
-    while (repeatQ[2] < q.length) {
+    for (;;) {
+      runGeneralRepeat(host, rep, resolved, full);
       let c = repeatQ[2];
+      if (c >= q.length) break;
       repeatQ[2] = c + 4;
-      runGeneralRepeat(
-        q[c++] as AotHost, q[c++] as AotGeneralRepeat,
-        q[c++], q[c] as boolean | undefined,
-      );
+      host = q[c++] as AotHost;
+      rep = q[c++] as AotGeneralRepeat;
+      resolved = q[c++];
+      full = q[c] as boolean | undefined;
     }
   } finally {
     q.length = repeatQ[2] = repeatQ[1];
@@ -1593,7 +1626,36 @@ export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved
   }
 }
 
-const _noop = (): void => {};
+const EMPTY_BOX: AotHtmlBox = { h: '' };
+
+function resolveBox(h: string | 0 | AotHtmlBox): AotHtmlBox {
+  return !h ? EMPTY_BOX : typeof h === 'string' ? { h } : h;
+}
+
+type RefWireFn = (
+  h: AotHost,
+  v: AotView,
+  s: AotScope | undefined,
+  rt: Node,
+  e: readonly (Node | undefined)[] | null,
+  spec: readonly unknown[],
+  isRoot: number,
+) => void;
+type PrimeFn = (h: AotHost, v: AotView, s: AotScope | undefined, spec: readonly unknown[]) => void;
+
+function wireBlock(
+  h: AotHost,
+  v: AotView,
+  s: AotScope | undefined,
+  rt: Node,
+  e: readonly (Node | undefined)[] | null,
+  w: AotBlockDef[7],
+  f: number,
+): void {
+  if (!w) return;
+  if (typeof w[0] === 'function') (w[0] as RefWireFn)(h, v, s, rt, e, w, f & 2);
+  else _evs(h, v, s, rt, e, w);
+}
 
 function _stY(
   _h: AotHost,
@@ -1625,7 +1687,8 @@ function _stM(
 }
 
 /** Shared zero-closure descriptor factory for 100%-static `<if>` / `<for>` / root blocks. */
-export function _stb(box: AotHtmlBox, flags?: number): AotBlockSpec {
+export function _stb(h: string | 0 | AotHtmlBox, flags?: number): AotBlockSpec {
+  const box = resolveBox(h);
   const d = flags ?? 0;
   return box.h
     ? { h: box, m: _stM, y: _stY, p: _noop, d }
@@ -1688,13 +1751,10 @@ function _bm(
       else if (r.nodeType === 1) v.t[base + i] = r;
     }
   }
-  if (w) {
-    if (typeof w === 'function') w(h, v, s, r, e);
-    else _evs(h, v, s, r, e, w);
-  }
+  wireBlock(h, v, s, r, e, w, f);
   if (!(f & 2)) {
     v.n = _cn(r);
-    this.p(h, v, s, void 0, false);
+    if (!h.$us || _sk(s)) this.p(h, v, s, void 0, false);
     if (cLen || rLen) { if (ct && ct !== r) _rc(v, r, ct); }
     else if (ct) v.c = ct;
   }
@@ -1710,7 +1770,7 @@ function _by(
   re: Node | null = null,
 ): AotView {
   const d = this.d as AotBlockDef;
-  const tc = d[1], ly = d[2], ae = d[4], tx = d[5], cd = d[6], w = d[7], rp = d[8];
+  const f = d[0], tc = d[1], ly = d[2], ae = d[4], tx = d[5], cd = d[6], w = d[7], rp = d[8], pr = d[9];
   const conds = typeof cd === 'function' ? cd() : cd;
   const reps = typeof rp === 'function' ? rp() : rp;
   const cLen = conds ? conds.length / 3 : 0;
@@ -1748,10 +1808,10 @@ function _by(
         else if (rt.nodeType === 1) v.t[base + i] = rt;
       }
     }
-    if (w) {
-      if (typeof w === 'function') w(h, v, s, rt, e);
-      else _evs(h, v, s, rt, e, w);
+    if (pr && ((f & 8) || !h.$mp)) {
+      (typeof pr === 'function' ? pr : (pr[0] as PrimeFn))(h, v, s, pr as readonly unknown[]);
     }
+    wireBlock(h, v, s, rt, e, w, f);
     if (conds || reps) {
       const st: Node[] = [];
       if (conds) {
@@ -1814,9 +1874,8 @@ function _by(
       }
       _rm(st);
     }
-  } else if (w) {
-    if (typeof w === 'function') w(h, v, s, rt, null);
-    else _evs(h, v, s, rt, null, w);
+  } else {
+    wireBlock(h, v, s, rt, null, w, f);
   }
   if (rs) v.n = _rn(rs, re, v);
   return v;
@@ -1824,12 +1883,13 @@ function _by(
 
 /** Shared zero-closure descriptor factory for data-driven general blocks (zero per-block `_m`/`_y` functions). */
 export function _db(
-  h: AotHtmlBox,
-  p: AotPatchFn,
+  h: string | 0 | AotHtmlBox,
+  p: AotPatchFn | 0,
   d: AotBlockDef,
   extra?: number,
   lz?: readonly string[],
 ): AotBlockSpec {
+  const box = resolveBox(h);
   const x = extra ?? 0;
   const spec: {
     h: AotHtmlBox;
@@ -1840,7 +1900,7 @@ export function _db(
     e?: 1;
     fs?: 3;
     lz?: readonly string[];
-  } = { h, m: x & 4 ? 0 : _bm, y: _by, p, d };
+  } = { h: box, m: x & 4 ? 0 : _bm, y: _by, p: p || _noop, d };
   if (x & 1) spec.e = 1;
   if (x & 2) spec.fs = 3;
   if (lz) spec.lz = lz;

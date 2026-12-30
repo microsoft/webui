@@ -71,7 +71,7 @@ test('build() and prepareBuild().finish() emit byte-identical AOT client outputs
     assert.ok(compJs.includes('@microsoft/webui-framework/aot-runtime.js'));
     assert.ok(compDecl.includes('@microsoft/webui-framework/aot-runtime.js'));
     assert.ok(built.jsClientFiles!['aot/entry.client.mjs']?.includes('_r1("item-card"'));
-    assert.ok(compJs.includes('_cl("item-card",["item-card",'));
+    assert.ok(compJs.includes('_cl("item-card",[0,'));
     assert.equal(built.jsClientFiles!['aot/styles/item-card.client.mjs'], undefined);
 
     // Custom runtimeSpecifier flows into both component code and .d.mts across build and finish.
