@@ -51,7 +51,7 @@ export async function prepareStreamingFixture({
   mkdirSync(aotRoot, { recursive: true });
 
   const preparedMap = new Map<string, PreparedBuild>();
-  for (const entry of ['page.html', 'static.html', 'bundled.html', 'dpu.html']) {
+  for (const entry of ['page.html', 'static.html', 'bundled.html', 'dpu.html', 'static-activation.html']) {
     const prepared = prepareBuild({
       appDir: resolve(fixturePath, 'src'),
       entry,
@@ -84,6 +84,13 @@ export async function prepareStreamingFixture({
   writeFileSync(
     dpuAppEntryPath,
     `${LICENSE_HEADER}import { registerAotClient } from './dpu/aot/entry.client.mjs';\nregisterAotClient();\nimport ${appRel};\n`,
+    'utf-8',
+  );
+  const staticActAppRel = JSON.stringify(toPosixRelative(aotRoot, resolve(fixturePath, 'static-activation-app.ts')));
+  const staticActAppEntryPath = resolve(aotRoot, 'static-activation-app-entry.ts');
+  writeFileSync(
+    staticActAppEntryPath,
+    `${LICENSE_HEADER}import { registerAotClient } from './static-activation/aot/entry.client.mjs';\nregisterAotClient();\nimport ${staticActAppRel};\n`,
     'utf-8',
   );
   const streamingHostsEntryPath = resolve(aotRoot, 'streaming-hosts-entry.ts');
@@ -125,6 +132,7 @@ export async function prepareStreamingFixture({
       application: applicationEntryPath,
       'application-bundled': bundledAppEntryPath,
       'application-dpu': dpuAppEntryPath,
+      'application-static-activation': staticActAppEntryPath,
       streaming: streamingEntryPath,
     },
     outDir,
@@ -143,6 +151,7 @@ export async function prepareStreamingFixture({
   let application: string | undefined;
   let bundledApplication: string | undefined;
   let dpuApplication: string | undefined;
+  let staticActivationApplication: string | undefined;
   let coordinatorOutput: string | undefined;
   let templateHostRuntime: string | undefined;
   for (const [output, details] of Object.entries(built.metafile.outputs)) {
@@ -152,6 +161,7 @@ export async function prepareStreamingFixture({
       if (resolvedEntry === applicationEntryPath) application = href;
       if (resolvedEntry === bundledAppEntryPath) bundledApplication = href;
       if (resolvedEntry === dpuAppEntryPath) dpuApplication = href;
+      if (resolvedEntry === staticActAppEntryPath) staticActivationApplication = href;
       if (resolvedEntry === streamingEntryPath) coordinatorOutput = output;
       if (resolvedEntry === streamingHostsEntryPath) {
         if (templateHostRuntime) throw new Error('Streaming fixture bundled two template-host runtimes.');
@@ -159,7 +169,7 @@ export async function prepareStreamingFixture({
       }
     }
   }
-  if (!application || !bundledApplication || !dpuApplication || !templateHostRuntime || !coordinatorOutput) {
+  if (!application || !bundledApplication || !dpuApplication || !staticActivationApplication || !templateHostRuntime || !coordinatorOutput) {
     throw new Error('Streaming fixture is missing an application, streaming, or lazy template-host entry.');
   }
   const closure = new Set([coordinatorOutput]);
@@ -619,6 +629,88 @@ export async function prepareStreamingFixture({
         handleAction('slow-parent');
         handleAction('finish');
       }
+      return true;
+    }
+    if (url.pathname === '/streaming-bootstrap/static-activation.html') {
+      const protocol = protocols.get('static-activation.html');
+      if (!protocol) throw new Error('Streaming fixture has no static-activation protocol.');
+      const id = url.searchParams.get('id') ?? '';
+      if (!id || id.length > 128 || pending.has(id) || pending.size >= 32) {
+        send(400, 'A unique streaming fixture id is required (at most 32 concurrent streams).');
+        return true;
+      }
+      res.setHeader(
+        'Content-Security-Policy',
+        "script-src 'self' 'nonce-streaming-fixture'; style-src 'self' 'unsafe-inline'; object-src 'none'",
+      );
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      const initialItems = [
+        { label: 'Alpha', active: true },
+        { label: 'Beta', active: false },
+        { label: 'Gamma', active: true },
+      ];
+      const actState = {
+        filter: 'all',
+        banner: 'Loaded items',
+        allItems: initialItems,
+        visibleItems: initialItems,
+        summary: { count: 3, mode: 'all' },
+        label: 'Initial A',
+      };
+      const session = protocol.streamResponse({
+        entry: 'static-activation.html',
+        nonce: 'streaming-fixture',
+        headInject: head + scriptTagFor(staticActivationApplication, true),
+        bodyInject: '',
+      });
+      let step: StreamStep = session.start(actState);
+      res.write(step.bytes);
+      const holdSecondDormant = url.searchParams.has('two-stage');
+      const advanceBoundary = (): void => {
+        const boundary = step.boundary;
+        if (!boundary) return;
+        const nextState = boundary.name === 'dormant-b'
+          ? { ...actState, label: 'Initial B' }
+          : actState;
+        step = session.resume(boundary.instanceId, nextState, 'final');
+        res.write(step.bytes);
+      };
+      while (!step.done) {
+        if (step.boundary) {
+          if (holdSecondDormant && step.boundary.name === 'dormant-b') break;
+          advanceBoundary();
+        } else {
+          step = session.advance();
+          res.write(step.bytes);
+        }
+      }
+      if (step.done) {
+        res.end();
+        return true;
+      }
+      const cleanup = (): void => {
+        clearTimeout(timeout);
+        pending.delete(id);
+        res.off('close', cleanup);
+      };
+      const finish = (): void => {
+        cleanup();
+        while (!step.done) {
+          if (step.boundary) advanceBoundary();
+          else {
+            step = session.advance();
+            res.write(step.bytes);
+          }
+        }
+        res.end();
+      };
+      const timeout = setTimeout(() => {
+        cleanup();
+        res.destroy();
+      }, 30_000);
+      timeout.unref();
+      pending.set(id, finish);
+      res.once('close', cleanup);
       return true;
     }
     if (url.pathname !== '/streaming-bootstrap/fixture.html') return false;

@@ -1161,10 +1161,10 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       state?: Record<string, unknown>,
       bypassAncestor?: Element,
     ): ActivationOutcome {
-      if (!this.$deferredSSR) {
-        if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
-        this.$deferredSSR = this['$ready'] = true;
+      if (this['$h'] || (!this.$deferredSSR && !this.hasAttribute(STREAMED_HOST_ATTR))) {
+        return ACTIVATION_ACTIVATED;
       }
+      this.$deferredSSR = this['$ready'] = true;
       const spec = specOf(this);
       if (!spec) {
         if (wbag()?._sl) {
@@ -1176,9 +1176,9 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       }
       this['$s'] = spec;
       if (!this['$sb']()) {
-        installStyles(this, spec, false, this.shadowRoot ?? this, true);
-        primeBoot(this, state);
-        return ACTIVATION_STATIC_HOST_OPT_OUT;
+        primeBoot(this, state, 1);
+        if (this.isConnected) this.connectedCallback();
+        return this['$h'] ? ACTIVATION_ACTIVATED : ACTIVATION_STATIC_HOST_OPT_OUT;
       }
       if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
         const barrier = nearestBarrier(this, bypassAncestor);

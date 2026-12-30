@@ -20,10 +20,14 @@ import {
 import { aotStaticHostBridge } from './static-hosts-contract.js';
 import {
   ACTIVATION_STATIC_HOST_OPT_OUT,
+  isStreamingHydrationMode,
+  STREAMED_HOST_ATTR,
   STREAMING_BOUNDARY_ABANDON,
   STREAMING_BOUNDARY_ACTIVATE,
 } from './streaming-mode.js';
 import type { AotComponentSpec, AotHost } from './element/aot-types.js';
+
+declare const __WEBUI_FEATURES__: number | undefined;
 
 const spOf = (h: StaticHostInstance): AotComponentSpec | undefined => h.$s ?? aotRegistry.get(h.localName);
 
@@ -115,7 +119,16 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
       const sp = spOf(this);
       if (sp && !this.$h) {
         absorbStaticOwnProps(this, sp);
-        if (!this.$mp && (this.shadowRoot || (!sp.sd && this.firstChild))) {
+        if (
+          !this.$mp
+          && (this.shadowRoot || (!sp.sd && this.firstChild))
+          && (
+            (typeof __WEBUI_FEATURES__ !== 'undefined' && !(__WEBUI_FEATURES__ & 8))
+            || this.$deferredSSR
+            || !this.hasAttribute(STREAMED_HOST_ATTR)
+            || !isStreamingHydrationMode()
+          )
+        ) {
           const pending = peekPendingParentState(this);
           const pendingAttrs = pending?.a;
           if (pendingAttrs) {
