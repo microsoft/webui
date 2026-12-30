@@ -659,15 +659,21 @@ impl ContinuationVm {
                 }
                 Frame::ComponentEnd(frame) => self.end_component(*frame, protocol, context)?,
                 Frame::IfEnd { slot } => {
-                    if let Some(plugin) = context.plugin.as_mut() {
-                        let mut id_buf = [0u8; 16];
-                        let fragment_id = crate::plugin_fragment_id(
+                    let needs_name =
+                        (context.plugin_hooks & crate::plugin::PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0;
+                    let mut id_buf = [0u8; 16];
+                    let fragment_id = if needs_name {
+                        crate::plugin_fragment_id(
                             protocol.protocol(),
                             #[cfg(feature = "shards")]
                             context.resident_shards,
                             FragId(slot),
                             &mut id_buf,
-                        );
+                        )
+                    } else {
+                        ""
+                    };
+                    if let Some(plugin) = context.plugin.as_mut() {
                         plugin.pop_scope();
                         plugin.on_if_end(fragment_id, context.writer)?;
                     }
@@ -1124,13 +1130,18 @@ impl ContinuationVm {
             record_checkpoint_tag(context, lazy_name);
         }
         let mut id_buf = [0u8; 16];
-        let frag_name = crate::plugin_fragment_id(
-            protocol.protocol(),
-            #[cfg(feature = "shards")]
-            context.resident_shards,
-            target,
-            &mut id_buf,
-        );
+        let frag_name =
+            if (context.plugin_hooks & crate::plugin::PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0 {
+                crate::plugin_fragment_id(
+                    protocol.protocol(),
+                    #[cfg(feature = "shards")]
+                    context.resident_shards,
+                    target,
+                    &mut id_buf,
+                )
+            } else {
+                ""
+            };
         if let Some(plugin) = context.plugin.as_mut() {
             plugin.on_if_start(frag_name, context.writer)?;
         }
@@ -1169,16 +1180,24 @@ impl ContinuationVm {
             Some(_) => return Err(non_array_collection_error(collection)),
             None => Vec::new(),
         };
-        if let Some(plugin) = context.plugin.as_mut() {
+        if context.plugin.is_some() {
+            let needs_name =
+                (context.plugin_hooks & crate::plugin::PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0;
             let mut id_buf = [0u8; 16];
-            let frag_name = crate::plugin_fragment_id(
-                compact,
-                #[cfg(feature = "shards")]
-                context.resident_shards,
-                for_loop.target,
-                &mut id_buf,
-            );
-            plugin.on_for_start(frag_name, context.writer)?;
+            let frag_name = if needs_name {
+                crate::plugin_fragment_id(
+                    compact,
+                    #[cfg(feature = "shards")]
+                    context.resident_shards,
+                    for_loop.target,
+                    &mut id_buf,
+                )
+            } else {
+                ""
+            };
+            if let Some(plugin) = context.plugin.as_mut() {
+                plugin.on_for_start(frag_name, context.writer)?;
+            }
         }
         let saved_value = context.local_vars.remove(item_name);
         if !items.is_empty() {
@@ -1239,16 +1258,24 @@ impl ContinuationVm {
             }
         }
         self.open_repeats = self.open_repeats.saturating_sub(1);
-        if let Some(plugin) = context.plugin.as_mut() {
+        if context.plugin.is_some() {
+            let needs_name =
+                (context.plugin_hooks & crate::plugin::PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0;
             let mut id_buf = [0u8; 16];
-            let fragment_id = crate::plugin_fragment_id(
-                protocol.protocol(),
-                #[cfg(feature = "shards")]
-                context.resident_shards,
-                FragId(frame.slot),
-                &mut id_buf,
-            );
-            plugin.on_for_end(fragment_id, context.writer)?;
+            let fragment_id = if needs_name {
+                crate::plugin_fragment_id(
+                    protocol.protocol(),
+                    #[cfg(feature = "shards")]
+                    context.resident_shards,
+                    FragId(frame.slot),
+                    &mut id_buf,
+                )
+            } else {
+                ""
+            };
+            if let Some(plugin) = context.plugin.as_mut() {
+                plugin.on_for_end(fragment_id, context.writer)?;
+            }
         }
         Ok(())
     }

@@ -151,7 +151,7 @@ pub struct StreamingSession {
 }
 
 impl StreamingSession {
-    const MAX_CAPACITY_HINT: usize = 16 * 1024;
+    const MAX_CAPACITY_HINT: usize = 512 * 1024;
 
     /// Create an unstarted owned session.
     pub fn new(
@@ -174,6 +174,24 @@ impl StreamingSession {
             #[cfg(feature = "shards")]
             resident,
         )
+    }
+
+    /// Seed advisory initial buffer capacities for the first `resume` and
+    /// `advance` steps (e.g. from host-level per-route [`crate::RenderCapacityHints`]),
+    /// avoiding repeated geometric `Vec<u8>` reallocations on large streaming chunks.
+    #[doc(hidden)]
+    #[inline]
+    pub fn seed_step_capacity_hints(&mut self, resume_hint: usize, advance_hint: usize) {
+        self.resume_capacity_hint = resume_hint.min(Self::MAX_CAPACITY_HINT);
+        self.advance_capacity_hint = advance_hint.min(Self::MAX_CAPACITY_HINT);
+    }
+
+    /// Borrow `(entry_id, request_path)` configured for this session.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn route_keys(&self) -> (&str, &str) {
+        (&self.options.entry_id, &self.options.request_path)
     }
 
     #[cfg(feature = "shards")]
@@ -380,6 +398,15 @@ impl StreamingSession {
     #[must_use]
     pub fn retained_base_tape(&self) -> Option<&Arc<OwnedJsonTape>> {
         self.core.retained_base_tape()
+    }
+
+    /// True when the session has started with an object (or empty projected)
+    /// snapshot, so an empty `{}` overlay is a guaranteed no-op.
+    #[cfg(feature = "streaming-tape")]
+    #[must_use]
+    #[inline]
+    pub fn has_object_state(&self) -> bool {
+        self.core.has_object_state()
     }
 
     /// Commit the pending or deferred occurrence against the session's retained state.

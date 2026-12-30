@@ -52,6 +52,9 @@ use webui_handler::{
 use webui_protocol::WebUIProtocol;
 
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
+/// Upper bound on per-route advisory capacity hints seeded into streaming
+/// `resume` and `advance` step buffers (matches `StreamingSession::MAX_CAPACITY_HINT`).
+const MAX_STREAM_STEP_CAPACITY_HINT: usize = 512 * 1024;
 /// Initial capacity for the thread-local N-API UTF-8 string scratch buffer.
 /// Sized for single-pass copying of small/medium JSON payloads without a length pre-scan.
 const INITIAL_JSON_SCRATCH_CAP: usize = 4096;
@@ -599,6 +602,8 @@ pub struct Protocol {
     inner: Arc<HandlerProtocol>,
     handler: Arc<WebUIHandler>,
     output_capacity_hints: RenderCapacityHints,
+    stream_resume_hints: Arc<RenderCapacityHints>,
+    stream_advance_hints: Arc<RenderCapacityHints>,
 }
 
 #[napi]
@@ -612,6 +617,8 @@ impl Protocol {
             inner,
             handler,
             output_capacity_hints: RenderCapacityHints::new(),
+            stream_resume_hints: Arc::new(RenderCapacityHints::new()),
+            stream_advance_hints: Arc::new(RenderCapacityHints::new()),
         })
     }
 
@@ -627,6 +634,8 @@ impl Protocol {
             inner,
             handler,
             output_capacity_hints: RenderCapacityHints::new(),
+            stream_resume_hints: Arc::new(RenderCapacityHints::new()),
+            stream_advance_hints: Arc::new(RenderCapacityHints::new()),
         })
     }
 
@@ -894,6 +903,8 @@ impl Protocol {
         request_path: String,
         options: Option<JsStreamOptions>,
     ) -> napi::Result<StreamingSession> {
+        let resume_hint = self.stream_resume_hints.load_or(&entry, &request_path, 0);
+        let advance_hint = self.stream_advance_hints.load_or(&entry, &request_path, 0);
         let options = options.unwrap_or_default();
         let mut session_options = SessionOptions::new(entry, request_path);
         session_options.nonce = options.nonce;
@@ -901,13 +912,20 @@ impl Protocol {
         session_options.body_inject = options.body_inject;
         session_options.inventory = options.inventory;
         session_options.style_inventory = options.style_inventory;
-        let inner = HandlerStreamingSession::new(
+        let mut inner = HandlerStreamingSession::new(
             Arc::clone(&self.handler),
             Arc::clone(&self.inner),
             session_options,
         )
         .map_err(streaming_error)?;
-        Ok(StreamingSession { inner })
+        inner.seed_step_capacity_hints(resume_hint, advance_hint);
+        Ok(StreamingSession {
+            inner,
+            resume_hints: Arc::clone(&self.stream_resume_hints),
+            advance_hints: Arc::clone(&self.stream_advance_hints),
+            recorded_resume_hint: false,
+            recorded_advance_hint: false,
+        })
     }
 }
 
@@ -976,13 +994,11 @@ impl PreparedShardRoute {
         let state_str = state_json.as_utf8_str()?;
         let render_opts = build_render_options(&self.entry, &self.request_path, options.as_ref());
         with_parsed_tape(state_str, |tape| {
-            let mut writer = BufferedWriter {
-                output: String::with_capacity(4096),
-            };
+            let mut writer = BufferedWriter::with_capacity(4096);
             inner
                 .render_with(&self.handler, tape, &render_opts, &mut writer)
                 .map_err(|e| NapiError::from_reason(format!("Render error: {e}")))?;
-            Ok(Buffer::from(writer.output.into_bytes()))
+            Ok(Buffer::from(writer.output))
         })
     }
 
@@ -1066,7 +1082,7 @@ impl Protocol {
         let capacity = self
             .output_capacity_hints
             .load(options.entry_id, options.request_path);
-        let mut html = render_to_string(&self.handler, &self.inner, state, options, capacity)?;
+        let mut html = render_to_bytes(&self.handler, &self.inner, state, options, capacity)?;
         self.output_capacity_hints
             .store(options.entry_id, options.request_path, html.len());
         // Bound a stale same-route hint without reallocating normally sized output.
@@ -1074,7 +1090,7 @@ impl Protocol {
             html.shrink_to_fit();
         }
         // napi-rs can expose the existing Vec as an external Buffer on Node.
-        Ok(Buffer::from(html.into_bytes()))
+        Ok(Buffer::from(html))
     }
 }
 
@@ -1117,6 +1133,40 @@ pub struct JsStreamOptions {
 #[napi]
 pub struct StreamingSession {
     inner: HandlerStreamingSession,
+    resume_hints: Arc<RenderCapacityHints>,
+    advance_hints: Arc<RenderCapacityHints>,
+    recorded_resume_hint: bool,
+    recorded_advance_hint: bool,
+}
+
+impl StreamingSession {
+    #[inline]
+    fn record_resume_hint(&mut self, len: usize) {
+        if !self.recorded_resume_hint && len > 0 {
+            self.recorded_resume_hint = true;
+            let (entry, request_path) = self.inner.route_keys();
+            self.resume_hints.store_clamped(
+                entry,
+                request_path,
+                len,
+                0..=MAX_STREAM_STEP_CAPACITY_HINT,
+            );
+        }
+    }
+
+    #[inline]
+    fn record_advance_hint(&mut self, len: usize) {
+        if !self.recorded_advance_hint && len > 0 {
+            self.recorded_advance_hint = true;
+            let (entry, request_path) = self.inner.route_keys();
+            self.advance_hints.store_clamped(
+                entry,
+                request_path,
+                len,
+                0..=MAX_STREAM_STEP_CAPACITY_HINT,
+            );
+        }
+    }
 }
 
 /// Runtime boundary occurrence returned by a streaming step.
@@ -1175,36 +1225,47 @@ impl StreamingSession {
         &mut self,
         instance_id: u32,
         state: Either<&PreparedState, StateJsonInput<'_>>,
-        mode: Option<String>,
+        mode: Option<SmallUtf8Input>,
     ) -> napi::Result<JsStreamStep> {
-        let mode = parse_boundary_mode(mode.as_deref())?;
+        let mode = parse_boundary_mode(mode.as_ref().map(SmallUtf8Input::as_str))?;
         let id = BoundaryInstanceId::from_raw(instance_id);
-        match state {
+        let step = match state {
             Either::A(prepared) => self
                 .inner
                 .resume_tape(id, Arc::clone(&prepared.tape), mode)
-                .and_then(stream_step)
-                .map_err(streaming_error),
+                .map_err(streaming_error)?,
             Either::B(json_input) => {
-                if let Some(base) = self.inner.retained_base_tape() {
-                    if base.raw_json().as_bytes() == json_input.as_bytes() {
+                let raw_bytes = json_input.as_bytes();
+                if raw_bytes == b"{}" && self.inner.has_object_state() {
+                    self.inner
+                        .resume_current(id, mode)
+                        .map_err(streaming_error)?
+                } else if let Some(base) = self.inner.retained_base_tape() {
+                    if base.raw_json().as_bytes() == raw_bytes {
                         let base = Arc::clone(base);
-                        return self
-                            .inner
+                        self.inner
                             .resume_tape(id, base, mode)
-                            .and_then(stream_step)
-                            .map_err(streaming_error);
+                            .map_err(streaming_error)?
+                    } else {
+                        let text = json_input.as_utf8_str()?;
+                        with_thread_local_tape(text, |tape| {
+                            self.inner.resume_borrowed_tape(id, *tape, mode)
+                        })
+                        .map_err(state_tape_error)?
+                        .map_err(streaming_error)?
                     }
+                } else {
+                    let text = json_input.as_utf8_str()?;
+                    with_thread_local_tape(text, |tape| {
+                        self.inner.resume_borrowed_tape(id, *tape, mode)
+                    })
+                    .map_err(state_tape_error)?
+                    .map_err(streaming_error)?
                 }
-                let text = json_input.as_utf8_str()?;
-                with_thread_local_tape(text, |tape| {
-                    self.inner.resume_borrowed_tape(id, *tape, mode)
-                })
-                .map_err(state_tape_error)?
-                .and_then(stream_step)
-                .map_err(streaming_error)
             }
-        }
+        };
+        self.record_resume_hint(step.bytes.len());
+        stream_step(step).map_err(streaming_error)
     }
 
     /// Commit the pending or deferred occurrence against the session's retained state.
@@ -1215,23 +1276,24 @@ impl StreamingSession {
     pub fn resume_current(
         &mut self,
         instance_id: u32,
-        mode: Option<String>,
+        mode: Option<SmallUtf8Input>,
     ) -> napi::Result<JsStreamStep> {
-        let mode = parse_boundary_mode(mode.as_deref())?;
-        self.inner
+        let mode = parse_boundary_mode(mode.as_ref().map(SmallUtf8Input::as_str))?;
+        let step = self
+            .inner
             .resume_current(BoundaryInstanceId::from_raw(instance_id), mode)
-            .and_then(stream_step)
-            .map_err(streaming_error)
+            .map_err(streaming_error)?;
+        self.record_resume_hint(step.bytes.len());
+        stream_step(step).map_err(streaming_error)
     }
 
     /// Advance past a committed boundary, defer a pending boundary out of order,
     /// or emit the terminal record once all deferred boundaries have resumed.
     #[napi]
     pub fn advance(&mut self) -> napi::Result<JsStreamStep> {
-        self.inner
-            .advance()
-            .and_then(stream_step)
-            .map_err(streaming_error)
+        let step = self.inner.advance().map_err(streaming_error)?;
+        self.record_advance_hint(step.bytes.len());
+        stream_step(step).map_err(streaming_error)
     }
 
     /// Number of deferred boundary occurrences still awaiting `resume()` / `resumeCurrent()`.
@@ -1365,15 +1427,15 @@ fn unknown_plugin(plugin: &str) -> NapiError {
     ))
 }
 
-webui_handler::define_string_response_writer!(BufferedWriter, output);
+webui_handler::define_bytes_response_writer!(BufferedWriter, output);
 
-fn render_to_string(
+fn render_to_bytes(
     handler: &WebUIHandler,
     protocol: &HandlerProtocol,
     state: &dyn StateSource,
     options: &RenderOptions<'_>,
     capacity: usize,
-) -> napi::Result<String> {
+) -> napi::Result<Vec<u8>> {
     let mut writer = BufferedWriter::with_capacity(capacity);
     handler
         .render(protocol, state, options, &mut writer)
@@ -1953,7 +2015,7 @@ mod tests {
             .resume(
                 first_boundary.instance_id,
                 Either::B(StateJsonInput::Owned(state.to_string())),
-                Some("final".to_string()),
+                Some(SmallUtf8Input::from_test_str("final")),
             )
             .expect("resume should commit first boundary");
         assert!(!resumed.done);
@@ -2024,7 +2086,7 @@ mod tests {
             .resume(
                 first.instance_id,
                 Either::B(StateJsonInput::Owned(r#"{"count":1}"#.to_string())),
-                Some("updatable".to_string()),
+                Some(SmallUtf8Input::from_test_str("updatable")),
             )
             .expect("resume should commit updatable boundary");
         assert!(!resumed.done);
@@ -2356,7 +2418,7 @@ mod tests {
                 &s.resume(
                     b0.instance_id,
                     Either::B(StateJsonInput::Borrowed(state.as_bytes())),
-                    Some("final".to_string()),
+                    Some(SmallUtf8Input::from_test_str("final")),
                 )
                 .expect("resume 0")
                 .bytes,
@@ -2368,7 +2430,7 @@ mod tests {
                 &s.resume(
                     b1.instance_id,
                     Either::B(StateJsonInput::Borrowed(state.as_bytes())),
-                    Some("final".to_string()),
+                    Some(SmallUtf8Input::from_test_str("final")),
                 )
                 .expect("resume 1")
                 .bytes,
@@ -2387,7 +2449,7 @@ mod tests {
             prepared_out.extend_from_slice(&step0.bytes);
             let b0 = step0.boundary.expect("first boundary");
             prepared_out.extend_from_slice(
-                &s.resume_current(b0.instance_id, Some("final".to_string()))
+                &s.resume_current(b0.instance_id, Some(SmallUtf8Input::from_test_str("final")))
                     .expect("resume_current 0")
                     .bytes,
             );
@@ -2398,7 +2460,7 @@ mod tests {
                 &s.resume(
                     b1.instance_id,
                     Either::A(&prepared),
-                    Some("final".to_string()),
+                    Some(SmallUtf8Input::from_test_str("final")),
                 )
                 .expect("resume prepared 1")
                 .bytes,
@@ -2407,6 +2469,69 @@ mod tests {
         }
 
         assert_eq!(prepared_out, baseline_out);
+
+        // Passing `"{}"` to `resume()` must match `resume_current()` byte-for-byte.
+        let mut empty_patch_out = Vec::new();
+        {
+            let mut s = protocol
+                .stream_response("index.html".to_string(), "/".to_string(), None)
+                .expect("empty patch session should open");
+            let step0 = s
+                .start(Either::B(StateJsonInput::Borrowed(state.as_bytes())))
+                .expect("start");
+            empty_patch_out.extend_from_slice(&step0.bytes);
+            let b0 = step0.boundary.expect("first boundary");
+            empty_patch_out.extend_from_slice(
+                &s.resume(
+                    b0.instance_id,
+                    Either::B(StateJsonInput::Borrowed(b"{}")),
+                    Some(SmallUtf8Input::from_test_str("final")),
+                )
+                .expect("resume empty patch 0")
+                .bytes,
+            );
+            let adv = s.advance().expect("advance 1");
+            empty_patch_out.extend_from_slice(&adv.bytes);
+            let b1 = adv.boundary.expect("second boundary");
+            empty_patch_out.extend_from_slice(
+                &s.resume(
+                    b1.instance_id,
+                    Either::B(StateJsonInput::Borrowed(b"{}")),
+                    Some(SmallUtf8Input::from_test_str("final")),
+                )
+                .expect("resume empty patch 1")
+                .bytes,
+            );
+            empty_patch_out.extend_from_slice(&s.advance().expect("done").bytes);
+        }
+        assert_eq!(empty_patch_out, baseline_out);
+
+        // Non-object (`null`) base must still normalize `{}` rather than taking the no-op fast path.
+        let mut null_sess = protocol
+            .stream_response("index.html".to_string(), "/".to_string(), None)
+            .expect("null base session should open");
+        let b0 = null_sess
+            .start(Either::B(StateJsonInput::Borrowed(b"null")))
+            .expect("start null")
+            .boundary
+            .expect("boundary");
+        let step = null_sess
+            .resume(
+                b0.instance_id,
+                Either::B(StateJsonInput::Borrowed(b"{}")),
+                Some(SmallUtf8Input::from_test_str("final")),
+            )
+            .expect("resume empty object over null base");
+        assert!(!step.done);
+        let b1 = null_sess
+            .advance()
+            .expect("advance")
+            .boundary
+            .expect("second boundary");
+        let _ = null_sess
+            .resume_current(b1.instance_id, Some(SmallUtf8Input::from_test_str("final")))
+            .expect("resume second");
+        assert!(null_sess.advance().expect("finish").done);
     }
 
     #[test]
@@ -2466,7 +2591,7 @@ mod tests {
             .expect("start should succeed");
         let b0 = step0.boundary.expect("matched route boundary");
         let step1 = session
-            .resume_current(b0.instance_id, Some("final".to_string()))
+            .resume_current(b0.instance_id, Some(SmallUtf8Input::from_test_str("final")))
             .expect("resume should succeed");
         let end = session.advance().expect("advance should finish");
         assert!(end.done);

@@ -100,8 +100,9 @@ pub use webui_state::{
 pub use html_encode::encode_safe;
 
 use plugin::{
-    BootstrapExtensionContext, HandlerPlugin, WebUiTemplatePayload, PLUGIN_HOOK_ELEMENT_DATA,
-    PLUGIN_HOOK_NON_RAW_BINDING, PLUGIN_HOOK_REPEAT_ITEM_END, PLUGIN_HOOK_SCOPE,
+    BootstrapExtensionContext, HandlerPlugin, WebUiTemplatePayload, PLUGIN_HOOK_CONTROL_FLOW_NAME,
+    PLUGIN_HOOK_ELEMENT_DATA, PLUGIN_HOOK_NON_RAW_BINDING, PLUGIN_HOOK_REPEAT_ITEM_END,
+    PLUGIN_HOOK_SCOPE,
 };
 use route_handler::{ComponentReachabilityIndex, PreparedShadowStyle};
 use route_matcher::CompiledRouteIndex;
@@ -121,9 +122,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 pub use streaming::StreamingState;
 use streaming::{
     consume_streaming_component_root, ensure_no_pending_streaming_root,
-    prepare_generated_streaming_root, record_checkpoint_tag, streaming_template_already_sent,
-    validate_pending_streaming_root, validate_streaming_root_opening, ComponentHostOrigin,
-    StreamingRenderState,
+    prepare_generated_streaming_root, record_checkpoint_tag, record_checkpoint_tag_index,
+    streaming_template_already_sent, validate_pending_streaming_root,
+    validate_streaming_root_opening, ComponentHostOrigin, StreamingRenderState,
 };
 pub use streaming::{
     BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, BufferSink, SessionOptions,
@@ -295,6 +296,21 @@ pub struct StreamingBoundaryError {
 }
 
 pub type Result<T> = std::result::Result<T, HandlerError>;
+
+#[cold]
+#[inline(never)]
+fn missing_if_condition_error() -> HandlerError {
+    HandlerError::Rendering("If fragment missing condition".to_string())
+}
+
+#[cold]
+#[inline(never)]
+fn handle_condition_eval_error(error: ExpressionError) -> Result<bool> {
+    match error {
+        ExpressionError::MissingValue(_) => Ok(false),
+        other => Err(HandlerError::Evaluation(other.to_string())),
+    }
+}
 
 #[cold]
 #[inline(never)]
@@ -1064,6 +1080,17 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
 /// Number of inline component bits tracked per render without hashing.
 const INLINE_RENDERED_COMPONENT_BITS: usize = 128;
 
+#[cfg(feature = "shards")]
+#[cold]
+#[inline(never)]
+fn resolve_sharded_slot_body<'a>(
+    protocol: &'a CompactProtocol,
+    snap: &'a crate::shards::store::ResidentSnapshot,
+    slot: FragId,
+) -> Result<Option<(&'a webui_protocol::CompactBodyBlock, usize)>> {
+    snap.resolve_slot(protocol, slot)
+}
+
 /// Resolve a global [`FragId`] to its owning [`webui_protocol::CompactBodyBlock`]
 /// and dense local slot index, returning `Err(HandlerError::MissingShard)` when a
 /// sharded protocol accesses an unloaded shard.
@@ -1075,7 +1102,7 @@ pub(crate) fn resolve_slot_body<'a>(
 ) -> Result<Option<(&'a webui_protocol::CompactBodyBlock, usize)>> {
     #[cfg(feature = "shards")]
     if let Some(snap) = resident {
-        return snap.resolve_slot(protocol, slot);
+        return resolve_sharded_slot_body(protocol, snap, slot);
     }
     let idx = slot.0 as usize;
     if slot.is_none()
@@ -4160,20 +4187,31 @@ impl WebUIHandler {
         origin: ComponentHostOrigin,
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        let fragment_id = if !comp.is_none() {
-            context
+        let (fragment_id, component_index) = if !comp.is_none() {
+            let id = context
                 .protocol
-                .str(context.protocol.components[comp.0 as usize].tag)
+                .str(context.protocol.components[comp.0 as usize].tag);
+            let idx = context
+                .prepared_protocol
+                .comp_to_component_index()
+                .get(comp.0 as usize)
+                .copied()
+                .filter(|&i| i != u32::MAX);
+            (id, idx)
         } else {
             #[cfg(feature = "shards")]
             let name = resolve_slot_name(context.protocol, context.resident_shards, target);
             #[cfg(not(feature = "shards"))]
             let name = resolve_slot_name(context.protocol, target);
-            name.unwrap_or("")
+            let id = name.unwrap_or("");
+            let idx = context.component_index.get(id).copied();
+            (id, idx)
         };
         if context.streaming.is_some() {
             consume_streaming_component_root(fragment_id, origin, context)?;
-            record_checkpoint_tag(context, fragment_id);
+            if let Some(idx) = component_index {
+                record_checkpoint_tag_index(context, idx);
+            }
 
             if !origin.allows_inline_style_sources()
                 && route_handler::css_strategy_mask_has(
@@ -4185,7 +4223,11 @@ impl WebUIHandler {
                     .as_deref_mut()
                     .is_some_and(|streaming| streaming.suppress_active_inline_style_sources())
             {
-                let result = self.render_component_body(fragment_id, target, comp, context);
+                let result = self.render_component_body(
+                    fragment_id,
+                    (target, comp, component_index),
+                    context,
+                );
                 if let Some(streaming) = context.streaming.as_deref_mut() {
                     streaming.restore_style_source_scope(true);
                 }
@@ -4199,34 +4241,21 @@ impl WebUIHandler {
             && context.buffered_style_source_scope
         {
             context.buffered_style_source_scope = false;
-            let result = self.render_component_body(fragment_id, target, comp, context);
+            let result =
+                self.render_component_body(fragment_id, (target, comp, component_index), context);
             context.buffered_style_source_scope = true;
             return result;
         }
-        self.render_component_body(fragment_id, target, comp, context)
+        self.render_component_body(fragment_id, (target, comp, component_index), context)
     }
 
     fn render_component_body(
         &self,
         fragment_id: &str,
-        target: FragId,
-        comp: CompId,
+        resolved: (FragId, CompId, Option<u32>),
         context: &mut WebUIProcessContext,
     ) -> Result<()> {
-        // Resolve the component's inventory `component_index` (not raw `CompId`),
-        // because `prepared_shadow_styles` and `sync_aot_streaming_bits` are indexed
-        // in `component_index` space which also includes `client_fragments` and
-        // hyphenated named roots.
-        let component_index = if !comp.is_none() {
-            context
-                .prepared_protocol
-                .comp_to_component_index()
-                .get(comp.0 as usize)
-                .copied()
-                .filter(|&idx| idx != u32::MAX)
-        } else {
-            context.component_index.get(fragment_id).copied()
-        };
+        let (target, comp, component_index) = resolved;
         let comp_bit_idx = component_index
             .map(|idx| idx as usize)
             .filter(|&idx| idx < INLINE_RENDERED_COMPONENT_BITS);
@@ -4243,9 +4272,18 @@ impl WebUIHandler {
         }
 
         let shadow_style_slot = if !context.prepared_shadow_styles.is_empty() {
-            component_index
-                .and_then(|idx| prepared_shadow_style_slot(context.prepared_shadow_styles, idx))
-                .unwrap_or(NO_PREPARED_SHADOW_STYLE)
+            if !comp.is_none() {
+                context
+                    .prepared_protocol
+                    .comp_to_shadow_style_slot()
+                    .get(comp.0 as usize)
+                    .copied()
+                    .unwrap_or(NO_PREPARED_SHADOW_STYLE)
+            } else {
+                component_index
+                    .and_then(|idx| prepared_shadow_style_slot(context.prepared_shadow_styles, idx))
+                    .unwrap_or(NO_PREPARED_SHADOW_STYLE)
+            }
         } else {
             NO_PREPARED_SHADOW_STYLE
         };
@@ -4553,15 +4591,8 @@ impl WebUIHandler {
         cond: CondId,
         context: &WebUIProcessContext,
     ) -> Result<bool> {
-        if cond.is_none() {
-            return Err(HandlerError::Rendering(
-                "If fragment missing condition".to_string(),
-            ));
-        }
         let Some(bytecode) = context.body.cond_slice(cond) else {
-            return Err(HandlerError::Rendering(
-                "If fragment missing condition".to_string(),
-            ));
+            return Err(missing_if_condition_error());
         };
         let strings = &context.body.strings;
         let loop_vars = &context.loop_vars;
@@ -4575,8 +4606,7 @@ impl WebUIHandler {
             resolve_value_from_sources(path, loop_vars, visible_loop_scope, local_values, state)
         }) {
             Ok(result) => Ok(result),
-            Err(ExpressionError::MissingValue(_)) => Ok(false),
-            Err(e) => Err(HandlerError::Evaluation(e.to_string())),
+            Err(e) => handle_condition_eval_error(e),
         }
     }
 
@@ -4619,7 +4649,7 @@ impl WebUIHandler {
         context: &mut WebUIProcessContext<'protocol, 'state, '_>,
     ) -> Result<()> {
         let mut id_buf = [0u8; 16];
-        let frag_id = if context.plugin.is_some() {
+        let frag_id = if (context.plugin_hooks & PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0 {
             plugin_fragment_id(
                 context.protocol,
                 #[cfg(feature = "shards")]
@@ -4737,7 +4767,7 @@ impl WebUIHandler {
         };
 
         let mut id_buf = [0u8; 16];
-        let frag_id = if context.plugin.is_some() {
+        let frag_id = if (context.plugin_hooks & PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0 {
             plugin_fragment_id(
                 context.protocol,
                 #[cfg(feature = "shards")]
@@ -5325,7 +5355,7 @@ impl WebUIHandler {
     ) -> Result<()> {
         let condition_met = self.evaluate_condition(cond, context)?;
         let mut id_buf = [0u8; 16];
-        let frag_id = if lazy || context.plugin.is_some() {
+        let frag_id = if lazy || (context.plugin_hooks & PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0 {
             plugin_fragment_id(
                 context.protocol,
                 #[cfg(feature = "shards")]

@@ -49,10 +49,15 @@ pub const PLUGIN_HOOK_NON_RAW_BINDING: u8 = 1 << 0;
 pub const PLUGIN_HOOK_SCOPE: u8 = 1 << 1;
 pub const PLUGIN_HOOK_REPEAT_ITEM_END: u8 = 1 << 2;
 pub const PLUGIN_HOOK_ELEMENT_DATA: u8 = 1 << 3;
+/// Whether `on_if_start`/`on_if_end`/`on_for_start`/`on_for_end` inspect their
+/// `name` fragment-ID argument. Plugins that ignore `name` (e.g. WebUI and
+/// FAST 3) clear this bit so the handler skips formatting unnamed slot IDs.
+pub const PLUGIN_HOOK_CONTROL_FLOW_NAME: u8 = 1 << 4;
 pub const PLUGIN_HOOK_ALL: u8 = PLUGIN_HOOK_NON_RAW_BINDING
     | PLUGIN_HOOK_SCOPE
     | PLUGIN_HOOK_REPEAT_ITEM_END
-    | PLUGIN_HOOK_ELEMENT_DATA;
+    | PLUGIN_HOOK_ELEMENT_DATA
+    | PLUGIN_HOOK_CONTROL_FLOW_NAME;
 
 /// A handler plugin that can inject additional content during rendering.
 ///

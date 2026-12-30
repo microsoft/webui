@@ -71,6 +71,9 @@ pub struct Protocol {
     /// ensuring `render_component_body` stays strictly in `component_index` namespace
     /// for `prepared_shadow_styles` and `rendered_component_bits`.
     comp_to_component_index: Box<[u32]>,
+    /// Dense `CompId -> prepared_shadow_styles` slot (`u16::MAX` when absent),
+    /// eliminating per-component binary search on Shadow DOM renders.
+    comp_to_shadow_style_slot: Box<[u16]>,
     style_resource_index: HashMap<String, u32>,
     style_chunk_index: HashMap<String, u32>,
     has_style_only_inlined: bool,
@@ -253,6 +256,8 @@ impl Protocol {
                     .unwrap_or(u32::MAX)
             })
             .collect();
+        let comp_to_shadow_style_slot =
+            build_comp_to_shadow_style_slot(&comp_to_component_index, &prepared_shadow_styles);
         let style_chunk_index = protocol.style_chunk_index_owned();
         let has_virtual_repeats = !protocol.body.virtual_configs.is_empty();
         Self {
@@ -266,6 +271,7 @@ impl Protocol {
             component_asset_style_hrefs,
             component_index,
             comp_to_component_index,
+            comp_to_shadow_style_slot,
             style_resource_index,
             style_chunk_index,
             has_style_only_inlined,
@@ -370,6 +376,8 @@ impl Protocol {
         } else {
             Box::default()
         };
+        let comp_to_shadow_style_slot =
+            build_comp_to_shadow_style_slot(&comp_to_component_index, &prepared_shadow_styles);
         protocol.asset_style_preloads = Box::default();
         protocol.asset_style_hrefs = Box::default();
         Self {
@@ -383,6 +391,7 @@ impl Protocol {
             component_asset_style_hrefs,
             component_index,
             comp_to_component_index,
+            comp_to_shadow_style_slot,
             style_resource_index,
             style_chunk_index,
             has_style_only_inlined,
@@ -587,6 +596,11 @@ impl Protocol {
     #[inline]
     pub(crate) fn comp_to_component_index(&self) -> &[u32] {
         &self.comp_to_component_index
+    }
+
+    #[inline]
+    pub(crate) fn comp_to_shadow_style_slot(&self) -> &[u16] {
+        &self.comp_to_shadow_style_slot
     }
 
     #[inline]
@@ -2562,6 +2576,28 @@ struct ShadowStylePrepContext<'a> {
     inline_style_source_ineligible: &'a [u8],
     #[cfg(feature = "shards")]
     shard_directory: Option<&'a crate::shards::ShardDirectory>,
+}
+
+fn build_comp_to_shadow_style_slot(
+    comp_to_component_index: &[u32],
+    prepared_shadow_styles: &[PreparedShadowStyle],
+) -> Box<[u16]> {
+    if prepared_shadow_styles.is_empty() {
+        return Box::default();
+    }
+    comp_to_component_index
+        .iter()
+        .map(|&idx| {
+            if idx == u32::MAX {
+                return u16::MAX;
+            }
+            prepared_shadow_styles
+                .binary_search_by_key(&idx, |style| style.component_index)
+                .ok()
+                .and_then(|slot| u16::try_from(slot).ok())
+                .unwrap_or(u16::MAX)
+        })
+        .collect()
 }
 
 fn static_link_shell<'a>(

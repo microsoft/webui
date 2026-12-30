@@ -161,12 +161,12 @@ fn tape_overlay_extra_keys_match_serde_json_entry_order() {
         OwnedJsonTape::parse_str(r#"{"c":3,"a":4,"b":10}"#).expect("overlay tape should parse"),
     );
     let mut state = TapeSessionState::new(base);
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
     assert!(state
         .overlay(SessionStateInput::Tape(extra), &plan)
         .unwrap());
@@ -207,12 +207,12 @@ fn tape_overlay_preserves_compact_raw_json_spans() {
     let multi_weak = Arc::downgrade(&multi_key);
 
     let mut state = TapeSessionState::new(base);
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
     assert!(state
         .overlay(SessionStateInput::Tape(single_key), &plan)
         .unwrap());
@@ -281,12 +281,12 @@ fn tape_raw_json_fast_path_reverts_overrides_for_distinct_identical_arcs() {
     let patched = Arc::new(OwnedJsonTape::parse_str(r#"{"b":"temp"}"#).unwrap());
     let distinct_same = Arc::new(OwnedJsonTape::parse_str(r#"{"a":[1,2,3],"b":"orig"}"#).unwrap());
     let mut state = TapeSessionState::new(Arc::clone(&base));
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
 
     assert!(state
         .overlay(SessionStateInput::Tape(patched), &plan)
@@ -372,12 +372,12 @@ fn tape_projection_drops_unprojected_keys_and_unread_event_siblings() -> Result<
 
 #[test]
 fn non_object_tape_base_normalizes_on_json_and_tape_object_overlay() {
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
     let null_tape = Arc::new(OwnedJsonTape::parse_str("null").unwrap());
 
     let mut state = SessionState::empty();
@@ -411,12 +411,12 @@ fn non_object_tape_base_normalizes_on_json_and_tape_object_overlay() {
 
 #[test]
 fn tape_value_equals_distinguishes_int_and_float_across_overlays() {
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
     let int_tape = Arc::new(OwnedJsonTape::parse_str(r#"{"n":1}"#).unwrap());
     let float_tape = Arc::new(OwnedJsonTape::parse_str(r#"{"n":1.0}"#).unwrap());
 
@@ -446,12 +446,12 @@ fn tape_value_equals_distinguishes_int_and_float_across_overlays() {
 
 #[test]
 fn tape_overlay_rebases_superseding_full_resumes_without_pinning_prior_tapes() {
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
     let s1 = Arc::new(OwnedJsonTape::parse_str(r#"{"a":1,"b":2}"#).unwrap());
     let s2 = Arc::new(OwnedJsonTape::parse_str(r#"{"a":10,"b":20}"#).unwrap());
     let s3 = Arc::new(OwnedJsonTape::parse_str(r#"{"a":100,"b":200}"#).unwrap());
@@ -524,12 +524,12 @@ fn unreadable_scalar_event_root_stays_unchanged_on_resume() -> Result<()> {
 
 #[test]
 fn filtered_base_hides_small_unprojected_keys_and_supports_overrides_and_reuse() {
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: false,
         has_route_host: false,
         keys: Box::new([Box::from("feed"), Box::from("header"), Box::from("weather")]),
         events: Box::new([]),
-    };
+    });
     let large_feed = "x".repeat(12 * 1024);
     let initial = json!({
         "pageTitle": "Shell only",
@@ -615,8 +615,8 @@ fn filtered_base_hides_small_unprojected_keys_and_supports_overrides_and_reuse()
         assert_eq!(obj.get("weather").unwrap().to_value(), json!("cloudy"));
     }
 
-    // A large unprojected payload (> 4 KiB) still materializes and drops the
-    // unprojected source tape immediately.
+    // A disproportionate (> 20%) unprojected payload still materializes and
+    // drops the unprojected source tape immediately.
     let big_unread = "z".repeat(8 * 1024);
     let oversized = json!({
         "feed": large_feed,
@@ -631,6 +631,54 @@ fn filtered_base_hides_small_unprojected_keys_and_supports_overrides_and_reuse()
     assert!(
         weak.upgrade().is_none(),
         "oversized unprojected payload must be materialized and dropped"
+    );
+
+    // Multi-route sibling state (~16 KiB unprojected alongside ~88 KiB projected,
+    // <= 20% and <= 64 KiB) stays zero-copy while strictly hiding sibling keys.
+    let active_route_feed = "a".repeat(88 * 1024);
+    let sibling_route_blob = "s".repeat(16 * 1024);
+    let multi_route = json!({
+        "feed": active_route_feed,
+        "siblingRoute": sibling_route_blob,
+    });
+    let multi_route_tape = Arc::new(OwnedJsonTape::from_string(multi_route.to_string()).unwrap());
+    let mut multi_state = SessionState::empty();
+    multi_state
+        .init(
+            SessionStateInput::Tape(Arc::clone(&multi_route_tape)),
+            &plan,
+        )
+        .unwrap();
+    if !preserves_order {
+        assert!(
+            Arc::ptr_eq(multi_state.retained_base_tape().unwrap(), &multi_route_tape),
+            "route-scoped <=20% <=64 KiB sibling state should stay zero-copy"
+        );
+    }
+    let multi_view = multi_state.view();
+    let multi_obj = multi_view.as_state_ref().as_object().unwrap();
+    assert_eq!(multi_obj.len(), 1);
+    assert!(multi_obj.get("siblingRoute").is_none());
+    assert!(!multi_obj.contains_key("siblingRoute"));
+    assert!(multi_obj.contains_key("feed"));
+
+    // An unprojected payload exceeding the 64 KiB absolute ceiling materializes
+    // even when projected bytes are >= 4x larger.
+    let huge_feed = "h".repeat(300 * 1024);
+    let huge_unread = "u".repeat(70 * 1024);
+    let above_cap = json!({
+        "feed": huge_feed,
+        "unreadBlob": huge_unread,
+    });
+    let above_cap_tape = Arc::new(OwnedJsonTape::from_string(above_cap.to_string()).unwrap());
+    let weak_cap = Arc::downgrade(&above_cap_tape);
+    let mut capped = SessionState::empty();
+    capped
+        .init(SessionStateInput::Tape(above_cap_tape), &plan)
+        .unwrap();
+    assert!(
+        weak_cap.upgrade().is_none(),
+        "unprojected payload > 64 KiB must materialize and drop immediately"
     );
 }
 
@@ -647,12 +695,12 @@ fn streaming_state_enum_remains_two_variants_with_streaming_tape_enabled() {
 
 #[test]
 fn wide_overlay_hash_index_handles_insert_update_and_revert() {
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
     let mut base_map = serde_json::Map::new();
     for i in 0..64 {
         base_map.insert(format!("k{i:03}"), json!(i));
@@ -723,12 +771,12 @@ fn wide_overlay_hash_index_handles_insert_update_and_revert() {
 
 #[test]
 fn tape_overlay_supports_raw_json_for_unchanged_base_and_tape_overrides() {
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
     let base_tape =
         Arc::new(OwnedJsonTape::parse_str(r#"{"feed":[1,2,3],"title":"Base"}"#).unwrap());
     let override_tape =
@@ -886,12 +934,12 @@ fn numeric_int_to_float_update_renders_updated_html_in_streaming_response() -> R
 #[test]
 fn non_object_number_tape_base_preserves_json_overrides_across_tape_resume_and_empty_object(
 ) -> Result<()> {
-    let plan = ContinuationStatePlan {
+    let plan = Arc::new(ContinuationStatePlan {
         requires_full_state: true,
         has_route_host: false,
         keys: Box::new([]),
         events: Box::new([]),
-    };
+    });
     let num_tape = Arc::new(OwnedJsonTape::parse_str("123").unwrap());
 
     // start(Tape(123)) -> resume(&json!({})) must transition to {} and report changed=true.

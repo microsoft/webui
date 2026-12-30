@@ -97,6 +97,7 @@ where
 /// Evaluate a compiled `WUP2` condition bytecode slice against a zero-copy
 /// [`StateRef`] resolver closure using a single `bool` accumulator register
 /// (zero heap allocations, zero recursion, exact short-circuiting).
+#[inline]
 pub fn evaluate_bytecode_with_state_resolver<'a, F>(
     tape: &[u8],
     strings: &StringPool,
@@ -105,6 +106,22 @@ pub fn evaluate_bytecode_with_state_resolver<'a, F>(
 where
     F: Fn(&str) -> Option<StateRef<'a>>,
 {
+    // Fast paths for the dominant 1-identifier and negated 1-identifier
+    // conditions with 1-byte varint string IDs (covers >90% of template <if>
+    // and boolean-attribute checks without entering the general bytecode loop).
+    match tape {
+        [COND_OP_IDENT, id] if *id < 0x80 => {
+            let path = strings.get(StrId(u32::from(*id)));
+            return Ok(resolver(path).is_some_and(StateRef::is_truthy));
+        }
+        [COND_OP_IDENT, id, COND_OP_NOT] if *id < 0x80 => {
+            let path = strings.get(StrId(u32::from(*id)));
+            return Ok(!resolver(path).is_some_and(StateRef::is_truthy));
+        }
+        [COND_OP_LIT_TRUE] => return Ok(true),
+        [COND_OP_LIT_FALSE] => return Ok(false),
+        _ => {}
+    }
     eval_bytecode_impl(tape, strings, &StateRefResolver(resolver))
 }
 
@@ -137,6 +154,7 @@ fn malformed_bytecode_error() -> ExpressionError {
     ExpressionError::Evaluation("Invalid condition bytecode".to_string())
 }
 
+#[inline(never)]
 fn eval_bytecode_impl<R: ValueResolver>(
     tape: &[u8],
     strings: &StringPool,
@@ -1632,6 +1650,79 @@ mod tests {
                     Err(ExpressionError::Evaluation(_))
                 ),
                 "malformed jump tape {tape:?} must return Evaluation error"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bytecode_single_ident_and_negated_ident_fast_paths_and_multibyte_varint() {
+        use std::collections::HashMap;
+        use webui_protocol::{
+            CompactOp, CompactProtocol, FragmentList, WebUIFragment, WebUIProtocol,
+        };
+
+        // Add >130 distinct strings so at least one identifier uses a 2-byte varint ID (>= 128).
+        let mut frags = HashMap::new();
+        let mut ops = Vec::new();
+        for i in 0..140 {
+            ops.push(WebUIFragment::raw(format!("s{i:03}")));
+        }
+        ops.push(WebUIFragment::if_cond(
+            ConditionExpr::identifier("flag"),
+            "body",
+        ));
+        ops.push(WebUIFragment::if_cond(
+            ConditionExpr::negated(ConditionExpr::identifier("flag")),
+            "body",
+        ));
+        ops.push(WebUIFragment::if_cond(
+            ConditionExpr::identifier("zzz_late_1"),
+            "body",
+        ));
+        ops.push(WebUIFragment::if_cond(
+            ConditionExpr::negated(ConditionExpr::identifier("zzz_late_2")),
+            "body",
+        ));
+        frags.insert(
+            "entry".to_string(),
+            FragmentList {
+                fragments: ops,
+                contains_boundary: false,
+            },
+        );
+        frags.insert(
+            "body".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("ok")],
+                contains_boundary: false,
+            },
+        );
+        let compact = CompactProtocol::from_ir(&WebUIProtocol::new(frags)).expect("lower");
+        let slot = compact.named_root("entry").expect("entry");
+        let conds: Vec<&[u8]> = compact
+            .body
+            .slot_ops(slot.0 as usize)
+            .iter()
+            .filter_map(|op| match *op {
+                CompactOp::IfCond { cond, .. } => compact.body.cond_slice(cond),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(conds.len(), 4);
+        assert!(
+            conds[2].len() >= 3,
+            "expected multi-byte varint for >128 pool string, got {:?}",
+            conds[2]
+        );
+        let state = test_json!({ "flag": true, "zzz_late_1": true, "zzz_late_2": true });
+        let expected = [true, false, true, false];
+        for (tape, want) in conds.iter().zip(expected) {
+            assert_eq!(
+                evaluate_bytecode_with_state_resolver(tape, &compact.body.strings, |p| {
+                    find_state_by_dotted_path(p, &state)
+                })
+                .expect("eval"),
+                want
             );
         }
     }

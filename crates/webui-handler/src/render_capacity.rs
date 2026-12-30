@@ -47,20 +47,43 @@ impl RenderCapacityHints {
     /// Return the initial output capacity for a route's next full render.
     #[must_use]
     pub fn load(&self, entry_id: &str, request_path: &str) -> usize {
+        self.load_or(entry_id, request_path, INITIAL_RENDER_CAPACITY)
+    }
+
+    /// Return the cached capacity for `(entry_id, request_path)` or `default` on a miss.
+    #[must_use]
+    pub fn load_or(&self, entry_id: &str, request_path: &str, default: usize) -> usize {
         let hash = capacity_hint_hash(entry_id, request_path);
         let encoded = self.buckets[hash & (RENDER_CAPACITY_BUCKETS - 1)].load(Ordering::Relaxed);
         if encoded & !RENDER_CAPACITY_MASK == capacity_hint_fingerprint(hash) {
             encoded & RENDER_CAPACITY_MASK
         } else {
-            INITIAL_RENDER_CAPACITY
+            default
         }
     }
 
     /// Record a completed render's output length, clamped to a bounded range.
     pub fn store(&self, entry_id: &str, request_path: &str, capacity: usize) {
+        self.store_clamped(
+            entry_id,
+            request_path,
+            capacity,
+            INITIAL_RENDER_CAPACITY..=MAX_RENDER_CAPACITY_HINT,
+        );
+    }
+
+    /// Record an observed step length clamped to `bounds`.
+    pub fn store_clamped(
+        &self,
+        entry_id: &str,
+        request_path: &str,
+        capacity: usize,
+        bounds: std::ops::RangeInclusive<usize>,
+    ) {
         let hash = capacity_hint_hash(entry_id, request_path);
-        let encoded = capacity_hint_fingerprint(hash)
-            | capacity.clamp(INITIAL_RENDER_CAPACITY, MAX_RENDER_CAPACITY_HINT);
+        let upper = (*bounds.end()).min(MAX_RENDER_CAPACITY_HINT);
+        let lower = (*bounds.start()).min(upper);
+        let encoded = capacity_hint_fingerprint(hash) | capacity.clamp(lower, upper);
         self.buckets[hash & (RENDER_CAPACITY_BUCKETS - 1)].store(encoded, Ordering::Relaxed);
     }
 }
@@ -161,5 +184,17 @@ mod tests {
 
         hints.store("index.html", "/", usize::MAX);
         assert_eq!(hints.load("index.html", "/"), MAX_RENDER_CAPACITY_HINT);
+    }
+
+    #[test]
+    fn render_capacity_hints_load_or_and_store_clamped_handle_small_steps() {
+        let hints = RenderCapacityHints::new();
+        assert_eq!(hints.load_or("index.html", "/stream", 0), 0);
+
+        hints.store_clamped("index.html", "/stream", 128, 0..=512 * 1024);
+        assert_eq!(hints.load_or("index.html", "/stream", 0), 128);
+
+        hints.store_clamped("index.html", "/stream", 900 * 1024, 0..=512 * 1024);
+        assert_eq!(hints.load_or("index.html", "/stream", 0), 512 * 1024);
     }
 }

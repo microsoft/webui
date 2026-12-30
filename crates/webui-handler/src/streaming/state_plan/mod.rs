@@ -94,6 +94,14 @@ impl ContinuationStatePlan {
             .map(|idx| &self.events[idx])
     }
 
+    /// True when `key` is retained whole by this plan (either as a whole
+    /// hydration/template key or a whole event root).
+    #[cfg(feature = "streaming-tape")]
+    #[inline]
+    pub(crate) fn allows_whole_key(&self, key: &str) -> bool {
+        self.contains_key(key) || self.find_event(key).is_some_and(|root| root.is_whole())
+    }
+
     #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
     #[inline]
     pub(crate) fn total_key_count(&self) -> usize {

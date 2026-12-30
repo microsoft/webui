@@ -729,7 +729,7 @@ impl SessionCore {
                 "the streaming response has already started",
             ));
         }
-        let plan = self.state_plan.as_deref().ok_or_else(|| {
+        let plan = self.state_plan.as_ref().ok_or_else(|| {
             HandlerError::Invariant("streaming session is missing its state plan".to_string())
         })?;
         self.frozen_state.init(state, plan)?;
@@ -753,6 +753,12 @@ impl SessionCore {
         self.frozen_state.retained_base_tape()
     }
 
+    #[cfg(feature = "streaming-tape")]
+    #[inline]
+    pub(crate) fn has_object_state(&self) -> bool {
+        self.started && self.frozen_state.is_object_or_empty_projected()
+    }
+
     pub(crate) fn resume_current(
         &mut self,
         call: SessionCall<'_, '_>,
@@ -773,7 +779,7 @@ impl SessionCore {
         let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
         if let Some(state) = state {
-            let plan = self.state_plan.as_deref().ok_or_else(|| {
+            let plan = self.state_plan.as_ref().ok_or_else(|| {
                 HandlerError::Invariant("streaming session is missing its state plan".to_string())
             })?;
             let changed = self.frozen_state.overlay_tracking(

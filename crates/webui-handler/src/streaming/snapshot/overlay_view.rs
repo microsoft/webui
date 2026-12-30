@@ -24,14 +24,17 @@ impl<'a> TapeOverlayView<'a> {
 
     #[inline]
     fn base_allows_key(&self, key: &str) -> bool {
-        match self.state.base_allowed_keys.as_deref() {
+        match self.state.base_filter.as_ref() {
             None => true,
-            Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
+            Some(filter) => filter.plan.allows_whole_key(key),
         }
     }
 
     #[inline]
     fn find_override(&self, key: &str) -> Option<&'a TapeOverride> {
+        if self.state.overrides.is_empty() {
+            return None;
+        }
         if let Some(index) = self.state.override_index.as_ref() {
             let slot = index
                 .binary_search_by(|&pos| self.state.overrides[pos].key.as_ref().cmp(key))
@@ -202,8 +205,8 @@ impl<'a> TapeOverlayView<'a> {
 
 impl StateObject for TapeOverlayView<'_> {
     fn state_len(&self) -> usize {
-        let base_len = match self.state.base_allowed_keys.as_deref() {
-            Some(allowed) => allowed.len(),
+        let base_len = match self.state.base_filter.as_ref() {
+            Some(filter) => filter.visible_len,
             None => self.base_object().map_or(0, StateObjectRef::len),
         };
         base_len + self.state.extra_keys.len()
@@ -237,10 +240,7 @@ impl StateObject for TapeOverlayView<'_> {
         if self.find_override(key).is_some() {
             return true;
         }
-        match self.state.base_allowed_keys.as_deref() {
-            Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
-            None => self.base_object().is_some_and(|obj| obj.contains_key(key)),
-        }
+        self.base_allows_key(key) && self.base_object().is_some_and(|obj| obj.contains_key(key))
     }
 
     fn state_entry_at(&self, index: usize) -> Option<(&str, StateRef<'_>)> {
@@ -249,7 +249,7 @@ impl StateObject for TapeOverlayView<'_> {
             let entry = self.state.overrides.get(override_idx)?;
             return entry.as_state_ref().map(|v| (entry.key.as_ref(), v));
         };
-        if self.state.base_allowed_keys.is_none()
+        if self.state.base_filter.is_none()
             && (self.state.extra_keys.is_empty() || serde_json_preserves_order())
         {
             let base_len = base_obj.len();
