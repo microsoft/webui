@@ -607,7 +607,7 @@ pub(crate) fn emit_lazy_files(
             &mut LazyFlatEntryCtx {
                 lazy_prefix: "./lazy/",
                 in_subdir: false,
-                shared_hrefs: ctx.shared_hrefs,
+                shared_hrefs: ctx.eager_hrefs,
                 sm_ids: &mut sm_ids,
                 cf_ids: &mut cf_ids,
                 href_pool: index_href_pool.as_mut(),
@@ -620,7 +620,7 @@ pub(crate) fn emit_lazy_files(
 
     let mut lh_js = String::new();
     if let Some(ref pool) = index_href_pool {
-        pool.emit_const(&mut lh_js, ctx.shared_hrefs, &mut sm_ids, &mut cf_ids);
+        pool.emit_const(&mut lh_js, ctx.eager_hrefs, &mut sm_ids, &mut cf_ids);
     }
 
     let mut loader_js = String::with_capacity(384 + entries_js.len() + lh_js.len());

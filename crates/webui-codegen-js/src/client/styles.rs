@@ -88,6 +88,17 @@ pub(crate) struct SharedHrefTable {
 }
 
 impl SharedHrefTable {
+    /// Return a view containing only tier `_smN` mappings (no `_cfN` imports from
+    /// `aot/_hrefs.client.mjs`), used by eager entry-level modules so bundlers never
+    /// hoist deferred CSS filenames into the Cold `/` shared runtime chunk.
+    pub(crate) fn tier_only(&self) -> Self {
+        Self {
+            tier_href_to_sm: self.tier_href_to_sm.clone(),
+            href_to_cf: HashMap::new(),
+            cf_hrefs: Vec::new(),
+        }
+    }
+
     /// Emit a JS expression evaluating to `href`, referencing `_sm{idx}[1]` or `_cf{idx}`
     /// when shared and recording the needed import in `shared_link_ids` / `shared_cf_ids`.
     pub(crate) fn emit_href_expr(

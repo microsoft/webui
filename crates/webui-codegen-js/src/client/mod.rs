@@ -197,6 +197,11 @@ pub fn emit_client(
     let inline_owners =
         compute_single_owner_inlining(&module_graph, &route_plan, &lazy_plan, &trivial_empty_hosts);
 
+    let entry_tags: HashSet<&str> = module_graph
+        .entry_components
+        .iter()
+        .map(String::as_str)
+        .collect();
     let module_href_sets = collect_module_link_href_sets(&HrefScanCtx {
         components: &components,
         style_units: &style_units,
@@ -206,9 +211,10 @@ pub fn emit_client(
         lazy_plan: &lazy_plan,
         inline_owners: &inline_owners,
         trivial_empty_hosts: &trivial_empty_hosts,
-        protocol,
+        entry_tags: &entry_tags,
     });
     let shared_hrefs = styles::build_shared_href_table(&style_units, &module_href_sets);
+    let eager_hrefs = shared_hrefs.tier_only();
     styles::emit_shared_and_style_files(protocol, &style_units, &shared_hrefs, &mut files);
 
     let comp_ctx = ComponentEmitCtx {
@@ -216,6 +222,8 @@ pub fn emit_client(
         style_units: &style_units,
         comp_style_plans: &comp_style_plans,
         shared_hrefs: &shared_hrefs,
+        eager_hrefs: &eager_hrefs,
+        entry_tags: &entry_tags,
         component_stems: &component_stems,
         trivial_empty_hosts: &trivial_empty_hosts,
         parsed_metas: &parsed_metas,
@@ -453,9 +461,14 @@ struct HrefScanCtx<'a> {
     lazy_plan: &'a lazy::LazyPlan,
     inline_owners: &'a HashMap<&'a str, InlineOwner>,
     trivial_empty_hosts: &'a BTreeSet<&'a str>,
-    protocol: &'a WebUIProtocol,
+    entry_tags: &'a HashSet<&'a str>,
 }
 
+/// Collect per-module Link CSS href sets strictly across **deferred** client modules
+/// (`routes/*.client.mjs`, `lazy/*.client.mjs`, and non-entry `components/*.client.mjs`).
+/// Eager entry-level modules (`entry.client.mjs`, entry-imported `components/*.client.mjs`,
+/// `routes.client.mjs`, `lazy.client.mjs`, `component-assets.client.mjs`) are excluded so
+/// bundlers never merge deferred `_hrefs.client.mjs` exports into the Cold `/` runtime chunk.
 fn collect_module_link_href_sets(scan: &HrefScanCtx<'_>) -> Vec<HashSet<String>> {
     let HrefScanCtx {
         components,
@@ -466,7 +479,7 @@ fn collect_module_link_href_sets(scan: &HrefScanCtx<'_>) -> Vec<HashSet<String>>
         lazy_plan,
         inline_owners,
         trivial_empty_hosts,
-        protocol,
+        entry_tags,
     } = *scan;
     let add_owner = |tag: &str, set: &mut HashSet<String>| {
         if let Some(plan) = comp_style_plans.get(tag) {
@@ -492,9 +505,13 @@ fn collect_module_link_href_sets(scan: &HrefScanCtx<'_>) -> Vec<HashSet<String>>
     };
 
     let mut sets: Vec<HashSet<String>> = Vec::new();
-    // Standalone component files (note: component files are always emitted for non-trivial components).
+    // Deferred standalone component files only (exclude entry-reachable components so
+    // `entry.client.mjs` never transitively imports `_hrefs.client.mjs`).
     for &tag in components.keys() {
-        if trivial_empty_hosts.contains(tag) || inline_owners.contains_key(tag) {
+        if trivial_empty_hosts.contains(tag)
+            || inline_owners.contains_key(tag)
+            || entry_tags.contains(tag)
+        {
             continue;
         }
         let mut s = HashSet::new();
@@ -503,17 +520,7 @@ fn collect_module_link_href_sets(scan: &HrefScanCtx<'_>) -> Vec<HashSet<String>>
             sets.push(s);
         }
     }
-    // Entry module
-    let mut entry_set = HashSet::new();
-    for tag in &module_graph.entry_components {
-        if matches!(inline_owners.get(tag.as_str()), Some(InlineOwner::Entry)) {
-            add_owner(tag, &mut entry_set);
-        }
-    }
-    if !entry_set.is_empty() {
-        sets.push(entry_set);
-    }
-    // Boundary module
+    // Deferred boundary module (`routes/_boundaries.client.mjs`)
     let mut boundary_set = HashSet::new();
     for tag in &module_graph.boundary_components {
         if matches!(inline_owners.get(tag.as_str()), Some(InlineOwner::Boundary)) {
@@ -523,7 +530,7 @@ fn collect_module_link_href_sets(scan: &HrefScanCtx<'_>) -> Vec<HashSet<String>>
     if !boundary_set.is_empty() {
         sets.push(boundary_set);
     }
-    // Route modules
+    // Deferred route modules (`routes/*.client.mjs`)
     for (li, umod) in route_plan.unique_modules.iter().enumerate() {
         let mut rs = HashSet::new();
         for tag in &umod.components {
@@ -535,8 +542,7 @@ fn collect_module_link_href_sets(scan: &HrefScanCtx<'_>) -> Vec<HashSet<String>>
             sets.push(rs);
         }
     }
-    // Lazy region modules + lazy index
-    let mut lazy_idx_set = HashSet::new();
+    // Deferred lazy region modules (`lazy/*.client.mjs`; exclude eager `lazy.client.mjs`)
     for r in &lazy_plan.regions {
         let mut ls = HashSet::new();
         add_owner(&r.region_id, &mut ls);
@@ -549,24 +555,6 @@ fn collect_module_link_href_sets(scan: &HrefScanCtx<'_>) -> Vec<HashSet<String>>
         if !ls.is_empty() {
             sets.push(ls);
         }
-        if r.is_entry {
-            for h in &r.hrefs {
-                lazy_idx_set.insert(h.clone());
-            }
-        }
-    }
-    if !lazy_idx_set.is_empty() {
-        sets.push(lazy_idx_set);
-    }
-    // Component assets preload file
-    let mut asset_set = HashSet::new();
-    for preload in &protocol.component_asset_style_preloads {
-        for h in &preload.style_hrefs {
-            asset_set.insert(h.clone());
-        }
-    }
-    if !asset_set.is_empty() {
-        sets.push(asset_set);
     }
     sets
 }
@@ -576,6 +564,8 @@ pub(crate) struct ComponentEmitCtx<'a> {
     pub(crate) style_units: &'a BTreeMap<String, StyleUnitInfo>,
     pub(crate) comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
     pub(crate) shared_hrefs: &'a SharedHrefTable,
+    pub(crate) eager_hrefs: &'a SharedHrefTable,
+    pub(crate) entry_tags: &'a HashSet<&'a str>,
     pub(crate) component_stems: &'a HashMap<&'a str, String>,
     pub(crate) trivial_empty_hosts: &'a BTreeSet<&'a str>,
     pub(crate) parsed_metas: &'a HashMap<&'a str, parse_meta::ComponentMeta>,
@@ -671,12 +661,17 @@ pub(crate) fn compile_inlined_component<'a>(
         &mut state.imports,
     )?;
 
+    let href_table = if in_subdir {
+        ctx.shared_hrefs
+    } else {
+        ctx.eager_hrefs
+    };
     let style_plan = ctx
         .comp_style_plans
         .get(tag)
         .filter(|p| !p.unit_ids.is_empty());
     styles::register_style_runtime_imports(style_plan, ctx.style_units, &mut state.imports);
-    state.record_style_plan(style_plan, ctx.style_units, ctx.shared_hrefs);
+    state.record_style_plan(style_plan, ctx.style_units, href_table);
     let style_inline_kind = match style_plan {
         None => 0u8,
         Some(p) if p.is_pure_link(ctx.style_units) => 1u8,
@@ -687,7 +682,7 @@ pub(crate) fn compile_inlined_component<'a>(
                 (&style_var, tag),
                 style_plan,
                 ctx.style_units,
-                (&state.standalone_style_ids, ctx.shared_hrefs),
+                (&state.standalone_style_ids, href_table),
             );
             2u8
         }
@@ -700,7 +695,7 @@ pub(crate) fn compile_inlined_component<'a>(
             entries,
             &mut lazy::OwnerLazyEmitCtx {
                 in_subdir,
-                shared_hrefs: ctx.shared_hrefs,
+                shared_hrefs: href_table,
                 sm_ids: &mut state.shared_link_ids,
                 cf_ids: &mut state.shared_cf_ids,
                 shared_pool: Some(&mut state.lazy_hrefs),
@@ -716,13 +711,7 @@ pub(crate) fn compile_inlined_component<'a>(
         0 => reg_stmt.push('0'),
         1 => {
             if let Some(plan) = style_plan {
-                styles::emit_pure_link_expr(
-                    &mut reg_stmt,
-                    tag,
-                    plan,
-                    ctx.style_units,
-                    ctx.shared_hrefs,
-                );
+                styles::emit_pure_link_expr(&mut reg_stmt, tag, plan, ctx.style_units, href_table);
             }
         }
         _ => {
@@ -756,6 +745,11 @@ fn emit_component_files(
                 )));
             }
         }
+        let href_table = if ctx.entry_tags.contains(tag) {
+            ctx.eager_hrefs
+        } else {
+            ctx.shared_hrefs
+        };
         let mut imports = RuntimeImports::default();
         imports.need("_r1");
         let mut body = String::with_capacity(1024);
@@ -772,7 +766,7 @@ fn emit_component_files(
                 entries,
                 &mut lazy::OwnerLazyEmitCtx {
                     in_subdir: true,
-                    shared_hrefs: ctx.shared_hrefs,
+                    shared_hrefs: href_table,
                     sm_ids: &mut extra_sm,
                     cf_ids: &mut extra_cf,
                     shared_pool: None,
@@ -797,7 +791,7 @@ fn emit_component_files(
             style_plan,
             ctx.style_units,
             (&extra_sm, &extra_cf),
-            ctx.shared_hrefs,
+            href_table,
         );
         script_pool.emit_decls(&mut comp_js);
         comp_js.push_str(&body);
@@ -810,7 +804,7 @@ fn emit_component_files(
             tag,
             style_plan,
             ctx.style_units,
-            ctx.shared_hrefs,
+            href_table,
         );
 
         comp_js.push_str("let _done;\nexport function register(){if(_done)return;_done=1;");
@@ -903,7 +897,7 @@ fn emit_entry_file(
     let mut lh_js = String::new();
     mod_state.lazy_hrefs.emit_const(
         &mut lh_js,
-        ctx.shared_hrefs,
+        ctx.eager_hrefs,
         &mut mod_state.shared_link_ids,
         &mut mod_state.shared_cf_ids,
     );
@@ -973,7 +967,7 @@ fn emit_component_asset_styles_file(
 ) {
     let style_units = ctx.style_units;
     let comp_style_plans = ctx.comp_style_plans;
-    let shared_hrefs = ctx.shared_hrefs;
+    let shared_hrefs = ctx.eager_hrefs;
     let mut map: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for preload in &protocol.component_asset_style_preloads {
         if !preload.style_hrefs.is_empty() {

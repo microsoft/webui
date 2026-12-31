@@ -2794,18 +2794,113 @@ fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_param
         "expected >=3 refs root to use _wr:\n{refs}"
     );
 
-    // 7. Long non-tier `.css` href referenced in >= 2 modules is deduplicated into isolated
-    //    tree-shakeable `aot/_hrefs.client.mjs` (never polluting `_shared.client.mjs` Cold entry).
-    let hrefs_mod = out.file("aot/_hrefs.client.mjs").expect("_hrefs");
+    // 7. Long non-tier `.css` href referenced in >= 2 deferred modules is deduplicated into
+    //    isolated tree-shakeable `aot/_hrefs.client.mjs`, and NEVER imported by eager entry-level
+    //    modules (`entry.client.mjs`, `routes.client.mjs`, `lazy.client.mjs`, `component-assets.client.mjs`,
+    //    or entry-imported standalone `components/*.client.mjs`).
+    let hrefs_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body>
+  <eager-shell></eager-shell>
+  <route path="/r1" component="route-one"></route>
+  <route path="/r2" component="route-two"></route>
+  <route path="/r3" component="route-three"></route>
+</body></html>"#,
+        ),
+        (
+            "eager-shell/eager-shell.html",
+            "<template><shared-very-long-stylesheet-widget></shared-very-long-stylesheet-widget><if condition=\"open\" lazy><lazy-card></lazy-card></if></template>",
+        ),
+        ("eager-shell/eager-shell.ts", "export class EagerShell {}"),
+        (
+            "shared-very-long-stylesheet-widget/shared-very-long-stylesheet-widget.html",
+            "<template><span>w</span></template>",
+        ),
+        (
+            "shared-very-long-stylesheet-widget/shared-very-long-stylesheet-widget.ts",
+            "export class SharedVeryLongStylesheetWidget {}",
+        ),
+        (
+            "shared-very-long-stylesheet-widget/shared-very-long-stylesheet-widget.css",
+            "span { color: green; }",
+        ),
+        (
+            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.html",
+            "<template><b>d</b></template>",
+        ),
+        (
+            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.ts",
+            "export class DeferredLongHashedPanelWidget {}",
+        ),
+        (
+            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.css",
+            "b { color: navy; }",
+        ),
+        (
+            "lazy-card/lazy-card.html",
+            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+        ),
+        ("lazy-card/lazy-card.ts", "export class LazyCard {}"),
+        (
+            "route-one/route-one.html",
+            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+        ),
+        ("route-one/route-one.ts", "export class RouteOne {}"),
+        (
+            "route-two/route-two.html",
+            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+        ),
+        ("route-two/route-two.ts", "export class RouteTwo {}"),
+        (
+            "route-three/route-three.html",
+            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+        ),
+        ("route-three/route-three.ts", "export class RouteThree {}"),
+    ]);
+    let hrefs_built = build(BuildOptions {
+        app_dir: hrefs_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        minify: true,
+        ..BuildOptions::default()
+    })
+    .expect("hrefs isolation build");
+    let hrefs_out = hrefs_built.js_client_output.as_ref().expect("hrefs client");
+    let hrefs_mod = hrefs_out
+        .file("aot/_hrefs.client.mjs")
+        .expect("deferred shared CSS must emit aot/_hrefs.client.mjs");
     assert!(
-        hrefs_mod.contains("export const _cf0=\"cp2-shared-hashed-stylesheet.css\";"),
-        "expected shared non-tier CSS href exported as _cf0 in _hrefs:\n{hrefs_mod}"
+        hrefs_mod.contains("export const _cf0=\"deferred-long-hashed-panel-widget.css\";"),
+        "expected deferred shared CSS href exported as _cf0 in _hrefs:\n{hrefs_mod}"
     );
-    let shared_mod = out.file("aot/_shared.client.mjs").expect("_shared");
-    assert!(
-        !shared_mod.contains("_cf0"),
-        "_shared.client.mjs must not bundle lazy/shared _cfN exports alongside buildId:\n{shared_mod}"
-    );
+    for eager_path in [
+        "aot/entry.client.mjs",
+        "aot/routes.client.mjs",
+        "aot/lazy.client.mjs",
+        "aot/component-assets.client.mjs",
+        "aot/components/shared-very-long-stylesheet-widget.client.mjs",
+        "aot/_shared.client.mjs",
+    ] {
+        if let Some(code) = hrefs_out.file(eager_path) {
+            assert!(
+                !code.contains("_hrefs.client.mjs") && !code.contains("_cf0"),
+                "eager module {eager_path} must NEVER import _hrefs.client.mjs:\n{code}"
+            );
+        }
+    }
+    for deferred_path in [
+        "aot/routes/r1.client.mjs",
+        "aot/routes/r2.client.mjs",
+        "aot/routes/r3.client.mjs",
+    ] {
+        let code = hrefs_out.file(deferred_path).expect(deferred_path);
+        assert!(
+            code.contains("_hrefs.client.mjs") && code.contains("_cf0"),
+            "deferred route module {deferred_path} must deduplicate via _hrefs.client.mjs:\n{code}"
+        );
+    }
 
     // 8. Cross-bucket conflict check (ISSUE-001): `value="{{vm.val}}"` must NOT hoist ahead of
     //    earlier sub-object `min`/`max` bindings on `<input type="range">`.
