@@ -202,6 +202,10 @@ function keyOf(rep: AotRepeat, item: unknown, fb: number): AotKey {
   return fb;
 }
 
+function rebind(s: VState, e: AotLeafRow | AotView, val: unknown, full?: boolean): void {
+  if (rebindEntry(s.rep, e, val, full)) flushGeneralEntry(s.h, s.rep as AotGeneralRepeat, e as AotView);
+}
+
 function firstEl(rep: AotRepeat, e: AotLeafRow | AotView): Element | null {
   if (rep.f === 0) return (e as AotLeafRow).n;
   const v = e as AotView;
@@ -209,6 +213,11 @@ function firstEl(rep: AotRepeat, e: AotLeafRow | AotView): Element | null {
   const end = lastViewNode(v);
   while (n && n.nodeType !== 1) n = n === end ? null : n.nextSibling;
   return n as Element | null;
+}
+
+function mvAfter(el: ParentNode & Node, node: Node, cur: Node | null): Node {
+  _mv(el, node, cur ? cur.nextSibling : null);
+  return node;
 }
 
 function moveAfter(h: AotHost, rep: AotRepeat, cur: Node | null, c: ParentNode & Node, e: AotLeafRow | AotView): Node | null {
@@ -819,7 +828,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     if (r) {
       if (byK) {
         byK.delete(k); r.i = g; r.k = k;
-        if (rebindEntry(rep, r.e, val, full)) flushGeneralEntry(h, rep as AotGeneralRepeat, r.e as AotView);
+        rebind(s, r.e, val, full);
         r.n = firstEl(rep, r.e); rm.set(g, r);
       }
       if (isAria && r.n && (s.am & 4) === 0) setAttr(r.n, ARIA_ATTRS[2], String(c + 1));
@@ -840,7 +849,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
         const g = sp ? ds + i : i; if (g >= tt) break;
         if (keyOf(rep, it[i], g) === k) {
           ng = g;
-          if (rebindEntry(rep, r.e, it[i], full)) flushGeneralEntry(h, rep as AotGeneralRepeat, r.e as AotView);
+          rebind(s, r.e, it[i], full);
           break;
         }
       }
@@ -893,12 +902,12 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     for (const [ri, rw] of gw) if (!keep.has(ri)) { rw.remove(); gw.delete(ri); }
     for (let bi = 0; bi < bands.length; bi++) {
       const b = bands[bi];
-      if (b < 0) { const g = gap(-b * rs); _mv(el, g, cur?.nextSibling ?? null); cur = g; continue; }
+      if (b < 0) { cur = mvAfter(el, gap(-b * rs), cur); continue; }
       const off = lCols.get(b) ?? (EMPTY as readonly number[]);
       let rw = gw.get(b);
       if (!rw) { rw = s.d.createElement('div'); rw.setAttribute('role', 'row'); rw.setAttribute('data-wv-row', String(b)); gw.set(b, rw); }
       const mn = styleAriaRow(rw, b, w.c0, w.c1, cs, rs, self, w.is, off);
-      _mv(el, rw, cur?.nextSibling ?? null); cur = rw;
+      cur = mvAfter(el, rw, cur);
       let cc: Node | null = null;
       visit(b, off, rw, (c, cell) => {
         if (cell.n) { if ((s.am & 4) === 0) setAttr(cell.n, ARIA_ATTRS[2], String(c + 1)); setCss(cell.n as HTMLElement, 'gridColumnStart', String(c - mn + 1)); }
@@ -915,7 +924,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     const cSpan = max(1, w.c1 - w.c0), base = self && (w.is > 0 || lead) ? 2 : 1;
     for (let bi = 0; bi < bands.length; bi++) {
       const tn = String(bi + 2), b = bands[bi];
-      if (b < 0) { const g = gap(-b * rs); setCss(g, 'gridRowStart', tn); _mv(el, g, cur?.nextSibling ?? null); cur = g; continue; }
+      if (b < 0) { const g = gap(-b * rs); setCss(g, 'gridRowStart', tn); cur = mvAfter(el, g, cur); continue; }
       visit(b, lCols.get(b) ?? (EMPTY as readonly number[]), el, (c, cell) => {
         const he = cell.n as HTMLElement | null;
         if (he) {
@@ -931,7 +940,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
   }
   if (byK) for (const r of byK.values()) removeEntry(h, rep, r.e);
   while (gs.length > gu) gs.pop()!.remove();
-  _mv(el, es, cur?.nextSibling ?? null);
+  mvAfter(el, es, cur);
   return [fRow * rs, lEnd * rs];
 }
 
@@ -1006,7 +1015,7 @@ function mkRow(s: VState, g: number, val: unknown, e: AotLeafRow | AotView, from
 
 function updRow(s: VState, r: Row, g: number, val: unknown, k: AotKey, full?: boolean): void {
   r.i = g; r.k = k;
-  if (rebindEntry(s.rep, r.e, val, full)) flushGeneralEntry(s.h, s.rep as AotGeneralRepeat, r.e as AotView);
+  rebind(s, r.e, val, full);
   if (s.rep.f === 1) r.n = firstEl(s.rep, r.e);
   rowAria(s, r, g);
 }

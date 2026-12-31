@@ -477,15 +477,14 @@ describe('downstream Step 3 regressions', () => {
   test('$prefetch resolves a Promise<void> and matches dotted paths against root lazyMeta.p', async () => {
     const { _rll } = await import('./element/lazy-aot.js');
     let loaded = 0;
-    _rll(
-      {
-        'ctx-host::lazy:@0': async () => {
-          loaded++;
-          return { register() {} };
-        },
+    _rll([[
+      'ctx-host::lazy:@0',
+      async () => {
+        loaded++;
+        return { register() {} };
       },
-      { 'ctx-host::lazy:@0': { t: 4, o: 'ctx-host', p: ['ctxMenu'] } },
-    );
+      ['ctxMenu'],
+    ]]);
     class CtxHost extends WebUIElement {
       override localName = 'ctx-host';
     }
@@ -675,10 +674,14 @@ describe('downstream Step 3 regressions', () => {
       },
     });
     try {
-      _rll(
-        { 'intent-host::lazy:@0': async () => ({ register() {} }) },
-        { 'intent-host::lazy:@0': { t: 1, o: 'intent-host', p: ['open'] } },
-      );
+      _rll([[
+        'intent-host::lazy:@0',
+        async () => ({ register() {} }),
+        ['open'],
+        0,
+        0,
+        1,
+      ]]);
       lazyAotEngine!.a({ contains: () => false } as unknown as Element, ['intent-host::lazy:@0']);
       assert.deepEqual(added, ['pointerover', 'focusin', 'touchstart', 'pointerdown']);
       assert.deepEqual(removed, []);
@@ -2385,7 +2388,7 @@ describe('downstream Step 3 regressions', () => {
     const masks: Array<number | string | undefined> = [];
     const t0 = { nodeType: 3, data: '' } as unknown as CharacterData;
     const t1 = { nodeType: 3, data: '' } as unknown as CharacterData;
-    const pbTable = [1, 'a', 0, 0, 2, 'b', 1, 0];
+    const pbTable = [0, 0, 0, 1, 1, 0];
     try {
       const noop = () => {};
       const mkView = (rt: unknown) => ({

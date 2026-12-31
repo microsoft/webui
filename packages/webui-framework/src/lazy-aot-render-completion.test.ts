@@ -20,11 +20,11 @@ test('_rll auto-installs renderCompletion so $whenRendered works without explici
     contains(other: unknown) { return other === this; },
   } as unknown as Element;
 
-  _rll({
-    'lazy-dialog-host::lazy:@0': async () => ({ register() {} }),
-  }, {
-    'lazy-dialog-host::lazy:@0': { t: 4, o: 'lazy-dialog-host', p: ['open'] },
-  });
+  _rll([[
+    'lazy-dialog-host::lazy:@0',
+    async () => ({ register() {} }),
+    ['open'],
+  ]]);
 
   // Must resolve instead of rejecting with the missing-renderCompletion error.
   await assert.doesNotReject(() => requestWhenRendered(fakeHost));
@@ -120,14 +120,18 @@ test('bitmask multi-descent SSR-open <if lazy> forwards single-key writes withou
 
       let releasePack!: () => void;
       const packGate = new Promise<void>((resolve) => { releasePack = resolve; });
-      _rll({
-        [regionId]: async () => {
+      _rll([[
+        regionId,
+        async () => {
           await packGate;
           return { register() { _rlz(regionId, lazyBlock, [lazyBlock.h]); } };
         },
-      }, {
-        [regionId]: { t: 4, o: 'lazy-pair-bm', p: ['a', 'b'] },
-      });
+        ['a', 'b'],
+        0,
+        0,
+        0,
+        'lazy-pair-bm',
+      ]]);
 
       const host = {
         isConnected: true,

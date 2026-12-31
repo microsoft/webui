@@ -23,6 +23,7 @@ import {
   _mv,
   _r,
   _rm,
+  _sk,
   _ssi,
   _t,
   _U,
@@ -38,6 +39,7 @@ import { aotVirtualEngine } from '../virtual-contract.js';
 import type {
   AotBlockDef,
   AotBlockSpec,
+  AotComponentSpec,
   AotGeneralRepeat,
   AotHost,
   AotHtmlBox,
@@ -60,7 +62,7 @@ declare const __WEBUI_DEV__: boolean;
 
 const EMPTY_ITEMS: readonly unknown[] = [];
 let warnedMissingVirtual = false;
-const noopPatch: AotPatchFn = () => {};
+const _noop: AotPatchFn = () => {};
 let virtualFallbackHydrate:
   | ((
     host: AotHost,
@@ -73,12 +75,6 @@ let virtualFallbackHydrate:
     stale: Node[],
   ) => Node | null | false)
   | undefined;
-
-/** Register the missing-virtualizer SSR fallback only in bundles that compile `<for virtual>`. */
-export function _vp(plan: VirtualPlanV1): VirtualPlanV1 {
-  virtualFallbackHydrate = hydrateVirtualFallback;
-  return plan;
-}
 
 // ── Node-Range & Disposal Utilities ─────────────────────────────────
 
@@ -98,9 +94,8 @@ function findRootRepeat(root: AotView, start: Node): AotRepeat | undefined {
   let cur: AotView | undefined = root;
   let stack: AotView[] | undefined;
   while (cur) {
-    for (let i = 0; i < cur.rp.length; i++) if (cur.rp[i].a === start) return cur.rp[i];
-    for (let i = 0; i < cur.cd.length; i++) {
-      const slot = cur.cd[i];
+    for (const r of cur.rp) if (r.a === start) return r;
+    for (const slot of cur.cd) {
       if (slot && (slot as AotView).up && (slot as AotView).c === container) {
         (stack ??= []).push(slot as AotView);
       }
@@ -677,27 +672,33 @@ export function _cond(
   truthy: boolean,
   spec: AotBlockSpec | string,
   requireKnown: boolean,
-  cascade: number,
-  descendKey: string | undefined,
+  cascade?: boolean | number,
+  descendKey?: string,
   full?: boolean,
 ): void {
+  let cas = cascade ? 1 : 0;
+  let fl = full === void 0 ? !!cas : full;
   const q = condQ[0];
   if (condQ[3]) {
-    q.push(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
+    q.push(host, owner, idx, truthy, spec, requireKnown, cas, descendKey, fl);
     return;
   }
   condQ[3] = 1;
   try {
-    runCondStep(host, owner, idx, truthy, spec, requireKnown, cascade, descendKey, full);
-    while (condQ[2] < q.length) {
+    for (;;) {
+      runCondStep(host, owner, idx, truthy, spec, requireKnown, cas, descendKey, fl);
       let c = condQ[2];
+      if (c >= q.length) break;
       condQ[2] = c + 9;
-      runCondStep(
-        q[c++] as AotHost, q[c++] as AotView, q[c++] as number,
-        q[c++] as boolean, q[c++] as AotBlockSpec | string,
-        q[c++] as boolean, q[c++] as number,
-        q[c++] as string | undefined, q[c] as boolean | undefined,
-      );
+      host = q[c++] as AotHost;
+      owner = q[c++] as AotView;
+      idx = q[c++] as number;
+      truthy = q[c++] as boolean;
+      spec = q[c++] as AotBlockSpec | string;
+      requireKnown = q[c++] as boolean;
+      cas = q[c++] as number;
+      descendKey = q[c++] as string | undefined;
+      fl = q[c] as boolean;
     }
   } finally {
     q.length = condQ[2] = condQ[1];
@@ -708,29 +709,34 @@ export function _cond(
 const patchQ: QueueState = [[], 0, 0, 0];
 
 function runViewPatch(
-  host: AotHost,
-  view: AotView,
-  scope: AotScope | undefined,
+  h: AotHost,
+  v: AotView,
+  s: AotScope | undefined,
   k: string | undefined,
   rk: boolean,
   fl?: boolean,
-  clearMode?: boolean,
+  cm?: boolean,
 ): void {
   const q = patchQ[0];
   if (patchQ[3]) {
-    q.push(host, view, scope, k, rk, fl, clearMode);
+    q.push(h, v, s, k, rk, fl, cm);
     return;
   }
   patchQ[3] = 1;
   try {
-    view.up(host, view, scope, k, rk, fl);
-    if (clearMode && scope) scope.u = 0;
-    while (patchQ[2] < q.length) {
+    for (;;) {
+      if (!h.$us || _sk(s)) v.up(h, v, s, k, rk, fl);
+      if (cm && s) s.u = 0;
       let c = patchQ[2];
+      if (c >= q.length) break;
       patchQ[2] = c + 7;
-      const h = q[c++] as AotHost, v = q[c++] as AotView, s = q[c++] as AotScope | undefined;
-      v.up(h, v, s, q[c++] as string | undefined, q[c++] as boolean, q[c++] as boolean | undefined);
-      if (q[c] && s) s.u = 0;
+      h = q[c++] as AotHost;
+      v = q[c++] as AotView;
+      s = q[c++] as AotScope | undefined;
+      k = q[c++] as string | undefined;
+      rk = q[c++] as boolean;
+      fl = q[c++] as boolean | undefined;
+      cm = q[c] as boolean | undefined;
     }
   } finally {
     q.length = patchQ[2] = patchQ[1];
@@ -754,6 +760,26 @@ export function _dr(host: AotHost, owner: AotView, idx: number, k: string, rk: b
       const child = rep.rs[i];
       runViewPatch(host, child, child.s, k, rk, fl);
     }
+  }
+}
+
+/** O(popcount) bitmask descent dispatcher reading key names directly from `host.$s.dk`. */
+export function _dd(
+  host: AotHost,
+  owner: AotView,
+  mask: number,
+  slot: number,
+  rk: boolean,
+  fl?: boolean,
+): void {
+  const dk = (host as unknown as { $s?: AotComponentSpec }).$s?.dk;
+  if (!dk) return;
+  while (mask) {
+    const bit = mask & -mask;
+    mask ^= bit;
+    const key = dk[31 - Math.clz32(bit)];
+    if (slot < 0) _dr(host, owner, ~slot, key, rk, fl);
+    else _dc(host, owner, slot, key, rk, fl);
   }
 }
 
@@ -943,7 +969,7 @@ function hydrateVirtualFallback(
             }
           }
         } else {
-          rep.rs.push({ p: rep.o, c: parent, n: staleRows, t: EMPTY, cd: EMPTY, rp: EMPTY, up: noopPatch });
+          rep.rs.push({ p: rep.o, c: parent, n: staleRows, t: EMPTY, cd: EMPTY, rp: EMPTY, up: _noop });
           if (rep.k) rep.ks.push(Symbol() as unknown as AotKey);
         }
       }
@@ -1151,8 +1177,9 @@ function syncLeafFastKeyed(
 // ── Unified Positional & Keyed Core (Leaf + General) ────────────────
 
 export function createEntry(host: AotHost, rep: AotRepeat, item: unknown, container: ParentNode & Node): AotLeafRow | AotView {
-  if (rep.f === 0) return rep.b.m(item);
-  return rep.b.m(host, { n: rep.iv, v: item, p: rep.s, b: rep.b, k: true, pr: rep.r }, rep.o, container);
+  return rep.f === 0
+    ? rep.b.m(item)
+    : rep.b.m(host, { n: rep.iv, v: item, p: rep.s, b: rep.b, k: true, pr: rep.r }, rep.o, container);
 }
 
 export function rebindEntry(rep: AotRepeat, entry: AotLeafRow | AotView, item: unknown, full?: boolean): boolean {
@@ -1578,14 +1605,15 @@ export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved
   }
   repeatQ[3] = 1;
   try {
-    runGeneralRepeat(host, rep, resolved, full);
-    while (repeatQ[2] < q.length) {
+    for (;;) {
+      runGeneralRepeat(host, rep, resolved, full);
       let c = repeatQ[2];
+      if (c >= q.length) break;
       repeatQ[2] = c + 4;
-      runGeneralRepeat(
-        q[c++] as AotHost, q[c++] as AotGeneralRepeat,
-        q[c++], q[c] as boolean | undefined,
-      );
+      host = q[c++] as AotHost;
+      rep = q[c++] as AotGeneralRepeat;
+      resolved = q[c++];
+      full = q[c] as boolean | undefined;
     }
   } finally {
     q.length = repeatQ[2] = repeatQ[1];
@@ -1593,7 +1621,36 @@ export function _forG(host: AotHost, rep: AotGeneralRepeat | undefined, resolved
   }
 }
 
-const _noop = (): void => {};
+const EMPTY_BOX: AotHtmlBox = { h: '' };
+
+function resolveBox(h: string | 0 | AotHtmlBox): AotHtmlBox {
+  return !h ? EMPTY_BOX : typeof h === 'string' ? { h } : h;
+}
+
+type RefWireFn = (
+  h: AotHost,
+  v: AotView,
+  s: AotScope | undefined,
+  rt: Node,
+  e: readonly (Node | undefined)[] | null,
+  spec: readonly unknown[],
+  isRoot: number,
+) => void;
+type PrimeFn = (h: AotHost, v: AotView, s: AotScope | undefined, spec: readonly unknown[]) => void;
+
+function wireBlock(
+  h: AotHost,
+  v: AotView,
+  s: AotScope | undefined,
+  rt: Node,
+  e: readonly (Node | undefined)[] | null,
+  w: AotBlockDef[7],
+  f: number,
+): void {
+  if (!w) return;
+  if (typeof w[0] === 'function') (w[0] as RefWireFn)(h, v, s, rt, e, w, f & 2);
+  else _evs(h, v, s, rt, e, w);
+}
 
 function _stY(
   _h: AotHost,
@@ -1625,11 +1682,38 @@ function _stM(
 }
 
 /** Shared zero-closure descriptor factory for 100%-static `<if>` / `<for>` / root blocks. */
-export function _stb(box: AotHtmlBox, flags?: number): AotBlockSpec {
+export function _stb(h: string | 0 | AotHtmlBox, flags?: number): AotBlockSpec {
+  const box = resolveBox(h);
   const d = flags ?? 0;
   return box.h
     ? { h: box, m: _stM, y: _stY, p: _noop, d }
     : { h: box, m: _stM, y: _stY, p: _noop, e: 1, d };
+}
+
+type VpHookFn = (
+  target: AotView | AotRepeat,
+  e: readonly (Node | undefined)[] | null,
+  r: Node,
+  spec: readonly unknown[],
+  at?: number,
+) => void;
+
+const resolveLazy = <T>(x: T | (() => T)): T => (typeof x === 'function' ? (x as () => T)() : x);
+
+function assignAttrEls(
+  v: AotView,
+  ae: readonly number[] | 0 | undefined,
+  e: readonly (Node | undefined)[] | null,
+  r: Node,
+  tc: number,
+): void {
+  if (!ae) return;
+  const base = tc - ae.length;
+  for (let i = 0; i < ae.length; i++) {
+    const idx = ae[i];
+    if (idx) v.t[base + i] = e![idx];
+    else if (r.nodeType === 1) v.t[base + i] = r;
+  }
 }
 
 function _bm(
@@ -1640,9 +1724,9 @@ function _bm(
   ct: (ParentNode & Node) | null,
 ): AotView {
   const d = this.d as AotBlockDef;
-  const f = d[0], tc = d[1], ms = d[3], ae = d[4], cd = d[6], w = d[7], rp = d[8];
-  const conds = typeof cd === 'function' ? cd() : cd;
-  const reps = typeof rp === 'function' ? rp() : rp;
+  const f = d[0], tc = d[1], ms = d[3], ae = d[4], cd = d[6], w = d[7], rp = d[8], vp = d[10];
+  const conds = resolveLazy(cd);
+  const reps = resolveLazy(rp);
   const cLen = conds ? conds.length / 3 : 0;
   const rLen = reps ? reps.length >> 3 : 0;
   const doc = h.ownerDocument;
@@ -1679,22 +1763,13 @@ function _bm(
           s,
         );
     }
+    if (vp) (vp[0] as VpHookFn)(v, e, r, vp);
   }
-  if (ae) {
-    const base = tc - ae.length;
-    for (let i = 0; i < ae.length; i++) {
-      const idx = ae[i];
-      if (idx) v.t[base + i] = e![idx];
-      else if (r.nodeType === 1) v.t[base + i] = r;
-    }
-  }
-  if (w) {
-    if (typeof w === 'function') w(h, v, s, r, e);
-    else _evs(h, v, s, r, e, w);
-  }
+  assignAttrEls(v, ae, e, r, tc);
+  wireBlock(h, v, s, r, e, w, f);
   if (!(f & 2)) {
     v.n = _cn(r);
-    this.p(h, v, s, void 0, false);
+    if (!h.$us || _sk(s)) this.p(h, v, s, void 0, false);
     if (cLen || rLen) { if (ct && ct !== r) _rc(v, r, ct); }
     else if (ct) v.c = ct;
   }
@@ -1710,9 +1785,9 @@ function _by(
   re: Node | null = null,
 ): AotView {
   const d = this.d as AotBlockDef;
-  const tc = d[1], ly = d[2], ae = d[4], tx = d[5], cd = d[6], w = d[7], rp = d[8];
-  const conds = typeof cd === 'function' ? cd() : cd;
-  const reps = typeof rp === 'function' ? rp() : rp;
+  const f = d[0], tc = d[1], ly = d[2], ae = d[4], tx = d[5], cd = d[6], w = d[7], rp = d[8], pr = d[9], vp = d[10];
+  const conds = resolveLazy(cd);
+  const reps = resolveLazy(rp);
   const cLen = conds ? conds.length / 3 : 0;
   const rLen = reps ? reps.length >> 3 : 0;
   let fusedCount = 0;
@@ -1740,17 +1815,10 @@ function _by(
         v.t[ti] = pIdx ? _ft(p, succ, void 0, null, mk) : _ft(p, succ, rs, re, mk);
       }
     }
-    if (ae) {
-      const base = tc - ae.length;
-      for (let i = 0; i < ae.length; i++) {
-        const idx = ae[i];
-        if (idx) v.t[base + i] = e[idx];
-        else if (rt.nodeType === 1) v.t[base + i] = rt;
-      }
-    }
-    if (w) {
-      if (typeof w === 'function') w(h, v, s, rt, e);
-      else _evs(h, v, s, rt, e, w);
+    assignAttrEls(v, ae, e, rt, tc);
+    wireBlock(h, v, s, rt, e, w, f);
+    if (pr && ((f & 8) || !h.$mp)) {
+      (typeof pr === 'function' ? pr : (pr[0] as PrimeFn))(h, v, s, pr as readonly unknown[]);
     }
     if (conds || reps) {
       const st: Node[] = [];
@@ -1767,56 +1835,48 @@ function _by(
         _hcs(h, v, condCm, e, rt, s, rs, re, st, conds);
       }
       if (reps) {
-        for (let i = 0, ri = 0, pri = 0; i < reps.length; i += 8, ri++) {
+        for (let i = 0, ri = 0, pri = 0, vpi = 1; i < reps.length; i += 8, ri++) {
           const kind = reps[i] as number;
           const col = reps[i + 6] as PathSpec;
           const rd = reps[i + 7] as 0 | ((h: AotHost, s?: AotScope) => unknown);
-          if (kind === 1) {
-            _hrg(
-              h, v, ri,
-              reps[i + 1] as AotBlockSpec,
-              reps[i + 2] as string,
-              reps[i + 3] as AotKeyFn,
-              rmk?.[pri++],
-              e, rt, s, rs, re,
-              reps[i + 4] as number,
-              reps[i + 5] as number,
-              col, rd ? rd(h, s) : _r(h, col as string), st,
-            );
+          let vpAt = 0;
+          if (vp && vp[vpi] === ri) {
+            vpAt = vpi;
+            vpi += 4;
+          }
+          let mk: SSRRepeatRange | undefined;
+          let val: unknown;
+          let hasCol: boolean | undefined;
+          if (kind >= 2) {
+            const origCi = kind - 2;
+            const cs = reps[i + 2] as string | ((h: AotHost, s?: AotScope) => number);
+            const state = typeof cs === 'string'
+              ? (h.$k(cs, s) ? (_t(_r(h, cs)) ? 1 : 0) : -1)
+              : cs(h, s);
+            mk = _ufc(cm?.[origCi * 2], cm?.[origCi * 2 + 1], st);
+            val = state === 1 ? (rd ? rd(h, s) : _r(h, col as string)) : EMPTY_ITEMS;
+            hasCol = state === 0 ? true : state === 1 ? h.$k(col, s) : false;
           } else {
-            let mk = kind ? void 0 : rmk?.[pri++];
-            let val: unknown;
-            let hasCol: boolean | undefined;
-            if (kind) {
-              const origCi = kind - 2;
-              const cs = reps[i + 2] as string | ((h: AotHost, s?: AotScope) => number);
-              const state = typeof cs === 'string'
-                ? (h.$k(cs, s) ? (_t(_r(h, cs)) ? 1 : 0) : -1)
-                : cs(h, s);
-              mk = _ufc(cm?.[origCi * 2], cm?.[origCi * 2 + 1], st);
-              val = state === 1 ? (rd ? rd(h, s) : _r(h, col as string)) : EMPTY_ITEMS;
-              hasCol = state === 0 ? true : state === 1 ? h.$k(col, s) : false;
-            } else {
-              val = rd ? rd(h, s) : _r(h, col as string);
-            }
-            _hrf(
-              h, v, ri,
-              reps[i + 1] as AotLeafSpec,
-              reps[i + 3] as AotKeyFn,
-              mk,
-              e, rt, s, rs, re,
-              reps[i + 4] as number,
-              reps[i + 5] as number,
-              col, val, st, void 0, void 0, void 0, hasCol,
-            );
+            mk = rmk?.[pri++];
+            val = rd ? rd(h, s) : _r(h, col as string);
+          }
+          const target = resolveHydrateRepeatTarget(
+            h, mk, e, rt, rs, re, reps[i + 4] as number, reps[i + 5] as number, st,
+          );
+          if (target) {
+            const rep = kind === 1
+              ? _rg(reps[i + 1] as AotBlockSpec, reps[i + 2] as string, reps[i + 3] as AotKeyFn, target[0], target[1], s, v, col)
+              : _rf(reps[i + 1] as AotLeafSpec, reps[i + 3] as AotKeyFn, target[0], target[1], col, s);
+            if (vp && vpAt) (vp[0] as VpHookFn)(rep, e, rt, vp, vpAt);
+            hydrateRepeatCommon(h, rep, mk, target[0], Array.isArray(val) ? val : EMPTY_ITEMS, hasCol ?? h.$k(col, s), st);
+            v.rp[ri] = rep;
           }
         }
       }
       _rm(st);
     }
-  } else if (w) {
-    if (typeof w === 'function') w(h, v, s, rt, null);
-    else _evs(h, v, s, rt, null, w);
+  } else {
+    wireBlock(h, v, s, rt, null, w, f);
   }
   if (rs) v.n = _rn(rs, re, v);
   return v;
@@ -1824,12 +1884,13 @@ function _by(
 
 /** Shared zero-closure descriptor factory for data-driven general blocks (zero per-block `_m`/`_y` functions). */
 export function _db(
-  h: AotHtmlBox,
-  p: AotPatchFn,
+  h: string | 0 | AotHtmlBox,
+  p: AotPatchFn | 0,
   d: AotBlockDef,
   extra?: number,
   lz?: readonly string[],
 ): AotBlockSpec {
+  const box = resolveBox(h);
   const x = extra ?? 0;
   const spec: {
     h: AotHtmlBox;
@@ -1840,10 +1901,88 @@ export function _db(
     e?: 1;
     fs?: 3;
     lz?: readonly string[];
-  } = { h, m: x & 4 ? 0 : _bm, y: _by, p, d };
+  } = { h: box, m: x & 4 ? 0 : _bm, y: _by, p: p || _noop, d };
   if (x & 1) spec.e = 1;
   if (x & 2) spec.fs = 3;
   if (lz) spec.lz = lz;
   return spec as AotBlockSpec;
+}
+
+/** Mutually exclusive `<if>` / `<else>` conditional pair — evaluates guard & condition once. */
+export function _ce(
+  h: AotHost,
+  v: AotView,
+  i: number,
+  c: boolean,
+  bT: AotBlockSpec | string,
+  bF: AotBlockSpec | string,
+  rk: boolean,
+  fl?: boolean | number,
+  kT?: string,
+  kF?: string,
+): void {
+  _cond(h, v, i, c, bT, rk, fl, kT);
+  _cond(h, v, i + 1, !c, bF, rk, fl, kF);
+}
+
+/** Batch patch simple single-property boolean `<if>` conditionals on a hoisted object (`raw = (slot << 2) | neg | (hasDk << 1)`). */
+export function _pc(
+  h: AotHost,
+  v: AotView,
+  o: Record<string, unknown> | undefined,
+  u: 1 | 2,
+  rk: boolean,
+  fl: boolean | number | undefined,
+  d: readonly (number | string | AotBlockSpec)[],
+  dk?: string,
+): void {
+  const full = u > 1;
+  if (!full && o == null) return;
+  for (let i = 0, n = d.length; i < n; i += 3) {
+    const prop = d[i + 1] as string;
+    if (full || Object.hasOwn(o!, prop)) {
+      const raw = d[i] as number;
+      const tv = o != null && _t(o[prop]);
+      _cond(h, v, raw >> 2, raw & 1 ? !tv : tv, d[i + 2] as AotBlockSpec | string, rk, fl, raw & 2 ? dk : void 0);
+    }
+  }
+}
+
+/**
+ * Register the missing-virtualizer SSR fallback (1-arg legacy form) OR attach
+ * `<for virtual>` plans for data-driven `_db` blocks (`d[10] = [_vp, repIdx, plan, sr, vsk, ...]`,
+ * sorted ascending by `repIdx` so `_by` hydrates in O(1) per repeat with zero tuple allocations).
+ */
+export function _vp(plan: VirtualPlanV1): VirtualPlanV1;
+export function _vp(
+  target: AotView | AotRepeat,
+  e: readonly (Node | undefined)[] | null,
+  r: Node,
+  spec: readonly unknown[],
+  at?: number,
+): void;
+export function _vp(
+  first: VirtualPlanV1 | AotView | AotRepeat,
+  e?: readonly (Node | undefined)[] | null,
+  r?: Node,
+  spec?: readonly unknown[],
+  at?: number,
+): unknown {
+  virtualFallbackHydrate = hydrateVirtualFallback;
+  if (!spec) return first;
+  const one = at !== void 0;
+  for (let i = one ? at : 1, end = one ? at + 4 : spec.length; i < end; i += 4) {
+    const rep = one ? (first as AotRepeat) : (first as AotView).rp[spec[i] as number];
+    if (!rep) continue;
+    rep.vp = spec[i + 1] as VirtualPlanV1;
+    const sr = spec[i + 2] as number;
+    if (sr >= 0) {
+      const vs = (sr ? e?.[sr] : r) as Element | undefined;
+      if (vs) rep.vs = vs;
+    }
+    const vsk = spec[i + 3] as ((h: AotHost, s: AotScope) => boolean) | 0;
+    if (vsk) rep.vsk = vsk;
+  }
+  return void 0;
 }
 

@@ -101,9 +101,14 @@ function getLazyScriptState(): Map<string, [unknown, boolean] | 0> {
   return lazyScriptState;
 }
 
-function lazyOwnerKey(id: string, r: RegionRec): string {
+function metaOwner(id: string, m?: AotLazyRegionMeta): string {
+  if (m?.o) return m.o;
   const sep = id.indexOf('::');
-  return 'lazy:' + (r.m?.o || (sep > 0 ? id.slice(0, sep) : id));
+  return sep > 0 ? id.slice(0, sep) : id;
+}
+
+function lazyOwnerKey(id: string, r: RegionRec): string {
+  return 'lazy:' + metaOwner(id, r.m);
 }
 
 function registerBox(box: AotHtmlBox): void {
@@ -416,23 +421,41 @@ export function _rlz(
     lazyStylesSink(componentStyles, low);
   }
   r.b = block;
-  releaseIntentRegion(id, r.m?.o);
+  releaseIntentRegion(id, metaOwner(id, r.m));
 }
 
-/** Register bundler-splittable dynamic `import()` loaders and optional trigger/style metadata for `<if lazy>` regions. */
+/** Compact flat-array registration tuple for `_rll`: `[id, loader, pathsOr0?, stylesOr0?, scriptsOr0?, trigger?, owner?]`. */
+export type AotLazyFlatEntry = readonly [
+  id: string,
+  loader: () => Promise<{ register(): void }>,
+  paths?: readonly string[] | 0,
+  styles?: readonly (string | number)[] | 0,
+  scripts?: readonly (() => Promise<unknown>)[] | 0,
+  trigger?: number | 0,
+  owner?: string,
+];
+
+/** Register bundler-splittable dynamic `import()` loaders and optional trigger/style/script metadata for `<if lazy>` regions. */
 export function _rll(
-  map: Readonly<Record<string, () => Promise<{ register(): void }>>>,
-  meta?: Readonly<Record<string, AotLazyRegionMeta>>,
+  entries: readonly AotLazyFlatEntry[],
   hrefs?: readonly string[],
 ): void {
   ensureLazyEngine();
   requestLazyComponentStyles();
-  for (const id in map) reg(id).l = map[id];
-  if (meta) {
-    for (const id in meta) {
-      const r = reg(id);
-      r.m = meta[id];
-      if (hrefs) r.h = hrefs;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const r = reg(e[0]);
+    r.l = e[1];
+    const p = e[2] || void 0;
+    const s = e[3] || void 0;
+    const sc = e[4] || void 0;
+    const t = e[5] || void 0;
+    const o = e[6] || void 0;
+    r.m = p || s || t || o ? { t, o, p, s } : {};
+    if (hrefs) r.h = hrefs;
+    if (sc) {
+      r.s = sc;
+      r.sr = undefined;
     }
   }
 }
@@ -661,7 +684,7 @@ function prefetchRegions(ownerTag: string, path?: string): Promise<void> {
   const root = dot > 0 ? path!.slice(0, dot) : path;
   let tasks: Promise<void>[] | undefined;
   for (const [id, r] of regions) {
-    if (r.m?.o !== ownerTag) continue;
+    if (!r.m || metaOwner(id, r.m) !== ownerTag) continue;
     if (root !== undefined && !r.m.p?.includes(path!) && !r.m.p?.includes(root)) continue;
     (tasks ??= []).push(prefetchRegion(id));
   }
@@ -725,8 +748,9 @@ function armBlockLazyTriggers(host: Element, regionIds?: readonly string[]): voi
     const meta = r.m;
     const run = (): void => { void prefetchRegion(id); };
     if (meta.t === TRIGGER_INTENT) {
-      let set = intentByOwner.get(meta.o);
-      if (!set) intentByOwner.set(meta.o, set = new Set());
+      const owner = metaOwner(id, meta);
+      let set = intentByOwner.get(owner);
+      if (!set) intentByOwner.set(owner, set = new Set());
       set.add(id);
       ensureDocIntentListeners();
       let active: Element | null = typeof document < 'u' ? document.activeElement : null;

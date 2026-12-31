@@ -11,7 +11,7 @@ use crate::client::parse_meta::{AttrPart, EventArg, PathSpec, PlanAtom, PlannedC
 use crate::js_str::{push_js_string, push_opt_prop_access, push_prop_access};
 use crate::CodegenError;
 
-/// Mutable codegen flags tracking hoisted locals (`_a`, `_sv`, `_o`) inside one emitted function.
+/// Mutable codegen flags tracking hoisted locals (`_a`, `_sv`, `_o`, `_o1`, `_v`) inside one emitted function.
 #[derive(Default)]
 pub(crate) struct ExprFlags {
     pub(crate) uses_tmp: bool,
@@ -19,6 +19,10 @@ pub(crate) struct ExprFlags {
     pub(crate) uses_sv: bool,
     /// When set, `ScopeLookup::Host` member reads on this root use the hoisted local `_o`.
     pub(crate) hoisted_obj: Option<String>,
+    /// Active 2-hop hoisted sub-object `(root, sub_prop, local_var)` e.g. `("vm", "brief", "_o1")`.
+    pub(crate) hoisted_sub: Option<(String, String, &'static str)>,
+    /// Active single-key hoisted root value `(root, local_var)` e.g. `("allActive", "_v")`.
+    pub(crate) hoisted_val: Option<(String, &'static str)>,
 }
 
 /// Shared emission context passed to expression/condition codegen helpers.
@@ -44,16 +48,16 @@ impl RuntimeImports {
         if self.names.is_empty() {
             return;
         }
-        out.push_str("import { ");
+        out.push_str("import {");
         for (i, sym) in self.names.iter().enumerate() {
             if i > 0 {
-                out.push_str(", ");
+                out.push(',');
             }
             out.push_str(sym);
         }
-        out.push_str(" } from ");
+        out.push_str("} from ");
         push_js_string(out, specifier);
-        out.push_str(";\n\n");
+        out.push_str(";\n");
     }
 }
 
@@ -77,6 +81,19 @@ pub(crate) enum ScopeCtx {
 }
 
 impl ScopeCtx {
+    #[must_use]
+    pub(crate) fn in_repeat_scope(&self) -> bool {
+        match self {
+            Self::Root => false,
+            Self::LeafRow { .. } => true,
+            Self::Block {
+                own_item_var,
+                known_outer,
+                has_dynamic_outer,
+            } => own_item_var.is_some() || !known_outer.is_empty() || *has_dynamic_outer,
+        }
+    }
+
     #[must_use]
     pub(crate) fn has_scope_var(&self, root: &str) -> ScopeLookup {
         match self {
@@ -148,6 +165,50 @@ pub(crate) fn emit_path_expr(
     emit_path_segs(out, &segs, scope, imports, flags);
 }
 
+/// Maximum intermediate `_ob(...)` nesting hops before switching to a flat
+/// short-circuiting `&&` chain so arbitrarily deep paths never exceed V8's
+/// parser/compiler recursion limit.
+const MAX_NESTED_OB_HOPS: usize = 8;
+
+fn emit_ob_chain(
+    out: &mut String,
+    base_obj: &str,
+    rest: &[&str],
+    imports: &mut RuntimeImports,
+    flags: &mut ExprFlags,
+) {
+    if rest.len() == 1 {
+        push_opt_prop_access(out, base_obj, rest[0]);
+        return;
+    }
+    imports.need("_ob");
+    let hops = rest.len() - 1;
+    if hops > MAX_NESTED_OB_HOPS {
+        flags.uses_tmp = true;
+        out.push_str("((_a=_ob(");
+        push_opt_prop_access(out, base_obj, rest[0]);
+        out.push_str("))");
+        for &seg in &rest[1..hops] {
+            out.push_str("&&(_a=_ob(");
+            push_prop_access(out, "_a", seg);
+            out.push_str("))");
+        }
+        out.push('?');
+        push_prop_access(out, "_a", rest[hops]);
+        out.push_str(":void 0)");
+        return;
+    }
+    for _ in 0..hops {
+        out.push_str("_ob(");
+    }
+    out.push_str(base_obj);
+    for &seg in &rest[..hops] {
+        push_opt_prop_access(out, "", seg);
+        out.push(')');
+    }
+    push_opt_prop_access(out, "", rest[hops]);
+}
+
 fn emit_path_segs(
     out: &mut String,
     segs: &[&str],
@@ -160,23 +221,22 @@ fn emit_path_segs(
 
     let lookup = scope.has_scope_var(root);
 
-    // Hoisted `<for>` depth-0 frame object guard (`_sv`): emit `_sv?.prop` (9 B) instead of
-    // repeating `(s.v!=null&&typeof s.v==="object"?s.v.prop:void 0)` (56 B).
+    // 2-hop hoisted sub-object fast path (`_o1?.prop` instead of `_ob(_o?.sub)?.prop`).
+    if let Some((ref hr, ref hs, sub_var)) = flags.hoisted_sub {
+        if rest.len() >= 2 && root == hr && rest[0] == hs && rest[1] != "length" {
+            emit_ob_chain(out, sub_var, &rest[1..], imports, flags);
+            return;
+        }
+    }
+
+    // Hoisted `<for>` depth-0 frame object guard (`_sv`): emit `_sv?.prop` or `_ob(_sv?.a)?.b`.
     if matches!(lookup, ScopeLookup::OwnFrame | ScopeLookup::OuterFrame(0))
         && flags.allow_sv
         && !rest.is_empty()
         && rest[0] != "length"
     {
         flags.uses_sv = true;
-        if rest.len() == 1 {
-            push_opt_prop_access(out, "_sv", rest[0]);
-            return;
-        }
-        flags.uses_tmp = true;
-        out.push_str("((_a=");
-        push_opt_prop_access(out, "_sv", rest[0]);
-        out.push(')');
-        emit_path_tail(out, &rest[1..], imports);
+        emit_ob_chain(out, "_sv", rest, imports, flags);
         return;
     }
 
@@ -195,15 +255,7 @@ fn emit_path_segs(
                     s.push(')');
                     s
                 };
-                if rest.len() == 1 {
-                    push_opt_prop_access(out, &obj_expr, rest[0]);
-                    return;
-                }
-                flags.uses_tmp = true;
-                out.push_str("((_a=");
-                push_opt_prop_access(out, &obj_expr, rest[0]);
-                out.push(')');
-                emit_path_tail(out, &rest[1..], imports);
+                emit_ob_chain(out, &obj_expr, rest, imports, flags);
                 return;
             }
             ScopeLookup::Dynamic => {
@@ -212,15 +264,7 @@ fn emit_path_segs(
                 obj_expr.push_str("_rso(h,s,");
                 push_js_string(&mut obj_expr, root);
                 obj_expr.push(')');
-                if rest.len() == 1 {
-                    push_opt_prop_access(out, &obj_expr, rest[0]);
-                    return;
-                }
-                flags.uses_tmp = true;
-                out.push_str("((_a=");
-                push_opt_prop_access(out, &obj_expr, rest[0]);
-                out.push(')');
-                emit_path_tail(out, &rest[1..], imports);
+                emit_ob_chain(out, &obj_expr, rest, imports, flags);
                 return;
             }
             _ => {}
@@ -228,78 +272,47 @@ fn emit_path_segs(
     }
 
     let mut base = String::new();
-    let simple_base = match lookup {
-        ScopeLookup::DirectItem => {
-            base.push('v');
-            true
-        }
-        ScopeLookup::OwnFrame => {
-            base.push_str("s.v");
-            true
-        }
+    match lookup {
+        ScopeLookup::DirectItem => base.push('v'),
+        ScopeLookup::OwnFrame => base.push_str("s.v"),
         ScopeLookup::OuterFrame(hops) => {
             base.push('s');
             for _ in 0..hops {
                 base.push_str(".p");
             }
             base.push_str(".v");
-            false
         }
         ScopeLookup::Host => {
-            emit_host_root(&mut base, root, imports);
-            false
+            if let Some((ref hr, var)) = flags.hoisted_val {
+                if hr == root {
+                    base.push_str(var);
+                } else {
+                    emit_host_root(&mut base, root, imports);
+                }
+            } else {
+                emit_host_root(&mut base, root, imports);
+            }
         }
         ScopeLookup::Dynamic => {
             imports.need("_rs");
             base.push_str("_rs(h,s,");
             push_js_string(&mut base, root);
             base.push(')');
-            false
         }
-    };
+    }
 
     if rest.is_empty() {
         out.push_str(&base);
         return;
     }
 
-    // 2-segment path on a cheap base (`v` or `s.v`) without `_a` temp when non-`length`.
-    if rest.len() == 1 && simple_base && rest[0] != "length" {
-        imports.need("_ob");
-        let mut ob_expr = String::with_capacity(base.len() + 5);
-        ob_expr.push_str("_ob(");
-        ob_expr.push_str(&base);
-        ob_expr.push(')');
-        push_opt_prop_access(out, &ob_expr, rest[0]);
-        return;
-    }
-
-    // General unrolled monomorphic chain using function-local `_a`.
-    flags.uses_tmp = true;
-    out.push_str("((_a=");
-    out.push_str(&base);
-    out.push(')');
-    emit_path_tail(out, rest, imports);
-}
-
-fn emit_path_tail(out: &mut String, rest: &[&str], imports: &mut RuntimeImports) {
-    let last_idx = rest.len() - 1;
-    for (idx, &seg) in rest.iter().enumerate() {
-        if idx < last_idx {
-            out.push_str("!=null&&typeof _a===\"object\"&&(_a=");
-            push_prop_access(out, "_a", seg);
-            out.push(')');
-        } else if seg == "length" {
-            imports.need("_ul");
-            out.push_str(
-                "!=null?(typeof _a===\"object\"?_a.length:typeof _a===\"string\"?_ul(_a):void 0):void 0)",
-            );
-        } else {
-            out.push_str("!=null&&typeof _a===\"object\"?");
-            push_prop_access(out, "_a", seg);
-            out.push_str(":void 0)");
-        }
-    }
+    // Wrap base via `_ob(...)` and chain optional property accesses (flat `&&` beyond depth cap).
+    imports.need("_ob");
+    let mut ob_expr = String::with_capacity(base.len() + 5);
+    ob_expr.push_str("_ob(");
+    ob_expr.push_str(&base);
+    ob_expr.push(')');
+    emit_ob_chain(out, &ob_expr, rest, imports, flags);
 }
 
 /// Emit a monomorphic JS expression evaluating `parts` as a concatenated string.
@@ -328,7 +341,6 @@ pub(crate) fn emit_parts_expr(
         return Ok(());
     }
 
-    out.push('(');
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             out.push('+');
@@ -346,7 +358,6 @@ pub(crate) fn emit_parts_expr(
             }
         }
     }
-    out.push(')');
     Ok(())
 }
 
@@ -508,7 +519,6 @@ fn emit_single_test(
         _ => unreachable!(),
     };
 
-    out.push('(');
     emit_path_expr(out, left_path, ec.scope, ec.imports, ec.flags);
     out.push_str(op_str);
     if (op & 8) != 0 {
@@ -523,7 +533,6 @@ fn emit_single_test(
     } else {
         emit_plan_literal(out, &plan[offset + 2]);
     }
-    out.push(')');
     Ok(())
 }
 
@@ -563,11 +572,19 @@ pub(crate) enum HoistedGuard<'a> {
     /// Enclosing guard bound `_u = !rk ? 2 : _hk(h, s, root)` and verified `_u != 0`,
     /// with `obj_var` (`"_o"` or `"_sv"`) holding the object-guarded root value.
     Partial { root: &'a str, obj_var: &'a str },
+    /// Enclosing sub-object guard bound `_u1 = _u > 1 ? 2 : _ho(parent, sub) ? 1 : 0`
+    /// and verified `_u1 != 0`, with `obj_var` (`"_o1"`) holding `_ob(parent?.sub)`.
+    SubPartial {
+        root: &'a str,
+        sub: &'a str,
+        obj_var: &'a str,
+        u_var: &'a str,
+    },
 }
 
 /// Emit a runtime `hasStateRoot` guard expression for `path_refs` when `rk` is true,
 /// omitting any `PathSpec::Single(k)` already guaranteed by an enclosing hoisted guard
-/// and shortening hoisted 2-segment member checks to `_u>1||_ho(obj,"prop")`.
+/// and shortening hoisted 2-segment/3-segment member checks to `_u>1||_ho(obj,"prop")`.
 /// Returns `true` if a guard condition was written to `out`.
 pub(crate) fn emit_paths_known_guard_skip(
     out: &mut String,
@@ -580,7 +597,11 @@ pub(crate) fn emit_paths_known_guard_skip(
         return Ok(false);
     }
     let skip_root = match hoisted {
-        Some(HoistedGuard::Single(r) | HoistedGuard::Partial { root: r, .. }) => Some(r),
+        Some(
+            HoistedGuard::Single(r)
+            | HoistedGuard::Partial { root: r, .. }
+            | HoistedGuard::SubPartial { root: r, .. },
+        ) => Some(r),
         None => None,
     };
     let mut seen: BTreeSet<usize> = BTreeSet::new();
@@ -592,6 +613,13 @@ pub(crate) fn emit_paths_known_guard_skip(
                 continue;
             }
         }
+        if let (Some(HoistedGuard::SubPartial { root, sub, .. }), PathSpec::Multi(segs)) =
+            (hoisted, path)
+        {
+            if segs.len() == 2 && segs[0] == root && segs[1] == sub {
+                continue;
+            }
+        }
         if seen.insert(idx) {
             unique.push(idx);
         }
@@ -600,8 +628,8 @@ pub(crate) fn emit_paths_known_guard_skip(
         return Ok(false);
     }
 
-    if let Some(HoistedGuard::Partial { root, obj_var }) = hoisted {
-        if emit_all_hoisted_member_guard(out, &unique, paths, imports, (root, obj_var)) {
+    if let Some(h) = hoisted {
+        if emit_all_hoisted_guard(out, &unique, paths, imports, h) {
             return Ok(true);
         }
     }
@@ -616,18 +644,8 @@ pub(crate) fn emit_paths_known_guard_skip(
         if i > 0 {
             out.push_str("&&");
         }
-        if let (Some(HoistedGuard::Partial { root, obj_var }), PathSpec::Multi(segs)) =
-            (hoisted, path)
-        {
-            if segs.len() == 2 && segs[0] == root && segs[1] != "length" {
-                imports.need("_ho");
-                out.push_str("(_u>1||_ho(");
-                out.push_str(obj_var);
-                out.push(',');
-                push_js_string(out, &segs[1]);
-                out.push_str("))");
-                continue;
-            }
+        if emit_one_hoisted_check(out, path, imports, hoisted) {
+            continue;
         }
         out.push_str("_hs(h,s,");
         emit_path_spec_literal(out, path);
@@ -639,40 +657,110 @@ pub(crate) fn emit_paths_known_guard_skip(
     Ok(true)
 }
 
-fn emit_all_hoisted_member_guard(
+fn emit_one_hoisted_check(
+    out: &mut String,
+    path: &PathSpec,
+    imports: &mut RuntimeImports,
+    hoisted: Option<HoistedGuard<'_>>,
+) -> bool {
+    let PathSpec::Multi(segs) = path else {
+        return false;
+    };
+    match hoisted {
+        Some(HoistedGuard::Partial { root, obj_var })
+            if segs.len() == 2 && segs[0] == root && segs[1] != "length" =>
+        {
+            imports.need("_ho");
+            out.push_str("(_u>1||_ho(");
+            out.push_str(obj_var);
+            out.push(',');
+            push_js_string(out, &segs[1]);
+            out.push_str("))");
+            true
+        }
+        Some(HoistedGuard::SubPartial {
+            root,
+            sub,
+            obj_var,
+            u_var,
+        }) if segs.len() == 3 && segs[0] == root && segs[1] == sub && segs[2] != "length" => {
+            imports.need("_ho");
+            out.push('(');
+            out.push_str(u_var);
+            out.push_str(">1||_ho(");
+            out.push_str(obj_var);
+            out.push(',');
+            push_js_string(out, &segs[2]);
+            out.push_str("))");
+            true
+        }
+        _ => false,
+    }
+}
+
+fn emit_all_hoisted_guard(
     out: &mut String,
     unique: &[usize],
     paths: &[PathSpec],
     imports: &mut RuntimeImports,
-    (root, obj_var): (&str, &str),
+    hoisted: HoistedGuard<'_>,
 ) -> bool {
-    let mut props: Vec<&str> = Vec::with_capacity(unique.len());
+    let (u_var, root, sub_opt, obj_var) = match hoisted {
+        HoistedGuard::Partial { root, obj_var } => ("_u", root, None, obj_var),
+        HoistedGuard::SubPartial {
+            root,
+            sub,
+            obj_var,
+            u_var,
+        } => (u_var, root, Some(sub), obj_var),
+        HoistedGuard::Single(_) => return false,
+    };
+    // Verify every path belongs to this hoisted root (so `u_var > 1` guarantees all are known).
     for &idx in unique {
-        match paths.get(idx) {
-            Some(PathSpec::Multi(segs))
-                if segs.len() == 2 && segs[0] == root && segs[1] != "length" =>
-            {
-                props.push(segs[1].as_str());
+        let Some(PathSpec::Multi(segs)) = paths.get(idx) else {
+            return false;
+        };
+        if segs.first().map(String::as_str) != Some(root) {
+            return false;
+        }
+        if let Some(sub) = sub_opt {
+            if segs.get(1).map(String::as_str) != Some(sub) {
+                return false;
             }
-            _ => return false,
         }
     }
-    imports.need("_ho");
-    out.push_str("_u>1||");
-    if props.len() > 1 {
+    out.push_str(u_var);
+    out.push_str(">1||");
+    if unique.len() > 1 {
         out.push('(');
     }
-    for (i, prop) in props.iter().enumerate() {
+    for (i, &idx) in unique.iter().enumerate() {
         if i > 0 {
             out.push_str("&&");
         }
-        out.push_str("_ho(");
-        out.push_str(obj_var);
-        out.push(',');
-        push_js_string(out, prop);
-        out.push(')');
+        let Some(PathSpec::Multi(segs)) = paths.get(idx) else {
+            continue;
+        };
+        let direct_prop = match sub_opt {
+            None if segs.len() == 2 && segs[1] != "length" => Some(segs[1].as_str()),
+            Some(_) if segs.len() == 3 && segs[2] != "length" => Some(segs[2].as_str()),
+            _ => None,
+        };
+        if let Some(prop) = direct_prop {
+            imports.need("_ho");
+            out.push_str("_ho(");
+            out.push_str(obj_var);
+            out.push(',');
+            push_js_string(out, prop);
+            out.push(')');
+        } else {
+            imports.need("_hs");
+            out.push_str("_hs(h,s,");
+            emit_path_spec_literal(out, &paths[idx]);
+            out.push(')');
+        }
     }
-    if props.len() > 1 {
+    if unique.len() > 1 {
         out.push(')');
     }
     true

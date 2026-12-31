@@ -65,7 +65,7 @@ export type AotPatchFn = (
 
 /** Compact data-driven descriptor for shared `_bm`/`_by` mount & hydrate functions. */
 export type AotBlockDef = readonly [
-  /** bit 0: hasCE, bit 1: isRoot, bit 2: needsEls */
+  /** bit 0: hasCE, bit 1: isRoot, bit 2: needsEls, bit 3: isLazy */
   flags: number,
   /** total target slots (`txLen + attrEls.length`) */
   tc: number,
@@ -79,10 +79,14 @@ export type AotBlockDef = readonly [
   txHydrate?: readonly number[] | 0,
   /** conditional entries `[spec, parentIdx, beforeIdx, ...]` or lazy getter for rare cycle (`0` if none) */
   conds?: readonly (AotBlockSpec | string | number)[] | (() => readonly (AotBlockSpec | string | number)[]) | 0,
-  /** event table for `_evs` OR shared `_w` wire function (`0` if none) */
-  wire?: readonly unknown[] | ((h: AotHost, v: AotView, s: AotScope | undefined, rt: Node, e: readonly (Node | undefined)[] | null) => void) | 0,
-  /** non-virtual repeat entries `[kind, spec, itemVar, keyFn, parentIdx, beforeIdx, colPath, colRead, ...]` (`0` if none) */
+  /** event table for `_evs` OR `[_wr, eventsOr0, elemIdx, refName, ...]` (`0` if none) */
+  wire?: readonly unknown[] | 0,
+  /** repeat entries `[kind, spec, itemVar, keyFn, parentIdx, beforeIdx, colPath, colRead, ...]` (`0` if none) */
   reps?: readonly unknown[] | (() => readonly unknown[]) | 0,
+  /** SSR hydration prime spec: `[_pr, slot, attrName, pathOr0, ...]` or callback (`0` if none) */
+  prime?: readonly unknown[] | ((h: AotHost, v: AotView, s?: AotScope) => void) | 0,
+  /** virtualized repeat plans: `[_vp, repIdx, plan, scrollRootIdxOrNeg1, stickyFnOr0, ...]` (`0` if none) */
+  vp?: readonly unknown[] | 0,
 ];
 
 /** Compiled general section descriptor (component root, `<if>`, or non-leaf `<for>`). */
@@ -115,10 +119,10 @@ export interface AotBlockSpec {
 
 /** Compiler-emitted metadata for one `<if lazy>` region. */
 export interface AotLazyRegionMeta {
-  /** Trigger kind: `1` = intent, `2` = idle, `3` = eager, `4` = demand. */
-  readonly t: number;
-  /** Owning component tag name. */
-  readonly o: string;
+  /** Trigger kind: `1` = intent, `2` = idle, `3` = eager, `4` (or omitted) = demand. */
+  readonly t?: number;
+  /** Owning component tag name (omitted when identical to the prefix before `::` in the region ID). */
+  readonly o?: string;
   /** Condition root path names (`$prefetch(path)`). */
   readonly p?: readonly string[];
   /** Exclusive Link stylesheet hrefs (or numeric indices into `_rll` `hrefs` table) to preload. */

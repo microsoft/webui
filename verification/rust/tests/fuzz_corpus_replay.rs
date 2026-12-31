@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use webui::{emit_js_client, JsClientOptions};
+use webui_codegen_js::client::compact_client_html;
 use webui_css::{minify_css, CssMinifyOptions};
 use webui_handler::{BoundaryMode, Protocol, SessionOptions, StreamingSession, WebUIHandler};
 use webui_parser::{ComponentRegistration, HtmlParser};
@@ -222,6 +223,31 @@ fn replay_fuzz_client_codegen_corpus() {
                     assert!(
                         !file.content.contains("eval(") && !file.content.contains("new Function"),
                         "AOT client codegen emitted forbidden dynamic code on fuzz seed"
+                    );
+                    assert!(
+                        !file.content.to_ascii_lowercase().contains("</script"),
+                        "AOT client codegen leaked raw </script breakout on fuzz seed"
+                    );
+                }
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(template_json) {
+                let mut htmls = Vec::new();
+                if let Some(h) = val.get("h").and_then(Value::as_str) {
+                    htmls.push(h);
+                }
+                if let Some(blocks) = val.get("b").and_then(Value::as_array) {
+                    for b in blocks {
+                        if let Some(h) = b.get("h").and_then(Value::as_str) {
+                            htmls.push(h);
+                        }
+                    }
+                }
+                for h in htmls {
+                    let once = compact_client_html(h);
+                    let twice = compact_client_html(&once);
+                    assert_eq!(
+                        once, twice,
+                        "compact_client_html failed idempotency on fuzz seed: {h}"
                     );
                 }
             }

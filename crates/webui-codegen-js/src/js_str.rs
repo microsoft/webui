@@ -5,28 +5,30 @@
 
 use std::fmt::Write as _;
 
-/// Append `input` as a double-quoted JavaScript string literal (`"..."`) to `out`.
-///
-/// Escapes quotes, backslashes, control characters, line/paragraph separators
-/// (U+2028/U+2029), and `</` sequences so the emitted ESM can even be safely
-/// embedded in inline `<script>` contexts without breaking tokenization.
-pub(crate) fn push_js_string(out: &mut String, input: &str) {
-    out.push('"');
+#[inline]
+fn is_close_script_at(bytes: &[u8], lt_pos: usize) -> bool {
+    lt_pos + 8 <= bytes.len() && bytes[lt_pos..lt_pos + 8].eq_ignore_ascii_case(b"</script")
+}
+
+fn push_js_string_quoted(out: &mut String, input: &str, quote: u8) {
+    out.push(char::from(quote));
     let bytes = input.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         let esc = match b {
-            b'"' => Some("\\\""),
+            b'"' if quote == b'"' => Some("\\\""),
+            b'\'' if quote == b'\'' => Some("\\'"),
             b'\\' => Some("\\\\"),
             b'\n' => Some("\\n"),
             b'\r' => Some("\\r"),
             b'\t' => Some("\\t"),
             0x08 => Some("\\b"),
             0x0C => Some("\\f"),
-            // Escape `</` as `<\/` so generated JS never contains `</script>`.
-            b'/' if i > 0 && bytes[i - 1] == b'<' => Some("\\/"),
+            // Escape `</script` (case-insensitive) as `<\/script` so generated JS
+            // can never terminate an enclosing `<script>` tag.
+            b'/' if i > 0 && is_close_script_at(bytes, i - 1) => Some("\\/"),
             0x00..=0x1F => {
                 if start < i {
                     out.push_str(&input[start..i]);
@@ -69,7 +71,32 @@ pub(crate) fn push_js_string(out: &mut String, input: &str) {
     if start < input.len() {
         out.push_str(&input[start..]);
     }
-    out.push('"');
+    out.push(char::from(quote));
+}
+
+/// Append `input` as a double-quoted JavaScript string literal (`"..."`) to `out`.
+///
+/// Escapes quotes, backslashes, control characters, line/paragraph separators
+/// (U+2028/U+2029), and `</script` sequences so the emitted ESM can even be safely
+/// embedded in inline `<script>` contexts without breaking tokenization.
+pub(crate) fn push_js_string(out: &mut String, input: &str) {
+    push_js_string_quoted(out, input, b'"');
+}
+
+/// Append `input` as a compact JavaScript string literal, choosing single quotes (`'...'`)
+/// whenever `input` contains more double quotes than single quotes (eliminating `\"`
+/// escapes inside HTML template literals).
+pub(crate) fn push_js_html_string(out: &mut String, input: &str) {
+    let mut dq = 0usize;
+    let mut sq = 0usize;
+    for b in input.bytes() {
+        if b == b'"' {
+            dq += 1;
+        } else if b == b'\'' {
+            sq += 1;
+        }
+    }
+    push_js_string_quoted(out, input, if dq > sq { b'\'' } else { b'"' });
 }
 
 /// HTML-escape the six XSS-critical characters (`& < > " ' /`), matching

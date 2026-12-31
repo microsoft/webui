@@ -543,3 +543,77 @@ pub(crate) fn scan_empty_elements(html: &str, layout: &[usize]) -> Option<Vec<bo
     }
     Some(is_empty)
 }
+
+/// Identify pre-order element ordinals `1..layout.len()` in `html` that are custom
+/// elements (`-` in tag name) or customized built-ins (`is=` attribute).
+///
+/// Returns `None` conservatively if `html` uses tags that can diverge from 1:1
+/// pre-order start-tag counting (e.g., `<template>` or auto-closing tables).
+#[must_use]
+pub(crate) fn scan_custom_element_ordinals(html: &str, layout: &[usize]) -> Option<Vec<bool>> {
+    if layout.len() <= 1 {
+        return Some(vec![false; layout.len()]);
+    }
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut is_ce = vec![false; layout.len()];
+    let mut slot = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if i + 3 < len && &bytes[i..i + 4] == b"<!--" {
+            i += 4;
+            while i + 2 < len && &bytes[i..i + 3] != b"-->" {
+                i += 1;
+            }
+            i = (i + 3).min(len);
+            continue;
+        }
+        if i + 1 >= len || bytes[i + 1] == b'/' || bytes[i + 1] == b'!' || bytes[i + 1] == b'?' {
+            while i < len && bytes[i] != b'>' {
+                i += 1;
+            }
+            i = (i + 1).min(len);
+            continue;
+        }
+        let start = i + 1;
+        if !bytes[start].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < len
+            && !bytes[end].is_ascii_whitespace()
+            && bytes[end] != b'>'
+            && bytes[end] != b'/'
+        {
+            end += 1;
+        }
+        let tag = &html[start..end];
+        if tag.eq_ignore_ascii_case("template")
+            || tag.eq_ignore_ascii_case("table")
+            || tag.eq_ignore_ascii_case("script")
+            || tag.eq_ignore_ascii_case("style")
+            || tag.eq_ignore_ascii_case("textarea")
+            || tag.eq_ignore_ascii_case("title")
+            || tag.eq_ignore_ascii_case("noscript")
+        {
+            return None;
+        }
+        let (next_i, _, has_is) = scan_start_tag_attrs(bytes, end)?;
+        slot += 1;
+        if slot >= layout.len() {
+            return None;
+        }
+        if tag.contains('-') || has_is {
+            is_ce[slot] = true;
+        }
+        i = next_i;
+    }
+
+    (slot == layout.len() - 1).then_some(is_ce)
+}

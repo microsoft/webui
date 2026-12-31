@@ -7,8 +7,9 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::fmt::Write as _;
 
 use crate::client::expr::RuntimeImports;
+use crate::client::html_compact::compact_client_html;
 use crate::client::parse_meta::{BlockMeta, BlueprintMeta};
-use crate::js_str::{push_js_string, push_prop_access};
+use crate::js_str::{push_js_html_string, push_js_string, push_opt_prop_access, push_prop_access};
 use crate::CodegenError;
 
 /// Inputs describing one leaf `<for>` row block to emit.
@@ -132,17 +133,22 @@ pub(crate) fn emit_leaf_row_block(
     }
 
     let _ = write!(out, "const _lh{ci}_{bi}={{h:");
-    push_js_string(out, &block.html);
+    let compacted_html = compact_client_html(&block.html);
+    push_js_html_string(out, &compacted_html);
     out.push_str("};\n");
+    let _ = writeln!(out, "let _le{ci}_{bi};");
+
+    // Emit mount function `_lm{ci}_{bi}(v)`
+    let _ = writeln!(out, "function _lm{ci}_{bi}(v){{");
     if slot_plan.pre_tx_slots.is_empty() {
         let _ = writeln!(
             out,
-            "let _le{ci}_{bi};\nconst _lt{ci}_{bi}=()=>_le{ci}_{bi}||(_le{ci}_{bi}=_el(_lh{ci}_{bi}));"
+            "  const _n0=(_le{ci}_{bi}||(_le{ci}_{bi}=_el(_lh{ci}_{bi}))).cloneNode(true);"
         );
     } else {
         let _ = write!(
             out,
-            "let _le{ci}_{bi};\nconst _lt{ci}_{bi}=()=>_le{ci}_{bi}||(_le{ci}_{bi}=_el(_lh{ci}_{bi},["
+            "  const _n0=(_le{ci}_{bi}||(_le{ci}_{bi}=_el(_lh{ci}_{bi},["
         );
         for (i, &op) in bp.ops.iter().enumerate() {
             if i > 0 {
@@ -157,26 +163,28 @@ pub(crate) fn emit_leaf_row_block(
             }
             let _ = write!(out, "{slot}");
         }
-        out.push_str("]));\n");
+        out.push_str("]))).cloneNode(true);\n");
     }
-
-    // Emit mount function `_lm{ci}_{bi}(v)`
-    let _ = writeln!(out, "function _lm{ci}_{bi}(v){{");
-    let _ = writeln!(
-        out,
-        "  const _n0=(_le{ci}_{bi}||_lt{ci}_{bi}()).cloneNode(true);"
-    );
     emit_bp_walk_vars(out, &bp.ops, &slot_plan.walk_direct);
     for (i, &slot) in bp.tx_s.iter().enumerate() {
         if !slot_plan.sole_text[i] {
             let _ = writeln!(out, "  const _t{i}=_n{slot}.firstChild;");
         }
     }
-    out.push_str("  const _o=typeof v===\"object\"&&v;\n");
-    for (pi, name) in prop_names.iter().enumerate() {
-        let _ = write!(out, "  const _v{pi}=_o?");
-        push_prop_access(out, "_o", name);
-        out.push_str(":void 0;\n");
+    if prop_names.len() >= 2 {
+        out.push_str("  const _o=v&&typeof v===\"object\"?v:void 0;\n");
+        for (pi, name) in prop_names.iter().enumerate() {
+            let _ = write!(out, "  const _v{pi}=");
+            push_opt_prop_access(out, "_o", name);
+            out.push_str(";\n");
+        }
+    } else {
+        out.push_str("  const _o=typeof v===\"object\"&&v;\n");
+        for (pi, name) in prop_names.iter().enumerate() {
+            let _ = write!(out, "  const _v{pi}=_o?");
+            push_prop_access(out, "_o", name);
+            out.push_str(":void 0;\n");
+        }
     }
     for (pi, &needs_str) in prop_needs_str.iter().enumerate() {
         if needs_str {
@@ -260,11 +268,20 @@ pub(crate) fn emit_leaf_row_block(
 
     // Emit patch function `_lp{ci}_{bi}(r, v)`
     let mut patch_body = String::new();
-    patch_body.push_str("  const _o=typeof v===\"object\"&&v;\n");
-    for (pi, name) in prop_names.iter().enumerate() {
-        let _ = write!(patch_body, "  const _v{pi}=_o?");
-        push_prop_access(&mut patch_body, "_o", name);
-        patch_body.push_str(":void 0;\n");
+    if prop_names.len() >= 2 {
+        patch_body.push_str("  const _o=v&&typeof v===\"object\"?v:void 0;\n");
+        for (pi, name) in prop_names.iter().enumerate() {
+            let _ = write!(patch_body, "  const _v{pi}=");
+            push_opt_prop_access(&mut patch_body, "_o", name);
+            patch_body.push_str(";\n");
+        }
+    } else {
+        patch_body.push_str("  const _o=typeof v===\"object\"&&v;\n");
+        for (pi, name) in prop_names.iter().enumerate() {
+            let _ = write!(patch_body, "  const _v{pi}=_o?");
+            push_prop_access(&mut patch_body, "_o", name);
+            patch_body.push_str(":void 0;\n");
+        }
     }
     let mut uses_lt = false;
     let mut uses_fc_tmp = false;
@@ -753,13 +770,13 @@ mod tests {
         assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
 
         assert!(
-            out.contains("_el(_lh0_0))"),
+            out.contains("_el(_lh0_0))).cloneNode(true);"),
             "empty sole-text leaf should omit ops/txSlots from _el: {out}"
         );
         assert!(
-            out.contains("const _n0=(_le0_0||_lt0_0()).cloneNode(true);")
+            out.contains("const _n0=(_le0_0||(_le0_0=_el(_lh0_0))).cloneNode(true);")
                 && out.contains("const _n1=_n0.firstChild;"),
-            "expected cached clone and direct firstChild walk in _lm: {out}"
+            "expected inline cached clone and direct firstChild walk in _lm: {out}"
         );
         assert!(
             out.contains("if(_s0)_n1.textContent=_s0;"),

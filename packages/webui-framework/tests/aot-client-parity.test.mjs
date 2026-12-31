@@ -18,7 +18,7 @@ import http from "node:http";
 import os from "node:os";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   CHROMIUM_BENCH_ARGS,
   bundleBrowserEntry,
@@ -190,6 +190,7 @@ async function compileAotApp({
     tmp,
     ssrHtml,
     aotJs: aotBundle.outputText,
+    jsClientFiles: built.jsClientFiles,
     cleanup: () => rm(tmp, { force: true, recursive: true }),
   };
 }
@@ -2364,4 +2365,775 @@ test("nested $flush() inside parent <if>/<for> commits child <if>, general <for>
     await dual.cleanup();
   }
 });
+
+test("Checkpoint 1 Chromium DOM & runtime parity: compiled HTML5 compaction vs SSR DOM equivalence, _db :prop + w-ref, _dd bitmask descent, and 2-hop _o1/_po", async () => {
+  const initialState = {
+    items: ["alpha", "beta"],
+    cfg: { mode: "compact" },
+    vm: {
+      brief: { title: "Hello", subtitle: "Sub", badge: "NEW" },
+      meta: { deep: { label: "Deep-1" } },
+    },
+    k1: "A",
+    k2: "B",
+    k3: "C",
+    k4: "D",
+    open: true,
+    d1: "One",
+    d2: "Two",
+    d3: "Three",
+  };
+  const dual = await compileAotApp({
+    dom: "light",
+    css: "style",
+    initialState,
+    componentImports: [
+      "cp1-child/cp1-child.ts",
+      "cp1-host/cp1-host.ts",
+    ],
+    files: {
+      "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><cp1-host></cp1-host><script type="module" src="/app.js"></script></body></html>`,
+      "cp1-child/cp1-child.html": `<template><div class="child-box" data-mode="{{config.mode}}"><span>{{items.length}}</span></div></template>`,
+      "cp1-child/cp1-child.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class Cp1Child extends WebUIElement {
+          @observable items: string[] = [];
+          @observable config: { mode?: string } = {};
+        }
+        Cp1Child.define("cp1-child");
+      `,
+      "cp1-host/cp1-host.html": `<template>
+        <div class="surface" data-empty="" data-title="{{vm.brief.title}}" data-sub="{{vm.brief.subtitle}}" data-badge="{{vm.brief.badge}}">
+          <input w-ref={fieldRef} type="text" name="q" disabled="" />
+          <a class="home-link" href="/">Root</a>
+          <a class="search-link" href="./search?a=1&b=2">Search</a>
+          <a class="query-link" href="https://x.test/?a=1&b=2">Query</a>
+          <svg class="ic" width="16" height="16" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path d="M1 2" fill="none" /><use href="/icons.svg#mail"></use></svg>
+          <svg class="fo-svg"><foreignObject><input class="fo-input" type="text" disabled="" /></foreignObject><rect class="fo-rect" data-a="" /></svg>
+          <math class="eq"><mrow><mi class="var">x</mi><mo>=</mo><mn>1</mn></mrow></math>
+          <cp1-child w-ref={childRef} :items="{{items}}" :config="{{cfg}}"></cp1-child>
+          <span class="deep-val">{{vm.meta.deep.label}}</span>
+          <p class="pb-row"><span>{{k1}}</span><span>{{k2}}</span><span>{{k3}}</span><span>{{k4}}</span></p>
+          <if condition="open"><div class="dd-box" w-ref={innerRef}><em>{{d1}}</em><em>{{d2}}</em><em>{{d3}}</em></div></if>
+        </div>
+      </template>`,
+      "cp1-host/cp1-host.ts": `
+        import { WebUIElement, observable } from "@microsoft/webui-framework";
+        export class Cp1Host extends WebUIElement {
+          fieldRef?: HTMLInputElement;
+          childRef?: HTMLElement & { items: string[]; config: { mode?: string } };
+          innerRef?: HTMLElement;
+          @observable items: string[] = [];
+          @observable cfg: { mode?: string } = {};
+          @observable vm: {
+            brief?: { title?: string; subtitle?: string; badge?: string };
+            meta?: { deep?: { label?: string } };
+          } = {};
+          @observable k1 = "";
+          @observable k2 = "";
+          @observable k3 = "";
+          @observable k4 = "";
+          @observable open = true;
+          @observable d1 = "";
+          @observable d2 = "";
+          @observable d3 = "";
+          protected override hydratedCallback(): void {
+            (window as Record<string, unknown>).__CP1_HOST__ = this;
+          }
+        }
+        Cp1Host.define("cp1-host");
+      `,
+    },
+  });
+
+  // Verify the compiler actually emitted compacted HTML5 template strings in AOT output.
+  const compiledHostJs = Object.values(dual.jsClientFiles).find((c) => c.includes("cp1-host")) ?? "";
+  assert.ok(compiledHostJs.includes("class=surface"), "expected compacted unquoted class=surface");
+  assert.ok(compiledHostJs.includes("data-empty"), "expected compacted empty data-empty attr");
+  assert.ok(compiledHostJs.includes("type=text name=q disabled>"), "expected compacted void <input>");
+  assert.ok(compiledHostJs.includes('href=\\"/\\"') || compiledHostJs.includes('href="/"'), "expected preserved quotes on trailing-slash href");
+  assert.ok(compiledHostJs.includes("data-a/>"), "expected preserved SVG self-closing <rect>");
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__CP1_HOST__));
+
+    const res = await page.evaluate(async (init) => {
+      const serializeTree = (root) => {
+        const walk = (n) => {
+          if (n.nodeType === 3) return { t: 3, v: n.data };
+          if (n.nodeType === 1) {
+            const attrs = [...n.attributes]
+              .map((a) => [a.name, a.value])
+              .sort((a, b) => a[0].localeCompare(b[0]));
+            return {
+              t: 1,
+              tag: n.localName,
+              ns: n.namespaceURI,
+              attrs,
+              ch: [...n.childNodes].map(walk).filter(Boolean),
+            };
+          }
+          return null;
+        };
+        return [...root.childNodes].map(walk).filter(Boolean);
+      };
+
+      const readCompiledCases = (root) => ({
+        svgUseNs: root.querySelector("use")?.namespaceURI,
+        svgUseHref: root.querySelector("use")?.getAttribute("href"),
+        homeHref: root.querySelector(".home-link")?.getAttribute("href"),
+        searchHref: root.querySelector(".search-link")?.getAttribute("href"),
+        queryHref: root.querySelector(".query-link")?.getAttribute("href"),
+        emptyAttr: root.querySelector(".surface")?.getAttribute("data-empty"),
+        foInputNs: root.querySelector(".fo-input")?.namespaceURI,
+        foInputDisabled: root.querySelector(".fo-input")?.disabled,
+        rectNs: root.querySelector(".fo-rect")?.namespaceURI,
+        rectEmptyAttr: root.querySelector(".fo-rect")?.getAttribute("data-a"),
+        mathNs: root.querySelector("math")?.namespaceURI,
+        mathMiNs: root.querySelector("math mi")?.namespaceURI,
+        mathText: root.querySelector("math")?.textContent,
+      });
+
+      // 1. Compare REAL Rust SSR DOM against REAL `html_compact.rs`-compiled client mount
+      //    for identical initial state across every element, attribute, text, and namespaceURI.
+      const host = window.__CP1_HOST__;
+      const freshInitial = document.createElement("cp1-host");
+      Object.assign(freshInitial, structuredClone(init));
+      document.body.appendChild(freshInitial);
+      await freshInitial.$whenRendered();
+      const ssrTree = serializeTree(host.querySelector(".surface"));
+      const compiledTree = serializeTree(freshInitial.querySelector(".surface"));
+      const ssrVsCompiledTreeEqual = JSON.stringify(ssrTree) === JSON.stringify(compiledTree);
+      const ssrCompiledCases = readCompiledCases(host);
+      const freshInitialCompiledCases = readCompiledCases(freshInitial);
+      freshInitial.remove();
+
+      // 2. Verify SSR hydration via `_db` refs tuple, `:prop` prime, and client mount clone!
+      const ssrChildLen = host.childRef?.querySelector("span")?.textContent;
+      const ssrChildMode = host.childRef?.querySelector(".child-box")?.getAttribute("data-mode");
+      const ssrRefsOk = host.fieldRef?.tagName === "INPUT"
+        && host.fieldRef.disabled === true
+        && host.childRef?.localName === "cp1-child"
+        && host.innerRef?.className === "dd-box";
+
+      // 3. Mutate 2-hop `_o1`/`_po`, 4-seg `_ob`, `_pb`, `_dd` descent, `:prop`, and toggle `<if>`!
+      host.items = ["a", "b", "c", "d"];
+      host.cfg = { mode: "expanded" };
+      host.vm = {
+        brief: { title: "Updated", subtitle: "Sub2", badge: "HOT" },
+        meta: { deep: { label: "Deep-2" } },
+      };
+      host.k1 = "X";
+      host.k4 = "Z";
+      host.d1 = "Eins";
+      host.d3 = "Drei";
+      await host.$whenRendered();
+      const updated = {
+        childLen: host.childRef?.querySelector("span")?.textContent,
+        childMode: host.childRef?.querySelector(".child-box")?.getAttribute("data-mode"),
+        title: host.querySelector(".surface")?.getAttribute("data-title"),
+        sub: host.querySelector(".surface")?.getAttribute("data-sub"),
+        badge: host.querySelector(".surface")?.getAttribute("data-badge"),
+        deep: host.querySelector(".deep-val")?.textContent,
+        pb: [...host.querySelectorAll(".pb-row span")].map((s) => s.textContent),
+        dd: [...host.querySelectorAll(".dd-box em")].map((s) => s.textContent),
+        ...readCompiledCases(host),
+      };
+
+      // Toggle `<if>` off -> `innerRef` must clear cleanly via `_db` refs teardown, then back on!
+      host.open = false;
+      await host.$whenRendered();
+      const refCleared = host.innerRef === undefined;
+      host.open = true;
+      await host.$whenRendered();
+      const refRestored = host.innerRef?.className === "dd-box";
+
+      // Client-side fresh mount (exercises `_bm` with compacted HTML5, refs tuple, and `:prop`)!
+      const fresh = document.createElement("cp1-host");
+      fresh.items = ["one"];
+      fresh.cfg = { mode: "fresh" };
+      fresh.vm = { brief: { title: "Fresh", subtitle: "FSub", badge: "F" }, meta: { deep: { label: "DF" } } };
+      fresh.k1 = "1"; fresh.k2 = "2"; fresh.k3 = "3"; fresh.k4 = "4";
+      fresh.open = true;
+      fresh.d1 = "A1"; fresh.d2 = "A2"; fresh.d3 = "A3";
+      document.body.appendChild(fresh);
+      await fresh.$whenRendered();
+      const freshCheck = {
+        refOk: fresh.fieldRef?.tagName === "INPUT" && fresh.innerRef?.className === "dd-box",
+        childMode: fresh.childRef?.querySelector(".child-box")?.getAttribute("data-mode"),
+        childLen: fresh.childRef?.querySelector("span")?.textContent,
+        deep: fresh.querySelector(".deep-val")?.textContent,
+        ...readCompiledCases(fresh),
+      };
+      fresh.remove();
+
+      return {
+        ssrVsCompiledTreeEqual,
+        ssrCompiledCases,
+        freshInitialCompiledCases,
+        ssrChildLen,
+        ssrChildMode,
+        ssrRefsOk,
+        updated,
+        refCleared,
+        refRestored,
+        freshCheck,
+      };
+    }, initialState);
+
+    const expectedCompiledCases = {
+      svgUseNs: "http://www.w3.org/2000/svg",
+      svgUseHref: "/icons.svg#mail",
+      homeHref: "/",
+      searchHref: "./search?a=1&b=2",
+      queryHref: "https://x.test/?a=1&b=2",
+      emptyAttr: "",
+      foInputNs: "http://www.w3.org/1999/xhtml",
+      foInputDisabled: true,
+      rectNs: "http://www.w3.org/2000/svg",
+      rectEmptyAttr: "",
+      mathNs: "http://www.w3.org/1998/Math/MathML",
+      mathMiNs: "http://www.w3.org/1998/Math/MathML",
+      mathText: "x=1",
+    };
+
+    assert.equal(
+      res.ssrVsCompiledTreeEqual,
+      true,
+      "Chromium DOM from compiled html_compact.rs output must be 100% identical to Rust SSR DOM",
+    );
+    assert.deepEqual(res.ssrCompiledCases, expectedCompiledCases);
+    assert.deepEqual(res.freshInitialCompiledCases, expectedCompiledCases);
+    assert.equal(res.ssrChildLen, "2");
+    assert.equal(res.ssrChildMode, "compact");
+    assert.equal(res.ssrRefsOk, true);
+    assert.deepEqual(res.updated, {
+      childLen: "4",
+      childMode: "expanded",
+      title: "Updated",
+      sub: "Sub2",
+      badge: "HOT",
+      deep: "Deep-2",
+      pb: ["X", "B", "C", "Z"],
+      dd: ["Eins", "Two", "Drei"],
+      ...expectedCompiledCases,
+    });
+    assert.equal(res.refCleared, true);
+    assert.equal(res.refRestored, true);
+    assert.deepEqual(res.freshCheck, {
+      refOk: true,
+      childMode: "fresh",
+      childLen: "1",
+      deep: "DF",
+      ...expectedCompiledCases,
+    });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
+test("Derived routeLoaders runtime parity: generated routes.client.mjs _bL()/_j joining, ancestor chains, and single-loader reuse", async () => {
+  const { buildWebuiProtocol } = await loadWorkspaceWebui();
+  const cleanups = [];
+
+  const evalGeneratedRoutes = async (files) => {
+    const tmp = await mkdtemp(resolve(os.tmpdir(), "webui-routes-eval-"));
+    cleanups.push(() => rm(tmp, { force: true, recursive: true }));
+    const srcDir = resolve(tmp, "src");
+    await mkdir(srcDir, { recursive: true });
+    for (const [rel, content] of Object.entries(files)) {
+      const full = resolve(srcDir, rel);
+      await mkdir(dirname(full), { recursive: true });
+      await writeFile(full, content, "utf8");
+    }
+    const built = buildWebuiProtocol({
+      appDir: srcDir,
+      entry: "index.html",
+      css: "style",
+      dom: "light",
+      plugin: "webui",
+    });
+    const routesCode = built.jsClientFiles?.["aot/routes.client.mjs"];
+    assert.ok(routesCode, "expected generated aot/routes.client.mjs");
+
+    const events = [];
+    globalThis.__WEBUI_ROUTE_TEST_LOG__ = events;
+
+    const stubRuntimePath = resolve(tmp, "stub-runtime.mjs");
+    await writeFile(
+      stubRuntimePath,
+      `export function _rb(fn) { globalThis.__WEBUI_ROUTE_TEST_LOG__.push("batch:start"); fn(); globalThis.__WEBUI_ROUTE_TEST_LOG__.push("batch:end"); }\n`,
+      "utf8",
+    );
+
+    const aotRoutesDir = resolve(tmp, "aot", "routes");
+    await mkdir(aotRoutesDir, { recursive: true });
+    for (const relPath of Object.keys(built.jsClientFiles)) {
+      if (relPath.startsWith("aot/routes/") && relPath.endsWith(".client.mjs")) {
+        const slug = relPath.slice("aot/routes/".length, -".client.mjs".length);
+        await writeFile(
+          resolve(tmp, relPath),
+          `globalThis.__WEBUI_ROUTE_TEST_LOG__.push(${JSON.stringify(`import:${slug}`)});\nexport const routePath = ${JSON.stringify(slug)};\nexport function registerRoute() { globalThis.__WEBUI_ROUTE_TEST_LOG__.push(${JSON.stringify(`register:${slug}`)}); }\n`,
+          "utf8",
+        );
+      }
+    }
+
+    const rewritten = routesCode.replace(
+      /["']@microsoft\/webui-framework\/aot-runtime\.js["']/,
+      JSON.stringify(pathToFileURL(stubRuntimePath).href),
+    );
+    const routesFile = resolve(tmp, "aot", "routes.client.mjs");
+    await writeFile(routesFile, rewritten, "utf8");
+
+    const mod = await import(`${pathToFileURL(routesFile).href}?t=${Date.now()}`);
+    return { mod, events };
+  };
+
+  try {
+    // 1. Nested routes: `./profile` -> `/account/profile`, absolute `/settings` -> `/settings`,
+    //    dynamic `/users/:id`, and ancestor+leaf chain loading.
+    const nested = await evalGeneratedRoutes({
+      "index.html": `<!DOCTYPE html><html><body>
+        <route path="/account" component="account-shell">
+          <route path="./profile" component="profile-view"></route>
+          <route path="/settings" component="settings-view"></route>
+        </route>
+        <route path="/users/:id" component="user-detail"></route>
+      </body></html>`,
+      "account-shell.html": `<template><section class="acct"><outlet></outlet></section></template>`,
+      "account-shell.ts": `export class AccountShell {}`,
+      "profile-view.html": `<template><p>{{bio}}</p></template>`,
+      "profile-view.ts": `export class ProfileView {}`,
+      "settings-view.html": `<template><p>{{theme}}</p></template>`,
+      "settings-view.ts": `export class SettingsView {}`,
+      "user-detail.html": `<template><h2>{{userName}}</h2></template>`,
+      "user-detail.ts": `export class UserDetail {}`,
+    });
+
+    const keys = Object.keys(nested.mod.routeLoaders).sort();
+    assert.deepEqual(keys, ["/account", "/account/profile", "/settings", "/users/:id"]);
+    assert.equal(Object.hasOwn(nested.mod.routeLoaders, "/account/settings"), false);
+    assert.equal(Object.hasOwn(nested.mod.routeLoaders, "/account/./profile"), false);
+
+    // Loading `/account/profile` must load and batch-register both ancestor `account` and leaf `account-profile`.
+    nested.events.length = 0;
+    const profileMod = await nested.mod.routeLoaders["/account/profile"]();
+    assert.equal(profileMod.routePath, "/account/profile");
+    profileMod.registerRoute();
+    assert.deepEqual(nested.events, [
+      "import:account",
+      "import:account-profile",
+      "batch:start",
+      "register:account",
+      "register:account-profile",
+      "batch:end",
+    ]);
+
+    // Dynamic `/users/:id` matching via `loadRouteAotClient` loads `users-id`.
+    nested.events.length = 0;
+    const matched = await nested.mod.loadRouteAotClient("/users/42");
+    assert.equal(matched, true);
+    assert.deepEqual(nested.events, [
+      "import:users-id",
+      "batch:start",
+      "register:users-id",
+      "batch:end",
+    ]);
+
+    // 2. Reused layout component (`/a` -> `b` both using `shell-view`): `/a/b` reuses `/a`'s single loader directly.
+    const reused = await evalGeneratedRoutes({
+      "index.html": `<!DOCTYPE html><html><body>
+        <route path="/a" component="shell-view">
+          <route path="b" component="shell-view" exact></route>
+        </route>
+      </body></html>`,
+      "shell-view.html": `<template><div class="sh">{{title}}<outlet></outlet></div></template>`,
+      "shell-view.ts": `export class ShellView {}`,
+    });
+
+    assert.deepEqual(Object.keys(reused.mod.routeLoaders).sort(), ["/a", "/a/b"]);
+    assert.equal(
+      reused.mod.routeLoaders["/a/b"],
+      reused.mod.routeLoaders["/a"],
+      "/a/b with empty delta (-1) must reuse parent _l[0] directly",
+    );
+    reused.events.length = 0;
+    const abMod = await reused.mod.routeLoaders["/a/b"]();
+    abMod.registerRoute();
+    assert.deepEqual(reused.events, ["import:a", "register:a"]);
+
+    // 3. Large route graph (>= 24 routes) exercises derived `_bL()`/`_j` runtime evaluation
+    //    with nested `./profile`, absolute `/settings`, dynamic `/users/:id`, and reused `/a/b`.
+    const largeFiles = {
+      "account-shell.html": `<template><section class="acct"><outlet></outlet></section></template>`,
+      "account-shell.ts": `export class AccountShell {}`,
+      "profile-view.html": `<template><p>{{bio}}</p></template>`,
+      "profile-view.ts": `export class ProfileView {}`,
+      "settings-view.html": `<template><p>{{theme}}</p></template>`,
+      "settings-view.ts": `export class SettingsView {}`,
+      "user-detail.html": `<template><h2>{{userName}}</h2></template>`,
+      "user-detail.ts": `export class UserDetail {}`,
+      "shell-view.html": `<template><div class="sh">{{title}}<outlet></outlet></div></template>`,
+      "shell-view.ts": `export class ShellView {}`,
+    };
+    const extraRoutes = [];
+    for (let i = 0; i < 20; i++) {
+      const tag = `extra-page-${i}`;
+      extraRoutes.push(`<route path="/section-workspace-${i}/item-${i}" component="${tag}"></route>`);
+      largeFiles[`${tag}.html`] = `<template><p>{{v${i}}}</p></template>`;
+      largeFiles[`${tag}.ts`] = `export class ExtraPage${i} {}`;
+    }
+    largeFiles["index.html"] = `<!DOCTYPE html><html><body>
+      <route path="/account" component="account-shell">
+        <route path="./profile" component="profile-view"></route>
+        <route path="/settings" component="settings-view"></route>
+      </route>
+      <route path="/users/:id" component="user-detail"></route>
+      <route path="/a" component="shell-view">
+        <route path="b" component="shell-view" exact></route>
+      </route>
+      ${extraRoutes.join("\n")}
+    </body></html>`;
+    const large = await evalGeneratedRoutes(largeFiles);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/account/profile"), true);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/settings"), true);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/users/:id"), true);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/account/settings"), false);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/account/./profile"), false);
+    assert.equal(large.mod.routeLoaders["/a/b"], large.mod.routeLoaders["/a"]);
+    large.events.length = 0;
+    const largeProfile = await large.mod.routeLoaders["/account/profile"]();
+    assert.equal(largeProfile.routePath, "/account/profile");
+    largeProfile.registerRoute();
+    assert.deepEqual(large.events, [
+      "import:account",
+      "import:account-profile",
+      "batch:start",
+      "register:account",
+      "register:account-profile",
+      "batch:end",
+    ]);
+  } finally {
+    delete globalThis.__WEBUI_ROUTE_TEST_LOG__;
+    await Promise.all(cleanups.map((fn) => fn()));
+  }
+});
+
+test("Checkpoint 2 _cl() tuple-collision regression: plain pairs, inline members, and 0 owner shorthand with shared 3-tuples", async () => {
+  const { _cl } = await import("../dist/element/dom.js");
+  const { requireComponentStyles } = await import("../dist/element/style-catalog.js");
+
+  const sm5 = ["_tier-5", "_tier-5.abc.webui.css", ["comp-x", "comp-y"]];
+  const sm6 = ["_tier-6", "_tier-6.def.webui.css", ["comp-z", "comp-w"]];
+
+  // Case 1: plain (id, href) immediately followed by shared 3-tuples `_sm5`, `_sm6`, then owner `(0, href)`
+  const s1 = _cl("owner-a", ["comp-a", "comp-a.hash.webui.css", sm5, sm6, 0, "owner-a.hash.webui.css"]);
+  assert.doesNotThrow(() => requireComponentStyles(s1));
+  assert.deepEqual(s1.closures, { "owner-a": ["comp-a", "_tier-5", "_tier-6", "owner-a"] });
+  assert.deepEqual(s1.resources["comp-a"], { kind: "link", href: "comp-a.hash.webui.css" });
+  assert.deepEqual(s1.resources["_tier-5"], { kind: "link", href: "_tier-5.abc.webui.css", members: ["comp-x", "comp-y"] });
+  assert.deepEqual(s1.resources["_tier-6"], { kind: "link", href: "_tier-6.def.webui.css", members: ["comp-z", "comp-w"] });
+  assert.deepEqual(s1.resources["owner-a"], { kind: "link", href: "owner-a.hash.webui.css" });
+
+  // Case 2: plain (id, href, inlineMembers) immediately followed by shared 3-tuple (both 2- and 3-member inline arrays)
+  const s2 = _cl("owner-b", [
+    "chunk-inline2", "chunk2.hash.webui.css", ["m1", "m2"],
+    "chunk-inline3", "chunk3.hash.webui.css", ["m3", "m4", "m5"],
+    sm5,
+    0, "owner-b.hash.webui.css",
+  ]);
+  assert.doesNotThrow(() => requireComponentStyles(s2));
+  assert.deepEqual(s2.closures, { "owner-b": ["chunk-inline2", "chunk-inline3", "_tier-5", "owner-b"] });
+  assert.deepEqual(s2.resources["chunk-inline2"], { kind: "link", href: "chunk2.hash.webui.css", members: ["m1", "m2"] });
+  assert.deepEqual(s2.resources["chunk-inline3"], { kind: "link", href: "chunk3.hash.webui.css", members: ["m3", "m4", "m5"] });
+  assert.deepEqual(s2.resources["_tier-5"], { kind: "link", href: "_tier-5.abc.webui.css", members: ["comp-x", "comp-y"] });
+
+  // Case 3: owner `(0, href)` immediately followed by shared 3-tuple
+  const s3 = _cl("owner-c", [0, "owner-c.hash.webui.css", sm5]);
+  assert.doesNotThrow(() => requireComponentStyles(s3));
+  assert.deepEqual(s3.closures, { "owner-c": ["owner-c", "_tier-5"] });
+  assert.deepEqual(s3.resources["owner-c"], { kind: "link", href: "owner-c.hash.webui.css" });
+  assert.deepEqual(s3.resources["_tier-5"], { kind: "link", href: "_tier-5.abc.webui.css", members: ["comp-x", "comp-y"] });
+
+  // ISSUE-002 regression: passing `undefined` (`false || undefined`) to `_cond`/`_ce`/`_pc`
+  // must keep `cascade = 0` and forward `descendKey` with `fl = false` (never escalate to full cascade).
+  const { _cond, _ce, _pc, _vp } = await import("../dist/element/diff.js");
+  const { _evs } = await import("../dist/element/dom.js");
+  const calls = [];
+  const makeChild = (tag) => ({
+    s: undefined,
+    n: [],
+    rp: [],
+    cd: [],
+    t: [],
+    up(_h, _v, _s, k, rk, fl) { calls.push({ tag, k, rk, fl }); },
+  });
+  const owner = { cd: [makeChild("c0"), undefined, makeChild("c2")], s: undefined };
+  const fakeHost = { $us: false };
+  _cond(fakeHost, owner, 0, true, {}, false, undefined, "pane");
+  _ce(fakeHost, owner, 0, true, {}, {}, false, undefined, "pane", "pane");
+  _pc(fakeHost, owner, { a: true }, 2, false, undefined, [(2 << 2) | 2, "a", {}], "pane");
+  assert.deepEqual(calls, [
+    { tag: "c0", k: "pane", rk: false, fl: false },
+    { tag: "c0", k: "pane", rk: false, fl: false },
+    { tag: "c2", k: "pane", rk: false, fl: false },
+  ]);
+
+  // Single-listener `_evs` must store listener directly on `view.ls` without allocating a 1-element array.
+  const added = [];
+  const fakeTarget = { nodeType: 1, addEventListener: (ev, l) => added.push([ev, l]) };
+  const listenerHost = { onTap() {}, onOther() {} };
+  const singleView = { ls: undefined };
+  _evs(listenerHost, singleView, undefined, fakeTarget, [fakeTarget], [0, "click", "onTap", 0, 0]);
+  assert.equal(Array.isArray(singleView.ls), false, "single-listener _evs must not allocate an array");
+  assert.equal(singleView.ls?.e, "click");
+  const multiView = { ls: undefined };
+  _evs(listenerHost, multiView, undefined, fakeTarget, [fakeTarget], [
+    0, "click", "onTap", 0, 0,
+    0, "focus", "onOther", 0, 0,
+  ]);
+  assert.equal(Array.isArray(multiView.ls), true);
+  assert.equal(multiView.ls.length, 2);
+
+  // O(1) cursor `_vp` attaches plan fields directly to `rep` with zero tuple allocation.
+  const fakePlan = { v: 1 };
+  const fakeSticky = () => true;
+  const fakeRep = {};
+  const scrollEl = { nodeType: 1 };
+  const ret = _vp(fakeRep, [undefined, scrollEl], fakeTarget, [_vp, 0, fakePlan, 1, fakeSticky], 1);
+  assert.equal(ret, undefined);
+  assert.equal(fakeRep.vp, fakePlan);
+  assert.equal(fakeRep.vs, scrollEl);
+  assert.equal(fakeRep.vsk, fakeSticky);
+});
+
+test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-driven conds, non-adjacent root grouping, child-block _po hoist, and unified _rll", async () => {
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><cp2-live></cp2-live><script type="module" src="/app.js"></script></body></html>`,
+    "cp2-live/cp2-live.html": `<template>
+      <section class="wrap" ?data-has-items="{{vm.items.length > 0}}" ?data-many="{{vm.items.length > 3}}">
+        <span class="pa" data-a="{{pane.a}}">{{pane.title}}</span>
+        <cp2-leaf :label="{{leafLabel}}"></cp2-leaf>
+        <p class="pb" data-b="{{pane.b}}">{{pane.sub}}</p>
+        <if condition="pane.mode == 'edit'">
+          <div class="edit-box" data-x="{{layout.x}}" data-y="{{layout.y}}">{{layout.z}}</div>
+        </if>
+        <if condition="pane.mode != 'edit'">
+          <span class="read-box">readonly</span>
+        </if>
+        <if condition="pane.a && pane.b"><b class="both">BOTH</b></if>
+        <if condition="!pane.a || !pane.b"><i class="not-both">NOT_BOTH</i></if>
+        <if condition="flags.s1"><em class="f1">F1:{{flags.tag}}</em></if>
+        <if condition="!flags.s2"><em class="f2">F2_OFF</em></if>
+        <if condition="flags.s3"><em class="f3">F3</em></if>
+        <if condition="flags.s4"><em class="f4">F4</em></if>
+        <if condition="!flags.s5"><em class="f5">F5_OFF</em></if>
+        <cp2-sync w-ref={syncChild} :payload="{{syncPayload}}" @ready={onSyncReady()} @a={onNoop()} @b={onNoop()}></cp2-sync>
+        <div class="guard-m" ?data-m1="{{vm.mode == 'a'}}" ?data-m2="{{vm.mode == 'b'}}"></div>
+      </section>
+    </template>`,
+    "cp2-live/cp2-live.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class Cp2Live extends WebUIElement {
+        syncChild?: HTMLElement;
+        syncReadyCount = 0;
+        syncRefPresentOnReady = false;
+        @observable leafLabel = "Init";
+        @observable syncPayload = "init";
+        @observable vm = { items: [1, 2], mode: "a" };
+        @observable pane = { a: "A", b: "", title: "T0", sub: "S0", mode: "read" };
+        @observable layout = { x: "lx0", y: "ly0", z: "lz0" };
+        @observable flags = { s1: true, s2: false, s3: false, s4: true, s5: false, tag: "v1" };
+        onSyncReady(): void {
+          this.syncReadyCount++;
+          this.syncRefPresentOnReady = this.syncChild?.localName === "cp2-sync";
+        }
+        onNoop(): void {}
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__CP2_HOST__ = this;
+        }
+      }
+      Cp2Live.define("cp2-live");
+    `,
+    "cp2-sync/cp2-sync.html": `<template></template>`,
+    "cp2-sync/cp2-sync.ts": `
+      class Cp2Sync extends HTMLElement {
+        private _payload: unknown;
+        get payload(): unknown { return this._payload; }
+        set payload(v: unknown) {
+          this._payload = v;
+          this.dispatchEvent(new CustomEvent("ready", { detail: v }));
+        }
+      }
+      if (!customElements.get("cp2-sync")) customElements.define("cp2-sync", Cp2Sync);
+    `,
+    "cp2-leaf/cp2-leaf.html": `<template><u class="leaf-u">{{label}}</u></template>`,
+    "cp2-leaf/cp2-leaf.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class Cp2Leaf extends WebUIElement {
+        @observable label = "";
+      }
+      Cp2Leaf.define("cp2-leaf");
+    `,
+  };
+  const initialState = {
+    leafLabel: "SSRLeaf",
+    syncPayload: "hydrated-payload",
+    vm: { items: [1, 2], mode: "a" },
+    pane: { a: "A1", b: "", title: "T1", sub: "S1", mode: "read" },
+    layout: { x: "X1", y: "Y1", z: "Z1" },
+    flags: { s1: true, s2: false, s3: false, s4: true, s5: false, tag: "t1" },
+  };
+  const dual = await compileAotApp({
+    files,
+    componentImports: ["cp2-sync/cp2-sync.ts", "cp2-leaf/cp2-leaf.ts", "cp2-live/cp2-live.ts"],
+    initialState,
+    dom: "light",
+    css: "style",
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__CP2_HOST__));
+    const res = await page.evaluate(async () => {
+      const h = window.__CP2_HOST__;
+      const snap = () => ({
+        hasItems: h.querySelector(".wrap").hasAttribute("data-has-items"),
+        many: h.querySelector(".wrap").hasAttribute("data-many"),
+        pa: [h.querySelector(".pa").getAttribute("data-a"), h.querySelector(".pa").textContent],
+        pb: [h.querySelector(".pb").getAttribute("data-b"), h.querySelector(".pb").textContent],
+        leaf: h.querySelector(".leaf-u").textContent,
+        edit: h.querySelector(".edit-box")
+          ? [
+            h.querySelector(".edit-box").getAttribute("data-x"),
+            h.querySelector(".edit-box").getAttribute("data-y"),
+            h.querySelector(".edit-box").textContent,
+          ]
+          : null,
+        read: Boolean(h.querySelector(".read-box")),
+        both: Boolean(h.querySelector(".both")),
+        notBoth: Boolean(h.querySelector(".not-both")),
+        f1: h.querySelector(".f1")?.textContent ?? null,
+        f2: Boolean(h.querySelector(".f2")),
+        f3: Boolean(h.querySelector(".f3")),
+        f4: Boolean(h.querySelector(".f4")),
+        f5: Boolean(h.querySelector(".f5")),
+        syncReadyCount: h.syncReadyCount,
+        syncRefPresentOnReady: h.syncRefPresentOnReady,
+        m1: h.querySelector(".guard-m").hasAttribute("data-m1"),
+        m2: h.querySelector(".guard-m").hasAttribute("data-m2"),
+      });
+      const initial = snap();
+
+      h.leafLabel = "LiveLeaf";
+      h.vm = { items: [1, 2, 3, 4], mode: "b" };
+      h.pane = { a: "A2", b: "B2", title: "T2", sub: "S2", mode: "edit" };
+      h.layout = { x: "X2", y: "Y2", z: "Z2" };
+      h.flags = { s1: true, s2: true, s3: true, s4: false, s5: true, tag: "t2" };
+      await h.$whenRendered();
+      const toggled = snap();
+
+      h.flags = { s1: true, s2: false, s3: false, s4: true, s5: false, tag: "t3" };
+      h.pane = { a: "", b: "B3", title: "T3", sub: "S3", mode: "read" };
+      await h.$whenRendered();
+      const restored = snap();
+
+      return { initial, toggled, restored };
+    });
+
+    assert.deepEqual(res.initial, {
+      hasItems: true,
+      many: false,
+      pa: ["A1", "T1"],
+      pb: ["", "S1"],
+      leaf: "SSRLeaf",
+      edit: null,
+      read: true,
+      both: false,
+      notBoth: true,
+      f1: "F1:t1",
+      f2: true,
+      f3: false,
+      f4: true,
+      f5: true,
+      syncReadyCount: 1,
+      syncRefPresentOnReady: true,
+      m1: true,
+      m2: false,
+    });
+    assert.deepEqual(res.toggled, {
+      hasItems: true,
+      many: true,
+      pa: ["A2", "T2"],
+      pb: ["B2", "S2"],
+      leaf: "LiveLeaf",
+      edit: ["X2", "Y2", "Z2"],
+      read: false,
+      both: true,
+      notBoth: false,
+      f1: "F1:t2",
+      f2: false,
+      f3: true,
+      f4: false,
+      f5: false,
+      syncReadyCount: 1,
+      syncRefPresentOnReady: true,
+      m1: false,
+      m2: true,
+    });
+    assert.deepEqual(res.restored, {
+      hasItems: true,
+      many: true,
+      pa: ["", "T3"],
+      pb: ["B3", "S3"],
+      leaf: "LiveLeaf",
+      edit: null,
+      read: true,
+      both: false,
+      notBoth: true,
+      f1: "F1:t3",
+      f2: true,
+      f3: false,
+      f4: true,
+      f5: true,
+      syncReadyCount: 1,
+      syncRefPresentOnReady: true,
+      m1: false,
+      m2: true,
+    });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
 
