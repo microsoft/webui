@@ -30,16 +30,21 @@ const STANDALONE_VALUE_TAPE_MIN_BYTES: usize = 2048;
 /// Maximum override count searched linearly before building a sorted index.
 const LINEAR_OVERRIDE_MAX: usize = 16;
 
+pub(super) struct BaseFilter {
+    pub(super) plan: Arc<ContinuationStatePlan>,
+    pub(super) visible_len: usize,
+}
+
 pub(crate) struct TapeSessionState {
     pub(super) base: Arc<OwnedJsonTape>,
     /// Non-owning identity of the unprojected source tape from which `base` was
     /// projected, enabling O(1) reuse when the caller passes the same prepared
     /// `Arc` again without keeping unprojected buffers alive once dropped.
     base_source: Option<Weak<OwnedJsonTape>>,
-    /// When `Some`, `base` retains a root object with tiny unprojected slack
-    /// (`<= 4 KiB` and `<= 20%` of retained bytes) and ONLY these sorted keys
-    /// are visible from `base`.
-    pub(super) base_allowed_keys: Option<Box<[Box<str>]>>,
+    /// When `Some`, `base` retains a root object with bounded unprojected slack
+    /// (`<= 64 KiB` and `<= 20%` of retained bytes) and ONLY keys permitted by
+    /// `plan.allows_whole_key()` are visible from `base`.
+    pub(super) base_filter: Option<BaseFilter>,
     pub(super) overrides: Vec<TapeOverride>,
     /// Lazy sorted index of `overrides` positions populated once
     /// `overrides.len() > LINEAR_OVERRIDE_MAX` so wide-object overlays stay
@@ -117,21 +122,22 @@ impl TapeSessionState {
         Self {
             base,
             base_source: None,
-            base_allowed_keys: None,
+            base_filter: None,
             overrides: Vec::new(),
             override_index: None,
             extra_keys: Vec::new(),
         }
     }
 
-    pub(super) fn with_allowed_keys(
+    pub(super) fn with_plan_filter(
         base: Arc<OwnedJsonTape>,
-        allowed_keys: Box<[Box<str>]>,
+        plan: Arc<ContinuationStatePlan>,
+        visible_len: usize,
     ) -> Self {
         Self {
             base,
             base_source: None,
-            base_allowed_keys: Some(allowed_keys),
+            base_filter: Some(BaseFilter { plan, visible_len }),
             overrides: Vec::new(),
             override_index: None,
             extra_keys: Vec::new(),
@@ -142,7 +148,7 @@ impl TapeSessionState {
         Self {
             base,
             base_source: Some(source),
-            base_allowed_keys: None,
+            base_filter: None,
             overrides: Vec::new(),
             override_index: None,
             extra_keys: Vec::new(),
@@ -151,7 +157,7 @@ impl TapeSessionState {
 
     #[inline]
     fn base_allows_key(&self, key: &str) -> bool {
-        base_allows_key(self.base_allowed_keys.as_deref(), key)
+        base_allows_key(self.base_filter.as_ref(), key)
     }
 
     #[inline]
@@ -164,10 +170,7 @@ impl TapeSessionState {
 
     #[inline]
     fn base_contains_visible_key(&self, base_obj: Option<StateObjectRef<'_>>, key: &str) -> bool {
-        match self.base_allowed_keys.as_deref() {
-            Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
-            None => base_obj.is_some_and(|obj| obj.contains_key(key)),
-        }
+        self.base_allows_key(key) && base_obj.is_some_and(|obj| obj.contains_key(key))
     }
 
     #[inline]
@@ -203,7 +206,7 @@ impl TapeSessionState {
     }
 
     pub(super) fn view(&self) -> SessionStateView<'_> {
-        if self.overrides.is_empty() && self.base_allowed_keys.is_none() {
+        if self.overrides.is_empty() && self.base_filter.is_none() {
             return SessionStateView::TapeDirect(&self.base);
         }
         SessionStateView::TapeOverlay(TapeOverlayView::new(self))
@@ -213,7 +216,7 @@ impl TapeSessionState {
     pub(super) fn overlay(
         &mut self,
         state: SessionStateInput<'_>,
-        plan: &ContinuationStatePlan,
+        plan: &Arc<ContinuationStatePlan>,
     ) -> Result<bool> {
         let mut changed_keys = ChangedStateKeys::default();
         self.overlay_tracking(state, plan, &mut changed_keys)
@@ -222,7 +225,7 @@ impl TapeSessionState {
     pub(super) fn overlay_tracking(
         &mut self,
         state: SessionStateInput<'_>,
-        plan: &ContinuationStatePlan,
+        plan: &Arc<ContinuationStatePlan>,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         match state {
@@ -293,7 +296,7 @@ impl TapeSessionState {
     fn overlay_tape(
         &mut self,
         incoming: Arc<OwnedJsonTape>,
-        plan: &ContinuationStatePlan,
+        plan: &Arc<ContinuationStatePlan>,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         if incoming.root().as_object().is_none() {
@@ -341,9 +344,9 @@ impl TapeSessionState {
         let mut changed = false;
         let mut removed = false;
         let base_obj = self.base.root().as_object();
-        let allowed = self.base_allowed_keys.as_deref();
-        self.overrides.retain(
-            |entry| match base_revert_action(base_obj, allowed, entry, plan) {
+        let base_filter = self.base_filter.as_ref();
+        self.overrides.retain(|entry| {
+            match base_revert_action(base_obj, base_filter, entry, plan) {
                 RevertAction::Keep => true,
                 RevertAction::RemoveUnchanged => {
                     removed = true;
@@ -355,8 +358,8 @@ impl TapeSessionState {
                     changed = true;
                     false
                 }
-            },
-        );
+            }
+        });
         if removed {
             self.rebuild_override_index();
             self.rebuild_extra_keys();
@@ -367,14 +370,21 @@ impl TapeSessionState {
     /// Returns `true` when replacing `self.base` with `incoming_obj` preserves all
     /// visible base keys and key iteration order without losing omitted extra keys.
     fn can_rebase_onto(&self, incoming_obj: StateObjectRef<'_>) -> bool {
-        if let Some(allowed) = self.base_allowed_keys.as_deref() {
-            return allowed
-                .iter()
-                .all(|key| incoming_obj.contains_key(key.as_ref()));
-        }
         let Some(base_obj) = self.base.root().as_object() else {
             return false;
         };
+        if let Some(filter) = self.base_filter.as_ref() {
+            let mut all_present = true;
+            base_obj.for_each_entry(&mut |key, _| {
+                if all_present
+                    && filter.plan.allows_whole_key(key)
+                    && !incoming_obj.contains_key(key)
+                {
+                    all_present = false;
+                }
+            });
+            return all_present;
+        }
         if incoming_obj.len() < base_obj.len() {
             return false;
         }
@@ -410,20 +420,16 @@ impl TapeSessionState {
         &mut self,
         incoming: &Arc<OwnedJsonTape>,
         incoming_obj: StateObjectRef<'_>,
-        allowed_keys: Option<Box<[Box<str>]>>,
+        base_filter: Option<BaseFilter>,
     ) {
         self.overrides.retain(|entry| {
-            let in_new_base = match allowed_keys.as_deref() {
-                None => incoming_obj.contains_key(entry.key.as_ref()),
-                Some(allowed) => allowed
-                    .binary_search_by(|k| k.as_ref().cmp(entry.key.as_ref()))
-                    .is_ok(),
-            };
+            let in_new_base = base_allows_key(base_filter.as_ref(), entry.key.as_ref())
+                && incoming_obj.contains_key(entry.key.as_ref());
             !in_new_base
         });
         self.base = Arc::clone(incoming);
         self.base_source = None;
-        self.base_allowed_keys = allowed_keys;
+        self.base_filter = base_filter;
         self.rebuild_override_index();
         self.rebuild_extra_keys();
     }
@@ -539,7 +545,7 @@ impl TapeSessionState {
     fn overlay_selected_tape_arc(
         &mut self,
         incoming: &Arc<OwnedJsonTape>,
-        plan: &ContinuationStatePlan,
+        plan: &Arc<ContinuationStatePlan>,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         let incoming_tape = incoming.as_tape();
@@ -557,9 +563,16 @@ impl TapeSessionState {
                     }
                     return Ok(changed);
                 }
-                TapeProjectionPlan::Filtered { allowed_keys } => {
+                TapeProjectionPlan::Filtered { visible_len } => {
                     if changed || !self.overrides.is_empty() {
-                        self.rebase_onto_arc(incoming, incoming_obj, Some(allowed_keys));
+                        self.rebase_onto_arc(
+                            incoming,
+                            incoming_obj,
+                            Some(BaseFilter {
+                                plan: Arc::clone(plan),
+                                visible_len,
+                            }),
+                        );
                     }
                     return Ok(changed);
                 }
@@ -1122,20 +1135,20 @@ impl TapeSessionState {
 }
 
 #[inline]
-fn base_allows_key(allowed_keys: Option<&[Box<str>]>, key: &str) -> bool {
-    match allowed_keys {
+fn base_allows_key(base_filter: Option<&BaseFilter>, key: &str) -> bool {
+    match base_filter {
         None => true,
-        Some(allowed) => allowed.binary_search_by(|k| k.as_ref().cmp(key)).is_ok(),
+        Some(filter) => filter.plan.allows_whole_key(key),
     }
 }
 
 fn base_revert_action(
     base_obj: Option<StateObjectRef<'_>>,
-    base_allowed_keys: Option<&[Box<str>]>,
+    base_filter: Option<&BaseFilter>,
     entry: &TapeOverride,
     plan: &ContinuationStatePlan,
 ) -> RevertAction {
-    if !base_allows_key(base_allowed_keys, &entry.key) {
+    if !base_allows_key(base_filter, &entry.key) {
         return RevertAction::Keep;
     }
     let Some(base_val) = base_obj.and_then(|obj| obj.get(&entry.key)) else {

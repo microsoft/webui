@@ -12,7 +12,6 @@ mod project;
 #[cfg(all(test, feature = "streaming-tape"))]
 mod tests;
 
-#[cfg(feature = "streaming-tape")]
 use std::sync::Arc;
 
 #[cfg(feature = "serde-json")]
@@ -115,10 +114,24 @@ impl SessionState {
         }
     }
 
+    /// True when overlaying an empty JSON object (`{}`) onto this snapshot is
+    /// guaranteed to be a no-op (either already an object or an empty projected
+    /// snapshot, never an unnormalized non-object root like `null`).
+    #[cfg(feature = "streaming-tape")]
+    #[inline]
+    pub(crate) fn is_object_or_empty_projected(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            #[cfg(feature = "serde-json")]
+            Self::Json(value) => value.is_object(),
+            Self::Tape(tape_state) => !tape_state.base_is_non_object(),
+        }
+    }
+
     pub(crate) fn init(
         &mut self,
         state: SessionStateInput<'_>,
-        #[allow(unused_variables)] plan: &ContinuationStatePlan,
+        #[allow(unused_variables)] plan: &Arc<ContinuationStatePlan>,
     ) -> Result<()> {
         match state {
             #[cfg(all(not(feature = "serde-json"), not(feature = "streaming-tape")))]
@@ -170,7 +183,11 @@ impl SessionState {
     }
 
     #[cfg(feature = "streaming-tape")]
-    fn init_tape(&mut self, tape: Arc<OwnedJsonTape>, plan: &ContinuationStatePlan) -> Result<()> {
+    fn init_tape(
+        &mut self,
+        tape: Arc<OwnedJsonTape>,
+        plan: &Arc<ContinuationStatePlan>,
+    ) -> Result<()> {
         if plan.requires_full_state {
             *self = Self::Tape(Box::new(TapeSessionState::new(tape)));
             return Ok(());
@@ -184,10 +201,11 @@ impl SessionState {
             TapeProjectionPlan::Exact => {
                 *self = Self::Tape(Box::new(TapeSessionState::new(tape)));
             }
-            TapeProjectionPlan::Filtered { allowed_keys } => {
-                *self = Self::Tape(Box::new(TapeSessionState::with_allowed_keys(
+            TapeProjectionPlan::Filtered { visible_len } => {
+                *self = Self::Tape(Box::new(TapeSessionState::with_plan_filter(
                     tape,
-                    allowed_keys,
+                    Arc::clone(plan),
+                    visible_len,
                 )));
             }
             TapeProjectionPlan::Materialize => {
@@ -230,7 +248,7 @@ impl SessionState {
     pub(crate) fn overlay(
         &mut self,
         state: SessionStateInput<'_>,
-        plan: &ContinuationStatePlan,
+        plan: &Arc<ContinuationStatePlan>,
     ) -> Result<bool> {
         let mut changed_keys = ChangedStateKeys::default();
         self.overlay_tracking(state, plan, &mut changed_keys)
@@ -239,7 +257,7 @@ impl SessionState {
     pub(crate) fn overlay_tracking(
         &mut self,
         state: SessionStateInput<'_>,
-        plan: &ContinuationStatePlan,
+        plan: &Arc<ContinuationStatePlan>,
         changed_keys: &mut ChangedStateKeys,
     ) -> Result<bool> {
         match self {

@@ -1772,3 +1772,79 @@ fn frozen_state_key_cap_enforces_4096_boundary_without_overallocating() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn route_scoped_plan_cache_eviction_invalidates_exact_path_fast_entries() -> Result<()> {
+    let mut fragments = HashMap::new();
+    let mut route_frags = Vec::new();
+    for idx in 0..4 {
+        let tag = format!("fast-route-{idx}");
+        route_frags.push(WebUIFragment {
+            fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
+                path: format!("/fast-{idx}/:id"),
+                fragment_id: tag.clone(),
+                ..Default::default()
+            }))),
+        });
+        fragments.insert(
+            tag,
+            FragmentList {
+                fragments: vec![WebUIFragment::signal(format!("fastKey{idx}"), false)],
+                contains_boundary: false,
+            },
+        );
+    }
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: route_frags,
+            contains_boundary: false,
+        },
+    );
+    let mut doc = WebUIProtocol::new(fragments);
+    doc.initial_state_strategy = InitialStateStrategy::Components as i32;
+    for idx in 0..4 {
+        doc.components.insert(
+            format!("fast-route-{idx}"),
+            ComponentData {
+                hydration_mode: StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+    }
+    let protocol = Protocol::new(doc);
+    let entry_slot = protocol.fragment_slot("index.html").unwrap_or(u32::MAX);
+    let cache = RouteScopedPlanCache::new(2);
+
+    // Populate slots 0 and 1 and record exact paths `/fast-0/a` and `/fast-1/a`.
+    let p0 = cache.get_or_init(&protocol, "index.html", entry_slot, "/fast-0/a")?;
+    let p1 = cache.get_or_init(&protocol, "index.html", entry_slot, "/fast-1/a")?;
+    assert!(p0.contains_key("fastKey0"));
+    assert!(p1.contains_key("fastKey1"));
+
+    // Repeat exact path `/fast-0/a` hits the exact-path fast cache.
+    let p0_fast = cache.get_or_init(&protocol, "index.html", entry_slot, "/fast-0/a")?;
+    assert!(Arc::ptr_eq(&p0, &p0_fast));
+
+    // Evict slot 0 with `/fast-2/a` and slot 1 with `/fast-3/a`.
+    let p2 = cache.get_or_init(&protocol, "index.html", entry_slot, "/fast-2/a")?;
+    assert!(p2.contains_key("fastKey2"));
+    let p3 = cache.get_or_init(&protocol, "index.html", entry_slot, "/fast-3/a")?;
+    assert!(p3.contains_key("fastKey3"));
+
+    // Querying evicted exact paths must NEVER return the new occupant's plan!
+    let p0_rebuilt = cache.get_or_init(&protocol, "index.html", entry_slot, "/fast-0/a")?;
+    assert!(p0_rebuilt.contains_key("fastKey0"));
+    assert!(!p0_rebuilt.contains_key("fastKey2"));
+    assert!(!p0_rebuilt.contains_key("fastKey3"));
+    assert!(!Arc::ptr_eq(&p0, &p0_rebuilt));
+
+    // Also exercise FIFO wrap-around beyond 16 exact paths on a single cached signature.
+    for n in 0..32 {
+        let path = format!("/fast-0/item-{n}");
+        let plan = cache.get_or_init(&protocol, "index.html", entry_slot, &path)?;
+        assert!(plan.contains_key("fastKey0"));
+        assert!(!plan.contains_key("fastKey3"));
+    }
+    Ok(())
+}

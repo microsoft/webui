@@ -11,19 +11,25 @@ use crate::streaming::vm::ContinuationStatePlan;
 use crate::{HandlerError, Result};
 
 /// Maximum unprojected bytes retained in a zero-copy filtered base tape when
-/// projected bytes are at least four times larger and no narrow event roots
-/// require field trimming. Larger unprojected payloads are materialized into a
-/// trimmed projected tape so unread data is dropped immediately.
-const MAX_RETAINED_UNPROJECTED_BYTES: usize = 4096;
+/// projected bytes are at least four times larger (`<= 20%` unprojected slack)
+/// and no narrow event roots require field trimming. Larger or disproportionate
+/// unprojected payloads are materialized into a trimmed projected tape so unread
+/// data is dropped immediately.
+///
+/// Sized at 64 KiB so route-scoped multi-route payloads (e.g., ~10–20 KiB of
+/// sibling-route state alongside ~80+ KiB of active-route state) stay zero-copy
+/// without pinning oversized blobs across async awaits.
+const MAX_RETAINED_UNPROJECTED_BYTES: usize = 64 * 1024;
 
 pub(super) enum TapeProjectionPlan {
     /// Every key in `source` is already permitted by `plan` (no unprojected
     /// keys and no narrow event roots needing trimming).
     Exact,
     /// `source` has no narrow event roots needing trimming, and unprojected
-    /// slack is tiny (`<= 4 KiB` and `<= 20%` of retained payload): retain the
-    /// tape zero-copy and hide unprojected keys behind `allowed_keys`.
-    Filtered { allowed_keys: Box<[Box<str>]> },
+    /// slack is bounded (`<= 64 KiB` and `<= 20%` of retained payload): retain
+    /// the tape zero-copy and hide unprojected keys via `plan` without
+    /// allocating a per-key allowlist.
+    Filtered { visible_len: usize },
     /// Materialize a trimmed projected `OwnedJsonTape` and drop the original.
     Materialize,
 }
@@ -42,28 +48,33 @@ pub(super) fn classify_tape_projection(
     let mut visible_len = 0usize;
     let mut projected_bytes = 2usize;
 
-    source.for_each_entry(&mut |key, _| {
+    let mut visit = |key: &str, compact_raw: Option<&str>| {
         if has_narrow_event {
             return;
         }
-        if plan.contains_key(key) {
-            visible_len += 1;
-            projected_bytes = projected_bytes
-                .saturating_add(key.len() + 3 + source.get_raw_json(key).map_or(0, str::len));
-            return;
-        }
-        if let Some(root) = plan.find_event(key) {
-            if root.is_whole() {
-                visible_len += 1;
-                projected_bytes = projected_bytes
-                    .saturating_add(key.len() + 3 + source.get_raw_json(key).map_or(0, str::len));
-            } else {
+        let whole = if plan.contains_key(key) {
+            true
+        } else if let Some(root) = plan.find_event(key) {
+            if !root.is_whole() {
                 has_narrow_event = true;
+                return;
             }
+            true
+        } else {
+            has_unprojected = true;
             return;
+        };
+        if whole {
+            visible_len += 1;
+            let raw_len = compact_raw
+                .or_else(|| source.get_raw_json(key))
+                .map_or(0, str::len);
+            projected_bytes = projected_bytes.saturating_add(key.len() + 3 + raw_len);
         }
-        has_unprojected = true;
-    });
+    };
+    if !source.for_each_tape_entry(&mut |key, raw, _| visit(key, raw)) {
+        source.for_each_entry(&mut |key, _| visit(key, None));
+    }
 
     if has_narrow_event {
         return TapeProjectionPlan::Materialize;
@@ -82,18 +93,7 @@ pub(super) fn classify_tape_projection(
         return TapeProjectionPlan::Materialize;
     }
 
-    let mut allowed = Vec::with_capacity(visible_len);
-    source.for_each_entry(&mut |key, _| {
-        let permitted =
-            plan.contains_key(key) || plan.find_event(key).is_some_and(|root| root.is_whole());
-        if permitted {
-            allowed.push(Box::from(key));
-        }
-    });
-    crate::small_sort::sort(&mut allowed);
-    TapeProjectionPlan::Filtered {
-        allowed_keys: allowed.into_boxed_slice(),
-    }
+    TapeProjectionPlan::Filtered { visible_len }
 }
 
 enum ProjectedEntry<'a> {

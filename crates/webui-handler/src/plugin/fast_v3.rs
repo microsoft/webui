@@ -14,11 +14,10 @@
 //! - **Repeat item start**: `<!--fe:r-->`
 //! - **Repeat item end**: `<!--fe:/r-->`
 //! - **Attribute bindings**: ` data-fe="COUNT"`
-use super::HandlerPlugin;
+use super::{HandlerPlugin, PLUGIN_HOOK_ALL, PLUGIN_HOOK_CONTROL_FLOW_NAME};
 use crate::{HandlerError, ResponseWriter, Result};
 #[cfg(feature = "serde-json")]
 use serde_json::Value;
-use std::fmt::Write;
 use webui_protocol::FastElementData;
 
 // FAST 3 comment format constants
@@ -28,6 +27,28 @@ const REPEAT_START_MARKER: &str = "<!--fe:r-->";
 const REPEAT_END_MARKER: &str = "<!--fe:/r-->";
 const ATTR_PREFIX: &str = " data-fe=\"";
 const ATTR_SUFFIX: &str = "\"";
+
+/// Preformatted ` data-fe="N"` markers for common small attribute binding counts,
+/// avoiding `std::fmt::Write` and scratch-buffer mutation on the hot element path.
+const STATIC_ATTR_MARKERS: [&str; 17] = [
+    "",
+    " data-fe=\"1\"",
+    " data-fe=\"2\"",
+    " data-fe=\"3\"",
+    " data-fe=\"4\"",
+    " data-fe=\"5\"",
+    " data-fe=\"6\"",
+    " data-fe=\"7\"",
+    " data-fe=\"8\"",
+    " data-fe=\"9\"",
+    " data-fe=\"10\"",
+    " data-fe=\"11\"",
+    " data-fe=\"12\"",
+    " data-fe=\"13\"",
+    " data-fe=\"14\"",
+    " data-fe=\"15\"",
+    " data-fe=\"16\"",
+];
 
 /// FAST 3 hydration handler plugin.
 ///
@@ -84,11 +105,17 @@ impl FastV3HydrationPlugin {
         }
     }
 
-    /// Build an attribute binding marker into the reusable buffer.
+    /// Build an attribute binding marker into the reusable buffer for counts > 16.
+    #[cold]
+    #[inline(never)]
     fn build_attribute_marker(&mut self, count: u32) {
         self.buffer.clear();
         self.buffer.push_str(ATTR_PREFIX);
-        let _ = write!(self.buffer, "{}", count);
+        let mut digits = [0u8; 20];
+        let formatted = webui_state::format_u64_bytes(u64::from(count), &mut digits);
+        if let Ok(text) = std::str::from_utf8(formatted) {
+            self.buffer.push_str(text);
+        }
         self.buffer.push_str(ATTR_SUFFIX);
     }
 }
@@ -100,6 +127,13 @@ impl Default for FastV3HydrationPlugin {
 }
 
 impl HandlerPlugin for FastV3HydrationPlugin {
+    #[inline]
+    fn active_hooks(&self) -> u8 {
+        // FAST 3 emits constant `<!--fe:b-->`/`<!--fe:/b-->` markers and never
+        // inspects the control-flow fragment name argument.
+        PLUGIN_HOOK_ALL & !PLUGIN_HOOK_CONTROL_FLOW_NAME
+    }
+
     fn push_scope(&mut self) {
         self.scopes.push(0);
     }
@@ -162,8 +196,12 @@ impl HandlerPlugin for FastV3HydrationPlugin {
         })?;
         if decoded.binding_count > 0 {
             let _ = self.next_index_n(decoded.binding_count);
-            self.build_attribute_marker(decoded.binding_count);
-            writer.write(&self.buffer)?;
+            if let Some(&marker) = STATIC_ATTR_MARKERS.get(decoded.binding_count as usize) {
+                writer.write(marker)?;
+            } else {
+                self.build_attribute_marker(decoded.binding_count);
+                writer.write(&self.buffer)?;
+            }
         }
         Ok(())
     }
@@ -972,6 +1010,19 @@ mod tests {
                 writer_if.output, writer_bind.output,
                 "on_if_* should delegate to on_binding_*"
             );
+        }
+    }
+
+    #[test]
+    fn test_element_data_static_and_fallback_counts() {
+        let mut plugin = FastV3HydrationPlugin::new();
+        plugin.push_scope();
+        for count in [1u32, 2, 15, 16, 17, 123] {
+            let mut writer = TestWriter::new();
+            plugin
+                .on_element_data(&count.to_le_bytes(), &mut writer)
+                .unwrap();
+            assert_eq!(writer.output, format!(" data-fe=\"{count}\""));
         }
     }
 }
