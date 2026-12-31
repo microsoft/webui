@@ -12,7 +12,9 @@ use crate::client::expr::{
     emit_path_spec_literal, emit_paths_known_guard_skip, ExprCtx, ExprFlags, HoistedGuard,
     RuntimeImports, ScopeCtx, ScopeLookup,
 };
-use crate::client::html_compact::compact_client_html;
+use crate::client::html_compact::{
+    compact_client_html_in_ns, element_child_namespaces, HtmlStartNs,
+};
 use crate::client::layout::{
     can_unroll_mount_html, html_may_have_custom_elements, scan_custom_element_ordinals,
     scan_empty_elements, LayoutTree,
@@ -20,7 +22,7 @@ use crate::client::layout::{
 use crate::client::parse_meta::{
     AttrBindingMeta, AttrOperand, AttrPart, BlockMeta, BlockRef, ComponentMeta, EventArg,
     EventBindingMeta, PathSpec, PlanAtom, PlannedCond, RepeatMeta, RootEventMeta, ShadowDomConfig,
-    TemplateSlot, TextRunMeta,
+    TemplateSlot, TextRunMeta, VirtualPlanMeta,
 };
 use crate::js_str::{push_js_html_string, push_js_string, push_prop_access};
 use crate::CodegenError;
@@ -36,8 +38,9 @@ const MIN_BM_PATCH_TABLE_LEN: usize = 3;
 const MIN_COMPACT_PATCH_TABLE_LEN: usize = 2;
 /// Minimum event listeners in a block before emitting a batch `_evs(...)` table.
 const MIN_EVENT_TABLE_LEN: usize = 4;
-/// Minimum simple boolean conditionals on a hoisted object before emitting a `_pc` table.
-const MIN_PC_TABLE_LEN: usize = 3;
+/// Minimum simple boolean conditionals on a hoisted object (outside `<for>` loop scopes)
+/// before emitting a `_pc` table (keeps short & repeated hot paths inline/monomorphic).
+const MIN_PC_TABLE_LEN: usize = 5;
 
 /// Module-level interned pools for identical event dispatchers (`_ea*`) and
 /// repeat key extractors (`_k*`), deduplicated across all components in a module,
@@ -103,6 +106,8 @@ struct BlockAnalysis {
     /// Single-segment `key` property name when every `<for>` targeting this leaf
     /// row is keyed on the same item property (provably cold during `_lp` updates).
     leaf_key_prop: Option<String>,
+    /// Statically inferred HTML/SVG/MathML insertion namespace for this block.
+    start_ns: HtmlStartNs,
 }
 
 /// One `<if>` conditional fused at compile time with its sole child leaf `<for>`.
@@ -272,6 +277,7 @@ struct CompEmitCtx<'a> {
     meta: &'a ComponentMeta,
     ssr_only_html: bool,
     is_lazy: bool,
+    root_start_ns: HtmlStartNs,
     analysis: Vec<BlockAnalysis>,
     external_blocks: &'a HashMap<String, String>,
     imports: &'a mut RuntimeImports,
@@ -526,19 +532,21 @@ fn compute_block_emit_order(meta: &ComponentMeta) -> Vec<usize> {
 /// Returns `true` when `_lbs` was emitted (non-empty child HTML boxes).
 pub(crate) fn emit_lazy_fragment(
     out: &mut String,
-    meta: &ComponentMeta,
+    meta_and_ns: (&ComponentMeta, HtmlStartNs),
     external_blocks: &HashMap<String, String>,
     pools: &mut SharedFnPools,
     imports: &mut RuntimeImports,
 ) -> Result<bool, CodegenError> {
+    let (meta, root_start_ns) = meta_and_ns;
     let empty_exports = BTreeSet::new();
-    let analysis = analyze_blocks(meta, &empty_exports, true);
+    let analysis = analyze_blocks(meta, &empty_exports, true, root_start_ns);
     let emit_order = compute_block_emit_order(meta);
     let mut ctx = CompEmitCtx {
         ci: 0,
         meta,
         ssr_only_html: false,
         is_lazy: true,
+        root_start_ns,
         analysis,
         external_blocks,
         imports,
@@ -582,7 +590,7 @@ pub(crate) fn emit_lazy_fragment(
     emit_general_block_with_suffix(
         &mut body,
         &mut ctx,
-        ("r", false, None),
+        ("r", false, None, root_start_ns),
         &meta.root,
         &lazy_scope,
     )?;
@@ -660,7 +668,7 @@ pub(crate) fn emit_component_indexed(
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
     let empty_externals = HashMap::new();
-    let analysis = analyze_blocks(spec.meta, spec.exported_blocks, false);
+    let analysis = analyze_blocks(spec.meta, spec.exported_blocks, false, HtmlStartNs::Html);
     let emit_order = compute_block_emit_order(spec.meta);
     let root_key_bits = build_root_key_bits(spec.meta);
     let mut ctx = CompEmitCtx {
@@ -668,6 +676,7 @@ pub(crate) fn emit_component_indexed(
         meta: spec.meta,
         ssr_only_html: spec.ssr_only_html,
         is_lazy: false,
+        root_start_ns: HtmlStartNs::Html,
         analysis,
         external_blocks: &empty_externals,
         imports,
@@ -715,16 +724,100 @@ pub(crate) fn emit_component_indexed(
     Ok(())
 }
 
-/// Iteratively analyze lexical scopes and leaf-row eligibility for all blocks in a component
-/// using an O(V + E) monotone lattice (at most 3 state transitions per block, zero chain explosion).
+pub(crate) fn merge_start_ns(slot: &mut Option<HtmlStartNs>, incoming: HtmlStartNs) -> bool {
+    match *slot {
+        None => {
+            *slot = Some(incoming);
+            true
+        }
+        Some(cur) if cur == incoming || cur == HtmlStartNs::Ambiguous => false,
+        Some(_) => {
+            *slot = Some(HtmlStartNs::Ambiguous);
+            true
+        }
+    }
+}
+
+fn block_element_child_ns(block: &BlockMeta, start_ns: HtmlStartNs) -> Option<Vec<HtmlStartNs>> {
+    if start_ns == HtmlStartNs::Html && !html_has_foreign_container(&block.html) {
+        return None;
+    }
+    let mut ns = element_child_namespaces(&block.html, start_ns);
+    // Any dynamic `encoding` attribute (e.g. `<annotation-xml encoding="{{enc}}">`)
+    // makes its children's insertion namespace runtime-dependent.
+    for g in &block.attr_groups {
+        let has_dyn_encoding = (0..g.count).any(|j| {
+            block
+                .attrs
+                .get(g.start + j)
+                .is_some_and(|a| a.name.eq_ignore_ascii_case("encoding"))
+        });
+        if has_dyn_encoding {
+            if let Some(cell) = ns.get_mut(g.target) {
+                *cell = HtmlStartNs::Ambiguous;
+            }
+        }
+    }
+    Some(ns)
+}
+
+fn lookup_slot_child_ns(elem_ns: Option<&[HtmlStartNs]>, parent: usize) -> HtmlStartNs {
+    match elem_ns {
+        None => HtmlStartNs::Html,
+        Some(v) => v.get(parent).copied().unwrap_or(HtmlStartNs::Ambiguous),
+    }
+}
+
+/// Record the insertion namespace of every `BlockRef::External(id)` reachable from
+/// `meta` starting in `root_start_ns`.
+pub(crate) fn collect_external_block_namespaces(
+    meta: &ComponentMeta,
+    root_start_ns: HtmlStartNs,
+    out: &mut HashMap<String, Option<HtmlStartNs>>,
+) -> bool {
+    let empty_exports = BTreeSet::new();
+    let analysis = analyze_blocks(meta, &empty_exports, false, root_start_ns);
+    let mut changed = false;
+    let sections = std::iter::once((&meta.root, root_start_ns)).chain(
+        meta.blocks
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| (b, analysis[bi].start_ns)),
+    );
+    for (block, start_ns) in sections {
+        let elem_ns = block_element_child_ns(block, start_ns);
+        for c in &block.conds {
+            if let BlockRef::External(id) = &c.target {
+                let child_ns = lookup_slot_child_ns(elem_ns.as_deref(), c.slot.parent);
+                if merge_start_ns(out.entry(id.clone()).or_insert(None), child_ns) {
+                    changed = true;
+                }
+            }
+        }
+        for r in &block.repeats {
+            if let BlockRef::External(id) = &r.target {
+                let child_ns = lookup_slot_child_ns(elem_ns.as_deref(), r.slot.parent);
+                if merge_start_ns(out.entry(id.clone()).or_insert(None), child_ns) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Iteratively analyze lexical scopes, foreign insertion namespaces, and leaf-row eligibility
+/// for all blocks in a component using an O(V + E) monotone lattice.
 fn analyze_blocks(
     meta: &ComponentMeta,
     exported_blocks: &BTreeSet<usize>,
     is_lazy_root: bool,
+    root_start_ns: HtmlStartNs,
 ) -> Vec<BlockAnalysis> {
     let count = meta.blocks.len();
     let mut used_by_cond = vec![false; count];
     let mut used_in_foreign = vec![false; count];
+    let mut block_ns: Vec<Option<HtmlStartNs>> = vec![None; count];
     let mut repeat_vars: Vec<Option<Option<String>>> = vec![None; count];
     let mut repeat_key_props: Vec<Option<Option<String>>> = vec![None; count];
     // Per-block merged outer scope chain (enclosing frames ABOVE block `bi`):
@@ -737,18 +830,25 @@ fn analyze_blocks(
     let mut in_queue = vec![false; count];
 
     while let Some(sec) = queue.pop() {
-        let (block, cur_body_chain, parent_foreign) = match sec {
-            None => (&meta.root, (!is_lazy_root).then(Vec::new), false),
+        let (block, cur_body_chain, cur_ns, parent_foreign) = match sec {
+            None => (
+                &meta.root,
+                (!is_lazy_root).then(Vec::new),
+                root_start_ns,
+                root_start_ns != HtmlStartNs::Html,
+            ),
             Some(bi) => {
                 in_queue[bi] = false;
                 (
                     &meta.blocks[bi],
                     body_chains[bi].clone().flatten(),
+                    block_ns[bi].unwrap_or(HtmlStartNs::Html),
                     used_in_foreign[bi],
                 )
             }
         };
         let section_foreign = parent_foreign || html_has_foreign_container(&block.html);
+        let elem_ns = block_element_child_ns(block, cur_ns);
 
         for c in &block.conds {
             let BlockRef::Local(bi) = c.target else {
@@ -759,7 +859,11 @@ fn analyze_blocks(
             }
             used_by_cond[bi] = true;
             let mut changed = false;
-            if section_foreign && !used_in_foreign[bi] {
+            let child_ns = lookup_slot_child_ns(elem_ns.as_deref(), c.slot.parent);
+            if merge_start_ns(&mut block_ns[bi], child_ns) {
+                changed = true;
+            }
+            if (section_foreign || child_ns != HtmlStartNs::Html) && !used_in_foreign[bi] {
                 used_in_foreign[bi] = true;
                 changed = true;
             }
@@ -783,7 +887,11 @@ fn analyze_blocks(
                 continue;
             }
             let mut changed = false;
-            if section_foreign && !used_in_foreign[bi] {
+            let child_ns = lookup_slot_child_ns(elem_ns.as_deref(), r.slot.parent);
+            if merge_start_ns(&mut block_ns[bi], child_ns) {
+                changed = true;
+            }
+            if (section_foreign || child_ns != HtmlStartNs::Html) && !used_in_foreign[bi] {
                 used_in_foreign[bi] = true;
                 changed = true;
             }
@@ -876,6 +984,11 @@ fn analyze_blocks(
             && can_unroll_mount_html(&block.html, &block.layout);
         let leaf_only = is_leaf_row && !used_by_cond[bi] && !exported_blocks.contains(&bi);
 
+        let start_ns = if exported_blocks.contains(&bi) && block_ns[bi].is_none() {
+            HtmlStartNs::Ambiguous
+        } else {
+            block_ns[bi].unwrap_or(HtmlStartNs::Html)
+        };
         out.push(BlockAnalysis {
             scope: ScopeCtx::Block {
                 own_item_var,
@@ -886,6 +999,7 @@ fn analyze_blocks(
             leaf_only,
             elided_by_fusion: false,
             leaf_key_prop: repeat_key_props[bi].clone().flatten(),
+            start_ns,
         });
     }
     for bi in 0..count {
@@ -1029,6 +1143,7 @@ struct SectionEmit<'a, 'b> {
     share_wire: bool,
     wire_needs_elements: bool,
     fusion: SectionFusion<'b>,
+    order_meta: Option<SlotOrderMeta<'b>>,
 }
 
 impl<'a, 'b> SectionEmit<'a, 'b> {
@@ -1069,10 +1184,14 @@ fn emit_general_block<'b>(
         Some(bi) => bi.to_string(),
     };
     let reuse_leaf_bi = block_idx.filter(|&bi| ctx.analysis[bi].is_leaf_row);
+    let start_ns = match block_idx {
+        None => ctx.root_start_ns,
+        Some(bi) => ctx.analysis[bi].start_ns,
+    };
     emit_general_block_with_suffix(
         out,
         ctx,
-        (&suffix, block_idx.is_none(), reuse_leaf_bi),
+        (&suffix, block_idx.is_none(), reuse_leaf_bi, start_ns),
         block,
         scope,
     )
@@ -1081,10 +1200,11 @@ fn emit_general_block<'b>(
 fn emit_block_html_arg(
     out: &mut String,
     ci: usize,
-    html: &str,
+    html_and_ns: (&str, HtmlStartNs),
     ssr_only_html: bool,
     reuse_leaf_bi: Option<usize>,
 ) {
+    let (html, start_ns) = html_and_ns;
     if let Some(bi) = reuse_leaf_bi {
         let _ = write!(out, "_lh{ci}_{bi}");
         return;
@@ -1093,18 +1213,18 @@ fn emit_block_html_arg(
         out.push('0');
         return;
     }
-    let compacted = compact_client_html(html);
+    let compacted = compact_client_html_in_ns(html, start_ns);
     push_js_html_string(out, &compacted);
 }
 
 fn emit_general_block_with_suffix<'b>(
     out: &mut String,
     ctx: &mut CompEmitCtx<'b>,
-    target: (&str, bool, Option<usize>),
+    target: (&str, bool, Option<usize>, HtmlStartNs),
     block: &'b BlockMeta,
     scope: &ScopeCtx,
 ) -> Result<(), CodegenError> {
-    let (suffix, is_root, reuse_leaf_bi) = target;
+    let (suffix, is_root, reuse_leaf_bi, start_ns) = target;
     let ci = ctx.ci;
     let ssr_only_html = is_root && ctx.ssr_only_html;
     let root_events = if is_root {
@@ -1129,7 +1249,7 @@ fn emit_general_block_with_suffix<'b>(
         let stb_flags =
             usize::from(html_may_have_custom_elements(&block.html)) | (usize::from(is_root) << 1);
         let _ = write!(out, "const _b{ci}_{suffix}=_stb(");
-        emit_block_html_arg(out, ci, &block.html, false, reuse_leaf_bi);
+        emit_block_html_arg(out, ci, (&block.html, start_ns), false, reuse_leaf_bi);
         if stb_flags != 0 {
             let _ = writeln!(out, ",{stb_flags});");
         } else {
@@ -1158,6 +1278,7 @@ fn emit_general_block_with_suffix<'b>(
             share_wire: false,
             wire_needs_elements,
             fusion,
+            order_meta: None,
         };
         let has_patch = !block.texts.is_empty()
             || !block.attrs.is_empty()
@@ -1166,7 +1287,7 @@ fn emit_general_block_with_suffix<'b>(
         if has_patch {
             se.emit_patch(out)?;
         }
-        return se.emit_data_block(out, ssr_only_html, has_patch, reuse_leaf_bi);
+        return se.emit_data_block(out, (ssr_only_html, start_ns), has_patch, reuse_leaf_bi);
     }
 
     // Emit static template HTML object (only for non-`_db` raw-HTML / virtual-<for> blocks).
@@ -1174,7 +1295,7 @@ fn emit_general_block_with_suffix<'b>(
     if ssr_only_html {
         out.push_str("\"\"");
     } else {
-        let compacted = compact_client_html(&block.html);
+        let compacted = compact_client_html_in_ns(&block.html, start_ns);
         push_js_html_string(out, &compacted);
     }
     out.push_str("};\n");
@@ -1213,6 +1334,7 @@ fn emit_general_block_with_suffix<'b>(
         share_wire,
         wire_needs_elements,
         fusion,
+        order_meta: None,
     };
 
     if se.share_wire {
@@ -1654,19 +1776,6 @@ fn flush_guarded_stmts(out: &mut String, indent: &str, buf: &mut Vec<GuardedStmt
     buf.clear();
 }
 
-fn is_raw_barrier_slot(block: &BlockMeta, canonical: usize) -> bool {
-    canonical < block.texts.len() && block.texts[canonical].raw
-}
-
-fn attr_target_elem(block: &BlockMeta, attr_idx: usize) -> Option<usize> {
-    for g in &block.attr_groups {
-        if attr_idx >= g.start && attr_idx < g.start + g.count {
-            return Some(g.target);
-        }
-    }
-    None
-}
-
 fn is_hard_barrier_slot(block: &BlockMeta, canonical: usize) -> bool {
     let tx_len = block.texts.len();
     if canonical < tx_len {
@@ -1676,16 +1785,6 @@ fn is_hard_barrier_slot(block: &BlockMeta, canonical: usize) -> bool {
         .attrs
         .get(canonical - tx_len)
         .is_some_and(|attr| attr.kind == 1)
-}
-
-fn is_order_sensitive_attr_slot(block: &BlockMeta, canonical: usize) -> bool {
-    let tx_len = block.texts.len();
-    if canonical < tx_len {
-        return false;
-    }
-    block.attrs.get(canonical - tx_len).is_some_and(|attr| {
-        matches!(attr.kind, 1 | 4 | 5 | 6) || is_order_sensitive_attr(&attr.name)
-    })
 }
 
 fn structural_target_ref(block: &BlockMeta, canonical: usize) -> Option<&BlockRef> {
@@ -1700,128 +1799,199 @@ fn structural_target_ref(block: &BlockMeta, canonical: usize) -> Option<&BlockRe
     }
 }
 
-fn structural_slots_share_refs(
-    meta: &ComponentMeta,
-    block: &BlockMeta,
-    a: usize,
-    b: usize,
-) -> bool {
-    let collect = |slot: usize| -> Option<HashSet<&str>> {
-        let target = structural_target_ref(block, slot)?;
-        let BlockRef::Local(start_bi) = *target else {
-            // External/owner blocks could define any ref; stay conservative.
-            return None;
-        };
-        let mut refs = HashSet::new();
-        let mut visited = vec![false; meta.blocks.len()];
-        let mut stack = vec![start_bi];
-        while let Some(bi) = stack.pop() {
-            if bi >= meta.blocks.len() || visited[bi] {
-                continue;
-            }
-            visited[bi] = true;
-            let blk = &meta.blocks[bi];
-            for (name, _) in &blk.refs {
-                refs.insert(name.as_str());
-            }
-            for c in &blk.conds {
-                if let BlockRef::Local(child) = c.target {
-                    stack.push(child);
-                } else {
-                    return None;
-                }
-            }
-            for r in &blk.repeats {
-                if let BlockRef::Local(child) = r.target {
-                    stack.push(child);
-                } else {
-                    return None;
+fn collect_structural_refs<'b>(meta: &'b ComponentMeta, target: &BlockRef) -> Option<Vec<&'b str>> {
+    let BlockRef::Local(start_bi) = *target else {
+        // External/owner blocks could define any ref; stay conservative.
+        return None;
+    };
+    let mut refs: HashSet<&'b str> = HashSet::new();
+    let mut visited = vec![false; meta.blocks.len()];
+    let mut stack = vec![start_bi];
+    while let Some(bi) = stack.pop() {
+        if bi >= meta.blocks.len() || visited[bi] {
+            continue;
+        }
+        visited[bi] = true;
+        let blk = &meta.blocks[bi];
+        for (name, _) in &blk.refs {
+            refs.insert(name.as_str());
+        }
+        for c in &blk.conds {
+            let BlockRef::Local(child) = c.target else {
+                return None;
+            };
+            stack.push(child);
+        }
+        for r in &blk.repeats {
+            let BlockRef::Local(child) = r.target else {
+                return None;
+            };
+            stack.push(child);
+        }
+    }
+    Some(refs.into_iter().collect())
+}
+
+/// O(n) precomputed per-slot ordering metadata for a single section so chunk
+/// coalescing and partial-member bucketing avoid repeated `attr_groups` scans
+/// and block-graph traversals.
+struct SlotOrderMeta<'b> {
+    tx_len: usize,
+    attr_end: usize,
+    raw_texts: Vec<bool>,
+    attr_targets: Vec<Option<usize>>,
+    /// True for `raw_text`, `:prop` (`kind == 1`), and custom-element attributes
+    /// whose setters or `attributeChangedCallback` can observe sibling DOM or throw.
+    attr_barriers: Vec<bool>,
+    attr_form_order: Vec<bool>,
+    /// `None` = external/owner block (unbounded refs); `Some(refs)` = local `w-ref` names.
+    structural_refs: Vec<Option<Vec<&'b str>>>,
+}
+
+impl<'b> SlotOrderMeta<'b> {
+    fn new(meta: &'b ComponentMeta, block: &'b BlockMeta) -> Self {
+        let tx_len = block.texts.len();
+        let a_len = block.attrs.len();
+        let raw_texts = block.texts.iter().map(|t| t.raw).collect();
+        let mut attr_targets = vec![None; a_len];
+        for g in &block.attr_groups {
+            for j in 0..g.count {
+                if let Some(cell) = attr_targets.get_mut(g.start + j) {
+                    *cell = Some(g.target);
                 }
             }
         }
-        Some(refs)
-    };
-    let (Some(ra), Some(rb)) = (collect(a), collect(b)) else {
-        return true;
-    };
-    !ra.is_disjoint(&rb)
+        let has_ce = html_may_have_custom_elements(&block.html);
+        let ce_flags = if has_ce {
+            scan_custom_element_ordinals(&block.html, &block.layout)
+        } else {
+            None
+        };
+        let mut attr_barriers = Vec::with_capacity(a_len);
+        let mut attr_form_order = Vec::with_capacity(a_len);
+        for (ai, attr) in block.attrs.iter().enumerate() {
+            let is_ce = has_ce
+                && attr_targets[ai].is_none_or(|elem| {
+                    ce_flags
+                        .as_deref()
+                        .is_none_or(|v| v.get(elem).copied().unwrap_or(false))
+                });
+            attr_barriers.push(attr.kind == 1 || is_ce);
+            attr_form_order.push(matches!(attr.kind, 4..=6) || is_order_sensitive_attr(&attr.name));
+        }
+        let mut structural_refs = Vec::with_capacity(block.conds.len() + block.repeats.len());
+        for c in &block.conds {
+            structural_refs.push(collect_structural_refs(meta, &c.target));
+        }
+        for r in &block.repeats {
+            structural_refs.push(collect_structural_refs(meta, &r.target));
+        }
+        Self {
+            tx_len,
+            attr_end: tx_len + a_len,
+            raw_texts,
+            attr_targets,
+            attr_barriers,
+            attr_form_order,
+            structural_refs,
+        }
+    }
+
+    fn is_barrier(&self, slot: usize) -> bool {
+        if slot < self.tx_len {
+            self.raw_texts[slot]
+        } else if slot < self.attr_end {
+            self.attr_barriers[slot - self.tx_len]
+        } else {
+            false
+        }
+    }
 }
 
-fn elem_may_be_custom(block: &BlockMeta, ce_flags: Option<&[bool]>, elem: usize) -> bool {
-    if !html_may_have_custom_elements(&block.html) {
-        return false;
-    }
-    ce_flags.is_none_or(|v| v.get(elem).copied().unwrap_or(false))
+/// Incremental O(1) conflict summary across a chunk or partial-hoist bucket.
+#[derive(Default)]
+struct OrderSummary<'b> {
+    has_any: bool,
+    has_barrier: bool,
+    has_form_order: bool,
+    has_structural: bool,
+    has_unbounded_refs: bool,
+    attr_elems: HashSet<usize>,
+    order_sensitive_elems: HashSet<usize>,
+    structural_refs: HashSet<&'b str>,
 }
 
-fn is_form_order_sensitive_attr_slot(block: &BlockMeta, canonical: usize) -> bool {
-    let tx_len = block.texts.len();
-    if canonical < tx_len {
-        return false;
+impl<'b> OrderSummary<'b> {
+    fn add(&mut self, meta: &SlotOrderMeta<'b>, slot: usize) {
+        self.has_any = true;
+        if meta.is_barrier(slot) {
+            self.has_barrier = true;
+            return;
+        }
+        if slot < meta.tx_len {
+            return;
+        }
+        if slot < meta.attr_end {
+            let ai = slot - meta.tx_len;
+            let form_ord = meta.attr_form_order[ai];
+            if form_ord {
+                self.has_form_order = true;
+            }
+            if let Some(elem) = meta.attr_targets[ai] {
+                self.attr_elems.insert(elem);
+                if form_ord {
+                    self.order_sensitive_elems.insert(elem);
+                }
+            }
+            return;
+        }
+        self.has_structural = true;
+        match meta.structural_refs.get(slot - meta.attr_end) {
+            Some(Some(refs)) => self.structural_refs.extend(refs.iter().copied()),
+            _ => self.has_unbounded_refs = true,
+        }
     }
-    block
-        .attrs
-        .get(canonical - tx_len)
-        .is_some_and(|attr| matches!(attr.kind, 4..=6) || is_order_sensitive_attr(&attr.name))
-}
 
-fn slots_conflict_order(
-    meta_and_block: (&ComponentMeta, &BlockMeta),
-    ce_flags: Option<&[bool]>,
-    a: usize,
-    b: usize,
-) -> bool {
-    let (meta, block) = meta_and_block;
-    if is_raw_barrier_slot(block, a) || is_raw_barrier_slot(block, b) {
-        return true;
-    }
-    let tx_len = block.texts.len();
-    let attr_end = tx_len + block.attrs.len();
-    if a >= attr_end && b >= attr_end {
-        return structural_slots_share_refs(meta, block, a, b);
-    }
-    if a >= tx_len && a < attr_end && b >= tx_len && b < attr_end {
-        let form_a = is_form_order_sensitive_attr_slot(block, a);
-        let form_b = is_form_order_sensitive_attr_slot(block, b);
-        // Form-control attributes (`name`, `checked`, `selected`, `type`, `value`, etc.)
-        // interact across sibling elements (e.g. radio groups and <select>/<option>).
-        if form_a && form_b {
+    fn conflicts_with(&self, meta: &SlotOrderMeta<'b>, slot: usize) -> bool {
+        if !self.has_any {
+            return false;
+        }
+        if self.has_barrier || meta.is_barrier(slot) {
             return true;
         }
-        let ta = attr_target_elem(block, a - tx_len);
-        let tb = attr_target_elem(block, b - tx_len);
-        if ta.is_some() && ta == tb {
-            let elem = ta.unwrap_or(0);
-            if elem_may_be_custom(block, ce_flags, elem)
-                || is_order_sensitive_attr_slot(block, a)
-                || is_order_sensitive_attr_slot(block, b)
-            {
-                return true;
+        if slot < meta.tx_len {
+            return false;
+        }
+        if slot < meta.attr_end {
+            let ai = slot - meta.tx_len;
+            let elem = meta.attr_targets[ai];
+            if meta.attr_form_order[ai] {
+                return self.has_form_order || elem.is_some_and(|e| self.attr_elems.contains(&e));
             }
+            return elem.is_some_and(|e| self.order_sensitive_elems.contains(&e));
+        }
+        if !self.has_structural {
+            return false;
+        }
+        if self.has_unbounded_refs {
+            return true;
+        }
+        match meta.structural_refs.get(slot - meta.attr_end) {
+            Some(Some(refs)) => refs.iter().any(|r| self.structural_refs.contains(r)),
+            _ => true,
         }
     }
-    false
 }
 
-fn can_coalesce_slot(
-    meta_and_block: (&ComponentMeta, &BlockMeta),
-    ce_flags: Option<&[bool]>,
-    chunks: &[UnifiedChunk],
+fn can_coalesce_slot<'b>(
+    meta: &SlotOrderMeta<'b>,
+    summaries: &[OrderSummary<'b>],
     target_and_slot: (usize, usize),
 ) -> bool {
     let (target_group_idx, canonical) = target_and_slot;
-    for chunk in &chunks[target_group_idx + 1..] {
-        let intervening: &[usize] = match chunk {
-            UnifiedChunk::PbRun(slots) => slots,
-            UnifiedChunk::KeyGroup { members, .. } => members,
-        };
-        for &other in intervening {
-            if slots_conflict_order(meta_and_block, ce_flags, canonical, other) {
-                return false;
-            }
-        }
-    }
-    true
+    !summaries[target_group_idx + 1..]
+        .iter()
+        .any(|s| s.conflicts_with(meta, canonical))
 }
 
 fn encode_mount_slots_literal(all_slots: Vec<(TemplateSlot, SlotKind)>) -> String {
@@ -1916,9 +2086,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             return Ok("0".to_owned());
         }
         self.ctx.imports.need("_vp");
-        let mut buf = String::with_capacity(self.block.virtual_plans.len() * 96 + 8);
+        let mut plans: Vec<&VirtualPlanMeta> = self.block.virtual_plans.iter().collect();
+        plans.sort_unstable_by_key(|p| p.repeat_index);
+        let mut buf = String::with_capacity(plans.len() * 96 + 8);
         buf.push_str("[_vp");
-        for plan in &self.block.virtual_plans {
+        for plan in plans {
             let sr: isize = plan
                 .scroll_root_elem
                 .map_or(-1, |idx| isize::try_from(idx).unwrap_or(-1));
@@ -2002,10 +2174,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
     fn emit_data_block(
         &mut self,
         out: &mut String,
-        ssr_only_html: bool,
+        html_cfg: (bool, HtmlStartNs),
         has_patch: bool,
         reuse_leaf_bi: Option<usize>,
     ) -> Result<(), CodegenError> {
+        let (ssr_only_html, start_ns) = html_cfg;
         let ci = self.ctx.ci;
         let suffix = self.suffix;
         let block = self.block;
@@ -2135,7 +2308,13 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         }
 
         let _ = write!(out, "const _b{ci}_{suffix}=_db(");
-        emit_block_html_arg(out, ci, &block.html, ssr_only_html, reuse_leaf_bi);
+        emit_block_html_arg(
+            out,
+            ci,
+            (&block.html, start_ns),
+            ssr_only_html,
+            reuse_leaf_bi,
+        );
         if has_patch {
             let _ = write!(out, ",_p{ci}_{suffix},[{flags},{tc}");
         } else {
@@ -3727,8 +3906,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         }
 
         // Group non-`_wc` descents by runtime target slot (`rt_ci >= 0` for conds,
-        // `!(ri as isize) < 0` for repeats) so multi-key slots dispatch via O(popcount) `_dd`.
-        let mut slot_masks: Vec<(isize, u32, usize)> = Vec::new();
+        // `!(ri as isize) < 0` for repeats) sorted in canonical ascending `k_desc` order
+        // so sibling dispatch order always matches per-key `descents.iter().rev()`.
+        let mut slot_masks: Vec<(usize, isize, u32, usize)> = Vec::new();
         let mut remaining_cases: Vec<(&str, Vec<usize>)> = Vec::new();
         for &(root_key, ref descents) in descent_cases {
             let bit = self.key_bit(root_key).unwrap_or(0);
@@ -3755,14 +3935,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 } else {
                     !isize::try_from(k_desc - c_len).unwrap_or(0)
                 };
-                if let Some(entry) = slot_masks.iter_mut().find(|(s, _, _)| *s == slot) {
-                    entry.1 |= bit;
-                    entry.2 += 1;
+                if let Some(entry) = slot_masks.iter_mut().find(|(_, s, _, _)| *s == slot) {
+                    entry.2 |= bit;
+                    entry.3 += 1;
                 } else {
-                    slot_masks.push((slot, bit, 1));
+                    slot_masks.push((k_desc, slot, bit, 1));
                 }
             }
         }
+        slot_masks.sort_unstable_by_key(|&(k_desc, ..)| k_desc);
 
         let _ = writeln!(body, "  if(!_f&&(_m&{all_mask})){{");
         for &ci_idx in &factored {
@@ -3775,7 +3956,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             self.ctx.imports.need("_dc");
             let _ = writeln!(body, "}}else _dc(h,v,{rt_ci},_k,rk,fl);}};");
         }
-        for &(slot, mask, count) in &slot_masks {
+        for &(_, slot, mask, count) in &slot_masks {
             if count >= 2 {
                 self.ctx.imports.need("_dd");
                 if mask == all_mask {
@@ -4085,79 +4266,67 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
 
     fn reorder_safe_partial_members(&self, members: &[usize], root: &str) -> Vec<usize> {
         // Coalesce order-safe `_po` and 2-hop `root.sub` bindings across non-conflicting
-        // slots (stopping only at `raw_text` or same-element order-sensitive/custom-element
-        // conflicts) while preserving exact relative order of all structural `<if>`/`<for>`
-        // and conflicting attr slots.
-        #[derive(Clone, Copy)]
-        enum PartialBucket {
-            DirectPo,
-            Sub(usize),
-            Rest,
-        }
-        let ce_flags = scan_custom_element_ordinals(&self.block.html, &self.block.layout);
+        // slots (stopping at `raw_text`, `:prop`, custom-element attr barriers, and
+        // form-control/shared-ref conflicts) using O(1) incremental `OrderSummary` checks.
+        let owned_meta;
+        let order_meta = match &self.order_meta {
+            Some(m) => m,
+            None => {
+                owned_meta = SlotOrderMeta::new(self.ctx.meta, self.block);
+                &owned_meta
+            }
+        };
         let mut out: Vec<usize> = Vec::with_capacity(members.len());
         let mut i = 0usize;
         while i < members.len() {
-            if is_raw_barrier_slot(self.block, members[i]) {
+            if order_meta.is_barrier(members[i]) {
                 out.push(members[i]);
                 i += 1;
                 continue;
             }
             let start = i;
-            while i < members.len() && !is_raw_barrier_slot(self.block, members[i]) {
+            while i < members.len() && !order_meta.is_barrier(members[i]) {
                 i += 1;
             }
             let seg = &members[start..i];
-            let mut assigned: Vec<PartialBucket> = Vec::with_capacity(seg.len());
             let mut direct_po: Vec<usize> = Vec::new();
             let mut sub_order: Vec<&str> = Vec::new();
             let mut sub_buckets: Vec<Vec<usize>> = Vec::new();
+            let mut sub_summaries: Vec<OrderSummary<'_>> = Vec::new();
             let mut rest: Vec<usize> = Vec::new();
-            for (idx, &c) in seg.iter().enumerate() {
+            let mut rest_summary = OrderSummary::default();
+            let mut non_direct_summary = OrderSummary::default();
+            for &c in seg {
                 if self.is_po_eligible(c, root) {
-                    let blocked = seg[..idx].iter().enumerate().any(|(prev_i, &other)| {
-                        !matches!(assigned[prev_i], PartialBucket::DirectPo)
-                            && slots_conflict_order(
-                                (self.ctx.meta, self.block),
-                                ce_flags.as_deref(),
-                                c,
-                                other,
-                            )
-                    });
-                    if !blocked {
+                    if !non_direct_summary.conflicts_with(order_meta, c) {
                         direct_po.push(c);
-                        assigned.push(PartialBucket::DirectPo);
                         continue;
                     }
                 } else if let Some(sub) = self.sole_sub_prop(c, root) {
                     let existing_sub = sub_order.iter().position(|&s| s == sub);
                     let target_sub = existing_sub.unwrap_or(sub_order.len());
-                    let blocked = seg[..idx].iter().enumerate().any(|(prev_i, &other)| {
-                        let moves_before = match assigned[prev_i] {
-                            PartialBucket::Rest => true,
-                            PartialBucket::Sub(prev_sub) => prev_sub > target_sub,
-                            PartialBucket::DirectPo => false,
-                        };
-                        moves_before
-                            && slots_conflict_order(
-                                (self.ctx.meta, self.block),
-                                ce_flags.as_deref(),
-                                c,
-                                other,
-                            )
-                    });
+                    let later_subs = if existing_sub.is_some() {
+                        &sub_summaries[target_sub + 1..]
+                    } else {
+                        &[]
+                    };
+                    let blocked = rest_summary.conflicts_with(order_meta, c)
+                        || later_subs.iter().any(|s| s.conflicts_with(order_meta, c));
                     if !blocked {
                         if existing_sub.is_none() {
                             sub_order.push(sub);
                             sub_buckets.push(Vec::new());
+                            sub_summaries.push(OrderSummary::default());
                         }
                         sub_buckets[target_sub].push(c);
-                        assigned.push(PartialBucket::Sub(target_sub));
+                        sub_summaries[target_sub].add(order_meta, c);
+                        non_direct_summary.add(order_meta, c);
                         continue;
                     }
                 }
                 rest.push(c);
-                assigned.push(PartialBucket::Rest);
+                rest_summary.add(order_meta, c);
+                non_direct_summary.add(order_meta, c);
             }
             out.extend(direct_po);
             for list in sub_buckets {
@@ -4175,6 +4344,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         sub: Option<&str>,
         unified: Option<UnifiedMemberCtx<'_>>,
     ) -> Option<(usize, bool, bool)> {
+        if self.scope.in_repeat_scope() {
+            return None;
+        }
         let attr_end = self.block.texts.len() + self.block.attrs.len();
         let c_len = self.block.conds.len();
         if canonical < attr_end || canonical >= attr_end + c_len {
@@ -4862,33 +5034,40 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         })
     }
 
-    fn plan_unified_chunks(&self, slot_keys: &[Vec<String>], allow_pb: bool) -> Vec<UnifiedChunk> {
+    fn plan_unified_chunks(
+        &mut self,
+        slot_keys: &[Vec<String>],
+        allow_pb: bool,
+    ) -> Vec<UnifiedChunk> {
         let total = slot_keys.len();
-        let ce_flags = scan_custom_element_ordinals(&self.block.html, &self.block.layout);
+        let order_meta = SlotOrderMeta::new(self.ctx.meta, self.block);
         let min_pb = if self.is_bitmask() {
             MIN_BM_PATCH_TABLE_LEN
         } else {
             MIN_COMPACT_PATCH_TABLE_LEN
         };
         let mut chunks: Vec<UnifiedChunk> = Vec::new();
+        let mut summaries: Vec<OrderSummary<'b>> = Vec::new();
+        let mut last_barrier: Option<usize> = None;
         let mut i = 0usize;
         while i < total {
+            let slot_is_barrier = order_meta.is_barrier(i);
             if allow_pb && self.is_pb_eligible(i, slot_keys) {
-                if let Some(pbi) = chunks
-                    .iter()
-                    .rposition(|ch| matches!(ch, UnifiedChunk::PbRun(_)))
-                {
-                    if can_coalesce_slot(
-                        (self.ctx.meta, self.block),
-                        ce_flags.as_deref(),
-                        &chunks,
-                        (pbi, i),
-                    ) {
-                        if let UnifiedChunk::PbRun(slots) = &mut chunks[pbi] {
-                            slots.push(i);
+                if !slot_is_barrier {
+                    if let Some(pbi) = chunks
+                        .iter()
+                        .rposition(|ch| matches!(ch, UnifiedChunk::PbRun(_)))
+                    {
+                        if last_barrier.is_none_or(|b| pbi >= b)
+                            && can_coalesce_slot(&order_meta, &summaries, (pbi, i))
+                        {
+                            if let UnifiedChunk::PbRun(slots) = &mut chunks[pbi] {
+                                slots.push(i);
+                            }
+                            summaries[pbi].add(&order_meta, i);
+                            i += 1;
+                            continue;
                         }
-                        i += 1;
-                        continue;
                     }
                 }
                 let mut end = i + 1;
@@ -4896,7 +5075,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     end += 1;
                 }
                 if end - i >= min_pb {
+                    let mut sum = OrderSummary::default();
+                    for s in i..end {
+                        sum.add(&order_meta, s);
+                    }
+                    if sum.has_barrier {
+                        last_barrier = Some(chunks.len());
+                    }
                     chunks.push(UnifiedChunk::PbRun((i..end).collect()));
+                    summaries.push(sum);
                     i = end;
                     continue;
                 }
@@ -4906,39 +5093,56 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 |ch| matches!(ch, UnifiedChunk::KeyGroup { keys: gk, .. } if gk.as_slice() == keys),
             );
             if let Some(gi) = target_idx {
-                if can_coalesce_slot(
-                    (self.ctx.meta, self.block),
-                    ce_flags.as_deref(),
-                    &chunks,
-                    (gi, i),
-                ) {
+                let adj = gi + 1 == chunks.len();
+                let ok = adj
+                    || (!slot_is_barrier
+                        && last_barrier.is_none_or(|b| gi >= b)
+                        && can_coalesce_slot(&order_meta, &summaries, (gi, i)));
+                if ok {
                     if let UnifiedChunk::KeyGroup { members, .. } = &mut chunks[gi] {
                         members.push(i);
+                    }
+                    summaries[gi].add(&order_meta, i);
+                    if slot_is_barrier {
+                        last_barrier = Some(gi);
                     }
                     i += 1;
                     continue;
                 }
             }
+            let mut sum = OrderSummary::default();
+            sum.add(&order_meta, i);
+            if sum.has_barrier {
+                last_barrier = Some(chunks.len());
+            }
             chunks.push(UnifiedChunk::KeyGroup {
                 keys: keys.to_vec(),
                 members: vec![i],
             });
+            summaries.push(sum);
             i += 1;
         }
         // Fuse non-adjacent order-safe single-member `pb`-eligible KeyGroups into ONE PbRun.
         if allow_pb {
-            self.promote_eligible_groups_to_pb(&mut chunks, slot_keys, ce_flags.as_deref(), min_pb);
+            self.promote_eligible_groups_to_pb(
+                (&mut chunks, &mut summaries),
+                slot_keys,
+                &order_meta,
+                min_pb,
+            );
         }
+        self.order_meta = Some(order_meta);
         chunks
     }
 
     fn promote_eligible_groups_to_pb(
         &self,
-        chunks: &mut Vec<UnifiedChunk>,
+        state: (&mut Vec<UnifiedChunk>, &mut Vec<OrderSummary<'b>>),
         slot_keys: &[Vec<String>],
-        ce_flags: Option<&[bool]>,
+        order_meta: &SlotOrderMeta<'b>,
         min_pb: usize,
     ) {
+        let (chunks, summaries) = state;
         let mut idx = 0usize;
         while idx < chunks.len() {
             let first_slot = match &chunks[idx] {
@@ -4955,6 +5159,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             let mut gather_indices: Vec<usize> = vec![idx];
             let mut gather_slots: Vec<usize> = vec![first_slot];
             for j in (idx + 1)..chunks.len() {
+                if summaries[j].has_barrier {
+                    break;
+                }
                 let UnifiedChunk::KeyGroup { members, .. } = &chunks[j] else {
                     continue;
                 };
@@ -4962,12 +5169,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     continue;
                 }
                 let cand = members[0];
-                if can_coalesce_slot(
-                    (self.ctx.meta, self.block),
-                    ce_flags,
-                    &chunks[..j],
-                    (idx, cand),
-                ) {
+                if can_coalesce_slot(order_meta, &summaries[..j], (idx, cand)) {
                     gather_indices.push(j);
                     gather_slots.push(cand);
                 }
@@ -4975,7 +5177,13 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             if gather_slots.len() >= min_pb {
                 for &rm in gather_indices.iter().skip(1).rev() {
                     chunks.remove(rm);
+                    summaries.remove(rm);
                 }
+                let mut merged = OrderSummary::default();
+                for &s in &gather_slots {
+                    merged.add(order_meta, s);
+                }
+                summaries[idx] = merged;
                 chunks[idx] = UnifiedChunk::PbRun(gather_slots);
             }
             idx += 1;

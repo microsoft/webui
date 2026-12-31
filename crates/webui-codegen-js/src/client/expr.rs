@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::client::parse_meta::{AttrPart, EventArg, PathSpec, PlanAtom, PlannedCond};
-use crate::js_str::{push_js_string, push_opt_prop_access};
+use crate::js_str::{push_js_string, push_opt_prop_access, push_prop_access};
 use crate::CodegenError;
 
 /// Mutable codegen flags tracking hoisted locals (`_a`, `_sv`, `_o`, `_o1`, `_v`) inside one emitted function.
@@ -82,6 +82,19 @@ pub(crate) enum ScopeCtx {
 
 impl ScopeCtx {
     #[must_use]
+    pub(crate) fn in_repeat_scope(&self) -> bool {
+        match self {
+            Self::Root => false,
+            Self::LeafRow { .. } => true,
+            Self::Block {
+                own_item_var,
+                known_outer,
+                has_dynamic_outer,
+            } => own_item_var.is_some() || !known_outer.is_empty() || *has_dynamic_outer,
+        }
+    }
+
+    #[must_use]
     pub(crate) fn has_scope_var(&self, root: &str) -> ScopeLookup {
         match self {
             Self::Root => ScopeLookup::Host,
@@ -152,13 +165,39 @@ pub(crate) fn emit_path_expr(
     emit_path_segs(out, &segs, scope, imports, flags);
 }
 
-fn emit_ob_chain(out: &mut String, base_obj: &str, rest: &[&str], imports: &mut RuntimeImports) {
+/// Maximum intermediate `_ob(...)` nesting hops before switching to a flat
+/// short-circuiting `&&` chain so arbitrarily deep paths never exceed V8's
+/// parser/compiler recursion limit.
+const MAX_NESTED_OB_HOPS: usize = 8;
+
+fn emit_ob_chain(
+    out: &mut String,
+    base_obj: &str,
+    rest: &[&str],
+    imports: &mut RuntimeImports,
+    flags: &mut ExprFlags,
+) {
     if rest.len() == 1 {
         push_opt_prop_access(out, base_obj, rest[0]);
         return;
     }
     imports.need("_ob");
     let hops = rest.len() - 1;
+    if hops > MAX_NESTED_OB_HOPS {
+        flags.uses_tmp = true;
+        out.push_str("((_a=_ob(");
+        push_opt_prop_access(out, base_obj, rest[0]);
+        out.push_str("))");
+        for &seg in &rest[1..hops] {
+            out.push_str("&&(_a=_ob(");
+            push_prop_access(out, "_a", seg);
+            out.push_str("))");
+        }
+        out.push('?');
+        push_prop_access(out, "_a", rest[hops]);
+        out.push_str(":void 0)");
+        return;
+    }
     for _ in 0..hops {
         out.push_str("_ob(");
     }
@@ -185,7 +224,7 @@ fn emit_path_segs(
     // 2-hop hoisted sub-object fast path (`_o1?.prop` instead of `_ob(_o?.sub)?.prop`).
     if let Some((ref hr, ref hs, sub_var)) = flags.hoisted_sub {
         if rest.len() >= 2 && root == hr && rest[0] == hs && rest[1] != "length" {
-            emit_ob_chain(out, sub_var, &rest[1..], imports);
+            emit_ob_chain(out, sub_var, &rest[1..], imports, flags);
             return;
         }
     }
@@ -197,7 +236,7 @@ fn emit_path_segs(
         && rest[0] != "length"
     {
         flags.uses_sv = true;
-        emit_ob_chain(out, "_sv", rest, imports);
+        emit_ob_chain(out, "_sv", rest, imports, flags);
         return;
     }
 
@@ -216,7 +255,7 @@ fn emit_path_segs(
                     s.push(')');
                     s
                 };
-                emit_ob_chain(out, &obj_expr, rest, imports);
+                emit_ob_chain(out, &obj_expr, rest, imports, flags);
                 return;
             }
             ScopeLookup::Dynamic => {
@@ -225,7 +264,7 @@ fn emit_path_segs(
                 obj_expr.push_str("_rso(h,s,");
                 push_js_string(&mut obj_expr, root);
                 obj_expr.push(')');
-                emit_ob_chain(out, &obj_expr, rest, imports);
+                emit_ob_chain(out, &obj_expr, rest, imports, flags);
                 return;
             }
             _ => {}
@@ -267,13 +306,13 @@ fn emit_path_segs(
         return;
     }
 
-    // Wrap base via `_ob(...)` and chain optional property accesses (zero `let _a;`).
+    // Wrap base via `_ob(...)` and chain optional property accesses (flat `&&` beyond depth cap).
     imports.need("_ob");
     let mut ob_expr = String::with_capacity(base.len() + 5);
     ob_expr.push_str("_ob(");
     ob_expr.push_str(&base);
     ob_expr.push(')');
-    emit_ob_chain(out, &ob_expr, rest, imports);
+    emit_ob_chain(out, &ob_expr, rest, imports, flags);
 }
 
 /// Emit a monomorphic JS expression evaluating `parts` as a concatenated string.

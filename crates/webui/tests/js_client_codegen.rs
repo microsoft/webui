@@ -1118,11 +1118,12 @@ fn splits_entry_and_per_route_modules_so_unused_and_other_route_components_never
     assert!(shell_mod.contains("\"app-shell\":{kind:\"style\""));
     assert!(!shell_mod.contains("admin-page"));
 
-    // Dynamic import() loader map covers both routes in declaration order via hierarchical _matchLoaders
-    // and derives tree-shakeable routeLoaders without duplicating route path strings.
+    // Small route graph emits compact static routeLoaders directly (no 900B _j/_bL overhead).
     assert!(routes_idx.contains("()=>import(\"./routes/index.client.mjs\")"));
     assert!(routes_idx.contains("()=>import(\"./routes/admin.client.mjs\")"));
-    assert!(routes_idx.contains("export const routeLoaders=/*#__PURE__*/_bL();"));
+    assert!(routes_idx.contains("\"/\":_l[0]"));
+    assert!(routes_idx.contains("\"/admin\":_l[1]"));
+    assert!(!routes_idx.contains("function _bL("));
     assert!(routes_idx.contains("[\"/\",0,0]"));
     assert!(routes_idx.contains("[\"/admin\",0,1]"));
     assert!(routes_idx.contains("_matchLoaders(p)"));
@@ -1181,12 +1182,16 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
     .expect("nested emit");
     let routes_idx = out.file("aot/routes.client.mjs").expect("routes loader");
 
-    // Server-exact path joining & hierarchical route table (no duplicate routeLoaders string keys).
+    // Server-exact path joining & static routeLoaders for small route graphs.
     assert!(routes_idx.contains("[\"/account\",0,0,[[1,2]]]"));
     assert!(routes_idx.contains("[\"./profile\",0,1]"));
     assert!(routes_idx.contains("[\"/settings\",0,2]"));
     assert!(routes_idx.contains("[\"/users/:id\",0,3]"));
-    assert!(routes_idx.contains("export const routeLoaders=/*#__PURE__*/_bL();"));
+    assert!(routes_idx.contains("\"/account/profile\":_c(\"/account/profile\",0,1)"));
+    assert!(routes_idx.contains("\"/settings\":_c(\"/settings\",0,2)"));
+    assert!(routes_idx.contains("\"/users/:id\":_l[3]"));
+    assert!(!routes_idx.contains("\"/account/settings\":"));
+    assert!(!routes_idx.contains("\"/account/./profile\":"));
     assert!(routes_idx.contains("_matchLoaders(p)"));
 
     // Per-level delta route modules: parent `/account` owns `account-shell`, child `/account/profile`
@@ -1288,9 +1293,10 @@ fn handles_nested_routes_ancestor_closures_path_joining_dotted_tags_dynamic_rout
         .file("aot/routes.client.mjs")
         .expect("reused routes.client.mjs");
     // Parent `/a` owns `shell-view` at loader index `0`; child `b` reuses it with an empty
-    // delta (`-1`) and omits redundant empty `[]` on leaf `_routes` tuple.
+    // delta (`-1`), omits redundant empty `[]`, and reuses `_l[0]` directly.
     assert!(reused_routes.contains("[\"/a\",0,0,[[1]]]"));
     assert!(reused_routes.contains("[\"b\",1,-1]"));
+    assert!(reused_routes.contains("\"/a/b\":_l[0]"));
     assert_eq!(
         reused_out.route_modules.get("/a/b").map(Vec::as_slice),
         Some(&["aot/routes/a.client.mjs".to_owned()][..])
@@ -1873,6 +1879,7 @@ fn compacts_object_roots_hoists_partial_guards_nested_sv_and_batches_hcs_and_tie
     <if condition="pane.x"><span>x</span></if>
     <if condition="pane.y"><span>y</span></if>
     <if condition="pane.z"><span>z</span></if>
+    <if condition="pane.w"><span>w</span></if>
     <for each="row in rows" key="{{row.id}}">
       <if condition="!row.editing">
         <div data-id="{{row.id}}" aria-selected="{{row.sel}}" tabindex="{{row.tab}}">{{row.label}}</div>
@@ -1924,8 +1931,8 @@ fn compacts_object_roots_hoists_partial_guards_nested_sv_and_batches_hcs_and_tie
         pane.contains("_po(h,v.t,_o,_u,")
             && pane.contains("\"a\",\"data-a\"")
             && pane.contains("_pc(h,v,_o,_u,rk,_f||fl,")
-            && pane.contains("0,\"x\",_b0_0,4,\"y\",_b0_1,8,\"z\",_b0_2,12,\"open\",\"pane-view::lazy:@0\""),
-        "expected _po batch table for simple attrs and _pc batch table for >=3 simple boolean conds:\n{pane}"
+            && pane.contains("0,\"x\",_b0_0,4,\"y\",_b0_1,8,\"z\",_b0_2,12,\"w\",_b0_3,16,\"open\",\"pane-view::lazy:@0\""),
+        "expected _po batch table for simple attrs and _pc batch table for >=5 simple boolean conds:\n{pane}"
     );
     assert!(
         !pane.contains("!=null&&typeof _a===\"object\"?_a.a"),
@@ -1942,7 +1949,7 @@ fn compacts_object_roots_hoists_partial_guards_nested_sv_and_batches_hcs_and_tie
 
     // 3. >= 3 conditionals in root compile via zero-closure `_db` conds table (hydrated via `_hcs` in `_by`).
     assert!(
-        pane.contains("[_b0_0,1,0,_b0_1,1,0,_b0_2,1,0,\"pane-view::lazy:@0\",1,0]")
+        pane.contains("[_b0_0,1,0,_b0_1,1,0,_b0_2,1,0,_b0_3,1,0,\"pane-view::lazy:@0\",1,0]")
             && !pane.contains("function _y0_r("),
         "expected zero-closure _db conds table for root conditionals:\n{pane}"
     );
@@ -2755,15 +2762,20 @@ fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_param
         !host.contains("const _o1="),
         "must not emit unused const _o1 when sub-object run only uses .length:\n{host}"
     );
-    // 2. Non-adjacent `pane` bindings across `<cp2-child :payload=...>` fuse into ONE `_hk` + ONE `_po`.
+    // 2. Non-adjacent `pane` bindings coalesce across plain HTML `vm` bindings into `_po`,
+    //    while stopping at the side-effecting `:payload="{{other}}"` custom-element `:prop` barrier.
+    assert!(
+        host.contains("const _do0_r_p0=[0,0,\"title\",1,0,\"sub\",3,1,\"a\",\"data-a\"]"),
+        "expected non-adjacent plain HTML `pane` bindings to fuse across `vm` into _po:\n{host}"
+    );
     assert_eq!(
         host.matches("_hk(h,s,\"pane\")").count(),
-        1,
-        "non-adjacent `pane` bindings across other-element :prop must group into 1 _hk:\n{host}"
+        2,
+        "`pane` bindings must not cross side-effecting custom-element `:prop` barrier:\n{host}"
     );
     assert_eq!(
         host.matches("_po(h,v.t,_o,_u,").count(),
-        2, // 1 for root `pane`, 1 for child-block `layout`
+        2, // 1 for pre-barrier root `pane`, 1 for child-block `layout`
         "expected 1 fused _po for root `pane` + 1 hoisted _po for child-block `layout`:\n{host}"
     );
     // 3. Child `<if>` block hoists `_hk`/`_ro`/`_po` for host object `layout` AND trims unused trailing `fl` param.
@@ -2794,10 +2806,58 @@ fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_param
         "expected >=3 refs root to use _wr:\n{refs}"
     );
 
-    // 7. Long non-tier `.css` href referenced in >= 2 deferred modules is deduplicated into
-    //    isolated tree-shakeable `aot/_hrefs.client.mjs`, and NEVER imported by eager entry-level
-    //    modules (`entry.client.mjs`, `routes.client.mjs`, `lazy.client.mjs`, `component-assets.client.mjs`,
-    //    or entry-imported standalone `components/*.client.mjs`).
+    // 7. Deferred shared CSS href deduplication into `aot/_hrefs.client.mjs`:
+    //    - Small/unprofitable sharing (e.g. a single 37-char href in 2 deferred modules) MUST NOT
+    //      emit `_hrefs.client.mjs` (import statement overhead exceeds inline savings).
+    //    - Profitable sharing across deferred routes/lazy modules DOES emit isolated `aot/_hrefs.client.mjs`
+    //      and NEVER imports it from eager entry-level modules.
+    let small_hrefs_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><route path="/r1" component="route-one"></route><route path="/r2" component="route-two"></route></body></html>"#,
+        ),
+        (
+            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.html",
+            "<template><b>d</b></template>",
+        ),
+        (
+            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.ts",
+            "export class DeferredLongHashedPanelWidget {}",
+        ),
+        (
+            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.css",
+            "b { color: navy; }",
+        ),
+        (
+            "route-one/route-one.html",
+            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+        ),
+        ("route-one/route-one.ts", "export class RouteOne {}"),
+        (
+            "route-two/route-two.html",
+            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+        ),
+        ("route-two/route-two.ts", "export class RouteTwo {}"),
+    ]);
+    let small_hrefs_built = build(BuildOptions {
+        app_dir: small_hrefs_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        minify: true,
+        ..BuildOptions::default()
+    })
+    .expect("small hrefs build");
+    assert!(
+        small_hrefs_built
+            .js_client_output
+            .as_ref()
+            .expect("small hrefs client")
+            .file("aot/_hrefs.client.mjs")
+            .is_none(),
+        "single 37-char href across 2 routes must not emit net-larger aot/_hrefs.client.mjs"
+    );
+
     let hrefs_app = write_files(&[
         (
             "index.html",
@@ -2826,35 +2886,47 @@ fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_param
             "span { color: green; }",
         ),
         (
-            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.html",
+            "deferred-long-hashed-panel-widget-1234567890abcdef/deferred-long-hashed-panel-widget-1234567890abcdef.html",
             "<template><b>d</b></template>",
         ),
         (
-            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.ts",
+            "deferred-long-hashed-panel-widget-1234567890abcdef/deferred-long-hashed-panel-widget-1234567890abcdef.ts",
             "export class DeferredLongHashedPanelWidget {}",
         ),
         (
-            "deferred-long-hashed-panel-widget/deferred-long-hashed-panel-widget.css",
+            "deferred-long-hashed-panel-widget-1234567890abcdef/deferred-long-hashed-panel-widget-1234567890abcdef.css",
             "b { color: navy; }",
         ),
         (
+            "deferred-long-hashed-toolbar-widget-abcdef1234567890/deferred-long-hashed-toolbar-widget-abcdef1234567890.html",
+            "<template><i>t</i></template>",
+        ),
+        (
+            "deferred-long-hashed-toolbar-widget-abcdef1234567890/deferred-long-hashed-toolbar-widget-abcdef1234567890.ts",
+            "export class DeferredLongHashedToolbarWidget {}",
+        ),
+        (
+            "deferred-long-hashed-toolbar-widget-abcdef1234567890/deferred-long-hashed-toolbar-widget-abcdef1234567890.css",
+            "i { color: teal; }",
+        ),
+        (
             "lazy-card/lazy-card.html",
-            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+            "<template><deferred-long-hashed-panel-widget-1234567890abcdef></deferred-long-hashed-panel-widget-1234567890abcdef><deferred-long-hashed-toolbar-widget-abcdef1234567890></deferred-long-hashed-toolbar-widget-abcdef1234567890></template>",
         ),
         ("lazy-card/lazy-card.ts", "export class LazyCard {}"),
         (
             "route-one/route-one.html",
-            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+            "<template><deferred-long-hashed-panel-widget-1234567890abcdef></deferred-long-hashed-panel-widget-1234567890abcdef><deferred-long-hashed-toolbar-widget-abcdef1234567890></deferred-long-hashed-toolbar-widget-abcdef1234567890></template>",
         ),
         ("route-one/route-one.ts", "export class RouteOne {}"),
         (
             "route-two/route-two.html",
-            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+            "<template><deferred-long-hashed-panel-widget-1234567890abcdef></deferred-long-hashed-panel-widget-1234567890abcdef><deferred-long-hashed-toolbar-widget-abcdef1234567890></deferred-long-hashed-toolbar-widget-abcdef1234567890></template>",
         ),
         ("route-two/route-two.ts", "export class RouteTwo {}"),
         (
             "route-three/route-three.html",
-            "<template><deferred-long-hashed-panel-widget></deferred-long-hashed-panel-widget></template>",
+            "<template><deferred-long-hashed-panel-widget-1234567890abcdef></deferred-long-hashed-panel-widget-1234567890abcdef><deferred-long-hashed-toolbar-widget-abcdef1234567890></deferred-long-hashed-toolbar-widget-abcdef1234567890></template>",
         ),
         ("route-three/route-three.ts", "export class RouteThree {}"),
     ]);
@@ -2872,8 +2944,12 @@ fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_param
         .file("aot/_hrefs.client.mjs")
         .expect("deferred shared CSS must emit aot/_hrefs.client.mjs");
     assert!(
-        hrefs_mod.contains("export const _cf0=\"deferred-long-hashed-panel-widget.css\";"),
-        "expected deferred shared CSS href exported as _cf0 in _hrefs:\n{hrefs_mod}"
+        hrefs_mod.contains(
+            "export const _cf0=\"deferred-long-hashed-panel-widget-1234567890abcdef.css\";"
+        ) && hrefs_mod.contains(
+            "export const _cf1=\"deferred-long-hashed-toolbar-widget-abcdef1234567890.css\";"
+        ),
+        "expected deferred shared CSS hrefs exported as _cf0/_cf1 in _hrefs:\n{hrefs_mod}"
     );
     for eager_path in [
         "aot/entry.client.mjs",
@@ -2897,7 +2973,7 @@ fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_param
     ] {
         let code = hrefs_out.file(deferred_path).expect(deferred_path);
         assert!(
-            code.contains("_hrefs.client.mjs") && code.contains("_cf0"),
+            code.contains("_hrefs.client.mjs") && code.contains("_cf0") && code.contains("_cf1"),
             "deferred route module {deferred_path} must deduplicate via _hrefs.client.mjs:\n{code}"
         );
     }
@@ -2974,5 +3050,300 @@ fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_param
     assert!(
         value_patch_pos.is_some_and(|p| p > bounds_pos),
         "range `min`/`max` (sub-bucket) must patch before `:value` inside `_p0_r`:\n{fn_part}\nfull:\n{range_js}"
+    );
+}
+
+#[test]
+fn review_regressions_descent_order_ce_barriers_deep_ob_foreign_ns_and_breakeven() {
+    // 1. Bitmask descent canonical ordering: slot 0 must dispatch BEFORE slot 1 even when
+    //    slot 1 depends on an alphabetically earlier root key `a` in addition to `z`.
+    let descent_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><radio-pair></radio-pair></body></html>",
+        ),
+        (
+            "radio-pair/radio-pair.html",
+            r#"<template>
+  <if condition="show"><input type="radio" name="g" :checked="{{z}}" /></if>
+  <if condition="show"><input type="radio" name="g" :checked="{{z}}" title="{{a}}" /></if>
+</template>"#,
+        ),
+        ("radio-pair/radio-pair.ts", "export class RadioPair {}"),
+    ]);
+    let descent_built = build(BuildOptions {
+        app_dir: descent_app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("descent build");
+    let descent_js = descent_built
+        .js_client_output
+        .as_ref()
+        .expect("descent out")
+        .file("aot/components/radio-pair.client.mjs")
+        .expect("radio-pair");
+    let pos_slot0 = descent_js
+        .find("_dc(h,v,0,")
+        .or_else(|| descent_js.find(",0,rk,fl)"))
+        .expect("slot 0 descent");
+    let pos_slot1 = descent_js
+        .find("_dd(h,v,")
+        .or_else(|| descent_js.find("_dc(h,v,1,"))
+        .expect("slot 1 descent");
+    assert!(
+        pos_slot0 < pos_slot1,
+        "bitmask descent must dispatch canonical slot 0 before slot 1:\n{descent_js}"
+    );
+
+    // 2. Cross-element side-effecting `:prop` setters must never reorder across sub-buckets.
+    let ce_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><ce-order></ce-order></body></html>",
+        ),
+        (
+            "ce-order/ce-order.html",
+            r#"<template>
+  <p>{{vm.label}}</p>
+  <x-alpha :first="{{vm.deep.first}}"></x-alpha>
+  <x-beta :second="{{vm.second}}"></x-beta>
+</template>"#,
+        ),
+        ("ce-order/ce-order.ts", "export class CeOrder {}"),
+        ("x-alpha/x-alpha.html", "<template>{{first}}</template>"),
+        ("x-alpha/x-alpha.ts", "export class XAlpha {}"),
+        ("x-beta/x-beta.html", "<template>{{second}}</template>"),
+        ("x-beta/x-beta.ts", "export class XBeta {}"),
+    ]);
+    let ce_built = build(BuildOptions {
+        app_dir: ce_app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("ce order build");
+    let ce_js = ce_built
+        .js_client_output
+        .as_ref()
+        .expect("ce out")
+        .file("aot/components/ce-order.client.mjs")
+        .expect("ce-order");
+    let p_fn = &ce_js[ce_js.find("function _p0_r").expect("_p0_r")..];
+    let first_pos = p_fn.find("\"first\"").expect("first setter");
+    let second_pos = p_fn.find("\"second\"").expect("second setter");
+    assert!(
+        first_pos < second_pos,
+        "cross-element :prop setters must preserve template order (`first` before `second`):\n{ce_js}"
+    );
+
+    // 3. O(n) partial-bucket planning: 300 sub-bucket + 300 direct-po bindings compile fast.
+    let mut big_tpl = String::from("<template><div>");
+    for i in 0..300 {
+        use std::fmt::Write as _;
+        let _ = write!(big_tpl, "<span data-v=\"{{{{vm.deep.v{i}}}}}\"></span>");
+    }
+    for i in 0..300 {
+        use std::fmt::Write as _;
+        let _ = write!(big_tpl, "<b data-v=\"{{{{vm.d{i}}}}}\"></b>");
+    }
+    big_tpl.push_str("</div></template>");
+    let big_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><big-partial></big-partial></body></html>",
+        ),
+        ("big-partial/big-partial.html", &big_tpl),
+        ("big-partial/big-partial.ts", "export class BigPartial {}"),
+    ]);
+    let big_built = build(BuildOptions {
+        app_dir: big_app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("big partial build");
+    let big_js = big_built
+        .js_client_output
+        .as_ref()
+        .expect("big out")
+        .file("aot/components/big-partial.client.mjs")
+        .expect("big-partial");
+    assert!(big_js.contains("_po(h,v.t,_o,_u,"));
+
+    // 4. Deep dotted path (> 8 intermediate `_ob` hops) switches to a flat `&&` short-circuit
+    //    chain with `let _a;` so V8 never hits RangeError on deep bindings.
+    let mut deep_path = String::from("vm");
+    for i in 0..24 {
+        use std::fmt::Write as _;
+        let _ = write!(deep_path, ".p{i}");
+    }
+    let deep_tpl = format!("<template><p>{{{{{deep_path}}}}}</p></template>");
+    let deep_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><deep-path></deep-path></body></html>",
+        ),
+        ("deep-path/deep-path.html", &deep_tpl),
+        ("deep-path/deep-path.ts", "export class DeepPath {}"),
+    ]);
+    let deep_built = build(BuildOptions {
+        app_dir: deep_app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("deep path build");
+    let deep_js = deep_built
+        .js_client_output
+        .as_ref()
+        .expect("deep out")
+        .file("aot/components/deep-path.client.mjs")
+        .expect("deep-path");
+    assert!(
+        deep_js.contains("let _a;")
+            && deep_js.contains("&&(_a=_ob(_a.p1))")
+            && !deep_js.contains("_ob(_ob(_ob(_ob(_ob(_ob(_ob(_ob(_ob("),
+        "deep paths (>8 hops) must emit flat &&(_a=_ob(...)) chain with let _a;:\n{deep_js}"
+    );
+
+    // 5. Entity-encoded MathML `<annotation-xml encoding="text&#47;html">` preserves HTML
+    //    rawtext `<style>` verbatim, and standalone foreign `<if>` child blocks preserve
+    //    self-closing `/>` on HTML void element names.
+    let math_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><math-box></math-box></body></html>",
+        ),
+        (
+            "math-box/math-box.html",
+            r#"<template><math><annotation-xml encoding="text&#47;html"><style>.x::before{content:'<i class="x">'}</style></annotation-xml><annotation-xml encoding="application/xml"><if condition="show"><input data-x="a" /><marker /></if></annotation-xml></math></template>"#,
+        ),
+        ("math-box/math-box.ts", "export class MathBox {}"),
+    ]);
+    let math_built = build(BuildOptions {
+        app_dir: math_app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("math build");
+    let math_js = math_built
+        .js_client_output
+        .as_ref()
+        .expect("math out")
+        .file("aot/components/math-box.client.mjs")
+        .expect("math-box");
+    assert!(
+        math_js.contains(r#"<i class="x">"#) || math_js.contains(r#"<i class=\"x\">"#),
+        "entity-encoded text&#47;html annotation-xml must keep <style> rawtext verbatim:\n{math_js}"
+    );
+    assert!(
+        math_js.contains("<input data-x=a /><marker/>"),
+        "standalone foreign <if> block must preserve self-closing `/>` on <input>:\n{math_js}"
+    );
+
+    // 6. `component-assets.client.mjs` deduplicates repeated long hrefs via direct `const _h0=`
+    //    without runtime `Object.fromEntries(Object.entries(...))` allocations.
+    let assets_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><p>home</p></body></html>",
+        ),
+        (
+            "shared-long-component-asset-stylesheet/shared-long-component-asset-stylesheet.html",
+            "<template><span>s</span></template>",
+        ),
+        (
+            "shared-long-component-asset-stylesheet/shared-long-component-asset-stylesheet.ts",
+            "export class SharedLongComponentAssetStylesheet {}",
+        ),
+        (
+            "shared-long-component-asset-stylesheet/shared-long-component-asset-stylesheet.css",
+            "span { color: purple; }",
+        ),
+        (
+            "asset-a/asset-a.html",
+            "<template><shared-long-component-asset-stylesheet></shared-long-component-asset-stylesheet></template>",
+        ),
+        ("asset-a/asset-a.ts", "export class AssetA {}"),
+        (
+            "asset-b/asset-b.html",
+            "<template><shared-long-component-asset-stylesheet></shared-long-component-asset-stylesheet></template>",
+        ),
+        ("asset-b/asset-b.ts", "export class AssetB {}"),
+    ]);
+    let assets_built = build(BuildOptions {
+        app_dir: assets_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        component_asset_roots: vec!["asset-a".to_owned(), "asset-b".to_owned()],
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("assets build");
+    let assets_js = assets_built
+        .js_client_output
+        .as_ref()
+        .expect("assets out")
+        .file("aot/component-assets.client.mjs")
+        .expect("component-assets");
+    assert!(
+        assets_js.contains("const _h0=\"shared-long-component-asset-stylesheet.css\";")
+            && assets_js.contains("\"asset-a\":[_h0]")
+            && assets_js.contains("\"asset-b\":[_h0]")
+            && !assets_js.contains("Object.fromEntries"),
+        "component-assets must use direct local _h0 constants without Object.fromEntries:\n{assets_js}"
+    );
+
+    // 7. Large route graph (>= 24 routes) switches to derived `/*#__PURE__*/_bL()` once smaller
+    //    than static `routeLoaders`, while `<for>` repeat scopes stay inline (no `_pc`).
+    let mut big_routes_index = String::from("<!DOCTYPE html><html><body>");
+    let mut big_route_files: Vec<(String, String)> = Vec::new();
+    for i in 0..24 {
+        use std::fmt::Write as _;
+        let tag = format!("route-page-{i}");
+        let _ = write!(
+            big_routes_index,
+            "<route path=\"/section-long-name-{i}/detail-{i}\" component=\"{tag}\"></route>"
+        );
+        big_route_files.push((
+            format!("{tag}/{tag}.html"),
+            format!("<template><p>{{{{v{i}}}}}</p></template>"),
+        ));
+        big_route_files.push((
+            format!("{tag}/{tag}.ts"),
+            format!("export class RoutePage{i} {{}}"),
+        ));
+    }
+    big_routes_index.push_str("</body></html>");
+    let mut file_refs: Vec<(&str, &str)> = vec![("index.html", &big_routes_index)];
+    for (p, c) in &big_route_files {
+        file_refs.push((p.as_str(), c.as_str()));
+    }
+    let big_routes_app = write_files(&file_refs);
+    let big_routes_built = build(BuildOptions {
+        app_dir: big_routes_app.path().to_path_buf(),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("big routes build");
+    let big_routes_js = big_routes_built
+        .js_client_output
+        .as_ref()
+        .expect("big routes out")
+        .file("aot/routes.client.mjs")
+        .expect("routes.client.mjs");
+    assert!(
+        big_routes_js.contains("export const routeLoaders=/*#__PURE__*/_bL();"),
+        "large 24-route graph must switch to derived _bL() when smaller than static:\n{big_routes_js}"
     );
 }

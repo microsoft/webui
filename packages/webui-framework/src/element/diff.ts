@@ -1691,12 +1691,12 @@ export function _stb(h: string | 0 | AotHtmlBox, flags?: number): AotBlockSpec {
 }
 
 type VpHookFn = (
-  v: AotView | 0,
+  target: AotView | AotRepeat,
   e: readonly (Node | undefined)[] | null,
   r: Node,
   spec: readonly unknown[],
-  ri?: number,
-) => readonly [VirtualPlanV1, Element | null | undefined, ((h: AotHost, s: AotScope) => boolean) | undefined] | undefined;
+  at?: number,
+) => void;
 
 const resolveLazy = <T>(x: T | (() => T)): T => (typeof x === 'function' ? (x as () => T)() : x);
 
@@ -1816,10 +1816,10 @@ function _by(
       }
     }
     assignAttrEls(v, ae, e, rt, tc);
+    wireBlock(h, v, s, rt, e, w, f);
     if (pr && ((f & 8) || !h.$mp)) {
       (typeof pr === 'function' ? pr : (pr[0] as PrimeFn))(h, v, s, pr as readonly unknown[]);
     }
-    wireBlock(h, v, s, rt, e, w, f);
     if (conds || reps) {
       const st: Node[] = [];
       if (conds) {
@@ -1835,11 +1835,15 @@ function _by(
         _hcs(h, v, condCm, e, rt, s, rs, re, st, conds);
       }
       if (reps) {
-        for (let i = 0, ri = 0, pri = 0; i < reps.length; i += 8, ri++) {
+        for (let i = 0, ri = 0, pri = 0, vpi = 1; i < reps.length; i += 8, ri++) {
           const kind = reps[i] as number;
           const col = reps[i + 6] as PathSpec;
           const rd = reps[i + 7] as 0 | ((h: AotHost, s?: AotScope) => unknown);
-          const va = vp ? (vp[0] as VpHookFn)(0, e, rt, vp, ri) : void 0;
+          let vpAt = 0;
+          if (vp && vp[vpi] === ri) {
+            vpAt = vpi;
+            vpi += 4;
+          }
           let mk: SSRRepeatRange | undefined;
           let val: unknown;
           let hasCol: boolean | undefined;
@@ -1863,7 +1867,7 @@ function _by(
             const rep = kind === 1
               ? _rg(reps[i + 1] as AotBlockSpec, reps[i + 2] as string, reps[i + 3] as AotKeyFn, target[0], target[1], s, v, col)
               : _rf(reps[i + 1] as AotLeafSpec, reps[i + 3] as AotKeyFn, target[0], target[1], col, s);
-            if (va?.[0]) { rep.vp = va[0]; if (va[1]) rep.vs = va[1]; if (va[2]) rep.vsk = va[2]; }
+            if (vp && vpAt) (vp[0] as VpHookFn)(rep, e, rt, vp, vpAt);
             hydrateRepeatCommon(h, rep, mk, target[0], Array.isArray(val) ? val : EMPTY_ITEMS, hasCol ?? h.$k(col, s), st);
             v.rp[ri] = rep;
           }
@@ -1932,54 +1936,52 @@ export function _pc(
   d: readonly (number | string | AotBlockSpec)[],
   dk?: string,
 ): void {
-  for (let i = 0; i < d.length; ) {
-    const raw = d[i++] as number;
-    const prop = d[i++] as string;
-    const spec = d[i++] as AotBlockSpec | string;
-    if (u > 1 || (o != null && Object.hasOwn(o, prop))) {
-      const tv = _t(o?.[prop]);
-      _cond(h, v, raw >> 2, raw & 1 ? !tv : tv, spec, rk, fl, raw & 2 ? dk : void 0);
+  const full = u > 1;
+  if (!full && o == null) return;
+  for (let i = 0, n = d.length; i < n; i += 3) {
+    const prop = d[i + 1] as string;
+    if (full || Object.hasOwn(o!, prop)) {
+      const raw = d[i] as number;
+      const tv = o != null && _t(o[prop]);
+      _cond(h, v, raw >> 2, raw & 1 ? !tv : tv, d[i + 2] as AotBlockSpec | string, rk, fl, raw & 2 ? dk : void 0);
     }
   }
 }
 
 /**
- * Register the missing-virtualizer SSR fallback (1-arg legacy form) OR attach/lookup
- * `<for virtual>` plans for data-driven `_db` blocks (`d[10] = [_vp, repIdx, plan, sr, vsk, ...]`).
+ * Register the missing-virtualizer SSR fallback (1-arg legacy form) OR attach
+ * `<for virtual>` plans for data-driven `_db` blocks (`d[10] = [_vp, repIdx, plan, sr, vsk, ...]`,
+ * sorted ascending by `repIdx` so `_by` hydrates in O(1) per repeat with zero tuple allocations).
  */
 export function _vp(plan: VirtualPlanV1): VirtualPlanV1;
 export function _vp(
-  v: AotView | 0,
+  target: AotView | AotRepeat,
   e: readonly (Node | undefined)[] | null,
   r: Node,
   spec: readonly unknown[],
-  ri?: number,
-): readonly [VirtualPlanV1, Element | null | undefined, ((h: AotHost, s: AotScope) => boolean) | undefined] | undefined;
+  at?: number,
+): void;
 export function _vp(
-  first: VirtualPlanV1 | AotView | 0,
+  first: VirtualPlanV1 | AotView | AotRepeat,
   e?: readonly (Node | undefined)[] | null,
   r?: Node,
   spec?: readonly unknown[],
-  ri?: number,
+  at?: number,
 ): unknown {
   virtualFallbackHydrate = hydrateVirtualFallback;
   if (!spec) return first;
-  for (let i = 1; i < spec.length; i += 4) {
-    const idx = spec[i] as number;
-    const plan = spec[i + 1] as VirtualPlanV1;
+  const one = at !== void 0;
+  for (let i = one ? at : 1, end = one ? at + 4 : spec.length; i < end; i += 4) {
+    const rep = one ? (first as AotRepeat) : (first as AotView).rp[spec[i] as number];
+    if (!rep) continue;
+    rep.vp = spec[i + 1] as VirtualPlanV1;
     const sr = spec[i + 2] as number;
-    const vs = sr < 0 ? void 0 : (sr ? e?.[sr] : r) as Element | undefined;
-    const vsk = (spec[i + 3] || void 0) as ((h: AotHost, s: AotScope) => boolean) | undefined;
-    if (first) {
-      const rep = (first as AotView).rp[idx];
-      if (rep) {
-        rep.vp = plan;
-        if (vs) rep.vs = vs;
-        if (vsk) rep.vsk = vsk;
-      }
-    } else if (idx === ri) {
-      return [plan, vs, vsk] as const;
+    if (sr >= 0) {
+      const vs = (sr ? e?.[sr] : r) as Element | undefined;
+      if (vs) rep.vs = vs;
     }
+    const vsk = spec[i + 3] as ((h: AotHost, s: AotScope) => boolean) | 0;
+    if (vsk) rep.vsk = vsk;
   }
   return void 0;
 }

@@ -882,7 +882,8 @@ export function _evs(
   spec: readonly unknown[],
 ): void {
   const n = spec.length / 5;
-  view.ls = new Array<AotListener>(n);
+  const single = n === 1;
+  if (!single) view.ls = new Array<AotListener>(n);
   for (let i = 0, slot = 0; i < spec.length; i += 5, slot++) {
     const ti = spec[i] as number;
     const target = ti < 0 ? host : ti ? els?.[ti] : root;
@@ -895,7 +896,7 @@ export function _evs(
       spec[i + 3] as AotListener['d'],
       spec[i + 4] as number,
       scope,
-      slot,
+      single ? void 0 : slot,
     );
   }
 }

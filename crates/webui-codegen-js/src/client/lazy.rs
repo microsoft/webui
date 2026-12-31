@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use webui_protocol::{ClientFragmentData, WebUIProtocol};
 
 use crate::client::expr::RuntimeImports;
+use crate::client::html_compact::HtmlStartNs;
 use crate::client::styles::{
     append_component_styles_binding, emit_multi_style_imports, register_style_runtime_imports,
     ComponentStylePlan, MultiStyleImportSpec, SharedHrefTable, StyleUnitInfo,
@@ -563,10 +564,22 @@ pub(crate) fn emit_lazy_files(
     }
 
     let region_decl = emit_lazy_region_declaration(ctx.runtime_spec);
+    let region_ns = compute_lazy_region_namespaces(plan, ctx);
 
     let mut index_entries: Vec<OwnerLazyEntry> = Vec::new();
     for r in &plan.regions {
-        emit_one_lazy_region(r, plan, ctx, inline_owners, (&region_decl, files))?;
+        let root_ns = region_ns
+            .get(&r.region_id)
+            .copied()
+            .flatten()
+            .unwrap_or(HtmlStartNs::Ambiguous);
+        emit_one_lazy_region(
+            (r, root_ns),
+            plan,
+            ctx,
+            inline_owners,
+            (&region_decl, files),
+        )?;
         if r.is_entry {
             let info = plan.trigger_map.get(&r.region_id);
             index_entries.push(OwnerLazyEntry {
@@ -671,13 +684,38 @@ export async function loadLazyAotRegion(id){{if(!Object.hasOwn(lazyLoaders,id))r
     Ok(())
 }
 
+fn compute_lazy_region_namespaces(
+    plan: &LazyPlan,
+    ctx: &ComponentEmitCtx<'_>,
+) -> HashMap<String, Option<HtmlStartNs>> {
+    let mut ext_ns: HashMap<String, Option<HtmlStartNs>> = HashMap::new();
+    for meta in ctx.parsed_metas.values() {
+        emit_block::collect_external_block_namespaces(meta, HtmlStartNs::Html, &mut ext_ns);
+    }
+    for _ in 0..=plan.regions.len() {
+        let mut changed = false;
+        for r in &plan.regions {
+            if let Some(Some(ns)) = ext_ns.get(&r.region_id).copied() {
+                if emit_block::collect_external_block_namespaces(&r.meta, ns, &mut ext_ns) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ext_ns
+}
+
 fn emit_one_lazy_region(
-    r: &PlannedLazyRegion,
+    region_and_ns: (&PlannedLazyRegion, HtmlStartNs),
     plan: &LazyPlan,
     ctx: &ComponentEmitCtx<'_>,
     inline_owners: &HashMap<&str, InlineOwner>,
     out_decl_and_files: (&str, &mut Vec<JsClientFile>),
 ) -> Result<(), CodegenError> {
+    let (r, root_ns) = region_and_ns;
     let (region_decl, files) = out_decl_and_files;
     let mut external_blocks: HashMap<String, String> =
         HashMap::with_capacity(r.eager_ext_ids.len());
@@ -701,7 +739,7 @@ fn emit_one_lazy_region(
     let mut body = String::with_capacity(1024);
     let has_lbs = emit_block::emit_lazy_fragment(
         &mut body,
-        &r.meta,
+        (&r.meta, root_ns),
         &external_blocks,
         &mut mod_state.fn_pools,
         &mut mod_state.imports,

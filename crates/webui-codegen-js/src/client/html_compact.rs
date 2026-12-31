@@ -15,11 +15,16 @@ use std::borrow::Cow;
 
 use webui_protocol::html_scan::is_void_element;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Ns {
+/// Initial markup namespace for a standalone template block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HtmlStartNs {
     Html,
     Svg,
     Math,
+    MathTextIntegration,
+    /// Block is mounted in multiple incompatible namespaces or an unknown
+    /// foreign context; skip compaction conservatively.
+    Ambiguous,
 }
 
 #[derive(Clone, Copy)]
@@ -28,16 +33,25 @@ struct ParsedAttr<'a> {
     value: Option<&'a str>,
 }
 
-/// Compact static client template HTML while preserving 100% HTML5 DOM parity.
+/// Compact static client template HTML (HTML namespace) while preserving 100% HTML5 DOM parity.
 #[must_use]
 pub fn compact_client_html(html: &str) -> Cow<'_, str> {
-    if !html.contains('<') {
+    compact_client_html_in_ns(html, HtmlStartNs::Html)
+}
+
+/// Compact static client template HTML starting in the given insertion namespace.
+#[must_use]
+pub(crate) fn compact_client_html_in_ns(html: &str, start_ns: HtmlStartNs) -> Cow<'_, str> {
+    if start_ns == HtmlStartNs::Ambiguous || !html.contains('<') {
         return Cow::Borrowed(html);
     }
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
-    let mut ns_stack: Vec<(&str, Ns)> = Vec::with_capacity(8);
+    let mut ns_stack: Vec<(&str, HtmlStartNs)> = Vec::with_capacity(8);
+    if start_ns != HtmlStartNs::Html {
+        ns_stack.push(("", start_ns));
+    }
     let mut i = 0usize;
 
     while i < len {
@@ -56,9 +70,10 @@ pub fn compact_client_html(html: &str) -> Cow<'_, str> {
             i = end;
             continue;
         }
+        let cur_ns = ns_stack.last().map_or(HtmlStartNs::Html, |&(_, ns)| ns);
         if i + 9 <= len
             && &bytes[i..i + 9] == b"<![CDATA["
-            && ns_stack.last().is_some_and(|&(_, ns)| ns != Ns::Html)
+            && matches!(cur_ns, HtmlStartNs::Svg | HtmlStartNs::Math)
         {
             let end = find_cdata_end(bytes, i + 9);
             out.push_str(&html[i..end]);
@@ -92,20 +107,17 @@ pub fn compact_client_html(html: &str) -> Cow<'_, str> {
             continue;
         };
 
-        let parent_ns = ns_stack.last().map_or(Ns::Html, |&(_, ns)| ns);
-        let child_ns = child_namespace(parent_ns, tag_name, &attrs);
-        let in_foreign = parent_ns != Ns::Html || child_ns != Ns::Html;
-
-        write_compacted_start_tag(&mut out, tag_name, &attrs, self_closing, in_foreign);
+        let (child_ns, own_foreign) = classify_tag_namespace(cur_ns, tag_name, &attrs);
+        write_compacted_start_tag(&mut out, tag_name, &attrs, self_closing, own_foreign);
         i = next_i;
 
-        let html_void = parent_ns == Ns::Html && is_void_element(tag_name);
+        let html_void = !own_foreign && is_void_element(tag_name);
         if !self_closing && !html_void {
-            if parent_ns == Ns::Html && is_rawtext_or_rcdata(tag_name) {
+            if !own_foreign && is_rawtext_or_rcdata(tag_name) {
                 let end = find_rawtext_end(html, i, tag_name);
                 out.push_str(&html[i..end]);
                 i = end;
-            } else if child_ns != parent_ns || parent_ns != Ns::Html {
+            } else if child_ns != cur_ns || cur_ns != HtmlStartNs::Html {
                 ns_stack.push((tag_name, child_ns));
             }
         }
@@ -116,6 +128,76 @@ pub fn compact_client_html(html: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(out)
     }
+}
+
+/// Compute the child insertion namespace for every pre-order element ordinal in
+/// `html` (`result[0]` is `start_ns` for the block root, `result[k]` is the
+/// namespace of children inside the `k`-th start tag).
+#[must_use]
+pub(crate) fn element_child_namespaces(html: &str, start_ns: HtmlStartNs) -> Vec<HtmlStartNs> {
+    if start_ns == HtmlStartNs::Ambiguous {
+        return vec![HtmlStartNs::Ambiguous];
+    }
+    let mut elem_ns = vec![start_ns];
+    if !html.contains('<') {
+        return elem_ns;
+    }
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut ns_stack: Vec<(&str, HtmlStartNs)> = Vec::with_capacity(8);
+    if start_ns != HtmlStartNs::Html {
+        ns_stack.push(("", start_ns));
+    }
+    let mut i = 0usize;
+    while i < len {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        i += rel;
+        if i + 3 < len && &bytes[i..i + 4] == b"<!--" {
+            i = find_comment_end(bytes, i + 4);
+            continue;
+        }
+        let cur_ns = ns_stack.last().map_or(HtmlStartNs::Html, |&(_, ns)| ns);
+        if i + 9 <= len
+            && &bytes[i..i + 9] == b"<![CDATA["
+            && matches!(cur_ns, HtmlStartNs::Svg | HtmlStartNs::Math)
+        {
+            i = find_cdata_end(bytes, i + 9);
+            continue;
+        }
+        if i + 1 < len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
+            i = find_gt_end(bytes, i + 2);
+            continue;
+        }
+        if i + 1 < len && bytes[i + 1] == b'/' {
+            let end = find_gt_end(bytes, i + 2);
+            let close_name = extract_tag_name(html, i + 2, end);
+            pop_namespace(&mut ns_stack, close_name);
+            i = end;
+            continue;
+        }
+        if i + 1 >= len || !bytes[i + 1].is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let Some((next_i, tag_name, self_closing, attrs)) = parse_start_tag(html, i) else {
+            i += 1;
+            continue;
+        };
+        let (child_ns, own_foreign) = classify_tag_namespace(cur_ns, tag_name, &attrs);
+        elem_ns.push(child_ns);
+        i = next_i;
+        let html_void = !own_foreign && is_void_element(tag_name);
+        if !self_closing && !html_void {
+            if !own_foreign && is_rawtext_or_rcdata(tag_name) {
+                i = find_rawtext_end(html, i, tag_name);
+            } else if child_ns != cur_ns || cur_ns != HtmlStartNs::Html {
+                ns_stack.push((tag_name, child_ns));
+            }
+        }
+    }
+    elem_ns
 }
 
 fn find_comment_end(bytes: &[u8], mut i: usize) -> usize {
@@ -150,57 +232,164 @@ fn extract_tag_name(html: &str, start: usize, end: usize) -> &str {
     &html[start..cur]
 }
 
-fn pop_namespace(stack: &mut Vec<(&str, Ns)>, close_name: &str) {
+fn pop_namespace(stack: &mut Vec<(&str, HtmlStartNs)>, close_name: &str) {
+    if close_name.is_empty() {
+        return;
+    }
     if let Some(pos) = stack
         .iter()
-        .rposition(|&(name, _)| name.eq_ignore_ascii_case(close_name))
+        .rposition(|&(name, _)| !name.is_empty() && name.eq_ignore_ascii_case(close_name))
     {
         stack.truncate(pos);
     }
 }
 
-fn child_namespace(parent: Ns, tag: &str, attrs: &[ParsedAttr<'_>]) -> Ns {
+/// Returns `(child_namespace, own_element_is_foreign)` per WHATWG HTML5 foreign
+/// content rules (including MathML text integration points and entity-decoded
+/// first `encoding` attribute on `<annotation-xml>`).
+fn classify_tag_namespace(
+    parent: HtmlStartNs,
+    tag: &str,
+    attrs: &[ParsedAttr<'_>],
+) -> (HtmlStartNs, bool) {
     match parent {
-        Ns::Html => {
+        HtmlStartNs::Html | HtmlStartNs::Ambiguous => {
             if tag.eq_ignore_ascii_case("svg") {
-                Ns::Svg
+                (HtmlStartNs::Svg, true)
             } else if tag.eq_ignore_ascii_case("math") {
-                Ns::Math
+                (HtmlStartNs::Math, true)
             } else {
-                Ns::Html
+                (HtmlStartNs::Html, false)
             }
         }
-        Ns::Svg => {
+        HtmlStartNs::Svg => {
             if tag.eq_ignore_ascii_case("foreignObject")
                 || tag.eq_ignore_ascii_case("desc")
                 || tag.eq_ignore_ascii_case("title")
             {
-                Ns::Html
+                (HtmlStartNs::Html, true)
             } else {
-                Ns::Svg
+                (HtmlStartNs::Svg, true)
             }
         }
-        Ns::Math => {
+        HtmlStartNs::Math => {
             let is_text_integration = tag.eq_ignore_ascii_case("mi")
                 || tag.eq_ignore_ascii_case("mo")
                 || tag.eq_ignore_ascii_case("mn")
                 || tag.eq_ignore_ascii_case("ms")
                 || tag.eq_ignore_ascii_case("mtext");
-            let is_html_annotation = tag.eq_ignore_ascii_case("annotation-xml")
-                && attrs.iter().any(|a| {
-                    a.name.eq_ignore_ascii_case("encoding")
-                        && a.value.is_some_and(|v| {
-                            v.eq_ignore_ascii_case("text/html")
-                                || v.eq_ignore_ascii_case("application/xhtml+xml")
-                        })
-                });
-            if is_text_integration || is_html_annotation {
-                Ns::Html
+            if is_text_integration {
+                (HtmlStartNs::MathTextIntegration, true)
+            } else if tag.eq_ignore_ascii_case("annotation-xml") && first_encoding_is_html(attrs) {
+                (HtmlStartNs::Html, true)
             } else {
-                Ns::Math
+                (HtmlStartNs::Math, true)
+            }
+        }
+        HtmlStartNs::MathTextIntegration => {
+            if tag.eq_ignore_ascii_case("mglyph") || tag.eq_ignore_ascii_case("malignmark") {
+                (HtmlStartNs::Math, true)
+            } else if tag.eq_ignore_ascii_case("svg") {
+                (HtmlStartNs::Svg, true)
+            } else if tag.eq_ignore_ascii_case("math") {
+                (HtmlStartNs::Math, true)
+            } else {
+                (HtmlStartNs::Html, false)
             }
         }
     }
+}
+
+/// HTML5 §13.2.5.33 first-attribute semantics + entity-aware `text/html` /
+/// `application/xhtml+xml` matching for MathML `<annotation-xml encoding="...">`.
+fn first_encoding_is_html(attrs: &[ParsedAttr<'_>]) -> bool {
+    let Some(first) = attrs
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("encoding"))
+    else {
+        return false;
+    };
+    let Some(value) = first.value else {
+        return false;
+    };
+    if !value.as_bytes().contains(&b'&') {
+        return value.eq_ignore_ascii_case("text/html")
+            || value.eq_ignore_ascii_case("application/xhtml+xml");
+    }
+    is_html_annotation_encoding_entities(value)
+}
+
+#[cold]
+#[inline(never)]
+fn is_html_annotation_encoding_entities(encoding: &str) -> bool {
+    const MAX_LEN: usize = "application/xhtml+xml".len();
+    let bytes = encoding.as_bytes();
+    let mut decoded = [0u8; MAX_LEN];
+    let mut out_len = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if out_len >= MAX_LEN {
+            return false;
+        }
+        let byte = if bytes[i] == b'&' {
+            let Some((ch, next)) = decode_ascii_encoding_ref(bytes, i) else {
+                return false;
+            };
+            i = next;
+            ch
+        } else {
+            let b = bytes[i];
+            if !b.is_ascii() {
+                return false;
+            }
+            i += 1;
+            b
+        };
+        decoded[out_len] = byte.to_ascii_lowercase();
+        out_len += 1;
+    }
+
+    let value = &decoded[..out_len];
+    value == b"text/html" || value == b"application/xhtml+xml"
+}
+
+fn decode_ascii_encoding_ref(bytes: &[u8], start: usize) -> Option<(u8, usize)> {
+    if bytes.get(start + 1) == Some(&b'#') {
+        let (radix, mut cur) = match bytes.get(start + 2) {
+            Some(b'x' | b'X') => (16u32, start + 3),
+            _ => (10u32, start + 2),
+        };
+        let digit_start = cur;
+        let mut code = 0u32;
+        while let Some(&b) = bytes.get(cur) {
+            let digit = match b {
+                b'0'..=b'9' => u32::from(b - b'0'),
+                b'a'..=b'f' if radix == 16 => u32::from(b - b'a' + 10),
+                b'A'..=b'F' if radix == 16 => u32::from(b - b'A' + 10),
+                _ => break,
+            };
+            code = code.saturating_mul(radix).saturating_add(digit);
+            cur += 1;
+        }
+        if cur == digit_start || code == 0 || code > 0x7F {
+            return None;
+        }
+        if bytes.get(cur) == Some(&b';') {
+            cur += 1;
+        }
+        return Some((u8::try_from(code).ok()?, cur));
+    }
+    // HTML5 defines zero named character references for ASCII letters [a-zA-Z];
+    // the only ASCII punctuation characters in `text/html` and
+    // `application/xhtml+xml` are `/` (`&sol;`) and `+` (`&plus;`).
+    if bytes[start..].starts_with(b"&sol;") {
+        return Some((b'/', start + 5));
+    }
+    if bytes[start..].starts_with(b"&plus;") {
+        return Some((b'+', start + 6));
+    }
+    None
 }
 
 fn is_rawtext_or_rcdata(tag: &str) -> bool {
@@ -474,6 +663,37 @@ mod tests {
         assert_eq!(
             compact_client_html(mixed),
             r#"<div data-x="a&quot;b'c" class=ok></div>"#
+        );
+    }
+
+    #[test]
+    fn handles_entity_encoded_mathml_annotation_and_standalone_foreign_blocks() {
+        // Entity-encoded MathML HTML integration point must treat `<style>` as HTML rawtext.
+        let encoded_ann = r#"<math><annotation-xml encoding="text&#47;html"><style>.x::before{content:'<i class="x">'}</style></annotation-xml></math>"#;
+        assert_eq!(
+            compact_client_html(encoded_ann),
+            r#"<math><annotation-xml encoding=text&#47;html><style>.x::before{content:'<i class="x">'}</style></annotation-xml></math>"#
+        );
+        let sol_ann = r#"<math><annotation-xml encoding="application&sol;xhtml&plus;xml"><style>.a{content:'<b class="y">'}</style></annotation-xml></math>"#;
+        assert_eq!(
+            compact_client_html(sol_ann),
+            r#"<math><annotation-xml encoding=application&sol;xhtml&plus;xml><style>.a{content:'<b class="y">'}</style></annotation-xml></math>"#
+        );
+        // Duplicate `encoding` attrs follow HTML5 first-attribute semantics (stays MathML).
+        let dup_ann = r#"<math><annotation-xml encoding="application/xml" encoding="text/html"><input data-x="a" /><marker /></annotation-xml></math>"#;
+        assert_eq!(
+            compact_client_html(dup_ann),
+            r#"<math><annotation-xml encoding=application/xml encoding=text/html><input data-x=a /><marker/></annotation-xml></math>"#
+        );
+        // Standalone foreign-content block preserves self-closing `/>` on HTML void tag names.
+        assert_eq!(
+            compact_client_html_in_ns(r#"<input data-x="a" /><marker />"#, HtmlStartNs::Math),
+            r#"<input data-x=a /><marker/>"#
+        );
+        // Ambiguous insertion context leaves markup untouched.
+        assert_eq!(
+            compact_client_html_in_ns(r#"<input data-x="a" /><marker />"#, HtmlStartNs::Ambiguous),
+            r#"<input data-x="a" /><marker />"#
         );
     }
 }

@@ -132,20 +132,70 @@ pub(crate) fn build_shared_href_table(
             table.tier_href_to_sm.entry(href.to_owned()).or_insert(sm);
         }
     }
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for set in module_href_sets {
+    let mut href_mods: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (mi, set) in module_href_sets.iter().enumerate() {
         for href in set {
             if !table.tier_href_to_sm.contains_key(href.as_str()) && href.len() >= 10 {
-                *counts.entry(href.as_str()).or_insert(0) += 1;
+                href_mods.entry(href.as_str()).or_default().push(mi);
             }
         }
     }
-    for (href, count) in counts {
-        // Strict byte break-even accounting for `export const _cfN="..."` + separate
-        // `import {_cfN} from ".../_hrefs.client.mjs"`:
-        // count==2 => len>=36, count==3 => len>=23, count==4 => len>=19 (catches hashed `.webui.css`
-        // without adding an extra import statement for short unhashed filenames).
-        if count >= 2 && (count - 1) * href.len() >= 16 + 10 * count {
+    // Exact raw `.client.mjs` byte break-even accounting for:
+    // - `export const _cfN="...";\n` in `_hrefs.client.mjs` (~22 + len bytes)
+    // - `,_cfN` import specifier + `_cfN` reference per consumer (~9 bytes vs len + 2 inline)
+    // - `import {} from "../_hrefs.client.mjs";\n` fixed per distinct consumer (~39 bytes)
+    const EXPORT_FIXED: usize = 22;
+    const PER_REF: usize = 9;
+    const IMPORT_FIXED: usize = 39;
+
+    let mut active: Vec<(&str, Vec<usize>)> = href_mods
+        .into_iter()
+        .filter(|(href, mods)| {
+            let count = mods.len();
+            count >= 2 && count * (href.len() + 2) > EXPORT_FIXED + href.len() + PER_REF * count
+        })
+        .collect();
+
+    // Iteratively prune any candidate whose sole-importer overhead makes it net-negative.
+    let mod_count = module_href_sets.len();
+    loop {
+        let mut mod_imports = vec![0usize; mod_count];
+        for (_, mods) in &active {
+            for &mi in mods {
+                mod_imports[mi] += 1;
+            }
+        }
+        let before = active.len();
+        active.retain(|(href, mods)| {
+            let count = mods.len();
+            let sole_mods = mods.iter().filter(|&&mi| mod_imports[mi] == 1).count();
+            let inline_bytes = count * (href.len() + 2);
+            let shared_bytes =
+                EXPORT_FIXED + href.len() + PER_REF * count + IMPORT_FIXED * sole_mods;
+            inline_bytes > shared_bytes
+        });
+        if active.len() == before {
+            break;
+        }
+    }
+
+    // Final aggregate check: only introduce `aot/_hrefs.client.mjs` when total savings > 0.
+    let mut active_mods = vec![false; mod_count];
+    let mut total_inline = 0usize;
+    let mut total_shared = 0usize;
+    for (href, mods) in &active {
+        let count = mods.len();
+        total_inline += count * (href.len() + 2);
+        total_shared += EXPORT_FIXED + href.len() + PER_REF * count;
+        for &mi in mods {
+            active_mods[mi] = true;
+        }
+    }
+    let distinct_mods = active_mods.iter().filter(|&&used| used).count();
+    total_shared += IMPORT_FIXED * distinct_mods;
+
+    if total_inline > total_shared {
+        for (href, _) in active {
             let idx = table.cf_hrefs.len();
             table.cf_hrefs.push(href.to_owned());
             table.href_to_cf.insert(href.to_owned(), idx);

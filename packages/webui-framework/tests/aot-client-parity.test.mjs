@@ -2778,6 +2778,58 @@ test("Derived routeLoaders runtime parity: generated routes.client.mjs _bL()/_j 
     const abMod = await reused.mod.routeLoaders["/a/b"]();
     abMod.registerRoute();
     assert.deepEqual(reused.events, ["import:a", "register:a"]);
+
+    // 3. Large route graph (>= 24 routes) exercises derived `_bL()`/`_j` runtime evaluation
+    //    with nested `./profile`, absolute `/settings`, dynamic `/users/:id`, and reused `/a/b`.
+    const largeFiles = {
+      "account-shell.html": `<template><section class="acct"><outlet></outlet></section></template>`,
+      "account-shell.ts": `export class AccountShell {}`,
+      "profile-view.html": `<template><p>{{bio}}</p></template>`,
+      "profile-view.ts": `export class ProfileView {}`,
+      "settings-view.html": `<template><p>{{theme}}</p></template>`,
+      "settings-view.ts": `export class SettingsView {}`,
+      "user-detail.html": `<template><h2>{{userName}}</h2></template>`,
+      "user-detail.ts": `export class UserDetail {}`,
+      "shell-view.html": `<template><div class="sh">{{title}}<outlet></outlet></div></template>`,
+      "shell-view.ts": `export class ShellView {}`,
+    };
+    const extraRoutes = [];
+    for (let i = 0; i < 20; i++) {
+      const tag = `extra-page-${i}`;
+      extraRoutes.push(`<route path="/section-workspace-${i}/item-${i}" component="${tag}"></route>`);
+      largeFiles[`${tag}.html`] = `<template><p>{{v${i}}}</p></template>`;
+      largeFiles[`${tag}.ts`] = `export class ExtraPage${i} {}`;
+    }
+    largeFiles["index.html"] = `<!DOCTYPE html><html><body>
+      <route path="/account" component="account-shell">
+        <route path="./profile" component="profile-view"></route>
+        <route path="/settings" component="settings-view"></route>
+      </route>
+      <route path="/users/:id" component="user-detail"></route>
+      <route path="/a" component="shell-view">
+        <route path="b" component="shell-view" exact></route>
+      </route>
+      ${extraRoutes.join("\n")}
+    </body></html>`;
+    const large = await evalGeneratedRoutes(largeFiles);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/account/profile"), true);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/settings"), true);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/users/:id"), true);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/account/settings"), false);
+    assert.equal(Object.hasOwn(large.mod.routeLoaders, "/account/./profile"), false);
+    assert.equal(large.mod.routeLoaders["/a/b"], large.mod.routeLoaders["/a"]);
+    large.events.length = 0;
+    const largeProfile = await large.mod.routeLoaders["/account/profile"]();
+    assert.equal(largeProfile.routePath, "/account/profile");
+    largeProfile.registerRoute();
+    assert.deepEqual(large.events, [
+      "import:account",
+      "import:account-profile",
+      "batch:start",
+      "register:account",
+      "register:account-profile",
+      "batch:end",
+    ]);
   } finally {
     delete globalThis.__WEBUI_ROUTE_TEST_LOG__;
     await Promise.all(cleanups.map((fn) => fn()));
@@ -2822,7 +2874,8 @@ test("Checkpoint 2 _cl() tuple-collision regression: plain pairs, inline members
 
   // ISSUE-002 regression: passing `undefined` (`false || undefined`) to `_cond`/`_ce`/`_pc`
   // must keep `cascade = 0` and forward `descendKey` with `fl = false` (never escalate to full cascade).
-  const { _cond, _ce, _pc } = await import("../dist/element/diff.js");
+  const { _cond, _ce, _pc, _vp } = await import("../dist/element/diff.js");
+  const { _evs } = await import("../dist/element/dom.js");
   const calls = [];
   const makeChild = (tag) => ({
     s: undefined,
@@ -2842,6 +2895,33 @@ test("Checkpoint 2 _cl() tuple-collision regression: plain pairs, inline members
     { tag: "c0", k: "pane", rk: false, fl: false },
     { tag: "c2", k: "pane", rk: false, fl: false },
   ]);
+
+  // Single-listener `_evs` must store listener directly on `view.ls` without allocating a 1-element array.
+  const added = [];
+  const fakeTarget = { nodeType: 1, addEventListener: (ev, l) => added.push([ev, l]) };
+  const listenerHost = { onTap() {}, onOther() {} };
+  const singleView = { ls: undefined };
+  _evs(listenerHost, singleView, undefined, fakeTarget, [fakeTarget], [0, "click", "onTap", 0, 0]);
+  assert.equal(Array.isArray(singleView.ls), false, "single-listener _evs must not allocate an array");
+  assert.equal(singleView.ls?.e, "click");
+  const multiView = { ls: undefined };
+  _evs(listenerHost, multiView, undefined, fakeTarget, [fakeTarget], [
+    0, "click", "onTap", 0, 0,
+    0, "focus", "onOther", 0, 0,
+  ]);
+  assert.equal(Array.isArray(multiView.ls), true);
+  assert.equal(multiView.ls.length, 2);
+
+  // O(1) cursor `_vp` attaches plan fields directly to `rep` with zero tuple allocation.
+  const fakePlan = { v: 1 };
+  const fakeSticky = () => true;
+  const fakeRep = {};
+  const scrollEl = { nodeType: 1 };
+  const ret = _vp(fakeRep, [undefined, scrollEl], fakeTarget, [_vp, 0, fakePlan, 1, fakeSticky], 1);
+  assert.equal(ret, undefined);
+  assert.equal(fakeRep.vp, fakePlan);
+  assert.equal(fakeRep.vs, scrollEl);
+  assert.equal(fakeRep.vsk, fakeSticky);
 });
 
 test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-driven conds, non-adjacent root grouping, child-block _po hoist, and unified _rll", async () => {
@@ -2863,22 +2943,46 @@ test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-d
         <if condition="flags.s1"><em class="f1">F1:{{flags.tag}}</em></if>
         <if condition="!flags.s2"><em class="f2">F2_OFF</em></if>
         <if condition="flags.s3"><em class="f3">F3</em></if>
+        <if condition="flags.s4"><em class="f4">F4</em></if>
+        <if condition="!flags.s5"><em class="f5">F5_OFF</em></if>
+        <cp2-sync w-ref={syncChild} :payload="{{syncPayload}}" @ready={onSyncReady()} @a={onNoop()} @b={onNoop()}></cp2-sync>
         <div class="guard-m" ?data-m1="{{vm.mode == 'a'}}" ?data-m2="{{vm.mode == 'b'}}"></div>
       </section>
     </template>`,
     "cp2-live/cp2-live.ts": `
       import { WebUIElement, observable } from "@microsoft/webui-framework";
       export class Cp2Live extends WebUIElement {
+        syncChild?: HTMLElement;
+        syncReadyCount = 0;
+        syncRefPresentOnReady = false;
         @observable leafLabel = "Init";
+        @observable syncPayload = "init";
         @observable vm = { items: [1, 2], mode: "a" };
         @observable pane = { a: "A", b: "", title: "T0", sub: "S0", mode: "read" };
         @observable layout = { x: "lx0", y: "ly0", z: "lz0" };
-        @observable flags = { s1: true, s2: false, s3: false, tag: "v1" };
+        @observable flags = { s1: true, s2: false, s3: false, s4: true, s5: false, tag: "v1" };
+        onSyncReady(): void {
+          this.syncReadyCount++;
+          this.syncRefPresentOnReady = this.syncChild?.localName === "cp2-sync";
+        }
+        onNoop(): void {}
         protected override hydratedCallback(): void {
           (window as Record<string, unknown>).__CP2_HOST__ = this;
         }
       }
       Cp2Live.define("cp2-live");
+    `,
+    "cp2-sync/cp2-sync.html": `<template></template>`,
+    "cp2-sync/cp2-sync.ts": `
+      class Cp2Sync extends HTMLElement {
+        private _payload: unknown;
+        get payload(): unknown { return this._payload; }
+        set payload(v: unknown) {
+          this._payload = v;
+          this.dispatchEvent(new CustomEvent("ready", { detail: v }));
+        }
+      }
+      if (!customElements.get("cp2-sync")) customElements.define("cp2-sync", Cp2Sync);
     `,
     "cp2-leaf/cp2-leaf.html": `<template><u class="leaf-u">{{label}}</u></template>`,
     "cp2-leaf/cp2-leaf.ts": `
@@ -2891,14 +2995,15 @@ test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-d
   };
   const initialState = {
     leafLabel: "SSRLeaf",
+    syncPayload: "hydrated-payload",
     vm: { items: [1, 2], mode: "a" },
     pane: { a: "A1", b: "", title: "T1", sub: "S1", mode: "read" },
     layout: { x: "X1", y: "Y1", z: "Z1" },
-    flags: { s1: true, s2: false, s3: false, tag: "t1" },
+    flags: { s1: true, s2: false, s3: false, s4: true, s5: false, tag: "t1" },
   };
   const dual = await compileAotApp({
     files,
-    componentImports: ["cp2-leaf/cp2-leaf.ts", "cp2-live/cp2-live.ts"],
+    componentImports: ["cp2-sync/cp2-sync.ts", "cp2-leaf/cp2-leaf.ts", "cp2-live/cp2-live.ts"],
     initialState,
     dom: "light",
     css: "style",
@@ -2938,6 +3043,10 @@ test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-d
         f1: h.querySelector(".f1")?.textContent ?? null,
         f2: Boolean(h.querySelector(".f2")),
         f3: Boolean(h.querySelector(".f3")),
+        f4: Boolean(h.querySelector(".f4")),
+        f5: Boolean(h.querySelector(".f5")),
+        syncReadyCount: h.syncReadyCount,
+        syncRefPresentOnReady: h.syncRefPresentOnReady,
         m1: h.querySelector(".guard-m").hasAttribute("data-m1"),
         m2: h.querySelector(".guard-m").hasAttribute("data-m2"),
       });
@@ -2947,11 +3056,11 @@ test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-d
       h.vm = { items: [1, 2, 3, 4], mode: "b" };
       h.pane = { a: "A2", b: "B2", title: "T2", sub: "S2", mode: "edit" };
       h.layout = { x: "X2", y: "Y2", z: "Z2" };
-      h.flags = { s1: true, s2: true, s3: true, tag: "t2" };
+      h.flags = { s1: true, s2: true, s3: true, s4: false, s5: true, tag: "t2" };
       await h.$whenRendered();
       const toggled = snap();
 
-      h.flags = { s1: true, s2: false, s3: false, tag: "t3" };
+      h.flags = { s1: true, s2: false, s3: false, s4: true, s5: false, tag: "t3" };
       h.pane = { a: "", b: "B3", title: "T3", sub: "S3", mode: "read" };
       await h.$whenRendered();
       const restored = snap();
@@ -2972,6 +3081,10 @@ test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-d
       f1: "F1:t1",
       f2: true,
       f3: false,
+      f4: true,
+      f5: true,
+      syncReadyCount: 1,
+      syncRefPresentOnReady: true,
       m1: true,
       m2: false,
     });
@@ -2988,6 +3101,10 @@ test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-d
       f1: "F1:t2",
       f2: false,
       f3: true,
+      f4: false,
+      f5: false,
+      syncReadyCount: 1,
+      syncRefPresentOnReady: true,
       m1: false,
       m2: true,
     });
@@ -3004,6 +3121,10 @@ test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-d
       f1: "F1:t3",
       f2: true,
       f3: false,
+      f4: true,
+      f5: true,
+      syncReadyCount: 1,
+      syncRefPresentOnReady: true,
       m1: false,
       m2: true,
     });
