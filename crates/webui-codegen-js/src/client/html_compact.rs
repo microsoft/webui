@@ -21,6 +21,10 @@ pub(crate) enum HtmlStartNs {
     Html,
     Svg,
     Math,
+    /// Direct child context of a non-HTML MathML `<annotation-xml>` element,
+    /// where WHATWG HTML5 §13.2.6 dispatches a direct `<svg>` start tag using
+    /// HTML rules (entering `Svg`) while all other tags remain in MathML.
+    MathAnnotationXml,
     MathTextIntegration,
     /// Block is mounted in multiple incompatible namespaces or an unknown
     /// foreign context; skip compaction conservatively.
@@ -73,7 +77,10 @@ pub(crate) fn compact_client_html_in_ns(html: &str, start_ns: HtmlStartNs) -> Co
         let cur_ns = ns_stack.last().map_or(HtmlStartNs::Html, |&(_, ns)| ns);
         if i + 9 <= len
             && &bytes[i..i + 9] == b"<![CDATA["
-            && matches!(cur_ns, HtmlStartNs::Svg | HtmlStartNs::Math)
+            && matches!(
+                cur_ns,
+                HtmlStartNs::Svg | HtmlStartNs::Math | HtmlStartNs::MathAnnotationXml
+            )
         {
             let end = find_cdata_end(bytes, i + 9);
             out.push_str(&html[i..end]);
@@ -117,7 +124,10 @@ pub(crate) fn compact_client_html_in_ns(html: &str, start_ns: HtmlStartNs) -> Co
                 let end = find_rawtext_end(html, i, tag_name);
                 out.push_str(&html[i..end]);
                 i = end;
-            } else if child_ns != cur_ns || cur_ns != HtmlStartNs::Html {
+            } else if child_ns != cur_ns
+                || cur_ns != HtmlStartNs::Html
+                || tag_name.eq_ignore_ascii_case("template")
+            {
                 ns_stack.push((tag_name, child_ns));
             }
         }
@@ -130,17 +140,24 @@ pub(crate) fn compact_client_html_in_ns(html: &str, start_ns: HtmlStartNs) -> Co
     }
 }
 
-/// Compute the child insertion namespace for every pre-order element ordinal in
-/// `html` (`result[0]` is `start_ns` for the block root, `result[k]` is the
-/// namespace of children inside the `k`-th start tag).
+/// Compute the child insertion namespace for every pre-order light-DOM element
+/// ordinal in `html` (`result[0]` is `start_ns` for the block root, `result[k]`
+/// is the namespace of children inside the `k`-th numbered start tag).
+///
+/// Mirrors the template parser's ordinal numbering by leaving inert `<template>`
+/// interiors unnumbered, and returns `None` when the markup has an unclosed
+/// `<template>` or malformed start tag so callers fall back to `Ambiguous`.
 #[must_use]
-pub(crate) fn element_child_namespaces(html: &str, start_ns: HtmlStartNs) -> Vec<HtmlStartNs> {
+pub(crate) fn element_child_namespaces(
+    html: &str,
+    start_ns: HtmlStartNs,
+) -> Option<Vec<HtmlStartNs>> {
     if start_ns == HtmlStartNs::Ambiguous {
-        return vec![HtmlStartNs::Ambiguous];
+        return None;
     }
     let mut elem_ns = vec![start_ns];
     if !html.contains('<') {
-        return elem_ns;
+        return Some(elem_ns);
     }
     let bytes = html.as_bytes();
     let len = bytes.len();
@@ -148,6 +165,7 @@ pub(crate) fn element_child_namespaces(html: &str, start_ns: HtmlStartNs) -> Vec
     if start_ns != HtmlStartNs::Html {
         ns_stack.push(("", start_ns));
     }
+    let mut template_depth = 0usize;
     let mut i = 0usize;
     while i < len {
         let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') else {
@@ -161,7 +179,10 @@ pub(crate) fn element_child_namespaces(html: &str, start_ns: HtmlStartNs) -> Vec
         let cur_ns = ns_stack.last().map_or(HtmlStartNs::Html, |&(_, ns)| ns);
         if i + 9 <= len
             && &bytes[i..i + 9] == b"<![CDATA["
-            && matches!(cur_ns, HtmlStartNs::Svg | HtmlStartNs::Math)
+            && matches!(
+                cur_ns,
+                HtmlStartNs::Svg | HtmlStartNs::Math | HtmlStartNs::MathAnnotationXml
+            )
         {
             i = find_cdata_end(bytes, i + 9);
             continue;
@@ -173,6 +194,9 @@ pub(crate) fn element_child_namespaces(html: &str, start_ns: HtmlStartNs) -> Vec
         if i + 1 < len && bytes[i + 1] == b'/' {
             let end = find_gt_end(bytes, i + 2);
             let close_name = extract_tag_name(html, i + 2, end);
+            if close_name.eq_ignore_ascii_case("template") && template_depth > 0 {
+                template_depth -= 1;
+            }
             pop_namespace(&mut ns_stack, close_name);
             i = end;
             continue;
@@ -181,23 +205,28 @@ pub(crate) fn element_child_namespaces(html: &str, start_ns: HtmlStartNs) -> Vec
             i += 1;
             continue;
         }
-        let Some((next_i, tag_name, self_closing, attrs)) = parse_start_tag(html, i) else {
-            i += 1;
-            continue;
-        };
+        let (next_i, tag_name, self_closing, attrs) = parse_start_tag(html, i)?;
         let (child_ns, own_foreign) = classify_tag_namespace(cur_ns, tag_name, &attrs);
-        elem_ns.push(child_ns);
+        if template_depth == 0 {
+            elem_ns.push(child_ns);
+        }
         i = next_i;
         let html_void = !own_foreign && is_void_element(tag_name);
+        let is_template = tag_name.eq_ignore_ascii_case("template");
         if !self_closing && !html_void {
             if !own_foreign && is_rawtext_or_rcdata(tag_name) {
                 i = find_rawtext_end(html, i, tag_name);
-            } else if child_ns != cur_ns || cur_ns != HtmlStartNs::Html {
-                ns_stack.push((tag_name, child_ns));
+            } else {
+                if is_template {
+                    template_depth += 1;
+                }
+                if is_template || child_ns != cur_ns || cur_ns != HtmlStartNs::Html {
+                    ns_stack.push((tag_name, child_ns));
+                }
             }
         }
     }
-    elem_ns
+    (template_depth == 0).then_some(elem_ns)
 }
 
 fn find_comment_end(bytes: &[u8], mut i: usize) -> usize {
@@ -272,7 +301,10 @@ fn classify_tag_namespace(
                 (HtmlStartNs::Svg, true)
             }
         }
-        HtmlStartNs::Math => {
+        HtmlStartNs::Math | HtmlStartNs::MathAnnotationXml => {
+            if parent == HtmlStartNs::MathAnnotationXml && tag.eq_ignore_ascii_case("svg") {
+                return (HtmlStartNs::Svg, true);
+            }
             let is_text_integration = tag.eq_ignore_ascii_case("mi")
                 || tag.eq_ignore_ascii_case("mo")
                 || tag.eq_ignore_ascii_case("mn")
@@ -280,8 +312,12 @@ fn classify_tag_namespace(
                 || tag.eq_ignore_ascii_case("mtext");
             if is_text_integration {
                 (HtmlStartNs::MathTextIntegration, true)
-            } else if tag.eq_ignore_ascii_case("annotation-xml") && first_encoding_is_html(attrs) {
-                (HtmlStartNs::Html, true)
+            } else if tag.eq_ignore_ascii_case("annotation-xml") {
+                if first_encoding_is_html(attrs) {
+                    (HtmlStartNs::Html, true)
+                } else {
+                    (HtmlStartNs::MathAnnotationXml, true)
+                }
             } else {
                 (HtmlStartNs::Math, true)
             }
@@ -694,6 +730,57 @@ mod tests {
         assert_eq!(
             compact_client_html_in_ns(r#"<input data-x="a" /><marker />"#, HtmlStartNs::Ambiguous),
             r#"<input data-x="a" /><marker />"#
+        );
+        // Non-HTML `<annotation-xml>` transitions a direct `<svg>` child to `Svg` (both inline
+        // and for standalone child blocks starting in `MathAnnotationXml`), while non-`svg`
+        // children keep foreign MathML self-closing semantics.
+        let ann_svg = r#"<math><annotation-xml encoding="application/xml"><svg><foreignObject><style>.x::before{content:'<i class="y">'}</style></foreignObject></svg></annotation-xml></math>"#;
+        assert_eq!(
+            compact_client_html(ann_svg),
+            r#"<math><annotation-xml encoding=application/xml><svg><foreignObject><style>.x::before{content:'<i class="y">'}</style></foreignObject></svg></annotation-xml></math>"#
+        );
+        assert_eq!(
+            compact_client_html_in_ns(
+                r#"<svg><foreignObject><style>.x::before{content:'<i class="y">'}</style></foreignObject></svg>"#,
+                HtmlStartNs::MathAnnotationXml,
+            ),
+            r#"<svg><foreignObject><style>.x::before{content:'<i class="y">'}</style></foreignObject></svg>"#
+        );
+        assert_eq!(
+            compact_client_html_in_ns(
+                r#"<input data-x="a" /><marker />"#,
+                HtmlStartNs::MathAnnotationXml,
+            ),
+            r#"<input data-x=a /><marker/>"#
+        );
+        // Inert `<template>` interiors are unnumbered in `element_child_namespaces` so ordinals
+        // after `<template>` align with `block.layout` (and unclosed `<template>` returns `None`).
+        assert_eq!(
+            element_child_namespaces(
+                r#"<template><svg><path/></svg></template><div></div><svg></svg>"#,
+                HtmlStartNs::Html,
+            ),
+            Some(vec![
+                HtmlStartNs::Html,
+                HtmlStartNs::Html,
+                HtmlStartNs::Html,
+                HtmlStartNs::Svg,
+            ])
+        );
+        assert_eq!(
+            element_child_namespaces(
+                r#"<template><svg><path/></template><div></div>"#,
+                HtmlStartNs::Html
+            ),
+            Some(vec![
+                HtmlStartNs::Html,
+                HtmlStartNs::Html,
+                HtmlStartNs::Html
+            ])
+        );
+        assert_eq!(
+            element_child_namespaces(r#"<template><svg></svg>"#, HtmlStartNs::Html),
+            None
         );
     }
 }

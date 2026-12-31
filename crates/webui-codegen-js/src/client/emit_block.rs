@@ -742,7 +742,12 @@ fn block_element_child_ns(block: &BlockMeta, start_ns: HtmlStartNs) -> Option<Ve
     if start_ns == HtmlStartNs::Html && !html_has_foreign_container(&block.html) {
         return None;
     }
-    let mut ns = element_child_namespaces(&block.html, start_ns);
+    let Some(mut ns) = element_child_namespaces(&block.html, start_ns) else {
+        return Some(vec![HtmlStartNs::Ambiguous]);
+    };
+    if !block.layout.is_empty() && ns.len() != block.layout.len() {
+        return Some(vec![HtmlStartNs::Ambiguous]);
+    }
     // Any dynamic `encoding` attribute (e.g. `<annotation-xml encoding="{{enc}}">`)
     // makes its children's insertion namespace runtime-dependent.
     for g in &block.attr_groups {

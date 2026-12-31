@@ -3213,18 +3213,25 @@ fn review_regressions_descent_order_ce_barriers_deep_ob_foreign_ns_and_breakeven
     );
 
     // 5. Entity-encoded MathML `<annotation-xml encoding="text&#47;html">` preserves HTML
-    //    rawtext `<style>` verbatim, and standalone foreign `<if>` child blocks preserve
-    //    self-closing `/>` on HTML void element names.
+    //    rawtext `<style>` verbatim; standalone foreign `<if>` child blocks under non-HTML
+    //    `<annotation-xml>` preserve self-closing `/>` on `<input>` AND honor the HTML5 direct
+    //    `<svg>` transition into `<foreignObject><style>` rawtext; and inert `<template>`
+    //    interiors do not shift element ordinals for subsequent HTML `<div>` `<if>` children.
     let math_app = write_files(&[
         (
             "index.html",
-            "<!DOCTYPE html><html><body><math-box></math-box></body></html>",
+            "<!DOCTYPE html><html><body><math-box></math-box><tpl-box></tpl-box></body></html>",
         ),
         (
             "math-box/math-box.html",
-            r#"<template><math><annotation-xml encoding="text&#47;html"><style>.x::before{content:'<i class="x">'}</style></annotation-xml><annotation-xml encoding="application/xml"><if condition="show"><input data-x="a" /><marker /></if></annotation-xml></math></template>"#,
+            r#"<template><math><annotation-xml encoding="text&#47;html"><style>.x::before{content:'<i class="x">'}</style></annotation-xml><annotation-xml encoding="application/xml"><if condition="show"><input data-x="a" /><marker /></if><if condition="showSvg"><svg><foreignObject><style>.s::before{content:'<i class="y">'}</style></foreignObject></svg></if></annotation-xml></math></template>"#,
         ),
         ("math-box/math-box.ts", "export class MathBox {}"),
+        (
+            "tpl-box/tpl-box.html",
+            r#"<template><template><svg><path /></svg></template><div><if condition="a"><style>.t::before{content:'<i class="z">'}</style></if></div></template>"#,
+        ),
+        ("tpl-box/tpl-box.ts", "export class TplBox {}"),
     ]);
     let math_built = build(BuildOptions {
         app_dir: math_app.path().to_path_buf(),
@@ -3234,10 +3241,8 @@ fn review_regressions_descent_order_ce_barriers_deep_ob_foreign_ns_and_breakeven
         ..BuildOptions::default()
     })
     .expect("math build");
-    let math_js = math_built
-        .js_client_output
-        .as_ref()
-        .expect("math out")
+    let math_out = math_built.js_client_output.as_ref().expect("math out");
+    let math_js = math_out
         .file("aot/components/math-box.client.mjs")
         .expect("math-box");
     assert!(
@@ -3247,6 +3252,17 @@ fn review_regressions_descent_order_ce_barriers_deep_ob_foreign_ns_and_breakeven
     assert!(
         math_js.contains("<input data-x=a /><marker/>"),
         "standalone foreign <if> block must preserve self-closing `/>` on <input>:\n{math_js}"
+    );
+    assert!(
+        math_js.contains(r#"<i class="y">"#) || math_js.contains(r#"<i class=\"y\">"#),
+        "standalone <if> under non-HTML annotation-xml must transition direct <svg> to SVG->foreignObject->HTML rawtext:\n{math_js}"
+    );
+    let tpl_js = math_out
+        .file("aot/components/tpl-box.client.mjs")
+        .expect("tpl-box");
+    assert!(
+        tpl_js.contains(r#"<i class="z">"#) || tpl_js.contains(r#"<i class=\"z\">"#),
+        "inert <template><svg> interior must not shift ordinals and corrupt subsequent <div> <if><style> rawtext:\n{tpl_js}"
     );
 
     // 6. `component-assets.client.mjs` deduplicates repeated long hrefs via direct `const _h0=`
