@@ -566,23 +566,55 @@ impl PreparedShardRoute {
 
     /// Produce a partial-navigation JSON response using the pinned zero-clone snapshot.
     pub fn render_partial_json(&self, state_json: &str, style_inventory: &str) -> Result<String> {
-        let snap = self.require_snapshot()?;
+        self.render_partial_json_with_options(
+            state_json,
+            &RenderOptions::new(&self.entry_id, &self.request_path)
+                .with_style_inventory(style_inventory),
+        )
+    }
+
+    /// Render a partial with the pinned entry and path, style inventory and optional locale.
+    pub fn render_partial_json_with_options(
+        &self,
+        state_json: &str,
+        options: &RenderOptions<'_>,
+    ) -> Result<String> {
+        let target = RenderOptions {
+            entry_id: &self.entry_id,
+            request_path: &self.request_path,
+            ..*options
+        };
         self.protocol.render_partial_json_with_snapshot(
             state_json,
-            (&self.entry_id, &self.request_path, style_inventory),
-            snap,
+            &target,
+            self.require_snapshot()?,
         )
     }
 
     /// Produce a partial-navigation JSON response from a parsed JSON [`Value`].
     #[cfg(feature = "serde-json")]
     pub fn render_partial(&self, state: Value, style_inventory: &str) -> Result<String> {
-        let snap = self.require_snapshot()?;
-        self.protocol.render_partial_with_snapshot(
+        self.render_partial_with_options(
             state,
-            (&self.entry_id, &self.request_path, style_inventory),
-            snap,
+            &RenderOptions::new(&self.entry_id, &self.request_path)
+                .with_style_inventory(style_inventory),
         )
+    }
+
+    /// Render parsed state with the pinned entry and path, style inventory and optional locale.
+    #[cfg(feature = "serde-json")]
+    pub fn render_partial_with_options(
+        &self,
+        state: Value,
+        options: &RenderOptions<'_>,
+    ) -> Result<String> {
+        let target = RenderOptions {
+            entry_id: &self.entry_id,
+            request_path: &self.request_path,
+            ..*options
+        };
+        self.protocol
+            .render_partial_with_snapshot(state, &target, self.require_snapshot()?)
     }
 
     /// Open a progressive [`StreamingSession`] pinned to this route's immutable

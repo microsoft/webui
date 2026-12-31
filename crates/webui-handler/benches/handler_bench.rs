@@ -272,6 +272,14 @@ fn handler_localized_rows(c: &mut Criterion) {
     }});
     state["strings"] = json!({"label":"Open"});
     let options = RenderOptions::new("index.html", "/");
+    #[cfg(feature = "prepared-locale")]
+    let pack =
+        webui_handler::PreparedLocalePack::from_json("bench", &state["$webui"]["i18n"].to_string())
+            .unwrap_or_else(|e| panic!("prepare benchmark locale: {e}"));
+    #[cfg(feature = "prepared-locale")]
+    let prepared = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
+    #[cfg(feature = "prepared-locale")]
+    let request = build_state(2000);
     let handler = WebUIHandler::new();
     for (name, fragment) in [
         ("literal", WebUIFragment::raw("Open")),
@@ -318,6 +326,23 @@ fn handler_localized_rows(c: &mut Criterion) {
                 black_box(writer.len())
             })
         });
+        #[cfg(feature = "prepared-locale")]
+        if matches!(name, "static_slot" | "parameter" | "plural") {
+            let mut output = BenchWriter::new(48 * 1024);
+            handler
+                .render(&protocol, &request, &prepared, &mut output)
+                .unwrap_or_else(|e| panic!("prepared locale warmup: {e}"));
+            assert_eq!(output.output, writer.output);
+            group.bench_function(format!("prepared_{name}"), |b| {
+                b.iter(|| {
+                    output.clear();
+                    handler
+                        .render(&protocol, black_box(&request), &prepared, &mut output)
+                        .unwrap_or_else(|e| panic!("prepared locale render: {e}"));
+                    black_box(output.len())
+                });
+            });
+        }
     }
     group.finish();
 }

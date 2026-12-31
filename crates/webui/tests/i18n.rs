@@ -11,6 +11,49 @@ use webui::{
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn serve_request_preserves_prepared_locale_for_lazy_partial_selection() -> TestResult {
+    use webui::server::{serve_request, ServeRequest, ServeResponse};
+    use webui::{Protocol, RenderOptions, WebUIHandler};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("index.html"),
+        r#"<host-card label="{{@open}}"></host-card>"#,
+    )?;
+    fs::write(
+        root.join("host-card.html"),
+        r#"<template><if condition="label" lazy><item-details></item-details></if></template>"#,
+    )?;
+    fs::write(
+        root.join("item-details.html"),
+        r#"<template shadowrootmode="open"><b>Contents</b></template>"#,
+    )?;
+    fs::write(root.join("item-details.link.css"), "b { color: navy; }")?;
+    let built = build(BuildOptions {
+        app_dir: root.into(),
+        plugin: Some(Plugin::WebUI),
+        ..Default::default()
+    })?;
+    let manifest = built.i18n_manifest.ok_or("missing locale manifest")?;
+    let protocol = Protocol::new(built.protocol);
+    for (label, active) in [("", false), ("Open", true)] {
+        let compiled = compile_locale(&manifest, "en", &json!({"open": label}))?;
+        let pack = protocol.prepare_locale_pack(&compiled["server"].to_string())?;
+        let options = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
+        let req = ServeRequest::new(options, true, "");
+        let ServeResponse::Json(body) =
+            serve_request(&protocol, &WebUIHandler::new(), json!({}), &req)?
+        else {
+            return Err("expected partial".into());
+        };
+        assert_eq!(body.contains("item-details"), active, "{body}");
+        assert!(!body.contains("messages"));
+    }
+    Ok(())
+}
+
+#[test]
 fn scopes_follow_ownership_not_catalog_size_or_path_spelling() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

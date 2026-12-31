@@ -293,6 +293,7 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
 
     const protocol = new Protocol(built.protocol, { plugin: 'webui' });
     const protocolBuildId = protocol.buildId();
+    const localePack = protocol.prepareLocalePack(compiled.server);
 
     const metrics: ServerMetrics = {
       totalRequests: 0,
@@ -352,16 +353,17 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
             Vary: 'Accept',
           });
           res.end(
-            protocol.renderPartial(stateForPath(pathname, true), 'index.html', pathname, styleInventory),
+            protocol.renderPartial(stateForPath(pathname, false), 'index.html', pathname, styleInventory, localePack),
           );
           return;
         }
 
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Vary: 'Accept' });
         res.end(
-          protocol.render(stateForPath(pathname, true), {
+          protocol.render(stateForPath(pathname, false), {
             entry: 'index.html',
             requestPath: pathname,
+            localePack,
           }),
         );
         return;

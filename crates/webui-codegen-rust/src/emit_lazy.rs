@@ -61,7 +61,10 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
         );
     }
     if analyzed.has_messages {
-        let _ = writeln!(out, "    i18n_pack_source: Option<aot::StateRef<'state>>,");
+        let _ = writeln!(
+            out,
+            "    i18n_pack_source: Option<aot::LocalePackSource<'state>>,"
+        );
         let _ = writeln!(
             out,
             "    locale_pack: Option<aot::ResolvedLocalePack<'state>>,"
@@ -152,7 +155,7 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
 fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     let lazy_words = analyzed.lazy_bit_words;
     let source = if analyzed.has_messages {
-        ", i18n_pack_source: Option<aot::StateRef<'state>>"
+        ", i18n_pack_source: Option<aot::LocalePackSource<'state>>"
     } else {
         ""
     };

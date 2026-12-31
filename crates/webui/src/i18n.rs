@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use webui_protocol::i18n::{MessageScope, MessageUse, MAX_MESSAGE_ARGS};
+use webui_protocol::i18n::{valid_locale, MessageScope, MessageUse, MAX_MESSAGE_ARGS};
 use webui_protocol::projection_manifest::is_sha256;
 
 /// Output name of the translation contract next to `protocol.bin`.
@@ -94,26 +94,6 @@ pub fn compile_locale(
         ("server".into(), server),
         ("client".into(), Value::Object(client)),
     ])))
-}
-
-/// Whether a locale tag matches the portable `language[-Script][-REGION]` profile.
-#[must_use]
-pub fn valid_locale(locale: &str) -> bool {
-    let alpha = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
-    let mut parts = locale.split('-');
-    if !parts
-        .next()
-        .is_some_and(|s| (2..=3).contains(&s.len()) && alpha(s))
-    {
-        return false;
-    }
-    let mut region = parts.next();
-    if region.is_some_and(|s| s.len() == 4 && alpha(s)) {
-        region = parts.next();
-    }
-    region.is_none_or(|s| {
-        s.len() == 2 && alpha(s) || s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())
-    }) && parts.next().is_none()
 }
 
 fn compile_scope(

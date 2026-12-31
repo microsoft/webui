@@ -128,6 +128,10 @@ assigns slots independently for the server graph and each browser consumer.
 A release step checks translations against those slots, folds constant
 operands and emits data, not executable translation code. The product selects
 and loads one release and language per document, including worker renders.
+Native hosts can prepare and share the immutable server pack independently
+of the protocol and request state. Each response binds its own pack, not a
+mutable language on the shared renderer. Streaming retains the selection
+across suspensions, even when the host evicts its cached copy.
 Only ordinary scoped operands participate in projection and reactive updates.
 An adopted label needs no work; a label that can be created later is prepared
 on an inert template before cloning. Registration can outlive its locale data,

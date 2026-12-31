@@ -209,12 +209,14 @@ Bun.serve({
 | `Protocol.fromShell(shellBytes, options?)` | Load an opt-in route-split `shell.<hash>.bin` protocol for on-demand shard loading (`prepareShardRoute`, `loadShard`, `evictShard`, `loadedShards`, `setMaxLoadedShards`, `isSharded`, `buildId`); call `route.free()` / `route.release()` (or `using route = ...`) on each `PreparedShardRoute` to release shard reservations deterministically |
 | `protocol.render(state, options?)` | Render into a UTF-8 `Buffer` for direct HTTP writes |
 | `protocol.prepareState(state)` | Parse an immutable, process-local native state snapshot once |
+| `protocol.prepareLocalePack(server)` | Prepare a [compiled server locale](#localized-messages) for reuse across requests |
+| `protocol.prepareLocalePackAsync(serverJson)` | Snapshot a JSON string or UTF-8 bytes and prepare a large pack off the event loop |
 | `protocol.renderPrepared(state, options?)` | Render a prepared snapshot without serializing or parsing it again |
 | `protocol.renderPreparedWithPatch(state, patch, options?)` | Render a prepared snapshot overlaid with a small per-request top-level JSON patch without re-serializing or re-parsing the base snapshot |
 | `protocol.renderStream(state, onChunk, options?)` | Render buffered-mode HTML with callbacks coalesced around a 16 KiB target before crossing into JavaScript |
 | `protocol.renderStreaming(state, onChunk, options?)` | Render a one-shot [progressive streaming](#progressive-streaming) HTML response synchronously, committing every `<boundary>` inline as `"final"` and invoking `onChunk` with UTF-8 `Buffer` chunks at boundary checkpoints and terminal |
 | `protocol.streamResponse(options?)` | Open a host-driven [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
-| `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response for the client router |
+| `protocol.renderPartial(state, entry, requestPath, inventory, localePack?)` | Produce a complete partial-navigation JSON response, selecting lazy resources with the optional prepared locale |
 | `protocol.tokens()` | Return CSS token names in build order |
 | `inspect(protocol)` | Convert protocol to JSON for debugging |
 | `partialContentType(accept, options?)` | Negotiate partial-navigation `Content-Type` (`application/json` when accepted for buffered partials; `application/x-ndjson` when `{ streaming: true }` and accepted) |
@@ -248,6 +250,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `entry` | `string` | `"index.html"` | Fragment ID to start rendering from |
+| `localePack` | `PreparedLocalePack` | - | Fixed server translations from `protocol.prepareLocalePack()`, instead of `state.$webui.i18n` |
 | `requestPath` | `string` | `"/"` | URL path to match routes against |
 | `nonce` | `string` | - | CSP nonce written onto framework `<script>` and `<style>` elements |
 | `headInject` | `string` | - | Raw HTML injected immediately before `</head>` |
@@ -321,15 +324,34 @@ const packs = compileLocale(built.i18nManifest, 'en', {
   files: { '=0': 'No files', one: '{count} file', other: '{count} files' },
 });
 const protocol = new Protocol(built.protocol, { plugin: 'webui' });
-const base = protocol.prepareState({ $webui: { i18n: packs.server } });
-const html = protocol.renderPreparedWithPatch(base, { count: 3 });
+const localePack = protocol.prepareLocalePack(packs.server);
+const html = protocol.render({ count: 3 }, { localePack });
 ```
 
-Prepare a base per language to avoid serializing and parsing the server
-pack on every request. A patch replaces **whole top-level keys**, so keep
-`$webui` in the base. Alternatively pass `{ count, $webui: { i18n: packs.server } }`
-to `render()` or supply it at streaming `start()`. Never send `packs.server`
-or the full manifest as application state.
+`prepareLocalePack` accepts the compiled server object, JSON string or
+UTF-8 `Buffer` / `Uint8Array`. Loading `server.json` as bytes avoids building
+a dictionary in JavaScript. Prepare once per build, release, full locale
+and wording variant; bound the number of resident packs. The handle is
+process-local and its native storage is shared across requests. Neither
+the input bytes nor the JS object need to stay alive.
+
+On a request-time cache miss, prefer
+`await protocol.prepareLocalePackAsync(serverBytes)` for a large catalog.
+This snapshots the string or bytes before returning, then parses and prepares
+the pack on a worker. Share the pending promise for concurrent requests for
+the same variant. Use synchronous preparation for small packs or at startup.
+
+Pass `{ localePack }` to `render`, `renderPrepared`, `renderPreparedWithPatch`,
+`renderStream`, `renderStreaming` or `streamResponse`. The selection survives
+top-level patches to `$webui` for request-specific injection. Host-driven
+sessions keep their language across boundary resumes. For a pinned shard
+route, use `route.render(state, { localePack })` or
+`route.renderPartial(state, styleInventory, localePack)`.
+
+For one-off rendering, supply `{ count, $webui: { i18n: packs.server } }`
+to `render()` or at streaming `start()` instead. A mismatched build or both
+inputs on the same request is an error. Never send `packs.server` or the
+full manifest as application state.
 
 Publish `packs.client` by scope ID. The product owns the loader: it can
 return a pack synchronously from boot data, or use its own cache, native

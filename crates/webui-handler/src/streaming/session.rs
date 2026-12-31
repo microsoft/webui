@@ -327,6 +327,10 @@ impl WebUIHandler {
         one_shot: bool,
     ) -> Result<StreamingResponse<'a, W>> {
         protocol.ensure_style_metadata()?;
+        #[cfg(feature = "prepared-locale")]
+        if let Some(pack) = options.locale_pack {
+            pack.check_build(protocol.build_id())?;
+        }
         let _ = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory,
@@ -374,6 +378,8 @@ impl WebUIHandler {
                 mpa_navigation: options.mpa_navigation,
                 inventory: options.inventory,
                 style_inventory: options.style_inventory,
+                #[cfg(feature = "prepared-locale")]
+                locale_pack: options.locale_pack,
             },
             sink: StreamingSink::new(writer),
             core,
@@ -834,6 +840,20 @@ impl SessionCore {
         let plan = self.state_plan.as_deref().ok_or_else(|| {
             HandlerError::Invariant("streaming session is missing its state plan".to_string())
         })?;
+        #[cfg(feature = "prepared-locale")]
+        if call.options.locale_pack.is_some() {
+            let root = match &state {
+                #[cfg(feature = "serde-json")]
+                SessionStateInput::Borrowed(value) => StateRef::from_json_value(value),
+                #[cfg(feature = "serde-json")]
+                SessionStateInput::Owned(value) => StateRef::from_json_value(value),
+                #[cfg(feature = "streaming-tape")]
+                SessionStateInput::Tape(tape) => tape.root(),
+                #[cfg(feature = "streaming-tape")]
+                SessionStateInput::BorrowedTape(tape) => tape.root(),
+            };
+            crate::i18n::ResolvedLocalePack::reject_duplicate(root)?;
+        }
         self.frozen_state.init(state, plan)?;
         self.frozen_i18n = FrozenI18nPack::capture(&mut self.frozen_state);
         self.started = true;
@@ -953,6 +973,10 @@ impl SessionCore {
                 "render_streaming",
                 "the streaming response has already started",
             ));
+        }
+        #[cfg(feature = "prepared-locale")]
+        if call.options.locale_pack.is_some() {
+            crate::i18n::ResolvedLocalePack::reject_duplicate(state)?;
         }
         self.started = true;
         self.streaming.one_shot = true;
@@ -1347,7 +1371,7 @@ impl SessionCore {
         Ok(())
     }
 
-    fn with_context<'data, 'state, T>(
+    fn with_context<'data: 'state, 'state, T>(
         &mut self,
         call: SessionCall<'_, 'data>,
         step_state: StepState<'state>,
@@ -1372,6 +1396,12 @@ impl SessionCore {
         } = call;
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
         let state_inject = crate::StateInject::resolve(state_ref)?;
+        let i18n_pack_source = i18n_pack_source.map(crate::i18n::LocalePackSource::Frozen);
+        #[cfg(feature = "prepared-locale")]
+        let i18n_pack_source = options
+            .locale_pack
+            .map(crate::i18n::LocalePackSource::Prepared)
+            .or(i18n_pack_source);
         let render = &mut self.render;
         let mut streaming =
             StreamingRenderState::new(&mut self.streaming, protocol.component_reachability());

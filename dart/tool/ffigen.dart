@@ -30,24 +30,29 @@ const Set<String> _leafFunctions = <String>{
 };
 
 const Set<String> _nonLeafFunctions = <String>{
-  // 3 O(N) destructors (`webui_free` runs `CString::from_raw` `strlen`;
+  // Destructors (`webui_free` runs `CString::from_raw` `strlen`;
   // protocol and session drops release `Arc<Protocol>` graphs).
   'webui_free',
   'webui_protocol_destroy',
+  'webui_locale_pack_destroy',
   'webui_streaming_session_destroy',
   // 1 O(N) C-string mutator (`CStr::from_ptr` + UTF-8 check + allocation).
   'webui_handler_set_nonce',
-  // 3 constructors.
+  // Constructors.
   'webui_protocol_create',
+  'webui_locale_pack_create',
   'webui_handler_create',
   'webui_handler_create_with_plugin',
-  // 4 buffered and partial operations.
+  // Buffered and partial operations.
   'webui_protocol_tokens',
   'webui_handler_render',
   'webui_handler_render_with_options',
+  'webui_handler_render_with_locale',
   'webui_protocol_render_partial',
-  // 6 streaming session operations.
+  'webui_protocol_render_partial_with_locale',
+  // Streaming session operations.
   'webui_streaming_session_create',
+  'webui_streaming_session_create_with_locale',
   'webui_streaming_session_start',
   'webui_streaming_session_resume',
   'webui_streaming_session_resume_current',

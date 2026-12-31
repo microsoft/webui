@@ -14,6 +14,84 @@ pub const MAX_MESSAGE_ARGS: usize = 16;
 /// Largest integer that can be transported losslessly as a JavaScript number.
 pub const MAX_COUNT: u64 = (1 << 53) - 1;
 
+/// Whether a locale tag matches the portable `language[-Script][-REGION]` profile.
+#[must_use]
+pub fn valid_locale(locale: &str) -> bool {
+    let alpha = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
+    let mut parts = locale.split('-');
+    if !parts
+        .next()
+        .is_some_and(|s| (2..=3).contains(&s.len()) && alpha(s))
+    {
+        return false;
+    }
+    let mut region = parts.next();
+    if region.is_some_and(|s| s.len() == 4 && alpha(s)) {
+        region = parts.next();
+    }
+    region.is_none_or(|s| {
+        s.len() == 2 && alpha(s) || s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())
+    }) && parts.next().is_none()
+}
+
+/// Dense index for the six cardinal categories, including fallback `other`.
+#[must_use]
+pub fn cardinal_index(name: &str) -> Option<usize> {
+    match name {
+        "zero" => Some(0),
+        "one" => Some(1),
+        "two" => Some(2),
+        "few" => Some(3),
+        "many" => Some(4),
+        "other" => Some(5),
+        _ => None,
+    }
+}
+
+/// Parse a canonical exact-count plural branch such as `=0`.
+#[must_use]
+pub fn exact_form(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix('=')?;
+    if digits.starts_with('+') || (digits.len() > 1 && digits.starts_with('0')) {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .filter(|&count| count <= MAX_COUNT)
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn release_and_preparation_accept_only_portable_locale_tags() {
+        for tag in ["en", "fil", "pt-PT", "es-419", "zh-Hant-TW", "sr-Latn"] {
+            assert!(valid_locale(tag), "{tag}");
+        }
+        for tag in ["en_US", "en-", "zh-Hant-TW-u", "en-1234", "en-4a"] {
+            assert!(!valid_locale(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn cardinal_branches_require_canonical_safe_integer_counts() {
+        for form in ["few", "other", "=0", "=9007199254740991"] {
+            assert!(
+                cardinal_index(form).is_some() || exact_form(form).is_some(),
+                "{form}"
+            );
+        }
+        for form in ["n", "=", "=01", "=-0", "=+1", "=1.5", "=9007199254740992"] {
+            assert!(
+                cardinal_index(form).is_none() && exact_form(form).is_none(),
+                "{form}"
+            );
+        }
+    }
+}
+
 /// Operand kinds shared by compiler IR and the decoded message arena.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MessageArgKind {

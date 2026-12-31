@@ -35,6 +35,11 @@ typedef struct webui_render_options_t {
 } webui_render_options_t;
 
 /**
+ * Opaque immutable server translations, independent of any request or protocol pointer.
+ */
+typedef void webui_locale_pack_t;
+
+/**
  * Opaque C handle for a host-driven progressive response.
  */
 typedef void webui_streaming_session_t;
@@ -347,6 +352,22 @@ webui_render_t *webui_handler_render_with_options(void *handler_ptr,
                                                   const struct webui_render_options_t *options);
 
 /**
+ * Render with a prepared server locale instead of `$webui.i18n` in request state.
+ * Other request metadata and nonce options are unchanged. Use `webui_render_bytes`
+ * and `webui_render_free` on success, or `webui_last_error` on `NULL`.
+ *
+ * # Safety
+ *
+ * Arguments must satisfy [`webui_handler_render_with_options`]. `locale_ptr`
+ * must be a live handle from [`webui_locale_pack_create`] throughout this call.
+ */
+webui_render_t *webui_handler_render_with_locale(void *handler_ptr,
+                                                 const webui_protocol_t *protocol_ptr,
+                                                 const webui_locale_pack_t *locale_ptr,
+                                                 const char *data_json,
+                                                 const struct webui_render_options_t *options);
+
+/**
  * Borrow a rendered document and write its length in bytes to `out_len`.
  *
  * The returned UTF-8 bytes are borrowed from `result_ptr`, are not
@@ -387,6 +408,22 @@ char *webui_protocol_render_partial(const webui_protocol_t *protocol_ptr,
                                     const char *entry_id,
                                     const char *request_path,
                                     const char *inventory_hex);
+
+/**
+ * Select lazy partial resources using the prepared locale, without sending
+ * translations in state. Only `entry_id` and `request_path` are read from
+ * `options`. Free the result with `webui_free`; on `NULL`, see `webui_last_error`.
+ *
+ * # Safety
+ *
+ * Both handles and the options structure must be live and readable for this
+ * call. All required string arguments must be non-null, null-terminated UTF-8.
+ */
+char *webui_protocol_render_partial_with_locale(const webui_protocol_t *protocol_ptr,
+                                                const webui_locale_pack_t *locale_ptr,
+                                                const char *state_json,
+                                                const struct webui_render_options_t *options,
+                                                const char *inventory_hex);
 
 /**
  * Free a string returned by a WebUI FFI function.
@@ -447,6 +484,22 @@ webui_streaming_session_t *webui_streaming_session_create(void *handler_ptr,
                                                           const webui_protocol_t *protocol_ptr,
                                                           const char *entry_id,
                                                           const char *request_path);
+
+/**
+ * Open a progressive response with a prepared server locale. The session
+ * retains the pack until destroyed; later state cannot switch languages.
+ * Returns `NULL` on error; see `webui_last_error`.
+ *
+ * # Safety
+ *
+ * Arguments must satisfy [`webui_streaming_session_create`]. `locale_ptr`
+ * must be a live handle from [`webui_locale_pack_create`] until this call returns.
+ */
+webui_streaming_session_t *webui_streaming_session_create_with_locale(void *handler_ptr,
+                                                                      const webui_protocol_t *protocol_ptr,
+                                                                      const webui_locale_pack_t *locale_ptr,
+                                                                      const char *entry_id,
+                                                                      const char *request_path);
 
 /**
  * Release a streaming session handle.
@@ -566,6 +619,31 @@ bool webui_streaming_session_update(webui_streaming_session_t *session_ptr,
                                     const char *patch_json,
                                     const uint8_t **out_bytes,
                                     uintptr_t *out_len);
+
+/**
+ * Prepare a compiled UTF-8 `server.json` once for a loaded protocol or shell.
+ * The input bytes are not retained. Returns `NULL` on error; see `webui_last_error`.
+ * Share this handle across concurrent renders of the same build. The host selects
+ * the release, locale and wording variant and owns cache eviction.
+ *
+ * # Safety
+ *
+ * `protocol_ptr` must be a live protocol handle and `pack_data` must point to
+ * `pack_length` readable bytes in one allocation for the duration of this call.
+ */
+webui_locale_pack_t *webui_locale_pack_create(const webui_protocol_t *protocol_ptr,
+                                              const uint8_t *pack_data,
+                                              uintptr_t pack_length);
+
+/**
+ * Release a prepared server locale. An open streaming session holds its own reference.
+ *
+ * # Safety
+ *
+ * `locale_ptr` must be `NULL` or a live handle from [`webui_locale_pack_create`].
+ * Wait for all calls borrowing this handle to return. Never reuse a destroyed pointer.
+ */
+void webui_locale_pack_destroy(webui_locale_pack_t *locale_ptr);
 
 #ifdef __cplusplus
 }  // extern "C"

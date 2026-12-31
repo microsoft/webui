@@ -359,6 +359,12 @@ while maximizing complete and streaming request throughput.
 When rendering throughput or server memory is the measured bottleneck:
 
 - load and index `protocol.bin` once and share the immutable `Protocol` across requests
+- for repeated localized SSR, prepare each active server pack once in
+  [Rust](/build/integrations/rust), [Node](/build/integrations/node#localized-messages)
+  or the [C ABI](/build/integrations/ffi#prepared-locale-packs) instead of
+  parsing it with every request. Bound the cache by bytes; measure cold
+  preparation separately from warm renders. Already-borrowed Rust state
+  and Node prepared snapshots may already avoid most of this work.
 - render directly from borrowed state and reuse request-state shapes and output buffers where safe
 - prefer Light DOM (`--dom light`) on large repeated surfaces to avoid per-root Shadow markup and style overhead
 - render directly in Rust (`webui-handler`) to avoid host-to-native serialization and runtime GC overhead

@@ -90,8 +90,9 @@ Translators can reorder or repeat placeholders.
   Triple braces and computed keys are unsupported.
 
 Build the templates once, then [compile each catalog](/reference/cli/#webui-i18n).
-Your host chooses the language, fallback policy and storage. Send the compiled
-server pack as `$webui.i18n`. For a scriptless page, use plain SSR and stop
+Your host chooses the language, fallback policy and storage. Supply the compiled
+server pack as `$webui.i18n` or reuse a prepared pack in a native host.
+For a scriptless page, use plain SSR and stop
 there. For an interactive app, see [loading client translations](/build/integrations/node#localized-messages)
 and `examples/app/i18n`.
 

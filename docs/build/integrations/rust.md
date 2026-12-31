@@ -538,9 +538,30 @@ For [localized templates](/learn/directives/signals#localized-messages),
 `BuildResult::i18n_manifest` contains the `I18nManifest`. Call
 `webui::compile_locale(&manifest, "en", &catalog)` at release time with a
 `serde_json::Value` catalog, or use [`webui i18n`](/reference/cli/#webui-i18n).
-Pass the selected `server` object as `$webui.i18n` in state. One protocol
-serves all languages. The server pack must match the protocol build ID.
-Supply it at stream start, not on each resume. Its text is escaped on output.
+One protocol serves all languages. For repeated rendering, prepare the
+compiled `server.json` **outside** the request path. The `prepared-locale`
+feature of `microsoft-webui-handler` enables this API and is on by default.
+
+```rust
+let locale = protocol.prepare_locale_pack(&server_json)?;
+let options = webui::RenderOptions::new("index.html", path).with_locale_pack(&locale);
+handler.render(&protocol, &request_state, &options, &mut writer)?;
+```
+
+`PreparedLocalePack` is `Send + Sync`; clones share storage. Cache by
+protocol build, translation release, full language tag and wording variant.
+Use `heap_bytes()` to budget the native storage once per pack, not per clone.
+For [AOT Rust](#aot-rust-codegen) without a loaded protocol, prepare with
+`webui::PreparedLocalePack::from_json(page::build_id(), &server_json)`.
+The same options work for buffered and streaming rendering. For a host-owned
+`StreamingSession`, use `SessionOptions::new(entry, path).with_locale_pack(&locale)`.
+The session retains its selection while later steps supply message arguments.
+
+For one-off renders, pass the `server` object as `$webui.i18n` in initial
+state instead. Supplying both sources or using a pack from another build
+fails before any HTML is written. Other `$webui` settings remain per request.
+Use `RenderOptions::new` and `SessionOptions::new` rather than exhaustive
+struct literals; the new optional `locale_pack` field defaults to `None`.
 
 `assetBase` overrides the build's `BuildOptions::asset_base` for this response:
 stylesheet links are prefixed with it, the document head carries it as
@@ -769,6 +790,7 @@ component.
 | Field / builder | Type | Description |
 |---|---|---|
 | `RenderOptions::new(entry_id, request_path)` | constructor | Entry fragment + route-matching path |
+| `with_locale_pack(&PreparedLocalePack)` | builder | Use the matching immutable server pack instead of `state.$webui.i18n` |
 | `with_nonce(&str)` | builder | CSP nonce reflected onto inline `<script>` tags (including the `<script type="importmap">` tags that register Module-strategy CSS). Empty string normalises to `None`. |
 | `with_head_inject(&str)` | builder | Raw HTML emitted immediately before `</head>` at the parser's structural boundary (see [Streaming SSR](#streaming-ssr)). |
 | `with_body_inject(&str)` | builder | Raw HTML emitted immediately before `</body>`. Same structural-boundary contract. |
@@ -787,6 +809,7 @@ component.
 | `Protocol::render_partial(state, entry_id, request_path, inventory_hex)` | Consume parsed Rust state and move its selected values into a complete JSON partial without a serialize/reparse cycle |
 | `Protocol::prepare_partial(state, entry_id, request_path, inventory_hex)` | Prepare the same projected response for direct serialization; inspect `is_match()` before sending |
 | `Protocol::render_partial_json(state_json, entry_id, request_path, inventory_hex)` | Validate and project serialized state without materializing a duplicate state tree |
+| `render_partial_with_options(state, &options)` / `prepare_partial_with_options(state, &options)` / `render_partial_json_with_options(state_json, &options)` | Use the entry, path, `style_inventory` and prepared locale from `RenderOptions` for a partial. Lazy resources can depend on a translated property. The two `render_` methods also work on `PreparedShardRoute`, which fixes the entry and path. |
 
 ### AOT Rust codegen (`microsoft-webui-codegen-rust`)
 
@@ -801,6 +824,7 @@ component.
 | `generate_to_out_dir(file_name)` / `generate_to_file(path)` / `generate_string()` | Emit the generated Rust source module (skips rewriting identical files) |
 | `compile_protocol_file(protocol_path, out_file_name)` | Convenience `build.rs` helper using default WebUI settings |
 | Generated `render` / `render_to_writer` / `render_to_bytes` / `render_into_bytes` / `render_to_string` / `render_into_string` | Unified default render entrypoints: direct zero-vtable typed path for configured structs, plus `JsonTape` and `serde_json::Value` (or any `StateSource` when no struct is bound) |
+| Generated `render_partial_with_options(&state, &options)` | Produce partial JSON with the selected locale and style inventory, matching the runtime handler |
 | Generated `render_state_source` / `render_state_source_into_bytes` / `render_state_source_to_bytes` | Generic `StateSource` escape hatches emitted alongside `RenderState` when `with_state_type` or `with_typed_entry` is configured, for rendering additional unbound `StateSource` types |
 | Generated `render_partial` / `matches_route` / `tokens` / `build_id` | Partial-navigation JSON rendering, route matching, and build metadata accessors |
 

@@ -18,6 +18,8 @@ mod hydration_reads;
 mod i18n;
 #[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 use feature_stubs::hydration_reads;
+#[cfg(feature = "prepared-locale")]
+pub use i18n::PreparedLocalePack;
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 mod lazy;
 #[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
@@ -586,6 +588,9 @@ pub struct RenderOptions<'a> {
     pub inventory: Option<&'a str>,
     /// Optional client style-resource inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
     pub style_inventory: Option<&'a str>,
+    /// Immutable server translations, supplied instead of `$webui.i18n` in state.
+    #[cfg(feature = "prepared-locale")]
+    pub locale_pack: Option<&'a PreparedLocalePack>,
 }
 
 /// Reserved top-level state key carrying host-supplied render metadata.
@@ -750,7 +755,44 @@ impl<'a> RenderOptions<'a> {
             mpa_navigation: None,
             inventory: None,
             style_inventory: None,
+            #[cfg(feature = "prepared-locale")]
+            locale_pack: None,
         }
+    }
+
+    /// Borrow a prepared server pack for this render without merging it into state.
+    #[cfg(feature = "prepared-locale")]
+    #[must_use]
+    pub fn with_locale_pack(mut self, pack: &'a PreparedLocalePack) -> Self {
+        self.locale_pack = Some(pack);
+        self
+    }
+
+    /// Check an explicit pack before writing output in native and generated renderers.
+    #[doc(hidden)]
+    #[inline]
+    pub fn locale_source(
+        &self,
+        state: StateRef<'_>,
+        build_id: &str,
+    ) -> Result<Option<i18n::LocalePackSource<'a>>> {
+        let source = self.checked_locale(build_id)?;
+        if source.is_some() {
+            i18n::ResolvedLocalePack::reject_duplicate(state)?;
+        }
+        Ok(source)
+    }
+
+    #[inline]
+    fn checked_locale(&self, build_id: &str) -> Result<Option<i18n::LocalePackSource<'a>>> {
+        #[cfg(feature = "prepared-locale")]
+        if let Some(pack) = self.locale_pack {
+            pack.check_build(build_id)?;
+            return Ok(Some(i18n::LocalePackSource::Prepared(pack)));
+        }
+        #[cfg(not(feature = "prepared-locale"))]
+        let _ = build_id;
+        Ok(None)
     }
 
     /// Set the CSP nonce for generated scripts and module-preload hints.
@@ -1236,9 +1278,8 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// Lazily resolved and validated server locale pack (`$webui.i18n`),
     /// cached on first localized message so loops never re-validate per row.
     pub(crate) locale_pack: Option<i18n::ResolvedLocalePack<'state>>,
-    /// When `Some`, overrides `$webui.i18n` lookup with the streaming session's
-    /// frozen initial locale input (using `StateRef::null()` when absent at start).
-    pub(crate) i18n_pack_source: Option<StateRef<'state>>,
+    /// A prepared pack or a streaming session's frozen initial locale input.
+    pub(crate) i18n_pack_source: Option<i18n::LocalePackSource<'state>>,
     /// Tracks whether the `head_end` hook has already fired in this
     /// render. Defends against malformed protocols that emit the
     /// signal more than once (e.g., a template with multiple `<head>`
@@ -5829,8 +5870,9 @@ impl WebUIHandler {
         })
         .flatten();
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
-        // Reject an invalid `$webui.assetBase` or raw-hex inventory before writing any byte.
+        // Validate metadata before allocating the plugin or constructing the render context.
         let state_inject = StateInject::resolve(state)?;
+        let i18n_pack_source = options.locale_source(state, &document.build_id)?;
         let _ = route_handler::resolve_client_inventory(&document.build_id, options.inventory)?;
         let _ =
             route_handler::resolve_client_inventory(&document.build_id, options.style_inventory)?;
@@ -5881,7 +5923,7 @@ impl WebUIHandler {
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
             locale_pack: None,
-            i18n_pack_source: None,
+            i18n_pack_source,
             head_end_emitted: false,
             body_start_emitted: false,
             component_asset_styles_emitted: false,

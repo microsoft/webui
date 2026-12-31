@@ -8,7 +8,7 @@
 //! current request path, while conservatively traversing `if`, `for`, and
 //! attribute-template edges without evaluating runtime state.
 
-use crate::{route_matcher, route_renderer, HandlerError, StateSelection};
+use crate::{route_matcher, route_renderer, HandlerError, RenderOptions, StateSelection};
 use route_matcher::CompiledRouteIndex;
 #[cfg(feature = "serde-json")]
 use serde::ser::SerializeMap;
@@ -843,23 +843,30 @@ impl Protocol {
         request_path: &str,
         inventory_hex: &str,
     ) -> Result<String, HandlerError> {
+        self.render_partial_json_with_options(
+            state_json,
+            &RenderOptions::new(entry_id, request_path).with_style_inventory(inventory_hex),
+        )
+    }
+
+    /// Render partial JSON using the entry, path, style inventory and optional
+    /// prepared locale. Document-only options such as HTML injections do not apply.
+    pub fn render_partial_json_with_options(
+        &self,
+        state_json: &str,
+        options: &RenderOptions<'_>,
+    ) -> Result<String, HandlerError> {
         #[cfg(feature = "shards")]
         if let Some(snap) = self.snapshot_for_route(
-            entry_id,
-            request_path,
+            options.entry_id,
+            options.request_path,
             crate::shards::ShardPlanMode::Buffered,
         )? {
-            return self.render_partial_json_with_snapshot(
-                state_json,
-                (entry_id, request_path, inventory_hex),
-                &snap,
-            );
+            return self.render_partial_json_with_snapshot(state_json, options, &snap);
         }
         self.render_partial_json_inner(
             state_json,
-            entry_id,
-            request_path,
-            inventory_hex,
+            options,
             #[cfg(feature = "shards")]
             None,
         )
@@ -869,30 +876,22 @@ impl Protocol {
     pub(crate) fn render_partial_json_with_snapshot(
         &self,
         state_json: &str,
-        target: (&str, &str, &str),
+        options: &RenderOptions<'_>,
         snapshot: &crate::shards::store::ResidentSnapshot,
     ) -> Result<String, HandlerError> {
-        let (entry_id, request_path, inventory_hex) = target;
-        self.render_partial_json_inner(
-            state_json,
-            entry_id,
-            request_path,
-            inventory_hex,
-            Some(snapshot),
-        )
-        .map_err(|err| self.upgrade_missing_fragment_error(err))
+        self.render_partial_json_inner(state_json, options, Some(snapshot))
+            .map_err(|err| self.upgrade_missing_fragment_error(err))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_partial_json_inner(
         &self,
         state_json: &str,
-        entry_id: &str,
-        request_path: &str,
-        inventory_hex: &str,
+        options: &RenderOptions<'_>,
         #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
     ) -> Result<String, HandlerError> {
         self.ensure_style_metadata()?;
+        let (entry_id, request_path) = (options.entry_id, options.request_path);
+        let inventory_hex = options.style_inventory.unwrap_or("");
         if let Some(lazy_index) = self.lazy_index().filter(|index| {
             self.fragment_slot(entry_id)
                 .is_some_and(|slot| index.relevant(slot as usize, false))
@@ -904,7 +903,7 @@ impl Protocol {
                     resident,
                     index: lazy_index,
                     state: tape.root(),
-                    i18n_pack_source: None,
+                    i18n_pack_source: options.locale_source(tape.root(), self.build_id())?,
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),
@@ -921,10 +920,11 @@ impl Protocol {
                     inventory_hex,
                     &mut index,
                 )?;
-                serialize_partial_response(&response, state_json, &state_selection)
+                serialize_partial_response(&response, state_json, &state_selection, false)
             })
             .unwrap_or_else(|error| Err(invalid_state_json(&error.to_string())));
         }
+        let check_locale = options.checked_locale(self.build_id())?.is_some();
         #[cfg(feature = "shards")]
         let mut index = self.request_index_with_resident(resident);
         #[cfg(not(feature = "shards"))]
@@ -936,7 +936,7 @@ impl Protocol {
             inventory_hex,
             &mut index,
         )?;
-        serialize_partial_response(&response, state_json, &state_selection)
+        serialize_partial_response(&response, state_json, &state_selection, check_locale)
     }
 
     /// Produce a complete partial-navigation response from parsed state.
@@ -952,7 +952,21 @@ impl Protocol {
         request_path: &str,
         inventory_hex: &str,
     ) -> Result<String, HandlerError> {
-        let response = self.prepare_partial(state, entry_id, request_path, inventory_hex)?;
+        self.render_partial_with_options(
+            state,
+            &RenderOptions::new(entry_id, request_path).with_style_inventory(inventory_hex),
+        )
+    }
+
+    /// Render parsed state as partial JSON using the same options as
+    /// [`Self::prepare_partial_with_options`].
+    #[cfg(feature = "serde-json")]
+    pub fn render_partial_with_options(
+        &self,
+        state: Value,
+        options: &RenderOptions<'_>,
+    ) -> Result<String, HandlerError> {
+        let response = self.prepare_partial_with_options(state, options)?;
         serde_json::to_string(&response)
             .map_err(|error| partial_serialize_error(&error.to_string()))
     }
@@ -961,10 +975,10 @@ impl Protocol {
     pub(crate) fn render_partial_with_snapshot(
         &self,
         state: Value,
-        target: (&str, &str, &str),
+        options: &RenderOptions<'_>,
         snapshot: &crate::shards::store::ResidentSnapshot,
     ) -> Result<String, HandlerError> {
-        let response = self.prepare_partial_with_snapshot(state, target, snapshot)?;
+        let response = self.prepare_partial_with_snapshot(state, options, snapshot)?;
         serde_json::to_string(&response)
             .map_err(|error| partial_serialize_error(&error.to_string()))
     }
@@ -989,23 +1003,31 @@ impl Protocol {
         request_path: &str,
         inventory_hex: &str,
     ) -> Result<PartialNavigation, HandlerError> {
+        self.prepare_partial_with_options(
+            state,
+            &RenderOptions::new(entry_id, request_path).with_style_inventory(inventory_hex),
+        )
+    }
+
+    /// Prepare a partial using the entry, path, style inventory and fixed locale.
+    /// Only lazy-region selection reads translations; the client never receives the pack.
+    #[cfg(feature = "serde-json")]
+    pub fn prepare_partial_with_options(
+        &self,
+        state: Value,
+        options: &RenderOptions<'_>,
+    ) -> Result<PartialNavigation, HandlerError> {
         #[cfg(feature = "shards")]
         if let Some(snap) = self.snapshot_for_route(
-            entry_id,
-            request_path,
+            options.entry_id,
+            options.request_path,
             crate::shards::ShardPlanMode::Buffered,
         )? {
-            return self.prepare_partial_with_snapshot(
-                state,
-                (entry_id, request_path, inventory_hex),
-                &snap,
-            );
+            return self.prepare_partial_with_snapshot(state, options, &snap);
         }
         self.prepare_partial_inner(
             state,
-            entry_id,
-            request_path,
-            inventory_hex,
+            options,
             #[cfg(feature = "shards")]
             None,
         )
@@ -1015,25 +1037,25 @@ impl Protocol {
     pub(crate) fn prepare_partial_with_snapshot(
         &self,
         state: Value,
-        target: (&str, &str, &str),
+        options: &RenderOptions<'_>,
         snapshot: &crate::shards::store::ResidentSnapshot,
     ) -> Result<PartialNavigation, HandlerError> {
-        let (entry_id, request_path, inventory_hex) = target;
-        self.prepare_partial_inner(state, entry_id, request_path, inventory_hex, Some(snapshot))
+        self.prepare_partial_inner(state, options, Some(snapshot))
             .map_err(|err| self.upgrade_missing_fragment_error(err))
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[cfg(feature = "serde-json")]
     fn prepare_partial_inner(
         &self,
         state: Value,
-        entry_id: &str,
-        request_path: &str,
-        inventory_hex: &str,
+        options: &RenderOptions<'_>,
         #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
     ) -> Result<PartialNavigation, HandlerError> {
         self.ensure_style_metadata()?;
+        let (entry_id, request_path) = (options.entry_id, options.request_path);
+        let inventory_hex = options.style_inventory.unwrap_or("");
+        let root = webui_state::StateSource::as_state_ref(&state);
+        let i18n_pack_source = options.locale_source(root, self.build_id())?;
         let active = self
             .lazy_index()
             .map(|index| {
@@ -1042,8 +1064,8 @@ impl Protocol {
                     #[cfg(feature = "shards")]
                     resident,
                     index,
-                    state: webui_state::StateSource::as_state_ref(&state),
-                    i18n_pack_source: None,
+                    state: root,
+                    i18n_pack_source,
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),
@@ -1065,15 +1087,14 @@ impl Protocol {
             inventory_hex,
             &mut index,
         )?;
-        let asset_base =
-            match crate::StateInject::resolve(webui_state::StateSource::as_state_ref(&state)) {
-                Ok(inject) => PartialAssetBase::Effective(
-                    inject
-                        .effective_asset_base(self.protocol())
-                        .map(str::to_owned),
-                ),
-                Err(_) => PartialAssetBase::InvalidRequestOverride,
-            };
+        let asset_base = match crate::StateInject::resolve(root) {
+            Ok(inject) => PartialAssetBase::Effective(
+                inject
+                    .effective_asset_base(self.protocol())
+                    .map(str::to_owned),
+            ),
+            Err(_) => PartialAssetBase::InvalidRequestOverride,
+        };
         let state = select_owned_state(state, &state_selection)?;
         let response = PartialResponseWithState {
             response: response.into_serde_map(),
@@ -3329,8 +3350,9 @@ fn serialize_partial_response(
     response: &PartialResponseBody<'_>,
     state_json: &str,
     state_selection: &NavigationState<'_>,
+    check_locale: bool,
 ) -> Result<String, HandlerError> {
-    let state = select_raw_state(state_json, state_selection)?;
+    let state = select_raw_state(state_json, state_selection, check_locale)?;
     event_json::serialize(response, state, state_selection.events.as_ref())
 }
 
@@ -3368,6 +3390,7 @@ enum SelectedRawState<'de> {
 fn select_raw_state<'de>(
     state_json: &'de str,
     selection: &NavigationState<'_>,
+    check_locale: bool,
 ) -> Result<SelectedRawState<'de>, HandlerError> {
     let state_keys = match &selection.whole {
         StateSelection::Full => {
@@ -3391,8 +3414,10 @@ fn select_raw_state<'de>(
     };
     let mut entries: Vec<(Cow<'de, str>, &'de str)> =
         Vec::with_capacity(state_keys.map_or(0, |keys| keys.len()));
+    let mut reserved = None;
     raw_json::visit_object(state_json, |key, raw| {
         if key == crate::STATE_INJECT_KEY {
+            reserved = Some(raw);
             return;
         }
         if let Some(keys) = state_keys {
@@ -3412,6 +3437,17 @@ fn select_raw_state<'de>(
         entries.push((key, raw));
     })
     .map_err(|error| invalid_state_json(&error.to_string()))?;
+    // Check only the discarded metadata span, not the entire response state.
+    if let Some(metadata) = reserved.filter(|_| check_locale) {
+        let mut duplicate = false;
+        raw_json::visit_object(metadata, |key, _| {
+            duplicate |= key == crate::i18n::I18N_MEMBER
+        })
+        .map_err(|error| invalid_state_json(&error.to_string()))?;
+        if duplicate {
+            return Err(crate::i18n::conflicting_inputs());
+        }
+    }
     if state_keys.is_some() {
         crate::small_sort::sort_by(&mut entries, |left, right| left.0.cmp(&right.0));
     }

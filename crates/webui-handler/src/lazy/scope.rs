@@ -37,7 +37,7 @@ pub(super) struct Values<'context, 'protocol, 'state> {
     pub(super) scope: &'context Scope<'protocol, 'state>,
     pub(super) loops: &'context [LoopBinding<'protocol, 'state>],
     pub(super) state: StateRef<'state>,
-    pub(super) i18n_pack_source: Option<StateRef<'state>>,
+    pub(super) i18n_pack_source: Option<crate::i18n::LocalePackSource<'state>>,
 }
 
 impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {

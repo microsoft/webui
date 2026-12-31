@@ -4,7 +4,9 @@
 use super::catalog_error;
 use crate::WebUIError;
 use serde_json::{Map, Value};
-use webui_protocol::i18n::{CardinalRules, MessageUse, MessageValue, MAX_COUNT};
+use webui_protocol::i18n::{
+    cardinal_index, exact_form, CardinalRules, MessageUse, MessageValue, MAX_COUNT,
+};
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
 const MAX_INSERTIONS: usize = 1024;
@@ -180,7 +182,7 @@ impl<'a> Compiler<'a> {
         let mut compiled = Map::new();
         let mut folded = None;
         for (name, value) in forms {
-            if !valid_form(name) {
+            if cardinal_index(name).is_none() && exact_form(name).is_none() {
                 return Err(self.error(&format!(
                     "replace `{name}` with a cardinal category or an exact form such as `=0`"
                 )));
@@ -219,13 +221,4 @@ fn decimal_text(value: &str) -> &str {
 
 fn safe_count(s: &str) -> Option<u64> {
     s.parse::<u64>().ok().filter(|&count| count <= MAX_COUNT)
-}
-
-fn valid_form(name: &str) -> bool {
-    matches!(name, "zero" | "one" | "two" | "few" | "many" | "other")
-        || name.strip_prefix('=').is_some_and(|n| {
-            n.bytes().all(|b| b.is_ascii_digit())
-                && (n.len() == 1 || !n.starts_with('0'))
-                && safe_count(n).is_some()
-        })
 }

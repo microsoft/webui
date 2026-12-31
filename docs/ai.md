@@ -308,7 +308,9 @@ safe integer for the count. Use only text, `title`, `label`, `placeholder`,
 `alt`, `aria-label` or `aria-description`. No translation HTML.
 
 Compile the selected catalog against the build's `i18nManifest` before
-publication. Supply the server pack via `$webui.i18n`. For localized client
+publication. Supply the server pack via `$webui.i18n` or reuse a prepared
+server pack in [Rust](/build/integrations/rust), [Node](/build/integrations/node#localized-messages)
+or the [C ABI](/build/integrations/ffi#prepared-locale-packs), never both. For localized client
 modules, configure `@microsoft/webui-framework/i18n.js` once per document
 with `{ locale, load }` and await `prepareI18n(i18nScopes)` before activating
 the entry or registering a component asset that exports `i18nScopes`.

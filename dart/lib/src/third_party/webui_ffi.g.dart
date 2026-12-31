@@ -97,6 +97,31 @@ external ffi.Pointer<webui_render_t> webui_handler_render(
   ffi.Pointer<ffi.Char> request_path,
 );
 
+/// Render with a prepared server locale instead of `$webui.i18n` in request state.
+/// Other request metadata and nonce options are unchanged. Use `webui_render_bytes`
+/// and `webui_render_free` on success, or `webui_last_error` on `NULL`.
+///
+/// # Safety
+///
+/// Arguments must satisfy [`webui_handler_render_with_options`]. `locale_ptr`
+/// must be a live handle from [`webui_locale_pack_create`] throughout this call.
+@ffi.Native<
+  ffi.Pointer<webui_render_t> Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<webui_protocol_t>,
+    ffi.Pointer<webui_locale_pack_t>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<webui_render_options_t>,
+  )
+>()
+external ffi.Pointer<webui_render_t> webui_handler_render_with_locale(
+  ffi.Pointer<ffi.Void> handler_ptr,
+  ffi.Pointer<webui_protocol_t> protocol_ptr,
+  ffi.Pointer<webui_locale_pack_t> locale_ptr,
+  ffi.Pointer<ffi.Char> data_json,
+  ffi.Pointer<webui_render_options_t> options,
+);
+
 /// Render a document with request-scoped options, without changing the handler.
 ///
 /// Concurrent calls may use different nonces on the same configured handler
@@ -164,6 +189,39 @@ external void webui_handler_set_nonce(
 @ffi.Native<ffi.Pointer<ffi.Char> Function()>(isLeaf: true)
 external ffi.Pointer<ffi.Char> webui_last_error();
 
+/// Prepare a compiled UTF-8 `server.json` once for a loaded protocol or shell.
+/// The input bytes are not retained. Returns `NULL` on error; see `webui_last_error`.
+/// Share this handle across concurrent renders of the same build. The host selects
+/// the release, locale and wording variant and owns cache eviction.
+///
+/// # Safety
+///
+/// `protocol_ptr` must be a live protocol handle and `pack_data` must point to
+/// `pack_length` readable bytes in one allocation for the duration of this call.
+@ffi.Native<
+  ffi.Pointer<webui_locale_pack_t> Function(
+    ffi.Pointer<webui_protocol_t>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.UintPtr,
+  )
+>()
+external ffi.Pointer<webui_locale_pack_t> webui_locale_pack_create(
+  ffi.Pointer<webui_protocol_t> protocol_ptr,
+  ffi.Pointer<ffi.Uint8> pack_data,
+  int pack_length,
+);
+
+/// Release a prepared server locale. An open streaming session holds its own reference.
+///
+/// # Safety
+///
+/// `locale_ptr` must be `NULL` or a live handle from [`webui_locale_pack_create`].
+/// Wait for all calls borrowing this handle to return. Never reuse a destroyed pointer.
+@ffi.Native<ffi.Void Function(ffi.Pointer<webui_locale_pack_t>)>()
+external void webui_locale_pack_destroy(
+  ffi.Pointer<webui_locale_pack_t> locale_ptr,
+);
+
 /// Decode and index a WebUI protocol for repeated rendering.
 ///
 /// The returned handle is thread-safe and must be released with
@@ -211,6 +269,31 @@ external ffi.Pointer<ffi.Char> webui_protocol_render_partial(
   ffi.Pointer<ffi.Char> state_json,
   ffi.Pointer<ffi.Char> entry_id,
   ffi.Pointer<ffi.Char> request_path,
+  ffi.Pointer<ffi.Char> inventory_hex,
+);
+
+/// Select lazy partial resources using the prepared locale, without sending
+/// translations in state. Only `entry_id` and `request_path` are read from
+/// `options`. Free the result with `webui_free`; on `NULL`, see `webui_last_error`.
+///
+/// # Safety
+///
+/// Both handles and the options structure must be live and readable for this
+/// call. All required string arguments must be non-null, null-terminated UTF-8.
+@ffi.Native<
+  ffi.Pointer<ffi.Char> Function(
+    ffi.Pointer<webui_protocol_t>,
+    ffi.Pointer<webui_locale_pack_t>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<webui_render_options_t>,
+    ffi.Pointer<ffi.Char>,
+  )
+>()
+external ffi.Pointer<ffi.Char> webui_protocol_render_partial_with_locale(
+  ffi.Pointer<webui_protocol_t> protocol_ptr,
+  ffi.Pointer<webui_locale_pack_t> locale_ptr,
+  ffi.Pointer<ffi.Char> state_json,
+  ffi.Pointer<webui_render_options_t> options,
   ffi.Pointer<ffi.Char> inventory_hex,
 );
 
@@ -317,6 +400,32 @@ external bool webui_streaming_session_advance(
 external ffi.Pointer<webui_streaming_session_t> webui_streaming_session_create(
   ffi.Pointer<ffi.Void> handler_ptr,
   ffi.Pointer<webui_protocol_t> protocol_ptr,
+  ffi.Pointer<ffi.Char> entry_id,
+  ffi.Pointer<ffi.Char> request_path,
+);
+
+/// Open a progressive response with a prepared server locale. The session
+/// retains the pack until destroyed; later state cannot switch languages.
+/// Returns `NULL` on error; see `webui_last_error`.
+///
+/// # Safety
+///
+/// Arguments must satisfy [`webui_streaming_session_create`]. `locale_ptr`
+/// must be a live handle from [`webui_locale_pack_create`] until this call returns.
+@ffi.Native<
+  ffi.Pointer<webui_streaming_session_t> Function(
+    ffi.Pointer<ffi.Void>,
+    ffi.Pointer<webui_protocol_t>,
+    ffi.Pointer<webui_locale_pack_t>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+  )
+>()
+external ffi.Pointer<webui_streaming_session_t>
+webui_streaming_session_create_with_locale(
+  ffi.Pointer<ffi.Void> handler_ptr,
+  ffi.Pointer<webui_protocol_t> protocol_ptr,
+  ffi.Pointer<webui_locale_pack_t> locale_ptr,
   ffi.Pointer<ffi.Char> entry_id,
   ffi.Pointer<ffi.Char> request_path,
 );
@@ -478,6 +587,10 @@ typedef Dartwebui_boundary_key_type_t = int;
 /// C-safe boundary mode value accepted by [`webui_streaming_session_resume`].
 typedef webui_boundary_mode_t = ffi.Uint32;
 typedef Dartwebui_boundary_mode_t = int;
+
+/// Opaque immutable server translations, independent of any request or protocol pointer.
+typedef webui_locale_pack_t = ffi.Void;
+typedef Dartwebui_locale_pack_t = void;
 
 /// Opaque C handle for a loaded WebUI protocol.
 typedef webui_protocol_t = ffi.Void;

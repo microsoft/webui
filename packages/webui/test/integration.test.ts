@@ -24,6 +24,7 @@ import { resolve as resolveNative } from '@microsoft/webui/platform.js';
 import type { BuildOptions } from '@microsoft/webui/build.js';
 import type {
   BoundaryDescriptor,
+  PreparedLocalePack,
   PreparedState,
   StreamStep,
 } from '@microsoft/webui';
@@ -118,6 +119,109 @@ test('localized build and prepared.finish expose i18nManifest and compileLocale 
     assert.match(html, /<h2>Details<\/h2>/);
     assert.match(html, /<p>3 items<\/p>/);
     assert.equal(html.includes('"$webui"'), false);
+
+    const localePack = protocol.prepareLocalePack(compiled.server);
+    const optionsWithPack = { localePack };
+    const requestBase = protocol.prepareState(request);
+    assert.equal(protocol.render(request, optionsWithPack).toString(), html);
+    assert.equal(protocol.renderPrepared(requestBase, optionsWithPack).toString(), html);
+    const patched = protocol.renderPreparedWithPatch(requestBase, {
+      total: 0, $webui: { bodyEnd: '<!--request-->' },
+    }, optionsWithPack).toString();
+    assert.match(patched, /<p>None<\/p>/);
+    assert.ok(patched.includes('<!--request-->'));
+    assert.equal(patched.includes('"$webui"'), false);
+    let callbackHtml = '';
+    protocol.renderStream(request, chunk => { callbackHtml += chunk; }, optionsWithPack);
+    assert.equal(callbackHtml, html);
+    const partial = protocol.renderPartial(request, 'index.html', '/', '', localePack);
+    assert.equal(partial, protocol.renderPartial({ ...base, ...request }, 'index.html', '/', ''));
+    assert.ok(!partial.includes('"messages"'));
+    assert.throws(() => protocol.renderPrepared(cached, optionsWithPack), /\$webui\.i18n/);
+    assert.throws(() => protocol.renderPartial(base, 'index.html', '/', '', localePack), /\$webui\.i18n/);
+    assert.throws(() => protocol.prepareLocalePack({ ...compiled.server, id: 'stale' }), /build_id/);
+    assert.throws(() => protocol.prepareLocalePack(Buffer.from([0xff])), /UTF-8/);
+    assert.throws(() => protocol.prepareLocalePack({ ...compiled.server, messages: [] }), /missing slot/);
+    assert.throws(() => protocol.render(request, { localePack: {} as PreparedLocalePack }));
+    // Invalid native handles must be rejected even when JS type checking is bypassed.
+    assert.throws(() => Reflect.apply(protocol.render, protocol, [request, { localePack: requestBase }]));
+    assert.throws(() => Reflect.apply(protocol.renderPrepared, protocol, [localePack]));
+    const other = new Protocol(build({ appDir: directory, plugin: 'webui', dom: 'shadow' }).protocol);
+    assert.notEqual(other.buildId(), protocol.buildId());
+    assert.throws(() => other.render(request, optionsWithPack), /build_id/);
+    assert.throws(() => other.streamResponse(optionsWithPack), /build_id/);
+    compiled.server.messages.fill('mutated');
+    assert.equal(protocol.render(request, optionsWithPack).toString(), html);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('a prepared locale is pinned across streamed boundary patches and independent documents', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'webui-i18n-stream-'));
+  try {
+    writeFileSync(join(directory, 'index.html'),
+      '<html><head></head><body><h1>{{@heading}}</h1><boundary name="later"><p>{{@files total}}</p></boundary></body></html>');
+    const built = build({ appDir: directory, plugin: 'webui' });
+    assert.ok(built.i18nManifest);
+    const en = compileLocale(built.i18nManifest, 'en', {
+      heading: 'Inbox', files: { one: '{count} file', other: '{count} files' },
+    }).server;
+    const fr = compileLocale(built.i18nManifest, 'fr', {
+      heading: 'Boîte', files: { one: '{count} fichier', other: '{count} fichiers' },
+    }).server;
+    const protocol = new Protocol(built.protocol, { plugin: 'webui' });
+    const bytes = Buffer.from(JSON.stringify(fr));
+    const pending = protocol.prepareLocalePackAsync(bytes);
+    bytes.fill(0);
+    const localePack = await pending;
+    await assert.rejects(protocol.prepareLocalePackAsync(Buffer.from([0xff])), /UTF-8/);
+    await assert.rejects(protocol.prepareLocalePackAsync(JSON.stringify({ ...fr, id: 'old' })), /build_id/);
+    const session = protocol.streamResponse({ localePack });
+    assert.throws(() => session.start({ $webui: { i18n: en } }), /i18n/);
+    const first = session.start({});
+    assert.match(first.bytes.toString(), /Boîte/);
+    assert.ok(first.boundary);
+    const second = protocol.prepareLocalePack(JSON.stringify(en));
+    const chunks: Buffer[] = [];
+    protocol.renderStreaming({ total: 2 }, chunk => { chunks.push(chunk); }, { localePack: second });
+    const english = Buffer.concat(chunks).toString();
+    assert.match(english, /<p>2 files<\/p>/);
+    const step = session.resume(first.boundary.instanceId, { total: 0, $webui: { i18n: en } });
+    assert.match(step.bytes.toString(), /<p>0 fichier<\/p>/);
+    assert.ok(!step.bytes.includes('"messages"'));
+    assert.ok(session.advance().done);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('prepared pack selects localized lazy styles for a sharded partial without state duplication', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'webui-i18n-shard-'));
+  try {
+    writeFileSync(join(directory, 'index.html'), '<html><head></head><body><route path="/mail" component="mail-page" exact /></body></html>');
+    writeFileSync(join(directory, 'mail-page.html'), '<template><mail-gate label="{{@heading}}"></mail-gate></template>');
+    writeFileSync(join(directory, 'mail-gate.html'), '<template><if condition="label" lazy><mail-detail></mail-detail></if></template>');
+    writeFileSync(join(directory, 'mail-detail.html'), '<template shadowrootmode="open"><b>Detail</b></template>');
+    writeFileSync(join(directory, 'mail-detail.link.css'), 'b { color: navy; }');
+    const built = build({ appDir: directory, plugin: 'webui', protocolShards: true });
+    assert.ok(built.i18nManifest && built.protocolShards);
+    const protocol = Protocol.fromShell(built.protocolShards.shell.bytes, { plugin: 'webui' });
+    const server = compileLocale(built.i18nManifest, 'en', { heading: 'Open mail' }).server;
+    const localePack = protocol.prepareLocalePack(server);
+    for (const shard of built.protocolShards.shards) protocol.loadShard(shard.id, shard.bytes);
+    const route = protocol.prepareShardRoute('index.html', '/mail');
+    try {
+      assert.ok(route.render({}, { localePack }).includes('Open mail'));
+      const partial = route.renderPartial({}, '', localePack);
+      assert.equal(partial, route.renderPartial({ $webui: { i18n: server } }));
+      assert.equal(partial, protocol.renderPartial({}, 'index.html', '/mail', '', localePack));
+      assert.match(partial, /mail-detail/);
+      assert.doesNotMatch(route.renderPartial({}), /mail-detail/);
+      assert.doesNotMatch(partial, /Open mail/);
+    } finally {
+      route.release();
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

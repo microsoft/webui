@@ -1200,12 +1200,10 @@ fn emit_dynamic_style_helpers(
     if is_link {
         let _ = writeln!(out, "    if include_reachable_shadow {{");
         if analyzed.has_lazy {
-            let source = if !analyzed.has_messages {
-                ""
-            } else if analyzed.has_boundaries {
+            let source = if analyzed.has_messages {
                 ", ctx.i18n_pack_source"
             } else {
-                ", None"
+                ""
             };
             let _ = writeln!(
                 out,

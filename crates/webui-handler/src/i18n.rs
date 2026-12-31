@@ -3,9 +3,13 @@
 
 //! Immutable server locale pack resolution and message formatting.
 //!
-//! Server renders read the prepared locale pack from the reserved `$webui.i18n`
-//! state namespace (which is stripped from bootstrap and partial client state).
-//! Nonlocalized renders never touch this module.
+//! Prepared packs and reserved `$webui.i18n` state share the same slot evaluator.
+//! Neither source is part of the state sent to clients.
+
+#[cfg(feature = "prepared-locale")]
+mod prepared;
+#[cfg(feature = "prepared-locale")]
+pub use prepared::PreparedLocalePack;
 
 use webui_protocol::i18n::{CardinalRules, MessageArgKind, MAX_COUNT, MAX_MESSAGE_ARGS};
 use webui_protocol::CompactBodyBlock;
@@ -13,7 +17,16 @@ use webui_state::{format_u64_bytes, StateArrayRef, StateKind, StateObjectRef, St
 
 use crate::{HandlerError, ResponseWriter, Result, STATE_INJECT_KEY};
 
-const I18N_MEMBER: &str = "i18n";
+pub(crate) const I18N_MEMBER: &str = "i18n";
+
+/// A document's fixed locale input. A frozen null pins the absence of a pack.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum LocalePackSource<'a> {
+    Frozen(StateRef<'a>),
+    #[cfg(feature = "prepared-locale")]
+    Prepared(&'a PreparedLocalePack),
+}
 
 /// Validated, borrowed handle to a server locale pack for one render.
 ///
@@ -23,7 +36,44 @@ const I18N_MEMBER: &str = "i18n";
 pub struct ResolvedLocalePack<'state> {
     locale: &'state str,
     rules: Option<CardinalRules>,
-    messages: StateArrayRef<'state>,
+    messages: Messages<'state>,
+}
+
+#[derive(Clone, Copy)]
+enum Messages<'a> {
+    State(StateArrayRef<'a>),
+    #[cfg(feature = "prepared-locale")]
+    Prepared(&'a PreparedLocalePack),
+}
+
+#[derive(Clone, Copy)]
+enum Program<'a> {
+    State(StateRef<'a>),
+    #[cfg(feature = "prepared-locale")]
+    Prepared(prepared::Invocation<'a>),
+}
+
+impl<'a> Program<'a> {
+    #[inline]
+    fn literal(self) -> Option<&'a str> {
+        match self {
+            Self::State(value) => value.as_str(),
+            #[cfg(feature = "prepared-locale")]
+            Self::Prepared(program) => program.literal(),
+        }
+    }
+
+    #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+    fn selector(self, slot: u32, arg_len: usize) -> Result<Option<usize>> {
+        match self {
+            Self::State(value) => value
+                .as_object()
+                .map(|p| selector_index(p, slot, arg_len))
+                .transpose(),
+            #[cfg(feature = "prepared-locale")]
+            Self::Prepared(program) => program.selector(slot, arg_len),
+        }
+    }
 }
 
 impl<'state> ResolvedLocalePack<'state> {
@@ -41,26 +91,35 @@ impl<'state> ResolvedLocalePack<'state> {
             .and_then(|webui| webui.get(I18N_MEMBER))
     }
 
-    pub(super) fn from_input(
+    pub(super) fn reject_duplicate(state: StateRef<'state>) -> Result<()> {
+        if Self::source(state).is_some() {
+            return Err(conflicting_inputs());
+        }
+        Ok(())
+    }
+
+    /// Resolve the document's fixed locale before consulting request state.
+    pub fn from_input(
         state: StateRef<'state>,
-        pinned: Option<StateRef<'state>>,
+        pinned: Option<LocalePackSource<'state>>,
         build_id: &str,
     ) -> Result<Self> {
-        match pinned {
-            Some(source) => Self::resolve_pack(Some(source), build_id),
-            None => Self::resolve(state, build_id),
-        }
+        Self::for_selection(state, pinned, build_id)?.ok_or_else(|| missing_pack_error(build_id))
     }
 
     /// Resolve an optional pack for speculative lazy selection. A pinned null
     /// means the initial render had no pack, even if a later overlay has one.
-    #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
     pub fn for_selection(
         state: StateRef<'state>,
-        pinned: Option<StateRef<'state>>,
+        pinned: Option<LocalePackSource<'state>>,
         build_id: &str,
     ) -> Result<Option<Self>> {
-        let source = pinned.or_else(|| Self::source(state));
+        let source = match pinned {
+            #[cfg(feature = "prepared-locale")]
+            Some(LocalePackSource::Prepared(pack)) => return pack.view(build_id).map(Some),
+            Some(LocalePackSource::Frozen(source)) => Some(source),
+            None => Self::source(state),
+        };
         if source.is_none_or(StateRef::is_null) {
             return Ok(None);
         }
@@ -69,6 +128,18 @@ impl<'state> ResolvedLocalePack<'state> {
 
     /// Validate a pre-extracted `$webui.i18n` value against `build_id`.
     pub fn resolve_pack(pack_val: Option<StateRef<'state>>, build_id: &str) -> Result<Self> {
+        let (locale, messages) = Self::read_pack(pack_val, build_id)?;
+        Ok(Self {
+            locale,
+            rules: CardinalRules::for_locale(locale),
+            messages: Messages::State(messages),
+        })
+    }
+
+    fn read_pack(
+        pack_val: Option<StateRef<'state>>,
+        build_id: &str,
+    ) -> Result<(&'state str, StateArrayRef<'state>)> {
         let Some(pack_val) = pack_val else {
             return Err(missing_pack_error(build_id));
         };
@@ -98,21 +169,20 @@ impl<'state> ResolvedLocalePack<'state> {
             return Err(invalid_pack_field_error("messages", "an array"));
         };
 
-        Ok(Self {
-            locale,
-            rules: CardinalRules::for_locale(locale),
-            messages,
-        })
+        Ok((locale, messages))
     }
 
     /// Look up the compiled program for `slot`.
     #[inline]
-    fn program(self, slot: u32) -> Result<StateRef<'state>> {
-        let index =
-            usize::try_from(slot).map_err(|_| missing_slot_error(slot, self.messages.len()))?;
-        self.messages
-            .get(index)
-            .ok_or_else(|| missing_slot_error(slot, self.messages.len()))
+    fn program(self, slot: u32) -> Result<Program<'state>> {
+        match self.messages {
+            Messages::State(messages) => messages
+                .get(slot as usize)
+                .map(Program::State)
+                .ok_or_else(|| missing_slot_error(slot, messages.len())),
+            #[cfg(feature = "prepared-locale")]
+            Messages::Prepared(pack) => pack.program(slot).map(Program::Prepared),
+        }
     }
 
     // Only a missing selector can be pending during speculative lazy style
@@ -128,11 +198,11 @@ impl<'state> ResolvedLocalePack<'state> {
             .messages
             .get(index as usize)
             .ok_or_else(|| crate::missing_message_record_error(index))?;
-        let Some(plural) = self.program(msg.slot)?.as_object() else {
+        let args = body.message_args(msg);
+        let Some(index) = self.program(msg.slot)?.selector(msg.slot, args.len())? else {
             return Ok(false);
         };
-        let args = body.message_args(msg);
-        let arg = &args[selector_index(plural, msg.slot, args.len())?];
+        let arg = &args[index];
         Ok(arg.kind == MessageArgKind::Path && missing(body.str(arg.value)))
     }
 
@@ -177,8 +247,7 @@ impl<'state> ResolvedLocalePack<'state> {
         out: &mut String,
     ) -> Result<bool> {
         let program = self.program(slot)?;
-        if let Some(plural) = program.as_object() {
-            let index = selector_index(plural, slot, args.len())?;
+        if let Some(index) = program.selector(slot, args.len())? {
             if args[index].is_none() {
                 return Ok(false);
             }
@@ -202,7 +271,7 @@ impl<'state> ResolvedLocalePack<'state> {
             .ok_or_else(|| crate::missing_message_record_error(index))?;
         let slot = message.slot;
         let program = self.program(slot)?;
-        if let Some(text) = program.as_str() {
+        if let Some(text) = program.literal() {
             return sink.write_text(text);
         }
         let operands = body.message_args(message);
@@ -225,12 +294,17 @@ impl<'state> ResolvedLocalePack<'state> {
 
     fn eval_program(
         self,
-        program: StateRef<'state>,
+        program: Program<'state>,
         slot: u32,
         args: &[Option<StateRef<'_>>],
         sink: &mut impl MessageSink,
     ) -> Result<()> {
-        match program.kind() {
+        let value = match program {
+            Program::State(value) => value,
+            #[cfg(feature = "prepared-locale")]
+            Program::Prepared(plan) => return plan.render(slot, args, sink),
+        };
+        match value.kind() {
             StateKind::Str(text) => sink.write_text(text),
             StateKind::Array(parts) => eval_parts(parts, slot, args, sink),
             StateKind::Object(plural) => {
@@ -241,7 +315,7 @@ impl<'state> ResolvedLocalePack<'state> {
                     _ => Err(invalid_plural_branch_error(slot, branch)),
                 }
             }
-            _ => Err(invalid_program_kind_error(slot, program)),
+            _ => Err(invalid_program_kind_error(slot, value)),
         }
     }
 
@@ -332,6 +406,24 @@ fn eval_parts(
     args: &[Option<StateRef<'_>>],
     sink: &mut impl MessageSink,
 ) -> Result<()> {
+    visit_parts(parts, slot, args.len(), |part| match part {
+        Part::Text(text) => sink.write_text(text),
+        Part::Argument(index) => write_scalar_arg(args[index], slot, index, sink),
+    })
+}
+
+enum Part<'a> {
+    Text(&'a str),
+    Argument(usize),
+}
+
+#[inline]
+fn visit_parts(
+    parts: StateArrayRef<'_>,
+    slot: u32,
+    arg_len: usize,
+    mut visit: impl FnMut(Part<'_>) -> Result<()>,
+) -> Result<()> {
     let len = parts.len();
     if len.is_multiple_of(2) {
         return Err(invalid_parts_length_error(slot, len));
@@ -345,11 +437,10 @@ fn eval_parts(
                 return Err(invalid_parts_literal_error(slot, index, elem));
             };
             if !lit.is_empty() {
-                sink.write_text(lit)?;
+                visit(Part::Text(lit))?;
             }
         } else {
-            let arg_idx = parse_arg_index(elem, slot, args.len())?;
-            write_scalar_arg(args[arg_idx], slot, arg_idx, sink)?;
+            visit(Part::Argument(parse_arg_index(elem, slot, arg_len)?))?;
         }
     }
     Ok(())
@@ -494,6 +585,14 @@ fn format_exact_key(count: u64, buf: &mut [u8; 21]) -> Result<&str> {
     // `=` and ASCII decimal digits are always valid UTF-8.
     std::str::from_utf8(&buf[..end])
         .map_err(|_| HandlerError::Invariant("invalid decimal count formatting".into()))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn conflicting_inputs() -> HandlerError {
+    HandlerError::InvalidState(format!(
+        "remove `{STATE_INJECT_KEY}.{I18N_MEMBER}` from initial state when using a prepared locale pack"
+    ))
 }
 
 #[cold]
@@ -651,12 +750,17 @@ mod tests {
             r#"{"$webui":{"i18n":{"id":"stale"}},"initial":{"id":"b","locale":"en","messages":[{"n":0,"other":"ready"}]}}"#,
             |state| {
                 assert!(ResolvedLocalePack::for_selection(state, None, "b").is_err());
-                assert!(
-                    ResolvedLocalePack::for_selection(state, Some(StateRef::null()), "b")?
-                        .is_none()
-                );
-                let Some(pack) =
-                    ResolvedLocalePack::for_selection(state, state.get("initial"), "b")?
+                assert!(ResolvedLocalePack::for_selection(
+                    state,
+                    Some(LocalePackSource::Frozen(StateRef::null())),
+                    "b"
+                )?
+                .is_none());
+                let Some(pack) = ResolvedLocalePack::for_selection(
+                    state,
+                    state.get("initial").map(LocalePackSource::Frozen),
+                    "b",
+                )?
                 else {
                     panic!("expected pinned pack");
                 };

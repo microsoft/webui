@@ -495,9 +495,10 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         let _ = writeln!(out, "    streaming_root_attr: Option<&'opt str>,");
     }
     if analyzed.has_messages {
-        if analyzed.has_boundaries {
-            let _ = writeln!(out, "    i18n_pack_source: Option<aot::StateRef<'state>>,");
-        }
+        let _ = writeln!(
+            out,
+            "    i18n_pack_source: Option<aot::LocalePackSource<'state>>,"
+        );
         let _ = writeln!(
             out,
             "    locale_pack: Option<aot::ResolvedLocalePack<'state>>,"
@@ -511,10 +512,15 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         "#[allow(dead_code)]\nimpl<'opt, 'state> RenderCtx<'opt, 'state> {{"
     );
     let _ = writeln!(out, "    #[inline]");
-    let _ = writeln!(out, "    fn new(root: aot::StateRef<'state>, options: &aot::RenderOptions<'opt>, buffered_style_source_scope: bool) -> aot::Result<Self> {{");
+    let _ = writeln!(out, "    fn new(root: aot::StateRef<'state>, options: &aot::RenderOptions<'opt>, buffered_style_source_scope: bool) -> aot::Result<Self> where 'opt: 'state {{");
     let _ = writeln!(
         out,
         "        let state_inject = aot::AotStateInject::resolve(root)?;"
+    );
+    // Reject foreign handles before writing, even for a renderer with no message sites.
+    let _ = writeln!(
+        out,
+        "        let __source = options.locale_source(root, BUILD_ID)?;"
     );
     let _ = writeln!(
         out,
@@ -571,9 +577,7 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         let _ = writeln!(out, "            streaming_root_attr: None,");
     }
     if analyzed.has_messages {
-        if analyzed.has_boundaries {
-            let _ = writeln!(out, "            i18n_pack_source: None,");
-        }
+        let _ = writeln!(out, "            i18n_pack_source: __source,");
         let _ = writeln!(out, "            locale_pack: None,");
     }
     let _ = writeln!(out, "            scratch: Vec::new(),");
@@ -617,17 +621,10 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
             out,
             "        if let Some(pack) = self.locale_pack {{ return Ok(pack); }}"
         );
-        if analyzed.has_boundaries {
-            let _ = writeln!(
-                out,
-                "        let pack = if let Some(source) = self.i18n_pack_source {{ aot::ResolvedLocalePack::resolve_pack(Some(source), BUILD_ID)? }} else {{ aot::ResolvedLocalePack::resolve(self.root, BUILD_ID)? }};"
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "        let pack = aot::ResolvedLocalePack::resolve(self.root, BUILD_ID)?;"
-            );
-        }
+        let _ = writeln!(
+            out,
+            "        let pack = aot::ResolvedLocalePack::from_input(self.root, self.i18n_pack_source, BUILD_ID)?;"
+        );
         let _ = writeln!(out, "        self.locale_pack = Some(pack);");
         let _ = writeln!(out, "        Ok(pack)");
         let _ = writeln!(out, "    }}");
@@ -957,15 +954,40 @@ fn emit_public_api(
     let _ = writeln!(out, "    request_path: &str,");
     let _ = writeln!(out, "    inventory_hex: &str,");
     let _ = writeln!(out, ") -> aot::Result<String> {{");
+    let _ = writeln!(out, "    render_partial_with_options(state, &aot::RenderOptions::new(entry_id, request_path).with_style_inventory(inventory_hex))");
+    let _ = writeln!(out, "}}\n");
+    let _ = writeln!(
+        out,
+        "/// Select partial resources using the entry, path, style inventory and fixed locale."
+    );
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(out, "pub fn render_partial_with_options<S: aot::StateSource + ?Sized>(state: &S, options: &aot::RenderOptions<'_>) -> aot::Result<String> {{");
+    let _ = writeln!(
+        out,
+        "    let (entry_id, request_path) = (options.entry_id, options.request_path);"
+    );
+    let _ = writeln!(
+        out,
+        "    let inventory_hex = options.style_inventory.unwrap_or(\"\");"
+    );
+    let _ = writeln!(out, "    let __root = state.as_state_ref();");
+    let _ = writeln!(
+        out,
+        "    let __source = options.locale_source(__root, BUILD_ID)?;"
+    );
     let _ = writeln!(
         out,
         "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, true);"
     );
     if analyzed.has_lazy {
-        let source = if analyzed.has_messages { ", None" } else { "" };
+        let source = if analyzed.has_messages {
+            ", __source"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "    let __active_lazy = select_lazy_for_entry(entry_id, state.as_state_ref(), request_path{source})?;"
+            "    let __active_lazy = select_lazy_for_entry(entry_id, __root, request_path{source})?;"
         );
         let _ = writeln!(
             out,
@@ -987,7 +1009,7 @@ fn emit_public_api(
     } else {
         "None"
     };
-    let _ = writeln!(out, "    aot::routes::render_static_partial(&PROTOCOL_META, aot::routes::StaticPartialRequest {{ state: state.as_state_ref(), request_path, inventory_hex, component_bits: &__reachable, chain: __chain, hydration_reads: {reads_expr}, template_cache: &PARTIAL_TEMPLATE_CACHE }})");
+    let _ = writeln!(out, "    aot::routes::render_static_partial(&PROTOCOL_META, aot::routes::StaticPartialRequest {{ state: __root, request_path, inventory_hex, component_bits: &__reachable, chain: __chain, hydration_reads: {reads_expr}, template_cache: &PARTIAL_TEMPLATE_CACHE }})");
     let _ = writeln!(out, "}}\n");
 }
 
@@ -1624,9 +1646,7 @@ fn emit_streaming_bridge(
             );
         }
         if analyzed.has_messages {
-            if analyzed.has_boundaries {
-                let _ = writeln!(out, "        i18n_pack_source: call.i18n_pack_source,");
-            }
+            let _ = writeln!(out, "        i18n_pack_source: call.i18n_pack_source,");
             let _ = writeln!(out, "        locale_pack: None,");
         }
         let _ = writeln!(out, "        scratch: Vec::new(),");

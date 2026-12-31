@@ -555,7 +555,7 @@ export interface I18nLocalePack {
 
 /** Compiled release packs returned by {@link compileLocale}. */
 export interface CompiledLocale {
-  /** Server pack passed to SSR via `state.$webui.i18n` (never inline into browser JS). */
+  /** Server pack for `protocol.prepareLocalePack()` or `state.$webui.i18n` (never inline into browser JS). */
   server: I18nLocalePack;
   /** Client packs keyed by `scope.id`. */
   client: Record<string, I18nLocalePack>;

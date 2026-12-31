@@ -30,9 +30,11 @@ flushes **only** the targeted occurrence and its checkpoint.
 commits the occurrence against the session's retained state without merging a
 new state payload.
 
-The [server translation pack](i18n.md#server-ownership-and-escaping) is
-fixed at `start`, including when the first localized use occurs after a
-suspension. An overlay can supply a new message argument, not a new pack.
+The [server translation pack](i18n.md#server-ownership-and-escaping) is fixed
+by a prepared handle when opening the response, or by state at `start`
+(including absence). A prepared response rejects a second pack at `start`.
+An overlay can supply a new argument, not a new pack, even when the first
+localized use occurs after a suspension or the host cache evicts its copy.
 
 The same session supports both zero-overhead in-order streaming and
 out-of-order Declarative Partial Updates (DPU) within one response:

@@ -51,9 +51,6 @@ pub use chunk_groups::{ChunkGroup, ChunkGroupComponent, ChunkGroupKind};
 pub use component_assets::{render_component_assets, ComponentAssetFile, ComponentAssetGraph};
 pub use error::WebUIError;
 pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
-#[cfg(feature = "cli")]
-#[doc(hidden)]
-pub use i18n::valid_locale as is_valid_i18n_locale;
 pub use i18n::{compile_locale, I18nManifest, I18N_MANIFEST_FILE};
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule, GeneratedSidecar};
 pub use prepared_build::{prepare_build, PreparedBuild};
@@ -77,6 +74,9 @@ pub use webui_parser::codes::LAZY_STATIC_IMPORT_DEFEAT;
 pub use webui_parser::codes::NATIVE_CONTROL_ATTRIBUTE;
 pub use webui_parser::codes::UNSUPPORTED_CONDITION_OPERATORS;
 pub use webui_parser::component_modules::validate_component_module;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub use webui_protocol::i18n::valid_locale as is_valid_i18n_locale;
 pub use webui_protocol::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 
 #[cfg(test)]
@@ -104,10 +104,11 @@ pub use webui_handler::{
     collect_get_route_patterns, plugin::HandlerPlugin, render_mpa_head_tags,
     with_thread_local_tape, write_mpa_head_tags, BoundaryDescriptor, BoundaryInstanceId,
     BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf,
-    MpaNavigationConfig, OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, SessionOptions,
-    SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef, StateKind, StateObject,
-    StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep, StreamingResponse,
-    StreamingSession, StreamingState, TapeError, WebUIHandler,
+    MpaNavigationConfig, OwnedJsonTape, PreparedLocalePack, Protocol, RenderOptions,
+    ResponseWriter, SessionOptions, SpanInstanceId, SpeculationAction, SpeculationEagerness,
+    StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource,
+    StreamStatus, StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError,
+    WebUIHandler,
 };
 #[doc(hidden)]
 pub use webui_handler::{

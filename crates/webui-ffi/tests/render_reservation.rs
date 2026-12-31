@@ -16,8 +16,10 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 
 use webui_ffi::{
-    webui_handler_create, webui_handler_destroy, webui_handler_render, webui_last_error,
-    webui_protocol_create, webui_protocol_destroy, webui_render_free,
+    webui_handler_create, webui_handler_destroy, webui_handler_render,
+    webui_handler_render_with_locale, webui_last_error, webui_locale_pack_create,
+    webui_locale_pack_destroy, webui_protocol_create, webui_protocol_destroy, webui_render_bytes,
+    webui_render_free, webui_render_options_t,
 };
 use webui_protocol::{FragmentList, WebUIFragment, WebUIProtocol};
 
@@ -92,6 +94,72 @@ fn build_text_protocol() -> Vec<u8> {
     WebUIProtocol::new(fragments)
         .to_bytes()
         .expect("serialize test protocol")
+}
+
+#[test]
+fn warm_render_allocation_is_independent_of_unvisited_locale_slots() {
+    use webui_protocol::i18n::MessageUse;
+    use webui_protocol::web_ui_fragment::Fragment;
+    let mut ir = WebUIProtocol::new(HashMap::from([(
+        "index.html".into(),
+        FragmentList {
+            fragments: vec![WebUIFragment {
+                fragment: Some(Fragment::Message(Box::new(MessageUse {
+                    key: "title".into(),
+                    ..Default::default()
+                }))),
+            }],
+            ..Default::default()
+        },
+    )]));
+    ir.build_id = "same".into();
+    let bytes = ir.to_bytes().unwrap();
+    let options = webui_render_options_t {
+        entry_id: c"index.html".as_ptr(),
+        request_path: c"/".as_ptr(),
+        nonce: std::ptr::null(),
+    };
+    // SAFETY: Each call borrows live, immutable handles and byte ranges.
+    // The document is released before its inputs, after the final read.
+    unsafe {
+        let handler = webui_handler_create();
+        let protocol = webui_protocol_create(bytes.as_ptr(), bytes.len());
+        assert!(!handler.is_null() && !protocol.is_null());
+        let measure = |slots: usize| {
+            let input =
+                serde_json::json!({"id":"same","locale":"en","messages":vec!["Inbox";slots]})
+                    .to_string();
+            let pack = webui_locale_pack_create(protocol, input.as_ptr(), input.len());
+            assert!(!pack.is_null());
+            let mut measured = 0;
+            // The allocation hint needs two completed documents before it stabilizes.
+            for _ in 0..3 {
+                let before = requested_bytes();
+                let rendered = webui_handler_render_with_locale(
+                    handler,
+                    protocol,
+                    pack,
+                    c"{}".as_ptr(),
+                    &options,
+                );
+                measured = requested_bytes() - before;
+                let mut len = 0;
+                assert!(!rendered.is_null());
+                let data = webui_render_bytes(rendered, &mut len);
+                assert!(!data.is_null());
+                assert_eq!(std::slice::from_raw_parts(data, len), b"Inbox");
+                webui_render_free(rendered);
+            }
+            webui_locale_pack_destroy(pack);
+            measured
+        };
+        let small = measure(1);
+        let large = measure(10_000);
+        assert_eq!(large, small);
+        assert!(large < 8192, "warm render requested {large} bytes");
+        webui_protocol_destroy(protocol);
+        webui_handler_destroy(handler);
+    }
 }
 
 #[test]

@@ -247,6 +247,22 @@ fn localized_value_tape_and_js_agree_on_plural_branch_order_and_escaping() {
             )
             .expect("tape");
         assert_eq!(actual.0, expected.0, "tape vs value: {}", languages[i]);
+        let pack = protocol
+            .prepare_locale_pack(&value["$webui"]["i18n"].to_string())
+            .expect("prepare compiled locale");
+        let mut prepared = StringWriter::default();
+        let request = json!({"rows": rows});
+        let options = RenderOptions::new("index.html", "/")
+            .with_nonce(&nonce)
+            .with_locale_pack(&pack);
+        handler
+            .render(&protocol, &request, &options, &mut prepared)
+            .expect("prepared render");
+        assert_eq!(
+            prepared.0, expected.0,
+            "prepared vs value: {}",
+            languages[i]
+        );
         assert_eq!(outputs[i], expected.0, "JS vs native: {}", languages[i]);
         assert!(actual.0.contains("exact &lt;11&gt;"));
         assert!(!actual.0.contains("$webui"));

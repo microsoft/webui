@@ -407,6 +407,66 @@ fn ssr_renders_text_loops_attrs_forwarded_props_and_escapes_once() {
         .unwrap();
     assert_eq!(tape_writer.0, html);
 
+    #[cfg(feature = "prepared-locale")]
+    {
+        let pack = protocol
+            .prepare_locale_pack(&state["$webui"]["i18n"].to_string())
+            .unwrap();
+        let options = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
+        let mut request = state.clone();
+        request.as_object_mut().unwrap().remove("$webui");
+        let mut prepared = StringWriter(String::new());
+        handler
+            .render(&protocol, &request, &options, &mut prepared)
+            .unwrap();
+        assert_eq!(prepared.0, html);
+        let partial = protocol
+            .render_partial_with_options(request.clone(), &options)
+            .unwrap();
+        assert_eq!(
+            partial,
+            protocol
+                .render_partial(state.clone(), "index.html", "/", "")
+                .unwrap()
+        );
+        assert_eq!(
+            partial,
+            protocol
+                .render_partial_json_with_options(&request.to_string(), &options)
+                .unwrap()
+        );
+        assert!(!partial.contains("Archive"));
+
+        prepared.0.clear();
+        request["$webui"] = json!({"bodyEnd": "<!--per request-->"});
+        handler
+            .render(&protocol, &request, &options, &mut prepared)
+            .unwrap();
+        assert!(prepared.0.contains("<!--per request-->"));
+        assert!(prepared.0.contains("Downloads &amp; &lt;Archive&gt;"));
+        assert!(!prepared.0.contains("\"$webui\""));
+
+        prepared.0.clear();
+        assert!(handler
+            .render(&protocol, &state, &options, &mut prepared)
+            .is_err());
+        assert!(prepared.0.is_empty());
+        assert!(protocol
+            .prepare_partial_with_options(state.clone(), &options)
+            .is_err());
+        assert!(protocol
+            .render_partial_json_with_options(r#"{"\u0024webui":{"i18\u006e":null}}"#, &options)
+            .is_err());
+        let metadata = protocol
+            .render_partial_json_with_options(
+                r#"{"$webui":{"bodyEnd":"<!--trusted-->"},"nested":{"$webui":{"i18n":true}}}"#,
+                &options,
+            )
+            .unwrap();
+        assert!(!metadata.contains("trusted"));
+        assert!(metadata.contains(r#""nested":{"$webui":{"i18n":true}}"#));
+    }
+
     // Missing pack fails with typed InvalidState.
     let no_pack = json!({ "code": "X", "user": { "name": "Ada" }, "items": [] });
     assert!(matches!(
@@ -425,6 +485,92 @@ fn ssr_renders_text_loops_attrs_forwarded_props_and_escapes_once() {
         render_html(&handler, &protocol, &wrong_id),
         Err(HandlerError::InvalidState(_))
     ));
+}
+
+#[cfg(feature = "prepared-locale")]
+#[test]
+fn prepared_pack_rejects_incompatible_input_before_any_output() {
+    fn shareable<T: Send + Sync>() {}
+    shareable::<webui_handler::PreparedLocalePack>();
+    let mut ir = WebUIProtocol::new(HashMap::from([(
+        "index.html".into(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("<p>"), msg_frag("greeting", 0, vec![])],
+            ..Default::default()
+        },
+    )]));
+    ir.build_id = "new".into();
+    let protocol = Arc::new(Protocol::new(ir));
+    for invalid in [
+        "{",
+        r#"{"id":"old","locale":"en","messages":["test"]}"#,
+        r#"{"id":"new","locale":"en_US","messages":["test"]}"#,
+        r#"{"id":"new","locale":"en","messages":[]}"#,
+        r#"{"id":"new","locale":"en","messages":[["x",0]]}"#,
+        r#"{"id":"new","locale":"en","messages":[["x",16,""]]}"#,
+        r#"{"id":"new","locale":"en","messages":[["x",0,""]]}"#,
+        r#"{"id":"new","locale":"en","messages":[{"n":0,"one":"1"}]}"#,
+        r#"{"id":"new","locale":"en","messages":[{"n":0,"other":"ok","=01":"bad"}]}"#,
+        r#"{"id":"new","locale":"en","messages":[{"n":0,"other":"ok","one":{}}]}"#,
+    ] {
+        assert!(
+            matches!(
+                protocol.prepare_locale_pack(invalid),
+                Err(HandlerError::InvalidState(_))
+            ),
+            "{invalid}"
+        );
+    }
+    let previous = webui_handler::PreparedLocalePack::from_json(
+        "old",
+        r#"{"id":"old","locale":"en","messages":["previous"]}"#,
+    )
+    .unwrap();
+    let options = RenderOptions::new("index.html", "/").with_locale_pack(&previous);
+    let handler = Arc::new(WebUIHandler::new());
+    let mut output = StringWriter(String::new());
+    assert!(handler
+        .render(&protocol, &json!({}), &options, &mut output)
+        .is_err());
+    assert!(output.0.is_empty());
+    assert!(protocol
+        .render_partial_json_with_options("{}", &options)
+        .is_err());
+    assert!(StreamingSession::new(
+        handler,
+        protocol,
+        SessionOptions::new("index.html", "/").with_locale_pack(&previous)
+    )
+    .is_err());
+}
+
+#[cfg(feature = "prepared-locale")]
+#[test]
+fn prepared_storage_drops_the_source_and_validates_unselected_branches() {
+    let programs: Vec<_> = (0..10_000)
+        .map(|i| match i % 10 {
+            0 => json!({"n": 0, "one": "one", "other": ["", 0, " items"]}),
+            1 => json!(["Hello ", 0, "!"]),
+            _ => json!(format!("Show matching item {i}")),
+        })
+        .collect();
+    let mut input = json!({"id":"test", "locale":"en", "messages":programs});
+    let raw = input.to_string();
+    let tape = OwnedJsonTape::parse_str(&raw).unwrap();
+    let pack = webui_handler::PreparedLocalePack::from_json("test", &raw).unwrap();
+    assert!(pack.heap_bytes() < tape.heap_bytes() * 3 / 4);
+    input["unused"] = json!("x".repeat(1 << 20));
+    let large = webui_handler::PreparedLocalePack::from_json("test", &input.to_string()).unwrap();
+    assert_eq!(large.heap_bytes(), pack.heap_bytes());
+    for invalid in [
+        json!({"n":0,"one":"1"}),
+        json!({"n":0,"other":"ok","=01":"bad"}),
+        json!({"n":0,"other":"ok","few":["before",16,""]}),
+        json!({"n":0,"other":"ok","one":{"n":0,"other":"nested"}}),
+    ] {
+        let json = json!({"id":"test","locale":"en","messages":[invalid]}).to_string();
+        assert!(webui_handler::PreparedLocalePack::from_json("test", &json).is_err());
+    }
 }
 
 #[test]
@@ -560,6 +706,33 @@ fn streaming_projects_message_paths_and_freezes_initial_locale_pack() {
     assert!(tail.done);
     let tail_html = String::from_utf8(tail.bytes).unwrap();
     assert!(!tail_html.contains("$webui"), "{tail_html}");
+
+    #[cfg(feature = "prepared-locale")]
+    {
+        // The host can evict its cached handle after opening a response.
+        let pack = protocol
+            .prepare_locale_pack(&initial_state["$webui"]["i18n"].to_string())
+            .unwrap();
+        let mut prepared = StreamingSession::new(
+            Arc::clone(&handler),
+            Arc::clone(&protocol),
+            SessionOptions::new("index.html", "/").with_locale_pack(&pack),
+        )
+        .unwrap();
+        drop(pack);
+        assert!(prepared.start(&initial_state).is_err());
+        let first = prepared.start(json!({ "projectedTip": "Hint" })).unwrap();
+        assert_eq!(String::from_utf8(first.bytes).unwrap(), start_html);
+        let step = prepared
+            .resume(
+                first.boundary.unwrap().instance_id,
+                &hostile_resume,
+                BoundaryMode::Final,
+            )
+            .unwrap();
+        assert_eq!(String::from_utf8(step.bytes).unwrap(), resumed_html);
+        assert!(prepared.advance().unwrap().done);
+    }
 
     // 2. Tape-based streaming session: same immutability guarantee for OwnedJsonTape overlays.
     let mut tape_session =
@@ -709,9 +882,8 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
     })
     .unwrap();
 
-    let protocol = Protocol::from_shell_bytes(&shell_bytes).unwrap();
+    let protocol = Arc::new(Protocol::from_shell_bytes(&shell_bytes).unwrap());
     assert!(protocol.is_sharded());
-    protocol.load_shard(1, &shard_bytes).unwrap();
 
     let handler = WebUIHandler::new();
     let state = json!({
@@ -727,6 +899,11 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
             }
         }
     });
+    #[cfg(feature = "prepared-locale")]
+    let locale = protocol
+        .prepare_locale_pack(&state["$webui"]["i18n"].to_string())
+        .unwrap();
+    protocol.load_shard(1, &shard_bytes).unwrap();
     let mut writer = StringWriter(String::new());
     handler
         .render(
@@ -740,6 +917,32 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
         writer.0,
         r#"<main><webui-route path="/mail" component="mail-view" data-ri="0" active><mail-view><section aria-label="Mailbox &amp; &lt;Inbox&gt;">3 unread</section></mail-view></webui-route></main>"#
     );
+    #[cfg(feature = "prepared-locale")]
+    {
+        let route = protocol
+            .prepare_shard_route(
+                "index.html",
+                "/mail",
+                webui_handler::ShardPlanMode::Buffered,
+            )
+            .unwrap();
+        let options = RenderOptions::new("index.html", "/mail").with_locale_pack(&locale);
+        let mut prepared = StringWriter(String::new());
+        route
+            .render_with(&handler, &json!({"unread":3}), &options, &mut prepared)
+            .unwrap();
+        assert_eq!(prepared.0, writer.0);
+        let projected = route
+            .render_partial_with_options(json!({"unread":3}), &options)
+            .unwrap();
+        assert_eq!(projected, route.render_partial(state, "").unwrap());
+        assert_eq!(
+            projected,
+            route
+                .render_partial_json_with_options(r#"{"unread":3}"#, &options)
+                .unwrap()
+        );
+    }
 }
 
 #[test]

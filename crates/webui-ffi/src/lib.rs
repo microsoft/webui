@@ -30,7 +30,9 @@ use webui_handler::{
     Protocol, RenderOptions, SessionOptions, StreamStatus, StreamingSession, WebUIHandler,
 };
 
+mod locale;
 mod render_capacity;
+pub use locale::{webui_locale_pack_create, webui_locale_pack_destroy, webui_locale_pack_t};
 use render_capacity::RenderCapacityHint;
 
 /// Opaque C handle for a loaded WebUI protocol.
@@ -596,12 +598,55 @@ pub unsafe extern "C" fn webui_handler_render_with_options(
     data_json: *const c_char,
     options: *const webui_render_options_t,
 ) -> *mut webui_render_t {
+    // SAFETY: The caller upholds the render arguments' pointer contract.
+    unsafe { render_document(handler_ptr, protocol_ptr, None, data_json, options) }
+}
+
+/// Render with a prepared server locale instead of `$webui.i18n` in request state.
+/// Other request metadata and nonce options are unchanged. Use `webui_render_bytes`
+/// and `webui_render_free` on success, or `webui_last_error` on `NULL`.
+///
+/// # Safety
+///
+/// Arguments must satisfy [`webui_handler_render_with_options`]. `locale_ptr`
+/// must be a live handle from [`webui_locale_pack_create`] throughout this call.
+#[no_mangle]
+pub unsafe extern "C" fn webui_handler_render_with_locale(
+    handler_ptr: *mut c_void,
+    protocol_ptr: *const webui_protocol_t,
+    locale_ptr: *const webui_locale_pack_t,
+    data_json: *const c_char,
+    options: *const webui_render_options_t,
+) -> *mut webui_render_t {
+    // SAFETY: All inputs, including the immutable locale handle, stay live until return.
+    unsafe {
+        render_document(
+            handler_ptr,
+            protocol_ptr,
+            Some(locale_ptr),
+            data_json,
+            options,
+        )
+    }
+}
+
+unsafe fn render_document(
+    handler_ptr: *mut c_void,
+    protocol_ptr: *const webui_protocol_t,
+    locale_ptr: Option<*const webui_locale_pack_t>,
+    data_json: *const c_char,
+    options: *const webui_render_options_t,
+) -> *mut webui_render_t {
     clear_last_error();
 
     match std::panic::catch_unwind(|| {
+        // SAFETY: Any supplied locale handle is shared only for this call.
+        let Ok(pack) = (unsafe { locale::borrow(locale_ptr) }) else {
+            return std::ptr::null_mut();
+        };
         // SAFETY: The caller upholds this function's pointer contract.
         let Some(mut html) =
-            (unsafe { render_full_document(handler_ptr, protocol_ptr, data_json, options) })
+            (unsafe { render_full_document(handler_ptr, protocol_ptr, data_json, options, pack) })
         else {
             return std::ptr::null_mut();
         };
@@ -692,6 +737,7 @@ unsafe fn render_full_document(
     protocol_ptr: *const webui_protocol_t,
     data_json: *const c_char,
     options: *const webui_render_options_t,
+    locale: Option<&webui_handler::PreparedLocalePack>,
 ) -> Option<String> {
     if handler_ptr.is_null() || protocol_ptr.is_null() || data_json.is_null() || options.is_null() {
         set_last_error("one or more required arguments are null");
@@ -708,7 +754,7 @@ unsafe fn render_full_document(
     let context = unsafe { &*(handler_ptr as *const HandlerContext) };
     let protocol_context = unsafe { &*(protocol_ptr as *const ProtocolContext) };
     // SAFETY: The caller guarantees all string pointers are valid.
-    unsafe { render_decoded_protocol(context, protocol_context, data_json, options) }
+    unsafe { render_decoded_protocol(context, protocol_context, data_json, options, locale) }
 }
 
 unsafe fn render_decoded_protocol(
@@ -716,6 +762,7 @@ unsafe fn render_decoded_protocol(
     protocol_context: &ProtocolContext,
     data_json: *const c_char,
     raw_options: &webui_render_options_t,
+    locale: Option<&webui_handler::PreparedLocalePack>,
 ) -> Option<String> {
     // SAFETY: The caller validates all pointers before invoking this helper.
     let data_str = match unsafe { CStr::from_ptr(data_json) }.to_str() {
@@ -744,6 +791,7 @@ unsafe fn render_decoded_protocol(
 
     // Render
     let mut options = RenderOptions::new(entry_str, path_str);
+    options.locale_pack = locale;
     let nonce = if raw_options.nonce.is_null() {
         context.nonce.as_deref()
     } else {
@@ -811,9 +859,59 @@ pub unsafe extern "C" fn webui_protocol_render_partial(
     request_path: *const c_char,
     inventory_hex: *const c_char,
 ) -> *mut c_char {
+    let options = webui_render_options_t {
+        entry_id,
+        request_path,
+        nonce: std::ptr::null(),
+    };
+    // SAFETY: The caller supplies live handles and strings; options is local to this call.
+    unsafe { render_partial(protocol_ptr, None, state_json, &options, inventory_hex) }
+}
+
+/// Select lazy partial resources using the prepared locale, without sending
+/// translations in state. Only `entry_id` and `request_path` are read from
+/// `options`. Free the result with `webui_free`; on `NULL`, see `webui_last_error`.
+///
+/// # Safety
+///
+/// Both handles and the options structure must be live and readable for this
+/// call. All required string arguments must be non-null, null-terminated UTF-8.
+#[no_mangle]
+pub unsafe extern "C" fn webui_protocol_render_partial_with_locale(
+    protocol_ptr: *const webui_protocol_t,
+    locale_ptr: *const webui_locale_pack_t,
+    state_json: *const c_char,
+    options: *const webui_render_options_t,
+    inventory_hex: *const c_char,
+) -> *mut c_char {
+    // SAFETY: Both handles, options and strings are borrowed only during this call.
+    unsafe {
+        render_partial(
+            protocol_ptr,
+            Some(locale_ptr),
+            state_json,
+            options,
+            inventory_hex,
+        )
+    }
+}
+
+unsafe fn render_partial(
+    protocol_ptr: *const webui_protocol_t,
+    locale_ptr: Option<*const webui_locale_pack_t>,
+    state_json: *const c_char,
+    options: *const webui_render_options_t,
+    inventory_hex: *const c_char,
+) -> *mut c_char {
     clear_last_error();
 
     match std::panic::catch_unwind(|| {
+        // SAFETY: The caller guarantees non-null options are readable.
+        let Some(options) = (unsafe { options.as_ref() }) else {
+            set_last_error("options must not be null");
+            return std::ptr::null_mut();
+        };
+        let (entry_id, request_path) = (options.entry_id, options.request_path);
         if protocol_ptr.is_null()
             || state_json.is_null()
             || entry_id.is_null()
@@ -855,12 +953,17 @@ pub unsafe extern "C" fn webui_protocol_render_partial(
             }
         };
 
-        let output = match protocol_context.protocol.render_partial_json(
-            state_str,
-            entry_str,
-            request_path_str,
-            inventory_str,
-        ) {
+        // SAFETY: Any supplied locale handle is shared only during this call.
+        let Ok(pack) = (unsafe { locale::borrow(locale_ptr) }) else {
+            return std::ptr::null_mut();
+        };
+        let mut render_options =
+            RenderOptions::new(entry_str, request_path_str).with_style_inventory(inventory_str);
+        render_options.locale_pack = pack;
+        let output = match protocol_context
+            .protocol
+            .render_partial_json_with_options(state_str, &render_options)
+        {
             Ok(value) => value,
             Err(error) => {
                 set_last_error(format!("render_partial failed: {error}"));
@@ -1053,6 +1156,45 @@ pub unsafe extern "C" fn webui_streaming_session_create(
     entry_id: *const c_char,
     request_path: *const c_char,
 ) -> *mut webui_streaming_session_t {
+    // SAFETY: The caller supplies live handles and strings.
+    unsafe { create_streaming_session(handler_ptr, protocol_ptr, None, entry_id, request_path) }
+}
+
+/// Open a progressive response with a prepared server locale. The session
+/// retains the pack until destroyed; later state cannot switch languages.
+/// Returns `NULL` on error; see `webui_last_error`.
+///
+/// # Safety
+///
+/// Arguments must satisfy [`webui_streaming_session_create`]. `locale_ptr`
+/// must be a live handle from [`webui_locale_pack_create`] until this call returns.
+#[no_mangle]
+pub unsafe extern "C" fn webui_streaming_session_create_with_locale(
+    handler_ptr: *mut c_void,
+    protocol_ptr: *const webui_protocol_t,
+    locale_ptr: *const webui_locale_pack_t,
+    entry_id: *const c_char,
+    request_path: *const c_char,
+) -> *mut webui_streaming_session_t {
+    // SAFETY: All handles and strings remain live until the session takes its own references.
+    unsafe {
+        create_streaming_session(
+            handler_ptr,
+            protocol_ptr,
+            Some(locale_ptr),
+            entry_id,
+            request_path,
+        )
+    }
+}
+
+unsafe fn create_streaming_session(
+    handler_ptr: *mut c_void,
+    protocol_ptr: *const webui_protocol_t,
+    locale_ptr: Option<*const webui_locale_pack_t>,
+    entry_id: *const c_char,
+    request_path: *const c_char,
+) -> *mut webui_streaming_session_t {
     clear_last_error();
 
     match std::panic::catch_unwind(|| {
@@ -1080,6 +1222,11 @@ pub unsafe extern "C" fn webui_streaming_session_create(
 
         let mut options = SessionOptions::new(entry, path);
         options.nonce = handler_context.nonce.clone();
+        // SAFETY: The caller keeps the pack alive until we have cloned its shared storage.
+        let Ok(pack) = (unsafe { locale::borrow(locale_ptr) }) else {
+            return std::ptr::null_mut();
+        };
+        options.locale_pack = pack.cloned();
 
         match StreamingSession::new(
             Arc::clone(&handler_context.handler),

@@ -55,9 +55,15 @@ under Miri and cross-language Python/Go/C#/Dart test suites):
 |---|---|---|---|
 | `webui_handler_t` (`*mut c_void`) | `webui_handler_create`, `webui_handler_create_with_plugin` | `webui_handler_destroy` (NULL-safe) | Immutable after setup; safe for concurrent renders once `webui_handler_set_nonce` is not mutating concurrently. |
 | `webui_protocol_t` | `webui_protocol_create(bytes, len)`, `webui_protocol_create_from_shell(bytes, len)` | `webui_protocol_destroy` (NULL-safe) | Immutable `Arc<Protocol>` (or internally synchronized sharded store with immutable pinned working-set views); safe to share across concurrent OS threads while alive; caller must join active renders before destroy. |
-| `webui_render_t` | `webui_handler_render`, `webui_handler_render_with_options` | `webui_render_free` (NULL-safe) | Owned by caller; `webui_render_bytes` borrows UTF-8 bytes (preserving interior NULs) valid until `webui_render_free`. |
-| Returned `*mut c_char` | `webui_protocol_render_partial`, `webui_protocol_tokens`, `webui_protocol_missing_shards_for_route` | `webui_free` (NULL-safe) | Owned NUL-terminated UTF-8 C string; caller must free with `webui_free` (never host `free()`). |
-| `webui_streaming_session_t` | `webui_streaming_session_create` | `webui_streaming_session_destroy` (NULL-safe) | **Single-driver** per session; step byte buffers are owned/freed per header contract. |
+| `webui_locale_pack_t` | `webui_locale_pack_create(protocol, bytes, len)` | `webui_locale_pack_destroy` (NULL-safe) | Immutable [server pack](i18n.md#prepared-server-packs) shared by concurrent calls on the same build. The caller may discard the input bytes after creation. Join active borrowers before destroying the handle. |
+| `webui_render_t` | `webui_handler_render`, `webui_handler_render_with_options`, `webui_handler_render_with_locale` | `webui_render_free` (NULL-safe) | Owned by caller; `webui_render_bytes` borrows UTF-8 bytes (preserving interior NULs) valid until `webui_render_free`. |
+| Returned `*mut c_char` | `webui_protocol_render_partial`, `webui_protocol_render_partial_with_locale`, `webui_protocol_tokens`, `webui_protocol_missing_shards_for_route` | `webui_free` (NULL-safe) | Owned NUL-terminated UTF-8 C string; caller must free with `webui_free` (never host `free()`). |
+| `webui_streaming_session_t` | `webui_streaming_session_create`, `webui_streaming_session_create_with_locale` | `webui_streaming_session_destroy` (NULL-safe) | **Single-driver** per session; owns references to the configured handler, protocol and optional locale storage. Step byte buffers are owned/freed per header contract. |
+
+The additive `*_with_locale` calls require a non-null prepared handle.
+They preserve the original `webui_render_options_t` layout. A missing
+handle, stale build or duplicate initial `$webui.i18n` is an error, not a
+request to fall back to ordinary state.
 
 ### Route-split protocol sharding (`webui_protocol_create_from_shell`)
 - Shell (`\x00WUSHL01` + `ProtocolShell`) and shard (`\x00WUSHD01` + `ProtocolShard`)

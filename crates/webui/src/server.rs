@@ -379,13 +379,12 @@ pub fn serve_request(
 
     if request.accept_json {
         // JSON partial response for client-side navigation.
+        let partial_options = RenderOptions {
+            style_inventory: Some(request.inventory_hex),
+            ..*options
+        };
         let partial = protocol
-            .render_partial(
-                data,
-                options.entry_id,
-                options.request_path,
-                request.inventory_hex,
-            )
+            .render_partial_with_options(data, &partial_options)
             .map_err(|e| format!("render_partial failed: {e}"))?;
         Ok(ServeResponse::Json(partial))
     } else {

@@ -1,9 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 const isI18nPack = (url: string): boolean => url.includes('/i18n/_webui/i18n/');
+
+async function activateInitialNote(page: Page): Promise<void> {
+  // The initially open lazy note can finish adopting after its host hydrates.
+  await page.locator('.edit-note').click();
+  await expect(page.locator('.empty-note')).toHaveText('Updated');
+}
 
 test.describe('i18n immutable localization fixture', () => {
   test('adopts the painted sentences in place, without rewriting them on an unrelated edit', async ({ page }) => {
@@ -193,8 +199,7 @@ test.describe('i18n immutable localization fixture', () => {
     await page.goto('/i18n/fixture.html');
     await page.waitForSelector('i18n-demo[data-hydrated]');
     await expect(page.locator('.empty-note')).toBeEmpty();
-    await page.locator('.edit-note').click();
-    await expect(page.locator('.empty-note')).toHaveText('Updated');
+    await activateInitialNote(page);
   });
 
   test('correcting a failed plural input replays the rest of the original batch', async ({ page }) => {
@@ -220,7 +225,9 @@ test.describe('i18n immutable localization fixture', () => {
     });
     await page.goto('/i18n/fixture.html');
     await page.waitForSelector('i18n-demo[data-hydrated]');
+    await activateInitialNote(page);
     const initial = requests.length;
+    expect(initial).toBeGreaterThan(0);
     const rows = page.locator('.bulk-list > [role="listitem"]');
     await page.locator('.bulk').click();
     await expect(rows).toHaveCount(10_000);
@@ -242,6 +249,7 @@ test.describe('i18n immutable localization fixture', () => {
 
     await page.goto('/i18n/fixture.html');
     await page.waitForSelector('i18n-demo[data-hydrated]');
+    await activateInitialNote(page);
     await expect(page.locator('i18n-demo .lazy-panel')).toHaveCount(0);
 
     const initialPacks = new Set(packRequests);
@@ -253,7 +261,7 @@ test.describe('i18n immutable localization fixture', () => {
     await expect(page.locator('i18n-demo .lazy-count')).toHaveText('1 queued');
 
     const newPacks = packRequests.filter((url) => !initialPacks.has(url));
-    expect(newPacks.length).toBeGreaterThanOrEqual(1);
+    expect(newPacks).toHaveLength(1);
 
     // Reactive updates inside the opened lazy body.
     await page.locator('i18n-demo .inc-lazy').click();

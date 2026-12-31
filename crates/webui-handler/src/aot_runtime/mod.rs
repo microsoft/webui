@@ -16,7 +16,7 @@ use serde::Serialize;
 
 pub use serde_json::Value as JsonValue;
 
-pub use crate::i18n::ResolvedLocalePack;
+pub use crate::i18n::{LocalePackSource, ResolvedLocalePack};
 pub use crate::{
     append_attribute_to_bytes, append_attribute_to_string, append_boolean_attribute_to_bytes,
     append_boolean_attribute_to_string, append_component_style_link_to_string,
@@ -367,8 +367,8 @@ pub const AOT_STREAMING_INVENTORY_CAPACITY: usize = AOT_STREAMING_INVENTORY_WORD
 #[doc(hidden)]
 pub struct AotStreamingCall<'a, 'protocol, 'state> {
     pub root: StateRef<'state>,
-    /// Frozen streaming input, including explicit absence; `None` for buffered rendering.
-    pub i18n_pack_source: Option<StateRef<'state>>,
+    /// Prepared or frozen input, including explicit absence; `None` reads request state.
+    pub i18n_pack_source: Option<LocalePackSource<'state>>,
     pub request_path: &'a str,
     pub nonce: Option<&'a str>,
     pub state_inject: AotStateInject<'state>,

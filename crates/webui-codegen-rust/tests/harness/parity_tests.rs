@@ -1605,6 +1605,19 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
     let server_pack: serde_json::Value =
         serde_json::from_str(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
     let opts = RenderOptions::new("index.html", "/");
+    let pack = webui_handler::PreparedLocalePack::from_json(
+        fx::i18n_messages::build_id(),
+        fx::I18N_MESSAGES_SERVER_PACK_JSON,
+    ).unwrap();
+    let prepared = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
+    let mut output = Vec::new();
+    let unrelated = json!({});
+    let wrong = fx::routing::render_into_bytes(&unrelated, &prepared, &mut output).unwrap_err();
+    let rt = render_runtime(fx::ROUTING_PROTO, true, &unrelated, &prepared).unwrap_err();
+    assert_eq!(wrong.to_string(), rt.to_string());
+    assert!(output.is_empty());
+    let partial = fx::routing::render_partial_with_options(&unrelated, &prepared).unwrap_err();
+    assert_eq!(partial.to_string(), rt.to_string());
 
     for (case, items, show_lazy) in [
         ("empty", vec![], false),
@@ -1691,6 +1704,25 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
             &aot_stream.buf,
             &rt_stream.buf,
         );
+        let mut request = state.clone();
+        request.as_object_mut().unwrap().remove("$webui");
+        let buffered = fx::i18n_messages::render_to_bytes(&request, &prepared).unwrap();
+        assert_bytes_eq("prepared buffered", &buffered, &rt_webui);
+        let mut stream = VecWriter::new();
+        fx::i18n_messages::render_streaming(&request, &prepared, &mut stream).unwrap();
+        assert_bytes_eq("prepared stream", &stream.buf, &rt_stream.buf);
+        let typed = fx::I18nPageState { webui: json!({}), ..typed_state };
+        let typed_html = fx::i18n_messages::render_to_bytes(&typed, &prepared).unwrap();
+        assert_bytes_eq("prepared typed", &typed_html, &rt_typed);
+        let aot = fx::i18n_messages::render_partial_with_options(&request, &prepared).unwrap();
+        let rt = rt_proto.render_partial_with_options(request.clone(), &prepared).unwrap();
+        let original = rt_proto.render_partial(state.clone(), "index.html", "/", "").unwrap();
+        assert_eq!(aot, original);
+        assert_eq!(rt, original);
+        assert_eq!(rt_proto.render_partial_json_with_options(&request.to_string(), &prepared).unwrap(), original);
+        let rt = render_runtime(fx::I18N_MESSAGES_PROTO, true, &state, &prepared).unwrap_err();
+        let aot = fx::i18n_messages::render_to_bytes(&state, &prepared).unwrap_err();
+        assert_eq!(rt.to_string(), aot.to_string());
     }
 
     // Partial render does not require `$webui.i18n` when only selecting lazy gates.
