@@ -437,43 +437,25 @@ export type AotLazyFlatEntry = readonly [
 
 /** Register bundler-splittable dynamic `import()` loaders and optional trigger/style/script metadata for `<if lazy>` regions. */
 export function _rll(
-  mapOrEntries:
-    | readonly AotLazyFlatEntry[]
-    | Readonly<Record<string, () => Promise<{ register(): void }>>>,
-  metaOrHrefs?: Readonly<Record<string, AotLazyRegionMeta | 0>> | readonly string[],
+  entries: readonly AotLazyFlatEntry[],
   hrefs?: readonly string[],
 ): void {
   ensureLazyEngine();
   requestLazyComponentStyles();
-  if (Array.isArray(mapOrEntries)) {
-    const hList = metaOrHrefs as readonly string[] | undefined;
-    for (let i = 0; i < mapOrEntries.length; i++) {
-      const e = mapOrEntries[i];
-      const r = reg(e[0]);
-      r.l = e[1];
-      const p = e[2] || void 0;
-      const s = e[3] || void 0;
-      const sc = e[4] || void 0;
-      const t = e[5] || void 0;
-      const o = e[6] || void 0;
-      r.m = p || s || t || o ? { t, o, p, s } : {};
-      if (hList) r.h = hList;
-      if (sc) {
-        r.s = sc;
-        r.sr = undefined;
-      }
-    }
-    return;
-  }
-  const map = mapOrEntries as Readonly<Record<string, () => Promise<{ register(): void }>>>;
-  const meta = metaOrHrefs as Readonly<Record<string, AotLazyRegionMeta | 0>> | undefined;
-  for (const id in map) reg(id).l = map[id];
-  if (meta) {
-    for (const id in meta) {
-      const r = reg(id);
-      const entry = meta[id];
-      r.m = entry || {};
-      if (hrefs) r.h = hrefs;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const r = reg(e[0]);
+    r.l = e[1];
+    const p = e[2] || void 0;
+    const s = e[3] || void 0;
+    const sc = e[4] || void 0;
+    const t = e[5] || void 0;
+    const o = e[6] || void 0;
+    r.m = p || s || t || o ? { t, o, p, s } : {};
+    if (hrefs) r.h = hrefs;
+    if (sc) {
+      r.s = sc;
+      r.sr = undefined;
     }
   }
 }

@@ -12,7 +12,6 @@ import {
   rangeChildAt,
 } from './markers.js';
 import { dotWalk } from './path.js';
-import { isComponentStyleResourceMarker } from './style-markers.js';
 import { fail } from '../fail.js';
 import {
   enterFormHydration,
@@ -798,16 +797,14 @@ export function _pb(
   rk: boolean,
   d: readonly (number | string)[],
 ): void {
-  const isMask = typeof k === 'number';
-  const dk = isMask && typeof d[1] === 'number' ? (h as unknown as { $s?: AotComponentSpec }).$s?.dk : void 0;
+  const dk = typeof k === 'number' ? (h as unknown as { $s?: AotComponentSpec }).$s?.dk : void 0;
   for (let i = 0; i < d.length; ) {
     const a = d[i++];
-    const bit = dk ? 1 << (a as number) : isMask ? (a as number) : 0;
-    const root = (dk ? dk[a as number] : isMask ? d[i++] : a) as string;
+    const root = (dk ? dk[a as number] : a) as string;
     const slot = d[i++] as number;
     const op = d[i++] as number;
     const attr = op ? (d[i++] as string) : '';
-    if ((isMask ? (k & bit) : (k === void 0 || k === root)) && (!rk || _hs(h, s, root))) {
+    if ((dk ? ((k as number) & (1 << (a as number))) : (k === void 0 || k === root)) && (!rk || _hs(h, s, root))) {
       const val = s
         ? _rs(h, s, root)
         : h.$ts
@@ -989,29 +986,6 @@ export const _els = collectTemplateElements;
 
 /** Build SSR element + marker index without allocating an intermediate wrapper object. */
 export const _ssi = buildSSRIndexAot;
-
-/** First non-style-resource element child starting from `rs?.nextSibling ?? root.firstChild`. */
-export function _fc(root: Node | null | undefined, rangeStart?: Node): Element | null {
-  if (!root) return null;
-  let node: ChildNode | null = rangeStart ? rangeStart.nextSibling : root.firstChild;
-  while (node) {
-    if (node.nodeType === 1 && !isComponentStyleResourceMarker(node as Element)) {
-      return node as Element;
-    }
-    node = node.nextSibling;
-  }
-  return null;
-}
-
-/** Next non-style-resource element sibling after `el` (skips link/style/importmap markers). */
-export function _ns(el: Element | null | undefined): Element | null {
-  let node: Element | null = el ? el.nextElementSibling : null;
-  while (node) {
-    if (!isComponentStyleResourceMarker(node)) return node;
-    node = node.nextElementSibling;
-  }
-  return null;
-}
 
 /** First element sibling strictly after `marker` (for SSR leaf `<for>` rows). */
 export function _ne(marker: Node): Element | null {
