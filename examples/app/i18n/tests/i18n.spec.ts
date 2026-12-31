@@ -1,28 +1,40 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Response } from '@playwright/test';
+import { readdirSync } from 'node:fs';
+import { basename } from 'node:path';
 
 interface ScopePackResponse {
-  url: string;
   release: string;
-  scopeHex: string;
   scopeId: string;
   locale: string;
-  pack: { id: string; locale: string; messages: unknown[] };
+  response: Response;
 }
 
 function trackI18nScopeRequests(page: Page): ScopePackResponse[] {
   const recorded: ScopePackResponse[] = [];
-  page.on('response', async response => {
+  page.on('response', response => {
     const url = response.url();
     const match = /\/i18n\/([0-9a-f]{16})\/([^/]+)\/([0-9a-f]{64})\.json(?:\?.*)?$/.exec(url);
     if (!match || !response.ok()) return;
     const [, release, locale, scopeHex] = match;
-    const pack = (await response.json()) as { id: string; locale: string; messages: unknown[] };
-    recorded.push({ url, release, scopeHex, scopeId: `sha256:${scopeHex}`, locale, pack });
+    recorded.push({ release, scopeId: `sha256:${scopeHex}`, locale, response });
   });
   return recorded;
+}
+
+async function expectScopePacks(entries: ScopePackResponse[], release: string | null, locale: string) {
+  expect(release).toMatch(/^[0-9a-f]{16}$/);
+  expect(entries.length).toBeGreaterThan(0);
+  for (const entry of entries) {
+    expect(entry.release).toBe(release);
+    expect(entry.locale).toBe(locale);
+    const pack = await entry.response.json();
+    expect(pack.id).toBe(entry.scopeId);
+    expect(pack.locale).toBe(locale);
+    expect(Array.isArray(pack.messages)).toBe(true);
+  }
 }
 
 function extractWebUIData(html: string): Record<string, unknown> {
@@ -76,6 +88,11 @@ test.describe('i18n example', () => {
     expect(esDataText).not.toContain('paquetes en cola');
 
     // Server packs must never be exposed via static serving.
+    const privateFiles = readdirSync(new URL('../.i18n-server/', import.meta.url));
+    expect(privateFiles).toEqual(expect.arrayContaining(['default-state.json', 'release.json']));
+    const publicFiles = readdirSync(new URL('../dist/', import.meta.url), { recursive: true })
+      .map(file => basename(file));
+    for (const file of privateFiles) expect(publicFiles).not.toContain(file);
     expect((await request.get('/i18n/en/server.json')).status()).toBe(404);
     expect((await request.get('/i18n/es/server.json')).status()).toBe(404);
     expect((await request.get(`/i18n/${release}/en/server.json`)).status()).toBe(404);
@@ -132,15 +149,7 @@ test.describe('i18n example', () => {
 
     // Verify per-scope client packs were loaded on startup pinned to the document release
     const pageRelease = await page.locator('html').getAttribute('data-i18n-release');
-    expect(pageRelease).toMatch(/^[0-9a-f]{16}$/);
-    expect(scopeRequests.length).toBeGreaterThan(0);
-    for (const entry of scopeRequests) {
-      expect(entry.release).toBe(pageRelease);
-      expect(entry.locale).toBe('en');
-      expect(entry.pack.id).toBe(entry.scopeId);
-      expect(entry.pack.locale).toBe('en');
-      expect(Array.isArray(entry.pack.messages)).toBe(true);
-    }
+    await expectScopePacks(scopeRequests, pageRelease, 'en');
     const eagerScopes = new Set(scopeRequests.map(entry => entry.scopeId));
     await expect(page.getByTestId('lazy-details')).toHaveCount(0);
 
@@ -151,10 +160,8 @@ test.describe('i18n example', () => {
     await expect(page.getByTestId('details-retention')).toHaveText('Retained for 1 day');
     await expect(page.getByTestId('details-scope-note')).toHaveText('Mode: Immutable release');
 
-    const newLazyScopes = scopeRequests
-      .map(entry => entry.scopeId)
-      .filter(scopeId => !eagerScopes.has(scopeId));
-    expect(newLazyScopes.length).toBeGreaterThan(0);
+    const newLazyScopes = scopeRequests.filter(entry => !eagerScopes.has(entry.scopeId));
+    await expectScopePacks(newLazyScopes, pageRelease, 'en');
 
     // Live numeric plural inside demand-loaded lazy region
     await page.getByTestId('extend-retention').click();
@@ -185,22 +192,16 @@ test.describe('i18n example', () => {
     await expect(page.getByTestId('plural-summary')).toHaveText('No hay paquetes en cola');
     await expect(page.getByTestId('reordered-status')).toHaveText('No hay paquetes activos de Ada');
 
+    const pageRelease = await page.locator('html').getAttribute('data-i18n-release');
+    await expectScopePacks(scopeRequests, pageRelease, 'es');
     const eagerScopes = new Set(scopeRequests.map(entry => entry.scopeId));
     await page.getByTestId('toggle-details').click();
     await expect(page.getByTestId('details-heading')).toHaveText('Política de retención');
     await expect(page.getByTestId('details-retention')).toHaveText('Retenido durante 1 día');
     await expect(page.getByTestId('details-scope-note')).toHaveText('Modo: Immutable release');
 
-    const pageRelease = await page.locator('html').getAttribute('data-i18n-release');
-    expect(pageRelease).toMatch(/^[0-9a-f]{16}$/);
     const lazyScopes = scopeRequests.filter(entry => !eagerScopes.has(entry.scopeId));
-    expect(lazyScopes.length).toBeGreaterThan(0);
-    for (const entry of lazyScopes) {
-      expect(entry.release).toBe(pageRelease);
-      expect(entry.locale).toBe('es');
-      expect(entry.pack.locale).toBe('es');
-      expect(entry.pack.id).toBe(entry.scopeId);
-    }
+    await expectScopePacks(lazyScopes, pageRelease, 'es');
 
     await page.getByTestId('extend-retention').click();
     await expect(page.getByTestId('details-retention')).toHaveText('Retenido durante 2 días');

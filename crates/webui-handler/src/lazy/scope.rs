@@ -242,14 +242,14 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
                     // Speculative lazy CSS selection runs before streaming
                     // boundaries resume and during partial navigation without a
                     // locale pack; defer unresolved messages to authoritative SSR.
-                    let source = self
-                        .i18n_pack_source
-                        .or_else(|| crate::i18n::ResolvedLocalePack::source(self.state));
-                    if source.is_none_or(StateRef::is_null) {
+                    let Some(pack) = crate::i18n::ResolvedLocalePack::for_selection(
+                        self.state,
+                        self.i18n_pack_source,
+                        &protocol.build_id,
+                    )?
+                    else {
                         return Ok(None);
-                    }
-                    let pack =
-                        crate::i18n::ResolvedLocalePack::resolve_pack(source, &protocol.build_id)?;
+                    };
                     if pack.pending_count(tpl_body, msg_idx, |path| self.resolve(path).is_none())? {
                         return Ok(None);
                     }

@@ -1,8 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Transactional publication of generated ESM inputs: component assets and
-//! generated modules such as `lazy.webui.js`, with their declarations.
+//! Transactional publication of generated ESM inputs and locale packs.
 
 #[path = "component_asset_output/transaction.rs"]
 mod transaction;
@@ -111,11 +110,57 @@ where
     F: FnOnce() -> Result<()>,
 {
     let outputs = output_files(files, modules)?;
-    validate_payload_directory(output_dir)?;
+    validate_payload_directory(output_dir, "components")?;
+    publish_outputs_with(output_dir, &outputs, finish)
+}
+
+/// Stage the CLI's client packs and server pack together. Scope IDs describe
+/// contracts, not wording, so all packs are replaceable and must roll back.
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub fn publish_locale_packs(
+    output_dir: &Path,
+    server: &str,
+    clients: &[(String, String)],
+) -> Result<()> {
+    if !clients.is_empty() {
+        validate_payload_directory(output_dir, "client")?;
+    }
+    let mut outputs = Vec::with_capacity(clients.len() + 1);
+    let mut seen = HashSet::with_capacity(clients.len());
+    for (name, content) in clients {
+        let digest = name
+            .strip_prefix("client/")
+            .and_then(|file| file.strip_suffix(".json"));
+        if !digest.is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) || !seen.insert(name)
+        {
+            return Err(WebUIError::InvalidBuildOptions(format!(
+                "invalid or duplicate generated locale pack path '{name}'"
+            )));
+        }
+        outputs.push(OutputFile { name, content });
+    }
+    outputs.push(OutputFile {
+        name: "server.json",
+        content: server,
+    });
+    publish_outputs_with(output_dir, &outputs, || Ok(()))
+}
+
+fn publish_outputs_with(
+    output_dir: &Path,
+    outputs: &[OutputFile<'_>],
+    finish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     fs::create_dir_all(output_dir)
         .with_context(|| format!("Failed to create {}", output_dir.display()))?;
     let mut changed = Vec::with_capacity(outputs.len());
-    for file in &outputs {
+    for file in outputs {
         if !unchanged_file(output_dir, file)? {
             changed.push(file);
         }
@@ -257,16 +302,16 @@ fn unchanged_file(output_dir: &Path, file: &OutputFile<'_>) -> Result<bool> {
     }
 }
 
-fn validate_payload_directory(output_dir: &Path) -> Result<()> {
-    let path = output_dir.join("components");
+fn validate_payload_directory(output_dir: &Path, directory: &str) -> Result<()> {
+    let path = output_dir.join(directory);
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(WebUIError::InvalidBuildOptions(format!(
-            "{} must be a real component payload directory. Remove the conflicting file or symlink, or choose another output directory.",
+            "{} must be a real payload directory. Remove the conflicting file or symlink, or choose another output directory.",
             path.display()
         ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("Failed to inspect component payload directory"),
+        Err(error) => Err(error).context("Failed to inspect generated payload directory"),
     }
 }
 
@@ -324,6 +369,48 @@ mod tests {
             name: name.to_string(),
             content: content.to_string(),
         }
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn locale_publication_preserves_existing_release_on_invalid_client_output() {
+        let output = TempDir::new().unwrap();
+        let first = format!("client/{}.json", "a".repeat(64));
+        let blocked = format!("client/{}.json", "b".repeat(64));
+        let publish = |server, clients: &[(String, String)]| {
+            publish_locale_packs(output.path(), server, clients)
+        };
+        publish("old", &[(first.clone(), "old client".into())]).unwrap();
+        fs::create_dir(output.path().join(&blocked)).unwrap();
+        let next = [
+            (first.clone(), "new client".into()),
+            (blocked.clone(), "new".into()),
+        ];
+        assert!(publish("new", &next).is_err());
+        assert_eq!(
+            fs::read_to_string(output.path().join(&first)).unwrap(),
+            "old client"
+        );
+        assert_eq!(
+            fs::read_to_string(output.path().join("server.json")).unwrap(),
+            "old"
+        );
+
+        fs::remove_dir(output.path().join(&blocked)).unwrap();
+        publish("new", &next).unwrap();
+        assert_eq!(
+            fs::read_to_string(output.path().join(&first)).unwrap(),
+            "new client"
+        );
+        publish("next", &next[..1]).unwrap();
+        assert_eq!(
+            fs::read_to_string(output.path().join(&blocked)).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            fs::read_to_string(output.path().join("server.json")).unwrap(),
+            "next"
+        );
     }
 
     #[test]

@@ -772,8 +772,8 @@ webui build ./src --plugin webui --out ./dist
 webui i18n --manifest ./dist/i18n-manifest.json --locale en-US --catalog ./locales/en-US.json --out ./packs/en-US
 ```
 
-All four flags are required. `--locale` takes a language with optional
-script and region, for example `es-419` or `zh-Hant-TW`. `--catalog` takes
+All four flags are required. `--locale` takes `language[-Script][-REGION]`,
+for example `es-419` or `zh-Hant-TW`. `--catalog` takes
 a flat JSON object. Missing translations, incompatible placeholders or
 invalid plural forms fail the command. Supply fallback messages before
 compilation. Extra keys not used by the app are omitted.
@@ -783,6 +783,11 @@ only the necessary `client/<hex>.json` packs to the browser. The file name
 is the scope ID without its `sha256:` prefix. Scope IDs describe compatibility,
 not the wording: use release- and language-specific URLs. Keep the manifest
 and server pack out of public page bundles.
+
+Use a fresh `--out` directory per release and locale. The CLI stages the
+packs before replacing files and rolls replacements back on failure. It
+does not delete older packs or unrelated files. Publish the directory only
+after the command succeeds, and do not run concurrent writers against it.
 
 ### `webui inspect`
 

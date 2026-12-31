@@ -1628,6 +1628,7 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
         let state = json!({
             "searchQuery": "docs & <specs>",
             "showLazy": show_lazy,
+            "total": items.len(),
             "items": items,
             "$webui": { "i18n": server_pack.clone() },
         });
@@ -1658,6 +1659,7 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
         let typed_state = fx::I18nPageState {
             search_query: "docs & <specs>".to_owned(),
             show_lazy,
+            total: items.len(),
             items: state["items"]
                 .as_array()
                 .unwrap()
@@ -1710,17 +1712,52 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
     );
 
     // Missing pack and mismatched build_id must fail identically to runtime.
-    let rt_missing = render_runtime(fx::I18N_MESSAGES_PROTO, true, &no_pack_state, &opts);
-    let aot_missing = fx::i18n_messages::render_to_bytes(&no_pack_state, &opts);
-    assert!(rt_missing.is_err() && aot_missing.is_err());
-
     let bad_pack_state = json!({
         "searchQuery": "q",
         "showLazy": false,
         "items": [],
         "$webui": { "i18n": { "id": "wrong-build-id", "locale": "en", "messages": [] } },
     });
-    let rt_bad = render_runtime(fx::I18N_MESSAGES_PROTO, true, &bad_pack_state, &opts);
-    let aot_bad = fx::i18n_messages::render_to_bytes(&bad_pack_state, &opts);
-    assert!(rt_bad.is_err() && aot_bad.is_err());
+    for state in [&no_pack_state, &bad_pack_state] {
+        let rt = render_runtime(fx::I18N_MESSAGES_PROTO, true, state, &opts).unwrap_err();
+        let aot = fx::i18n_messages::render_to_bytes(state, &opts).unwrap_err();
+        assert!(matches!(rt, HandlerError::InvalidState(_)));
+        assert!(matches!(aot, HandlerError::InvalidState(_)));
+        assert_eq!(aot.to_string(), rt.to_string());
+    }
+}
+
+#[test]
+fn parity_i18n_lazy_gate_defers_only_missing_inputs() {
+    let protocol = Protocol::from_bytes(fx::I18N_MESSAGES_PROTO).unwrap();
+    let pack: serde_json::Value =
+        serde_json::from_str(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
+    let partial = |state: &serde_json::Value| {
+        let rt = protocol.render_partial(state.clone(), "index.html", "/", "").unwrap();
+        let aot = fx::i18n_messages::render_partial(state, "index.html", "/", "").unwrap();
+        assert_bytes_eq("lazy message prop", aot.as_bytes(), rt.as_bytes());
+        aot
+    };
+    // Neither the prefix nor a colliding root should activate a pending prop.
+    let mut state = json!({"label": "root", "items": [], "$webui": {"i18n": null}});
+    assert!(!partial(&state).contains("gated-detail"));
+    state["$webui"]["i18n"] = pack;
+    assert!(!partial(&state).contains("gated-detail"));
+    let opts = RenderOptions::new("index.html", "/");
+    let rt = render_runtime(fx::I18N_MESSAGES_PROTO, true, &state, &opts).unwrap_err();
+    let aot = fx::i18n_messages::render_to_bytes(&state, &opts).unwrap_err();
+    assert!(matches!(rt, HandlerError::TypeError(_)));
+    assert!(matches!(aot, HandlerError::TypeError(_)));
+    assert_eq!(aot.to_string(), rt.to_string());
+
+    state["total"] = json!(1);
+    assert!(partial(&state).contains("gated-detail"));
+    for invalid in [json!({"total": null}), json!({"total": -1}), json!({"$webui": {"i18n": {"id": "stale"}}})] {
+        let mut bad = state.clone();
+        bad.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+        let rt = protocol.render_partial(bad.clone(), "index.html", "/", "").unwrap_err();
+        let aot = fx::i18n_messages::render_partial(&bad, "index.html", "/", "").unwrap_err();
+        assert_eq!(std::mem::discriminant(&aot), std::mem::discriminant(&rt));
+        assert_eq!(aot.to_string(), rt.to_string());
+    }
 }

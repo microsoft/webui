@@ -32,7 +32,7 @@ configureI18n({
     if (loadDelayMs > 0) {
       await new Promise(resolve => setTimeout(resolve, loadDelayMs));
     }
-    const response = await fetch(`/i18n/${locale}/${encodeURIComponent(id)}.json`);
+    const response = await fetch(`/i18n/${__I18N_RELEASE__}/${locale}/${encodeURIComponent(id)}.json`);
     if (!response.ok) {
       throw new Error(`Failed to fetch locale pack ${id}: HTTP ${response.status}`);
     }

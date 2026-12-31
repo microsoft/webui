@@ -5665,7 +5665,7 @@ fn disallowed_i18n_attribute_error(
     Diagnostic::error(format!(
         "localized message marker is not allowed in `{attr_name}` attribute"
     ))
-    .code(codes::INVALID_BINDING_EXPRESSION)
+    .code(codes::UNSUPPORTED_MESSAGE_CONTEXT)
     .component(component)
     .element(element)
     .snippet(format!("{attr_name}=\"{{{{{expr}}}}}\""))
@@ -5687,7 +5687,7 @@ fn disallowed_i18n_raw_error(
     let mut diag = Diagnostic::error(
         "localized message markers cannot be used in raw triple-brace bindings",
     )
-    .code(codes::INVALID_BINDING_EXPRESSION)
+    .code(codes::UNSUPPORTED_MESSAGE_CONTEXT)
     .component(component)
     .snippet(snippet)
     .help("use double braces `{{@...}}` instead; localized messages are always escaped plain text");
@@ -5701,7 +5701,7 @@ fn disallowed_i18n_raw_error(
 #[inline(never)]
 fn disallowed_i18n_style_error(component: &str, expr: &str) -> Diagnostic {
     Diagnostic::error("localized message markers cannot be used inside <style>")
-        .code(codes::INVALID_BINDING_EXPRESSION)
+        .code(codes::UNSUPPORTED_MESSAGE_CONTEXT)
         .component(component)
         .element("style")
         .snippet(format!("{{{{{expr}}}}}"))

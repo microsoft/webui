@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { dirname, extname, join, resolve } from 'node:path';
@@ -78,6 +78,7 @@ export interface ScopeGroups {
 export interface I18nSwHarness {
   readonly baseUrl: string;
   readonly locale: string;
+  readonly release: string;
   readonly protocolBuildId: string;
   readonly built: BuildResult;
   readonly compiled: CompiledLocale;
@@ -247,6 +248,7 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
 
     const locale = 'en';
     const compiled = compileLocale(built.i18nManifest, locale, EN_CATALOG);
+    const release = createHash('sha256').update(JSON.stringify(compiled)).digest('hex').slice(0, 16);
     const scopeGroups = classifyClientScopes(built.i18nManifest);
 
     if (built.jsClientFiles) {
@@ -273,6 +275,7 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
       platform: 'browser',
       absWorkingDir: DELIVERY_PKG_DIR,
       tsconfig,
+      define: { __I18N_RELEASE__: JSON.stringify(release) },
       alias: {
         '#aot/entry': join(webuiOutDir, 'aot', 'entry.client.mjs'),
         '#aot/routes': join(webuiOutDir, 'aot', 'routes.client.mjs'),
@@ -315,9 +318,9 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
       const { pathname } = new URL(req.url ?? '/', 'http://127.0.0.1');
 
       if (pathname.startsWith('/i18n/') && pathname.endsWith('.json')) {
-        const [reqLocale, ...rest] = pathname.slice('/i18n/'.length).split('/');
+        const [reqRelease, reqLocale, ...rest] = pathname.slice('/i18n/'.length).split('/');
         const scopeId = decodeURIComponent(rest.join('/').slice(0, -'.json'.length));
-        const pack = reqLocale === locale ? compiled.client[scopeId] : undefined;
+        const pack = reqRelease === release && reqLocale === locale ? compiled.client[scopeId] : undefined;
         if (!pack) {
           res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
           res.end('Unknown locale pack');
@@ -425,6 +428,7 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
     return {
       baseUrl: `http://127.0.0.1:${address.port}`,
       locale,
+      release,
       protocolBuildId,
       built,
       compiled,

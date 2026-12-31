@@ -77,7 +77,7 @@ release linker and loading contract.
      caller `class`/`style`/attribute/`@event`/`w-ref`/`key` passthrough while
      emitting zero standalone client component modules.
 
-## Stable diagnostic code inventory (102 codes)
+## Stable diagnostic code inventory (103 codes)
 
 Build-time authoring errors return `ParserError::Template(Box<Diagnostic>)`
 (and non-fatal warnings such as `unthemed-token` emit `Diagnostic::warning`)
@@ -98,8 +98,8 @@ actionable `help:`, and one of these stable machine-readable codes (defined in
   `invalid-if-attribute`, `invalid-lazy-attribute`, `unsupported-lazy-plugin`,
   `unsupported-condition-operators`, `invalid-binding-expression`,
   `invalid-boolean-condition`.
-- **Localization (4):** `invalid-message-expression`, `unsupported-message-context`,
-  `unsupported-message-plugin`, `invalid-i18n-catalog`.
+- **Localization (5):** `invalid-message-expression`, `unsupported-message-context`,
+  `unsupported-message-plugin`, `invalid-i18n-catalog`, `i18n-invalid-manifest`.
 - **Components, events, refs & native properties (14):** `unknown-component`,
   `invalid-event-handler`, `scriptless-event-handler`, `invalid-event-modifier`,
   `invalid-w-ref`, `invalid-root-template-attribute`,

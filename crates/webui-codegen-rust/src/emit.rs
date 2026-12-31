@@ -962,9 +962,10 @@ fn emit_public_api(
         "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, true);"
     );
     if analyzed.has_lazy {
+        let source = if analyzed.has_messages { ", None" } else { "" };
         let _ = writeln!(
             out,
-            "    let __active_lazy = select_lazy_for_entry(entry_id, state.as_state_ref(), request_path)?;"
+            "    let __active_lazy = select_lazy_for_entry(entry_id, state.as_state_ref(), request_path{source})?;"
         );
         let _ = writeln!(
             out,

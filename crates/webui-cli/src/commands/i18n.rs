@@ -18,7 +18,7 @@ const MAX_I18N_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum I18nError {
-    #[error("invalid --locale: value must be a non-empty BCP 47 locale tag")]
+    #[error("invalid --locale: expected language[-Script][-REGION]")]
     InvalidLocale,
 
     #[error(
@@ -82,7 +82,7 @@ impl I18nError {
     pub(crate) fn help(&self) -> &'static str {
         match self {
             Self::InvalidLocale => {
-                "Pass a non-empty BCP 47 locale tag such as --locale en or --locale fr-CA."
+                "Use language[-Script][-REGION], for example en, es-419 or zh-Hant-TW."
             }
             Self::InputTooLarge { .. } => {
                 "Pass a valid i18n-manifest.json or flat JSON locale catalog under 64 MiB."
@@ -111,14 +111,9 @@ impl I18nError {
     }
 }
 
-struct ClientPackFile {
-    file_name: String,
-    bytes: Vec<u8>,
-}
-
 struct PreparedOutputs {
-    server: Vec<u8>,
-    client: Vec<ClientPackFile>,
+    server: String,
+    client: Vec<(String, String)>,
 }
 
 #[derive(Args)]
@@ -127,7 +122,7 @@ pub struct I18nArgs {
     #[arg(long, value_name = "PATH")]
     pub manifest: PathBuf,
 
-    /// BCP 47 locale tag to compile (for example `en`, `fr-CA`)
+    /// Locale to compile: `language[-Script][-REGION]` (for example `en`, `es-419`, `zh-Hant-TW`)
     #[arg(long, value_name = "LOCALE")]
     pub locale: String,
 
@@ -206,20 +201,17 @@ fn prepare_outputs(compiled: &Value) -> Result<PreparedOutputs> {
         },
     )?;
 
-    let server_bytes =
-        serde_json::to_vec(server).with_context(|| "Failed to serialize server locale pack")?;
+    let server =
+        serde_json::to_string(server).with_context(|| "Failed to serialize server locale pack")?;
     let mut client_files = Vec::with_capacity(client.len());
     for (scope_id, pack) in client {
         let hex = validate_scope_digest_hex(scope_id)?;
-        let bytes = serde_json::to_vec(pack)
+        let content = serde_json::to_string(pack)
             .with_context(|| format!("Failed to serialize client locale pack '{scope_id}'"))?;
-        client_files.push(ClientPackFile {
-            file_name: format!("{hex}.json"),
-            bytes,
-        });
+        client_files.push((format!("client/{hex}.json"), content));
     }
     Ok(PreparedOutputs {
-        server: server_bytes,
+        server,
         client: client_files,
     })
 }
@@ -231,15 +223,11 @@ fn validate_output_paths(
     catalog_path: &Path,
 ) -> Result<()> {
     let inputs = [("manifest", manifest_path), ("catalog", catalog_path)];
-    let client_dir = out_dir.join("client");
     let server_path = out_dir.join("server.json");
 
-    for dest in std::iter::once(server_path).chain(
-        outputs
-            .client
-            .iter()
-            .map(|pack| client_dir.join(&pack.file_name)),
-    ) {
+    for dest in std::iter::once(server_path)
+        .chain(outputs.client.iter().map(|(name, _)| out_dir.join(name)))
+    {
         for (input_kind, input) in inputs {
             if paths_collide(&dest, input).with_context(|| {
                 format!(
@@ -261,7 +249,7 @@ fn validate_output_paths(
 }
 
 fn run(args: &I18nArgs) -> Result<()> {
-    if args.locale.trim().is_empty() {
+    if !webui::is_valid_i18n_locale(&args.locale) {
         return Err(I18nError::InvalidLocale.into());
     }
 
@@ -299,22 +287,11 @@ fn run(args: &I18nArgs) -> Result<()> {
     let outputs = prepare_outputs(&compiled)?;
     validate_output_paths(&out_dir, &outputs, &manifest_path, &catalog_path)?;
 
-    fs::create_dir_all(&out_dir)
-        .with_context(|| format!("Failed to create {}", out_dir.display()))?;
-    let server_path = out_dir.join("server.json");
-    fs::write(&server_path, &outputs.server)
-        .with_context(|| format!("Failed to write {}", server_path.display()))?;
-
-    if !outputs.client.is_empty() {
-        let client_dir = out_dir.join("client");
-        fs::create_dir_all(&client_dir)
-            .with_context(|| format!("Failed to create {}", client_dir.display()))?;
-        for pack in &outputs.client {
-            let path = client_dir.join(&pack.file_name);
-            fs::write(&path, &pack.bytes)
-                .with_context(|| format!("Failed to write {}", path.display()))?;
-        }
-    }
+    webui::component_asset_output::publish_locale_packs(
+        &out_dir,
+        &outputs.server,
+        &outputs.client,
+    )?;
 
     let files_written = 1 + outputs.client.len();
     output::success(&format!(

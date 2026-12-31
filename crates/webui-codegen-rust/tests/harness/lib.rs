@@ -230,6 +230,7 @@ pub struct I18nDownloadItem {
 pub struct I18nPageState {
     pub search_query: String,
     pub show_lazy: bool,
+    pub total: usize,
     pub items: Vec<I18nDownloadItem>,
     #[webui(rename = "$webui")]
     #[serde(rename = "$webui")]

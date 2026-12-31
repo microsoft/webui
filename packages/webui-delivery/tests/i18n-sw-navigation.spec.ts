@@ -53,6 +53,16 @@ async function waitForActiveRoute(page: Page, componentTag: string): Promise<voi
   );
 }
 
+function expectIsolatedBootstrap(html: string): void {
+  const data = /<script[^>]*id="webui-data"[^>]*>([\s\S]*?)<\/script>/.exec(html);
+  expect(data, 'the localized document must include #webui-data').not.toBeNull();
+  const json = data![1];
+  const bootData = JSON.parse(json) as { state?: Record<string, unknown> };
+  expect(bootData.state?.['$webui']).toBeUndefined();
+  expect(json).not.toContain('"$webui"');
+  expect(json).not.toContain('"messages"');
+}
+
 test('real compilation, compileLocale, SSR isolation, and initial hydration with reactive plurals', async ({
   page,
   request,
@@ -81,13 +91,7 @@ test('real compilation, compileLocale, SSR isolation, and initial hydration with
   expect(ssrHtml).toContain('Welcome back, Ada');
   expect(ssrHtml).toContain('No unread alerts');
 
-  const dataMatch = ssrHtml.match(/<script[^>]*id="webui-data"[^>]*>([\s\S]*?)<\/script>/);
-  if (dataMatch) {
-    const bootData = JSON.parse(dataMatch[1]) as { state?: Record<string, unknown> };
-    expect(bootData.state?.['$webui']).toBeUndefined();
-    expect(dataMatch[1]).not.toContain('"$webui"');
-    expect(dataMatch[1]).not.toContain('"messages"');
-  }
+  expectIsolatedBootstrap(ssrHtml);
 
   await page.goto(`${harness.baseUrl}/`);
   await waitForAppReady(page);
@@ -271,7 +275,19 @@ test('real Service Worker caches immutable packs and routes for reload CSR and t
     const keys = await cache.keys();
     return keys.map(req => new URL(req.url).pathname);
   });
-  expect(cachedPackUrls.some(p => p.startsWith('/i18n/en/') && p.endsWith('.json'))).toBe(true);
+  const packBase = `/i18n/${harness.release}/${harness.locale}/`;
+  expect(cachedPackUrls.length).toBeGreaterThan(0);
+  expect(cachedPackUrls.every(p => p.startsWith(packBase) && p.endsWith('.json'))).toBe(true);
+  const itemUrl = `${packBase}${encodeURIComponent(harness.scopeGroups.items[0])}.json`;
+  expect(cachedPackUrls).toContain(itemUrl);
+  const otherReleaseUrl = itemUrl.replace(harness.release, 'previous-release');
+  expect((await request.get(harness.baseUrl + otherReleaseUrl)).status()).toBe(404);
+  // An older tab may have cached different wording for the same scope ID.
+  await page.evaluate(async ({ current, previous }) => {
+    const cache = await caches.open('webui-i18n-packs-v1');
+    const pack = await (await cache.match(current))!.json();
+    await cache.put(previous, Response.json({ ...pack, messages: ['Previous release'] }));
+  }, { current: itemUrl, previous: otherReleaseUrl });
 
   // Reload /csr online under SW control: packs must come from SW cache with 0 origin pack hits.
   harness.metrics.reset();
@@ -300,6 +316,8 @@ test('real Service Worker caches immutable packs and routes for reload CSR and t
   await expect(request.get(`${harness.baseUrl}/csr`)).rejects.toThrow();
   if (browserName === 'chromium') await context.setOffline(true);
   try {
+    const previous = await page.evaluate(async url => (await fetch(url)).json(), otherReleaseUrl);
+    expect(previous.messages).toEqual(['Previous release']);
     await page.reload();
     await waitForCsrReady(page);
     await expect(page.locator('i18n-items h2')).toHaveText('Items Catalog');
@@ -344,13 +362,7 @@ test('createShardedProtocol integrates real compiled protocolShards with localiz
     expect(homeHtml).toContain('Welcome back, Ada');
     expect(homeHtml).toContain('No unread alerts');
 
-    const homeDataMatch = homeHtml.match(/<script[^>]*id="webui-data"[^>]*>([\s\S]*?)<\/script>/);
-    if (homeDataMatch) {
-      const bootData = JSON.parse(homeDataMatch[1]) as { state?: Record<string, unknown> };
-      expect(bootData.state?.['$webui']).toBeUndefined();
-      expect(homeDataMatch[1]).not.toContain('"$webui"');
-      expect(homeDataMatch[1]).not.toContain('"messages"');
-    }
+    expectIsolatedBootstrap(homeHtml);
 
     const itemsHtml = await manager.renderBuffered(
       '/items',

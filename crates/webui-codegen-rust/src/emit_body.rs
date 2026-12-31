@@ -1099,7 +1099,13 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                     self.out,
                     "{indent}let mut {buf_var} = String::with_capacity({cap});"
                 );
-                emit_template_attr_fill(self.out, indent, &buf_var, &tmpl_list.fragments, scope);
+                emit_template_attr_fill(
+                    self.out,
+                    (indent, &buf_var),
+                    &tmpl_list.fragments,
+                    scope,
+                    false,
+                );
                 let prefix = format!(" {}=\"", attr.name);
                 let _ = writeln!(
                     self.out,
@@ -2000,10 +2006,10 @@ fn format_message_args_expr(msg: &MessageUse, scope: &LexicalScope<'_>) -> Strin
 
 pub(crate) fn emit_template_attr_fill(
     out: &mut String,
-    indent: &str,
-    buf_expr: &str,
+    (indent, buf_expr): (&str, &str),
     fragments: &[WebUIFragment],
     scope: &LexicalScope<'_>,
+    speculative: bool,
 ) {
     for frag in fragments {
         match frag.fragment.as_ref() {
@@ -2023,11 +2029,19 @@ pub(crate) fn emit_template_attr_fill(
             }
             Some(Fragment::Message(msg)) => {
                 let args_expr = format_message_args_expr(msg, scope);
-                let _ = writeln!(
-                    out,
-                    "{indent}ctx.locale_pack()?.append_raw({}u32, {args_expr}, &mut {buf_expr})?;",
-                    msg.slot
-                );
+                if speculative {
+                    let _ = writeln!(
+                        out,
+                        "{indent}if !__pack.append_if_ready({}u32, {args_expr}, &mut {buf_expr})? {{ break 'attr aot::PropValue::Absent; }}",
+                        msg.slot
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{indent}ctx.locale_pack()?.append_raw({}u32, {args_expr}, &mut {buf_expr})?;",
+                        msg.slot
+                    );
+                }
             }
             _ => {}
         }

@@ -924,7 +924,7 @@ mod tests {
 
         let mut block = make_block("<tr><td></td><td><button>\u{200b}</button></td></tr>");
         block.i18n_inits.push(StaticI18nInit {
-            parent: 3,
+            parent: 4,
             target: StaticI18nTarget::ChildNode(0),
             parts: vec![AttrPart::Message(Box::new(MessagePart {
                 message: MessageUse {
@@ -936,7 +936,7 @@ mod tests {
             }))],
         });
         block.i18n_inits.push(StaticI18nInit {
-            parent: 3,
+            parent: 4,
             target: StaticI18nTarget::Attr("aria-label".to_owned()),
             parts: vec![AttrPart::Message(Box::new(MessagePart {
                 message: MessageUse {
@@ -966,7 +966,7 @@ mod tests {
         assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
 
         assert!(
-            out.contains("i:_f=>_ii(_f,[[3,0,_ix(_i0,0)],[3,\"aria-label\",_ix(_i0,1)]])"),
+            out.contains("i:_f=>_ii(_f,[[4,0,_ix(_i0,0)],[4,\"aria-label\",_ix(_i0,1)]])"),
             "expected pre-clone _ii initializer on _lh box: {out}"
         );
         assert!(
@@ -996,7 +996,7 @@ mod tests {
 
         let mut block = make_block("<tr> <td>static </td><td><button>\u{200b}</button></td></tr>");
         block.i18n_inits.push(StaticI18nInit {
-            parent: 3,
+            parent: 4,
             target: StaticI18nTarget::ChildNode(0),
             parts: vec![AttrPart::Message(Box::new(MessagePart {
                 message: MessageUse {
@@ -1026,7 +1026,8 @@ mod tests {
         assert!(emit_leaf_row_block(&mut out, (1, 0), &spec, &mut imports).is_ok());
 
         assert!(
-            out.contains("const _lo1_0=[0],_lx1_0=[1];")
+            out.contains("i:_f=>_ii(_f,[[4,0,_ix(_i1,0)]])")
+                && out.contains("const _lo1_0=[0],_lx1_0=[1];")
                 && out.contains("const _n0=_il(_i1,_lh1_0,_lo1_0,_lx1_0).cloneNode(true);"),
             "expected hoisted ops/txSlots arrays passed to _il: {out}"
         );

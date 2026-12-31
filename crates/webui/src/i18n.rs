@@ -96,9 +96,9 @@ pub fn compile_locale(
     ])))
 }
 
-// Only accept the portable language[-script][-region] profile. A looser
-// sequence of arbitrary subtags can build but throw in the browser's Intl.
-fn valid_locale(locale: &str) -> bool {
+/// Whether a locale tag matches the portable `language[-Script][-REGION]` profile.
+#[must_use]
+pub fn valid_locale(locale: &str) -> bool {
     let alpha = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
     let mut parts = locale.split('-');
     if !parts
@@ -157,9 +157,13 @@ fn valid_signature(site: &MessageUse) -> bool {
 #[cold]
 #[inline(never)]
 fn invalid_manifest() -> WebUIError {
-    WebUIError::InvalidBuildOptions(
-        "incompatible i18n manifest; regenerate it with the matching webui build".into(),
-    )
+    WebUIError::Parse {
+        context: "Failed to validate the localization manifest".into(),
+        source: webui_parser::Diagnostic::error("incompatible i18n manifest")
+            .code(webui_parser::codes::INVALID_I18N_MANIFEST)
+            .help("Regenerate i18n-manifest.json with the matching `webui build`.")
+            .into(),
+    }
 }
 
 #[cold]

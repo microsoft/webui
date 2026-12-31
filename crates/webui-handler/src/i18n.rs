@@ -52,6 +52,21 @@ impl<'state> ResolvedLocalePack<'state> {
         }
     }
 
+    /// Resolve an optional pack for speculative lazy selection. A pinned null
+    /// means the initial render had no pack, even if a later overlay has one.
+    #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+    pub fn for_selection(
+        state: StateRef<'state>,
+        pinned: Option<StateRef<'state>>,
+        build_id: &str,
+    ) -> Result<Option<Self>> {
+        let source = pinned.or_else(|| Self::source(state));
+        if source.is_none_or(StateRef::is_null) {
+            return Ok(None);
+        }
+        Self::resolve_pack(source, build_id).map(Some)
+    }
+
     /// Validate a pre-extracted `$webui.i18n` value against `build_id`.
     pub fn resolve_pack(pack_val: Option<StateRef<'state>>, build_id: &str) -> Result<Self> {
         let Some(pack_val) = pack_val else {
@@ -150,6 +165,26 @@ impl<'state> ResolvedLocalePack<'state> {
         out: &mut String,
     ) -> Result<()> {
         self.eval_program(self.program(slot)?, slot, args, &mut RawStringSink(out))
+    }
+
+    /// Append a speculative AOT attribute part, returning `false` only for a
+    /// pending selector. Invalid supplied values are still render errors.
+    #[cfg(feature = "serde-json")]
+    pub fn append_if_ready(
+        self,
+        slot: u32,
+        args: &[Option<StateRef<'_>>],
+        out: &mut String,
+    ) -> Result<bool> {
+        let program = self.program(slot)?;
+        if let Some(plural) = program.as_object() {
+            let index = selector_index(plural, slot, args.len())?;
+            if args[index].is_none() {
+                return Ok(false);
+            }
+        }
+        self.eval_program(program, slot, args, &mut RawStringSink(out))?;
+        Ok(true)
     }
 
     // Labels, including folded calls, skip the operand table. The common
@@ -607,6 +642,32 @@ mod tests {
             Err(error) => panic!("test JSON should parse: {error}"),
         };
         f(tape.as_state_ref())
+    }
+
+    #[cfg(feature = "serde-json")]
+    #[test]
+    fn lazy_selection_pins_the_initial_pack_including_absence() -> Result<()> {
+        with_tape(
+            r#"{"$webui":{"i18n":{"id":"stale"}},"initial":{"id":"b","locale":"en","messages":[{"n":0,"other":"ready"}]}}"#,
+            |state| {
+                assert!(ResolvedLocalePack::for_selection(state, None, "b").is_err());
+                assert!(
+                    ResolvedLocalePack::for_selection(state, Some(StateRef::null()), "b")?
+                        .is_none()
+                );
+                let Some(pack) =
+                    ResolvedLocalePack::for_selection(state, state.get("initial"), "b")?
+                else {
+                    panic!("expected pinned pack");
+                };
+                let mut text = String::new();
+                assert!(!pack.append_if_ready(0, &[None], &mut text)?);
+                assert!(text.is_empty());
+                assert!(pack.append_if_ready(0, &[Some(StateRef::uint(2))], &mut text)?);
+                assert_eq!(text, "ready");
+                Ok(())
+            },
+        )
     }
 
     #[test]

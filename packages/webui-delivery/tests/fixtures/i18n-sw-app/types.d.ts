@@ -31,6 +31,8 @@ export interface CsrTestBridge {
 }
 
 declare global {
+  const __I18N_RELEASE__: string;
+
   interface Window {
     __i18nTest?: I18nTestBridge;
     __csrTest?: CsrTestBridge;

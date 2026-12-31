@@ -61,6 +61,7 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
         );
     }
     if analyzed.has_messages {
+        let _ = writeln!(out, "    i18n_pack_source: Option<aot::StateRef<'state>>,");
         let _ = writeln!(
             out,
             "    locale_pack: Option<aot::ResolvedLocalePack<'state>>,"
@@ -89,6 +90,7 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
         let _ = writeln!(out, "            route_children: &[],");
     }
     if analyzed.has_messages {
+        let _ = writeln!(out, "            i18n_pack_source: None,");
         let _ = writeln!(out, "            locale_pack: None,");
     }
     let _ = writeln!(out, "        }}");
@@ -136,18 +138,12 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
         let _ = writeln!(out, "    #[inline]");
         let _ = writeln!(
             out,
-            "    fn locale_pack(&mut self) -> aot::Result<aot::ResolvedLocalePack<'state>> {{"
+            "    fn locale_pack(&mut self) -> aot::Result<Option<aot::ResolvedLocalePack<'state>>> {{"
         );
-        let _ = writeln!(
-            out,
-            "        if let Some(pack) = self.locale_pack {{ return Ok(pack); }}"
-        );
-        let _ = writeln!(
-            out,
-            "        let pack = aot::ResolvedLocalePack::resolve(self.root, BUILD_ID)?;"
-        );
-        let _ = writeln!(out, "        self.locale_pack = Some(pack);");
-        let _ = writeln!(out, "        Ok(pack)");
+        let _ = writeln!(out, "        if self.locale_pack.is_none() {{");
+        let _ = writeln!(out, "            self.locale_pack = aot::ResolvedLocalePack::for_selection(self.root, self.i18n_pack_source, BUILD_ID)?;");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "        Ok(self.locale_pack)");
         let _ = writeln!(out, "    }}");
     }
     let _ = writeln!(out, "}}\n");
@@ -155,15 +151,23 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
 
 fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     let lazy_words = analyzed.lazy_bit_words;
+    let source = if analyzed.has_messages {
+        ", i18n_pack_source: Option<aot::StateRef<'state>>"
+    } else {
+        ""
+    };
     let _ = writeln!(out, "#[allow(dead_code, unused_mut)]");
     let _ = writeln!(
         out,
-        "fn select_lazy_for_entry(entry_id: &str, root: aot::StateRef<'_>, request_path: &str) -> aot::Result<[u64; {lazy_words}]> {{"
+        "fn select_lazy_for_entry<'state>(entry_id: &str, root: aot::StateRef<'state>, request_path: &str{source}) -> aot::Result<[u64; {lazy_words}]> {{"
     );
     let _ = writeln!(
         out,
         "    let mut ctx = LazySelectCtx::new(root, request_path);"
     );
+    if analyzed.has_messages {
+        let _ = writeln!(out, "    ctx.i18n_pack_source = i18n_pack_source;");
+    }
     let _ = writeln!(out, "    match entry_id {{");
     for entry_id in &analyzed.entry_targets {
         if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
@@ -808,11 +812,35 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                     self.out,
                     "{inner}let mut {buf_var} = String::with_capacity({cap});"
                 );
-                emit_template_attr_fill(self.out, inner, &buf_var, &tmpl_list.fragments, scope);
-                let _ = writeln!(
+                let localized = tmpl_list
+                    .fragments
+                    .iter()
+                    .any(|frag| matches!(frag.fragment, Some(Fragment::Message(_))));
+                if localized {
+                    // Defer the entire prop, not just the message: a literal
+                    // prefix or a same-named root must not activate the gate.
+                    let _ = writeln!(self.out, "{inner}__props_{var_id}.{field} = 'attr: {{");
+                    let _ = writeln!(self.out, "{inner}    let Some(__pack) = ctx.locale_pack()? else {{ break 'attr aot::PropValue::Absent; }};");
+                }
+                emit_template_attr_fill(
                     self.out,
-                    "{inner}__props_{var_id}.{field} = aot::PropValue::Value(aot::StateRef::str(&{buf_var}));"
+                    (inner, &buf_var),
+                    &tmpl_list.fragments,
+                    scope,
+                    localized,
                 );
+                if localized {
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}    aot::PropValue::Value(aot::StateRef::str(&{buf_var}))"
+                    );
+                    let _ = writeln!(self.out, "{inner}}};");
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}__props_{var_id}.{field} = aot::PropValue::Value(aot::StateRef::str(&{buf_var}));"
+                    );
+                }
             }
             return;
         }

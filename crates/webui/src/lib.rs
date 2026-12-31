@@ -51,6 +51,9 @@ pub use chunk_groups::{ChunkGroup, ChunkGroupComponent, ChunkGroupKind};
 pub use component_assets::{render_component_assets, ComponentAssetFile, ComponentAssetGraph};
 pub use error::WebUIError;
 pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub use i18n::valid_locale as is_valid_i18n_locale;
 pub use i18n::{compile_locale, I18nManifest, I18N_MANIFEST_FILE};
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule, GeneratedSidecar};
 pub use prepared_build::{prepare_build, PreparedBuild};

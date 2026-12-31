@@ -505,13 +505,21 @@ fn non_localized_repeat_does_not_gain_extra_row_projection() -> crate::Result<()
 
 #[test]
 fn rejects_disallowed_attributes_raw_braces_and_style_markers() {
-    assert!(generate_compiled_template("i18n-err", r#"<a href="{{@links.home}}">x</a>"#).is_err());
-    assert!(generate_compiled_template("i18n-err", r#"<div class="{{@cls}}">x</div>"#).is_err());
-    assert!(generate_compiled_template("i18n-err", r#"<p>{{{@raw}}}</p>"#).is_err());
-    assert!(generate_compiled_template("i18n-err", r#"<p title="{{{@raw}}}">x</p>"#).is_err());
-    assert!(generate_compiled_template(
-        "i18n-err",
-        r#"<style>.a { content: "{{@bad}}"; }</style>"#
-    )
-    .is_err());
+    for html in [
+        r#"<a href="{{@links.home}}">x</a>"#,
+        r#"<div class="{{@cls}}">x</div>"#,
+        r#"<p>{{{@raw}}}</p>"#,
+        r#"<p title="{{{@raw}}}">x</p>"#,
+        r#"<style>.a { content: "{{@bad}}"; }</style>"#,
+    ] {
+        let Err(crate::ParserError::Template(diag)) = generate_compiled_template("i18n-err", html)
+        else {
+            panic!("expected a diagnostic for {html}");
+        };
+        assert_eq!(
+            diag.error_code(),
+            Some(crate::codes::UNSUPPORTED_MESSAGE_CONTEXT),
+            "{html}"
+        );
+    }
 }

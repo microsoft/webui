@@ -23,7 +23,7 @@ const entryScopes: readonly string[] = Array.isArray(entryAot.i18nScopes)
 configureI18n({
   locale,
   async load(id: string): Promise<LocalePack> {
-    const response = await fetch(`/i18n/${locale}/${encodeURIComponent(id)}.json`);
+    const response = await fetch(`/i18n/${__I18N_RELEASE__}/${locale}/${encodeURIComponent(id)}.json`);
     if (!response.ok) {
       throw new Error(`CSR failed to fetch locale pack ${id}: HTTP ${response.status}`);
     }

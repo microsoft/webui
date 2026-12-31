@@ -1453,6 +1453,7 @@ DepsHost.define('deps-host');"#,
         </for>
       </ul>
       <if condition="showLazy" lazy><i18n-lazy></i18n-lazy></if>
+      <i18n-gate label="Results: {{@app.files total}}"></i18n-gate>
     </boundary>
     <boundary name="footer"><i18n-footer></i18n-footer></boundary>
   </main>
@@ -1467,6 +1468,15 @@ DepsHost.define('deps-host');"#,
                     "i18n-lazy/i18n-lazy.html",
                     r#"<template><div class="lazy-msg">{{@lazy.body}}</div></template>"#,
                 ),
+                (
+                    "i18n-gate/i18n-gate.html",
+                    r#"<template><if condition="label" lazy><gated-detail></gated-detail></if></template>"#,
+                ),
+                (
+                    "gated-detail/gated-detail.html",
+                    r#"<template shadowrootmode="open"><span>Details</span></template>"#,
+                ),
+                ("gated-detail/gated-detail.link.css", "span { color: navy; }"),
                 (
                     "i18n-footer/i18n-footer.html",
                     r#"<template><footer>{{@stream.footer}}</footer></template>"#,
