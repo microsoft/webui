@@ -304,6 +304,72 @@ when consumed, or when an abandoned handle is garbage-collected.
 `stats.durationMs` counts WebUI preparation and finalization, not time spent
 in your client bundler.
 
+## Localized messages
+
+Use `build()` or `prepareBuild().finish()` to get the optional
+`i18nManifest` for [localized templates](/learn/directives/signals#localized-messages).
+Compile the flat catalogs for a release with `compileLocale()` from the
+build entry or [the CLI](/reference/cli/#webui-i18n). Choose fallback
+translations before this step. For example, for `{{@files count}}`:
+
+```js
+import { build, compileLocale } from '@microsoft/webui/build.js';
+import { Protocol } from '@microsoft/webui';
+
+const built = build({ appDir: './src', plugin: 'webui' });
+const packs = compileLocale(built.i18nManifest, 'en', {
+  files: { '=0': 'No files', one: '{count} file', other: '{count} files' },
+});
+const protocol = new Protocol(built.protocol, { plugin: 'webui' });
+const base = protocol.prepareState({ $webui: { i18n: packs.server } });
+const html = protocol.renderPreparedWithPatch(base, { count: 3 });
+```
+
+Prepare a base per language to avoid serializing and parsing the server
+pack on every request. A patch replaces **whole top-level keys**, so keep
+`$webui` in the base. Alternatively pass `{ count, $webui: { i18n: packs.server } }`
+to `render()` or supply it at streaming `start()`. Never send `packs.server`
+or the full manifest as application state.
+
+Publish `packs.client` by scope ID. The product owns the loader: it can
+return a pack synchronously from boot data, or use its own cache, native
+bridge or endpoint. For an entry that exports `i18nScopes`:
+
+```js
+import { configureI18n, prepareI18n } from '@microsoft/webui-framework/i18n.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { i18nScopes, registerAotClient } from './aot/entry.client.mjs';
+
+const locale = document.documentElement.lang;
+configureI18n({
+  locale,
+  async load(id) {
+    const file = id.slice('sha256:'.length);
+    const response = await fetch(`/release-17/${locale}/client/${file}.json`);
+    if (!response.ok) throw new Error(`Cannot load ${id}: ${response.status}`);
+    return response.json();
+  },
+});
+await prepareI18n(i18nScopes);
+startRuntime({ client: registerAotClient });
+```
+
+Keep the entry's usual styles, static hosts and router options. If only
+deferred modules need translations, configure the loader but omit the
+entry `i18nScopes` import and preparation. Generated route and lazy
+loaders prepare their data before registration. For a standalone
+`componentAssetRoots` module, await `prepareI18n(asset.i18nScopes)` if
+exported before `asset.register()` and mounting the element.
+
+Repeated preparations share work. A failed load or wrong locale or scope
+ID rejects preparation; handle that error before mounting. To release
+unused data, call `collectI18n(liveIds)` with a `Set` containing the union
+needed by the entry, active and retained routes, open lazy regions,
+component assets and pending mounts. It returns the number of released
+packs. Skip collection when you cannot prove that union. Registering code
+does not pin a translation. Keep the release, locale and wording fixed for
+the document; reload to switch languages.
+
 ## Programmatic AOT JS SSR codegen
 
 Custom Node build pipelines can generate the zero-addon ESM SSR module

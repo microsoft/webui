@@ -36,6 +36,7 @@ fn main() {
             commands::sidecar::execute(commands::sidecar::Sidecar::Press, args).map(|()| 0)
         }
         Commands::Inspect(args) => commands::inspect::execute(args).map(|()| 0),
+        Commands::I18n(args) => commands::i18n::execute(args).map(|()| 0),
         Commands::Init(args) => commands::init::execute(args).map(|()| 0),
         Commands::Sdk(args) => commands::sdk::execute(args),
         Commands::Reference(args) => commands::native::reference(args).map(|()| 0),
@@ -147,6 +148,34 @@ mod tests {
         };
         assert_eq!(serve.allowed_hosts, ["dev.example:443", "project.example"]);
         assert!(Cli::try_parse_from(["webui", "build", "--allowed-host", "dev.example"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn i18n_subcommand_parses_required_flags() -> Result<(), clap::Error> {
+        let cli = Cli::try_parse_from([
+            "webui",
+            "i18n",
+            "--manifest",
+            "dist/i18n-manifest.json",
+            "--locale",
+            "en",
+            "--catalog",
+            "locales/en.json",
+            "--out",
+            "dist/i18n/en",
+        ])?;
+        let Some(Commands::I18n(i18n)) = cli.command else {
+            panic!("expected i18n command");
+        };
+        assert_eq!(
+            i18n.manifest,
+            std::path::Path::new("dist/i18n-manifest.json")
+        );
+        assert_eq!(i18n.locale, "en");
+        assert_eq!(i18n.catalog, std::path::Path::new("locales/en.json"));
+        assert_eq!(i18n.out, std::path::Path::new("dist/i18n/en"));
+        assert!(Cli::try_parse_from(["webui", "i18n", "--locale", "en"]).is_err());
         Ok(())
     }
 

@@ -56,6 +56,7 @@ for it to arrive. Repeated startup calls do not repeat installation.
 | --- | --- |
 | Package root | `WebUIElement`, `observable`, `attr`, `flush`, `getSSRState`, `retainSSRState`, `hydrationStart`, `hydrationEnd`, and `ComponentStyles` (side-effect-free) |
 | `runtime.js` | `startRuntime(options?)` starts hydration and client mounting with pure-ESM opt-in `{ client, styles, staticHosts, renderCompletion }` |
+| `i18n.js` | `configureI18n`, `prepareI18n`, and `collectI18n` load and release [localized messages](/build/integrations/node#localized-messages) for one document |
 | `styles/light-link.js` | `lightLinkStyles` - Light DOM `<link>` stylesheet runtime (`--dom light --css link`) |
 | `styles/link.js` | `linkStyles` - Shadow + Light DOM `<link>` stylesheet runtime (`--css link`) |
 | `styles/style.js` | `inlineStyles` - inline `<style>` harvesting and shared-sheet promotion (`--css style`) |
@@ -1141,7 +1142,10 @@ fixed number of watch rebuilds is not a safe cleanup boundary. Unchanged inputs
 keep their modification times. A successful watch build atomically replaces `--metafile`; a
 failed build preserves the previous valid graph and generated files.
 
-Load the component module before creating or revealing the component:
+Load the component module before creating or revealing the component. If the
+generated module exports `i18nScopes`, await `prepareI18n(client.i18nScopes)`
+before `client.register()`. Repeat preparation after releasing the component's
+translations, even if the module is still cached.
 
 ```typescript
 import { WebUIElement, observable } from '@microsoft/webui-framework';

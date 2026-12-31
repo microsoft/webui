@@ -161,6 +161,11 @@ while leaving semantic tags intact for CSS `@scope`. Pass
 SSR-only tags via `document.createElement()`; `webui app build` enables this
 automatically when source scripts reference `createElement`.
 
+Static [localized messages](/learn/directives/signals#localized-messages) in
+SSR-only markup require no client translation data. A view the browser can
+create needs its own translations, but only state arguments participate in
+updates. Keep the server pack out of application state sent to the browser.
+
 ### Automatic inlining of pure Light-DOM scriptless leaves
 
 With zero configuration, `--plugin webui` builds (`webui build`, `webui serve`,
@@ -173,6 +178,8 @@ no `w-render`/`w-hydrate` policy) into their enclosing templates at build time:
   parent, and paired `.css` cascade stay identical.
 - Inlined leaves skip `customElements.define()`, eliminating per-instance
   browser upgrades and SSR scope switches.
+- A localized leaf or a call site passing localized attributes stays a
+  separate component. Use `w-inline` for explicit compile-time expansion.
 - In split `prepareBuild()` workflows, a bounded local `.define('tag')` scan
   preserves non-sibling registered classes up front, and `finish()` dematerializes
   any leaf claimed by a late projection manifest. Pass `--keep-client-templates`

@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build } from '../dist/build.js';
+import { build, compileLocale } from '../dist/build.js';
 import { Protocol } from '../dist/index.js';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
@@ -64,6 +64,34 @@ try {
   }
 
   const combined = await loadWasm('all');
+  const localized = {
+    'index.html': '<html><body><h1>{{@title}}</h1><for each="item in items"><p title="{{@caption item.text}}">{{@files item.n}}</p></for></body></html>',
+  };
+  const translated = combined.buildApp(localized, 'index.html');
+  assert.throws(() => combined.build_protocol(localized, 'index.html'), /buildApp/);
+  assert.deepEqual(translated.i18nManifest.client, {});
+  const selected = compileLocale(translated.i18nManifest, 'ar', {
+    title: 'Files',
+    caption: 'Open {name}',
+    files: { '=0': 'Empty', two: 'Pair', few: '{count} few', other: '{count} other' },
+  });
+  const items = [0, 2, 3, 100].map(n => ({ n, text: '<A&B>' }));
+  items.push({ n: 1, text: 1e-6 }, { n: 2, text: -1.23456789e20 });
+  const state = { $webui: { i18n: selected.server }, items };
+  const wasm = new handler.Protocol(translated.protocol, 'webui');
+  try {
+    const html = wasm.render(JSON.stringify(state));
+    const native = new Protocol(Buffer.from(translated.protocol), { plugin: 'webui' });
+    assert.equal(html, native.render(state).toString());
+    assert.match(html, /<h1>Files<\/h1>/);
+    assert.match(html, /title="Open &lt;A&amp;B&gt;">Empty<\/p>/);
+    assert.match(html, />Pair<\/p>.*>3 few<\/p>.*>100 other<\/p>/);
+    assert.ok(html.includes('title="Open 0.000001"'));
+    assert.ok(html.includes('title="Open -123456789000000000000"'));
+    assert.ok(!html.includes('$webui'));
+  } finally {
+    wasm.free();
+  }
   assert.throws(
     () => combined.build_protocol(files, 'index.html'),
     error => String(error).includes('buildApp'),

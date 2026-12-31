@@ -757,6 +757,16 @@ router.start({
 
 ## Per-Route Client Modules
 
+For [localized pages](/build/integrations/node#localized-messages), configure
+the document loader before starting the router. The generated loader starts
+the route's translations alongside its module import. Reentering a route
+whose code is registered but whose data was released prepares the data again.
+Do not put a translation dictionary in the route's partial state.
+When route or pending/error scopes exist, `aot/routes.client.mjs` also
+exports `getRouteI18nScopes(path)`. Use it to retain the current and
+keep-alive routes during `collectI18n()`. Include the entry, active lazy
+regions, mounted assets and in-flight consumers separately.
+
 For routed `--plugin webui` builds, WebUI emits a generated route loader
 (`loadRouteAotClient` in `aot/routes.client.mjs`). Pass it to
 `startRuntime({ aotRoutes })` and `router.start({ aotRoutes })` so each route's

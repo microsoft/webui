@@ -412,6 +412,8 @@ mod tests {
             state_inject: crate::StateInject::resolve(webui_state::StateSource::as_state_ref(
                 &state,
             ))?,
+            locale_pack: None,
+            i18n_pack_source: None,
             head_end_emitted: false,
             body_start_emitted: false,
             component_asset_styles_emitted: false,

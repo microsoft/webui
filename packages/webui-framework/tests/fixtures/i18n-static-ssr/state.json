@@ -1,0 +1,8 @@
+{
+  "total": 1,
+  "searchTerm": "rust & wasm",
+  "untrusted": "<img src=x onerror=alert(1)> & <script>bad()</script>",
+  "item": {
+    "name": "report.pdf"
+  }
+}

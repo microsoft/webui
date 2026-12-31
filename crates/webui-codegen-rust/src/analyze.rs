@@ -59,6 +59,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) has_hydration_reads: bool,
     pub(crate) hydration_reads_bytes: Option<Vec<u8>>,
     pub(crate) has_authored_raw_signals: bool,
+    pub(crate) has_messages: bool,
     pub(crate) has_style_closures: bool,
     pub(crate) has_style_chunks: bool,
     pub(crate) has_style_only_inlined: bool,
@@ -389,6 +390,7 @@ pub(crate) fn analyze_protocol(
         has_hydration_reads,
         hydration_reads_bytes,
         has_authored_raw_signals: graph.has_authored_raw_signals,
+        has_messages: graph.has_messages,
         has_style_closures: !protocol.style_closures.is_empty(),
         has_style_chunks: !protocol.style_chunks.is_empty(),
         has_style_only_inlined,
@@ -751,6 +753,7 @@ struct FragmentGraph {
     has_lazy: bool,
     has_boundaries: bool,
     has_authored_raw_signals: bool,
+    has_messages: bool,
 }
 
 fn encode_hydration_reads_subset(protocol: &WebUIProtocol) -> Result<Vec<u8>> {
@@ -796,6 +799,7 @@ fn analyze_fragment_graph(
     let mut has_lazy = false;
     let mut has_boundaries = false;
     let mut has_authored_raw_signals = false;
+    let mut has_messages = false;
 
     for id in fragment_ids {
         let Some(list) = protocol.fragments.get(id) else {
@@ -864,6 +868,9 @@ fn analyze_fragment_graph(
                 {
                     has_authored_raw_signals = true;
                 }
+                Some(Fragment::Message(_)) => {
+                    has_messages = true;
+                }
                 _ => {}
             }
         }
@@ -929,6 +936,7 @@ fn analyze_fragment_graph(
         has_lazy,
         has_boundaries,
         has_authored_raw_signals,
+        has_messages,
     })
 }
 
@@ -1320,6 +1328,11 @@ fn collect_component_root_refs(
                 Some(Fragment::Signal(sig)) => {
                     if !(sig.raw && sig.value.starts_with("}}}webui:")) {
                         record_path_root(&sig.value, &mut roots, &mut dotted);
+                    }
+                }
+                Some(Fragment::Message(msg)) => {
+                    for path in msg.paths() {
+                        record_path_root(path, &mut roots, &mut dotted);
                     }
                 }
                 Some(Fragment::Attribute(attr)) => {
@@ -2028,6 +2041,9 @@ fn estimate_entry_capacity(
                 Some(Fragment::Attribute(attr)) => {
                     estimate = estimate.saturating_add(attr.name.len() + 20);
                 }
+                Some(Fragment::Message(_)) => {
+                    estimate = estimate.saturating_add(24);
+                }
                 Some(Fragment::Component(comp)) => {
                     stack.push(comp.fragment_id.as_str());
                 }
@@ -2075,6 +2091,9 @@ pub(crate) fn estimate_loop_iter_capacity(
                 }
                 Some(Fragment::Attribute(attr)) if !attr.complex => {
                     estimate = estimate.saturating_add((attr.name.len() + 24).saturating_mul(mult));
+                }
+                Some(Fragment::Message(_)) => {
+                    estimate = estimate.saturating_add(28usize.saturating_mul(mult));
                 }
                 Some(Fragment::Component(comp)) => {
                     stack.push((comp.fragment_id.as_str(), mult));

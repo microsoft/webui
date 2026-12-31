@@ -198,6 +198,12 @@ fn validate_output_file_names(
             + usize::from(layout.metafile.is_some()),
     );
     paths.insert(&out_dir.join(layout.protocol_name))?;
+    if result.i18n_manifest.is_some() && !paths.insert(&out_dir.join(webui::I18N_MANIFEST_FILE))? {
+        anyhow::bail!(
+            "generated i18n manifest '{}' collides with another build output.",
+            webui::I18N_MANIFEST_FILE
+        );
+    }
     if let Some((module_name, decl_name)) = layout.js_ssr_names {
         for name in [module_name, decl_name] {
             if !paths.insert(&out_dir.join(name))? {
@@ -413,6 +419,15 @@ fn run(args: &BuildArgs) -> Result<()> {
         .with_context(|| format!("Failed to create {}", out_dir.display()))?;
     fs::write(&protocol_path, &result.protocol_bytes)
         .with_context(|| format!("Failed to write {}", protocol_path.display()))?;
+    if let Some(manifest) = result.i18n_manifest.as_ref() {
+        manifest.write_to(&out_dir).with_context(|| {
+            format!(
+                "Failed to write {} to {}",
+                webui::I18N_MANIFEST_FILE,
+                out_dir.display()
+            )
+        })?;
+    }
     if let (Some((module_name, decl_name)), Some(source)) = (&js_ssr_names, &js_ssr_source) {
         fs::write(out_dir.join(module_name), source).with_context(|| {
             format!(
@@ -548,12 +563,19 @@ fn run(args: &BuildArgs) -> Result<()> {
             .map(|module| module.files().count())
             .sum::<usize>()
         + usize::from(metafile_written)
+        + usize::from(result.i18n_manifest.is_some())
         + if js_ssr_names.is_some() { 2 } else { 0 }
         + js_client_output.map_or(0, |c| c.files.len());
     output::success(&format!(
         "Wrote {}",
         console::style(Path::new(&protocol_name).display()).bold()
     ));
+    if result.i18n_manifest.is_some() {
+        output::success(&format!(
+            "Wrote {}",
+            console::style(webui::I18N_MANIFEST_FILE).bold()
+        ));
+    }
     if let Some((module_name, decl_name)) = &js_ssr_names {
         output::success(&format!(
             "Wrote {} and {}",

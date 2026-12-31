@@ -1,0 +1,12 @@
+<template>
+  <section class="settings-page">
+    <h2 title="{{@settings.headingTitle}}">{{@settings.heading}}</h2>
+    <p class="workspace">{{@settings.workspace name=workspaceName}}</p>
+    <button class="toggle-details" type="button" @click="{onToggleDetails()}">{{@settings.detailsButton}}</button>
+    <if condition="showDetails" lazy>
+      <div class="lazy-details">
+        <p class="lazy-copy">{{@settings.lazyNotice plan=planName}}</p>
+      </div>
+    </if>
+  </section>
+</template>

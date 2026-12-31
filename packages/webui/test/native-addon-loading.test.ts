@@ -161,6 +161,7 @@ test("runtime and compiler imports load only their own native binaries", t => {
     );
     assert.deepEqual(loaded, []);
     assert.equal('build' in runtime, false);
+    assert.equal('compileLocale' in runtime, false);
     assert.equal('compileProjection' in runtime, false);
     assert.equal('Protocol' in compiler, false);
     assert.deepEqual(Object.keys(compiler).sort(), [
@@ -176,6 +177,7 @@ test("runtime and compiler imports load only their own native binaries", t => {
       'RUNTIME_FEATURE_WORK_POLICY',
       'assertClientCapabilities',
       'build',
+      'compileLocale',
       'compileProjection',
       'createAdvancedChunks',
       'createEsbuildOptions',

@@ -28,6 +28,7 @@ use crate::expr::{
     emit_condition_expr, emit_resolve_expr, is_object_prototype_key, ConditionDirective,
     ConditionSite, KeyPool, LexicalScope,
 };
+use crate::i18n::emit_message_expr;
 use crate::js_str::{html_escape, is_js_ident, push_js_string, push_prop_access};
 use crate::CodegenError;
 
@@ -895,14 +896,27 @@ fn collect_hoisted_local_roots<'a>(
                 Some(Fragment::Signal(sig)) if structural_signal_value(sig).is_none() => {
                     record_path(&sig.value, &mut counts);
                 }
+                Some(Fragment::Message(msg)) => {
+                    for path in msg.paths() {
+                        record_path(path, &mut counts);
+                    }
+                }
                 Some(Fragment::Attribute(attr)) => {
                     if let Some(cond) = attr.condition_tree.as_ref() {
                         record_cond(cond, &mut counts);
                     } else if !attr.template.is_empty() {
                         if let Some(tlist) = analyzed.protocol.fragments.get(&attr.template) {
                             for tf in &tlist.fragments {
-                                if let Some(Fragment::Signal(sig)) = tf.fragment.as_ref() {
-                                    record_path(&sig.value, &mut counts);
+                                match tf.fragment.as_ref() {
+                                    Some(Fragment::Signal(sig)) => {
+                                        record_path(&sig.value, &mut counts);
+                                    }
+                                    Some(Fragment::Message(msg)) => {
+                                        for path in msg.paths() {
+                                            record_path(path, &mut counts);
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -1097,6 +1111,11 @@ fn emit_fragment_function<'a>(
                                 }
                             }
                             em.emit_signal(sig, &scope);
+                            i += 1;
+                        }
+                        Some(Fragment::Message(msg)) => {
+                            em.chunks
+                                .push_expr(em.out, emit_message_expr(msg, &scope, em.keys, true));
                             i += 1;
                         }
                         Some(Fragment::Attribute(attr)) => {
@@ -2052,6 +2071,9 @@ fn emit_template_attr_expr(
                 let resolved = emit_resolve_expr(&s.value, scope, keys);
                 parts.push(format!("_rt({resolved})"));
             }
+            Some(Fragment::Message(msg)) => {
+                parts.push(emit_message_expr(msg, scope, keys, false));
+            }
             _ => {}
         }
     }
@@ -2193,9 +2215,14 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str("  const meta = _ENTRY_META[entryId];\n");
     out.push_str("  const useBw = toBytes && !(meta && !meta.head && _HAS_CLOSURES && meta.dp !== undefined);\n");
     out.push_str("  const bw = useBw ? _bwNew(_bwHint) : null;\n");
+    let i18n_ctx = if analyzed.flags.has_messages {
+        ", i18n: null"
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
-        "  const ctx = {{ out: \"\", bw, entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
+        "  const ctx = {{ out: \"\", bw, entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false{i18n_ctx} }};"
     );
     out.push_str(
         r#"  let html;

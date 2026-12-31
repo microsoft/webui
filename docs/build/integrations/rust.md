@@ -534,6 +534,14 @@ so it never reaches the client state. `headEnd` is emitted after
 `with_head_inject`, and `bodyEnd` is emitted after `with_body_inject`.
 `bodyStart` has no corresponding `RenderOptions` injection.
 
+For [localized templates](/learn/directives/signals#localized-messages),
+`BuildResult::i18n_manifest` contains the `I18nManifest`. Call
+`webui::compile_locale(&manifest, "en", &catalog)` at release time with a
+`serde_json::Value` catalog, or use [`webui i18n`](/reference/cli/#webui-i18n).
+Pass the selected `server` object as `$webui.i18n` in state. One protocol
+serves all languages. The server pack must match the protocol build ID.
+Supply it at stream start, not on each resume. Its text is escaped on output.
+
 `assetBase` overrides the build's `BuildOptions::asset_base` for this response:
 stylesheet links are prefixed with it, the document head carries it as
 `<meta name="webui-asset-base">`, and the browser receives it to resolve

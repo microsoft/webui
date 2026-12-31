@@ -149,6 +149,111 @@ process.stdout.write(JSON.stringify(results));
 }
 
 #[test]
+fn localized_value_tape_and_js_agree_on_plural_branch_order_and_escaping() {
+    let dir = TempDir::new().expect("tempdir");
+    fs::write(
+        dir.path().join("index.html"),
+        r#"<!doctype html><html><head><title>{{@label}}</title></head><body>
+<for each="row in rows"><p title="{{@format user=row.name tag='a }} b'}}">{{@counts query=row.name count=row.n}}</p></for>
+<span>{{@counts count=21 query="literal"}}</span></body></html>"#,
+    )
+    .expect("entry");
+    let built = build(BuildOptions {
+        app_dir: dir.path().to_owned(),
+        entry: "index.html".to_owned(),
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("localized build");
+    let contract = built.i18n_manifest.as_ref().expect("manifest");
+    assert!(contract.client.is_empty());
+    let protocol = Protocol::from_bytes(&built.protocol_bytes).expect("decode");
+    let js = emit_js_ssr_from_bytes(&built.protocol_bytes, &JsSsrOptions::default()).expect("JS");
+    let js_path = dir.path().join("localized.ssr.mjs");
+    fs::write(&js_path, js).expect("write renderer");
+    let counts = [
+        0_u64,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        10,
+        11,
+        12,
+        14,
+        19,
+        20,
+        21,
+        22,
+        23,
+        71,
+        91,
+        101,
+        102,
+        103,
+        111,
+        1000,
+        1_000_000,
+        9_007_199_254_740_991,
+    ];
+    let mut rows: Vec<_> = counts
+        .iter()
+        .map(|n| json!({"n":n, "name":"ת & <$1>{count}\"'😀"}))
+        .collect();
+    for value in [1e-7, -1.23e-6, 1e-6, 1e16, -1.23456789e20, 1e21] {
+        rows.push(json!({"n": 3, "name": value}));
+    }
+    let mut catalog = json!({
+        "label": "A & B",
+        "format": "{user} {tag} {user}",
+        "counts": { "=0": "None", "=11": "exact <11>" },
+    });
+    for category in ["zero", "one", "two", "few", "many", "other"] {
+        catalog["counts"][category] = json!(format!("{{query}}: {category} {{count}}"));
+    }
+    let languages = [
+        "en", "fr-CA", "ar", "ja", "zh-Hant", "pt-BR", "pt-PT", "es", "ca", "ru", "uk", "sr-Latn",
+        "cs", "sk", "pl", "sl", "dsb", "is", "mk", "ro", "lt", "lv", "he", "cy", "mt", "br", "fil",
+        "ga", "gd", "gv", "hi", "ksh", "shi", "tzm",
+    ];
+    let states: Vec<String> = languages
+        .iter()
+        .map(|locale| {
+            let packs =
+                webui::compile_locale(contract, locale, &catalog).expect("compile translation");
+            json!({"rows":rows, "$webui":{"i18n":packs["server"]}}).to_string()
+        })
+        .collect();
+    let nonce = test_nonce();
+    let outputs = run_node_batch(&js_path, &states, &nonce);
+    let opts = RenderOptions::new("index.html", "/").with_nonce(&nonce);
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let mut tape = JsonTapeBuf::new();
+    for (i, raw) in states.iter().enumerate() {
+        let value: Value = serde_json::from_str(raw).expect("parse");
+        let mut expected = StringWriter::default();
+        handler
+            .render(&protocol, &value, &opts, &mut expected)
+            .expect("value");
+        let mut actual = StringWriter::default();
+        handler
+            .render(
+                &protocol,
+                &tape.parse(raw).expect("parse tape"),
+                &opts,
+                &mut actual,
+            )
+            .expect("tape");
+        assert_eq!(actual.0, expected.0, "tape vs value: {}", languages[i]);
+        assert_eq!(outputs[i], expected.0, "JS vs native: {}", languages[i]);
+        assert!(actual.0.contains("exact &lt;11&gt;"));
+        assert!(!actual.0.contains("$webui"));
+    }
+}
+
+#[test]
 fn differential_oracle_rust_value_tape_and_aot_js_byte_parity() {
     let dir = TempDir::new().expect("tempdir");
     let app_dir = dir.path().join("app");
@@ -476,19 +581,18 @@ fn rust_ssr_and_ts_framework_condition_plans_agree_across_edge_cases() {
     fs::create_dir_all(aot_dir.join("components")).expect("mkdir aot");
     fs::write(aot_dir.join("_shared.client.mjs"), shared_src).expect("write _shared");
     // Redirect `@microsoft/webui-framework/aot-runtime.js` to a tiny shim that re-exports
-    // the real built `aot-runtime.js` while intercepting `_cond` to record each boolean result.
+    // the real built `aot-runtime.js` while recording both single and paired conditions.
     let shim_file = aot_dir.join("_oracle_runtime.mjs");
     fs::write(
         &shim_file,
         format!(
-            "export * from {aot_runtime_url:?};\nexport function _cond(_h, v, i, val) {{ v.out[i] = Boolean(val); }}\n"
+            "export * from {aot_runtime_url:?};\n\
+             export function _cond(_h, v, i, val) {{ v.out[i] = Boolean(val); }}\n\
+             export function _ce(h, v, i, val) {{ _cond(h, v, i, val); _cond(h, v, i + 1, !val); }}\n"
         ),
     )
     .expect("write _oracle_runtime.mjs");
-    let shim_url = format!(
-        "file:///{}",
-        shim_file.to_string_lossy().replace('\\', "/")
-    );
+    let shim_url = format!("file:///{}", shim_file.to_string_lossy().replace('\\', "/"));
     let rewritten_probe = probe_src.replace(
         "\"@microsoft/webui-framework/aot-runtime.js\"",
         &serde_json::to_string(&shim_url).expect("shim url json"),

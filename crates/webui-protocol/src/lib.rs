@@ -15,6 +15,9 @@ use std::io;
 /// Compact `WUP2` section-tagged binary codec and flat runtime arena.
 pub mod compact;
 
+/// Immutable message operands and the compiler's locale scope contract.
+pub mod i18n;
+
 /// Shared protocol enum definitions.
 pub mod enums;
 

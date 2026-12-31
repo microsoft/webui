@@ -323,4 +323,19 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
       `virtualized leaf <for> inside <if> pinned ${leafGc.alive}/${leafGc.total} detached SSR rows`,
     ).toBe(0);
   });
+
+  test('11. collectI18n(liveIds) releases evicted locale packs, parsed template fragments, and _il leaf prototypes', async ({ page }) => {
+    const res = await page.evaluate(() =>
+      window.__leakHarness.runI18nCollectScenario(40),
+    );
+    expect(res.evicted).toBe(40);
+    expect(res.keepOk).toBe(true);
+    expect(res.tracked).toBe(160);
+
+    const gc = await waitForCollection(page, cdp, 'i18n-collect');
+    expect(
+      gc.alive,
+      `collectI18n() retained ${gc.alive}/${gc.total} WeakRefs (admitted packs / template fragments / _il prototypes)`,
+    ).toBe(0);
+  });
 });

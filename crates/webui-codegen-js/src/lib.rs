@@ -17,6 +17,7 @@ mod emit_metadata;
 mod emit_render;
 mod emit_streaming;
 mod expr;
+mod i18n;
 mod js_str;
 mod runtime;
 

@@ -78,6 +78,32 @@ fn compiled_json(
 
 proptest! {
     #[test]
+    fn localized_literal_delimiters_survive_both_scanners(
+        pieces in prop::collection::vec(prop::sample::select(
+            vec!["abc", " ", "=", "}}", "{", "\\", "\"", "\n", "é", "漢"]
+        ), 0..20),
+        path in "[a-z]{1,8}",
+    ) {
+        let literal = pieces.concat();
+        let quoted = serde_json::to_string(&literal).expect("quote operand");
+        let html = format!("<p>{{{{@result text={quoted} count={path}}}}}</p>");
+        let (records, meta) = compiled_json(&html);
+        let mut messages = records["prop-ws"].fragments.iter().filter_map(|f| {
+            if let Some(Fragment::Message(message)) = &f.fragment {
+                Some(message)
+            } else {
+                None
+            }
+        });
+        let message = messages.next().expect("one SSR message");
+        prop_assert!(messages.next().is_none());
+        prop_assert_eq!(message.paths().collect::<Vec<_>>(), [path.as_str()]);
+        prop_assert_eq!(&message.args[1].value, &webui_protocol::i18n::MessageValue::Text(literal));
+        prop_assert_eq!(&meta["tx"][0][1][0]["m"], &serde_json::to_value(message).expect("message"));
+        prop_assert_eq!(&meta["p"], &serde_json::json!([path]));
+    }
+
+    #[test]
     fn ssr_and_client_agree_on_preserving_vs_ordinary_elements(
         pres in arb_preserving_tag(),
         ord in arb_ordinary_tag(),

@@ -337,6 +337,39 @@ fn op_to_ir(proto: &CompactProtocol, op: CompactOp, slot_names: &[String]) -> We
             }))
         }
         CompactOp::BoundaryEnd(decl_id) => Fragment::BoundaryEnd(decl_id),
+        CompactOp::Message(idx) => {
+            let Some(&msg) = proto.body.messages.get(idx as usize) else {
+                return WebUiFragment { fragment: None };
+            };
+            let args = proto
+                .body
+                .message_args(&msg)
+                .iter()
+                .map(|arg| {
+                    let raw_val = proto.str(arg.value).to_owned();
+                    let value = match arg.kind {
+                        crate::i18n::MessageArgKind::Path => {
+                            crate::i18n::MessageValue::Path(raw_val)
+                        }
+                        crate::i18n::MessageArgKind::Text => {
+                            crate::i18n::MessageValue::Text(raw_val)
+                        }
+                        crate::i18n::MessageArgKind::Number => {
+                            crate::i18n::MessageValue::Number(raw_val)
+                        }
+                    };
+                    crate::i18n::MessageArg {
+                        name: proto.str(arg.name).to_owned(),
+                        value,
+                    }
+                })
+                .collect();
+            Fragment::Message(Box::new(crate::i18n::MessageUse {
+                key: proto.str(msg.key).to_owned(),
+                args,
+                slot: msg.slot,
+            }))
+        }
     };
     WebUiFragment {
         fragment: Some(frag),

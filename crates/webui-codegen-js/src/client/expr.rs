@@ -7,8 +7,13 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use crate::client::parse_meta::{AttrPart, EventArg, PathSpec, PlanAtom, PlannedCond};
-use crate::js_str::{push_js_string, push_opt_prop_access, push_prop_access};
+use webui_protocol::i18n::MessageValue;
+
+use crate::client::parse_meta::{
+    AttrPart, EventArg, MessagePart, PathSpec, PlanAtom, PlannedCond, StaticI18nInit,
+    StaticI18nTarget,
+};
+use crate::js_str::{push_js_html_string, push_js_string, push_opt_prop_access, push_prop_access};
 use crate::CodegenError;
 
 /// Mutable codegen flags tracking hoisted locals (`_a`, `_sv`, `_o`, `_o1`, `_v`) inside one emitted function.
@@ -29,6 +34,7 @@ pub(crate) struct ExprFlags {
 pub(crate) struct ExprCtx<'a> {
     pub(crate) paths: &'a [PathSpec],
     pub(crate) scope: &'a ScopeCtx,
+    pub(crate) i18n_scope: Option<&'a str>,
     pub(crate) imports: &'a mut RuntimeImports,
     pub(crate) flags: &'a mut ExprFlags,
 }
@@ -315,6 +321,90 @@ fn emit_path_segs(
     emit_ob_chain(out, &ob_expr, rest, imports, flags);
 }
 
+/// Emit one static `AotHtmlBox` literal: `{h:"..."}` or, when localized static
+/// pre-clone inits are present, `{h:"...",i:_f=>_ii(_f,[[parent,target,expr],...])}`.
+pub(crate) fn emit_html_box(
+    out: &mut String,
+    html: &str,
+    inits: &[StaticI18nInit],
+    i18n_scope: Option<&str>,
+    imports: &mut RuntimeImports,
+) -> Result<(), CodegenError> {
+    out.push_str("{h:");
+    push_js_html_string(out, html);
+    if !inits.is_empty() {
+        imports.need("_ii");
+        out.push_str(",i:_f=>_ii(_f,[");
+        let mut flags = ExprFlags::default();
+        let mut ec = ExprCtx {
+            paths: &[],
+            scope: &ScopeCtx::Root,
+            i18n_scope,
+            imports,
+            flags: &mut flags,
+        };
+        for (idx, init) in inits.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "[{},", init.parent);
+            match &init.target {
+                StaticI18nTarget::ChildNode(child_idx) => {
+                    let _ = write!(out, "{child_idx},");
+                }
+                StaticI18nTarget::Attr(name) => {
+                    push_js_string(out, name);
+                    out.push(',');
+                }
+            }
+            emit_parts_expr(out, &init.parts, &mut ec)?;
+            out.push(']');
+        }
+        out.push_str("])");
+    }
+    out.push('}');
+    Ok(())
+}
+
+fn emit_message_expr(
+    out: &mut String,
+    mp: &MessagePart,
+    ec: &mut ExprCtx<'_>,
+) -> Result<(), CodegenError> {
+    let scope_var = ec.i18n_scope.ok_or_else(|| {
+        CodegenError::InvalidProtocol(
+            "localized message emitted without assigned MessageScope".to_owned(),
+        )
+    })?;
+    if mp.message.is_static() {
+        ec.imports.need("_ix");
+        let _ = write!(out, "_ix({scope_var},{})", mp.message.slot);
+        return Ok(());
+    }
+    ec.imports.need("_im");
+    let _ = write!(out, "_im({scope_var},{}", mp.message.slot);
+    let mut path_iter = mp.path_refs.iter();
+    for arg in &mp.message.args {
+        out.push(',');
+        match &arg.value {
+            MessageValue::Path(_) => {
+                let path_idx = *path_iter.next().ok_or_else(|| {
+                    CodegenError::InvalidProtocol(
+                        "missing resolved path index for message argument".to_owned(),
+                    )
+                })?;
+                let path = resolve_path(ec.paths, path_idx)?;
+                emit_path_expr(out, path, ec.scope, ec.imports, ec.flags);
+            }
+            MessageValue::Text(_) | MessageValue::Number(_) => {
+                out.push_str("void 0");
+            }
+        }
+    }
+    out.push(')');
+    Ok(())
+}
+
 /// Emit a monomorphic JS expression evaluating `parts` as a concatenated string.
 pub(crate) fn emit_parts_expr(
     out: &mut String,
@@ -329,14 +419,13 @@ pub(crate) fn emit_parts_expr(
         match &parts[0] {
             AttrPart::Static(s) => push_js_string(out, s),
             AttrPart::Path(idx) => {
-                let path = ec.paths.get(*idx).ok_or_else(|| {
-                    CodegenError::InvalidProtocol(format!("path index {idx} out of bounds"))
-                })?;
+                let path = resolve_path(ec.paths, *idx)?;
                 ec.imports.need("_s");
                 out.push_str("_s(");
                 emit_path_expr(out, path, ec.scope, ec.imports, ec.flags);
                 out.push(')');
             }
+            AttrPart::Message(mp) => emit_message_expr(out, mp, ec)?,
         }
         return Ok(());
     }
@@ -348,14 +437,13 @@ pub(crate) fn emit_parts_expr(
         match part {
             AttrPart::Static(s) => push_js_string(out, s),
             AttrPart::Path(idx) => {
-                let path = ec.paths.get(*idx).ok_or_else(|| {
-                    CodegenError::InvalidProtocol(format!("path index {idx} out of bounds"))
-                })?;
+                let path = resolve_path(ec.paths, *idx)?;
                 ec.imports.need("_s");
                 out.push_str("_s(");
                 emit_path_expr(out, path, ec.scope, ec.imports, ec.flags);
                 out.push(')');
             }
+            AttrPart::Message(mp) => emit_message_expr(out, mp, ec)?,
         }
     }
     Ok(())

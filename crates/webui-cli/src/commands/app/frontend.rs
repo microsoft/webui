@@ -168,6 +168,13 @@ pub(super) async fn build_frontend(
         Path::new(STAGE).join("protocol.bin"),
         result.protocol_bytes,
     )?;
+    if let Some(manifest) = result.i18n_manifest.as_ref() {
+        insert(
+            &mut outputs,
+            Path::new(STAGE).join(webui::I18N_MANIFEST_FILE),
+            serde_json::to_vec_pretty(manifest)?,
+        )?;
+    }
     outputs.retain(|path, _| !written.contains(path));
     write_outputs(project, &outputs)?;
     for warning in &result.warnings {

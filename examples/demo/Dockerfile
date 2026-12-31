@@ -61,6 +61,7 @@ RUN cd examples/app/todo-webui && pnpm build
 RUN cd examples/app/contact-book-manager && pnpm build
 RUN cd examples/app/component-assets && pnpm build
 RUN cd examples/app/lazy-ui && pnpm build
+RUN cd examples/app/i18n && pnpm build
 RUN cd examples/app/routes && pnpm build
 RUN cd examples/app/commerce && pnpm build
 RUN cd examples/app/streaming && pnpm build
@@ -160,6 +161,14 @@ COPY --from=builder --chown=app:app /build/examples/app/lazy-ui/dist/ ./apps/laz
 COPY --from=builder --chown=app:app /build/examples/app/lazy-ui/data/ ./apps/lazy-ui/data/
 COPY --from=builder --chown=app:app /build/examples/app/lazy-ui/server/api.mjs /build/examples/app/lazy-ui/server/index.mjs ./apps/lazy-ui/server/
 COPY --from=builder --chown=app:app /build/examples/app/lazy-ui/demo.toml ./apps/lazy-ui/demo.toml
+
+# i18n (Node state API serves reserved $webui.i18n server packs; per-scope client packs live in dist/i18n/)
+COPY --from=builder --chown=app:app /build/examples/app/i18n/src/ ./apps/i18n/src/
+COPY --from=builder --chown=app:app /build/examples/app/i18n/dist/ ./apps/i18n/dist/
+COPY --from=builder --chown=app:app /build/examples/app/i18n/data/ ./apps/i18n/data/
+COPY --from=builder --chown=app:app /build/examples/app/i18n/.i18n-server/ ./apps/i18n/.i18n-server/
+COPY --from=builder --chown=app:app /build/examples/app/i18n/server/api.mjs /build/examples/app/i18n/server/index.mjs ./apps/i18n/server/
+COPY --from=builder --chown=app:app /build/examples/app/i18n/demo.toml ./apps/i18n/demo.toml
 
 # routes (has Node API)
 COPY --from=builder --chown=app:app /build/examples/app/routes/src/ ./apps/routes/src/

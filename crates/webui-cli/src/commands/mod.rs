@@ -5,6 +5,7 @@ pub(crate) mod app;
 pub mod build;
 pub mod common;
 mod component_asset_output;
+pub mod i18n;
 pub(crate) mod init;
 pub mod inspect;
 mod metafile;
@@ -26,6 +27,8 @@ pub enum Commands {
     Press(sidecar::SidecarArgs),
     /// Inspect a protocol.bin file and output JSON to stdout
     Inspect(inspect::InspectArgs),
+    /// Compile a locale catalog against an i18n-manifest.json contract
+    I18n(i18n::I18nArgs),
     /// Create an HTML-first WebUI application
     Init(init::InitArgs),
     /// Validate a standalone native SDK or run a command with its environment

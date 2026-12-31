@@ -1,0 +1,295 @@
+:host {
+  display: block;
+  max-width: 920px;
+  margin: 0 auto;
+  padding: var(--spacing-4xl) var(--spacing-xxl);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+h1, h2, h3, p {
+  margin: 0;
+}
+
+button, input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:focus-visible, a:focus-visible, input:focus-visible {
+  outline: 2px solid var(--color-brand-primary);
+  outline-offset: 2px;
+}
+
+.workspace-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--spacing-xl);
+  margin-bottom: var(--spacing-xxl);
+}
+
+.heading h1 {
+  font-size: var(--font-size-3xl);
+  line-height: 1.2;
+  font-weight: 650;
+}
+
+.heading p {
+  margin-top: var(--spacing-xs);
+  color: var(--color-neutral-500);
+  font-size: var(--font-size-m);
+}
+
+.locale-nav {
+  display: inline-flex;
+  gap: var(--spacing-xs);
+  padding: var(--spacing-xs);
+  border: 1px solid var(--color-neutral-200);
+  border-radius: var(--border-radius-l);
+  background: var(--color-white);
+}
+
+.locale-nav a {
+  padding: var(--spacing-xs) var(--spacing-m);
+  border-radius: var(--border-radius-m);
+  color: var(--color-neutral-700);
+  font-size: var(--font-size-s);
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.locale-nav a[data-active] {
+  background: var(--color-brand-primary);
+  color: var(--color-white);
+}
+
+.channel-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-m);
+  margin-bottom: var(--spacing-xl);
+}
+
+.badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-s);
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--spacing-xs) var(--spacing-m);
+  border-radius: var(--border-radius-pill);
+  font-size: var(--font-size-s);
+  font-weight: 600;
+}
+
+.badge-static {
+  background: var(--color-neutral-150);
+  color: var(--color-neutral-700);
+  border: 1px solid var(--color-neutral-200);
+}
+
+.badge-dynamic {
+  background: var(--color-brand-light);
+  color: var(--color-blue-text);
+  border: 1px solid var(--color-brand-accent);
+}
+
+.queue-card {
+  border: 1px solid var(--color-neutral-200);
+  border-radius: var(--border-radius-xl);
+  background: var(--color-white);
+  box-shadow: var(--shadow-s);
+  overflow: hidden;
+}
+
+.queue-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-m);
+  padding: var(--spacing-xl) var(--spacing-xxl);
+  border-bottom: 1px solid var(--color-neutral-200);
+}
+
+.queue-header h2 {
+  font-size: var(--font-size-xl);
+  font-weight: 600;
+}
+
+.status-line {
+  margin-top: var(--spacing-xs);
+  color: var(--color-neutral-500);
+  font-size: var(--font-size-s);
+}
+
+.add-form {
+  display: flex;
+  gap: var(--spacing-s);
+  padding: var(--spacing-l) var(--spacing-xxl);
+  border-bottom: 1px solid var(--color-neutral-200);
+  background: var(--color-neutral-100);
+}
+
+.package-input {
+  flex: 1;
+  min-width: 0;
+  padding: var(--spacing-s) var(--spacing-m);
+  border: 1px solid var(--color-neutral-300);
+  border-radius: var(--border-radius-m);
+  background: var(--color-white);
+  color: var(--color-neutral-900);
+  font-size: var(--font-size-m);
+}
+
+.primary-btn, .secondary-btn, .danger-btn, .remove-btn {
+  padding: var(--spacing-s) var(--spacing-l);
+  border-radius: var(--border-radius-m);
+  font-size: var(--font-size-s);
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.primary-btn {
+  background: var(--color-brand-primary);
+  color: var(--color-white);
+}
+
+.primary-btn:hover {
+  background: var(--color-brand-primary-hover);
+}
+
+.secondary-btn {
+  background: var(--color-white);
+  color: var(--color-neutral-800);
+  border-color: var(--color-neutral-300);
+}
+
+.secondary-btn:hover {
+  background: var(--color-neutral-150);
+}
+
+.danger-btn {
+  background: var(--color-danger-light);
+  color: var(--color-danger);
+  border-color: transparent;
+}
+
+.danger-btn:hover {
+  background: var(--color-danger);
+  color: var(--color-white);
+}
+
+.remove-btn {
+  background: transparent;
+  color: var(--color-danger);
+  border-color: var(--color-neutral-200);
+}
+
+.remove-btn:hover {
+  background: var(--color-danger-light);
+}
+
+.empty-state {
+  padding: var(--spacing-xxl);
+  color: var(--color-neutral-500);
+  font-size: var(--font-size-m);
+  text-align: center;
+}
+
+.queue-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--spacing-l);
+  padding: var(--spacing-l) var(--spacing-xxl);
+  border-top: 1px solid var(--color-neutral-200);
+}
+
+.queue-item:first-child {
+  border-top: 0;
+}
+
+.item-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-xs);
+  min-width: 0;
+}
+
+.item-name {
+  font-weight: 600;
+  font-size: var(--font-size-l);
+  overflow-wrap: anywhere;
+}
+
+.item-meta {
+  font-size: var(--font-size-s);
+  color: var(--color-neutral-500);
+}
+
+.footer-section {
+  margin-top: var(--spacing-xxl);
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-l);
+}
+
+.safety-note {
+  padding: var(--spacing-m) var(--spacing-l);
+  border-radius: var(--border-radius-l);
+  background: var(--color-white);
+  border: 1px solid var(--color-neutral-200);
+  font-size: var(--font-size-s);
+  color: var(--color-neutral-700);
+}
+
+.details-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--spacing-s);
+  padding: var(--spacing-xl);
+  border: 1px solid var(--color-brand-accent);
+  border-radius: var(--border-radius-l);
+  background: var(--color-white);
+}
+
+.details-panel h3 {
+  font-size: var(--font-size-l);
+  font-weight: 600;
+}
+
+.scope-note {
+  font-size: var(--font-size-s);
+  color: var(--color-neutral-500);
+}
+
+@media (max-width: 640px) {
+  :host {
+    padding: var(--spacing-xl) var(--spacing-l);
+  }
+  .workspace-header {
+    flex-direction: column;
+  }
+  .add-form {
+    flex-direction: column;
+  }
+}

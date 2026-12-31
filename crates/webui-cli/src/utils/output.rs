@@ -124,6 +124,9 @@ fn error_json(err: &anyhow::Error) -> serde_json::Value {
             let native = err
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<crate::commands::native::NativeError>());
+            let i18n = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<crate::commands::i18n::I18nError>());
             // Keep the same key set as the structured branch so `--format json`
             // has one stable shape; fields that don't apply are null.
             map.insert("severity".into(), Value::from("error"));
@@ -132,7 +135,8 @@ fn error_json(err: &anyhow::Error) -> serde_json::Value {
                 str_or_null(
                     init.map(|error| error.code())
                         .or_else(|| sdk.map(|error| error.code()))
-                        .or_else(|| native.map(|error| error.code())),
+                        .or_else(|| native.map(|error| error.code()))
+                        .or_else(|| i18n.map(|error| error.code())),
                 ),
             );
             map.insert("message".into(), Value::from(err.to_string()));
@@ -145,7 +149,8 @@ fn error_json(err: &anyhow::Error) -> serde_json::Value {
                 str_or_null(
                     init.map(|error| error.help())
                         .or_else(|| sdk.map(|error| error.help()))
-                        .or_else(|| native.map(|error| error.help())),
+                        .or_else(|| native.map(|error| error.help()))
+                        .or_else(|| i18n.map(|error| error.help())),
                 ),
             );
         }
@@ -211,6 +216,11 @@ pub fn error(err: &anyhow::Error) {
         .find_map(|cause| cause.downcast_ref::<crate::commands::native::NativeError>())
     {
         eprintln!("  {} {}", console::style("help:").yellow(), native.help());
+    } else if let Some(i18n) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::commands::i18n::I18nError>())
+    {
+        eprintln!("  {} {}", console::style("help:").yellow(), i18n.help());
     }
 }
 

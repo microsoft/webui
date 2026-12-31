@@ -6,10 +6,10 @@
 use std::collections::{hash_map::Entry, HashMap};
 use std::fmt::Write as _;
 
-use crate::client::expr::RuntimeImports;
+use crate::client::expr::{emit_html_box, RuntimeImports};
 use crate::client::html_compact::compact_client_html;
 use crate::client::parse_meta::{BlockMeta, BlueprintMeta};
-use crate::js_str::{push_js_html_string, push_js_string, push_opt_prop_access, push_prop_access};
+use crate::js_str::{push_js_string, push_opt_prop_access, push_prop_access};
 use crate::CodegenError;
 
 /// Inputs describing one leaf `<for>` row block to emit.
@@ -17,6 +17,7 @@ pub(crate) struct LeafRowSpec<'a> {
     pub(crate) block: &'a BlockMeta,
     pub(crate) bp: &'a BlueprintMeta,
     pub(crate) cold_key_prop: Option<&'a str>,
+    pub(crate) i18n_scope: Option<&'a str>,
 }
 
 /// Emit an ultra-fast monomorphic single-object leaf `<for>` row spec `_lf{ci}_{bi}`.
@@ -30,7 +31,6 @@ pub(crate) fn emit_leaf_row_block(
     let block = spec.block;
     let bp = spec.bp;
     let cold_key_prop = spec.cold_key_prop;
-    imports.need("_el");
     imports.need("_U");
 
     let slot_plan = analyze_leaf_slots(&block.html, block, bp);
@@ -132,38 +132,54 @@ pub(crate) fn emit_leaf_row_block(
         }
     }
 
-    let _ = write!(out, "const _lh{ci}_{bi}={{h:");
     let compacted_html = compact_client_html(&block.html);
-    push_js_html_string(out, &compacted_html);
-    out.push_str("};\n");
-    let _ = writeln!(out, "let _le{ci}_{bi};");
-
-    // Emit mount function `_lm{ci}_{bi}(v)`
-    let _ = writeln!(out, "function _lm{ci}_{bi}(v){{");
-    if slot_plan.pre_tx_slots.is_empty() {
-        let _ = writeln!(
-            out,
-            "  const _n0=(_le{ci}_{bi}||(_le{ci}_{bi}=_el(_lh{ci}_{bi}))).cloneNode(true);"
-        );
+    let localized = !block.i18n_inits.is_empty();
+    let _ = write!(out, "const _lh{ci}_{bi}=");
+    emit_html_box(
+        out,
+        &compacted_html,
+        &block.i18n_inits,
+        spec.i18n_scope,
+        imports,
+    )?;
+    out.push_str(";\n");
+    let prefill = !slot_plan.pre_tx_slots.is_empty();
+    if localized {
+        let scope_var = spec.i18n_scope.ok_or_else(|| {
+            CodegenError::InvalidProtocol(
+                "localized leaf row emitted without assigned MessageScope".to_owned(),
+            )
+        })?;
+        imports.need("_il");
+        // `_il` runs on every clone so its walk arrays must be module constants.
+        if prefill {
+            let _ = write!(out, "const _lo{ci}_{bi}=");
+            emit_indices(out, &bp.ops);
+            let _ = write!(out, ",_lx{ci}_{bi}=");
+            emit_indices(out, &slot_plan.pre_tx_slots);
+            out.push_str(";\n");
+        }
+        let _ = writeln!(out, "function _lm{ci}_{bi}(v){{");
+        let _ = write!(out, "  const _n0=_il({scope_var},_lh{ci}_{bi}");
+        if prefill {
+            let _ = write!(out, ",_lo{ci}_{bi},_lx{ci}_{bi}");
+        }
+        out.push_str(").cloneNode(true);\n");
     } else {
+        imports.need("_el");
+        let _ = writeln!(out, "let _le{ci}_{bi};");
+        let _ = writeln!(out, "function _lm{ci}_{bi}(v){{");
         let _ = write!(
             out,
-            "  const _n0=(_le{ci}_{bi}||(_le{ci}_{bi}=_el(_lh{ci}_{bi},["
+            "  const _n0=(_le{ci}_{bi}||(_le{ci}_{bi}=_el(_lh{ci}_{bi}"
         );
-        for (i, &op) in bp.ops.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{op}");
+        if prefill {
+            out.push(',');
+            emit_indices(out, &bp.ops);
+            out.push(',');
+            emit_indices(out, &slot_plan.pre_tx_slots);
         }
-        out.push_str("],[");
-        for (i, &slot) in slot_plan.pre_tx_slots.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{slot}");
-        }
-        out.push_str("]))).cloneNode(true);\n");
+        out.push_str("))).cloneNode(true);\n");
     }
     emit_bp_walk_vars(out, &bp.ops, &slot_plan.walk_direct);
     for (i, &slot) in bp.tx_s.iter().enumerate() {
@@ -688,6 +704,17 @@ fn analyze_leaf_slots(html: &str, block: &BlockMeta, bp: &BlueprintMeta) -> Leaf
     }
 }
 
+fn emit_indices(out: &mut String, indices: &[impl std::fmt::Display]) {
+    out.push('[');
+    for (i, value) in indices.iter().enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{value}");
+    }
+    out.push(']');
+}
+
 fn emit_bp_walk_vars(out: &mut String, ops: &[isize], walk_direct: &[bool]) {
     for (s, &op) in ops.iter().enumerate() {
         let dst = s + 1;
@@ -746,6 +773,7 @@ mod tests {
             has_form_controls: false,
             skip_mode: 3,
             blueprint: None,
+            i18n_inits: Vec::new(),
         }
     }
 
@@ -766,6 +794,7 @@ mod tests {
             block: &block,
             bp: &bp,
             cold_key_prop: Some("id"),
+            i18n_scope: None,
         };
         assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
 
@@ -833,6 +862,7 @@ mod tests {
             block: &block,
             bp: &bp,
             cold_key_prop: Some("id"),
+            i18n_scope: None,
         };
         assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
         assert!(
@@ -864,6 +894,7 @@ mod tests {
             block: &block,
             bp: &bp,
             cold_key_prop: None,
+            i18n_scope: None,
         };
         assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
 
@@ -883,6 +914,121 @@ mod tests {
         assert!(
             out.contains(",t0:_ft(_w[1])"),
             "mixed-content SSR hydrate must use _ft: {out}"
+        );
+    }
+
+    #[test]
+    fn localized_leaf_row_uses_evictable_il_and_omits_permanent_le() {
+        use crate::client::parse_meta::{AttrPart, MessagePart, StaticI18nInit, StaticI18nTarget};
+        use webui_protocol::i18n::MessageUse;
+
+        let mut block = make_block("<tr><td></td><td><button>\u{200b}</button></td></tr>");
+        block.i18n_inits.push(StaticI18nInit {
+            parent: 3,
+            target: StaticI18nTarget::ChildNode(0),
+            parts: vec![AttrPart::Message(Box::new(MessagePart {
+                message: MessageUse {
+                    key: "row.remove".to_owned(),
+                    args: Vec::new(),
+                    slot: 0,
+                },
+                path_refs: Vec::new(),
+            }))],
+        });
+        block.i18n_inits.push(StaticI18nInit {
+            parent: 3,
+            target: StaticI18nTarget::Attr("aria-label".to_owned()),
+            parts: vec![AttrPart::Message(Box::new(MessagePart {
+                message: MessageUse {
+                    key: "row.removeAria".to_owned(),
+                    args: Vec::new(),
+                    slot: 1,
+                },
+                path_refs: Vec::new(),
+            }))],
+        });
+        let bp = BlueprintMeta {
+            ops: vec![0],
+            tx_s: vec![1],
+            a_s: vec![0],
+            tk: vec!["label".to_owned()],
+            ak: vec!["id".to_owned()],
+            am: vec![0],
+        };
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let spec = LeafRowSpec {
+            block: &block,
+            bp: &bp,
+            cold_key_prop: Some("id"),
+            i18n_scope: Some("_i0"),
+        };
+        assert!(emit_leaf_row_block(&mut out, (0, 0), &spec, &mut imports).is_ok());
+
+        assert!(
+            out.contains("i:_f=>_ii(_f,[[3,0,_ix(_i0,0)],[3,\"aria-label\",_ix(_i0,1)]])"),
+            "expected pre-clone _ii initializer on _lh box: {out}"
+        );
+        assert!(
+            out.contains("const _n0=_il(_i0,_lh0_0).cloneNode(true);"),
+            "expected evictable _il prototype call in _lm: {out}"
+        );
+        assert!(
+            !out.contains("let _le0_0") && !out.contains("_el("),
+            "localized leaf row must not retain _le or import _el: {out}"
+        );
+        let mut imp_js = String::new();
+        imports.emit_import(&mut imp_js, "@microsoft/webui-framework/aot-runtime.js");
+        assert!(
+            imp_js.contains("_il") && imp_js.contains("_ii") && imp_js.contains("_ix"),
+            "expected _il, _ii, _ix imports: {imp_js}"
+        );
+        assert!(
+            !imp_js.contains("_el"),
+            "localized leaf row must not import _el: {imp_js}"
+        );
+    }
+
+    #[test]
+    fn localized_leaf_row_hoists_ops_and_tx_slots_for_mixed_content() {
+        use crate::client::parse_meta::{AttrPart, MessagePart, StaticI18nInit, StaticI18nTarget};
+        use webui_protocol::i18n::MessageUse;
+
+        let mut block = make_block("<tr> <td>static </td><td><button>\u{200b}</button></td></tr>");
+        block.i18n_inits.push(StaticI18nInit {
+            parent: 3,
+            target: StaticI18nTarget::ChildNode(0),
+            parts: vec![AttrPart::Message(Box::new(MessagePart {
+                message: MessageUse {
+                    key: "row.remove".to_owned(),
+                    args: Vec::new(),
+                    slot: 0,
+                },
+                path_refs: Vec::new(),
+            }))],
+        });
+        let bp = BlueprintMeta {
+            ops: vec![0],
+            tx_s: vec![1],
+            a_s: vec![0],
+            tk: vec!["label".to_owned()],
+            ak: vec!["id".to_owned()],
+            am: vec![0],
+        };
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let spec = LeafRowSpec {
+            block: &block,
+            bp: &bp,
+            cold_key_prop: None,
+            i18n_scope: Some("_i1"),
+        };
+        assert!(emit_leaf_row_block(&mut out, (1, 0), &spec, &mut imports).is_ok());
+
+        assert!(
+            out.contains("const _lo1_0=[0],_lx1_0=[1];")
+                && out.contains("const _n0=_il(_i1,_lh1_0,_lo1_0,_lx1_0).cloneNode(true);"),
+            "expected hoisted ops/txSlots arrays passed to _il: {out}"
         );
     }
 }

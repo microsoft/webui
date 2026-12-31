@@ -237,6 +237,10 @@ pub struct JsBuildResult {
     pub warnings: Vec<String>,
     /// Opt-in route-split protocol shell, shard binaries, and `shards.json` manifest.
     pub protocol_shards: Option<JsProtocolShardsOutput>,
+    /// Serialized `webui::I18nManifest` JSON when the build contains `{{@key}}`
+    /// localized messages, or `None` for non-localized builds.
+    #[napi(js_name = "i18nManifestJson")]
+    pub i18n_manifest_json: Option<String>,
     /// Build statistics.
     pub stats: JsBuildStats,
 }

@@ -6,7 +6,7 @@
 #![deny(warnings)]
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use webui_state::WebUIState;
 
 pub mod escaping {
@@ -202,6 +202,40 @@ pub const MIXED_CSS_STRATEGIES_PROTO: &[u8] = include_bytes!(concat!(
     "/mixed_css_strategies.protocol.bin"
 ));
 
+pub mod i18n_messages {
+    include!(concat!(env!("OUT_DIR"), "/i18n_messages_aot.rs"));
+}
+pub mod i18n_messages_plain {
+    include!(concat!(env!("OUT_DIR"), "/i18n_messages_plain_aot.rs"));
+}
+pub const I18N_MESSAGES_PROTO: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/i18n_messages.protocol.bin"));
+pub const I18N_MESSAGES_SERVER_PACK_JSON: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/i18n_messages.server_pack.json"));
+
+#[derive(Clone, Debug, Serialize, WebUIState)]
+pub struct I18nAuthor {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, WebUIState)]
+pub struct I18nDownloadItem {
+    pub name: String,
+    pub author: I18nAuthor,
+}
+
+#[derive(Clone, Debug, Serialize, WebUIState)]
+#[webui(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct I18nPageState {
+    pub search_query: String,
+    pub show_lazy: bool,
+    pub items: Vec<I18nDownloadItem>,
+    #[webui(rename = "$webui")]
+    #[serde(rename = "$webui")]
+    pub webui: Value,
+}
+
 // ── Shared 100-item x 25-field native WebUIState domain model ───────────
 
 #[derive(Clone, Debug, Serialize, WebUIState)]
@@ -303,10 +337,8 @@ impl ControlFlowTypedState {
             score: 10.0,
             target_score: 10,
             title: webui_handler::OwnedJsonTape::parse_str("\"Hello\"").expect("title tape"),
-            item: webui_handler::OwnedJsonTape::parse_str(
-                r#"{"missingOnItem":"global-fallback"}"#,
-            )
-            .expect("item tape"),
+            item: webui_handler::OwnedJsonTape::parse_str(r#"{"missingOnItem":"global-fallback"}"#)
+                .expect("item tape"),
             groups: vec![
                 PrivateControlFlowGroup {
                     name: "Alpha".to_owned(),

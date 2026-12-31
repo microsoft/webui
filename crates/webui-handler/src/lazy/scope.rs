@@ -37,6 +37,7 @@ pub(super) struct Values<'context, 'protocol, 'state> {
     pub(super) scope: &'context Scope<'protocol, 'state>,
     pub(super) loops: &'context [LoopBinding<'protocol, 'state>],
     pub(super) state: StateRef<'state>,
+    pub(super) i18n_pack_source: Option<StateRef<'state>>,
 }
 
 impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
@@ -147,7 +148,13 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
             let rendered = self.template_attribute(protocol, resident, template_slot)?;
             #[cfg(not(feature = "shards"))]
             let rendered = self.template_attribute(protocol, template_slot)?;
-            Some(OwnedValue::from(rendered))
+            match rendered {
+                Some(text) => Some(OwnedValue::from(text)),
+                None => {
+                    record_absent_prop(target, prop_cow);
+                    return Ok(());
+                }
+            }
         } else if (flags & ATTR_FLAG_RAW_VALUE) != 0 {
             Some(OwnedValue::from(value_str))
         } else if value_str.is_empty() {
@@ -177,16 +184,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         } else if let Some(value) = self.resolve(value_str) {
             Some(value.to_owned_value())
         } else {
-            match prop_cow {
-                std::borrow::Cow::Borrowed(name) => {
-                    target.owned.remove(name);
-                    target.borrowed.insert(name, BorrowedScopeValue::Absent);
-                }
-                std::borrow::Cow::Owned(name) => {
-                    target.borrowed.remove(&name);
-                    target.owned.insert(name, ScopeEntry::Absent);
-                }
-            }
+            record_absent_prop(target, prop_cow);
             return Ok(());
         };
         if let Some(value) = owned {
@@ -203,7 +201,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         protocol: &CompactProtocol,
         #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
         slot: FragId,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         #[cfg(feature = "shards")]
         let resolved = crate::resolve_slot_body(protocol, resident, slot)?;
         #[cfg(not(feature = "shards"))]
@@ -240,10 +238,48 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
                         }
                     }
                 }
+                CompactOp::Message(msg_idx) => {
+                    // Speculative lazy CSS selection runs before streaming
+                    // boundaries resume and during partial navigation without a
+                    // locale pack; defer unresolved messages to authoritative SSR.
+                    let source = self
+                        .i18n_pack_source
+                        .or_else(|| crate::i18n::ResolvedLocalePack::source(self.state));
+                    if source.is_none_or(StateRef::is_null) {
+                        return Ok(None);
+                    }
+                    let pack =
+                        crate::i18n::ResolvedLocalePack::resolve_pack(source, &protocol.build_id)?;
+                    if pack.pending_count(tpl_body, msg_idx, |path| self.resolve(path).is_none())? {
+                        return Ok(None);
+                    }
+                    pack.render_compact(
+                        tpl_body,
+                        msg_idx,
+                        |path| self.resolve(path),
+                        &mut crate::i18n::RawStringSink(&mut value),
+                    )?;
+                }
                 _ => {}
             }
         }
-        Ok(value)
+        Ok(Some(value))
+    }
+}
+
+fn record_absent_prop<'protocol, 'state>(
+    target: &mut Scope<'protocol, 'state>,
+    prop: std::borrow::Cow<'protocol, str>,
+) {
+    match prop {
+        std::borrow::Cow::Borrowed(name) => {
+            target.owned.remove(name);
+            target.borrowed.insert(name, BorrowedScopeValue::Absent);
+        }
+        std::borrow::Cow::Owned(name) => {
+            target.borrowed.remove(&name);
+            target.owned.insert(name, ScopeEntry::Absent);
+        }
     }
 }
 

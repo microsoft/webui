@@ -12,7 +12,9 @@ import { createRequire } from 'node:module';
 import vm from 'node:vm';
 import {
   build,
+  compileLocale,
   prepareBuild,
+  type I18nManifest,
 } from '@microsoft/webui/build.js';
 import {
   inspect,
@@ -35,6 +37,91 @@ import { tmpdir } from 'node:os';
 import { analyzeMetafile, build as bundle, type Metafile } from 'esbuild';
 
 let appDir: string;
+
+test('non-localized build and prepared.finish omit i18nManifest and compileLocale validates inputs', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'webui-i18n-node-'));
+  try {
+    writeFileSync(join(directory, 'index.html'), '<h1>Plain</h1>');
+    const built = build({ appDir: directory });
+    assert.equal('i18nManifest' in built, false);
+
+    const prepared = prepareBuild({ appDir: directory });
+    const finished = prepared.finish();
+    assert.equal('i18nManifest' in finished, false);
+
+    const emptyManifest: I18nManifest = {
+      server: { id: `sha256:${'a'.repeat(64)}`, messages: [] },
+      client: {},
+    };
+    assert.throws(
+      () => compileLocale(null as unknown as I18nManifest, 'en', {}),
+      TypeError,
+    );
+    assert.throws(
+      () => compileLocale(emptyManifest, '   ', {}),
+      TypeError,
+    );
+    assert.throws(
+      () => compileLocale(emptyManifest, 'en', [] as unknown as Record<string, string>),
+      TypeError,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('localized build and prepared.finish expose i18nManifest and compileLocale renders via $webui.i18n', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'webui-i18n-positive-'));
+  try {
+    writeFileSync(
+      join(directory, 'index.html'),
+      '<!doctype html><html><body><h1>{{@greeting name=user.name}}</h1><i18n-card></i18n-card></body></html>',
+    );
+    writeFileSync(
+      join(directory, 'i18n-card.html'),
+      '<section><h2>{{@card.title}}</h2><p>{{@card.count count=total}}</p></section>',
+    );
+    writeFileSync(join(directory, 'i18n-card.ts'), 'export {};');
+
+    const options: BuildOptions = { appDir: directory, plugin: 'webui', dom: 'light' };
+    const built = build(options);
+    assert.ok(built.i18nManifest, 'localized build must emit i18nManifest');
+    assert.ok(built.i18nManifest.server.id.startsWith('sha256:'));
+    assert.ok(built.i18nManifest.server.messages.length >= 2);
+    const clientScopeIds = Object.keys(built.i18nManifest.client);
+    assert.ok(clientScopeIds.length >= 1, 'localized client component must emit a client scope');
+
+    const prepared = prepareBuild(options);
+    const finished = prepared.finish();
+    assert.deepEqual(finished.i18nManifest, built.i18nManifest);
+
+    const compiled = compileLocale(built.i18nManifest, 'en', {
+      greeting: 'Hello {name}',
+      'card.title': 'Details',
+      'card.count': { '=0': 'None', one: '{count} item', other: '{count} items' },
+    });
+    assert.equal(compiled.server.id, built.i18nManifest.server.id);
+    assert.equal(compiled.server.locale, 'en');
+    for (const scopeId of clientScopeIds) {
+      assert.equal(compiled.client[scopeId]?.id, scopeId);
+      assert.equal(compiled.client[scopeId]?.locale, 'en');
+    }
+
+    const protocol = new Protocol(built.protocol, { plugin: 'webui' });
+    const base = { $webui: { i18n: compiled.server } };
+    const request = { user: { name: 'Ada' }, total: 3 };
+    const html = protocol.render({ ...base, ...request }).toString('utf8');
+    const cached = protocol.prepareState(base);
+    assert.equal(protocol.renderPreparedWithPatch(cached, request).toString('utf8'), html);
+    assert.match(protocol.renderPreparedWithPatch(cached, { ...request, total: 0 }).toString('utf8'), /<p>None<\/p>/);
+    assert.match(html, /<h1>Hello Ada<\/h1>/);
+    assert.match(html, /<h2>Details<\/h2>/);
+    assert.match(html, /<p>3 items<\/p>/);
+    assert.equal(html.includes('"$webui"'), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test('theme validation accepts selector-proven local inheritance without hiding missing tokens', () => {
   const directory = mkdtempSync(join(tmpdir(), 'webui-inherited-tokens-'));

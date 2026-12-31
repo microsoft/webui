@@ -1,0 +1,5 @@
+{
+  "locale": "en",
+  "css": "style",
+  "componentAssetRoots": ["i18n-csr-panel"]
+}

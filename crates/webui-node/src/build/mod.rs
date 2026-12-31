@@ -45,6 +45,25 @@ pub fn build(options: JsBuildOptions) -> napi::Result<JsBuildResult> {
     js_build_result(result, &emit_cfg, &entry, plugin)
 }
 
+/// Compile a flat JSON message catalog against an `i18n-manifest.json` contract
+/// for one locale, returning serialized `{ server, client }` locale packs.
+#[napi]
+pub fn compile_locale(
+    manifest_json: String,
+    locale: String,
+    catalog_json: String,
+) -> napi::Result<String> {
+    let manifest: webui::I18nManifest = serde_json::from_str(&manifest_json)
+        .map_err(|e| NapiError::from_reason(format!("Invalid i18n manifest JSON: {e}")))?;
+    let catalog: serde_json::Value = serde_json::from_str(&catalog_json)
+        .map_err(|e| NapiError::from_reason(format!("Invalid i18n catalog JSON: {e}")))?;
+    let compiled = webui::compile_locale(&manifest, &locale, &catalog).map_err(|e| {
+        NapiError::from_reason(format!("Locale compilation error: {}", e.chain_message()))
+    })?;
+    serde_json::to_string(&compiled)
+        .map_err(|e| NapiError::from_reason(format!("Failed to serialize compiled locale: {e}")))
+}
+
 /// Compile serialized `protocol.bin` bytes into a self-contained AOT JavaScript
 /// ESM SSR module (`*.ssr.mjs`) and its TypeScript declaration (`*.ssr.d.mts`).
 #[napi]
@@ -366,6 +385,13 @@ pub(super) fn js_build_result(
         },
     });
 
+    let i18n_manifest_json = result
+        .i18n_manifest
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| NapiError::from_reason(format!("Failed to serialize i18n manifest: {e}")))?;
+
     Ok(JsBuildResult {
         protocol: Buffer::from(result.protocol_bytes),
         css_files,
@@ -385,6 +411,7 @@ pub(super) fn js_build_result(
         js_client_files,
         warnings,
         protocol_shards,
+        i18n_manifest_json,
         stats: JsBuildStats {
             duration_ms: result.stats.duration.as_secs_f64() * 1000.0,
             fragment_count: result.stats.fragment_count as u32,

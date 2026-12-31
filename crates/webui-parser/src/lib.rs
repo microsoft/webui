@@ -19,6 +19,7 @@ mod diagnostic;
 mod error;
 mod handlebars_parser;
 mod html_parser;
+pub(crate) mod i18n;
 mod inline_light_dom;
 mod lazy;
 mod native_control_warnings;
@@ -227,6 +228,21 @@ fn is_html_text_only_scope(scope: Option<&str>) -> bool {
                 | "<textarea> text content"
                 | "<noframes> raw-text content"
                 | "<noscript> inert content"
+                | "<plaintext> text content"
+        )
+    )
+}
+
+#[inline]
+fn is_disallowed_message_text_scope(scope: Option<&str>) -> bool {
+    matches!(
+        scope,
+        Some(
+            "<script> raw-text content"
+                | "<xmp> raw-text content"
+                | "<iframe> raw-text content"
+                | "<noembed> raw-text content"
+                | "<noframes> raw-text content"
                 | "<plaintext> text content"
         )
     )
@@ -6737,7 +6753,10 @@ impl HtmlParser {
             return Ok(());
         }
 
-        let parsed_fragments = self.handlebars_parser.parse(content)?;
+        let parsed_fragments = self
+            .handlebars_parser
+            .parse(content)
+            .map_err(|err| self.enrich_text_diagnostic(err, source, text_offset, content))?;
         for fragment in parsed_fragments {
             if let Some(Fragment::Raw(raw)) = fragment.fragment.as_ref() {
                 // Whitespace inside an emitted text run is part of the binding,
@@ -6757,11 +6776,110 @@ impl HtmlParser {
                 } else {
                     self.add_fragment(fragment, fragments);
                 }
+            } else if let Some(Fragment::Message(message)) = fragment.fragment.as_ref() {
+                self.validate_text_message(source, (text_offset, content), message)?;
+                self.add_fragment(fragment, fragments);
             } else {
                 self.add_fragment(fragment, fragments);
             }
         }
         Ok(())
+    }
+
+    #[inline]
+    fn validate_text_message(
+        &self,
+        source: &str,
+        (text_offset, content): (usize, &str),
+        message: &webui_protocol::i18n::MessageUse,
+    ) -> Result<()> {
+        if is_disallowed_message_text_scope(self.boundary_parent_scope) {
+            return Err(self
+                .unsupported_message_text_scope_error(source, (text_offset, content), message)
+                .into());
+        }
+        if self
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| !plugin.supports_messages())
+        {
+            return Err(self
+                .unsupported_message_plugin_text_error(source, (text_offset, content), message)
+                .into());
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enrich_text_diagnostic(
+        &self,
+        err: ParserError,
+        source: &str,
+        text_offset: usize,
+        content: &str,
+    ) -> ParserError {
+        let ParserError::Template(mut diag) = err else {
+            return err;
+        };
+        let offset = diag
+            .snippet_text()
+            .and_then(|snippet| content.find(snippet))
+            .map_or(text_offset, |rel| text_offset + rel);
+        if diag.component_name().is_none() && !self.current_fragment_id.is_empty() {
+            diag = Box::new(diag.component(self.current_fragment_id.clone()));
+        }
+        if diag.position_line_column().is_none() {
+            diag = Box::new(diag.at_offset(source, offset));
+        }
+        ParserError::Template(diag)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsupported_message_text_scope_error(
+        &self,
+        source: &str,
+        (text_offset, content): (usize, &str),
+        message: &webui_protocol::i18n::MessageUse,
+    ) -> Diagnostic {
+        let mut snippet = String::new();
+        i18n::format_marker_for_quote(message, None, &mut snippet);
+        let needle = format!("@{}", message.key);
+        let offset = content
+            .find(&needle)
+            .map_or(text_offset, |rel| text_offset + rel);
+        let scope = self.boundary_parent_scope.unwrap_or("raw-text content");
+        self.authoring_error(
+            codes::UNSUPPORTED_MESSAGE_CONTEXT,
+            format!("localized messages are not allowed inside {scope}"),
+        )
+        .at_offset(source, offset)
+        .snippet(snippet)
+        .help("use localized `{{@key}}` markers only in ordinary HTML text or allowed inert text attributes")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsupported_message_plugin_text_error(
+        &self,
+        source: &str,
+        (text_offset, content): (usize, &str),
+        message: &webui_protocol::i18n::MessageUse,
+    ) -> Diagnostic {
+        let mut snippet = String::new();
+        i18n::format_marker_for_quote(message, None, &mut snippet);
+        let needle = format!("@{}", message.key);
+        let offset = content
+            .find(&needle)
+            .map_or(text_offset, |rel| text_offset + rel);
+        self.authoring_error(
+            codes::UNSUPPORTED_MESSAGE_PLUGIN,
+            "the selected client plugin does not support localized `{{@key}}` messages",
+        )
+        .at_offset(source, offset)
+        .snippet(snippet)
+        .help("use the WebUI client plugin (or pure SSR without a legacy client plugin) for `{{@key}}` messages")
     }
 
     fn process_style_content(
@@ -6838,17 +6956,21 @@ impl HtmlParser {
     }
 
     /// Check if an attribute value is a pure handlebars expression (e.g., "{{name}}" or
-    /// "{{name}}" with quotes). Returns the inner signal name (borrowed) if so.
+    /// "{{name}}" with quotes). Returns the inner expression (borrowed) if so.
     fn extract_single_handlebars(value: &str) -> Option<&str> {
         let trimmed = value.trim();
-        if trimmed.starts_with("{{") && trimmed.ends_with("}}") && !trimmed.starts_with("{{{") {
-            let inner = trimmed[2..trimmed.len() - 2].trim();
-            // Verify there's no other {{ in the middle (i.e., it's truly a single expression)
-            if !inner.contains("{{") && !inner.is_empty() {
-                return Some(inner);
-            }
+        if !trimmed.starts_with("{{") || trimmed.starts_with("{{{") {
+            return None;
         }
-        None
+        let end = i18n::binding_end(trimmed, 2)?;
+        if end + 2 != trimmed.len() {
+            return None;
+        }
+        let inner = trimmed[2..end].trim();
+        if inner.is_empty() || (!inner.starts_with('@') && inner.contains("{{")) {
+            return None;
+        }
+        Some(inner)
     }
 
     /// Check if an attribute value is an empty handlebars expression (e.g., `{{}}`).
@@ -6902,6 +7024,10 @@ impl HtmlParser {
                 self.add_raw_fragment(" data-wv-sticky");
                 continue;
             }
+            if attr_name.starts_with('@') && attr_value.is_some_and(i18n::contains_message_marker) {
+                return Err(self.unsupported_message_attr_error(element, &attr).into());
+            }
+
             let is_property_binding = attr_name.starts_with(':')
                 && attr_value
                     .and_then(Self::extract_single_handlebars)
@@ -6953,6 +7079,9 @@ impl HtmlParser {
                     )));
                 }
                 if let Some(val) = attr_value {
+                    if i18n::contains_message_marker(val) {
+                        return Err(self.unsupported_message_attr_error(element, &attr).into());
+                    }
                     if let Some(signal_name) = Self::extract_single_handlebars(val) {
                         self.validate_attr_binding_path(element, &attr, signal_name)?;
                         if is_component {
@@ -6967,7 +7096,9 @@ impl HtmlParser {
                 }
             } else if is_component && Self::is_skipped_attribute(attr_name) {
                 if let Some(val) = attr_value {
-                    if let Some(signal_name) = Self::extract_single_handlebars(val) {
+                    if let Some(signal_name) =
+                        Self::extract_single_handlebars(val).filter(|s| !s.starts_with('@'))
+                    {
                         self.validate_attr_binding_path(element, &attr, signal_name)?;
                         let frag = WebUIFragment {
                             fragment: Some(web_ui_fragment::Fragment::Attribute(Box::new(
@@ -7024,7 +7155,9 @@ impl HtmlParser {
             } else if let Some(val) = attr_value {
                 if Self::contains_handlebars(val) {
                     if is_component {
-                        if let Some(signal_name) = Self::extract_single_handlebars(val) {
+                        if let Some(signal_name) =
+                            Self::extract_single_handlebars(val).filter(|s| !s.starts_with('@'))
+                        {
                             self.validate_attr_binding_path(element, &attr, signal_name)?;
                             let frag = Self::maybe_mark_attr_start(
                                 WebUIFragment::attribute(attr_name, signal_name),
@@ -7102,6 +7235,9 @@ impl HtmlParser {
         };
         if element.name().eq_ignore_ascii_case("input") && spec.js_name == "value" {
             self.validate_native_input_value_type(element, attr)?;
+        }
+        if attr.value.is_some_and(i18n::contains_message_marker) {
+            return Err(self.unsupported_message_attr_error(element, attr).into());
         }
         let Some(expr_str) = attr.value.and_then(Self::extract_single_handlebars) else {
             return Err(self
@@ -7379,7 +7515,10 @@ impl HtmlParser {
         attr: &html::Attr<'_>,
         value: &str,
     ) -> Result<Vec<WebUIFragment>> {
-        let mut fragments = self.handlebars_parser.parse(value)?;
+        let mut fragments = self
+            .handlebars_parser
+            .parse(value)
+            .map_err(|err| self.enrich_attr_diagnostic(err, element, attr))?;
         for fragment in &mut fragments {
             match &mut fragment.fragment {
                 Some(web_ui_fragment::Fragment::Raw(raw)) => {
@@ -7392,10 +7531,108 @@ impl HtmlParser {
                 Some(web_ui_fragment::Fragment::Signal(sig)) => {
                     self.validate_attr_binding_path(element, attr, &sig.value)?;
                 }
+                Some(web_ui_fragment::Fragment::Message(_)) => {
+                    if !i18n::allowed_attribute(attr.name) {
+                        return Err(self.unsupported_message_attr_error(element, attr).into());
+                    }
+                    if self
+                        .plugin
+                        .as_ref()
+                        .is_some_and(|plugin| !plugin.supports_messages())
+                    {
+                        return Err(self
+                            .unsupported_message_plugin_attr_error(element, attr)
+                            .into());
+                    }
+                }
                 _ => {}
             }
         }
         Ok(fragments)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enrich_attr_diagnostic(
+        &self,
+        err: ParserError,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> ParserError {
+        let ParserError::Template(mut diag) = err else {
+            return err;
+        };
+        if diag.component_name().is_none() && !self.current_fragment_id.is_empty() {
+            diag = Box::new(diag.component(self.current_fragment_id.clone()));
+        }
+        if diag.element_name().is_none() {
+            diag = Box::new(diag.element(element.name()));
+        }
+        if diag.position_line_column().is_none() {
+            diag = Box::new(diag.at_offset(element.source(), element.start + attr.raw_range.start));
+        }
+        diag = Box::new(diag.snippet(attr.raw));
+        ParserError::Template(diag)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsupported_message_attr_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::UNSUPPORTED_MESSAGE_CONTEXT,
+            format!(
+                "localized message is not allowed in `{}` attribute",
+                attr.name
+            ),
+        )
+        .at_offset(element.source(), element.start + attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help(format!(
+            "localized `{{{{@key}}}}` markers are only allowed in text content and {}",
+            i18n::ALLOWED_ATTRIBUTES_HELP
+        ))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsupported_message_plugin_attr_error(
+        &self,
+        element: &Element<'_>,
+        attr: &html::Attr<'_>,
+    ) -> Diagnostic {
+        self.authoring_error(
+            codes::UNSUPPORTED_MESSAGE_PLUGIN,
+            "the selected client plugin does not support localized `{{@key}}` messages",
+        )
+        .at_offset(element.source(), element.start + attr.raw_range.start)
+        .element(element.name())
+        .snippet(attr.raw)
+        .help("use the WebUI client plugin (or pure SSR without a legacy client plugin) for `{{@key}}` messages")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unsupported_message_style_error(
+        &self,
+        element: &Element<'_>,
+        style_content: &str,
+    ) -> Diagnostic {
+        let rel = style_content.find("{{").unwrap_or(0);
+        let offset = element.inner().start + rel;
+        let tail = &style_content[rel..];
+        self.authoring_error(
+            codes::UNSUPPORTED_MESSAGE_CONTEXT,
+            "localized messages are not allowed inside `<style>`",
+        )
+        .at_offset(element.source(), offset)
+        .element(element.name())
+        .snippet(i18n::bounded_snippet(tail, 120))
+        .help("use localized `{{@key}}` markers only in ordinary HTML text or allowed inert text attributes")
     }
 
     #[cold]
@@ -7620,6 +7857,9 @@ impl HtmlParser {
         attr: &html::Attr<'_>,
     ) -> Result<Option<ConditionExpr>> {
         if let Some(val) = attr.value {
+            if i18n::contains_message_marker(val) {
+                return Err(self.unsupported_message_attr_error(element, attr).into());
+            }
             if Self::is_empty_handlebars(val) {
                 return Err(self
                     .invalid_boolean_condition_error(element, attr, "Empty condition string")
@@ -7648,13 +7888,16 @@ impl HtmlParser {
         value: &str,
         fragments: &mut Vec<WebUIFragment>,
     ) -> Result<()> {
-        if let Some(signal_name) = Self::extract_single_handlebars(value) {
+        if let Some(signal_name) =
+            Self::extract_single_handlebars(value).filter(|s| !s.starts_with('@'))
+        {
             self.validate_attr_binding_path(element, attr, signal_name)?;
             // Pure handlebars — simple attribute fragment
             self.add_fragment(WebUIFragment::attribute(attr.name, signal_name), fragments);
         } else {
-            // Mixed static + dynamic — decode HTML entities on literal segments
-            // so `webui-handler` does not double-escape them on render.
+            // Mixed static + dynamic, or whole-value `{{@...}}` message — decode
+            // HTML entities on literal segments so `webui-handler` does not
+            // double-escape them on render, and preserve `Fragment::Message`.
             let template_id = self.next_fragment_id("attr");
             let parsed = self.parse_attribute_template(element, attr, value)?;
 
@@ -7682,6 +7925,11 @@ impl HtmlParser {
         self.add_raw_fragment(element.opening());
         let inner = element.inner();
         let style_content = &element.source()[inner.start..inner.end];
+        if i18n::contains_message_marker(style_content) {
+            return Err(self
+                .unsupported_message_style_error(element, style_content)
+                .into());
+        }
         let (defs, requirements, comments) = self
             .css_parser
             .extract_definitions_requirements_and_comments(
@@ -16398,6 +16646,542 @@ mod tests {
                 signal("value2"),
                 raw("<button>Click2</button>"),
             ]
+        );
+    }
+
+    #[test]
+    fn test_i18n_text_messages_and_canonical_sorted_args() {
+        use webui_protocol::i18n::{MessageArg, MessageValue};
+
+        let html = r#"<p>{{@key}} | {{@downloads.remove item.name}} | {{@title "a }} \"b\""}} | {{@files 2}} | {{@results query=term count=n}}</p>"#;
+        let (fragments, _) = parse_and_get_fragments(html);
+        let messages: Vec<&webui_protocol::i18n::MessageUse> = fragments
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Message(m)) => Some(m.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].key, "key");
+        assert!(messages[0].args.is_empty());
+
+        assert_eq!(messages[1].key, "downloads.remove");
+        assert_eq!(
+            messages[1].args,
+            vec![MessageArg {
+                name: String::new(),
+                value: MessageValue::Path("item.name".into()),
+            }]
+        );
+
+        assert_eq!(messages[2].key, "title");
+        assert_eq!(
+            messages[2].args,
+            vec![MessageArg {
+                name: String::new(),
+                value: MessageValue::Text(r#"a }} "b""#.into()),
+            }]
+        );
+
+        assert_eq!(messages[3].key, "files");
+        assert_eq!(
+            messages[3].args,
+            vec![MessageArg {
+                name: String::new(),
+                value: MessageValue::Number("2".into()),
+            }]
+        );
+
+        assert_eq!(messages[4].key, "results");
+        assert_eq!(
+            messages[4].args,
+            vec![
+                MessageArg {
+                    name: "count".into(),
+                    value: MessageValue::Path("n".into()),
+                },
+                MessageArg {
+                    name: "query".into(),
+                    value: MessageValue::Path("term".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_i18n_allowed_text_attributes_emit_template_fragments() {
+        let html = r#"<input title="{{@save}}" aria-label="{{@prefix}}: {{user.name}}" aria-description="{{@desc 'a }} b'}}" placeholder="{{@search.placeholder}}" alt="{{@img.alt}}" label="{{@field.label}}" />"#;
+        let mut parser = HtmlParser::new();
+        parser
+            .parse("index.html", html)
+            .expect("allowed inert text attrs should parse");
+        let records = parser.into_fragment_records();
+        let entry = &records.get("index.html").expect("entry record").fragments;
+
+        let attr_frags: Vec<&WebUIFragmentAttribute> = entry
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Attribute(a)) => Some(a.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attr_frags.len(), 6);
+        for attr in &attr_frags {
+            assert!(
+                !attr.template.is_empty() && attr.value.is_empty(),
+                "localized attribute `{}` must emit an attribute template, not a signal",
+                attr.name
+            );
+            let tmpl = &records
+                .get(&attr.template)
+                .expect("attr template")
+                .fragments;
+            assert!(
+                tmpl.iter()
+                    .any(|f| matches!(f.fragment.as_ref(), Some(Fragment::Message(_)))),
+                "template for `{}` must contain Fragment::Message",
+                attr.name
+            );
+        }
+
+        // Verify mixed aria-label keeps Message + Raw + Signal
+        let aria_label = attr_frags
+            .iter()
+            .find(|a| a.name == "aria-label")
+            .expect("aria-label attr");
+        let aria_parts = &records
+            .get(&aria_label.template)
+            .expect("aria-label template")
+            .fragments;
+        assert_eq!(aria_parts.len(), 3);
+        assert!(matches!(
+            aria_parts[0].fragment.as_ref(),
+            Some(Fragment::Message(m)) if m.key == "prefix"
+        ));
+        assert!(matches!(
+            aria_parts[1].fragment.as_ref(),
+            Some(Fragment::Raw(r)) if r.value == ": "
+        ));
+        assert!(matches!(
+            aria_parts[2].fragment.as_ref(),
+            Some(Fragment::Signal(s)) if s.value == "user.name"
+        ));
+    }
+
+    #[test]
+    fn test_i18n_component_whole_value_allowed_attr_emits_template_message() {
+        let mut parser = HtmlParser::new();
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "my-card",
+                "<div>{{title}}</div>",
+                None,
+                false,
+            ))
+            .expect("register component");
+        parser
+            .parse(
+                "index.html",
+                r#"<my-card title="{{@card.title}}"></my-card>"#,
+            )
+            .expect("component allowed localized attr should parse");
+        let records = parser.into_fragment_records();
+        let entry = &records.get("index.html").expect("entry").fragments;
+        let attr = entry
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Attribute(a)) if a.name == "title" => Some(a.as_ref()),
+                _ => None,
+            })
+            .expect("title attribute");
+        assert!(attr.attr_start);
+        assert!(!attr.template.is_empty());
+        assert!(attr.value.is_empty());
+        let tmpl = &records
+            .get(&attr.template)
+            .expect("attr template")
+            .fragments;
+        assert!(matches!(
+            tmpl.first().and_then(|f| f.fragment.as_ref()),
+            Some(Fragment::Message(m)) if m.key == "card.title"
+        ));
+    }
+
+    #[test]
+    fn test_i18n_title_element_text_allowed() {
+        let html = "<html><head><title>{{@page.title}}</title></head><body></body></html>";
+        let (fragments, _) = parse_and_get_fragments(html);
+        assert!(fragments.iter().any(|f| matches!(
+            f.fragment.as_ref(),
+            Some(Fragment::Message(m)) if m.key == "page.title"
+        )));
+    }
+
+    #[test]
+    fn test_i18n_rejects_disallowed_contexts() {
+        let disallowed = [
+            "<div>{{{@raw.html}}}</div>",
+            "<script>const x = \"{{@script.msg}}\";</script>",
+            "<style>body::after { content: \"{{@style.msg}}\"; }</style>",
+            "<style>/* {{@style.comment}} */</style>",
+            "<xmp>{{@xmp.msg}}</xmp>",
+            r#"<button onclick="{{@event.msg}}"></button>"#,
+            r#"<button @click="{{@event.msg}}"></button>"#,
+            r#"<a href="{{@url.msg}}"></a>"#,
+            r#"<a href="https://example.com/{{@url.path}}"></a>"#,
+            r#"<img src="{{@img.src}}" />"#,
+            r#"<form action="{{@form.action}}"></form>"#,
+            r#"<div style="{{@css.val}}"></div>"#,
+            r#"<div class="{{@css.cls}}"></div>"#,
+            r#"<div data-label="{{@data.val}}"></div>"#,
+            r#"<button ?disabled="{{@flag.val}}"></button>"#,
+            r#"<input :value="{{@prop.val}}" />"#,
+            r#"<my-card :data="{{@prop.val}}"></my-card>"#,
+        ];
+
+        for html in disallowed {
+            let mut parser = HtmlParser::new();
+            let err = parser
+                .parse("index.html", html)
+                .expect_err(&format!("expected disallowed i18n context to fail: {html}"));
+            let ParserError::Template(diag) = err else {
+                panic!("expected Template diagnostic for `{html}`, got {err:?}");
+            };
+            assert_eq!(
+                diag.error_code(),
+                Some(codes::UNSUPPORTED_MESSAGE_CONTEXT),
+                "wrong diagnostic code for `{html}`: {diag}"
+            );
+            assert!(diag.help_text().is_some(), "missing help for `{html}`");
+            assert!(
+                diag.position_line_column().is_some(),
+                "missing location for `{html}`"
+            );
+            assert!(
+                diag.snippet_text().is_some(),
+                "missing snippet for `{html}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_i18n_rejects_malformed_markers_with_location() {
+        let malformed = [
+            "<div>\n  {{@}}\n</div>",
+            "<div>\n  {{@\"quoted\"}}\n</div>",
+            "<div>\n  {{@key a b}}\n</div>",
+            "<div>\n  {{@key a b=c}}\n</div>",
+            "<div>\n  {{@key a=x a=y}}\n</div>",
+            "<div>\n  {{@key \"unclosed}}\n</div>",
+            "<div>\n  {{@key a+b}}\n</div>",
+            "<button\n  title=\"{{@key a=}}\"\n></button>",
+        ];
+
+        for html in malformed {
+            let mut parser = HtmlParser::new();
+            let err = parser
+                .parse("index.html", html)
+                .expect_err(&format!("expected malformed marker to fail: {html}"));
+            let ParserError::Template(diag) = err else {
+                panic!("expected Template diagnostic for `{html}`, got {err:?}");
+            };
+            assert_eq!(
+                diag.error_code(),
+                Some(codes::INVALID_MESSAGE_EXPRESSION),
+                "wrong code for `{html}`: {diag}"
+            );
+            assert!(diag.help_text().is_some(), "missing help for `{html}`");
+            assert_eq!(
+                diag.position_line_column().map(|(line, _)| line),
+                Some(2),
+                "expected line 2 for `{html}`, got {diag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_i18n_rejects_unsupported_legacy_plugins() {
+        use crate::plugin::fast_v2::FastV2ParserPlugin;
+        use crate::plugin::fast_v3::FastV3ParserPlugin;
+
+        for html in [
+            "<div>{{@hello}}</div>",
+            r#"<button title="{{@save}}"></button>"#,
+        ] {
+            let mut fast2 = HtmlParser::with_plugin(Box::new(FastV2ParserPlugin::new()));
+            let err2 = fast2
+                .parse("index.html", html)
+                .expect_err("FAST v2 must reject {{@key}}");
+            assert!(
+                matches!(err2, ParserError::Template(ref d) if d.error_code() == Some(codes::UNSUPPORTED_MESSAGE_PLUGIN)),
+                "unexpected FAST v2 error: {err2:?}"
+            );
+
+            let mut fast3 = HtmlParser::with_plugin(Box::new(FastV3ParserPlugin::new()));
+            let err3 = fast3
+                .parse("index.html", html)
+                .expect_err("FAST v3 must reject {{@key}}");
+            assert!(
+                matches!(err3, ParserError::Template(ref d) if d.error_code() == Some(codes::UNSUPPORTED_MESSAGE_PLUGIN)),
+                "unexpected FAST v3 error: {err3:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_i18n_w_inline_preserves_static_and_lexical_prop_isolation() {
+        use webui_protocol::i18n::{MessageArg, MessageValue};
+
+        let mut parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..ParserOptions::default()
+        });
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "i18n-badge",
+                r#"<template w-inline><span title="{{@badge.tip label}}">{{@badge.body who=who tag=unpassed}}</span></template>"#,
+                None,
+                false,
+            ))
+            .expect("register w-inline fragment");
+
+        // Caller passes static `label="New"`, dynamic `who="{{current.name}}"`, and
+        // omits `unpassed` (even if caller state had `unpassed`, lexical isolation
+        // must rewrite it to empty text literal `""`).
+        parser
+            .parse(
+                "index.html",
+                r#"<i18n-badge label="New" who="{{current.name}}"></i18n-badge>"#,
+            )
+            .expect("w-inline i18n expansion should succeed");
+        let records = parser.into_fragment_records();
+        let entry = &records.get("index.html").expect("entry").fragments;
+
+        // Check attribute template on expanded <span>
+        let title_attr = entry
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Attribute(a)) if a.name == "title" => Some(a.as_ref()),
+                _ => None,
+            })
+            .expect("title attr template");
+        let title_tmpl = &records
+            .get(&title_attr.template)
+            .expect("title tmpl")
+            .fragments;
+        let Some(Fragment::Message(tip_msg)) = title_tmpl.first().and_then(|f| f.fragment.as_ref())
+        else {
+            panic!("expected Message in title attr, got {title_tmpl:?}");
+        };
+        assert_eq!(tip_msg.key, "badge.tip");
+        assert_eq!(
+            tip_msg.args,
+            vec![MessageArg {
+                name: String::new(),
+                value: MessageValue::Text("New".into()),
+            }]
+        );
+
+        // Check body message: `who` rewritten to `current.name`, `tag` isolated to `""`
+        let body_msg = entry
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Message(m)) if m.key == "badge.body" => Some(m.as_ref()),
+                _ => None,
+            })
+            .expect("badge.body message");
+        assert_eq!(
+            body_msg.args,
+            vec![
+                MessageArg {
+                    name: "tag".into(),
+                    value: MessageValue::Text(String::new()),
+                },
+                MessageArg {
+                    name: "who".into(),
+                    value: MessageValue::Path("current.name".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_i18n_auto_inlining_skips_localized_leaves_and_call_sites() {
+        let mut parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..ParserOptions::default()
+        });
+        parser.set_inline_scriptless_light_dom(true);
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "loc-leaf",
+                "<span>{{@leaf.label}}</span>",
+                None,
+                false,
+            ))
+            .expect("register loc-leaf");
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "plain-leaf",
+                "<span>{{title}}</span>",
+                None,
+                false,
+            ))
+            .expect("register plain-leaf");
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "app-host",
+                r#"<div><loc-leaf></loc-leaf><plain-leaf title="{{@caller.title}}"></plain-leaf></div>"#,
+                None,
+                false,
+            ))
+            .expect("register app-host");
+
+        parser
+            .parse("index.html", "<app-host></app-host>")
+            .expect("parse with auto-inlining enabled");
+        let records = parser.into_fragment_records();
+        let host = &records.get("app-host").expect("app-host record").fragments;
+        let component_refs: Vec<&str> = host
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Component(c)) => Some(c.fragment_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            component_refs.contains(&"loc-leaf"),
+            "localized leaf must not be auto-inlined, refs: {component_refs:?}"
+        );
+        assert!(
+            component_refs.contains(&"plain-leaf"),
+            "call site with localized attribute must not be auto-inlined, refs: {component_refs:?}"
+        );
+    }
+
+    #[test]
+    fn test_i18n_multibyte_unicode_diagnostics_do_not_panic() {
+        let long_unicode = "é".repeat(60);
+
+        let text_html = format!("<div>{{{{@ab \"{long_unicode}}}}}</div>");
+        let mut parser = HtmlParser::new();
+        let err = parser
+            .parse("index.html", &text_html)
+            .expect_err("unterminated unicode quote must fail");
+        match err {
+            ParserError::Template(diag) => {
+                assert_eq!(diag.error_code(), Some(codes::INVALID_MESSAGE_EXPRESSION));
+                assert!(diag.snippet_text().is_some());
+            }
+            other => panic!("expected Template diagnostic, got {other:?}"),
+        }
+
+        let style_html =
+            format!("<style>body::after {{ content: \"{{{{@ab '{long_unicode}'}}}}\"; }}</style>");
+        let mut style_parser = HtmlParser::new();
+        let style_err = style_parser
+            .parse("index.html", &style_html)
+            .expect_err("unicode message in <style> must fail");
+        match style_err {
+            ParserError::Template(diag) => {
+                assert_eq!(diag.error_code(), Some(codes::UNSUPPORTED_MESSAGE_CONTEXT));
+                assert!(diag.snippet_text().is_some());
+            }
+            other => panic!("expected Template diagnostic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_i18n_w_inline_html_sensitive_and_enclosing_quote_literals() {
+        use webui_protocol::i18n::{MessageArg, MessageValue};
+
+        let mut parser = HtmlParser::with_options(ParserOptions {
+            dom_strategy: DomStrategy::Light,
+            ..ParserOptions::default()
+        });
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "i18n-hint",
+                r#"<template w-inline><span title="{{@hint label}}" aria-label='{{@hint2 label2}}'>{{@body text}}</span></template>"#,
+                None,
+                false,
+            ))
+            .expect("register w-inline fragment");
+
+        let caller = r#"<i18n-hint label='He said "OK" &lt; &amp; &gt; a }} b' label2="It's &lt;fine&gt; &amp; a }} b" text='5 &lt; 10 &amp; "quoted" a }} b'></i18n-hint>"#;
+        parser
+            .parse("index.html", caller)
+            .expect("w-inline HTML-sensitive literals should parse cleanly");
+        let records = parser.into_fragment_records();
+        let entry = &records.get("index.html").expect("entry").fragments;
+
+        let title_attr = entry
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Attribute(a)) if a.name == "title" => Some(a.as_ref()),
+                _ => None,
+            })
+            .expect("title attr template");
+        let title_tmpl = &records
+            .get(&title_attr.template)
+            .expect("title tmpl")
+            .fragments;
+        let Some(Fragment::Message(title_msg)) =
+            title_tmpl.first().and_then(|f| f.fragment.as_ref())
+        else {
+            panic!("expected Message in title attr, got {title_tmpl:?}");
+        };
+        assert_eq!(
+            title_msg.args,
+            vec![MessageArg {
+                name: String::new(),
+                value: MessageValue::Text(r#"He said "OK" < & > a }} b"#.into()),
+            }]
+        );
+
+        let aria_attr = entry
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Attribute(a)) if a.name == "aria-label" => Some(a.as_ref()),
+                _ => None,
+            })
+            .expect("aria-label attr template");
+        let aria_tmpl = &records
+            .get(&aria_attr.template)
+            .expect("aria tmpl")
+            .fragments;
+        let Some(Fragment::Message(aria_msg)) = aria_tmpl.first().and_then(|f| f.fragment.as_ref())
+        else {
+            panic!("expected Message in aria-label attr, got {aria_tmpl:?}");
+        };
+        assert_eq!(
+            aria_msg.args,
+            vec![MessageArg {
+                name: String::new(),
+                value: MessageValue::Text("It's <fine> & a }} b".into()),
+            }]
+        );
+
+        let body_msg = entry
+            .iter()
+            .find_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Message(m)) if m.key == "body" => Some(m.as_ref()),
+                _ => None,
+            })
+            .expect("body message");
+        assert_eq!(
+            body_msg.args,
+            vec![MessageArg {
+                name: String::new(),
+                value: MessageValue::Text(r#"5 < 10 & "quoted" a }} b"#.into()),
+            }]
         );
     }
 }

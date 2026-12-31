@@ -1,0 +1,16 @@
+name = "i18n"
+description = "Immutable build-time message markers with SSR, live numeric plurals, reordered arguments, and per-scope packs"
+backend = "node"
+
+[server]
+type = "webui-cli"
+plugin = "webui"
+source = "src"
+servedir = "dist"
+state = ".i18n-server/default-state.json"
+theme = "@microsoft/webui-examples-theme"
+
+[api]
+type = "node"
+entry = "server/index.mjs"
+port-offset = 1

@@ -60,6 +60,12 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
             "    route_children: &'static [aot::routes::StaticRouteNode],"
         );
     }
+    if analyzed.has_messages {
+        let _ = writeln!(
+            out,
+            "    locale_pack: Option<aot::ResolvedLocalePack<'state>>,"
+        );
+    }
     let _ = writeln!(out, "}}\n");
 
     let _ = writeln!(
@@ -81,6 +87,9 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     if analyzed.has_routes {
         let _ = writeln!(out, "            route_base_segs: 0,");
         let _ = writeln!(out, "            route_children: &[],");
+    }
+    if analyzed.has_messages {
+        let _ = writeln!(out, "            locale_pack: None,");
     }
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}\n");
@@ -122,6 +131,25 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     );
     let _ = writeln!(out, "        Ok(())");
     let _ = writeln!(out, "    }}");
+    if analyzed.has_messages {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "    #[inline]");
+        let _ = writeln!(
+            out,
+            "    fn locale_pack(&mut self) -> aot::Result<aot::ResolvedLocalePack<'state>> {{"
+        );
+        let _ = writeln!(
+            out,
+            "        if let Some(pack) = self.locale_pack {{ return Ok(pack); }}"
+        );
+        let _ = writeln!(
+            out,
+            "        let pack = aot::ResolvedLocalePack::resolve(self.root, BUILD_ID)?;"
+        );
+        let _ = writeln!(out, "        self.locale_pack = Some(pack);");
+        let _ = writeln!(out, "        Ok(pack)");
+        let _ = writeln!(out, "    }}");
+    }
     let _ = writeln!(out, "}}\n");
 }
 

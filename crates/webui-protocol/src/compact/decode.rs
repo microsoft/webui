@@ -18,20 +18,22 @@ use super::varint::{
     WupError,
 };
 use super::{
-    CompId, CompactAttrExt, CompactBodyBlock, CompactForLoop, CompactOp, CompactProtocol,
-    CompactVirtualConfig, FragId, ATTR_KIND_COND, ATTR_KIND_EMPTY, ATTR_KIND_TEMPLATE,
-    ATTR_KIND_VALUE, ATTR_WIRE_HAS_COND, ATTR_WIRE_HAS_TEMPLATE, ATTR_WIRE_HAS_VALUE, OP_ATTR,
+    CompId, CompactAttrExt, CompactBodyBlock, CompactForLoop, CompactMessage, CompactMessageArg,
+    CompactOp, CompactProtocol, CompactVirtualConfig, FragId, ATTR_KIND_COND, ATTR_KIND_EMPTY,
+    ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE, ATTR_WIRE_HAS_COND, ATTR_WIRE_HAS_TEMPLATE,
+    ATTR_WIRE_HAS_VALUE, MSG_ARG_KIND_NUMBER, MSG_ARG_KIND_PATH, MSG_ARG_KIND_TEXT, OP_ATTR,
     OP_BOUNDARY, OP_BOUNDARY_END, OP_COMPONENT, OP_COMPONENT_STYLE_SRC, OP_FOR, OP_FOR_VIRTUAL,
-    OP_IF, OP_IF_LAZY, OP_OUTLET, OP_OUTLET_STYLE_SRC, OP_PLUGIN, OP_RAW, OP_ROUTE, OP_SIGNAL_BASE,
-    PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_V2_MAGIC, PROTOCOL_V2_VERSION,
-    SEC_ASSET_STYLE_PRELOADS, SEC_BODY_BLOCK, SEC_BOUNDARIES, SEC_CLIENT_FRAGS, SEC_COMPONENTS,
-    SEC_HEADER, SEC_HYDRATION_READS, SEC_MODULE_PRELOADS, SEC_NAMED_ROOTS, SEC_ROUTES,
-    SEC_STYLE_CHUNKS, SEC_STYLE_CLOSURES, SEC_TOKENS,
+    OP_IF, OP_IF_LAZY, OP_MESSAGE, OP_OUTLET, OP_OUTLET_STYLE_SRC, OP_PLUGIN, OP_RAW, OP_ROUTE,
+    OP_SIGNAL_BASE, PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_V2_MAGIC,
+    PROTOCOL_V2_VERSION, SEC_ASSET_STYLE_PRELOADS, SEC_BODY_BLOCK, SEC_BOUNDARIES,
+    SEC_CLIENT_FRAGS, SEC_COMPONENTS, SEC_HEADER, SEC_HYDRATION_READS, SEC_MODULE_PRELOADS,
+    SEC_NAMED_ROOTS, SEC_ROUTES, SEC_STYLE_CHUNKS, SEC_STYLE_CLOSURES, SEC_TOKENS,
 };
 use crate::asset_base::validate_asset_base;
 use crate::enums::{
     CssStrategy, InitialStateStrategy, VirtualAnchor, VirtualContainerKind, VirtualMode,
 };
+use crate::i18n::{MessageArgKind, MAX_MESSAGE_ARGS};
 use crate::{ProtocolError, Result};
 
 impl CompactProtocol {
@@ -310,6 +312,8 @@ pub(crate) fn decode_body_block(
         ops,
         for_loops,
         attr_ext,
+        messages,
+        message_args,
     } = decode_op_tape(
         &mut op_tape,
         &OpTapeBounds {
@@ -335,6 +339,8 @@ pub(crate) fn decode_body_block(
         ops: ops.into_boxed_slice(),
         for_loops: for_loops.into_boxed_slice(),
         attr_ext: attr_ext.into_boxed_slice(),
+        messages: messages.into_boxed_slice(),
+        message_args: message_args.into_boxed_slice(),
         cond_tape,
         cond_offsets,
         plugin_blob,
@@ -414,6 +420,8 @@ pub(crate) struct DecodedOpTape {
     pub(crate) ops: Vec<CompactOp>,
     pub(crate) for_loops: Vec<CompactForLoop>,
     pub(crate) attr_ext: Vec<CompactAttrExt>,
+    pub(crate) messages: Vec<CompactMessage>,
+    pub(crate) message_args: Vec<CompactMessageArg>,
 }
 
 struct OpTapeBounds<'a> {
@@ -441,6 +449,8 @@ fn decode_op_tape(
     let mut ops = Vec::with_capacity(expected_ops);
     let mut for_loops = Vec::new();
     let mut attr_ext = Vec::new();
+    let mut messages = Vec::new();
+    let mut message_args = Vec::new();
 
     for _ in 0..expected_ops {
         let opcode = read_u8(input)?;
@@ -540,6 +550,7 @@ fn decode_op_tape(
                 end_offset: u32::MAX,
             },
             OP_BOUNDARY_END => CompactOp::BoundaryEnd(read_varint(input)?),
+            OP_MESSAGE => decode_message_op(input, strings, &mut messages, &mut message_args)?,
             _ => return Err(WupError::InvalidOpcode),
         };
         ops.push(op);
@@ -549,7 +560,59 @@ fn decode_op_tape(
         ops,
         for_loops,
         attr_ext,
+        messages,
+        message_args,
     })
+}
+
+fn decode_message_op(
+    input: &mut &[u8],
+    strings: &StringPool,
+    messages: &mut Vec<CompactMessage>,
+    message_args: &mut Vec<CompactMessageArg>,
+) -> std::result::Result<CompactOp, WupError> {
+    let slot = read_varint(input)?;
+    let key = StrId(read_varint(input)?);
+    if key.is_empty() {
+        return Err(WupError::InvalidStructure);
+    }
+    if !strings.contains(key) {
+        return Err(WupError::OutOfBoundsId);
+    }
+    let args_len = read_varint(input)? as usize;
+    if args_len > MAX_MESSAGE_ARGS {
+        return Err(WupError::InvalidStructure);
+    }
+    if args_len.saturating_mul(3) > input.len() {
+        return Err(WupError::UnexpectedEof);
+    }
+    let args_start = u32::try_from(message_args.len()).map_err(|_| WupError::VarintOverflow)?;
+    for _ in 0..args_len {
+        let kind = match read_u8(input)? {
+            MSG_ARG_KIND_PATH => MessageArgKind::Path,
+            MSG_ARG_KIND_TEXT => MessageArgKind::Text,
+            MSG_ARG_KIND_NUMBER => MessageArgKind::Number,
+            _ => return Err(WupError::InvalidFlag),
+        };
+        let name = StrId(read_varint(input)?);
+        let value = StrId(read_varint(input)?);
+        if !strings.contains(name) || !strings.contains(value) {
+            return Err(WupError::OutOfBoundsId);
+        }
+        if args_len > 1 && name.is_empty() {
+            return Err(WupError::InvalidStructure);
+        }
+        message_args.push(CompactMessageArg { name, kind, value });
+    }
+    let idx = u32::try_from(messages.len()).map_err(|_| WupError::VarintOverflow)?;
+    let args_len_u32 = u32::try_from(args_len).map_err(|_| WupError::VarintOverflow)?;
+    messages.push(CompactMessage {
+        slot,
+        key,
+        args_start,
+        args_len: args_len_u32,
+    });
+    Ok(CompactOp::Message(idx))
 }
 
 fn decode_attr_op(

@@ -32,6 +32,7 @@ pub(crate) struct SelectionInput<'protocol, 'state> {
     pub(crate) resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
     pub(crate) index: &'protocol LazyIndex,
     pub(crate) state: StateRef<'state>,
+    pub(crate) i18n_pack_source: Option<StateRef<'state>>,
     pub(crate) entry: &'protocol str,
     pub(crate) request_path: &'protocol str,
     pub(crate) routes: &'protocol route_matcher::CompiledRouteIndex,
@@ -119,6 +120,7 @@ impl<'protocol, 'state> Selection<'protocol, 'state> {
             scope: &self.scopes[self.scopes.len() - 1],
             loops: &self.loops,
             state: self.input.state,
+            i18n_pack_source: self.input.i18n_pack_source,
         }
     }
 

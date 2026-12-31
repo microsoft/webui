@@ -210,6 +210,46 @@ fn test_build_with_custom_entry() {
 }
 
 #[test]
+fn test_build_without_i18n_omits_manifest_and_compile_locale_works() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("index.html"), "<h1>Plain</h1>").unwrap();
+
+    let result = build(JsBuildOptions {
+        app_dir: dir.path().to_string_lossy().to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(result.i18n_manifest_json.is_none());
+
+    let mut prepared = prepare_build(JsBuildOptions {
+        app_dir: dir.path().to_string_lossy().to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    let finished = prepared.finish(JsFinishBuildOptions::default()).unwrap();
+    assert!(finished.i18n_manifest_json.is_none());
+
+    let manifest = serde_json::json!({
+        "server": {
+            "id": format!("sha256:{}", "a".repeat(64)),
+            "messages": [{ "key": "hello", "args": [], "slot": 0 }]
+        },
+        "client": {}
+    });
+    let compiled_json = compile_locale(
+        manifest.to_string(),
+        "en".to_string(),
+        r#"{"hello":"Hello"}"#.to_string(),
+    )
+    .unwrap();
+    let compiled: serde_json::Value = serde_json::from_str(&compiled_json).unwrap();
+    assert_eq!(compiled["server"]["locale"], "en");
+    assert_eq!(compiled["server"]["messages"][0], "Hello");
+    assert!(compile_locale("{bad".into(), "en".into(), "{}".into()).is_err());
+    assert!(compile_locale(manifest.to_string(), "en".into(), "{bad".into()).is_err());
+}
+
+#[test]
 fn test_build_missing_app_dir() {
     let options = JsBuildOptions {
         app_dir: "/nonexistent/path".to_string(),

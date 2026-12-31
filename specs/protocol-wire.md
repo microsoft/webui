@@ -3,6 +3,10 @@
 > Authoritative wire contract for WebUI `protocol.bin` (monolithic `WUP2`) and route-split `CompactShard` (`WUSHD02`) artifacts.
 > Defining implementation: `crates/webui-protocol/src/compact/`.
 
+The [i18n contract](i18n.md) defines the separate, release-specific message
+data addressed by `OP_MESSAGE`. WUP2 version 3 requires rebuilding version 2
+protocols, shells and shards with the matching compiler.
+
 ## Goals & Architectural Invariants
 
 1. **Zero external runtime schema/codec dependencies** — no `prost`, no Protobuf 3 tag/length framing, no generated message wrappers.
@@ -17,7 +21,7 @@
 | Offset | Size | Field | Value |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `\x00WUPR002` (monolithic), `\x00WUSHL02` (shell), or `\x00WUSHD02` (shard) |
-| 8 | 2 | `version` | `2u16` (little-endian) |
+| 8 | 2 | `version` | `3u16` (little-endian) |
 | 10 | 2 | `flags` | `0u16` (little-endian; non-zero reserved flags are rejected) |
 
 The leading `0x00` byte is illegal in Protobuf 3 field tags, guaranteeing immediate rejection in both directions when stale artifacts are mismatched against a runtime.
@@ -35,7 +39,7 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
 | Section ID | Constant | Scope | Contents |
 |---:|---|---|---|
 | `0x01` | `SEC_HEADER` | Monolithic / Shell | `build_id`, `asset_base`, `css_strategy`, `initial_state_strategy`, `component_render_css: StrId` |
-| `0x02` | `SEC_BODY_BLOCK` | Monolithic / Shell / Shard | Self-contained `CompactBodyBlock` (string pool, prop overrides, slot offsets/flags, `op_tape`, `for_loops`, `attr_ext`, `cond_tape`, `plugin_blob`, `virtual_configs`) |
+| `0x02` | `SEC_BODY_BLOCK` | Monolithic / Shell / Shard | Self-contained `CompactBodyBlock` (string pool, prop overrides, slot offsets/flags, `op_tape`, `for_loops`, `attr_ext`, `messages`, `message_args`, `cond_tape`, `plugin_blob`, `virtual_configs`) |
 | `0x03` | `SEC_NAMED_ROOTS` | Monolithic / Shell | Sorted `(name: StrId, slot: FragId)` entries for externally addressable roots (entries, component tags, style closure roots, client fragments, lazy `<if>` targets) |
 | `0x04` | `SEC_COMPONENTS` | Monolithic / Shell | Sorted `CompactComponent` records (`CompId` = dense array index) + flattened `hydration_keys` / `navigation_keys` `StrId` runs |
 | `0x05` | `SEC_ROUTES` | Monolithic / Shell | Flat `CompactRoute` records, flattened `route_children: [u32]`, and flattened `cache_tags` / `invalidates` `StrId` runs |
@@ -54,13 +58,14 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
 
 1. **`StringPool` (`blob: Box<str>`, `offsets: Box<[u32]>`):**
    - Single contiguous UTF-8 byte blob validated once via `std::str::from_utf8` + O(1) `is_char_boundary` offset checks.
-   - `StrId(0)` is implicitly `""`.
+   - `StrId(0)` is the sole canonical representation of `""`; noncanonical zero-length numbered entries (`len == 0` for `StrId(1..=count)`) are rejected at decode.
    - `StrId(1..=K)` hold raw `!attr_skip` attribute names whose camelCase component prop name differs from the raw attribute name, paired 1:1 with `prop_name_overrides: Box<[StrId]>` so runtime `body.prop_name(id)` is a single branch + array index with zero hashing or allocation.
    - Remaining strings are frequency-tiered (`1..=127` 1-byte varints, `128..=16_383` 2-byte varints, tail) and sorted lexicographically within each tier for deterministic LZ77/brotli clustering.
 2. **Dense `FragId` slots & 12-byte `CompactOp` arena:**
    - Named roots occupy the lowest dense `FragId(0..named_count)`; all internal synthetic IDs (`if-*`, `for-*`, `attr-*`, route content, boundary fallbacks) are omitted from the wire and string pool.
    - `slot_flags` precomputes `SLOT_FLAG_CONTAINS_BOUNDARY`, `SLOT_FLAG_HAS_ROUTES`, `SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR`, and (for malformed/test dangling targets only) `SLOT_FLAG_MISSING`.
    - `op_tape` encodes each `CompactOp` with a 1-byte opcode followed by LEB128 `u32` operands (zero field tags, zero nested length prefixes).
+   - `OP_MESSAGE` (`0x13`) encodes a localized message instruction inline in `op_tape` as `[slot: varint][key: StrId][args_len: varint]` followed by `args_len` triples `[kind: u8 (0=Path, 1=Text, 2=Number)][name: StrId][value: StrId]`, reconstructing the flat `messages` and `message_args` side tables on decode with zero extra wire bytes when no messages are present. Non-empty `key`, `args_len <= MAX_MESSAGE_ARGS` (16), valid `kind`, in-bounds `StrId`s, and non-empty `name` for multi-argument calls are enforced during decode.
 3. **Single-Register Short-Circuit Condition Bytecode (`cond_tape`):**
    - Flat byte stream evaluated iteratively with a single `bool` accumulator (`acc`), zero heap allocations, and exact JS/WebUI short-circuit semantics (`COND_OP_AND_SKIP(skip)` / `COND_OP_OR_SKIP(skip)` jump forward over RHS when `acc` already determines the result).
    - Invalid authoring conditions (`> 5` logical operators or mixed `&&`/`||`) carry a leading `COND_OP_ERR_TOO_MANY(n)` or `COND_OP_ERR_MIXED` opcode so runtime evaluation fails in O(1) while `to_ir()` reconstructs the original AST losslessly.
@@ -83,5 +88,5 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
 
 - All LEB128 varints reject >5 bytes and non-canonical overflow bits (`byte[4] > 0x0F`).
 - Every section length is checked against remaining input bytes before reading; counts never pre-allocate unbounded `Vec`s from untrusted varints.
-- Every `StrId`, `FragId`, `CompId`, `CondId`, `ForLoop`, `AttrExt`, `Route`, `Boundary`, and slice `(start, len)` span is bounds-checked during decode before returning `Ok(CompactProtocol)`.
+- Every `StrId`, `FragId`, `CompId`, `CondId`, `ForLoop`, `AttrExt`, `Message`, `MessageArg`, `Route`, `Boundary`, and slice `(start, len)` span is bounds-checked during decode before returning `Ok(CompactProtocol)`.
 - Unknown `StateProjectionMode` values fail-safe to `StateProjectionMode::All` (complete state) rather than silently dropping hydration state.

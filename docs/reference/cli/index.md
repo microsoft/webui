@@ -760,6 +760,30 @@ script URLs; there is no additional streaming manifest input. Authored module
 scripts with `fetchpriority="low"` are excluded from automatic modulepreload
 hints so deferred application code does not get promoted into the head.
 
+### `webui i18n`
+
+Templates using [localized messages](/learn/directives/signals#localized-messages)
+produce `i18n-manifest.json` beside the protocol. Compile a resolved catalog
+for each language against that same manifest. You do not need to compile the
+app or bundle JavaScript again for each language.
+
+```bash
+webui build ./src --plugin webui --out ./dist
+webui i18n --manifest ./dist/i18n-manifest.json --locale en-US --catalog ./locales/en-US.json --out ./packs/en-US
+```
+
+All four flags are required. `--locale` takes a language with optional
+script and region, for example `es-419` or `zh-Hant-TW`. `--catalog` takes
+a flat JSON object. Missing translations, incompatible placeholders or
+invalid plural forms fail the command. Supply fallback messages before
+compilation. Extra keys not used by the app are omitted.
+
+Use `server.json` as the value of `$webui.i18n` in render state. Publish
+only the necessary `client/<hex>.json` packs to the browser. The file name
+is the scope ID without its `sha256:` prefix. Scope IDs describe compatibility,
+not the wording: use release- and language-specific URLs. Keep the manifest
+and server pack out of public page bundles.
+
 ### `webui inspect`
 
 Inspect a `protocol.bin` file by converting it to JSON and printing to stdout. Useful for debugging and piping to tools like `jq`.
@@ -1170,7 +1194,7 @@ dist/
 └── nav-bar.css         # Component CSS (Link strategy or .link.css override)
 ```
 
-With `--css style` or `--css module`, only `protocol.bin` is written unless individual components opt into external files with `<component>.link.css`.
+With `--css style` or `--css module`, no CSS files are written unless individual components opt into external files with `<component>.link.css`. Localized templates also emit `i18n-manifest.json`.
 
 ### protocol.bin
 

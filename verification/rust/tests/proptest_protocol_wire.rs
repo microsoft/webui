@@ -206,6 +206,34 @@ proptest! {
     }
 
     #[test]
+    fn localized_operands_roundtrip_without_interpreting_values(
+        key in arb_ident(),
+        path in arb_ident(),
+        literal in ".{0,64}",
+        slot in 0..10000u32,
+    ) {
+        use webui_protocol::i18n::{MessageArg, MessageUse, MessageValue};
+        use webui_protocol::web_ui_fragment::Fragment;
+        let site = MessageUse {
+            key,
+            args: vec![
+                MessageArg {name:"count".into(), value:MessageValue::Path(path)},
+                MessageArg {name:"label".into(), value:MessageValue::Text(literal)},
+            ],
+            slot,
+        };
+        let mut input = WebUIProtocol::default();
+        input.fragments.insert("index.html".into(), FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment {fragment: Some(Fragment::Message(Box::new(site)))}],
+        });
+        let bytes = input.to_bytes().expect("encode");
+        let output = WebUIProtocol::from_bytes(&bytes).expect("decode");
+        prop_assert_eq!(&output.fragments, &input.fragments);
+        prop_assert_eq!(output.to_bytes().expect("re-encode"), bytes);
+    }
+
+    #[test]
     fn arbitrary_bytes_never_panic_on_decode(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
         if let Ok(compact) = CompactProtocol::from_bytes(&bytes) {
             let reencoded = compact.to_bytes().expect("re-encode valid decoded compact");
@@ -227,7 +255,7 @@ proptest! {
         };
         let mut buf = Vec::with_capacity(12 + tail.len());
         buf.extend_from_slice(magic);
-        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&webui_protocol::PROTOCOL_V2_VERSION.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&tail);
         let _ = CompactProtocol::from_bytes(&buf);
@@ -280,8 +308,7 @@ fn component_optional_zero_vs_none_is_preserved() {
             ..Default::default()
         },
     );
-    let decoded = WebUIProtocol::from_bytes(&proto.to_bytes().expect("encode"))
-        .expect("decode");
+    let decoded = WebUIProtocol::from_bytes(&proto.to_bytes().expect("encode")).expect("decode");
     assert_eq!(decoded.components["c-none"].navigation_mode, None);
     assert_eq!(decoded.components["c-zero"].navigation_mode, Some(0));
     assert_eq!(std::mem::size_of::<CompactOp>(), 12);

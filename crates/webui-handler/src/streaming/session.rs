@@ -588,10 +588,111 @@ impl PersistentRenderState {
     }
 }
 
+/// Maximum non-pack slack bytes allowed when pinning a superseded request tape
+/// solely for `$webui.i18n`. Larger superseded tapes have only the raw
+/// `$webui.i18n` span compacted into a standalone tape so the old request drops.
+#[cfg(feature = "streaming-tape")]
+const MAX_PINNED_I18N_TAPE_SLACK_BYTES: usize = 4096;
+
+/// Immutable `$webui.i18n` locale pack pinned at streaming `start`.
+///
+/// Later `resume` overlays may update ordinary state (and non-i18n `$webui`
+/// fields such as `assetBase`), but cannot replace or inject the document's
+/// locale pack. Nonlocalized streams store `Absent` with zero allocation, and
+/// tape-backed streams share the base `Arc<OwnedJsonTape>` until a rebase would
+/// leave disproportionate superseded request bytes pinned.
+enum FrozenI18nPack {
+    Unset,
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+    Absent,
+    #[cfg(feature = "streaming-tape")]
+    Tape(Arc<OwnedJsonTape>),
+    #[cfg(feature = "streaming-tape")]
+    StandaloneTape(Box<OwnedJsonTape>),
+    #[cfg(feature = "serde-json")]
+    Json(Value),
+}
+
+impl FrozenI18nPack {
+    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+    fn capture(state: &mut SessionState) -> Self {
+        #[cfg(feature = "serde-json")]
+        if let Some(pack) = state.take_json_i18n() {
+            return Self::Json(pack);
+        }
+        #[cfg(feature = "streaming-tape")]
+        if let Some(tape) = state.retained_base_tape() {
+            if crate::i18n::ResolvedLocalePack::source(tape.root()).is_some() {
+                return Self::Tape(Arc::clone(tape));
+            }
+        }
+        Self::Absent
+    }
+
+    /// Release a superseded request tape after `state` rebases onto a new base
+    /// tape when pinning the old tape would retain disproportionate slack.
+    #[cfg(feature = "streaming-tape")]
+    fn release_superseded_tape(&mut self, state: &SessionState) -> Result<()> {
+        let Self::Tape(tape) = self else {
+            return Ok(());
+        };
+        if state
+            .retained_base_tape()
+            .is_some_and(|base| Arc::ptr_eq(base, tape))
+        {
+            return Ok(());
+        }
+        let Some(raw_pack) = tape
+            .root()
+            .as_object()
+            .and_then(|root| root.get(crate::STATE_INJECT_KEY))
+            .and_then(StateRef::as_object)
+            .and_then(|webui| webui.get_raw_json("i18n"))
+        else {
+            return Err(HandlerError::Invariant(
+                "lost pinned streaming locale pack".into(),
+            ));
+        };
+        let slack = tape.raw_json().len().saturating_sub(raw_pack.len());
+        if slack <= MAX_PINNED_I18N_TAPE_SLACK_BYTES && slack.saturating_mul(4) <= raw_pack.len() {
+            return Ok(());
+        }
+        let compact = OwnedJsonTape::parse_str(raw_pack)
+            .map_err(super::snapshot::borrowed_tape_parse_error)?;
+        *self = Self::StandaloneTape(Box::new(compact));
+        Ok(())
+    }
+
+    fn as_pack_source(&self) -> Option<StateRef<'_>> {
+        match self {
+            Self::Unset => None,
+            #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+            Self::Absent => Some(StateRef::null()),
+            #[cfg(feature = "streaming-tape")]
+            Self::Tape(tape) => Some(
+                crate::i18n::ResolvedLocalePack::source(tape.root()).unwrap_or_else(StateRef::null),
+            ),
+            #[cfg(feature = "streaming-tape")]
+            Self::StandaloneTape(tape) => Some(tape.root()),
+            #[cfg(feature = "serde-json")]
+            Self::Json(value) => Some(StateRef::from_json_value(value)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StepState<'state> {
+    state_ref: StateRef<'state>,
+    i18n_pack_source: Option<StateRef<'state>>,
+    #[cfg(feature = "serde-json")]
+    root_json_value: Option<&'state Value>,
+}
+
 pub(crate) struct SessionCore {
     pub(crate) vm: ContinuationVm,
     state_plan: Option<Arc<ContinuationStatePlan>>,
     frozen_state: SessionState,
+    frozen_i18n: FrozenI18nPack,
     started: bool,
     pub(crate) done: bool,
     failed: bool,
@@ -702,6 +803,7 @@ impl SessionCore {
             vm: ContinuationVm::new(entry_id, protocol)?,
             state_plan,
             frozen_state: SessionState::empty(),
+            frozen_i18n: FrozenI18nPack::Unset,
             started: false,
             done: false,
             failed: false,
@@ -733,6 +835,7 @@ impl SessionCore {
             HandlerError::Invariant("streaming session is missing its state plan".to_string())
         })?;
         self.frozen_state.init(state, plan)?;
+        self.frozen_i18n = FrozenI18nPack::capture(&mut self.frozen_state);
         self.started = true;
         self.run_step(call, StepGoal::NextBoundary, None)
     }
@@ -781,6 +884,9 @@ impl SessionCore {
                 plan,
                 &mut self.streaming.range_state.changed_keys,
             )?;
+            #[cfg(feature = "streaming-tape")]
+            self.frozen_i18n
+                .release_superseded_tape(&self.frozen_state)?;
             self.record_state_change(changed)?;
         }
         match kind {
@@ -854,9 +960,12 @@ impl SessionCore {
         let protocol = call.protocol;
         let result = self.with_context(
             call,
-            state,
-            #[cfg(feature = "serde-json")]
-            json_value,
+            StepState {
+                state_ref: state,
+                i18n_pack_source: None,
+                #[cfg(feature = "serde-json")]
+                root_json_value: json_value,
+            },
             |vm, context| {
                 let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
                 while !status.done {
@@ -948,9 +1057,12 @@ impl SessionCore {
         let handler = call.handler;
         let result = self.with_context(
             call,
-            patch,
-            #[cfg(feature = "serde-json")]
-            json_patch,
+            StepState {
+                state_ref: patch,
+                i18n_pack_source: None,
+                #[cfg(feature = "serde-json")]
+                root_json_value: json_patch,
+            },
             |_, context| {
                 let sequence = super::streaming_state(context)?.next_record_sequence;
                 handler.emit_streaming_state_update(sequence, target, context)?;
@@ -960,6 +1072,7 @@ impl SessionCore {
         if result.is_err() {
             self.failed = true;
             self.frozen_state = SessionState::empty();
+            self.frozen_i18n = FrozenI18nPack::Unset;
         }
         result
     }
@@ -994,13 +1107,17 @@ impl SessionCore {
         ) -> Result<StreamStatus>,
     ) -> Result<StreamStatus> {
         let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
+        let i18n = std::mem::replace(&mut self.frozen_i18n, FrozenI18nPack::Unset);
         let result = {
             let view = state.view();
             self.with_context(
                 call,
-                view.as_state_ref(),
-                #[cfg(feature = "serde-json")]
-                view.as_json_value(),
+                StepState {
+                    state_ref: view.as_state_ref(),
+                    i18n_pack_source: i18n.as_pack_source(),
+                    #[cfg(feature = "serde-json")]
+                    root_json_value: view.as_json_value(),
+                },
                 operation,
             )
         };
@@ -1014,6 +1131,7 @@ impl SessionCore {
                 }
                 if !status.done {
                     self.frozen_state = state;
+                    self.frozen_i18n = i18n;
                 }
                 self.done = status.done;
                 self.awaiting_advance = awaiting_advance_on_open && !status.done;
@@ -1036,6 +1154,7 @@ impl SessionCore {
         let deferred = self.vm.take_deferred(instance_id)?;
         let declaration_id = deferred.target.declaration_id;
         let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
+        let i18n = std::mem::replace(&mut self.frozen_i18n, FrozenI18nPack::Unset);
         let SessionCall {
             handler,
             protocol,
@@ -1091,9 +1210,12 @@ impl SessionCore {
             let view = state.view();
             self.with_context(
                 direct_call,
-                view.as_state_ref(),
-                #[cfg(feature = "serde-json")]
-                view.as_json_value(),
+                StepState {
+                    state_ref: view.as_state_ref(),
+                    i18n_pack_source: i18n.as_pack_source(),
+                    #[cfg(feature = "serde-json")]
+                    root_json_value: view.as_json_value(),
+                },
                 |vm, context| {
                     emit_deferred_direct(
                         vm,
@@ -1130,9 +1252,12 @@ impl SessionCore {
             let view = state.view();
             let res = self.with_context(
                 dispatch_call,
-                view.as_state_ref(),
-                #[cfg(feature = "serde-json")]
-                view.as_json_value(),
+                StepState {
+                    state_ref: view.as_state_ref(),
+                    i18n_pack_source: i18n.as_pack_source(),
+                    #[cfg(feature = "serde-json")]
+                    root_json_value: view.as_json_value(),
+                },
                 |vm, context| {
                     vm.begin_deferred_body(target, mode, context)?;
                     let step = vm.advance(StepGoal::CommitBoundary, handler, protocol, context)?;
@@ -1201,6 +1326,7 @@ impl SessionCore {
         match commit_result {
             Ok(()) => {
                 self.frozen_state = state;
+                self.frozen_i18n = i18n;
                 self.awaiting_advance = false;
                 Ok(StreamStatus {
                     boundary: None,
@@ -1224,13 +1350,18 @@ impl SessionCore {
     fn with_context<'data, 'state, T>(
         &mut self,
         call: SessionCall<'_, 'data>,
-        state_ref: StateRef<'state>,
-        #[cfg(feature = "serde-json")] root_json_value: Option<&'state Value>,
+        step_state: StepState<'state>,
         operation: impl for<'output> FnOnce(
             &mut ContinuationVm,
             &mut WebUIProcessContext<'data, 'state, 'output>,
         ) -> Result<T>,
     ) -> Result<T> {
+        let StepState {
+            state_ref,
+            i18n_pack_source,
+            #[cfg(feature = "serde-json")]
+            root_json_value,
+        } = step_state;
         let SessionCall {
             protocol,
             #[cfg(feature = "shards")]
@@ -1296,6 +1427,8 @@ impl SessionCore {
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
+            locale_pack: None,
+            i18n_pack_source,
             head_end_emitted: render.head_end_emitted,
             body_start_emitted: render.body_start_emitted,
             component_asset_styles_emitted: render.component_asset_styles_emitted,

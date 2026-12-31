@@ -1103,6 +1103,9 @@ fn validate_single_compact_slot(
                     )));
                 }
             },
+            CompactOp::Message(msg_idx) => {
+                validate_compact_message(info.fragment_id, body, msg_idx)?;
+            }
             _ => {}
         }
     }
@@ -1119,6 +1122,57 @@ fn validate_single_compact_slot(
             cursor.offset,
             info.edge_words.len()
         )));
+    }
+    Ok(())
+}
+
+fn validate_compact_message(
+    fragment_id: &str,
+    body: &CompactBodyBlock,
+    msg_idx: u32,
+) -> Result<()> {
+    let msg = body.messages.get(msg_idx as usize).ok_or_else(|| {
+        shard_validation_error(format!(
+            "fragment `{fragment_id}` bad message idx {msg_idx}"
+        ))
+    })?;
+    if msg.key.is_empty() || !body.strings.contains(msg.key) {
+        return Err(shard_validation_error(format!(
+            "fragment `{fragment_id}` message {msg_idx} has invalid key StrId"
+        )));
+    }
+    let args_len = msg.args_len as usize;
+    if args_len > crate::i18n::MAX_MESSAGE_ARGS {
+        return Err(shard_validation_error(format!(
+            "fragment `{fragment_id}` message {msg_idx} exceeds MAX_MESSAGE_ARGS"
+        )));
+    }
+    let args_end = (msg.args_start as usize)
+        .checked_add(args_len)
+        .ok_or_else(|| {
+            shard_validation_error(format!(
+                "fragment `{fragment_id}` message {msg_idx} args span overflow"
+            ))
+        })?;
+    let args = body
+        .message_args
+        .get(msg.args_start as usize..args_end)
+        .ok_or_else(|| {
+            shard_validation_error(format!(
+                "fragment `{fragment_id}` message {msg_idx} args out of range"
+            ))
+        })?;
+    for arg in args {
+        if !body.strings.contains(arg.name) || !body.strings.contains(arg.value) {
+            return Err(shard_validation_error(format!(
+                "fragment `{fragment_id}` message {msg_idx} arg has out-of-range StrId"
+            )));
+        }
+        if args_len > 1 && arg.name.is_empty() {
+            return Err(shard_validation_error(format!(
+                "fragment `{fragment_id}` message {msg_idx} has unnamed arg in multi-arg call"
+            )));
+        }
     }
     Ok(())
 }
@@ -1314,5 +1368,186 @@ mod tests {
         let (mut shell, _, _, _) = sample_shell_and_shard();
         shell.shards[0].depends_on.push(1); // self-cycle
         assert!(validate_protocol_shell(&shell).is_err());
+    }
+
+    #[test]
+    fn shell_and_shard_message_local_pools_roundtrip_and_validate() {
+        use crate::i18n::{MessageArg, MessageArgKind, MessageUse, MessageValue, MAX_MESSAGE_ARGS};
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment {
+                        fragment: Some(crate::web_ui_fragment::Fragment::Message(Box::new(
+                            MessageUse {
+                                key: "shell.title".to_string(),
+                                args: vec![MessageArg {
+                                    name: String::new(),
+                                    value: MessageValue::Text("WebUI".to_string()),
+                                }],
+                                slot: 0,
+                            },
+                        ))),
+                    },
+                    WebUIFragment {
+                        fragment: Some(crate::web_ui_fragment::Fragment::Route(Box::new(
+                            WebUIFragmentRoute {
+                                path: "/mail".to_string(),
+                                fragment_id: "mail-page".to_string(),
+                                ..Default::default()
+                            },
+                        ))),
+                    },
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "mail-page".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(crate::web_ui_fragment::Fragment::Message(Box::new(
+                        MessageUse {
+                            key: "mail.unread".to_string(),
+                            args: vec![
+                                MessageArg {
+                                    name: "count".to_string(),
+                                    value: MessageValue::Path("inbox.unread".to_string()),
+                                },
+                                MessageArg {
+                                    name: "limit".to_string(),
+                                    value: MessageValue::Number("99".to_string()),
+                                },
+                            ],
+                            slot: 1,
+                        },
+                    ))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.build_id =
+            "sha256:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string();
+
+        let sorted_ids = vec!["index.html".to_string(), "mail-page".to_string()];
+        let owners = vec![0u32, 1u32];
+        let mut lowered = lower_sharded_ir(&ir, &sorted_ids, &owners, 1).expect("lower");
+        let (mail_slots, mail_body) = lowered.shard_bodies.remove(0);
+
+        let shard = ProtocolShard {
+            build_id: ir.build_id.as_str().into(),
+            shard_id: 1,
+            name: "mail".into(),
+            depends_on: Box::default(),
+            global_slots: mail_slots.into_boxed_slice(),
+            body: mail_body,
+        };
+        let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
+        let shard_hash = sha256_prefixed(&shard_bytes);
+
+        let route_idx = lowered.route_idx_by_pos[&(0, 1)];
+        let shell = ProtocolShell {
+            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+            catalog: lowered.catalog,
+            entry_id: "index.html".to_string(),
+            shell_global_slots: lowered.shell_global_slots,
+            directory: vec![
+                ShardFragmentInfo {
+                    fragment_id: "index.html".to_string(),
+                    owner_shard: 0,
+                    local_slot: 0,
+                    edge_words: vec![1, ShardEdgeKind::Route as u32, route_idx],
+                    flags: SHARD_FLAG_REACHES_ROUTE | SHARD_FLAG_HAS_DIRECT_ROUTE,
+                    fragment_count: 2,
+                },
+                ShardFragmentInfo {
+                    fragment_id: "mail-page".to_string(),
+                    owner_shard: 1,
+                    local_slot: 0,
+                    edge_words: Vec::new(),
+                    flags: 0,
+                    fragment_count: 1,
+                },
+            ],
+            shards: vec![ProtocolShardDescriptor {
+                shard_id: 1,
+                name: "mail".to_string(),
+                href: format!(
+                    "protocol-shards/shard.mail.{}.bin",
+                    sha256_hex(&shard_bytes)
+                ),
+                content_hash: shard_hash,
+                byte_length: u32::try_from(shard_bytes.len()).expect("len"),
+                depends_on: Vec::new(),
+                record_count: 1,
+            }],
+            boundaries: Vec::new(),
+            has_virtual_repeats: false,
+            misplaced_streaming_root_openings: false,
+        };
+        let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
+
+        let decoded_shell = decode_protocol_shell(&shell_bytes).expect("decode shell");
+        assert_eq!(decoded_shell.catalog.body.messages.len(), 1);
+        let shell_msg = decoded_shell.catalog.body.messages[0];
+        assert_eq!(decoded_shell.catalog.str(shell_msg.key), "shell.title");
+        assert_eq!(decoded_shell.catalog.body.message_args(&shell_msg).len(), 1);
+
+        let decoded_shard = decode_protocol_shard(
+            &shard_bytes,
+            &decoded_shell.catalog.build_id,
+            &decoded_shell.shards[0],
+            &decoded_shell.directory,
+            &decoded_shell.catalog,
+        )
+        .expect("decode shard");
+        assert_eq!(decoded_shard.body.messages.len(), 1);
+        let shard_msg = decoded_shard.body.messages[0];
+        assert_eq!(shard_msg.slot, 1);
+        assert_eq!(decoded_shard.body.str(shard_msg.key), "mail.unread");
+        let shard_args = decoded_shard.body.message_args(&shard_msg);
+        assert_eq!(shard_args.len(), 2);
+        assert_eq!(shard_args[0].kind, MessageArgKind::Path);
+        assert_eq!(decoded_shard.body.str(shard_args[0].value), "inbox.unread");
+        assert_eq!(shard_args[1].kind, MessageArgKind::Number);
+        assert_eq!(decoded_shard.body.str(shard_args[1].value), "99");
+
+        // In-memory shard validation rejects corrupted message side-table entries.
+        let mut slot_by_id = HashMap::new();
+        for (i, info) in decoded_shell.directory.iter().enumerate() {
+            slot_by_id.insert(
+                info.fragment_id.as_str(),
+                u32::try_from(i).unwrap_or(u32::MAX),
+            );
+        }
+        let view = SliceDirectoryView {
+            directory: &decoded_shell.directory,
+            slot_by_id: &slot_by_id,
+        };
+        let mut bad_shard = decoded_shard.clone();
+        bad_shard.body.messages[0].args_len =
+            u32::try_from(MAX_MESSAGE_ARGS + 1).unwrap_or(u32::MAX);
+        assert!(validate_protocol_shard_with_view(
+            &bad_shard,
+            &decoded_shell.catalog.build_id,
+            &decoded_shell.shards[0],
+            &view,
+            &decoded_shell.catalog,
+        )
+        .is_err());
+
+        let mut bad_idx_shard = decoded_shard;
+        bad_idx_shard.body.ops[0] = CompactOp::Message(99);
+        assert!(validate_protocol_shard_with_view(
+            &bad_idx_shard,
+            &decoded_shell.catalog.build_id,
+            &decoded_shell.shards[0],
+            &view,
+            &decoded_shell.catalog,
+        )
+        .is_err());
     }
 }

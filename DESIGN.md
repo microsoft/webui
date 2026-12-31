@@ -123,6 +123,16 @@ renderer or turn a template section into a component. Lazy regions do not use
 delivery at all: they compile into bundler-split ES modules
 (`aot/lazy/*.client.mjs`) loaded on demand through per-owner dynamic loaders.
 
+Localized text has a separate, immutable input. The application compiler
+assigns slots independently for the server graph and each browser consumer.
+A release step checks translations against those slots, folds constant
+operands and emits data, not executable translation code. The product selects
+and loads one release and language per document, including worker renders.
+Only ordinary scoped operands participate in projection and reactive updates.
+An adopted label needs no work; a label that can be created later is prepared
+on an inert template before cloning. Registration can outlive its locale data,
+so asynchronous entry points must establish readiness again after eviction.
+
 ## Compilation and artifact ownership
 
 ### Source discovery and parsing
@@ -737,6 +747,7 @@ engineering another; they are not public application-authoring guides.
 | Projection boundary, manifest identity, and hash contract | [`specs/projection.md`](specs/projection.md); `crates/webui-{projection,client-build}/src/`, `crates/webui-protocol/src/projection_manifest.rs` |
 | Component asset ownership, registration, and publication | [`specs/component-assets.md`](specs/component-assets.md); `crates/webui/src/component_assets/`, `crates/webui/src/component_asset_output.rs`, `packages/webui-framework/src/component-asset/` |
 | Parser directives, inlining, and build diagnostics | [`specs/template-syntax-and-diagnostics.md`](specs/template-syntax-and-diagnostics.md); `crates/webui-parser/src/`, `docs/learn/directives/` |
+| Immutable translations, release contracts and scope lifetime | [`specs/i18n.md`](specs/i18n.md) |
 | State paths, expression coercion, and canonical JSON | [`specs/expressions-and-state.md`](specs/expressions-and-state.md); `crates/webui-state/src/`, `crates/webui-expressions/src/`, `docs/learn/state-management/index.md` |
 | CSS minification, style closures, bundling, and tokens | [`specs/css-and-tokens.md`](specs/css-and-tokens.md); `crates/webui-css/src/`, `crates/webui-tokens/src/` |
 | Routing specificity, partials, and C FFI ABI | [`specs/routing-and-ffi.md`](specs/routing-and-ffi.md); `crates/webui-handler/src/route_matcher.rs`, `crates/webui-ffi/src/lib.rs`, `packages/webui-delivery/` |

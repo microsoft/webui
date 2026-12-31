@@ -45,6 +45,7 @@ export const _fh: AotFormHooks = () => [enterFormHydration, leaveFormHydration];
 
 /** Shared AOT component spec registry populated by generated `*.client.mjs` modules. */
 import { aotRegistry } from './registry.js';
+import { i18nBoxInitHook } from './i18n-contract.js';
 import { aotUpgradeDeferHook, lazyAotEngine, setLazyStylesSink } from './lazy-contract.js';
 export { aotRegistry };
 export let pendingAotStyles: ComponentStyles[] | undefined;
@@ -296,6 +297,23 @@ const capSet = <K, V>(m: Map<K, V>, k: K, v: V, max: number): V => {
   return v;
 };
 
+/** Evict a single cached `AotHtmlBox` fragment (used when `collectI18n` invalidates prototypes). */
+export function evictTplBox(box: AotHtmlBox): void {
+  tplCache.delete(box);
+  if (foreignCache) {
+    foreignCache.delete(box);
+    if (!foreignCache.size) foreignCache = undefined;
+  }
+  if (!tplCache.size && !foreignCache) disarmTplVis();
+}
+
+function initTplFrag(box: AotHtmlBox, frag: DocumentFragment): void {
+  const init = box.i;
+  if (!init) return;
+  if (i18nBoxInitHook) i18nBoxInitHook(box, frag, init);
+  else init(frag);
+}
+
 function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
   const ns = ctx && !(ctx instanceof HTMLElement) ? ctx.namespaceURI : null;
   if (!ns || ns === HTML_NS) {
@@ -303,7 +321,9 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
     if (!frag) {
       const tpl = document.createElement('template');
       setTemplateContent(tpl, box);
-      frag = capSet(tplCache, box, tpl.content, 63);
+      frag = tpl.content;
+      if (box.i) initTplFrag(box, frag);
+      capSet(tplCache, box, frag, 63);
       armTplVis();
     }
     return frag;
@@ -319,6 +339,7 @@ function getTplFrag(box: AotHtmlBox, ctx?: Element): DocumentFragment {
   if (htmlEnc) wrap.setAttribute('encoding', HTML_ENC);
   setTemplateContent(wrap, box);
   while (wrap.firstChild) frag.appendChild(wrap.firstChild);
+  if (box.i) initTplFrag(box, frag);
   const entry: [string, string, boolean, DocumentFragment] = [ns, tag, htmlEnc, frag];
   if (list) list.push(entry);
   else capSet(foreignCache ??= new Map(), box, [entry], 15);

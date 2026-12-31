@@ -350,6 +350,11 @@ fn seed_triggered_sections(
             section_active[triggers.node_sections[id] as usize] = true;
         }
     }
+    for &node in &triggers.message_nodes {
+        if may_trigger[node as usize] {
+            section_active[triggers.node_sections[node as usize] as usize] = true;
+        }
+    }
     for edge in &triggers.conditionals {
         if edge
             .cond_reads

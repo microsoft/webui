@@ -84,6 +84,14 @@ impl<'a> Content<'a> {
 
 struct HashWriter(Sha256);
 
+pub(crate) fn message_scope(messages: &[crate::i18n::MessageUse]) -> Result<String, ProtocolError> {
+    let mut writer = HashWriter(Sha256::new());
+    writer.0.update(b"webui.message-scope/v1\0");
+    serde_json::to_writer(&mut writer, messages)
+        .map_err(|error| ProtocolError::Validation(error.to_string()))?;
+    Ok(crate::build_hash::format_sha256(&writer.0.finalize()))
+}
+
 impl Write for HashWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.update(bytes);

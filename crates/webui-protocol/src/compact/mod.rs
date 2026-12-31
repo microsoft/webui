@@ -31,6 +31,7 @@ use crate::enums::{
     ComponentWorkPolicy, CssStrategy, InitialStateStrategy, StateProjectionMode, VirtualAnchor,
     VirtualContainerKind, VirtualMode,
 };
+use crate::i18n::MessageArgKind;
 
 /// Monolithic `WUP2` binary magic header (leading `0x00` rejects v1 readers).
 pub const PROTOCOL_V2_MAGIC: [u8; 8] = *b"\x00WUPR002";
@@ -39,7 +40,7 @@ pub const PROTOCOL_SHELL_V2_MAGIC: [u8; 8] = *b"\x00WUSHL02";
 /// Route-split `WUP2` shard magic header (Step 3 composition).
 pub const PROTOCOL_SHARD_V2_MAGIC: [u8; 8] = *b"\x00WUSHD02";
 /// Current `WUP2` binary format version.
-pub const PROTOCOL_V2_VERSION: u16 = 2;
+pub const PROTOCOL_V2_VERSION: u16 = 3;
 
 // ── Section IDs (strictly ascending in WUP2 streams) ────────────────────
 pub(crate) const SEC_HEADER: u8 = 0x01;
@@ -75,6 +76,12 @@ pub(crate) const OP_OUTLET: u8 = 0x0F;
 pub(crate) const OP_OUTLET_STYLE_SRC: u8 = 0x10;
 pub(crate) const OP_BOUNDARY: u8 = 0x11;
 pub(crate) const OP_BOUNDARY_END: u8 = 0x12;
+pub(crate) const OP_MESSAGE: u8 = 0x13;
+
+// ── Message argument kind wire tags (`OP_MESSAGE`) ──────────────────────
+pub(crate) const MSG_ARG_KIND_PATH: u8 = 0;
+pub(crate) const MSG_ARG_KIND_TEXT: u8 = 1;
+pub(crate) const MSG_ARG_KIND_NUMBER: u8 = 2;
 
 // ── Per-slot precomputed flags (`CompactBodyBlock.slot_flags`) ──────────
 pub const SLOT_FLAG_CONTAINS_BOUNDARY: u8 = 1 << 0;
@@ -192,10 +199,29 @@ pub enum CompactOp {
         end_offset: u32,
     },
     BoundaryEnd(u32),
+    /// Index into `CompactBodyBlock.messages`.
+    Message(u32),
 }
 
 // Hard layout invariant on both wasm32 and 64-bit native targets.
 const _: () = assert!(std::mem::size_of::<CompactOp>() == 12);
+
+/// Side-table record for localized messages (`CompactOp::Message(idx)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactMessage {
+    pub slot: u32,
+    pub key: StrId,
+    pub args_start: u32,
+    pub args_len: u32,
+}
+
+/// Side-table argument record for a [`CompactMessage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactMessageArg {
+    pub name: StrId,
+    pub kind: MessageArgKind,
+    pub value: StrId,
+}
 
 /// Side-table record for `<for>` loops (`CompactOp::ForLoop(idx)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +280,8 @@ pub struct CompactBodyBlock {
     pub ops: Box<[CompactOp]>,
     pub for_loops: Box<[CompactForLoop]>,
     pub attr_ext: Box<[CompactAttrExt]>,
+    pub messages: Box<[CompactMessage]>,
+    pub message_args: Box<[CompactMessageArg]>,
     pub cond_tape: Box<[u8]>,
     /// Length `cond_count + 1` (empty when `cond_count == 0`).
     pub cond_offsets: Box<[u32]>,
@@ -328,6 +356,15 @@ impl CompactBodyBlock {
         let s = start as usize;
         let e = s.saturating_add(len as usize);
         self.plugin_blob.get(s..e).unwrap_or(&[])
+    }
+
+    /// Borrow the argument slice for a [`CompactMessage`] entry.
+    #[inline]
+    #[must_use]
+    pub fn message_args(&self, message: &CompactMessage) -> &[CompactMessageArg] {
+        let s = message.args_start as usize;
+        let e = s.saturating_add(message.args_len as usize);
+        self.message_args.get(s..e).unwrap_or(&[])
     }
 }
 
@@ -1211,5 +1248,443 @@ mod hydration_reads_roundtrip_tests {
         assert_eq!(compact.hydration_reads.plans.len(), 1);
         let roundtripped = compact.to_ir();
         assert_eq!(roundtripped.hydration_reads, proto.hydration_reads);
+    }
+}
+
+#[cfg(all(test, feature = "compiler-ir"))]
+mod message_wire_tests {
+    use super::*;
+    use crate::i18n::{MessageArg, MessageUse, MessageValue, MAX_MESSAGE_ARGS};
+    use crate::ir::web_ui_fragment::Fragment;
+    use crate::{
+        FragmentList, WebUIProtocol, WebUiFragment, WebUiFragmentAttribute, WebUiFragmentRaw,
+    };
+    use std::collections::HashMap;
+
+    fn msg_frag(key: &str, slot: u32, args: Vec<MessageArg>) -> WebUiFragment {
+        WebUiFragment {
+            fragment: Some(Fragment::Message(Box::new(MessageUse {
+                key: key.to_string(),
+                args,
+                slot,
+            }))),
+        }
+    }
+
+    /// Build a minimal valid `WUP2` monolithic binary with a single slot
+    /// containing `op_count` ops encoded in `op_tape`, backed by `strings`.
+    fn craft_single_slot_wup2(strings: &[&str], op_count: u32, op_tape: &[u8]) -> Vec<u8> {
+        use super::varint::{write_bytes_with_len, write_section, write_varint};
+
+        let mut spb = super::string_pool::StringPoolBuilder::default();
+        for s in strings {
+            spb.count(s);
+        }
+        let (pool, _, _) = spb.finish().expect("pool");
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&PROTOCOL_V2_MAGIC);
+        buf.extend_from_slice(&PROTOCOL_V2_VERSION.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        write_section(SEC_HEADER, &mut buf, |out| {
+            out.push(0); // gflags
+            write_bytes_with_len(b"", out)?; // build_id
+            write_bytes_with_len(b"", out)?; // asset_base
+            write_varint(0, out); // component_render_css
+            Ok(())
+        })
+        .expect("header");
+
+        write_section(SEC_BODY_BLOCK, &mut buf, |out| {
+            pool.encode(out)?;
+            write_varint(0, out); // prop_name_overrides
+            write_varint(1, out); // slot_count
+            write_varint(op_count, out); // slot 0 op count
+            out.push(0); // slot 0 flags
+            write_bytes_with_len(op_tape, out)?;
+            write_varint(0, out); // cond_count
+            write_bytes_with_len(&[], out)?; // plugin_blob
+            write_varint(0, out); // vcfg_count
+            Ok(())
+        })
+        .expect("body");
+
+        buf
+    }
+
+    #[test]
+    fn message_roundtrip_idempotent_all_operand_kinds_and_attr_template() {
+        assert_eq!(std::mem::size_of::<CompactOp>(), 12);
+
+        let max_args: Vec<MessageArg> = (0..MAX_MESSAGE_ARGS)
+            .map(|i| MessageArg {
+                name: format!("a{i:02}"),
+                value: match i % 3 {
+                    0 => MessageValue::Path(format!("item.f{i}")),
+                    1 => MessageValue::Text(format!("lit-{i}")),
+                    _ => MessageValue::Number(format!("{i}")),
+                },
+            })
+            .collect();
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    msg_frag("greeting", 0, vec![]),
+                    msg_frag(
+                        "downloads.remove",
+                        1,
+                        vec![MessageArg {
+                            name: String::new(),
+                            value: MessageValue::Path("item.name".to_string()),
+                        }],
+                    ),
+                    msg_frag(
+                        "empty.text",
+                        2,
+                        vec![MessageArg {
+                            name: String::new(),
+                            value: MessageValue::Text(String::new()),
+                        }],
+                    ),
+                    msg_frag(
+                        "files.count",
+                        3,
+                        vec![MessageArg {
+                            name: String::new(),
+                            value: MessageValue::Number("2".to_string()),
+                        }],
+                    ),
+                    msg_frag(
+                        "results.summary",
+                        4,
+                        vec![
+                            MessageArg {
+                                name: "count".to_string(),
+                                value: MessageValue::Path("state.total".to_string()),
+                            },
+                            MessageArg {
+                                name: "delta".to_string(),
+                                value: MessageValue::Number("-3.14e+2".to_string()),
+                            },
+                            MessageArg {
+                                name: "label".to_string(),
+                                value: MessageValue::Text("café 日本語 🎉".to_string()),
+                            },
+                        ],
+                    ),
+                    msg_frag("max.args", 5, max_args),
+                    WebUiFragment {
+                        fragment: Some(Fragment::Attribute(Box::new(WebUiFragmentAttribute {
+                            name: "aria-label".to_string(),
+                            template: "attr-0".to_string(),
+                            ..Default::default()
+                        }))),
+                    },
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "attr-0".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUiFragment {
+                        fragment: Some(Fragment::Raw(WebUiFragmentRaw {
+                            value: "prefix ".to_string(),
+                        })),
+                    },
+                    msg_frag(
+                        "attr.tip",
+                        6,
+                        vec![MessageArg {
+                            name: "who".to_string(),
+                            value: MessageValue::Path("user.name".to_string()),
+                        }],
+                    ),
+                ],
+                contains_boundary: false,
+            },
+        );
+
+        let ir = WebUIProtocol::new(fragments);
+        let bytes1 = ir.to_bytes().expect("encode 1");
+        let decoded1 = CompactProtocol::from_bytes(&bytes1).expect("decode 1");
+
+        // Verify flat side tables and accessor.
+        assert_eq!(decoded1.body.messages.len(), 7);
+        assert_eq!(decoded1.body.message_args.len(), 1 + 1 + 1 + 3 + 16 + 1);
+
+        let root_slot = decoded1.named_root("index.html").expect("index.html");
+        let root_ops = decoded1.body.slot_ops(root_slot.0 as usize);
+        let CompactOp::Message(m4_idx) = root_ops[4] else {
+            panic!("expected CompactOp::Message at op 4");
+        };
+        let m4 = decoded1.body.messages[m4_idx as usize];
+        assert_eq!(m4.slot, 4);
+        assert_eq!(decoded1.str(m4.key), "results.summary");
+        let m4_args = decoded1.body.message_args(&m4);
+        assert_eq!(m4_args.len(), 3);
+        assert_eq!(m4_args[0].kind, MessageArgKind::Path);
+        assert_eq!(decoded1.str(m4_args[0].name), "count");
+        assert_eq!(decoded1.str(m4_args[0].value), "state.total");
+        assert_eq!(m4_args[1].kind, MessageArgKind::Number);
+        assert_eq!(decoded1.str(m4_args[1].value), "-3.14e+2");
+        assert_eq!(m4_args[2].kind, MessageArgKind::Text);
+        assert_eq!(decoded1.str(m4_args[2].value), "café 日本語 🎉");
+
+        // Lossless encode -> decode -> to_ir -> encode byte-idempotency.
+        let reinflated = decoded1.to_ir();
+        let bytes2 = reinflated.to_bytes().expect("encode 2");
+        assert_eq!(bytes1, bytes2);
+        let decoded2 = CompactProtocol::from_bytes(&bytes2).expect("decode 2");
+        assert_eq!(decoded1, decoded2);
+    }
+
+    #[test]
+    fn non_i18n_protocol_has_empty_message_tables_and_rejects_v2_header() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUiFragment::raw("<h1>Hello</h1>")],
+                contains_boundary: false,
+            },
+        );
+        let ir = WebUIProtocol::new(fragments);
+        let mut bytes = ir.to_bytes().expect("encode");
+        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 3);
+
+        let decoded = CompactProtocol::from_bytes(&bytes).expect("decode");
+        assert!(decoded.body.messages.is_empty());
+        assert!(decoded.body.message_args.is_empty());
+
+        // Downgrading header version to 2 must be rejected explicitly.
+        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
+        let err = CompactProtocol::from_bytes(&bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("version 2"),
+            "expected version mismatch error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn encoder_rejects_invalid_message_ir() {
+        // 1. Exceeding MAX_MESSAGE_ARGS (17 args).
+        let too_many: Vec<MessageArg> = (0..=MAX_MESSAGE_ARGS)
+            .map(|i| MessageArg {
+                name: format!("k{i}"),
+                value: MessageValue::Number(format!("{i}")),
+            })
+            .collect();
+        let mut frags = HashMap::new();
+        frags.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![msg_frag("too.many", 0, too_many)],
+                contains_boundary: false,
+            },
+        );
+        assert!(CompactProtocol::from_ir(&WebUIProtocol::new(frags)).is_err());
+
+        // 2. Empty message key.
+        let mut frags = HashMap::new();
+        frags.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![msg_frag("", 0, vec![])],
+                contains_boundary: false,
+            },
+        );
+        assert!(CompactProtocol::from_ir(&WebUIProtocol::new(frags)).is_err());
+
+        // 3. Multi-arg message with empty arg name.
+        let mut frags = HashMap::new();
+        frags.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![msg_frag(
+                    "bad.multi",
+                    0,
+                    vec![
+                        MessageArg {
+                            name: "a".to_string(),
+                            value: MessageValue::Text("x".to_string()),
+                        },
+                        MessageArg {
+                            name: String::new(),
+                            value: MessageValue::Text("y".to_string()),
+                        },
+                    ],
+                )],
+                contains_boundary: false,
+            },
+        );
+        assert!(CompactProtocol::from_ir(&WebUIProtocol::new(frags)).is_err());
+    }
+
+    #[test]
+    fn decoder_rejects_adversarial_message_wire_payloads() {
+        use super::varint::write_varint;
+
+        // Baseline valid OP_MESSAGE: slot=0, key=StrId(1), args_len=1, (Path, StrId(0), StrId(1))
+        let mut valid_tape = vec![OP_MESSAGE];
+        write_varint(0, &mut valid_tape);
+        write_varint(1, &mut valid_tape);
+        write_varint(1, &mut valid_tape);
+        valid_tape.push(MSG_ARG_KIND_PATH);
+        write_varint(0, &mut valid_tape);
+        write_varint(1, &mut valid_tape);
+        let valid_wup = craft_single_slot_wup2(&["k"], 1, &valid_tape);
+        assert!(CompactProtocol::from_bytes(&valid_wup).is_ok());
+
+        // 1. Every truncation of valid_tape must fail cleanly.
+        for cut in 0..valid_tape.len() {
+            let truncated = craft_single_slot_wup2(&["k"], 1, &valid_tape[..cut]);
+            assert!(
+                CompactProtocol::from_bytes(&truncated).is_err(),
+                "expected truncation at {cut} to fail"
+            );
+        }
+
+        // 2. Empty key (StrId(0)).
+        let mut tape = vec![OP_MESSAGE, 0, 0, 0];
+        assert!(CompactProtocol::from_bytes(&craft_single_slot_wup2(&["k"], 1, &tape)).is_err());
+
+        // 3. Out-of-bounds key StrId(2) when pool has only 1 string.
+        tape = vec![OP_MESSAGE, 0, 2, 0];
+        assert!(CompactProtocol::from_bytes(&craft_single_slot_wup2(&["k"], 1, &tape)).is_err());
+
+        // 4. args_len == MAX_MESSAGE_ARGS + 1 (17).
+        let over_max_len = u32::try_from(MAX_MESSAGE_ARGS + 1).unwrap_or(u32::MAX);
+        let mut over_max = vec![OP_MESSAGE, 0, 1];
+        write_varint(over_max_len, &mut over_max);
+        for _ in 0..=MAX_MESSAGE_ARGS {
+            over_max.extend_from_slice(&[MSG_ARG_KIND_TEXT, 1, 1]);
+        }
+        assert!(
+            CompactProtocol::from_bytes(&craft_single_slot_wup2(&["k"], 1, &over_max)).is_err()
+        );
+
+        // 5. Forged huge args_len varint (u32::MAX) must fail without OOM.
+        let mut huge_args = vec![OP_MESSAGE, 0, 1];
+        write_varint(u32::MAX, &mut huge_args);
+        assert!(
+            CompactProtocol::from_bytes(&craft_single_slot_wup2(&["k"], 1, &huge_args)).is_err()
+        );
+
+        // 6. Invalid operand kind tag (3 and 0xff).
+        for bad_kind in [3u8, 0xff] {
+            let bad = vec![OP_MESSAGE, 0, 1, 1, bad_kind, 0, 1];
+            assert!(
+                CompactProtocol::from_bytes(&craft_single_slot_wup2(&["k"], 1, &bad)).is_err(),
+                "expected kind {bad_kind} to fail"
+            );
+        }
+
+        // 7. Out-of-bounds arg name and arg value StrIds.
+        let bad_name = vec![OP_MESSAGE, 0, 1, 1, MSG_ARG_KIND_PATH, 9, 1];
+        assert!(
+            CompactProtocol::from_bytes(&craft_single_slot_wup2(&["k"], 1, &bad_name)).is_err()
+        );
+        let bad_val = vec![OP_MESSAGE, 0, 1, 1, MSG_ARG_KIND_TEXT, 1, 9];
+        assert!(CompactProtocol::from_bytes(&craft_single_slot_wup2(&["k"], 1, &bad_val)).is_err());
+
+        // 8. Multi-arg message with unnamed arg (StrId(0)).
+        let bad_multi = vec![
+            OP_MESSAGE,
+            0,
+            1,
+            2,
+            MSG_ARG_KIND_TEXT,
+            1,
+            1,
+            MSG_ARG_KIND_TEXT,
+            0,
+            1,
+        ];
+        assert!(
+            CompactProtocol::from_bytes(&craft_single_slot_wup2(&["k"], 1, &bad_multi)).is_err()
+        );
+
+        // 9. Invalid UTF-8 in StringPool backing a message key.
+        let mut bad_utf8 = craft_single_slot_wup2(&["hello"], 1, &valid_tape);
+        let pos = bad_utf8
+            .windows(5)
+            .position(|w| w == b"hello")
+            .expect("find string blob");
+        bad_utf8[pos] = 0xff;
+        assert!(CompactProtocol::from_bytes(&bad_utf8).is_err());
+    }
+
+    #[test]
+    fn decoder_rejects_noncanonical_zero_length_string_pool_entries() {
+        use super::varint::{write_bytes_with_len, write_section, write_varint};
+
+        let craft_raw_pool_wup2 = |raw_pool: &[u8], op_tape: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&PROTOCOL_V2_MAGIC);
+            buf.extend_from_slice(&PROTOCOL_V2_VERSION.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            write_section(SEC_HEADER, &mut buf, |out| {
+                out.push(0);
+                write_bytes_with_len(b"", out)?;
+                write_bytes_with_len(b"", out)?;
+                write_varint(0, out);
+                Ok(())
+            })
+            .expect("header");
+            write_section(SEC_BODY_BLOCK, &mut buf, |out| {
+                out.extend_from_slice(raw_pool);
+                write_varint(0, out); // prop_name_overrides
+                write_varint(1, out); // slot_count
+                write_varint(1, out); // slot 0 op count
+                out.push(0); // slot 0 flags
+                write_bytes_with_len(op_tape, out)?;
+                write_varint(0, out); // cond_count
+                write_bytes_with_len(&[], out)?; // plugin_blob
+                write_varint(0, out); // vcfg_count
+                Ok(())
+            })
+            .expect("body");
+            buf
+        };
+
+        // 1. Direct StringPool::decode rejects count=1, blob_len=0, len=0 (StrId(1) == "").
+        let raw_empty_only = [1u8, 0, 0];
+        let mut cursor = raw_empty_only.as_slice();
+        assert!(StringPool::decode(&mut cursor).is_err());
+
+        // 2. OP_MESSAGE smuggling an empty key via noncanonical StrId(1) == "".
+        let empty_key_tape = [OP_MESSAGE, 0, 1, 0];
+        assert!(CompactProtocol::from_bytes(&craft_raw_pool_wup2(
+            &raw_empty_only,
+            &empty_key_tape
+        ))
+        .is_err());
+
+        // 3. OP_MESSAGE smuggling an empty multi-arg name via noncanonical StrId(2) == ""
+        //    in a pool with count=2, blob="k" (len 1), lens=[1, 0].
+        let raw_mixed_pool = [2u8, 1, b'k', 1, 0];
+        let multi_arg_smuggled_empty_name = [
+            OP_MESSAGE,
+            0,
+            1, // key = StrId(1) ("k")
+            2, // args_len = 2
+            MSG_ARG_KIND_TEXT,
+            1, // arg0.name = "k"
+            1, // arg0.value = "k"
+            MSG_ARG_KIND_TEXT,
+            2, // arg1.name = StrId(2) (smuggled "")
+            1, // arg1.value = "k"
+        ];
+        assert!(CompactProtocol::from_bytes(&craft_raw_pool_wup2(
+            &raw_mixed_pool,
+            &multi_arg_smuggled_empty_name
+        ))
+        .is_err());
     }
 }

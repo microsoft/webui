@@ -24,6 +24,7 @@ use crate::expr::{
     emit_condition_expr, emit_resolve_expr, ConditionDirective, ConditionSite, KeyPool,
     LexicalScope,
 };
+use crate::i18n::emit_message_expr;
 use crate::js_str::{html_escape, push_js_string};
 use crate::CodegenError;
 
@@ -899,6 +900,11 @@ fn emit_streaming_slice<'a>(
                 emit_streaming_signal(g, sig, scope);
                 idx += 1;
             }
+            Some(Fragment::Message(msg)) => {
+                let expr = emit_message_expr(msg, scope, g.keys, true);
+                let _ = writeln!(g.out, "  _strWrite(ctx, {expr});");
+                idx += 1;
+            }
             Some(Fragment::Attribute(attr)) => {
                 emit_streaming_attribute(g, frag_id, attr, scope)?;
                 idx += 1;
@@ -1233,6 +1239,9 @@ fn emit_streaming_attribute(
                         "_rt({})",
                         emit_resolve_expr(&s.value, scope, g.keys)
                     ));
+                }
+                Some(Fragment::Message(msg)) => {
+                    parts.push(emit_message_expr(msg, scope, g.keys, false));
                 }
                 _ => {}
             }
@@ -1673,6 +1682,11 @@ fn emit_inline_streaming_non_boundary<'a>(
                                 s,
                                 &cur_scope,
                             );
+                            i += 1;
+                        }
+                        Some(Fragment::Message(msg)) => {
+                            let expr = emit_message_expr(msg, &cur_scope, keys, true);
+                            let _ = writeln!(buf, "      _strWrite(ctx, {expr});");
                             i += 1;
                         }
                         Some(Fragment::Attribute(a)) => {
@@ -2128,18 +2142,9 @@ function* _strRenderOutlet(ctx) {
     if analyzed.flags.has_deferrable_boundaries {
         emit_deferred_patch_helpers(out);
     }
+    crate::runtime::emit_unwrap_clone(out);
     out.push_str(&format!(
-        r#"function _unwrapClone(v, key) {{
-  if (v !== null && (typeof v === "object" || typeof v === "function")) {{
-    if (typeof v.toJSON === "function") v = v.toJSON(key);
-    if (v !== null && typeof v === "object" && !Array.isArray(v)) {{
-      const p = Object.getPrototypeOf(v);
-      if (p !== Object.prototype && p !== null) v = _unboxObj(v);
-    }}
-  }}
-  return v;
-}}
-function _copyOwnObj(obj) {{
+        r#"function _copyOwnObj(obj) {{
   const out = {{ ...obj }};
   return out;
 }}
@@ -2404,7 +2409,7 @@ export function streamResponse(options) {{
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,
     bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null,
-    hasLazy: {has_lazy}, activeLazy: null, str: st,
+    hasLazy: {has_lazy}, activeLazy: null, str: st{i18n_ctx},
   }};
   function takeBytes() {{
     if (ctx.bw !== null) {{
@@ -2427,7 +2432,7 @@ export function streamResponse(options) {{
         done = true;
         gen = null;
         ctx.s = null;
-        ctx._so = false;
+        ctx._so = false;{i18n_reset}
         ctx.bw = null;
         st.keyJson = Object.create(null);
         return {{ bytes, done: true }};
@@ -2444,7 +2449,7 @@ export function streamResponse(options) {{
       failed = true;
       gen = null;
       ctx.s = null;
-      ctx._so = false;
+      ctx._so = false;{i18n_reset}
       ctx.out = "";
       if (ctx.bw !== null) {{ ctx.bw.b = null; ctx.bw.p = 0; }}
       st.keyJson = Object.create(null);
@@ -2474,7 +2479,7 @@ export function streamResponse(options) {{
       const inj = _resolveInject(init.state);
       const ab = _effBase(inj);
       ctx.s = init.state;
-      ctx._so = _isObj(ctx.s);
+      ctx._so = _isObj(ctx.s);{i18n_init}
       st.keyJson = init.keyJson;
       ctx.inj = inj;
       ctx.ab = ab;
@@ -2518,7 +2523,7 @@ export function streamResponse(options) {{
           failed = true;
           gen = null;
           ctx.s = null;
-          ctx._so = false;
+          ctx._so = false;{i18n_reset}
           ctx.out = "";
           if (ctx.bw !== null) {{ ctx.bw.b = null; ctx.bw.p = 0; }}
           throw err;
@@ -2551,7 +2556,7 @@ export function streamResponse(options) {{
           failed = true;
           gen = null;
           ctx.s = null;
-          ctx._so = false;
+          ctx._so = false;{i18n_reset}
           ctx.out = "";
           if (ctx.bw !== null) {{ ctx.bw.b = null; ctx.bw.p = 0; }}
           throw err;
@@ -2612,7 +2617,7 @@ export function streamResponse(options) {{
           failed = true;
           gen = null;
           ctx.s = null;
-          ctx._so = false;
+          ctx._so = false;{i18n_reset}
           ctx.out = "";
           if (ctx.bw !== null) {{ ctx.bw.b = null; ctx.bw.p = 0; }}
           throw err;
@@ -2717,14 +2722,14 @@ export function renderStreaming(state, onChunk, options) {{
     bis: new Uint8Array(_BIS_BYTES), bss: false, ssr: [], dsr: new Set(),
     ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false,
     bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null,
-    hasLazy: {has_lazy}, activeLazy: null, str: st,
+    hasLazy: {has_lazy}, activeLazy: null, str: st{i18n_ctx},
   }};
   const allow = ({allow_expr});
   const s = _snapshotStreamState(state, allow);
   const inj = _resolveInject(s);
   const ab = _effBase(inj);
   ctx.s = s;
-  ctx._so = _isObj(s);
+  ctx._so = _isObj(s);{i18n_init}
   ctx.inj = inj;
   ctx.ab = ab;
   function emitFlush() {{
@@ -2778,6 +2783,23 @@ export function renderStreaming(state, onChunk, options) {{
             "_getRouteNeededRoots(_getCtxRoutePlan(ctx), entryId, reqPath)"
         } else {
             "null"
+        },
+        i18n_ctx = if analyzed.flags.has_messages {
+            ", i18n: null, i18nSource: null"
+        } else {
+            ""
+        },
+        // A boundary can be the first use of a message. Pin the source at
+        // start, not the first use, without retaining the initial state tree.
+        i18n_init = if analyzed.flags.has_messages {
+            " ctx.i18nSource = _i18nSource(ctx.s);"
+        } else {
+            ""
+        },
+        i18n_reset = if analyzed.flags.has_messages {
+            " ctx.i18n = ctx.i18nSource = null;"
+        } else {
+            ""
         }
     ));
 }

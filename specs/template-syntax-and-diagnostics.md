@@ -10,6 +10,7 @@ produces compatible artifacts and actionable errors.
 | Construct | Syntax | Semantics |
 |---|---|---|
 | Escaped text binding | `{{path}}` | HTML-escapes `&`, `<`, `>`, `"`, `'`, `/` (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#x27;`, `&#x2F;`). Missing paths render empty. |
+| Localized message | `{{@key}}`, `{{@title "text"}}`, `{{@files count}}`, `{{@results count=n query=term}}` | Escaped text or an inert `title`, `label`, `alt`, `placeholder`, `aria-label` or `aria-description` value. Literal key; one positional or up to 16 named operands. Only paths are reactive. Plain SSR and WebUI support messages, FAST plugins do not. |
 | Trusted raw binding | `{{{path}}}` | Emits trusted HTML unescaped (not sanitized by WebUI). Inside HTML raw-text elements (`<style>`, `<script>`), `raw_text_context = true` omits sibling comment range markers. |
 | Dynamic attribute | `attr="{{path}}"` / `attr="pre {{path}} post"` | Whole-value bindings omit the attribute when missing or `null`; empty string `""`, `0`, and `false` remain emitted. Mixed attributes retain static text. Whole-value `value` attrs encode `\r` as `&#13;`. |
 | Boolean attribute | `?disabled="cond"` | Evaluates a compiled `ConditionExpr`; emits a valueless HTML attribute when true and omits when false. |
@@ -21,6 +22,17 @@ produces compatible artifacts and actionable errors.
 | Repeat | `<for each="item in collection" [key="{{item.id}}"] [id="name"] [virtual-*]>...</for>` | Compile-time directive; `key` MUST be braced (`{{item}}` or `{{item.field}}`). Named `<for id="name">` allows finite data-driven recursive reuse without expanding at callsites. |
 | Route & Outlet | `<route path="..." component="..." [exact] [query="a,b"] [keep-alive] [pending="..."] [error="..."]>`, `<outlet />` | Nested route tree inside the fragment graph; at most one `<outlet />` per component (`multiple-outlets`). |
 | Streaming boundary | `<boundary name="..." [key="{{...}}"] [defer]>[<fallback>...</fallback>]...</boundary>` | Cannot nest (`nested-boundary`) or execute inside `<for>` (`boundary-in-repeat`). Out-of-order deferral (`defer` / `<fallback>`) is forbidden inside ShadowRoots (`boundary-not-deferrable`) and foreign namespaces (`<svg>`, `<math>`). |
+
+The message scanner reads at most 4096 bytes of trimmed expression. Outside
+quoted literals, ASCII whitespace separates operands. The key is an ASCII
+identifier optionally followed by dotted segments; hyphens are allowed after
+the initial character of a segment. Named arguments use `name=value` without
+whitespace around `=`. Values are paths, finite decimal literals, or quoted
+text. Quotes protect embedded `}}`. Resolve paths in the original lexical
+scope and sort named operands by name before assigning slots. Reject raw
+messages, computed keys and executable contexts. See
+[immutable translations](i18n.md) for the
+release linker and loading contract.
 
 ## Whitespace and HTML5 text normalization
 
@@ -49,6 +61,8 @@ produces compatible artifacts and actionable errors.
      properties, has no `w-render`/`w-hydrate` policy, and contains none of
      `<slot>`, `<script>`, `<style>`, `<boundary>`, `<route>`, `<outlet>`,
      `<if lazy>`, named `<for id>`, virtual repeat, `@event`, or `w-ref`.
+     Keep localized leaves and localized invocation attributes materialized
+     unless the author opts into explicit inline expansion.
    - Eligibility is **all-or-nothing** per custom element tag across the build
      within bounded depth/growth limits.
    - Expansion preserves the outer `<leaf-tag>` element, strips `:prop` from
@@ -63,7 +77,7 @@ produces compatible artifacts and actionable errors.
      caller `class`/`style`/attribute/`@event`/`w-ref`/`key` passthrough while
      emitting zero standalone client component modules.
 
-## Stable diagnostic code inventory (98 codes)
+## Stable diagnostic code inventory (102 codes)
 
 Build-time authoring errors return `ParserError::Template(Box<Diagnostic>)`
 (and non-fatal warnings such as `unthemed-token` emit `Diagnostic::warning`)
@@ -84,6 +98,8 @@ actionable `help:`, and one of these stable machine-readable codes (defined in
   `invalid-if-attribute`, `invalid-lazy-attribute`, `unsupported-lazy-plugin`,
   `unsupported-condition-operators`, `invalid-binding-expression`,
   `invalid-boolean-condition`.
+- **Localization (4):** `invalid-message-expression`, `unsupported-message-context`,
+  `unsupported-message-plugin`, `invalid-i18n-catalog`.
 - **Components, events, refs & native properties (14):** `unknown-component`,
   `invalid-event-handler`, `scriptless-event-handler`, `invalid-event-modifier`,
   `invalid-w-ref`, `invalid-root-template-attribute`,

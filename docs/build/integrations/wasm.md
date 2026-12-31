@@ -239,6 +239,15 @@ Parse virtual files into a WebUI protocol without rendering.
 
 Returns `WUP2` compact binary protocol bytes as a `Uint8Array`. Throws on missing entry files, invalid templates, invalid component authoring, or protocol serialization errors.
 
+For [localized templates](/learn/directives/signals#localized-messages),
+use `buildApp()` instead of the bytes-only `build_protocol()`. Its
+`i18nManifest` describes the server slots, with an empty `client` map.
+Use the CLI or Node build for the interactive AOT client graph.
+The handler, including a Service Worker using protocol shards, takes the
+matching compiled server pack in `$webui.i18n` in its state JSON. Cache it
+by app release and language separately from the reusable protocol. A worker
+serving multiple tabs must select the correct pack for each document.
+
 Without manifests, initial and scripted navigation state remain full. With
 manifests, WASM applies the shared schema/build-ID validation, fragment merge,
 and strict coverage rules. Because virtual WASM builds have no filesystem, they

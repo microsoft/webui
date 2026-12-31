@@ -8,6 +8,12 @@ use crate::analyze::AnalyzedProtocol;
 /// Emit only the runtime helpers required by `analyzed`.
 pub(crate) fn emit_runtime(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     emit_core_helpers(out, analyzed);
+    if analyzed.flags.has_message_paths && !analyzed.flags.has_boundaries {
+        emit_unwrap_clone(out);
+    }
+    if analyzed.flags.has_messages {
+        crate::i18n::emit_i18n_runtime(out, analyzed.flags.has_message_paths);
+    }
     if analyzed.flags.has_predicates {
         emit_predicate_helpers(out);
     }
@@ -23,6 +29,24 @@ pub(crate) fn emit_runtime(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         emit_virtual_ssr_helpers(out);
     }
     emit_bootstrap_helpers(out, analyzed);
+}
+
+// Normalize once per operand, before the translation may use it multiple
+// times. Shared with the streaming state snapshot for boxed/JSON values.
+pub(crate) fn emit_unwrap_clone(out: &mut String) {
+    out.push_str(
+        r#"function _unwrapClone(v, key) {
+  if (v !== null && (typeof v === "object" || typeof v === "function")) {
+    if (typeof v.toJSON === "function") v = v.toJSON(key);
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
+      const p = Object.getPrototypeOf(v);
+      if (p !== Object.prototype && p !== null) v = _unboxObj(v);
+    }
+  }
+  return v;
+}
+"#,
+    );
 }
 
 fn emit_core_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {

@@ -1086,4 +1086,270 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn no_i18n_emits_zero_message_helpers() -> Result<()> {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<h1>"),
+                    WebUIFragment::signal("title", false),
+                    WebUIFragment::raw("</h1>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let generated = Codegen::from_protocol(WebUIProtocol::new(fragments)).generate_string()?;
+        assert!(!generated.contains("ResolvedLocalePack"));
+        assert!(!generated.contains("locale_pack"));
+        Ok(())
+    }
+
+    #[test]
+    fn i18n_messages_emit_static_cache_scoped_paths_attrs_typed_lazy_and_streaming() -> Result<()> {
+        use webui_protocol::i18n::{MessageArg, MessageUse, MessageValue};
+        use webui_protocol::web_ui_fragment::Fragment;
+
+        let msg_frag = |key: &str, slot: u32, args: Vec<MessageArg>| WebUIFragment {
+            fragment: Some(Fragment::Message(Box::new(MessageUse {
+                key: key.to_owned(),
+                args,
+                slot,
+            }))),
+        };
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<main"),
+                    WebUIFragment::attribute_template("title", "attr-title"),
+                    WebUIFragment::raw("><h1>"),
+                    msg_frag("app.title", 0, vec![]),
+                    WebUIFragment::raw("</h1><p>"),
+                    msg_frag(
+                        "app.literal",
+                        1,
+                        vec![MessageArg {
+                            name: String::new(),
+                            value: MessageValue::Text("v1".to_owned()),
+                        }],
+                    ),
+                    WebUIFragment::raw("</p>"),
+                    WebUIFragment::for_loop("item", "items", "for-rows"),
+                    WebUIFragment::raw("<x-lazy-host"),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Attribute(Box::new(
+                            webui_protocol::WebUIFragmentAttribute {
+                                name: "label".to_owned(),
+                                template: "attr-lazy-label".to_owned(),
+                                attr_start: true,
+                                ..Default::default()
+                            },
+                        ))),
+                    },
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::component("x-lazy-host"),
+                    WebUIFragment::raw("</x-lazy-host>"),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Boundary(Box::new(
+                            webui_protocol::WebUIFragmentBoundary {
+                                declaration_id: 1,
+                                owner_fragment_id: "index.html".to_owned(),
+                                name: "b1".to_owned(),
+                                ..Default::default()
+                            },
+                        ))),
+                    },
+                    WebUIFragment::component("x-stream-card"),
+                    WebUIFragment {
+                        fragment: Some(Fragment::BoundaryEnd(1)),
+                    },
+                    WebUIFragment::raw("</main>"),
+                ],
+                contains_boundary: true,
+            },
+        );
+        fragments.insert(
+            "attr-title".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("Page: "),
+                    msg_frag("app.title", 0, vec![]),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "for-rows".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<button"),
+                    WebUIFragment::attribute_template("aria-label", "attr-row-aria"),
+                    WebUIFragment::raw(">"),
+                    msg_frag("actions.remove", 2, vec![]),
+                    WebUIFragment::raw("</button><span>"),
+                    msg_frag(
+                        "results.summary",
+                        3,
+                        vec![
+                            MessageArg {
+                                name: "count".to_owned(),
+                                value: MessageValue::Path("item.count".to_owned()),
+                            },
+                            MessageArg {
+                                name: "kind".to_owned(),
+                                value: MessageValue::Text("files".to_owned()),
+                            },
+                            MessageArg {
+                                name: "name".to_owned(),
+                                value: MessageValue::Path("item.name".to_owned()),
+                            },
+                        ],
+                    ),
+                    WebUIFragment::raw("</span><x-author"),
+                    WebUIFragment {
+                        fragment: Some(Fragment::Attribute(Box::new(
+                            webui_protocol::WebUIFragmentAttribute {
+                                name: "author".to_owned(),
+                                value: "item.author".to_owned(),
+                                complex: true,
+                                attr_start: true,
+                                ..Default::default()
+                            },
+                        ))),
+                    },
+                    WebUIFragment::raw(">"),
+                    WebUIFragment::component("x-author"),
+                    WebUIFragment::raw("</x-author>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "attr-row-aria".to_owned(),
+            FragmentList {
+                fragments: vec![msg_frag(
+                    "downloads.remove",
+                    4,
+                    vec![MessageArg {
+                        name: String::new(),
+                        value: MessageValue::Path("item.name".to_owned()),
+                    }],
+                )],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-author".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<em>"),
+                    msg_frag(
+                        "author.by",
+                        5,
+                        vec![MessageArg {
+                            name: "who".to_owned(),
+                            value: MessageValue::Path("author.name".to_owned()),
+                        }],
+                    ),
+                    WebUIFragment::raw("</em>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "attr-lazy-label".to_owned(),
+            FragmentList {
+                fragments: vec![msg_frag(
+                    "lazy.label",
+                    6,
+                    vec![MessageArg {
+                        name: String::new(),
+                        value: MessageValue::Path("hostName".to_owned()),
+                    }],
+                )],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-lazy-host".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::lazy_if(
+                    ConditionExpr::identifier("label"),
+                    "x-lazy-host::lazy:@0",
+                )],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-lazy-host::lazy:@0".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<p>"),
+                    msg_frag("lazy.body", 7, vec![]),
+                    WebUIFragment::raw("</p>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "x-stream-card".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<section>"),
+                    msg_frag("stream.label", 8, vec![]),
+                    WebUIFragment::raw("</section>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+
+        let mut protocol = WebUIProtocol::new(fragments);
+        protocol.build_id = "test-i18n-build-id".to_owned();
+        let bytes = protocol.to_bytes()?;
+        let generated = Codegen::from_bytes(&bytes)?
+            .with_runtime_crate("::webui")
+            .with_state_type("crate::MyI18nState")
+            .generate_string()?;
+
+        assert!(generated.contains("use ::webui::aot_runtime as aot;"));
+        assert!(generated.contains("locale_pack: Option<aot::ResolvedLocalePack<'state>>,"));
+        assert!(generated
+            .contains("fn locale_pack(&mut self) -> aot::Result<aot::ResolvedLocalePack<'state>>"));
+        assert!(generated.contains("ctx.locale_pack()?.write_escaped(0u32, &[], out)?;"));
+        assert!(generated.contains("ctx.locale_pack()?.write_escaped(3u32, &["));
+        assert!(
+            generated.contains(", None, "),
+            "constant arg slots must pass None to preserve original sorted arg indices"
+        );
+        assert!(
+            generated.contains("p_author: aot::PropValue<'props>"),
+            "component prop read exclusively via Fragment::Message must be retained"
+        );
+        assert!(
+            generated.contains("aot::typed::ValueProbe(")
+                && generated.contains(".webui_with_state_ref(|__ma_"),
+            "typed entry renderer must lower Fragment::Message path operands via webui_with_state_ref"
+        );
+        assert!(
+            generated.contains("select_lazy_entry_")
+                && generated.contains("ctx.locale_pack()?.append_raw(6u32, &["),
+            "lazy selection must format Fragment::Message inside component template attributes"
+        );
+        assert!(
+            generated.contains("fn aot_streaming_comp_hook(")
+                && generated.contains("i18n_pack_source: call.i18n_pack_source,")
+                && generated.contains("locale_pack: None,"),
+            "streaming AOT hook must forward frozen i18n_pack_source and initialize locale_pack"
+        );
+        assert!(
+            !generated.contains("format_message") && !generated.contains("static_messages"),
+            "must not emit old allocating format_message or static_messages Vec cache"
+        );
+        Ok(())
+    }
 }

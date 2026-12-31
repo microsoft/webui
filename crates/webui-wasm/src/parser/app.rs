@@ -44,6 +44,7 @@ pub(crate) struct AppOptions {
 /// A `buildApp` result before conversion to JavaScript values.
 pub(crate) struct App {
     pub(crate) protocol: Vec<u8>,
+    pub(crate) server_messages: webui_protocol::i18n::MessageScope,
     pub(crate) packs: Vec<LazyPackFile>,
     pub(crate) lazy_scripts_module: Option<String>,
     pub(crate) lazy_scripts_sidecars: Vec<(String, String)>,
@@ -60,7 +61,9 @@ pub(crate) struct App {
 /// `lazy.webui.js`; relative specifiers start there, at the file map root by
 /// default).
 ///
-/// Returns `{ protocol, lazyPackFiles, lazyScriptsModule?, warnings }`.
+/// Returns `{ protocol, lazyPackFiles, lazyScriptsModule?, i18nManifest?, warnings }`.
+/// `i18nManifest` describes server slots only: the WASM compiler does not emit
+/// the ahead-of-time browser module graph.
 /// `protocol` is a `Uint8Array`. Each `lazyPackFiles` item has `fileName`,
 /// `content`, `path`, `region`, `owner`, `trigger`, `hash`, `bytes`,
 /// `scripts`, `stylesheets`, `sharedPacks`, and `moduleChunks`; publish its
@@ -150,6 +153,9 @@ pub(crate) fn build_app_inner(
         .map_err(|error| WasmError::LazyPacks(error.to_string()))?;
     let protocol = &mut compiled.protocol;
     protocol.assign_build_id().map_err(WasmError::Protocol)?;
+    if !compiled.server_messages.messages.is_empty() {
+        compiled.server_messages.id.clone_from(&protocol.build_id);
+    }
     let modules_dir = Path::new(options.modules_out.as_deref().unwrap_or_default());
     let (startup, lazy_only_owners) = if packs.is_empty() {
         (HashSet::new(), std::collections::BTreeSet::new())
@@ -181,6 +187,7 @@ pub(crate) fn build_app_inner(
         };
     Ok(App {
         protocol: protocol.to_bytes().map_err(WasmError::Protocol)?,
+        server_messages: compiled.server_messages,
         lazy_scripts_module,
         lazy_scripts_sidecars,
         packs,
@@ -338,6 +345,16 @@ fn to_js(app: &App) -> Result<JsValue, JsValue> {
         &js_sys::Uint8Array::from(app.protocol.as_slice()),
     )?;
     js_sys::Reflect::set(&result, &"lazyPackFiles".into(), &serialize(&packs)?)?;
+    if !app.server_messages.messages.is_empty() {
+        let manifest = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &manifest,
+            &"server".into(),
+            &serialize(&app.server_messages)?,
+        )?;
+        js_sys::Reflect::set(&manifest, &"client".into(), &js_sys::Object::new())?;
+        js_sys::Reflect::set(&result, &"i18nManifest".into(), &manifest)?;
+    }
     if let Some(content) = &app.lazy_scripts_module {
         let module = JsModule {
             file_name: LAZY_SCRIPTS_MODULE,

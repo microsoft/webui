@@ -9,7 +9,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use webui::{BuildOptions, CssStrategy, DomStrategy, Plugin, build};
+use webui::{build, BuildOptions, CssStrategy, DomStrategy, Plugin};
 use webui_codegen_rust::{Codegen, CodegenPlugin};
 
 struct FixtureSpec<'a> {
@@ -113,6 +113,40 @@ fn compile_fixture(
         codegen = codegen.with_state_type("crate::SharedRepeatPageState");
     } else if spec.name == "control_flow" {
         codegen = codegen.with_state_type("crate::ControlFlowTypedState");
+    } else if spec.name == "i18n_messages" {
+        codegen = codegen.with_state_type("crate::I18nPageState");
+        let manifest = result
+            .i18n_manifest
+            .as_ref()
+            .ok_or("expected i18n_manifest for i18n_messages fixture")?;
+        let catalog = serde_json::json!({
+            "app.title": "Downloads & <Files>",
+            "app.greeting": "Hello {name}!",
+            "app.files": {
+                "=0": "No files",
+                "one": "{count} file",
+                "other": "{count} files"
+            },
+            "actions.remove": "Remove",
+            "downloads.remove": "Remove \"{name}\"",
+            "results.summary": {
+                "=0": "No results for \"{query}\"",
+                "one": "{count} result for \"{query}\"",
+                "other": "{count} results for \"{query}\""
+            },
+            "badge.prefix": "Item",
+            "card.meta": "By {author} ({label})",
+            "lazy.body": "Lazy localized content",
+            "stream.footer": "Streamed & localized"
+        });
+        let compiled = webui::compile_locale(manifest, "en", &catalog)?;
+        let server_pack = compiled
+            .get("server")
+            .ok_or("compiled locale missing server pack")?;
+        fs::write(
+            out_dir.join("i18n_messages.server_pack.json"),
+            serde_json::to_string(server_pack)?,
+        )?;
     }
     codegen.generate_to_out_dir(&format!("{}_aot.rs", spec.name))?;
 
@@ -1384,6 +1418,58 @@ DepsHost.define('deps-host');"#,
                 (
                     "detail-panel/detail-panel.link.css",
                     ".dp { color: forestgreen; }",
+                ),
+            ],
+        },
+        // 28. Typed i18n Fragment::Message across static labels, dynamic/plural messages,
+        // inert text attributes, component props, typed state, lazy regions, and streaming.
+        FixtureSpec {
+            name: "i18n_messages",
+            css: CssStrategy::Style,
+            dom: DomStrategy::Light,
+            css_bundle: false,
+            asset_base: "",
+            plugin: CodegenPlugin::WebUI,
+            also_plain: true,
+            files: &[
+                (
+                    "index.html",
+                    r#"<!DOCTYPE html>
+<html>
+<head><title>{{@app.title}}</title></head>
+<body>
+  <main title="App: {{@app.title}}">
+    <h1>{{@app.greeting "World"}}</h1>
+    <p class="literal-plural">{{@app.files 2}}</p>
+    <p class="summary">{{@results.summary count=items.length query=searchQuery}}</p>
+    <input type="search" placeholder="{{@app.title}}">
+    <boundary name="main">
+      <ul>
+        <for each="item in items">
+          <li>
+            <button title="{{@downloads.remove item.name}}" aria-label="Action: {{@downloads.remove item.name}}">{{@actions.remove}}</button>
+            <i18n-card label="{{@badge.prefix}}: {{item.name}}" :author="{{item.author}}"></i18n-card>
+          </li>
+        </for>
+      </ul>
+      <if condition="showLazy" lazy><i18n-lazy></i18n-lazy></if>
+    </boundary>
+    <boundary name="footer"><i18n-footer></i18n-footer></boundary>
+  </main>
+</body>
+</html>"#,
+                ),
+                (
+                    "i18n-card/i18n-card.html",
+                    r#"<template><span class="meta">{{@card.meta author=author.name label=label}}</span></template>"#,
+                ),
+                (
+                    "i18n-lazy/i18n-lazy.html",
+                    r#"<template><div class="lazy-msg">{{@lazy.body}}</div></template>"#,
+                ),
+                (
+                    "i18n-footer/i18n-footer.html",
+                    r#"<template><footer>{{@stream.footer}}</footer></template>"#,
                 ),
             ],
         },

@@ -151,6 +151,12 @@
         "types": "./dist/stream-text.d.ts",
         "default": "./dist/stream-text.js"
       }
+    },
+    "./i18n.js": {
+      "import": {
+        "types": "./dist/i18n.d.ts",
+        "default": "./dist/i18n.js"
+      }
     }
   },
   "files": [

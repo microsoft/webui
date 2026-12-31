@@ -122,6 +122,9 @@ impl StringPool {
         let mut cursor = 0u32;
         for _ in 0..count {
             let len = read_varint(input)?;
+            if len == 0 {
+                return Err(WupError::InvalidStructure);
+            }
             cursor = cursor.checked_add(len).ok_or(WupError::VarintOverflow)?;
             let pos = cursor as usize;
             if pos > blob_len || !blob_str.is_char_boundary(pos) {

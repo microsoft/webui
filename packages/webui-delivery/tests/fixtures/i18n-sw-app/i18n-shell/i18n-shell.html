@@ -1,0 +1,13 @@
+<template>
+  <header class="shell-header">
+    <h1 class="brand" title="{{@app.brandTitle}}">{{@app.title}}</h1>
+    <nav aria-label="{{@nav.label}}">
+      <a href="/">{{@nav.home}}</a>
+      <a href="/items">{{@nav.items}}</a>
+      <a href="/settings">{{@nav.settings}}</a>
+    </nav>
+  </header>
+  <main class="shell-main">
+    <outlet />
+  </main>
+</template>

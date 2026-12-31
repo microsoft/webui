@@ -287,7 +287,33 @@ parsing context.
 - `{{expr}}` - HTML-escaped output (safe for user input)
 - `{{{expr}}}` - raw/unescaped output (only for trusted content)
 
-Text bindings do path lookups only. They cannot do arithmetic or call functions.
+Ordinary text bindings do path lookups only. They cannot do arithmetic or call functions.
+
+### Localized messages
+
+```html
+<button aria-label="{{@close}}">{{@close}}</button>
+<p>{{@title "foo"}}</p>
+<p>{{@title foo}}</p>
+<p>{{@files items.length}}</p>
+<p>{{@results count=n query=term}}</p>
+```
+
+`@` names a literal catalog key. `"foo"` is constant text; `foo` reads state
+or a loop variable. Only the paths update. `{{strings.foo}}` remains ordinary
+state. Use a single value or all named arguments. Catalogs map keys to text
+with `{name}` placeholders or cardinal forms such as
+`{"one":"{count} file","other":"{count} files"}`. Require a nonnegative
+safe integer for the count. Use only text, `title`, `label`, `placeholder`,
+`alt`, `aria-label` or `aria-description`. No translation HTML.
+
+Compile the selected catalog against the build's `i18nManifest` before
+publication. Supply the server pack via `$webui.i18n`. For localized client
+modules, configure `@microsoft/webui-framework/i18n.js` once per document
+with `{ locale, load }` and await `prepareI18n(i18nScopes)` before activating
+the entry or registering a component asset that exports `i18nScopes`.
+Generated route and lazy loaders handle their own packs. Change language
+by reloading. See [localized messages](/learn/directives/signals#localized-messages).
 
 ### Conditionals
 
@@ -1668,8 +1694,8 @@ and roots used to render the route still carry their whole values.
 
 ### Reserved `$webui` state
 
-The top-level `"$webui"` object is reserved for trusted host metadata: HTML
-emitted at document boundaries and the response's asset base:
+The top-level `"$webui"` object is reserved for trusted host metadata:
+the optional compiled `i18n` server pack and these document settings:
 
 ```json
 {
@@ -1682,7 +1708,7 @@ emitted at document boundaries and the response's asset base:
 }
 ```
 
-All members are optional strings. `headEnd`, `bodyStart`, and `bodyEnd`
+These four settings are optional strings. `headEnd`, `bodyStart`, and `bodyEnd`
 are emitted raw immediately before `</head>`, after `<body>`, and before
 `</body>`, respectively. Missing, empty, `null`, or non-string HTML members are
 ignored. `assetBase` overrides the build's `--asset-base` for this response
@@ -1699,7 +1725,7 @@ client-created components, including templates loaded through WebUI delivery.
 Authored links keep their authored URLs.
 
 **Never put request-derived or otherwise untrusted content in `$webui`.** The
-values are not escaped and can create an XSS vulnerability. See
+HTML injection values are not escaped and can create an XSS vulnerability. See
 [Integrations](/build/integrations/) for host-specific rendering details.
 
 ### Truthiness
@@ -1999,6 +2025,9 @@ webui serve ./src --state ./data/state.json --servedir ./dist --plugin=webui --w
 
 # Production build (emits protocol.bin, CSS assets, and generated client ES modules for --plugin=webui)
 webui build ./src --out ./dist --plugin=webui --minify
+
+# For localized builds, compile one release pack per language
+webui i18n --manifest ./dist/i18n-manifest.json --locale en --catalog ./locales/en.json --out ./packs/en
 
 # Optional: also emit a zero-addon AOT ESM SSR module (protocol.ssr.mjs + .d.mts)
 # Note: rejects protocols with <if lazy> or virtualized <for> repeats; omit and use native SSR for those (see CLI reference).

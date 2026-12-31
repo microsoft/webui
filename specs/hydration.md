@@ -370,6 +370,26 @@ their boundaries explicit.
 
 Static-position bindings (text, attributes, events) do not have this problem. Their position relative to the static skeleton is fixed at compile time, so a pre-order element index is enough.
 
+### Localized text and attributes
+
+`{{@key ...}}` uses an [immutable message slot](i18n.md). Only path operands enter
+the path table, read plans and dirty masks. A mixed sentence has one target;
+changing any live input rebuilds the sentence with all required arguments.
+Neither the key nor the static parts have independent subscriptions. Do not
+replace painted content on adoption when inputs are not projected.
+
+Static runs use build-only `il` entries `[element, childIndex | attributeName,
+parts]` for creation. Position zero is the fragment. An inert text placeholder
+preserves the ordinal in the creation HTML, **not** the server output. When
+stripping a directive would merge neighboring text nodes, an empty comment
+holds the trailing position until the initializer replaces it with a text node.
+The initializer writes text and allowed attributes before cloning or upgrading
+children. Do not parse translated markup. Elide the root initializer
+for proven SSR-only HTML, not the update operands or nested creation sites.
+Where structural boundaries separate text runs, preserve their order even
+when the intervening block is absent. Localized fast-leaf prototypes share
+the scope's lifetime, never an unconditional module-lifetime cache.
+
 ### Compile-time inlining of pure Light-DOM scriptless leaves
 
 On `--plugin webui` builds (both one-shot `webui build` / `webui serve` and

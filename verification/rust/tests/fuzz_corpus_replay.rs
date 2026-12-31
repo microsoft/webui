@@ -71,10 +71,16 @@ fn replay_fuzz_protocol_decode_corpus() {
     seeds.push(vec![0x0a, 0x99, 0x01, 0x00]);
     // Valid magic + wrong version (99)
     seeds.push(b"\x00WUPR002\x63\x00\x00\x00".to_vec());
+    let current_header = |tail: &[u8]| {
+        let mut data = webui_protocol::PROTOCOL_V2_MAGIC.to_vec();
+        data.extend_from_slice(&webui_protocol::PROTOCOL_V2_VERSION.to_le_bytes());
+        data.extend_from_slice(tail);
+        data
+    };
     // Valid magic + non-zero flags
-    seeds.push(b"\x00WUPR002\x02\x00\x01\x00".to_vec());
+    seeds.push(current_header(b"\x01\x00"));
     // Valid magic + duplicate section IDs (0x01 with valid 4-byte SEC_HEADER payload, then 0x01 again)
-    let dup_sec = b"\x00WUPR002\x02\x00\x00\x00\x01\x04\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00".to_vec();
+    let dup_sec = current_header(b"\x00\x00\x01\x04\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00");
     let dup_err = CompactProtocol::from_bytes(&dup_sec)
         .expect_err("duplicate section IDs must fail")
         .to_string();
@@ -84,7 +90,7 @@ fn replay_fuzz_protocol_decode_corpus() {
     );
     seeds.push(dup_sec);
     // Valid magic + descending section IDs (0x07 valid empty SEC_TOKENS, then 0x01 SEC_HEADER)
-    let desc_sec = b"\x00WUPR002\x02\x00\x00\x00\x07\x01\x00\x01\x04\x00\x00\x00\x00".to_vec();
+    let desc_sec = current_header(b"\x00\x00\x07\x01\x00\x01\x04\x00\x00\x00\x00");
     let desc_err = CompactProtocol::from_bytes(&desc_sec)
         .expect_err("descending section IDs must fail")
         .to_string();
@@ -94,9 +100,9 @@ fn replay_fuzz_protocol_decode_corpus() {
     );
     seeds.push(desc_sec);
     // Valid magic + allocation-bomb section length (u32::MAX varint)
-    seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x01\xff\xff\xff\xff\x0f".to_vec());
+    seeds.push(current_header(b"\x00\x00\x01\xff\xff\xff\xff\x0f"));
     // Valid magic + invalid UTF-8 string pool in SEC_BODY_BLOCK (0x02)
-    seeds.push(b"\x00WUPR002\x02\x00\x00\x00\x02\x06\x01\x02\xff\xfe\x00\x00".to_vec());
+    seeds.push(current_header(b"\x00\x00\x02\x06\x01\x02\xff\xfe\x00\x00"));
     for data in seeds {
         if let Ok(compact) = CompactProtocol::from_bytes(&data) {
             let _ = compact.to_ir();

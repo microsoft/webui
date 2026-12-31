@@ -298,6 +298,11 @@ pub trait ParserPlugin {
         false
     }
 
+    /// Whether the client compiler understands localized text and attribute messages.
+    fn supports_messages(&self) -> bool {
+        false
+    }
+
     /// Optional static SSR markup before and after an outlet's route output.
     fn outlet_markers(&self) -> Option<(&'static str, &'static str)> {
         None

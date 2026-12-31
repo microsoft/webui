@@ -613,7 +613,7 @@ fn scan_html_graph(
                 for event in Walker::new_range(source, range.start, range.end) {
                     match event {
                         Event::Text(text) => {
-                            if text.contains('<') {
+                            if text.contains('<') || crate::i18n::contains_message_marker(text) {
                                 leaf_disqualified = true;
                             }
                         }
@@ -774,6 +774,7 @@ fn element_has_forbidden_leaf_attrs(el: &Element<'_>, condition_parser: &Conditi
             || name == "w-ref"
             || name == "virtual-sticky"
             || name.starts_with("w-")
+            || attr.value.is_some_and(crate::i18n::contains_message_marker)
         {
             return true;
         }

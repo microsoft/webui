@@ -137,6 +137,9 @@ describe('default entry decoupling', () => {
       './form.js',
       './virtual.js',
       './stream-text.js',
+      './i18n.js',
+      './i18n-core.js',
+      './element/i18n-aot.js',
     ]) {
       assert.equal(visited.has(forbidden), false, `${forbidden} must not reach default runtime.js`);
     }
@@ -314,6 +317,14 @@ describe('default entry decoupling', () => {
     assert.ok(existsSync(resolve(distDir, 'stream-text.js')), 'the opt-in stream-text module must be emitted');
     assert.equal(indexVisited.has('./stream-text.js'), false, 'the default index entry must not reach ./stream-text.js');
     assert.equal(runtimeVisited.has('./stream-text.js'), false, 'the normal runtime entry must not reach ./stream-text.js');
+
+    assert.ok(existsSync(resolve(distDir, 'i18n.js')), 'the opt-in i18n module must be emitted');
+    assert.equal(indexVisited.has('./i18n.js'), false, 'the default index entry must not reach ./i18n.js');
+    assert.equal(indexVisited.has('./i18n-core.js'), false, 'the default index entry must not reach ./i18n-core.js');
+    assert.equal(indexVisited.has('./element/i18n-aot.js'), false, 'the default index entry must not reach ./element/i18n-aot.js');
+    assert.equal(runtimeVisited.has('./i18n.js'), false, 'the normal runtime entry must not reach ./i18n.js');
+    assert.equal(runtimeVisited.has('./i18n-core.js'), false, 'the normal runtime entry must not reach ./i18n-core.js');
+    assert.equal(runtimeVisited.has('./element/i18n-aot.js'), false, 'the normal runtime entry must not reach ./element/i18n-aot.js');
   });
 
   test('exports startStreaming on ./streaming-runtime.js and removes legacy side-effect ./streaming.js', () => {

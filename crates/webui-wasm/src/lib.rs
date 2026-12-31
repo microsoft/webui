@@ -55,6 +55,35 @@ mod tests {
     }
 
     #[test]
+    fn localized_build_requires_manifest_and_uses_distinct_server_slots() {
+        let files = HashMap::from([(
+            "index.html".to_owned(),
+            "<p>{{@second}} / {{@first}} / {{@second}}</p>".to_owned(),
+        )]);
+        let err = parser::build_protocol_inner(&files, "index.html", &[]).unwrap_err();
+        assert!(err.to_string().contains("buildApp"));
+        let app = parser::build_app_inner_for_test(&files, "index.html", false).unwrap();
+        let protocol = WebUIProtocol::from_bytes(&app.protocol).unwrap();
+        assert_eq!(app.server_messages.id, protocol.build_id);
+        assert_eq!(app.server_messages.messages.len(), 2);
+        assert_eq!(app.server_messages.messages[0].key, "first");
+        let state = serde_json::json!({
+            "$webui": { "i18n": {
+                "id": protocol.build_id, "locale": "de", "messages": ["eins", "zwei"]
+            }}
+        });
+        let html = handler::render_protocol_to_string(
+            &protocol,
+            &state.to_string(),
+            "index.html",
+            "/",
+            None,
+        )
+        .unwrap();
+        assert_eq!(html, "<p>zwei / eins / zwei</p>");
+    }
+
+    #[test]
     fn test_missing_entry_file() {
         let files = HashMap::new();
         let result = render_files_for_test(&files, "{}", "index.html", "/");

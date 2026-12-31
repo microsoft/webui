@@ -235,6 +235,24 @@ fn parse_fragment_prop_binding(
         None => Ok(PropBinding::BareBoolean),
         Some(val) if HtmlParser::contains_handlebars(val) => {
             if let Some(expr) = HtmlParser::extract_single_handlebars(val) {
+                if expr.starts_with('@') {
+                    if !crate::i18n::allowed_attribute(attr_name) {
+                        return Err(Diagnostic::error(format!(
+                            "localized message is not allowed in `{attr_name}` attribute"
+                        ))
+                        .code(codes::UNSUPPORTED_MESSAGE_CONTEXT)
+                        .component(caller_tag)
+                        .element(callee_tag)
+                        .snippet(format!("{attr_name}=\"{val}\""))
+                        .help(format!(
+                            "localized messages are only allowed in text content and {}",
+                            crate::i18n::ALLOWED_ATTRIBUTES_HELP
+                        ))
+                        .into());
+                    }
+                    let _ = crate::i18n::parse_marker(expr)?;
+                    return Ok(PropBinding::MixedTemplate(val.to_string()));
+                }
                 if !is_valid_state_path(expr) {
                     return Err(fragment_call_error(
                         caller_tag,
@@ -985,7 +1003,9 @@ impl<'a> FragCtx<'a> {
         // Whole-value attribute `attr="{{prop}}"`: omit on native HTML elements when
         // prop is omitted, but reject on nested custom elements so they cannot fall
         // back to same-named global state.
-        if let Some(single) = HtmlParser::extract_single_handlebars(val) {
+        if let Some(single) =
+            HtmlParser::extract_single_handlebars(val).filter(|s| !s.starts_with('@'))
+        {
             let (root, rest) = split_root(single);
             if !self.is_local_loop_var(root) && !self.input.attrs.prop_bindings.contains_key(root) {
                 let _ = rest;
@@ -1046,16 +1066,23 @@ impl<'a> FragCtx<'a> {
             self.output.push_str(&text[cursor..start]);
             let raw = bytes.get(start + 2) == Some(&b'{');
             let open_len = if raw { 3 } else { 2 };
-            let close_pat = if raw { "}}}" } else { "}}" };
-            let close_rel = text[start + open_len..].find(close_pat).ok_or_else(|| {
+            let close_len = open_len;
+            let end_idx = if raw {
+                text[start + open_len..]
+                    .find("}}}")
+                    .map(|r| start + open_len + r)
+            } else {
+                crate::i18n::binding_end(text, start + open_len)
+            }
+            .ok_or_else(|| {
                 fragment_call_error(
                     self.input.caller_tag,
                     self.input.callee_tag,
                     "unclosed `{{` in `<template w-inline>`".into(),
                 )
             })?;
-            let expr = text[start + open_len..start + open_len + close_rel].trim();
-            let after = start + open_len + close_rel + close_pat.len();
+            let expr = text[start + open_len..end_idx].trim();
+            let after = end_idx + close_len;
             let buf = std::mem::take(&mut self.output);
             let mut next = buf;
             self.emit_handlebars_into(expr, raw, None, &mut next)?;
@@ -1081,15 +1108,15 @@ impl<'a> FragCtx<'a> {
             let start = cursor + rel;
             self.check_budget(out.len(), start - cursor)?;
             out.push_str(&val[cursor..start]);
-            let close_rel = val[start + 2..].find("}}").ok_or_else(|| {
+            let end_idx = crate::i18n::binding_end(val, start + 2).ok_or_else(|| {
                 fragment_call_error(
                     self.input.caller_tag,
                     self.input.callee_tag,
                     "unclosed `{{` in attribute".into(),
                 )
             })?;
-            let expr = val[start + 2..start + 2 + close_rel].trim();
-            let after = start + 2 + close_rel + 2;
+            let expr = val[start + 2..end_idx].trim();
+            let after = end_idx + 2;
             self.emit_handlebars_into(expr, false, Some(quote), out)?;
             if out.ends_with('{') && bytes.get(after) == Some(&b'{') {
                 out.pop();
@@ -1107,6 +1134,9 @@ impl<'a> FragCtx<'a> {
         attr_quote: Option<char>,
         out: &mut String,
     ) -> Result<()> {
+        if expr.starts_with('@') {
+            return self.emit_message_marker_into(expr, raw, attr_quote, out);
+        }
         let (root, rest) = split_root(expr);
         if self.is_local_loop_var(root) {
             if !raw && out.ends_with('{') {
@@ -1547,25 +1577,114 @@ impl<'a> FragCtx<'a> {
                     "raw `{{{...}}}` is not allowed inside a mixed template prop".into(),
                 ));
             }
-            let close_rel = tmpl[start + 2..].find("}}").ok_or_else(|| {
+            let end_idx = crate::i18n::binding_end(tmpl, start + 2).ok_or_else(|| {
                 fragment_call_error(
                     self.input.caller_tag,
                     self.input.callee_tag,
                     "unclosed `{{` in mixed template prop".into(),
                 )
             })?;
-            let expr = tmpl[start + 2..start + 2 + close_rel].trim();
-            self.check_no_capture(expr)?;
+            let expr = tmpl[start + 2..end_idx].trim();
             // Escape a trailing decoded `{` before appending `{{expr}}` so
             // `&#123;{{expr}}&#125;` never merges into raw HTML `{{{expr}}}`.
             if out.ends_with('{') {
                 out.pop();
                 out.push_str("&#123;");
             }
-            push_handlebars(out, expr, false);
-            cursor = start + 2 + close_rel + 2;
+            if expr.starts_with('@') {
+                let msg = crate::i18n::parse_marker(expr)?;
+                for path in msg.paths() {
+                    self.check_no_capture(path)?;
+                }
+                crate::i18n::format_marker_for_quote(&msg, attr_quote, out);
+            } else {
+                self.check_no_capture(expr)?;
+                push_handlebars(out, expr, false);
+            }
+            cursor = end_idx + 2;
         }
         Ok(())
+    }
+
+    fn emit_message_marker_into(
+        &self,
+        expr: &str,
+        raw: bool,
+        attr_quote: Option<char>,
+        out: &mut String,
+    ) -> Result<()> {
+        if raw {
+            return Err(crate::i18n::raw_message_error(expr));
+        }
+        let mut msg = crate::i18n::parse_marker(expr)?;
+        for arg in &mut msg.args {
+            let webui_protocol::i18n::MessageValue::Path(path) = &arg.value else {
+                continue;
+            };
+            let (root, rest) = split_root(path);
+            if self.is_local_loop_var(root) {
+                continue;
+            }
+            let Some(binding) = self.input.attrs.prop_bindings.get(root) else {
+                // Strict lexical isolation: unpassed prop becomes empty literal,
+                // never reading caller scope state.
+                arg.value = webui_protocol::i18n::MessageValue::Text(String::new());
+                continue;
+            };
+            arg.value = self.rewrite_message_prop_binding(root, rest, binding)?;
+        }
+        if out.ends_with('{') {
+            self.check_budget(out.len(), 5)?;
+            out.pop();
+            out.push_str("&#123;");
+        }
+        let before = out.len();
+        crate::i18n::format_marker_for_quote(&msg, attr_quote, out);
+        self.check_budget(before, out.len() - before)?;
+        Ok(())
+    }
+
+    fn rewrite_message_prop_binding(
+        &self,
+        root: &str,
+        rest: Option<&str>,
+        binding: &PropBinding,
+    ) -> Result<webui_protocol::i18n::MessageValue> {
+        use webui_protocol::i18n::MessageValue;
+        match binding {
+            PropBinding::Path(target) => {
+                self.check_no_capture(target)?;
+                let rewritten = substitute_prop_path(root, target, rest).ok_or_else(|| {
+                    fragment_call_error(
+                        self.input.caller_tag,
+                        self.input.callee_tag,
+                        format!("cannot traverse `{root}` through bound path `{target}`"),
+                    )
+                })?;
+                Ok(MessageValue::Path(rewritten))
+            }
+            PropBinding::StaticString(lit) => {
+                if rest.is_some() {
+                    Ok(MessageValue::Text(String::new()))
+                } else {
+                    Ok(MessageValue::Text(lit.clone()))
+                }
+            }
+            PropBinding::BareBoolean => {
+                if rest.is_some() {
+                    Ok(MessageValue::Text(String::new()))
+                } else {
+                    Ok(MessageValue::Text("true".to_string()))
+                }
+            }
+            PropBinding::MixedTemplate(_)
+            | PropBinding::BooleanCond(_)
+            | PropBinding::AmbiguousHostAttr => Err(fragment_call_error(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                format!("prop `{root}` cannot be passed as a localized message argument; bind a state path or static literal"),
+            )),
+        }
     }
 
     fn rewrite_event_handler_attr(&self, raw_val: &str, attr_q: char) -> Result<String> {

@@ -63,6 +63,17 @@ mixing source and installed runtime aliases can duplicate the renderer.
 
 ## Resource readiness and inventory
 
+### Immutable translations
+
+The [i18n contract](i18n.md) defines pack compatibility and readiness.
+The delivery layer does not negotiate language or store message programs.
+The route index exposes `getRouteI18nScopes(path)` when it has localized
+deltas or boundaries. It uses the same path matcher as the code loader.
+This reports route dependencies only. A style inventory or a registered
+module cannot acknowledge a locale pack.
+
+### Style readiness
+
 Publish trusted style resources using the framework's Document-owned style
 catalog and readiness bridge. A response `styleInventory` is acknowledged only
 after that registration succeeds. CSS readiness retains the selected strategy's

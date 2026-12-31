@@ -1,0 +1,93 @@
+<template shadowrootmode="open">
+  <main class="workspace">
+    <header class="workspace-header">
+      <div class="heading">
+        <h1 data-testid="page-heading">{{@page.heading}}</h1>
+        <p data-testid="page-subtitle">{{@page.subtitle}}</p>
+      </div>
+      <nav class="locale-nav" aria-label="{{@nav.label}}">
+        <a href="./?lang=en" data-testid="lang-en" ?data-active="{{language == 'en'}}">{{@nav.english}}</a>
+        <a href="./?lang=es" data-testid="lang-es" ?data-active="{{language == 'es'}}">{{@nav.spanish}}</a>
+      </nav>
+    </header>
+
+    <section class="channel-bar">
+      <div class="badges">
+        <span class="badge badge-static" data-testid="quoted-badge">{{@badge.channel "Stable Track"}}</span>
+        <span class="badge badge-dynamic" data-testid="scoped-badge">{{@badge.channel activeChannel}}</span>
+      </div>
+      <button type="button" class="secondary-btn" data-testid="switch-channel" @click="{switchChannel()}">
+        {{@controls.switchChannel}}
+      </button>
+    </section>
+
+    <section class="queue-card" aria-labelledby="queue-summary">
+      <div class="queue-header">
+        <div>
+          <h2 id="queue-summary" data-testid="plural-summary">{{@queue.summary count=itemCount}}</h2>
+          <p class="status-line" data-testid="reordered-status">{{@queue.status owner=ownerName count=itemCount}}</p>
+        </div>
+        <button type="button" class="danger-btn" data-testid="clear-queue" title="{{@controls.clearTitle}}" @click="{clearQueue()}">
+          {{@controls.clear}}
+        </button>
+      </div>
+
+      <form class="add-form" @submit="{addItem(e)}">
+        <input
+          type="text"
+          class="package-input"
+          w-ref="{nameInput}"
+          data-testid="package-input"
+          placeholder="{{@controls.inputPlaceholder}}"
+          aria-label="{{@controls.inputLabel}}"
+        />
+        <button type="submit" class="primary-btn" data-testid="add-package">{{@controls.add}}</button>
+      </form>
+
+      <if condition="itemCount == 0">
+        <p class="empty-state" data-testid="empty-state">{{@queue.empty}}</p>
+      </if>
+
+      <ul class="queue-list" data-testid="queue-list">
+        <for each="item in items">
+          <li class="queue-item" data-testid="queue-item">
+            <div class="item-info">
+              <span class="item-name" data-testid="item-name">{{item.name}}</span>
+              <span class="item-meta" data-testid="item-meta">{{@item.meta author=item.author version=item.version}}</span>
+            </div>
+            <button
+              type="button"
+              class="remove-btn"
+              data-testid="remove-item"
+              data-id="{{item.id}}"
+              aria-label="{{@item.removeAria item.name}}"
+              @click="{removeItem(e)}"
+            >{{@item.remove}}</button>
+          </li>
+        </for>
+      </ul>
+    </section>
+
+    <section class="footer-section">
+      <p class="safety-note" data-testid="safety-literal">{{@safety.literal sample=untrustedSample}}</p>
+
+      <div class="details-controls">
+        <button type="button" class="secondary-btn" data-testid="toggle-details" @click="{toggleDetails()}">
+          <if condition="!detailsOpen">{{@controls.showDetails}}</if>
+          <if condition="detailsOpen">{{@controls.hideDetails}}</if>
+        </button>
+      </div>
+
+      <if condition="detailsOpen" lazy="demand">
+        <section class="details-panel" data-testid="lazy-details">
+          <h3 data-testid="details-heading">{{@details.heading}}</h3>
+          <p data-testid="details-retention">{{@details.retention count=retentionDays}}</p>
+          <p class="scope-note" data-testid="details-scope-note">{{@details.scopeNote "Immutable release"}}</p>
+          <button type="button" class="secondary-btn" data-testid="extend-retention" @click="{extendRetention()}">
+            {{@details.extend}}
+          </button>
+        </section>
+      </if>
+    </section>
+  </main>
+</template>

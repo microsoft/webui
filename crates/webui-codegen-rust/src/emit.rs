@@ -494,6 +494,15 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_boundaries {
         let _ = writeln!(out, "    streaming_root_attr: Option<&'opt str>,");
     }
+    if analyzed.has_messages {
+        if analyzed.has_boundaries {
+            let _ = writeln!(out, "    i18n_pack_source: Option<aot::StateRef<'state>>,");
+        }
+        let _ = writeln!(
+            out,
+            "    locale_pack: Option<aot::ResolvedLocalePack<'state>>,"
+        );
+    }
     let _ = writeln!(out, "    scratch: Vec<u8>,");
     let _ = writeln!(out, "}}\n");
 
@@ -561,6 +570,12 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_boundaries {
         let _ = writeln!(out, "            streaming_root_attr: None,");
     }
+    if analyzed.has_messages {
+        if analyzed.has_boundaries {
+            let _ = writeln!(out, "            i18n_pack_source: None,");
+        }
+        let _ = writeln!(out, "            locale_pack: None,");
+    }
     let _ = writeln!(out, "            scratch: Vec::new(),");
     let _ = writeln!(out, "        }})");
     let _ = writeln!(out, "    }}\n");
@@ -591,6 +606,32 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         "        self.rendered_bits[(bit / 64) as usize] |= 1u64 << (bit % 64);"
     );
     let _ = writeln!(out, "    }}");
+    if analyzed.has_messages {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "    #[inline]");
+        let _ = writeln!(
+            out,
+            "    fn locale_pack(&mut self) -> aot::Result<aot::ResolvedLocalePack<'state>> {{"
+        );
+        let _ = writeln!(
+            out,
+            "        if let Some(pack) = self.locale_pack {{ return Ok(pack); }}"
+        );
+        if analyzed.has_boundaries {
+            let _ = writeln!(
+                out,
+                "        let pack = if let Some(source) = self.i18n_pack_source {{ aot::ResolvedLocalePack::resolve_pack(Some(source), BUILD_ID)? }} else {{ aot::ResolvedLocalePack::resolve(self.root, BUILD_ID)? }};"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "        let pack = aot::ResolvedLocalePack::resolve(self.root, BUILD_ID)?;"
+            );
+        }
+        let _ = writeln!(out, "        self.locale_pack = Some(pack);");
+        let _ = writeln!(out, "        Ok(pack)");
+        let _ = writeln!(out, "    }}");
+    }
     let _ = writeln!(out, "}}\n");
 }
 
@@ -1580,6 +1621,12 @@ fn emit_streaming_bridge(
                 out,
                 "        streaming_root_attr: call.streaming_root_attr,"
             );
+        }
+        if analyzed.has_messages {
+            if analyzed.has_boundaries {
+                let _ = writeln!(out, "        i18n_pack_source: call.i18n_pack_source,");
+            }
+            let _ = writeln!(out, "        locale_pack: None,");
         }
         let _ = writeln!(out, "        scratch: Vec::new(),");
         let _ = writeln!(out, "    }};");

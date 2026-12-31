@@ -114,6 +114,8 @@ pub(crate) struct FeatureFlags {
     pub(crate) has_string_length: bool,
     pub(crate) has_style_escaping: bool,
     pub(crate) has_style_only_inlined: bool,
+    pub(crate) has_messages: bool,
+    pub(crate) has_message_paths: bool,
 }
 
 /// Precomputed per-component metadata needed by codegen.
@@ -507,6 +509,17 @@ fn validate_supported_features(protocol: &WebUIProtocol) -> Result<(), CodegenEr
                         for_loop.item, for_loop.collection, for_loop.fragment_id
                     )));
                 }
+                Some(Fragment::Message(msg))
+                    if msg.args.len() > webui_protocol::i18n::MAX_MESSAGE_ARGS =>
+                {
+                    let owner = describe_fragment_owner(protocol, owner_id);
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "message `@{}` in {owner} has {} arguments, exceeding the maximum of {}",
+                        msg.key,
+                        msg.args.len(),
+                        webui_protocol::i18n::MAX_MESSAGE_ARGS
+                    )));
+                }
                 _ => {}
             }
         }
@@ -666,6 +679,15 @@ fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
                     }
                     if path_mentions_length(&sig.value) {
                         flags.has_string_length = true;
+                    }
+                }
+                Some(Fragment::Message(msg)) => {
+                    flags.has_messages = true;
+                    for path in msg.paths() {
+                        flags.has_message_paths = true;
+                        if path_mentions_length(path) {
+                            flags.has_string_length = true;
+                        }
                     }
                 }
                 _ => {}
@@ -1273,6 +1295,11 @@ fn collect_fragment_list_roots<'a>(
         match frag.fragment.as_ref() {
             Some(Fragment::Signal(sig)) if structural_signal_value(sig).is_none() => {
                 add_read_root_path(roots, &sig.value);
+            }
+            Some(Fragment::Message(msg)) => {
+                for path in msg.paths() {
+                    add_read_root_path(roots, path);
+                }
             }
             Some(Fragment::Attribute(attr)) => {
                 if let Some(cond) = attr.condition_tree.as_ref() {

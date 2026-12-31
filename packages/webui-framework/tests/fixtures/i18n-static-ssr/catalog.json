@@ -1,0 +1,16 @@
+{
+  "static.title": "Static SSR Localization",
+  "static.badge": "Verified",
+  "static.quoted": "Quoted: {text}",
+  "static.files": {
+    "=0": "No files",
+    "one": "{count} file",
+    "other": "{count} files"
+  },
+  "static.summary": "Found {count} for \"{query}\" ({query})",
+  "static.special": "<safe & \"escaped\"> {value}",
+  "attr.tip": "Static tooltip",
+  "attr.remove": "Remove {name}",
+  "attr.search": "Filter items...",
+  "attr.logo": "Brand mark"
+}

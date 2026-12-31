@@ -241,7 +241,14 @@ render, and `webui_last_error()` explains why.
 The `$webui` object is excluded from client state, but its HTML is emitted
 into the document. No extra API call is needed.
 
-**Safety.** The values are written verbatim with no escaping, exactly like the
+For [localized templates](/learn/directives/signals#localized-messages),
+pass the selected `server.json` from [`webui i18n`](/reference/cli/#webui-i18n)
+as the `$webui.i18n` object, not an encoded string. Supply it before rendering
+or at streaming start. Native hosts can also supply their own prepared
+messages in manifest order. Only ordinary message arguments belong in
+application state.
+
+**Safety.** HTML injection values are written verbatim with no escaping, exactly like the
 Rust `head_inject` / `body_inject` options. Never let untrusted request input
 reach the `$webui` key.
 

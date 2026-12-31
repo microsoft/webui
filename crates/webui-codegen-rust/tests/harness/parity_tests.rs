@@ -739,8 +739,7 @@ fn parity_shared_named_repeat_inner_loop_scope() {
 
 #[test]
 fn parity_nested_lazy_descendant_hydration_reads_owner_stubs() {
-    let raw_proto =
-        webui_protocol::WebUIProtocol::from_bytes(fx::NESTED_LAZY_READS_PROTO).unwrap();
+    let raw_proto = webui_protocol::WebUIProtocol::from_bytes(fx::NESTED_LAZY_READS_PROTO).unwrap();
     assert!(
         raw_proto.hydration_reads.contains_key("outer-host"),
         "precondition: outer-host must have a hydration_reads plan"
@@ -1015,8 +1014,7 @@ fn parity_direct_subfragment_entry_dispatch() {
 
     // 1. Plain protocol (empty style_closures): every ordinary subfragment (`if`, `for`, attr
     // template) renders real HTML bytes directly and matches runtime byte-for-byte.
-    let plain_proto =
-        webui_protocol::WebUIProtocol::from_bytes(fx::PLAIN_SUBFRAGS_PROTO).unwrap();
+    let plain_proto = webui_protocol::WebUIProtocol::from_bytes(fx::PLAIN_SUBFRAGS_PROTO).unwrap();
     assert!(
         plain_proto.style_closures.is_empty(),
         "precondition: plain_subfrags must have empty style_closures"
@@ -1176,11 +1174,9 @@ fn parity_route_free_outlet_compiles_and_renders_empty() {
     let rt = render_runtime(fx::ROUTE_FREE_OUTLET_PROTO, true, &state, &opts).unwrap();
     let aot = fx::route_free_outlet::render_to_bytes(&state, &opts).unwrap();
     assert_bytes_eq("route_free_outlet", &aot, &rt);
-    assert!(
-        std::str::from_utf8(&aot)
-            .unwrap()
-            .contains("<main><!--wo--><!--/wo--></main>")
-    );
+    assert!(std::str::from_utf8(&aot)
+        .unwrap()
+        .contains("<main><!--wo--><!--/wo--></main>"));
 }
 
 #[test]
@@ -1210,8 +1206,7 @@ fn parity_lazy_link_shadow_preloads_and_source_order() {
 
 #[test]
 fn parity_routed_lazy_preloads_nested_child_route_chain_and_client_deps() {
-    let raw_proto =
-        webui_protocol::WebUIProtocol::from_bytes(fx::ROUTED_LAZY_DEPS_PROTO).unwrap();
+    let raw_proto = webui_protocol::WebUIProtocol::from_bytes(fx::ROUTED_LAZY_DEPS_PROTO).unwrap();
     assert!(
         raw_proto
             .client_fragments
@@ -1603,4 +1598,129 @@ fn parity_mixed_css_strategies_render_partial_and_stream() {
         &aot_stream.buf,
         &rt_stream.buf,
     );
+}
+
+#[test]
+fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
+    let server_pack: serde_json::Value =
+        serde_json::from_str(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
+    let opts = RenderOptions::new("index.html", "/");
+
+    for (case, items, show_lazy) in [
+        ("empty", vec![], false),
+        (
+            "one",
+            vec![json!({
+                "name": "report <1> & \"final\".pdf",
+                "author": { "name": "Ada <Lovelace>" }
+            })],
+            false,
+        ),
+        (
+            "many_lazy",
+            vec![
+                json!({ "name": "alpha.zip", "author": { "name": "Grace" } }),
+                json!({ "name": "beta.tar", "author": { "name": "Alan" } }),
+            ],
+            true,
+        ),
+    ] {
+        let state = json!({
+            "searchQuery": "docs & <specs>",
+            "showLazy": show_lazy,
+            "items": items,
+            "$webui": { "i18n": server_pack.clone() },
+        });
+
+        let rt_webui = render_runtime(fx::I18N_MESSAGES_PROTO, true, &state, &opts).unwrap();
+        let aot_webui = fx::i18n_messages::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(&format!("i18n/{case}/webui"), &aot_webui, &rt_webui);
+
+        let html = std::str::from_utf8(&aot_webui).unwrap();
+        assert!(html.contains("Downloads &amp; &lt;Files&gt;"));
+        assert!(html.contains("Hello World!"));
+        assert!(html.contains("2 files"));
+        assert!(
+            !html.contains("\"$webui\""),
+            "server i18n pack must never leak into #webui-data"
+        );
+
+        let rt_plain = render_runtime(fx::I18N_MESSAGES_PROTO, false, &state, &opts).unwrap();
+        let aot_plain = fx::i18n_messages_plain::render_to_bytes(&state, &opts).unwrap();
+        assert_bytes_eq(&format!("i18n/{case}/plain"), &aot_plain, &rt_plain);
+
+        let json_str = serde_json::to_string(&state).unwrap();
+        let mut tape_buf = JsonTapeBuf::new();
+        let tape = tape_buf.parse(&json_str).unwrap();
+        let aot_tape = fx::i18n_messages::render_to_bytes(&tape, &opts).unwrap();
+        assert_bytes_eq(&format!("i18n/{case}/tape"), &aot_tape, &rt_webui);
+
+        let typed_state = fx::I18nPageState {
+            search_query: "docs & <specs>".to_owned(),
+            show_lazy,
+            items: state["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| fx::I18nDownloadItem {
+                    name: v["name"].as_str().unwrap().to_owned(),
+                    author: fx::I18nAuthor {
+                        name: v["author"]["name"].as_str().unwrap().to_owned(),
+                    },
+                })
+                .collect(),
+            webui: json!({ "i18n": server_pack.clone() }),
+        };
+        let rt_typed = render_runtime(fx::I18N_MESSAGES_PROTO, true, &typed_state, &opts).unwrap();
+        let aot_typed = fx::i18n_messages::render_to_bytes(&typed_state, &opts).unwrap();
+        assert_bytes_eq(&format!("i18n/{case}/typed"), &aot_typed, &rt_typed);
+
+        // Streaming parity (boundary + localized AOT component).
+        let rt_proto = Protocol::from_bytes(fx::I18N_MESSAGES_PROTO).unwrap();
+        let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+        let mut rt_stream = VecWriter::new();
+        handler
+            .render_streaming(&rt_proto, &state, &opts, &mut rt_stream)
+            .unwrap();
+        let mut aot_stream = VecWriter::new();
+        fx::i18n_messages::render_streaming(&state, &opts, &mut aot_stream).unwrap();
+        assert_bytes_eq(
+            &format!("i18n/{case}/streaming"),
+            &aot_stream.buf,
+            &rt_stream.buf,
+        );
+    }
+
+    // Partial render does not require `$webui.i18n` when only selecting lazy gates.
+    let no_pack_state = json!({
+        "searchQuery": "q",
+        "showLazy": true,
+        "items": [],
+    });
+    let rt_proto = Protocol::from_bytes(fx::I18N_MESSAGES_PROTO).unwrap();
+    let rt_partial = rt_proto
+        .render_partial(no_pack_state.clone(), "index.html", "/", "")
+        .unwrap();
+    let aot_partial =
+        fx::i18n_messages::render_partial(&no_pack_state, "index.html", "/", "").unwrap();
+    assert_bytes_eq(
+        "i18n/partial_no_pack",
+        aot_partial.as_bytes(),
+        rt_partial.as_bytes(),
+    );
+
+    // Missing pack and mismatched build_id must fail identically to runtime.
+    let rt_missing = render_runtime(fx::I18N_MESSAGES_PROTO, true, &no_pack_state, &opts);
+    let aot_missing = fx::i18n_messages::render_to_bytes(&no_pack_state, &opts);
+    assert!(rt_missing.is_err() && aot_missing.is_err());
+
+    let bad_pack_state = json!({
+        "searchQuery": "q",
+        "showLazy": false,
+        "items": [],
+        "$webui": { "i18n": { "id": "wrong-build-id", "locale": "en", "messages": [] } },
+    });
+    let rt_bad = render_runtime(fx::I18N_MESSAGES_PROTO, true, &bad_pack_state, &opts);
+    let aot_bad = fx::i18n_messages::render_to_bytes(&bad_pack_state, &opts);
+    assert!(rt_bad.is_err() && aot_bad.is_err());
 }

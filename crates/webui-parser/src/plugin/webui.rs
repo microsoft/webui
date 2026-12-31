@@ -79,6 +79,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt::Write;
 use std::ops::Range;
+use webui_protocol::i18n::{MessageUse, MessageValue};
 use webui_protocol::ConditionExpr;
 
 mod blueprint_plan;
@@ -447,6 +448,10 @@ impl Default for WebUIParserPlugin {
 
 impl ParserPlugin for WebUIParserPlugin {
     fn supports_lazy_fragments(&self) -> bool {
+        true
+    }
+
+    fn supports_messages(&self) -> bool {
         true
     }
 
@@ -1000,16 +1005,20 @@ struct TemplateSectionMeta {
     initial_namespace: MarkupNamespace,
     /// True when extracted inside a whitespace-preserving element.
     initial_preserve_whitespace: bool,
-    /// Intermediate text binding paths collected during compilation.
-    /// These are resolved into `text_runs` during finalization.
-    /// Each entry is `(path, raw)` where raw indicates triple-brace `{{{...}}}`.
-    text_bindings: Vec<(String, bool)>,
+    /// Intermediate text bindings collected during compilation.
+    /// These are resolved into `text_runs` or `i18n_inits` during finalization.
+    text_bindings: Vec<TextBinding>,
+    /// Intermediate static-only localized attributes collected during tag compilation.
+    /// Resolved into `i18n_inits` with final pre-order element indices during finalization.
+    static_i18n_attrs: Vec<(String, Vec<CompiledAttrPart>)>,
     /// Byte offsets in `html` where compiler-generated text markers start.
     /// Authored CSS may contain marker-like text; only these offsets are metadata.
     text_marker_offsets: Vec<usize>,
     /// Client text-run metadata: `(slot, parts, raw)`.
     /// `raw` is true when the binding uses triple-brace `{{{...}}}` syntax.
     text_runs: Vec<(SlotLocator, Vec<CompiledAttrPart>, bool)>,
+    /// Static-only localized text/attribute initializers emitted as `"il"`.
+    i18n_inits: Vec<StaticI18nInit>,
     /// Attribute bindings in source order, shared by SSR markers and client `ag[]` locators.
     attr_bindings: Vec<CompiledAttrBinding>,
     /// Client attribute groups: `(element_index, start, count)`.
@@ -1238,9 +1247,30 @@ enum CompiledAttrBinding {
     },
 }
 
+#[derive(Clone)]
+enum TextBinding {
+    Path { path: String, raw: bool },
+    Message(MessageUse),
+}
+
+#[derive(Clone)]
+enum StaticI18nTarget {
+    Text(usize),
+    Attr(String),
+}
+
+#[derive(Clone)]
+struct StaticI18nInit {
+    element_index: usize,
+    target: StaticI18nTarget,
+    parts: Vec<CompiledAttrPart>,
+}
+
+#[derive(Clone)]
 enum CompiledAttrPart {
     Static(String),
     Dynamic(String),
+    Message(MessageUse),
 }
 
 struct CompiledTemplatePayload {
@@ -2080,8 +2110,14 @@ fn add_part_roots(
     scope: Option<usize>,
 ) {
     for part in parts {
-        if let CompiledAttrPart::Dynamic(path) = part {
-            add_root(roots, path, scopes, scope);
+        match part {
+            CompiledAttrPart::Dynamic(path) => add_root(roots, path, scopes, scope),
+            CompiledAttrPart::Message(msg) => {
+                for path in msg.paths() {
+                    add_root(roots, path, scopes, scope);
+                }
+            }
+            CompiledAttrPart::Static(_) => {}
         }
     }
 }
@@ -2110,6 +2146,36 @@ fn emit_js_slot(slot: &SlotLocator, out: &mut String) {
     out.push(']');
 }
 
+fn emit_json_message_use(msg: &MessageUse, out: &mut String) {
+    out.push_str("{\"key\":");
+    emit_js_string(&msg.key, out);
+    out.push_str(",\"args\":[");
+    for (i, arg) in msg.args.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"name\":");
+        emit_js_string(&arg.name, out);
+        out.push_str(",\"value\":{");
+        match &arg.value {
+            MessageValue::Path(path) => {
+                out.push_str("\"Path\":");
+                emit_js_string(path, out);
+            }
+            MessageValue::Text(text) => {
+                out.push_str("\"Text\":");
+                emit_js_string(text, out);
+            }
+            MessageValue::Number(num) => {
+                out.push_str("\"Number\":");
+                emit_js_string(num, out);
+            }
+        }
+        out.push_str("}}");
+    }
+    let _ = write!(out, "],\"slot\":{}}}", msg.slot);
+}
+
 fn emit_js_text_parts(
     parts: &[CompiledAttrPart],
     paths_table: &mut reactive_plan::PathTable,
@@ -2123,6 +2189,14 @@ fn emit_js_text_parts(
         match part {
             CompiledAttrPart::Static(value) => emit_js_string(value, out),
             CompiledAttrPart::Dynamic(path) => emit_path_ref(path, paths_table, out),
+            CompiledAttrPart::Message(msg) => {
+                for path in msg.paths() {
+                    paths_table.intern(path);
+                }
+                out.push_str("{\"m\":");
+                emit_json_message_use(msg, out);
+                out.push('}');
+            }
         }
     }
     out.push(']');
@@ -2189,6 +2263,29 @@ fn emit_json_template_section(
         out.push(']');
     }
     meta.ssr_layout.emit(out);
+
+    if !meta.i18n_inits.is_empty() {
+        out.push_str(",\"il\":[");
+        for (i, init) in meta.i18n_inits.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('[');
+            let _ = write!(out, "{},", init.element_index);
+            match &init.target {
+                StaticI18nTarget::Text(child_index) => {
+                    let _ = write!(out, "{child_index}");
+                }
+                StaticI18nTarget::Attr(attr_name) => {
+                    emit_js_string(attr_name, out);
+                }
+            }
+            out.push(',');
+            emit_js_text_parts(&init.parts, ctx.paths, out);
+            out.push(']');
+        }
+        out.push(']');
+    }
 
     if !meta.text_runs.is_empty() {
         out.push_str(",\"tx\":[");
@@ -2455,13 +2552,19 @@ fn compile_section<'a>(
             continue;
         }
 
-        match compile_text_binding_at(component, input, i, meta) {
-            Ok(Some(next)) => {
-                i = next;
-                continue;
-            }
-            Ok(None) => {}
-            Err(diag) => return Err(crate::ParserError::Template(diag)),
+        let is_inert = context.in_inert_template || template_depth > 0;
+        if let Some(next) = compile_text_binding_at(
+            component,
+            input,
+            i,
+            TextBindingMode {
+                allow_i18n: true,
+                emit: !is_inert,
+            },
+            meta,
+        )? {
+            i = next;
+            continue;
         }
 
         // <if condition="...">...</if> → marker + conditional
@@ -2485,7 +2588,6 @@ fn compile_section<'a>(
             let tag = parse_tag(remaining);
             let opening_tag = tag.as_ref().filter(|tag| !tag.closing);
             let opening_name = opening_tag.map(|tag| tag.name);
-            let is_inert = context.in_inert_template || template_depth > 0;
             if opening_name == Some("if") {
                 if let Some(error) = opening_tag.and_then(crate::lazy::if_attribute_error) {
                     return Err(source
@@ -2616,11 +2718,7 @@ fn compile_section<'a>(
                     &mut meta.html,
                 );
                 meta.html.push_str(&input[i..open_end]);
-                if let Err(diag) =
-                    compile_style_content(component, &input[open_end..close_start], meta)
-                {
-                    return Err(crate::ParserError::Template(diag));
-                }
+                compile_style_content(component, &input[open_end..close_start], !is_inert, meta)?;
                 meta.html.push_str(&input[close_start..close_end]);
                 i = close_end;
                 last_markup_end = i;
@@ -2673,9 +2771,16 @@ fn compile_section<'a>(
             validate_noscript_namespace(component, &source, i, opening_tag, &namespaces)?;
             let tag_abs_start = source.range.start + i;
             let binding_start = meta.attr_bindings.len();
-            if let Some((tag_html, consumed)) =
-                parse_regular_tag(component, remaining, meta, &source, tag_abs_start)?
-            {
+            if let Some((tag_html, consumed)) = parse_regular_tag(
+                component,
+                remaining,
+                meta,
+                RegularTagSite {
+                    source: &source,
+                    abs_start: tag_abs_start,
+                    is_inert,
+                },
+            )? {
                 strip_pending_formatting(
                     input,
                     last_markup_end,
@@ -2715,8 +2820,10 @@ fn compile_section<'a>(
             if let Some((event_name, handler, args, flags, consumed)) =
                 parse_event_attr(component, input, i)?
             {
-                meta.events.push((event_name, handler, args, flags));
-                meta.html.push_str("data-ev=\"1\"");
+                if !is_inert {
+                    meta.events.push((event_name, handler, args, flags));
+                    meta.html.push_str("data-ev=\"1\"");
+                }
                 i += consumed;
                 continue;
             }
@@ -2951,12 +3058,19 @@ fn advance_compiled_tag<'a>(
     consumed
 }
 
+#[derive(Clone, Copy)]
+struct TextBindingMode {
+    allow_i18n: bool,
+    emit: bool,
+}
+
 fn compile_text_binding_at(
     component: &str,
     input: &str,
     index: usize,
+    mode: TextBindingMode,
     meta: &mut TemplateSectionMeta,
-) -> std::result::Result<Option<usize>, Box<Diagnostic>> {
+) -> Result<Option<usize>> {
     let bytes = input.as_bytes();
 
     if index + 4 < bytes.len()
@@ -2966,29 +3080,55 @@ fn compile_text_binding_at(
     {
         if let Some(end) = find_brace_end(input, index + 3, 3) {
             let expr = input[index + 3..end].trim();
-            if !crate::is_valid_binding_path(expr) {
-                return Err(Box::new(invalid_compiled_binding_error(
-                    component, None, None, expr, true,
-                )));
+            if expr.starts_with('@') {
+                return Err(disallowed_i18n_raw_error(component, None, None, expr).into());
             }
-            let idx = meta.text_bindings.len();
-            meta.text_bindings.push((expr.to_string(), true));
-            emit_text_marker(meta, idx);
+            if !crate::is_valid_binding_path(expr) {
+                return Err(
+                    invalid_compiled_binding_error(component, None, None, expr, true).into(),
+                );
+            }
+            if mode.emit {
+                let idx = meta.text_bindings.len();
+                meta.text_bindings.push(TextBinding::Path {
+                    path: expr.to_string(),
+                    raw: true,
+                });
+                emit_text_marker(meta, idx);
+            }
             return Ok(Some(end + 3));
         }
     }
 
     if index + 3 < bytes.len() && bytes[index] == b'{' && bytes[index + 1] == b'{' {
-        if let Some(end) = find_brace_end(input, index + 2, 2) {
+        if let Some(end) = crate::i18n::binding_end(input, index + 2) {
             let expr = input[index + 2..end].trim();
-            if !crate::is_valid_binding_path(expr) {
-                return Err(Box::new(invalid_compiled_binding_error(
-                    component, None, None, expr, false,
-                )));
+            if expr.starts_with('@') {
+                if !mode.allow_i18n {
+                    return Err(disallowed_i18n_style_error(component, expr).into());
+                }
+                let msg = crate::i18n::parse_marker(expr)
+                    .map_err(|err| enrich_i18n_error(err, component, None))?;
+                if mode.emit {
+                    let idx = meta.text_bindings.len();
+                    meta.text_bindings.push(TextBinding::Message(msg));
+                    emit_text_marker(meta, idx);
+                }
+                return Ok(Some(end + 2));
             }
-            let idx = meta.text_bindings.len();
-            meta.text_bindings.push((expr.to_string(), false));
-            emit_text_marker(meta, idx);
+            if !crate::is_valid_binding_path(expr) {
+                return Err(
+                    invalid_compiled_binding_error(component, None, None, expr, false).into(),
+                );
+            }
+            if mode.emit {
+                let idx = meta.text_bindings.len();
+                meta.text_bindings.push(TextBinding::Path {
+                    path: expr.to_string(),
+                    raw: false,
+                });
+                emit_text_marker(meta, idx);
+            }
             return Ok(Some(end + 2));
         }
     }
@@ -3006,8 +3146,9 @@ fn emit_text_marker(meta: &mut TemplateSectionMeta, index: usize) {
 fn compile_style_content(
     component: &str,
     input: &str,
+    emit: bool,
     meta: &mut TemplateSectionMeta,
-) -> std::result::Result<(), Box<Diagnostic>> {
+) -> Result<()> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut index = 0usize;
@@ -3017,7 +3158,7 @@ fn compile_style_content(
             if let Some(close) = input[index + 2..].find("*/") {
                 let end = index + 2 + close + 2;
                 let comment = &input[index..end];
-                if compile_css_signal_comment(comment, meta) {
+                if compile_css_signal_comment(comment, emit, meta) {
                     index = end;
                     continue;
                 }
@@ -3039,7 +3180,16 @@ fn compile_style_content(
             continue;
         }
 
-        if let Some(next) = compile_text_binding_at(component, input, index, meta)? {
+        if let Some(next) = compile_text_binding_at(
+            component,
+            input,
+            index,
+            TextBindingMode {
+                allow_i18n: false,
+                emit,
+            },
+            meta,
+        )? {
             index = next;
             continue;
         }
@@ -3053,11 +3203,16 @@ fn compile_style_content(
     Ok(())
 }
 
-fn compile_css_signal_comment(comment: &str, meta: &mut TemplateSectionMeta) -> bool {
+fn compile_css_signal_comment(comment: &str, emit: bool, meta: &mut TemplateSectionMeta) -> bool {
     if let Some(signal) = comment_policy::parse_css_signal_comment(comment) {
-        let idx = meta.text_bindings.len();
-        meta.text_bindings.push((signal.path, false));
-        emit_text_marker(meta, idx);
+        if emit {
+            let idx = meta.text_bindings.len();
+            meta.text_bindings.push(TextBinding::Path {
+                path: signal.path,
+                raw: false,
+            });
+            emit_text_marker(meta, idx);
+        }
         return true;
     }
 
@@ -3139,9 +3294,11 @@ fn finalize_template_section(
             }
         }
     }
-    let text_bindings = meta.text_bindings.clone();
+    let text_bindings = std::mem::take(&mut meta.text_bindings);
+    let static_i18n_attrs = std::mem::take(&mut meta.static_i18n_attrs);
     let mut finalized_html = String::with_capacity(raw_html.len());
     let mut text_runs = Vec::new();
+    let mut i18n_inits = Vec::new();
     let mut attr_groups = Vec::new();
     let mut condition_slots = vec![None; meta.conditionals.len()];
     let mut repeat_slots = vec![None; meta.repeats.len()];
@@ -3159,8 +3316,10 @@ fn finalize_template_section(
             preserve_whitespace: meta.initial_preserve_whitespace,
         },
         &text_bindings,
+        &static_i18n_attrs,
         &mut finalized_html,
         &mut text_runs,
+        &mut i18n_inits,
         &mut attr_groups,
         &mut condition_slots,
         &mut repeat_slots,
@@ -3173,6 +3332,7 @@ fn finalize_template_section(
 
     meta.html = finalized_html;
     meta.text_runs = text_runs;
+    meta.i18n_inits = i18n_inits;
     meta.attr_groups = attr_groups;
     meta.condition_slots = condition_slots.into_iter().flatten().collect();
     meta.repeat_slots = repeat_slots.into_iter().flatten().collect();
@@ -3214,9 +3374,11 @@ fn process_fragment_children(
     nodes: &[FragmentNode],
     parent_index: usize,
     text_mode: FragmentTextMode,
-    text_bindings: &[(String, bool)],
+    text_bindings: &[TextBinding],
+    static_i18n_attrs: &[(String, Vec<CompiledAttrPart>)],
     out: &mut String,
     text_runs: &mut Vec<(SlotLocator, Vec<CompiledAttrPart>, bool)>,
+    i18n_inits: &mut Vec<StaticI18nInit>,
     attr_groups: &mut Vec<(usize, usize, usize)>,
     condition_slots: &mut [Option<SlotLocator>],
     repeat_slots: &mut [Option<SlotLocator>],
@@ -3243,33 +3405,35 @@ fn process_fragment_children(
     let mut ssr_children = SsrChildren::default();
 
     while index < nodes.len() {
-        if let Some((parts, consumed, has_dynamic, is_raw)) =
-            collect_text_run(&nodes[index..], text_bindings)
-        {
-            let adjacent_to_raw = !has_dynamic
+        if let Some(run) = collect_text_run(&nodes[index..], text_bindings) {
+            let adjacent_to_raw = !run.has_reactive
                 && ((index > 0 && is_raw_text_marker(&nodes[index - 1], text_bindings))
-                    || (index + consumed < nodes.len()
-                        && is_raw_text_marker(&nodes[index + consumed], text_bindings)));
-            let static_text = if has_dynamic || adjacent_to_raw {
+                    || (index + run.consumed < nodes.len()
+                        && is_raw_text_marker(&nodes[index + run.consumed], text_bindings)));
+            let is_static_localized = !run.has_reactive && run.has_message;
+            let static_text = if run.has_reactive || adjacent_to_raw || is_static_localized {
                 String::new()
             } else {
-                collect_static_text(&parts)
+                collect_static_text(&run.parts)
             };
-            let should_emit_static = !has_dynamic
+            let should_emit_static = !run.has_reactive
                 && !adjacent_to_raw
+                && !is_static_localized
                 && !static_text.is_empty()
                 && (text_mode.preserve_whitespace
                     || !crate::is_formatting_whitespace(&static_text));
-            let split_after_directive =
+            let split_plain_static =
                 should_emit_static && previous_emitted_text && directive_since_last_text;
-            if has_dynamic || adjacent_to_raw || split_after_directive {
+            let split_static_localized =
+                is_static_localized && previous_emitted_text && directive_since_last_text;
+            if run.has_reactive || adjacent_to_raw || split_plain_static {
                 // Decode HTML entities in static parts so that runtime
                 // textContent assignment renders decoded characters
                 // (e.g. `&gt;` → `>`).  Static-only text runs are
                 // baked into `meta.h` and parsed via innerHTML which
                 // handles entity decoding natively.
                 let decoded_parts =
-                    decode_text_parts(parts, text_mode.ignore_initial_lf && index == 0);
+                    decode_text_parts(run.parts, text_mode.ignore_initial_lf && index == 0);
                 let order = slot_orders.get(&child_index).copied().unwrap_or(0);
                 slot_orders.insert(child_index, order + 1);
                 text_runs.push((
@@ -3279,9 +3443,29 @@ fn process_fragment_children(
                         order,
                     },
                     decoded_parts,
-                    is_raw,
+                    run.is_raw,
                 ));
                 ssr_children.text(ssr_layout, text_runs.len() - 1);
+            } else if is_static_localized {
+                let mut decoded_parts =
+                    decode_text_parts(run.parts, text_mode.ignore_initial_lf && index == 0);
+                decoded_parts
+                    .retain(|part| !matches!(part, CompiledAttrPart::Static(s) if s.is_empty()));
+                if split_static_localized {
+                    out.push_str("<!---->");
+                } else {
+                    out.push_str("&#x200b;");
+                }
+                emitted_any_html = true;
+                i18n_inits.push(StaticI18nInit {
+                    element_index: parent_index,
+                    target: StaticI18nTarget::Text(child_index),
+                    parts: decoded_parts,
+                });
+                child_index += 1;
+                ssr_children.node(ssr_layout, 3);
+                previous_emitted_text = true;
+                directive_since_last_text = false;
             } else if should_emit_static {
                 if text_mode.ignore_initial_lf
                     && !emitted_any_html
@@ -3300,7 +3484,7 @@ fn process_fragment_children(
                     directive_since_last_text = false;
                 }
             }
-            index += consumed;
+            index += run.consumed;
             continue;
         }
 
@@ -3373,8 +3557,10 @@ fn process_fragment_children(
                     element_index,
                     text_mode,
                     text_bindings,
+                    static_i18n_attrs,
                     out,
                     text_runs,
+                    i18n_inits,
                     attr_groups,
                     condition_slots,
                     repeat_slots,
@@ -3447,9 +3633,11 @@ fn serialize_fragment_element(
     element: &FragmentElement,
     element_index: usize,
     parent_text_mode: FragmentTextMode,
-    text_bindings: &[(String, bool)],
+    text_bindings: &[TextBinding],
+    static_i18n_attrs: &[(String, Vec<CompiledAttrPart>)],
     out: &mut String,
     text_runs: &mut Vec<(SlotLocator, Vec<CompiledAttrPart>, bool)>,
+    i18n_inits: &mut Vec<StaticI18nInit>,
     attr_groups: &mut Vec<(usize, usize, usize)>,
     condition_slots: &mut [Option<SlotLocator>],
     repeat_slots: &mut [Option<SlotLocator>],
@@ -3467,6 +3655,18 @@ fn serialize_fragment_element(
         }
         if let Some((start, count)) = parse_attr_group_marker(&attr.name) {
             attr_groups.push((element_index, start, count));
+            continue;
+        }
+        if let Some(entries) = parse_static_i18n_attr_marker(&attr.name)
+            .and_then(|(start, count)| static_i18n_attrs.get(start..start.checked_add(count)?))
+        {
+            for (attr_name, parts) in entries {
+                i18n_inits.push(StaticI18nInit {
+                    element_index,
+                    target: StaticI18nTarget::Attr(attr_name.clone()),
+                    parts: parts.clone(),
+                });
+            }
             continue;
         }
 
@@ -3500,17 +3700,36 @@ fn serialize_fragment_element(
     // Counting it here would shift every index after the template.  The markup
     // is still emitted verbatim; bindings inside remain unreachable, exactly as
     // they were before indices replaced node paths.
+    let is_inert_template = element.tag_name.eq_ignore_ascii_case("template");
     let mut interior = *element_cursor;
-    let counter = if element.tag_name.eq_ignore_ascii_case("template") {
+    let counter = if is_inert_template {
         &mut interior
     } else {
         &mut *element_cursor
     };
     let mut inert_layout = SsrLayout::default();
-    let layout = if element.tag_name.eq_ignore_ascii_case("template") {
+    let layout = if is_inert_template {
         &mut inert_layout
     } else {
         ssr_layout
+    };
+    let mut inert_text_runs = Vec::new();
+    let child_text_runs = if is_inert_template {
+        &mut inert_text_runs
+    } else {
+        text_runs
+    };
+    let mut inert_i18n = Vec::new();
+    let child_i18n_inits = if is_inert_template {
+        &mut inert_i18n
+    } else {
+        i18n_inits
+    };
+    let mut inert_attr_groups = Vec::new();
+    let child_attr_groups = if is_inert_template {
+        &mut inert_attr_groups
+    } else {
+        attr_groups
     };
     let child_namespace = parent_text_mode.namespace.child_for_element(
         &element.tag_name,
@@ -3519,7 +3738,7 @@ fn serialize_fragment_element(
             .iter()
             .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
     );
-    let is_shadow_template = element.tag_name.eq_ignore_ascii_case("template")
+    let is_shadow_template = is_inert_template
         && element
             .attrs
             .iter()
@@ -3536,9 +3755,11 @@ fn serialize_fragment_element(
         element_index,
         child_text_mode,
         text_bindings,
+        static_i18n_attrs,
         out,
-        text_runs,
-        attr_groups,
+        child_text_runs,
+        child_i18n_inits,
+        child_attr_groups,
         condition_slots,
         repeat_slots,
         event_targets,
@@ -3551,13 +3772,22 @@ fn serialize_fragment_element(
     out.push('>');
 }
 
+struct CollectedTextRun {
+    parts: Vec<CompiledAttrPart>,
+    consumed: usize,
+    has_reactive: bool,
+    has_message: bool,
+    is_raw: bool,
+}
+
 fn collect_text_run(
     nodes: &[FragmentNode],
-    text_bindings: &[(String, bool)],
-) -> Option<(Vec<CompiledAttrPart>, usize, bool, bool)> {
+    text_bindings: &[TextBinding],
+) -> Option<CollectedTextRun> {
     let mut parts = Vec::new();
     let mut consumed = 0usize;
-    let mut has_dynamic = false;
+    let mut has_reactive = false;
+    let mut has_message = false;
     let mut is_raw = false;
 
     for node in nodes {
@@ -3569,23 +3799,30 @@ fn collect_text_run(
                 consumed += 1;
             }
             FragmentNode::Comment(_) => break,
-            FragmentNode::TextMarker(index) => {
-                if let Some((path, raw)) = text_bindings.get(*index) {
+            FragmentNode::TextMarker(index) => match text_bindings.get(*index) {
+                Some(TextBinding::Path { path, raw }) => {
                     if *raw && consumed != 0 {
                         break;
                     }
                     parts.push(CompiledAttrPart::Dynamic(path.clone()));
-                    has_dynamic = true;
+                    has_reactive = true;
                     if *raw {
                         is_raw = true;
                         consumed += 1;
                         break;
                     }
                     consumed += 1;
-                } else {
-                    break;
                 }
-            }
+                Some(TextBinding::Message(msg)) => {
+                    if !msg.is_static() {
+                        has_reactive = true;
+                    }
+                    has_message = true;
+                    parts.push(CompiledAttrPart::Message(msg.clone()));
+                    consumed += 1;
+                }
+                None => break,
+            },
             FragmentNode::Element(_) => break,
         }
     }
@@ -3594,14 +3831,33 @@ fn collect_text_run(
         return None;
     }
 
-    Some((parts, consumed, has_dynamic, is_raw))
+    Some(CollectedTextRun {
+        parts,
+        consumed,
+        has_reactive,
+        has_message,
+        is_raw,
+    })
 }
 
-fn is_raw_text_marker(node: &FragmentNode, text_bindings: &[(String, bool)]) -> bool {
+fn is_raw_text_marker(node: &FragmentNode, text_bindings: &[TextBinding]) -> bool {
     let FragmentNode::TextMarker(index) = node else {
         return false;
     };
-    text_bindings.get(*index).is_some_and(|(_, raw)| *raw)
+    matches!(
+        text_bindings.get(*index),
+        Some(TextBinding::Path { raw: true, .. })
+    )
+}
+
+fn parse_static_i18n_attr_marker(name: &str) -> Option<(usize, usize)> {
+    let rest = name.strip_prefix("data-w-il-")?;
+    if let Some((start, count)) = rest.split_once('-') {
+        let start = start.parse::<usize>().ok()?;
+        let count = count.parse::<usize>().ok()?;
+        return Some((start, count));
+    }
+    rest.parse::<usize>().ok().map(|index| (index, 1))
 }
 
 fn collect_static_text(parts: &[CompiledAttrPart]) -> String {
@@ -4787,13 +5043,21 @@ fn parse_event_attr(component: &str, input: &str, pos: usize) -> Result<Option<P
     }
 }
 
+struct RegularTagSite<'a> {
+    source: &'a TemplateSource<'a>,
+    abs_start: usize,
+    is_inert: bool,
+}
+
 fn parse_regular_tag(
     component: &str,
     input: &str,
     meta: &mut TemplateSectionMeta,
-    source: &TemplateSource<'_>,
-    tag_abs_start: usize,
+    site: RegularTagSite<'_>,
 ) -> Result<Option<(String, usize)>> {
+    let source = site.source;
+    let tag_abs_start = site.abs_start;
+    let is_inert = site.is_inert;
     if !input.starts_with('<') || input.starts_with("</") || input.starts_with("<!") {
         return Ok(None);
     }
@@ -4831,8 +5095,10 @@ fn parse_regular_tag(
     out.push_str(tag_name);
 
     let binding_start = meta.attr_bindings.len();
+    let static_i18n_start = meta.static_i18n_attrs.len();
     let event_start = meta.events.len();
     let mut binding_count = 0usize;
+    let mut static_i18n_count = 0usize;
     let is_custom = tag_name.contains('-');
     let mut child_use = is_custom.then(|| ChildElementUse {
         tag_name: tag_name.to_ascii_lowercase(),
@@ -5050,26 +5316,46 @@ fn parse_regular_tag(
 
         if let Some(raw_value) = value {
             if let Some(parts) = parse_attr_parts(component, tag_name, name, raw_value)? {
-                let attr_index = meta.attr_bindings.len();
-                let is_simple =
-                    parts.len() == 1 && matches!(parts.first(), Some(CompiledAttrPart::Dynamic(_)));
-                if is_simple {
-                    if let Some(CompiledAttrPart::Dynamic(path)) = parts.into_iter().next() {
-                        meta.attr_bindings.push(CompiledAttrBinding::Simple {
+                if parts_have_reactive(&parts) {
+                    let attr_index = meta.attr_bindings.len();
+                    let is_simple = parts.len() == 1
+                        && matches!(parts.first(), Some(CompiledAttrPart::Dynamic(_)));
+                    if is_simple {
+                        if let Some(CompiledAttrPart::Dynamic(path)) = parts.into_iter().next() {
+                            meta.attr_bindings.push(CompiledAttrBinding::Simple {
+                                name: name.to_string(),
+                                value: path,
+                            });
+                        }
+                    } else {
+                        let parts = if parts
+                            .iter()
+                            .any(|part| matches!(part, CompiledAttrPart::Message(_)))
+                        {
+                            decode_attr_static_parts(parts)
+                        } else {
+                            parts
+                        };
+                        meta.attr_bindings.push(CompiledAttrBinding::Template {
                             name: name.to_string(),
-                            value: path,
+                            parts,
                         });
                     }
+                    binding_count += 1;
+                    if let Some(child) = &mut child_use {
+                        if !is_skipped_host_attr(name) {
+                            record_child_prop(child, name, false, Some(attr_index));
+                        }
+                    }
                 } else {
-                    meta.attr_bindings.push(CompiledAttrBinding::Template {
-                        name: name.to_string(),
-                        parts,
-                    });
-                }
-                binding_count += 1;
-                if let Some(child) = &mut child_use {
-                    if !is_skipped_host_attr(name) {
-                        record_child_prop(child, name, false, Some(attr_index));
+                    let decoded_parts = decode_attr_static_parts(parts);
+                    meta.static_i18n_attrs
+                        .push((name.to_string(), decoded_parts));
+                    static_i18n_count += 1;
+                    if let Some(child) = &mut child_use {
+                        if !is_skipped_host_attr(name) {
+                            record_child_prop(child, name, false, None);
+                        }
                     }
                 }
                 continue;
@@ -5086,25 +5372,37 @@ fn parse_regular_tag(
         out.push_str(raw_attr);
     }
 
-    if let Some(child) = child_use {
-        meta.child_uses.push(child);
-    }
+    if is_inert {
+        meta.attr_bindings.truncate(binding_start);
+        meta.static_i18n_attrs.truncate(static_i18n_start);
+        meta.events.truncate(event_start);
+    } else {
+        if let Some(child) = child_use {
+            meta.child_uses.push(child);
+        }
 
-    if binding_count == 1 {
-        out.push_str(" data-w-b-");
-        out.push_str(&binding_start.to_string());
-    } else if binding_count > 1 {
-        out.push_str(" data-w-c-");
-        out.push_str(&binding_start.to_string());
-        out.push('-');
-        out.push_str(&binding_count.to_string());
-    }
+        if binding_count == 1 {
+            out.push_str(" data-w-b-");
+            out.push_str(&binding_start.to_string());
+        } else if binding_count > 1 {
+            out.push_str(" data-w-c-");
+            out.push_str(&binding_start.to_string());
+            out.push('-');
+            out.push_str(&binding_count.to_string());
+        }
+        if static_i18n_count == 1 {
+            out.push_str(" data-w-il-");
+            let _ = write!(out, "{static_i18n_start}");
+        } else if static_i18n_count > 1 {
+            let _ = write!(out, " data-w-il-{static_i18n_start}-{static_i18n_count}");
+        }
 
-    let event_count = meta.events.len().saturating_sub(event_start);
-    if event_count > 0 {
-        out.push_str(" data-ev=\"");
-        let _ = write!(out, "{}", event_count);
-        out.push('"');
+        let event_count = meta.events.len().saturating_sub(event_start);
+        if event_count > 0 {
+            out.push_str(" data-ev=\"");
+            let _ = write!(out, "{}", event_count);
+            out.push('"');
+        }
     }
 
     if self_closing {
@@ -5337,6 +5635,98 @@ fn extract_single_handlebars(value: &str) -> Option<String> {
     None
 }
 
+fn parts_have_reactive(parts: &[CompiledAttrPart]) -> bool {
+    parts.iter().any(|part| match part {
+        CompiledAttrPart::Static(_) => false,
+        CompiledAttrPart::Dynamic(_) => true,
+        CompiledAttrPart::Message(msg) => !msg.is_static(),
+    })
+}
+
+fn decode_attr_static_parts(mut parts: Vec<CompiledAttrPart>) -> Vec<CompiledAttrPart> {
+    for part in &mut parts {
+        if let CompiledAttrPart::Static(text) = part {
+            if let Cow::Owned(decoded) = html_escape::decode_html_entities(text.as_str()) {
+                *text = decoded;
+            }
+        }
+    }
+    parts
+}
+
+#[cold]
+#[inline(never)]
+fn disallowed_i18n_attribute_error(
+    component: &str,
+    element: &str,
+    attr_name: &str,
+    expr: &str,
+) -> Diagnostic {
+    Diagnostic::error(format!(
+        "localized message marker is not allowed in `{attr_name}` attribute"
+    ))
+    .code(codes::INVALID_BINDING_EXPRESSION)
+    .component(component)
+    .element(element)
+    .snippet(format!("{attr_name}=\"{{{{{expr}}}}}\""))
+    .help("localized markers are only allowed in text and inert text attributes (title, aria-label, aria-description, placeholder, alt, label)")
+}
+
+#[cold]
+#[inline(never)]
+fn disallowed_i18n_raw_error(
+    component: &str,
+    element: Option<&str>,
+    attr_name: Option<&str>,
+    expr: &str,
+) -> Diagnostic {
+    let snippet = match attr_name {
+        Some(name) => format!("{name}=\"{{{{{{{expr}}}}}}}\""),
+        None => format!("{{{{{{{expr}}}}}}}"),
+    };
+    let mut diag = Diagnostic::error(
+        "localized message markers cannot be used in raw triple-brace bindings",
+    )
+    .code(codes::INVALID_BINDING_EXPRESSION)
+    .component(component)
+    .snippet(snippet)
+    .help("use double braces `{{@...}}` instead; localized messages are always escaped plain text");
+    if let Some(el) = element {
+        diag = diag.element(el);
+    }
+    diag
+}
+
+#[cold]
+#[inline(never)]
+fn disallowed_i18n_style_error(component: &str, expr: &str) -> Diagnostic {
+    Diagnostic::error("localized message markers cannot be used inside <style>")
+        .code(codes::INVALID_BINDING_EXPRESSION)
+        .component(component)
+        .element("style")
+        .snippet(format!("{{{{{expr}}}}}"))
+        .help("localized markers are only allowed in text and inert text attributes")
+}
+
+#[cold]
+#[inline(never)]
+fn enrich_i18n_error(
+    error: crate::ParserError,
+    component: &str,
+    element: Option<&str>,
+) -> crate::ParserError {
+    match error {
+        crate::ParserError::Template(diag) => {
+            let mut diag = (*diag).component(component);
+            if let Some(el) = element {
+                diag = diag.element(el);
+            }
+            diag.into()
+        }
+        other => other,
+    }
+}
+
 fn parse_attr_parts(
     component: &str,
     element: &str,
@@ -5352,14 +5742,42 @@ fn parse_attr_parts(
 
     while i < len {
         if i + 2 < len && bytes[i] == b'{' && bytes[i + 1] == b'{' {
-            let brace_count = if i + 2 < len && bytes[i + 2] == b'{' {
-                3
+            let brace_count = if bytes[i + 2] == b'{' { 3 } else { 2 };
+            let end = if brace_count == 3 {
+                find_brace_end(value, i + 3, 3)
             } else {
-                2
+                crate::i18n::binding_end(value, i + 2)
             };
 
-            if let Some(end) = find_brace_end(value, i + brace_count, brace_count) {
+            if let Some(end) = end {
                 let expr = value[i + brace_count..end].trim();
+                if expr.starts_with('@') {
+                    if brace_count == 3 {
+                        return Err(disallowed_i18n_raw_error(
+                            component,
+                            Some(element),
+                            Some(attr_name),
+                            expr,
+                        )
+                        .into());
+                    }
+                    if !crate::i18n::allowed_attribute(attr_name) {
+                        return Err(disallowed_i18n_attribute_error(
+                            component, element, attr_name, expr,
+                        )
+                        .into());
+                    }
+                    let msg = crate::i18n::parse_marker(expr)
+                        .map_err(|err| enrich_i18n_error(err, component, Some(element)))?;
+                    if last < i {
+                        parts.push(CompiledAttrPart::Static(value[last..i].to_string()));
+                    }
+                    parts.push(CompiledAttrPart::Message(msg));
+                    dynamic_found = true;
+                    i = end + 2;
+                    last = i;
+                    continue;
+                }
                 if !crate::is_valid_binding_path(expr) {
                     return Err(invalid_compiled_binding_error(
                         component,
@@ -5438,6 +5856,8 @@ fn extract_root_events(component: &str, html: &str) -> Result<Vec<EventBinding>>
 
 // ── Tests ──────────────────────────────────────────────────────────
 
+#[cfg(test)]
+mod i18n_tests;
 #[cfg(test)]
 mod whitespace_tests;
 
@@ -7468,9 +7888,18 @@ mod tests {
         let mut meta = TemplateSectionMeta::default();
         let input = r#"<input @keydown="{onKey(e)}" @focus="{onFocus()}" />"#;
         let source = TemplateSource::from(input);
-        let (tag_html, _) = parse_regular_tag("test-input", input, &mut meta, &source, 0)
-            .expect("regular tag parse should succeed")
-            .expect("regular tag should produce output");
+        let (tag_html, _) = parse_regular_tag(
+            "test-input",
+            input,
+            &mut meta,
+            RegularTagSite {
+                source: &source,
+                abs_start: 0,
+                is_inert: false,
+            },
+        )
+        .expect("regular tag parse should succeed")
+        .expect("regular tag should produce output");
 
         assert_eq!(tag_html, r#"<input data-ev="2" />"#);
     }

@@ -15,6 +15,7 @@ mod feature_stubs;
 pub(crate) mod html_encode;
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 mod hydration_reads;
+mod i18n;
 #[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 use feature_stubs::hydration_reads;
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
@@ -1232,6 +1233,12 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// emissions at each structural boundary, and after the corresponding
     /// `RenderOptions` inject at `head_end` and `body_end`.
     pub(crate) state_inject: StateInject<'state>,
+    /// Lazily resolved and validated server locale pack (`$webui.i18n`),
+    /// cached on first localized message so loops never re-validate per row.
+    pub(crate) locale_pack: Option<i18n::ResolvedLocalePack<'state>>,
+    /// When `Some`, overrides `$webui.i18n` lookup with the streaming session's
+    /// frozen initial locale input (using `StateRef::null()` when absent at start).
+    pub(crate) i18n_pack_source: Option<StateRef<'state>>,
     /// Tracks whether the `head_end` hook has already fired in this
     /// render. Defends against malformed protocols that emit the
     /// signal more than once (e.g., a template with multiple `<head>`
@@ -3359,6 +3366,9 @@ impl WebUIHandler {
                 CompactOp::Signal { value, flags } => {
                     self.process_signal(value, flags, context)?;
                 }
+                CompactOp::Message(msg_idx) => {
+                    self.process_message(msg_idx, context)?;
+                }
                 CompactOp::IfCond { cond, target, lazy } => {
                     self.process_if(cond, target, lazy, context)?;
                 }
@@ -3915,6 +3925,7 @@ impl WebUIHandler {
             resident: context.resident_shards,
             index,
             state: context.state,
+            i18n_pack_source: context.i18n_pack_source,
             entry: context.entry_id,
             request_path: context.request_path,
             routes: context.route_index,
@@ -4374,6 +4385,7 @@ impl WebUIHandler {
         let mut inline_style_bits = [0u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS];
         let mut call = aot_runtime::AotStreamingCall {
             root: context.state,
+            i18n_pack_source: context.i18n_pack_source,
             request_path: context.request_path,
             nonce: context.nonce,
             state_inject: aot_runtime::AotStateInject {
@@ -4808,6 +4820,33 @@ impl WebUIHandler {
         } else {
             self.process_state_signal(context.body.str(value), false, false, context)
         }
+    }
+
+    /// Resolve and write a localized message (`CompactOp::Message`) as
+    /// HTML-escaped plain text. Static programs write borrowed text directly
+    /// with zero heap allocation.
+    pub(crate) fn process_message(
+        &self,
+        msg_idx: u32,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Result<()> {
+        resolve_context_locale_pack(context)?.render_compact(
+            context.body,
+            msg_idx,
+            |path| {
+                resolve_value_from_sources(
+                    path,
+                    &context.loop_vars,
+                    context.visible_loop_scope,
+                    LocalValueSources {
+                        owned: &context.local_vars,
+                        borrowed: &context.local_borrowed_vars,
+                    },
+                    context.state,
+                )
+            },
+            &mut i18n::EscapedWriterSink(context.writer),
+        )
     }
 
     #[inline(never)]
@@ -5596,7 +5635,7 @@ impl WebUIHandler {
     fn render_template_attr_value(
         &self,
         template_slot: FragId,
-        context: &WebUIProcessContext,
+        context: &mut WebUIProcessContext,
         buffer: Option<String>,
     ) -> Result<String> {
         #[cfg(feature = "shards")]
@@ -5644,6 +5683,9 @@ impl WebUIHandler {
                             }
                         }
                     }
+                }
+                CompactOp::Message(msg_idx) => {
+                    append_template_message(tpl_body, msg_idx, context, &mut raw_value)?;
                 }
                 _ => {}
             }
@@ -5838,6 +5880,8 @@ impl WebUIHandler {
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
+            locale_pack: None,
+            i18n_pack_source: None,
             head_end_emitted: false,
             body_start_emitted: false,
             component_asset_styles_emitted: false,
@@ -5938,6 +5982,64 @@ fn missing_attribute_template_error(template_id: &str) -> HandlerError {
     HandlerError::MissingFragment(template_id.to_owned())
 }
 
+#[inline]
+fn resolve_context_locale_pack<'state>(
+    context: &mut WebUIProcessContext<'_, 'state, '_>,
+) -> Result<i18n::ResolvedLocalePack<'state>> {
+    if let Some(pack) = context.locale_pack {
+        return Ok(pack);
+    }
+    let resolved = i18n::ResolvedLocalePack::from_input(
+        context.state,
+        context.i18n_pack_source,
+        &context.protocol.build_id,
+    )?;
+    context.locale_pack = Some(resolved);
+    Ok(resolved)
+}
+
+fn append_template_message(
+    tpl_body: &webui_protocol::CompactBodyBlock,
+    msg_idx: u32,
+    context: &mut WebUIProcessContext<'_, '_, '_>,
+    raw_value: &mut String,
+) -> Result<()> {
+    resolve_context_locale_pack(context)?.render_compact(
+        tpl_body,
+        msg_idx,
+        |path| {
+            resolve_value_from_sources(
+                path,
+                &context.loop_vars,
+                context.visible_loop_scope,
+                LocalValueSources {
+                    owned: &context.local_vars,
+                    borrowed: &context.local_borrowed_vars,
+                },
+                context.state,
+            )
+        },
+        &mut i18n::RawStringSink(raw_value),
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn missing_message_record_error(msg_idx: u32) -> HandlerError {
+    HandlerError::Invariant(format!(
+        "compact body is missing message record at index {msg_idx}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn too_many_message_args_error(slot: u32, len: usize) -> HandlerError {
+    HandlerError::Invariant(format!(
+        "localized message slot {slot} exceeds MAX_MESSAGE_ARGS ({len} > {})",
+        webui_protocol::i18n::MAX_MESSAGE_ARGS
+    ))
+}
+
 // Owned component props retain the raw attribute value. Size its buffer from
 // the static text and a per-signal estimate to avoid repeated growth.
 fn template_attr_capacity_body(
@@ -5947,7 +6049,7 @@ fn template_attr_capacity_body(
     ops.iter()
         .map(|&op| match op {
             CompactOp::Raw(id) => body.str(id).len(),
-            CompactOp::Signal { .. } => TEMPLATE_SIGNAL_CAPACITY_HINT,
+            CompactOp::Signal { .. } | CompactOp::Message(_) => TEMPLATE_SIGNAL_CAPACITY_HINT,
             _ => 0,
         })
         .sum()
@@ -8204,6 +8306,7 @@ mod tests {
             resident: None,
             index: lazy_index,
             state: state.as_state_ref(),
+            i18n_pack_source: None,
             entry: "index.html",
             request_path: "/",
             routes: protocol.route_index(),
@@ -8220,6 +8323,7 @@ mod tests {
             resident: None,
             index: lazy_index,
             state: empty_state.as_state_ref(),
+            i18n_pack_source: None,
             entry: "index.html",
             request_path: "/",
             routes: protocol.route_index(),

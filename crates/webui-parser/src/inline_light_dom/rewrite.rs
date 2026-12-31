@@ -97,7 +97,10 @@ pub(crate) fn parse_call_site_attrs(
 
     for attr in element.attrs() {
         let name = attr.name;
-        if name.starts_with("w-") || name.eq_ignore_ascii_case("virtual-sticky") {
+        if name.starts_with("w-")
+            || name.eq_ignore_ascii_case("virtual-sticky")
+            || attr.value.is_some_and(crate::i18n::contains_message_marker)
+        {
             return None;
         }
         let lower = name.to_ascii_lowercase();
@@ -739,11 +742,17 @@ impl<'a> RewriteCtx<'a> {
             self.output.push_str(&text[cursor..start]);
             let raw = bytes.get(start + 2) == Some(&b'{');
             let open_len = if raw { 3 } else { 2 };
-            let close_pat = if raw { "}}}" } else { "}}" };
-            let close_rel = text[start + open_len..].find(close_pat)?;
-            let expr = text[start + open_len..start + open_len + close_rel].trim();
+            let close_len = open_len;
+            let end_idx = if raw {
+                text[start + open_len..]
+                    .find("}}}")
+                    .map(|r| start + open_len + r)?
+            } else {
+                crate::i18n::binding_end(text, start + open_len)?
+            };
+            let expr = text[start + open_len..end_idx].trim();
             self.emit_rewritten_handlebars(expr, raw, None)?;
-            cursor = start + open_len + close_rel + close_pat.len();
+            cursor = end_idx + close_len;
         }
         Some(())
     }
@@ -761,10 +770,10 @@ impl<'a> RewriteCtx<'a> {
             if bytes.get(start + 2) == Some(&b'{') {
                 return None;
             }
-            let close_rel = val[start + 2..].find("}}")?;
-            let expr = val[start + 2..start + 2 + close_rel].trim();
+            let end_idx = crate::i18n::binding_end(val, start + 2)?;
+            let expr = val[start + 2..end_idx].trim();
             self.emit_rewritten_handlebars(expr, false, Some(quote))?;
-            cursor = start + 2 + close_rel + 2;
+            cursor = end_idx + 2;
         }
         Some(())
     }
@@ -775,7 +784,7 @@ impl<'a> RewriteCtx<'a> {
         raw: bool,
         attr_quote: Option<char>,
     ) -> Option<()> {
-        if expr.is_empty() {
+        if expr.is_empty() || expr.starts_with('@') {
             return None;
         }
         let (root, rest) = split_root(expr);
@@ -1423,14 +1432,30 @@ pub(super) fn collect_handlebars_roots(
         let start = cursor + rel;
         let raw = bytes.get(start + 2) == Some(&b'{');
         let open_len = if raw { 3 } else { 2 };
-        let close_pat = if raw { "}}}" } else { "}}" };
-        let close_rel = text[start + open_len..].find(close_pat)?;
-        let expr = text[start + open_len..start + open_len + close_rel].trim();
+        let close_len = open_len;
+        let end_idx = if raw {
+            text[start + open_len..]
+                .find("}}}")
+                .map(|r| start + open_len + r)?
+        } else {
+            crate::i18n::binding_end(text, start + open_len)?
+        };
+        let expr = text[start + open_len..end_idx].trim();
         if expr.is_empty() {
             return None;
         }
-        record_path_root(expr, loop_vars, roots);
-        cursor = start + open_len + close_rel + close_pat.len();
+        if expr.starts_with('@') {
+            if raw {
+                return None;
+            }
+            let msg = crate::i18n::parse_marker(expr).ok()?;
+            for path in msg.paths() {
+                record_path_root(path, loop_vars, roots);
+            }
+        } else {
+            record_path_root(expr, loop_vars, roots);
+        }
+        cursor = end_idx + close_len;
     }
     Some(())
 }

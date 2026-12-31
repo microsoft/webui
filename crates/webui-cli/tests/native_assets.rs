@@ -157,6 +157,46 @@ fn cargo_restages_checkout_tree_additions_and_removals() -> Result<()> {
 }
 
 #[test]
+fn cargo_stages_optional_i18n_framework_subpath_export() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let root = fixture.root.path();
+    let framework_with_i18n = r#"{
+        "name": "@microsoft/webui-framework",
+        "version": "1.0.0",
+        "exports": {
+            ".": { "import": { "types": "./dist/index.d.ts", "default": "./dist/index.js" } },
+            "./i18n.js": { "import": { "types": "./dist/i18n.d.ts", "default": "./dist/i18n.js" } }
+        }
+    }"#;
+    for (path, contents) in [
+        ("packages/webui-framework/package.json", framework_with_i18n),
+        ("packages/webui-framework/src/index.ts", "export {};\n"),
+        (
+            "packages/webui-framework/src/i18n.ts",
+            "export function configureI18n() {}\n",
+        ),
+        ("docs/ai.md", ""),
+        ("ai/SKILL.md", ""),
+        ("LICENSE", ""),
+    ] {
+        write(&root.join(path), contents)?;
+    }
+    let (assets, _) = fixture.build()?;
+    let staged_pkg: Value =
+        serde_json::from_str(&fs::read_to_string(assets.join("framework/package.json"))?)?;
+    assert_eq!(
+        staged_pkg["exports"]["./i18n.js"]["import"]["default"],
+        "./src/i18n.ts"
+    );
+    assert_eq!(
+        staged_pkg["exports"]["./i18n.js"]["import"]["types"],
+        "./src/i18n.ts"
+    );
+    assert!(assets.join("framework/src/i18n.ts").is_file());
+    Ok(())
+}
+
+#[test]
 fn cargo_restages_packaged_asset_additions_and_removals() -> Result<()> {
     let fixture = Fixture::new()?;
     let assets = fixture.cli.join("assets");

@@ -1,0 +1,14 @@
+<template>
+  <article class="card" title="{{@attr.tip}}" aria-description="Count: {{@static.files total}}">
+    <h1 class="heading">{{@static.title}}</h1>
+    <p class="quoted">{{@static.quoted "Hello, \"WebUI\" (v2)"}}</p>
+    <p class="literal-plural">{{@static.files 3}}</p>
+    <p class="path-plural">{{@static.files total}}</p>
+    <p class="summary">{{@static.summary count=total query=searchTerm}}</p>
+    <p class="special">{{@static.special untrusted}}</p>
+    <p class="mixed">Prefix {{@static.badge}} / {{@static.quoted "A & B"}}!</p>
+    <button class="remove-btn" type="button" aria-label="{{@attr.remove item.name}}">{{@attr.remove item.name}}</button>
+    <input class="search-input" type="text" placeholder="{{@attr.search}}" />
+    <img class="logo" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="{{@attr.logo}}" />
+  </article>
+</template>

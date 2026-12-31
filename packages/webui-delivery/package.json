@@ -1,6 +1,7 @@
 {
   "description": "Renderer-independent resource and state delivery for WebUI routing.",
   "devDependencies": {
+    "@microsoft/webui": "workspace:*",
     "@microsoft/webui-framework": "workspace:*",
     "@microsoft/webui-delivery": "workspace:*",
     "@playwright/test": "catalog:",
@@ -53,6 +54,7 @@
     "test:unit": "tsc -p tsconfig.unit-test.json --incremental false && node --test \"dist-test/**/*.test.js\"",
     "test": "pnpm test:unit && pnpm build:e2e && playwright test",
     "test:e2e": "playwright test",
+    "test:e2e:i18n": "playwright test -c tests/i18n-sw/playwright.config.ts",
     "test:update-snapshots": "playwright test --update-snapshots",
     "typecheck": "tsc --noEmit"
   },

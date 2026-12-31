@@ -1,0 +1,75 @@
+<template shadowrootmode="open">
+  <section class="shell" title="{{@attr.title}}" aria-description="Status: {{@files.count count}}">
+    <h1 class="heading">{{@app.heading}}</h1>
+    <p class="quoted">{{@quote.banner "Saved \"draft\" (v2)"}}</p>
+    <p class="literal-plural">{{@files.count 1}}</p>
+    <p class="path-msg">{{@downloads.remove selectedName}}</p>
+    <p class="plural-msg">{{@files.count count}}</p>
+    <p class="reorder-msg">{{@results.summary count=count query=query}}</p>
+    <p class="special-msg">{{@special.echo specialValue}}</p>
+    <div class="around">{{@empty}}<if condition="showDetails"><b>{{@row.prefix}}</b></if>{{@attr.title}}</div>
+    <div class="mixed">{{@row.prefix}}: {{selectedName}}</div>
+    <div class="inert"><template><i title="{{@echo selectedName}}">{{@echo selectedName}}</i></template><p>Keep</p></div>
+    <div class="fixed"><for each="row in fixedRows"><span>{{row.name}}<b>{{@echo count}}</b></span></for></div>
+    <div class="empty-note"><if condition="showNote" lazy>{{@echo note}}</if></div>
+    <button class="edit-note" type="button" @click="{editNote()}">Edit note</button>
+
+    <input class="search-input" type="text" placeholder="{{@attr.placeholder}}" />
+    <button
+      class="remove-selected"
+      type="button"
+      aria-label="{{@downloads.remove selectedName}}"
+      @click="{selectNext()}"
+    >{{@downloads.remove selectedName}}</button>
+
+    <div class="controls">
+      <button class="inc" type="button" @click="{increment()}">+1</button>
+      <button class="reset" type="button" @click="{resetCount()}">Reset</button>
+      <button class="set-special" type="button" @click="{applySpecial()}">Special</button>
+      <button class="toggle-details" type="button" @click="{toggleDetails()}">Details</button>
+      <button class="add-item" type="button" @click="{addItem()}">Add item</button>
+      <button class="mutate-first" type="button" @click="{mutateFirst()}">Mutate first</button>
+      <button class="clear-items" type="button" @click="{clearItems()}">Clear items</button>
+      <button class="open-lazy" type="button" @click="{toggleLazy()}">Toggle lazy</button>
+      <button class="inc-lazy" type="button" @click="{incrementLazy()}">Lazy +1</button>
+    </div>
+
+    <if condition="showDetails">
+      <aside class="details-panel" aria-label="Find &amp; {{@echo selectedName}}">
+        <div class="split">{{@row.prefix}}<if condition="count"><strong>!</strong></if>{{@attr.title}}</div>
+        <h2 class="details-heading">{{@details.heading}}</h2>
+        <p class="details-status">{{@details.status selectedName}}</p>
+      </aside>
+    </if>
+
+    <ul class="item-list">
+      <for each="item in items">
+        <li class="item-row">
+          <span class="row-prefix">{{@row.prefix}}:</span>
+          <span class="row-remove">{{@downloads.remove item.name}}</span>
+          <span class="row-count">{{@files.count item.count}}</span>
+          <button
+            class="row-action"
+            type="button"
+            aria-label="{{@downloads.remove item.name}}"
+          >{{@row.prefix}}</button>
+        </li>
+      </for>
+    </ul>
+
+    <button class="bulk" type="button" @click="{toggleRows()}">Toggle rows</button>
+    <div class="bulk-list" role="list">
+      <for each="row in rows">
+        <div role="listitem" title="{{@attr.title}}"><span>{{@row.prefix}}</span> <b>{{row.value}}</b></div>
+      </for>
+    </div>
+
+    <if condition="lazyOpen" lazy="demand">
+      <section class="lazy-panel">
+        <h2 class="lazy-heading">{{@lazy.heading}}</h2>
+        <p class="lazy-body">{{@lazy.body selectedName}}</p>
+        <p class="lazy-count">{{@lazy.count lazyCount}}</p>
+      </section>
+    </if>
+  </section>
+</template>

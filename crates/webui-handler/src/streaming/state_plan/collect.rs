@@ -409,6 +409,15 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                     self.insert_path_key(s, scope);
                 }
             }
+            CompactOp::Message(msg_idx) => {
+                if let Some(message) = body.messages.get(msg_idx as usize) {
+                    for arg in body.message_args(message) {
+                        if arg.kind == webui_protocol::i18n::MessageArgKind::Path {
+                            self.insert_path_key(body.str(arg.value), scope);
+                        }
+                    }
+                }
+            }
             CompactOp::Component { target, .. } => {
                 self.pending.push(WalkItem::ServerFragment {
                     slot: target,

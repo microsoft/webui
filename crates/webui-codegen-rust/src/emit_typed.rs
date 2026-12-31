@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 
 use webui_handler::aot_runtime::codegen;
 use webui_handler::aot_runtime::typed::field_key_hash;
+use webui_protocol::i18n::{MessageUse, MessageValue};
 use webui_protocol::web_ui_fragment::Fragment;
 use webui_protocol::{
     condition_expr, ComparisonOperator, ConditionExpr, CssStrategy, LogicalOperator, Predicate,
@@ -684,6 +685,87 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
         self.lit.flush(self.out, ind);
     }
 
+    fn emit_typed_message(
+        &mut self,
+        ind: &str,
+        msg: &MessageUse,
+        scope: &TypedScope,
+        target_buf: Option<&str>,
+    ) {
+        if msg.is_static() {
+            if let Some(bv) = target_buf {
+                let _ = writeln!(
+                    self.out,
+                    "{ind}ctx.locale_pack()?.append_raw({}u32, &[], &mut {bv})?;",
+                    msg.slot
+                );
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "{ind}ctx.locale_pack()?.write_escaped({}u32, &[], out)?;",
+                    msg.slot
+                );
+            }
+            return;
+        }
+
+        let path_args: Vec<(usize, &str)> = msg
+            .args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, arg)| match &arg.value {
+                MessageValue::Path(path) => Some((i, path.as_str())),
+                MessageValue::Text(_) | MessageValue::Number(_) => None,
+            })
+            .collect();
+        let arg_tokens: Vec<String> = msg
+            .args
+            .iter()
+            .enumerate()
+            .map(|(i, arg)| match &arg.value {
+                MessageValue::Path(_) => format!("__ma_{i}"),
+                MessageValue::Text(_) | MessageValue::Number(_) => "None".to_owned(),
+            })
+            .collect();
+
+        let last_pos = path_args.len().saturating_sub(1);
+        for (pos, &(arg_idx, path)) in path_args.iter().enumerate() {
+            let expr = emit_typed_path_expr(path, scope);
+            let ret = if pos == last_pos {
+                " -> aot::AotResult<()>"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                self.out,
+                "{ind}aot::typed::ValueProbe({expr}).webui_with_state_ref(|__ma_{arg_idx}|{ret} {{"
+            );
+        }
+        if let Some(bv) = target_buf {
+            let _ = writeln!(
+                self.out,
+                "{ind}    ctx.locale_pack()?.append_raw({}u32, &[{}], &mut {bv})?;",
+                msg.slot,
+                arg_tokens.join(", ")
+            );
+        } else {
+            let _ = writeln!(
+                self.out,
+                "{ind}    ctx.locale_pack()?.write_escaped({}u32, &[{}], out)?;",
+                msg.slot,
+                arg_tokens.join(", ")
+            );
+        }
+        let _ = writeln!(self.out, "{ind}    Ok(())");
+        for pos in (0..path_args.len()).rev() {
+            if pos == 0 {
+                let _ = writeln!(self.out, "{ind}}})?;");
+            } else {
+                let _ = writeln!(self.out, "{ind}}})");
+            }
+        }
+    }
+
     fn emit_slice(
         &mut self,
         frag_id: &'a str,
@@ -843,6 +925,10 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                             writeln!(self.out, "{ind}ctx.raw_index = __ri + 1;");
                                     }
                                 }
+                            }
+                            Some(Fragment::Message(msg)) => {
+                                self.flush_lit(&ind);
+                                self.emit_typed_message(&ind, msg, &scope, None);
                             }
                             Some(Fragment::Attribute(attr)) => {
                                 if attr.attr_start {
@@ -1172,6 +1258,9 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                 "{ind}aot::typed::ValueProbe({e}).webui_append_to_string(&mut {bv});"
                             );
                         }
+                        Some(Fragment::Message(msg)) => {
+                            self.emit_typed_message(ind, msg, scope, Some(&bv));
+                        }
                         _ => {}
                     }
                 }
@@ -1207,6 +1296,10 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
                                 self.out,
                                 "{ind}aot::typed::ValueProbe({e}).webui_write_escaped(out)?;"
                             );
+                        }
+                        Some(Fragment::Message(msg)) => {
+                            self.flush_lit(ind);
+                            self.emit_typed_message(ind, msg, scope, None);
                         }
                         _ => {}
                     }
