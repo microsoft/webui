@@ -30,7 +30,7 @@ struct ParsedAttr<'a> {
 
 /// Compact static client template HTML while preserving 100% HTML5 DOM parity.
 #[must_use]
-pub(crate) fn compact_client_html(html: &str) -> Cow<'_, str> {
+pub fn compact_client_html(html: &str) -> Cow<'_, str> {
     if !html.contains('<') {
         return Cow::Borrowed(html);
     }

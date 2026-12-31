@@ -20,6 +20,8 @@ mod parse_meta;
 mod routes;
 mod styles;
 
+pub use html_compact::compact_client_html;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 

@@ -2929,16 +2929,50 @@ fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_param
         .expect("range out")
         .file("aot/components/range-box.client.mjs")
         .expect("range-box");
-    let fn_part = &range_js[range_js.find("function _p0_r").expect("_p0_r")..];
+    let fn_start = range_js.find("function _p0_r").expect("_p0_r");
+    // Bound the slice strictly to the `_p0_r` function body so assertions cannot match
+    // tokens in later declarations or functions in the module.
+    let fn_part = {
+        let slice = &range_js[fn_start..];
+        let open = slice.find('{').expect("_p0_r opening brace");
+        let mut depth = 0usize;
+        let mut end = slice.len();
+        for (idx, b) in slice.bytes().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = idx + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0, "unterminated _p0_r body:\n{range_js}");
+        &slice[..end]
+    };
     let bounds_pos = fn_part.find("\"bounds\"").expect("bounds hoist");
-    // `:value` (and subsequent same-element attrs) must stay after `bounds` — either inline
-    // or in a `_po` table invoked after the `bounds` sub-hoist block.
-    let val_after_bounds = fn_part[bounds_pos..].contains("\"value\"")
-        || (range_js.contains("_do0_r_p1=")
-            && range_js[range_js.find("_do0_r_p1=").unwrap()..].contains("\"value\"")
-            && fn_part[bounds_pos..].contains("_do0_r_p1"));
+    // Locate the actual `:value` patch statement inside `_p0_r` (either inline `_sp(...,"value",...)`
+    // or a `_po(...,_do0_r_pN)` call whose `_do0_r_pN` descriptor table contains `"value"`).
+    let value_patch_pos = fn_part.find(",\"value\",").or_else(|| {
+        let mut pos = None;
+        for line in range_js.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("const ") {
+                if let Some((name, init)) = rest.split_once('=') {
+                    if name.starts_with("_do0_r_p") && init.contains("\"value\"") {
+                        pos = fn_part.find(name);
+                        break;
+                    }
+                }
+            }
+        }
+        pos
+    });
     assert!(
-        val_after_bounds,
-        "range `min`/`max` (sub-bucket) must patch before `:value`:\n{range_js}"
+        value_patch_pos.is_some_and(|p| p > bounds_pos),
+        "range `min`/`max` (sub-bucket) must patch before `:value` inside `_p0_r`:\n{fn_part}\nfull:\n{range_js}"
     );
 }

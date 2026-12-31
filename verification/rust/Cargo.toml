@@ -8,6 +8,7 @@ publish = false
 
 [dev-dependencies]
 microsoft-webui = { path = "../../crates/webui" }
+microsoft-webui-codegen-js = { path = "../../crates/webui-codegen-js" }
 microsoft-webui-css = { path = "../../crates/webui-css" }
 microsoft-webui-expressions = { path = "../../crates/webui-expressions" }
 microsoft-webui-handler = { path = "../../crates/webui-handler" }
