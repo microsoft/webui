@@ -235,13 +235,10 @@ struct StepRuntime<'call, 'data> {
 pub(super) struct SavedFrames(Vec<Frame>);
 
 impl ContinuationVm {
-    pub(crate) fn new(entry_id: &str, protocol: &crate::Protocol) -> Result<Self> {
-        let entry_slot = protocol
-            .fragment_slot(entry_id)
-            .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
+    pub(crate) fn new_at_slot(entry_slot: u32, component_count: usize) -> Self {
         let mut frames = Vec::with_capacity(INITIAL_FRAME_CAPACITY);
         frames.push(Frame::EnterFragment(entry_slot));
-        Ok(Self {
+        Self {
             frames,
             pending: None,
             active: None,
@@ -258,12 +255,12 @@ impl ContinuationVm {
             committed_bits: [0; 8],
             updatable_bits: [0; 8],
             updatable_count: 0,
-            component_count: protocol.component_index().len(),
+            component_count,
             pending_span_candidate: None,
             open_repeats: 0,
             shadow_depth: 0,
             outlet_depth: 0,
-        })
+        }
     }
 
     #[inline]

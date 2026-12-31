@@ -52,9 +52,12 @@ use webui_handler::{
 use webui_protocol::WebUIProtocol;
 
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
-/// Upper bound on per-route advisory capacity hints seeded into streaming
-/// `resume` and `advance` step buffers (matches `StreamingSession::MAX_CAPACITY_HINT`).
-const MAX_STREAM_STEP_CAPACITY_HINT: usize = 512 * 1024;
+/// Distinct step tags in [`RenderCapacityHints`] isolating per-step streaming
+/// buffer capacities (`start`, `resume0..63`, `advance0..63`) from full `render` (`0`).
+const STREAM_STEP_TAG_START: u16 = 1;
+const STREAM_STEP_TAG_RESUME_BASE: u16 = 0x100;
+const STREAM_STEP_TAG_ADVANCE_BASE: u16 = 0x200;
+const STREAM_STEP_ORDINAL_CAP: u16 = 63;
 /// Initial capacity for the thread-local N-API UTF-8 string scratch buffer.
 /// Sized for single-pass copying of small/medium JSON payloads without a length pre-scan.
 const INITIAL_JSON_SCRATCH_CAP: usize = 4096;
@@ -601,9 +604,7 @@ impl ObjectFinalize for PreparedState {
 pub struct Protocol {
     inner: Arc<HandlerProtocol>,
     handler: Arc<WebUIHandler>,
-    output_capacity_hints: RenderCapacityHints,
-    stream_resume_hints: Arc<RenderCapacityHints>,
-    stream_advance_hints: Arc<RenderCapacityHints>,
+    output_capacity_hints: Arc<RenderCapacityHints>,
 }
 
 #[napi]
@@ -616,9 +617,7 @@ impl Protocol {
         Ok(Self {
             inner,
             handler,
-            output_capacity_hints: RenderCapacityHints::new(),
-            stream_resume_hints: Arc::new(RenderCapacityHints::new()),
-            stream_advance_hints: Arc::new(RenderCapacityHints::new()),
+            output_capacity_hints: Arc::new(RenderCapacityHints::new()),
         })
     }
 
@@ -633,9 +632,7 @@ impl Protocol {
         Ok(Self {
             inner,
             handler,
-            output_capacity_hints: RenderCapacityHints::new(),
-            stream_resume_hints: Arc::new(RenderCapacityHints::new()),
-            stream_advance_hints: Arc::new(RenderCapacityHints::new()),
+            output_capacity_hints: Arc::new(RenderCapacityHints::new()),
         })
     }
 
@@ -903,8 +900,6 @@ impl Protocol {
         request_path: String,
         options: Option<JsStreamOptions>,
     ) -> napi::Result<StreamingSession> {
-        let resume_hint = self.stream_resume_hints.load_or(&entry, &request_path, 0);
-        let advance_hint = self.stream_advance_hints.load_or(&entry, &request_path, 0);
         let options = options.unwrap_or_default();
         let mut session_options = SessionOptions::new(entry, request_path);
         session_options.nonce = options.nonce;
@@ -912,19 +907,17 @@ impl Protocol {
         session_options.body_inject = options.body_inject;
         session_options.inventory = options.inventory;
         session_options.style_inventory = options.style_inventory;
-        let mut inner = HandlerStreamingSession::new(
+        let inner = HandlerStreamingSession::new(
             Arc::clone(&self.handler),
             Arc::clone(&self.inner),
             session_options,
         )
         .map_err(streaming_error)?;
-        inner.seed_step_capacity_hints(resume_hint, advance_hint);
         Ok(StreamingSession {
             inner,
-            resume_hints: Arc::clone(&self.stream_resume_hints),
-            advance_hints: Arc::clone(&self.stream_advance_hints),
-            recorded_resume_hint: false,
-            recorded_advance_hint: false,
+            capacity_hints: Arc::clone(&self.output_capacity_hints),
+            resume_ordinal: 0,
+            advance_ordinal: 0,
         })
     }
 }
@@ -1133,38 +1126,25 @@ pub struct JsStreamOptions {
 #[napi]
 pub struct StreamingSession {
     inner: HandlerStreamingSession,
-    resume_hints: Arc<RenderCapacityHints>,
-    advance_hints: Arc<RenderCapacityHints>,
-    recorded_resume_hint: bool,
-    recorded_advance_hint: bool,
+    capacity_hints: Arc<RenderCapacityHints>,
+    resume_ordinal: u16,
+    advance_ordinal: u16,
 }
 
 impl StreamingSession {
     #[inline]
-    fn record_resume_hint(&mut self, len: usize) {
-        if !self.recorded_resume_hint && len > 0 {
-            self.recorded_resume_hint = true;
-            let (entry, request_path) = self.inner.route_keys();
-            self.resume_hints.store_clamped(
-                entry,
-                request_path,
-                len,
-                0..=MAX_STREAM_STEP_CAPACITY_HINT,
-            );
-        }
+    fn prime_step_hint(&mut self, tag: u16) {
+        let (entry, request_path) = self.inner.route_keys();
+        let hint = self.capacity_hints.load_step(entry, request_path, tag);
+        self.inner.set_next_capacity_hint(hint);
     }
 
     #[inline]
-    fn record_advance_hint(&mut self, len: usize) {
-        if !self.recorded_advance_hint && len > 0 {
-            self.recorded_advance_hint = true;
+    fn store_step_hint(&self, tag: u16, len: usize) {
+        if len > 0 {
             let (entry, request_path) = self.inner.route_keys();
-            self.advance_hints.store_clamped(
-                entry,
-                request_path,
-                len,
-                0..=MAX_STREAM_STEP_CAPACITY_HINT,
-            );
+            self.capacity_hints
+                .store_step(entry, request_path, tag, len);
         }
     }
 }
@@ -1210,10 +1190,10 @@ impl StreamingSession {
             Either::A(prepared) => Arc::clone(&prepared.tape),
             Either::B(json_input) => parse_state_tape(json_input)?,
         };
-        self.inner
-            .start_tape(tape)
-            .and_then(stream_step)
-            .map_err(streaming_error)
+        self.prime_step_hint(STREAM_STEP_TAG_START);
+        let step = self.inner.start_tape(tape).map_err(streaming_error)?;
+        self.store_step_hint(STREAM_STEP_TAG_START, step.bytes.len());
+        stream_step(step).map_err(streaming_error)
     }
 
     /// Commit the pending occurrence through its checkpoint, then stop.
@@ -1229,26 +1209,32 @@ impl StreamingSession {
     ) -> napi::Result<JsStreamStep> {
         let mode = parse_boundary_mode(mode.as_ref().map(SmallUtf8Input::as_str))?;
         let id = BoundaryInstanceId::from_raw(instance_id);
+        let tag = STREAM_STEP_TAG_RESUME_BASE + self.resume_ordinal.min(STREAM_STEP_ORDINAL_CAP);
         let step = match state {
-            Either::A(prepared) => self
-                .inner
-                .resume_tape(id, Arc::clone(&prepared.tape), mode)
-                .map_err(streaming_error)?,
+            Either::A(prepared) => {
+                self.prime_step_hint(tag);
+                self.inner
+                    .resume_tape(id, Arc::clone(&prepared.tape), mode)
+                    .map_err(streaming_error)?
+            }
             Either::B(json_input) => {
                 let raw_bytes = json_input.as_bytes();
                 if raw_bytes == b"{}" && self.inner.has_object_state() {
+                    self.prime_step_hint(tag);
                     self.inner
                         .resume_current(id, mode)
                         .map_err(streaming_error)?
                 } else if let Some(base) = self.inner.retained_base_tape() {
                     if base.raw_json().as_bytes() == raw_bytes {
                         let base = Arc::clone(base);
+                        self.prime_step_hint(tag);
                         self.inner
                             .resume_tape(id, base, mode)
                             .map_err(streaming_error)?
                     } else {
                         let text = json_input.as_utf8_str()?;
                         with_thread_local_tape(text, |tape| {
+                            self.prime_step_hint(tag);
                             self.inner.resume_borrowed_tape(id, *tape, mode)
                         })
                         .map_err(state_tape_error)?
@@ -1257,6 +1243,7 @@ impl StreamingSession {
                 } else {
                     let text = json_input.as_utf8_str()?;
                     with_thread_local_tape(text, |tape| {
+                        self.prime_step_hint(tag);
                         self.inner.resume_borrowed_tape(id, *tape, mode)
                     })
                     .map_err(state_tape_error)?
@@ -1264,7 +1251,8 @@ impl StreamingSession {
                 }
             }
         };
-        self.record_resume_hint(step.bytes.len());
+        self.resume_ordinal = self.resume_ordinal.saturating_add(1);
+        self.store_step_hint(tag, step.bytes.len());
         stream_step(step).map_err(streaming_error)
     }
 
@@ -1279,11 +1267,14 @@ impl StreamingSession {
         mode: Option<SmallUtf8Input>,
     ) -> napi::Result<JsStreamStep> {
         let mode = parse_boundary_mode(mode.as_ref().map(SmallUtf8Input::as_str))?;
+        let tag = STREAM_STEP_TAG_RESUME_BASE + self.resume_ordinal.min(STREAM_STEP_ORDINAL_CAP);
+        self.prime_step_hint(tag);
         let step = self
             .inner
             .resume_current(BoundaryInstanceId::from_raw(instance_id), mode)
             .map_err(streaming_error)?;
-        self.record_resume_hint(step.bytes.len());
+        self.resume_ordinal = self.resume_ordinal.saturating_add(1);
+        self.store_step_hint(tag, step.bytes.len());
         stream_step(step).map_err(streaming_error)
     }
 
@@ -1291,8 +1282,11 @@ impl StreamingSession {
     /// or emit the terminal record once all deferred boundaries have resumed.
     #[napi]
     pub fn advance(&mut self) -> napi::Result<JsStreamStep> {
+        let tag = STREAM_STEP_TAG_ADVANCE_BASE + self.advance_ordinal.min(STREAM_STEP_ORDINAL_CAP);
+        self.prime_step_hint(tag);
         let step = self.inner.advance().map_err(streaming_error)?;
-        self.record_advance_hint(step.bytes.len());
+        self.advance_ordinal = self.advance_ordinal.saturating_add(1);
+        self.store_step_hint(tag, step.bytes.len());
         stream_step(step).map_err(streaming_error)
     }
 

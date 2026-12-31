@@ -52,27 +52,25 @@ pub(super) fn classify_tape_projection(
         if has_narrow_event {
             return;
         }
-        if plan.contains_key(key) {
+        let whole = if plan.contains_key(key) {
+            true
+        } else if let Some(root) = plan.find_event(key) {
+            if !root.is_whole() {
+                has_narrow_event = true;
+                return;
+            }
+            true
+        } else {
+            has_unprojected = true;
+            return;
+        };
+        if whole {
             visible_len += 1;
             let raw_len = compact_raw
                 .or_else(|| source.get_raw_json(key))
                 .map_or(0, str::len);
             projected_bytes = projected_bytes.saturating_add(key.len() + 3 + raw_len);
-            return;
         }
-        if let Some(root) = plan.find_event(key) {
-            if root.is_whole() {
-                visible_len += 1;
-                let raw_len = compact_raw
-                    .or_else(|| source.get_raw_json(key))
-                    .map_or(0, str::len);
-                projected_bytes = projected_bytes.saturating_add(key.len() + 3 + raw_len);
-            } else {
-                has_narrow_event = true;
-            }
-            return;
-        }
-        has_unprojected = true;
     };
     if !source.for_each_tape_entry(&mut |key, raw, _| visit(key, raw)) {
         source.for_each_entry(&mut |key, _| visit(key, None));

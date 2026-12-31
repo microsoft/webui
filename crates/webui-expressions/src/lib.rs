@@ -97,7 +97,7 @@ where
 /// Evaluate a compiled `WUP2` condition bytecode slice against a zero-copy
 /// [`StateRef`] resolver closure using a single `bool` accumulator register
 /// (zero heap allocations, zero recursion, exact short-circuiting).
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline)]
 pub fn evaluate_bytecode_with_state_resolver<'a, F>(
     tape: &[u8],
     strings: &StringPool,
@@ -109,6 +109,8 @@ where
     // Fast paths for the dominant 1-identifier and negated 1-identifier
     // conditions with 1-byte varint string IDs (covers >90% of template <if>
     // and boolean-attribute checks without entering the general bytecode loop).
+    // Omitted on `wasm32` (`opt-level = "z"`) to keep browser handler size compact.
+    #[cfg(not(target_arch = "wasm32"))]
     match tape {
         [COND_OP_IDENT, id] if *id < 0x80 => {
             let path = strings.get(StrId(u32::from(*id)));
@@ -154,7 +156,7 @@ fn malformed_bytecode_error() -> ExpressionError {
     ExpressionError::Evaluation("Invalid condition bytecode".to_string())
 }
 
-#[inline(never)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(never))]
 fn eval_bytecode_impl<R: ValueResolver>(
     tape: &[u8],
     strings: &StringPool,

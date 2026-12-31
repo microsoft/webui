@@ -104,7 +104,7 @@ use plugin::{
     PLUGIN_HOOK_ELEMENT_DATA, PLUGIN_HOOK_NON_RAW_BINDING, PLUGIN_HOOK_REPEAT_ITEM_END,
     PLUGIN_HOOK_SCOPE,
 };
-use route_handler::{ComponentReachabilityIndex, PreparedShadowStyle};
+use route_handler::{prepared_shadow_style_slot, ComponentReachabilityIndex, PreparedShadowStyle};
 use route_matcher::CompiledRouteIndex;
 #[cfg(feature = "serde-json")]
 use serde::Serialize;
@@ -297,14 +297,12 @@ pub struct StreamingBoundaryError {
 
 pub type Result<T> = std::result::Result<T, HandlerError>;
 
-#[cold]
-#[inline(never)]
+#[cfg_attr(not(target_arch = "wasm32"), cold, inline(never))]
 fn missing_if_condition_error() -> HandlerError {
     HandlerError::Rendering("If fragment missing condition".to_string())
 }
 
-#[cold]
-#[inline(never)]
+#[cfg_attr(not(target_arch = "wasm32"), cold, inline(never))]
 fn handle_condition_eval_error(error: ExpressionError) -> Result<bool> {
     match error {
         ExpressionError::MissingValue(_) => Ok(false),
@@ -882,13 +880,6 @@ impl ShadowStyleRoot {
     }
 }
 
-fn prepared_shadow_style_slot(styles: &[PreparedShadowStyle], index: u32) -> Option<u16> {
-    let slot = styles
-        .binary_search_by_key(&index, |style| style.component_index)
-        .ok()?;
-    u16::try_from(slot).ok()
-}
-
 struct LoopBinding<'protocol, 'state> {
     name: &'protocol str,
     value: StateRef<'state>,
@@ -1080,7 +1071,7 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
 /// Number of inline component bits tracked per render without hashing.
 const INLINE_RENDERED_COMPONENT_BITS: usize = 128;
 
-#[cfg(feature = "shards")]
+#[cfg(all(feature = "shards", not(target_arch = "wasm32")))]
 #[cold]
 #[inline(never)]
 fn resolve_sharded_slot_body<'a>(
@@ -1100,9 +1091,13 @@ pub(crate) fn resolve_slot_body<'a>(
     #[cfg(feature = "shards")] resident: Option<&'a crate::shards::store::ResidentSnapshot>,
     slot: FragId,
 ) -> Result<Option<(&'a webui_protocol::CompactBodyBlock, usize)>> {
-    #[cfg(feature = "shards")]
+    #[cfg(all(feature = "shards", not(target_arch = "wasm32")))]
     if let Some(snap) = resident {
         return resolve_sharded_slot_body(protocol, snap, slot);
+    }
+    #[cfg(all(feature = "shards", target_arch = "wasm32"))]
+    if let Some(snap) = resident {
+        return snap.resolve_slot(protocol, slot);
     }
     let idx = slot.0 as usize;
     if slot.is_none()
@@ -4272,6 +4267,7 @@ impl WebUIHandler {
         }
 
         let shadow_style_slot = if !context.prepared_shadow_styles.is_empty() {
+            #[cfg(not(target_arch = "wasm32"))]
             if !comp.is_none() {
                 context
                     .prepared_protocol
@@ -4284,6 +4280,10 @@ impl WebUIHandler {
                     .and_then(|idx| prepared_shadow_style_slot(context.prepared_shadow_styles, idx))
                     .unwrap_or(NO_PREPARED_SHADOW_STYLE)
             }
+            #[cfg(target_arch = "wasm32")]
+            component_index
+                .and_then(|idx| prepared_shadow_style_slot(context.prepared_shadow_styles, idx))
+                .unwrap_or(NO_PREPARED_SHADOW_STYLE)
         } else {
             NO_PREPARED_SHADOW_STYLE
         };

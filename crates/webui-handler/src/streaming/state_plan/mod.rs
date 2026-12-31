@@ -20,6 +20,8 @@ mod signature;
 #[cfg(test)]
 mod tests;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -297,6 +299,16 @@ impl EntryContinuationPlan {
     }
 }
 
+/// Maximum exact-path fast-lookup entries retained alongside the signature
+/// cache, skipping static route-graph re-matching on hot repeated paths.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FAST_PATH_ENTRIES: usize = 16;
+
+/// Maximum byte length of a `request_path` retained in the exact-path fast
+/// lookup ring, avoiding oversized allocations on pathological URLs.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FAST_PATH_BYTES: usize = 128;
+
 struct CachedRoutePlan {
     key: Arc<[RouteSelectionKey]>,
     plan: PreparedContinuationStatePlan,
@@ -308,6 +320,12 @@ struct RoutePlanCacheInner {
     // sorted by `slots[slot].key` for O(log N) lookup without `HashMap` bloat.
     slots: Vec<CachedRoutePlan>,
     order: Vec<usize>,
+    // Bounded FIFO ring of recent exact `request_path -> slot` mappings so hot
+    // paths bypass `match_route_signature` without unbounded memory growth.
+    #[cfg(not(target_arch = "wasm32"))]
+    path_fast: Vec<(Box<str>, usize)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    path_hand: usize,
     clock_hand: usize,
     capacity: usize,
 }
@@ -317,8 +335,45 @@ impl RoutePlanCacheInner {
         Self {
             slots: Vec::new(),
             order: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            path_fast: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            path_hand: 0,
             clock_hand: 0,
             capacity,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn get_by_path(&self, request_path: &str) -> Option<&CachedRoutePlan> {
+        let &(_, slot) = self
+            .path_fast
+            .iter()
+            .find(|(path, _)| path.as_ref() == request_path)?;
+        self.slots.get(slot)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_path(&mut self, request_path: &str, slot: usize) {
+        if self.capacity == 0 || request_path.len() > MAX_FAST_PATH_BYTES {
+            return;
+        }
+        if let Some(entry) = self
+            .path_fast
+            .iter_mut()
+            .find(|(path, _)| path.as_ref() == request_path)
+        {
+            entry.1 = slot;
+            return;
+        }
+        let item = (Box::from(request_path), slot);
+        if self.path_fast.len() < MAX_FAST_PATH_ENTRIES {
+            self.path_fast.push(item);
+        } else {
+            let idx = self.path_hand % MAX_FAST_PATH_ENTRIES;
+            self.path_hand = (idx + 1) % MAX_FAST_PATH_ENTRIES;
+            self.path_fast[idx] = item;
         }
     }
 
@@ -329,20 +384,24 @@ impl RoutePlanCacheInner {
     }
 
     #[inline]
-    fn get(&self, key: &[RouteSelectionKey]) -> Option<&CachedRoutePlan> {
+    fn get_slot(&self, key: &[RouteSelectionKey]) -> Option<usize> {
         let pos = self.find_slot(key).ok()?;
-        Some(&self.slots[self.order[pos]])
+        Some(self.order[pos])
     }
 
     fn get_or_insert(
         &mut self,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] request_path: &str,
         key: Arc<[RouteSelectionKey]>,
         plan: PreparedContinuationStatePlan,
     ) -> Result<Arc<ContinuationStatePlan>> {
-        if let Ok(pos) = self.find_slot(key.as_ref()) {
-            let existing = &self.slots[self.order[pos]];
+        if let Some(slot) = self.get_slot(key.as_ref()) {
+            let existing = &self.slots[slot];
             mark_referenced(&existing.referenced);
-            return existing.plan.resolve().map(Arc::clone);
+            let resolved = existing.plan.resolve().map(Arc::clone);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.record_path(request_path, slot);
+            return resolved;
         }
         let result = plan.resolve().map(Arc::clone);
         if self.capacity == 0 {
@@ -358,6 +417,8 @@ impl RoutePlanCacheInner {
             let insert_pos = self.find_slot(cached.key.as_ref()).unwrap_or_else(|p| p);
             self.slots.push(cached);
             self.order.insert(insert_pos, slot);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.record_path(request_path, slot);
             return result;
         }
         let ring_len = self.slots.len();
@@ -373,9 +434,13 @@ impl RoutePlanCacheInner {
                 if let Ok(old_pos) = self.find_slot(self.slots[slot].key.as_ref()) {
                     self.order.remove(old_pos);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                self.path_fast.retain(|(_, s)| *s != slot);
                 let new_pos = self.find_slot(cached.key.as_ref()).unwrap_or_else(|p| p);
                 self.slots[slot] = cached;
                 self.order.insert(new_pos, slot);
+                #[cfg(not(target_arch = "wasm32"))]
+                self.record_path(request_path, slot);
                 return result;
             }
         }
@@ -393,12 +458,16 @@ fn mark_referenced(flag: &AtomicBool) {
 /// continuation state plans.
 pub(crate) struct RouteScopedPlanCache {
     cache: RwLock<RoutePlanCacheInner>,
+    #[cfg(not(target_arch = "wasm32"))]
+    path_fast_misses: AtomicU32,
 }
 
 impl RouteScopedPlanCache {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             cache: RwLock::new(RoutePlanCacheInner::new(capacity)),
+            #[cfg(not(target_arch = "wasm32"))]
+            path_fast_misses: AtomicU32::new(0),
         }
     }
 
@@ -409,6 +478,15 @@ impl RouteScopedPlanCache {
         entry_slot: u32,
         request_path: &str,
     ) -> Result<Arc<ContinuationStatePlan>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if request_path.len() <= MAX_FAST_PATH_BYTES {
+            if let Ok(guard) = self.cache.read() {
+                if let Some(cached) = guard.get_by_path(request_path) {
+                    mark_referenced(&cached.referenced);
+                    return cached.plan.resolve().map(Arc::clone);
+                }
+            }
+        }
         let can_reach_route = protocol.route_reachability_bits();
         let mut signature = RouteSignatureBuf::new();
         if !match_route_signature(
@@ -430,15 +508,28 @@ impl RouteScopedPlanCache {
             .map(Arc::clone);
         }
         if let Ok(guard) = self.cache.read() {
-            if let Some(cached) = guard.get(signature.as_slice()) {
+            if let Some(slot) = guard.get_slot(signature.as_slice()) {
+                let cached = &guard.slots[slot];
                 mark_referenced(&cached.referenced);
-                return cached.plan.resolve().map(Arc::clone);
+                let resolved = cached.plan.resolve().map(Arc::clone);
+                #[cfg(not(target_arch = "wasm32"))]
+                if request_path.len() <= MAX_FAST_PATH_BYTES
+                    && (self.path_fast_misses.fetch_add(1, Ordering::Relaxed) & 7) == 0
+                {
+                    drop(guard);
+                    if let Ok(mut write_guard) = self.cache.try_write() {
+                        if write_guard.get_slot(signature.as_slice()) == Some(slot) {
+                            write_guard.record_path(request_path, slot);
+                        }
+                    }
+                }
+                return resolved;
             }
         }
         let prepared =
             PreparedContinuationStatePlan::new_for_request(protocol, entry_id, request_path);
         if let Ok(mut guard) = self.cache.write() {
-            return guard.get_or_insert(signature.into_arc_slice(), prepared);
+            return guard.get_or_insert(request_path, signature.into_arc_slice(), prepared);
         }
         prepared.resolve().map(Arc::clone)
     }
