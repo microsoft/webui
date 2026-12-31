@@ -56,6 +56,15 @@ pub(crate) fn compact_client_html(html: &str) -> Cow<'_, str> {
             i = end;
             continue;
         }
+        if i + 9 <= len
+            && &bytes[i..i + 9] == b"<![CDATA["
+            && ns_stack.last().is_some_and(|&(_, ns)| ns != Ns::Html)
+        {
+            let end = find_cdata_end(bytes, i + 9);
+            out.push_str(&html[i..end]);
+            i = end;
+            continue;
+        }
         if i + 1 < len && (bytes[i + 1] == b'!' || bytes[i + 1] == b'?') {
             let end = find_gt_end(bytes, i + 2);
             out.push_str(&html[i..end]);
@@ -373,6 +382,16 @@ fn write_compacted_start_tag(
                     out.push_str("='");
                     out.push_str(val);
                     out.push('\'');
+                } else if val.contains('"') {
+                    out.push_str("=\"");
+                    for ch in val.chars() {
+                        if ch == '"' {
+                            out.push_str("&quot;");
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                    out.push('"');
                 } else {
                     out.push_str("=\"");
                     out.push_str(val);
@@ -443,4 +462,29 @@ mod tests {
             assert_eq!(once, twice, "compaction must be idempotent for: {s}");
         }
     }
+
+    #[test]
+    fn preserves_foreign_cdata_and_escapes_mixed_quote_unquoted_attrs() {
+        let svg_cdata = r#"<svg><style><![CDATA[.a > .b {} /* </svg> <rect width="10" /> */]]></style><input type="text" /><rect width="5" /></svg>"#;
+        assert_eq!(
+            compact_client_html(svg_cdata),
+            r#"<svg><style><![CDATA[.a > .b {} /* </svg> <rect width="10" /> */]]></style><input type=text /><rect width=5 /></svg>"#
+        );
+        let mixed = r#"<div data-x=a"b'c class="ok"></div>"#;
+        assert_eq!(
+            compact_client_html(mixed),
+            r#"<div data-x="a&quot;b'c" class=ok></div>"#
+        );
+    }
+}
+
+fn find_cdata_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b']' && bytes[i + 1] == b']' && bytes[i + 2] == b'>' {
+            return i + 3;
+        }
+        i += 1;
+    }
+    bytes.len()
 }

@@ -59,6 +59,7 @@ export {
 } from './element/dom.js';
 export { _glz, _rll, _rls, _rlz } from './element/lazy-aot.js';
 export {
+  _ce,
   _cond,
   _db,
   _dc,
@@ -70,6 +71,7 @@ export {
   _hcs,
   _hrf,
   _hrg,
+  _pc,
   _ufc,
   _rc,
   _rf,

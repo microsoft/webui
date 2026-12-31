@@ -339,8 +339,12 @@ fn emits_lazy_if_and_virtual_repeats_and_rejects_non_webui_plugin() {
         .file("aot/components/virt-list.client.mjs")
         .expect("virt-list module");
     assert!(
-        virt_mod.contains("\"rs\":32") && virt_mod.contains(".vp="),
-        "expected compiled virtualizer plan attached to repeat:\n{virt_mod}"
+        virt_mod.contains("\"rs\":32")
+            && virt_mod.contains("_db(")
+            && virt_mod.contains("[_vp,0,")
+            && !virt_mod.contains("function _m0_r(")
+            && !virt_mod.contains("function _y0_r("),
+        "expected compiled virtualizer plan folded into _db d[10] with zero _m/_y:\n{virt_mod}"
     );
 
     let fast_app = write_files(&[
@@ -913,8 +917,8 @@ LazyChild.define("lazy-child");"#,
         .file("aot/lazy.client.mjs")
         .expect("aot/lazy.client.mjs");
     assert!(
-        lazy_index.contains("_rls(lazyRegionScripts)"),
-        "aot/lazy.client.mjs must auto-register lazy scripts via _rls:\n{lazy_index}"
+        lazy_index.contains("_rll(_le") && !lazy_index.contains("_rls("),
+        "aot/lazy.client.mjs must auto-register lazy scripts via unified _rll:\n{lazy_index}"
     );
     assert!(
         lazy_index.contains("lazy-child/lazy-child.ts"),
@@ -1024,9 +1028,10 @@ SettingsDialog.define("settings-dialog");"#,
         .file("aot/lazy.client.mjs")
         .expect("aot/lazy.client.mjs");
     assert!(
-        mixed_lazy.contains("_rls(lazyRegionScripts)")
+        mixed_lazy.contains("_rll(_le")
+            && !mixed_lazy.contains("_rls(")
             && mixed_lazy.contains("feed-panel/feed-panel.ts"),
-        "entry <if lazy> scripts must still be emitted alongside componentAssetRoots:\n{mixed_lazy}"
+        "entry <if lazy> scripts must still be emitted in unified _rll alongside componentAssetRoots:\n{mixed_lazy}"
     );
 }
 
@@ -1487,12 +1492,13 @@ fn compacts_multikey_patches_dedups_attr_slots_hoists_sv_uses_stb_and_scopes_laz
         .expect("task-view module");
     let entry = out.file("aot/entry.client.mjs").expect("entry module");
 
-    // 1. 4-key `<if condition="a || b || c || d">` emits `_cond` ONCE in unified `_p`, not 5×.
+    // 1. 4-key `<if condition="a || b || c || d">` emits `_cond` ONCE in unified `_p`, not 5×,
+    //    and unified `_rll([...])` emits the region ID ONCE instead of duplicating across loader+meta.
     assert_eq!(
         home.matches("\"home-view::lazy:@0\"").count(),
-        // 1 in _y0_r (_hc), 1 in _p0_r (_cond), 1 in _b0_r.lz, 2 in _rll (loader + meta)
-        5,
-        "expected unified single-copy _cond for 4-key <if>:\n{home}"
+        // 1 in _p0_r (_cond), 1 in _b0_r conds, 1 in _b0_r.lz, 1 in unified _rll
+        4,
+        "expected unified single-copy _cond and single-copy _rll ID for 4-key <if>:\n{home}"
     );
     assert_eq!(
         home.matches("_cond(h,v,0,").count(),
@@ -1917,9 +1923,9 @@ fn compacts_object_roots_hoists_partial_guards_nested_sv_and_batches_hcs_and_tie
     assert!(
         pane.contains("_po(h,v.t,_o,_u,")
             && pane.contains("\"a\",\"data-a\"")
-            && pane.contains("_ho(_o,\"x\")")
-            && pane.contains("_o?.x"),
-        "expected _po batch table for simple attrs and _ho/_o?.x for conds:\n{pane}"
+            && pane.contains("_pc(h,v,_o,_u,rk,_f||fl,")
+            && pane.contains("0,\"x\",_b0_0,4,\"y\",_b0_1,8,\"z\",_b0_2,12,\"open\",\"pane-view::lazy:@0\""),
+        "expected _po batch table for simple attrs and _pc batch table for >=3 simple boolean conds:\n{pane}"
     );
     assert!(
         !pane.contains("!=null&&typeof _a===\"object\"?_a.a"),
@@ -2189,8 +2195,8 @@ fn compacts_patch_tables_events_boundaries_static_roots_and_indexed_lazy_hrefs()
         "expected _db batch event table, dk:1/bm:1 reuse, and zero _ea/_m/_y closures:\n{entry}"
     );
     assert!(
-        entry.contains("const _lh=[") && entry.contains("},_lh);"),
-        "expected shared _lh href table with numeric indices in _rll:\n{entry}"
+        entry.contains("const _lh=[") && entry.contains("],_lh);"),
+        "expected shared _lh href table with numeric indices in unified _rll:\n{entry}"
     );
 
     // 3. Non-adjacent `m` slots in dash-page coalesce into ONE bitmask block with ONE `_po(...)`.
@@ -2601,8 +2607,9 @@ fn checkpoint1_compaction_db_prop_refs_dd_subhoist_html5_and_minify() {
 
     let out = built.js_client_output.as_ref().expect("AOT client");
 
-    // 1. `:prop` (`kind==1`) + `w-ref` compiles to zero-closure `_db(...)` with compact refs tuple
-    //    and flat prime array `[0,"items",0,0,"config","cfg"]` (zero `_m*`, `_y*`, `_w*` closures!).
+    // 1. `:prop` (`kind==1`) + `w-ref` compiles to zero-closure `_db(...)` with compact wire spec
+    //    and flat prime array `[_pr,0,"items",0,0,"config","cfg"]` (zero `_m*`, `_y*`, `_w*` closures!).
+    //    Tiny 1-ref-block / <=2-ref root stays inline to avoid importing `_wr` in tiny startup bundles.
     let prop_host = out
         .file("aot/components/prop-host.client.mjs")
         .expect("prop-host");
@@ -2611,9 +2618,11 @@ fn checkpoint1_compaction_db_prop_refs_dd_subhoist_html5_and_minify() {
             && !prop_host.contains("function _m0_")
             && !prop_host.contains("function _y0_")
             && !prop_host.contains("function _w0_")
-            && prop_host.contains("[_wr,0,1,\"childBox\",2,\"fieldEl\"]")
+            && !prop_host.contains("_wr")
+            && prop_host.contains("h.childBox=e[1];")
+            && prop_host.contains("h.fieldEl=e[2];")
             && prop_host.contains("[_pr,0,\"items\",0,0,\"config\",\"cfg\"]"),
-        "expected _db with refs tuple and flat :prop prime array on prop-host:\n{prop_host}"
+        "expected _db with inline root refs and flat :prop prime array on prop-host:\n{prop_host}"
     );
     // HTML5 void-tag & empty-attr compaction: `<input type=text disabled>` (no `=""`, no ` />`).
     assert!(
@@ -2627,16 +2636,16 @@ fn checkpoint1_compaction_db_prop_refs_dd_subhoist_html5_and_minify() {
     );
 
     // 2. Deep 3+-segment paths use `_ob(...)?.prop` (no `!=null&&typeof _a==="object"`),
-    //    2-hop sub-object hoisting (`_u1`, `_o1`, `_po`), and SVG HTML5 compaction with single-quoted JS string.
+    //    2-hop sub-object hoisting (`_u1`, `_o1` / single-use inlined `_ob`, `_po`), and SVG HTML5 compaction with single-quoted JS string.
     let deep_card = out
         .file("aot/components/deep-card.client.mjs")
         .expect("deep-card");
     assert!(
         !deep_card.contains("!=null&&typeof _a===\"object\"")
             && deep_card.matches("const _u1=_u>1?2:_ho(_o,\"brief\")?1:0").count() == 1
-            && deep_card.contains("{const _u1=_u>1?2:_ho(_o,\"brief\")?1:0;if(_u1){const _o1=_ob(_o?.brief);_po(h,v.t,_o1,_u1,")
+            && deep_card.contains("{const _u1=_u>1?2:_ho(_o,\"brief\")?1:0;if(_u1){_po(h,v.t,_ob(_o?.brief),_u1,")
             && deep_card.contains("{const _u1=_u>1?2:_ho(_o,\"meta\")?1:0;if(_u1){const _o1=_ob(_o?.meta);"),
-        "expected coalesced block-scoped 2-hop _u1/_o1/_po sub-object hoists for brief and meta on deep-card:\n{deep_card}"
+        "expected coalesced block-scoped 2-hop _u1/_po sub-object hoists (inlining single-use _o1) on deep-card:\n{deep_card}"
     );
     assert!(
         deep_card.contains("'<div class=card-wrap>")
@@ -2669,5 +2678,172 @@ fn checkpoint1_compaction_db_prop_refs_dd_subhoist_html5_and_minify() {
     assert!(
         !prop_host.contains("// Generated by") && !prop_host.contains("\n  "),
         "expected --minify to strip banner comments and indentation:\n{prop_host}"
+    );
+}
+
+#[test]
+fn checkpoint2_bugfixes_ce_pc_non_adjacent_grouping_child_hoist_rll_cf_and_params() {
+    let app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><cp2-host></cp2-host><route path="/a" component="cp2-refs"></route><route path="/b" component="cp2-other"></route></body></html>"#,
+        ),
+        (
+            "cp2-host/cp2-host.html",
+            r#"<template>
+  <section ?data-len="{{vm.items.length > 0}}" ?data-many="{{vm.items.length > 5}}">
+    <span data-a="{{pane.a}}">{{pane.title}}</span>
+    <cp2-shared-hashed-stylesheet :payload="{{other}}"></cp2-shared-hashed-stylesheet>
+    <p data-b="{{pane.b}}">{{pane.sub}}</p>
+    <if condition="pane.mode == 'edit'">
+      <div data-x="{{layout.x}}" data-y="{{layout.y}}">{{layout.z}}</div>
+    </if>
+    <if condition="pane.mode != 'edit'">
+      <span>read</span>
+    </if>
+    <if condition="pane.a && pane.b"><b>both</b></if>
+    <if condition="!pane.a || !pane.b"><i>not-both</i></if>
+    <div ?data-m1="{{vm.mode == 'a'}}" ?data-m2="{{vm.mode == 'b'}}"></div>
+  </section>
+</template>"#,
+        ),
+        ("cp2-host/cp2-host.ts", "export class Cp2Host {}"),
+        (
+            "cp2-shared-hashed-stylesheet/cp2-shared-hashed-stylesheet.html",
+            "<template><span>{{payload}}</span></template>",
+        ),
+        (
+            "cp2-shared-hashed-stylesheet/cp2-shared-hashed-stylesheet.ts",
+            "export class Cp2SharedHashedStylesheet {}",
+        ),
+        (
+            "cp2-shared-hashed-stylesheet/cp2-shared-hashed-stylesheet.css",
+            "span { color: blue; }",
+        ),
+        (
+            "cp2-refs/cp2-refs.html",
+            r#"<template>
+  <div w-ref={r1}></div><div w-ref={r2}></div><div w-ref={r3}></div>
+  <cp2-shared-hashed-stylesheet></cp2-shared-hashed-stylesheet>
+</template>"#,
+        ),
+        ("cp2-refs/cp2-refs.ts", "export class Cp2Refs {}"),
+        (
+            "cp2-other/cp2-other.html",
+            "<template><cp2-shared-hashed-stylesheet></cp2-shared-hashed-stylesheet></template>",
+        ),
+        ("cp2-other/cp2-other.ts", "export class Cp2Other {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        minify: true,
+        keep_client_templates: true,
+        ..BuildOptions::default()
+    })
+    .expect("cp2 build");
+    let out = built.js_client_output.as_ref().expect("AOT client");
+
+    let host = out
+        .file("aot/components/cp2-host.client.mjs")
+        .expect("cp2-host");
+    // 1. Dead `_o1` bugfix: sub-object guard with only `.length` reads must NOT emit unused `const _o1=_ob(...)`.
+    assert!(
+        !host.contains("const _o1="),
+        "must not emit unused const _o1 when sub-object run only uses .length:\n{host}"
+    );
+    // 2. Non-adjacent `pane` bindings across `<cp2-child :payload=...>` fuse into ONE `_hk` + ONE `_po`.
+    assert_eq!(
+        host.matches("_hk(h,s,\"pane\")").count(),
+        1,
+        "non-adjacent `pane` bindings across other-element :prop must group into 1 _hk:\n{host}"
+    );
+    assert_eq!(
+        host.matches("_po(h,v.t,_o,_u,").count(),
+        2, // 1 for root `pane`, 1 for child-block `layout`
+        "expected 1 fused _po for root `pane` + 1 hoisted _po for child-block `layout`:\n{host}"
+    );
+    // 3. Child `<if>` block hoists `_hk`/`_ro`/`_po` for host object `layout` AND trims unused trailing `fl` param.
+    assert!(
+        host.contains("function _p0_0(h,v,s,k,rk){")
+            && host.contains("_hk(h,s,\"layout\")")
+            && host.contains("_ro(h,\"layout\")"),
+        "expected child-block _hk/_ro/_po hoisting for `layout` and trimmed trailing `fl`:\n{host}"
+    );
+    // 4. Complementary `<if>/<else>` pairs (both `==`/`!=` and De Morgan `a&&b`/`!a||!b`) emit `_ce(...)`.
+    assert_eq!(
+        host.matches("_ce(h,v,").count(),
+        2,
+        "expected 2 _ce complementary pairs (==/!= and De Morgan a&&b / !a||!b):\n{host}"
+    );
+    // 5. Identical-guard statement merging merges consecutive `_ho(_o,"mode")` statements into one `if(...){...}`.
+    assert!(
+        host.contains("if(_u>1||_ho(_o,\"mode\")){_sb("),
+        "expected identical consecutive _ho(_o,\"mode\") guards merged into one block:\n{host}"
+    );
+
+    // 6. >= 3 refs on a root block STILL uses `_wr` helper.
+    let refs = out
+        .file("aot/components/cp2-refs.client.mjs")
+        .expect("cp2-refs");
+    assert!(
+        refs.contains("[_wr,0,1,\"r1\",2,\"r2\",3,\"r3\"]"),
+        "expected >=3 refs root to use _wr:\n{refs}"
+    );
+
+    // 7. Long non-tier `.css` href referenced in >= 2 modules is deduplicated into isolated
+    //    tree-shakeable `aot/_hrefs.client.mjs` (never polluting `_shared.client.mjs` Cold entry).
+    let hrefs_mod = out.file("aot/_hrefs.client.mjs").expect("_hrefs");
+    assert!(
+        hrefs_mod.contains("export const _cf0=\"cp2-shared-hashed-stylesheet.css\";"),
+        "expected shared non-tier CSS href exported as _cf0 in _hrefs:\n{hrefs_mod}"
+    );
+    let shared_mod = out.file("aot/_shared.client.mjs").expect("_shared");
+    assert!(
+        !shared_mod.contains("_cf0"),
+        "_shared.client.mjs must not bundle lazy/shared _cfN exports alongside buildId:\n{shared_mod}"
+    );
+
+    // 8. Cross-bucket conflict check (ISSUE-001): `value="{{vm.val}}"` must NOT hoist ahead of
+    //    earlier sub-object `min`/`max` bindings on `<input type="range">`.
+    let range_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><range-box></range-box></body></html>",
+        ),
+        (
+            "range-box/range-box.html",
+            r#"<template><input type="range" min="{{vm.bounds.min}}" max="{{vm.bounds.max}}" :value="{{vm.val}}" data-a="{{vm.a}}" data-b="{{vm.b}}" /></template>"#,
+        ),
+        ("range-box/range-box.ts", "export class RangeBox {}"),
+    ]);
+    let range_built = build(BuildOptions {
+        app_dir: range_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("range build");
+    let range_js = range_built
+        .js_client_output
+        .as_ref()
+        .expect("range out")
+        .file("aot/components/range-box.client.mjs")
+        .expect("range-box");
+    let fn_part = &range_js[range_js.find("function _p0_r").expect("_p0_r")..];
+    let bounds_pos = fn_part.find("\"bounds\"").expect("bounds hoist");
+    // `:value` (and subsequent same-element attrs) must stay after `bounds` — either inline
+    // or in a `_po` table invoked after the `bounds` sub-hoist block.
+    let val_after_bounds = fn_part[bounds_pos..].contains("\"value\"")
+        || (range_js.contains("_do0_r_p1=")
+            && range_js[range_js.find("_do0_r_p1=").unwrap()..].contains("\"value\"")
+            && fn_part[bounds_pos..].contains("_do0_r_p1"));
+    assert!(
+        val_after_bounds,
+        "range `min`/`max` (sub-bucket) must patch before `:value`:\n{range_js}"
     );
 }

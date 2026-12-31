@@ -153,7 +153,14 @@ export function _cl(
     const tuple = Array.isArray(f);
     const id = ((tuple ? f[0] : f) || owner) as string;
     const href = (tuple ? f[1] : entries[i++]) as string;
-    const members = (tuple ? f[2] : Array.isArray(entries[i]) ? entries[i++] : void 0) as string[] | undefined;
+    const next = entries[i];
+    const members = (
+      tuple
+        ? f[2]
+        : Array.isArray(next) && !Array.isArray(next[2])
+          ? entries[i++]
+          : void 0
+    ) as string[] | undefined;
     resources[id] = members ? { kind: 'link', href, members } : { kind: 'link', href };
     closure.push(id);
   }

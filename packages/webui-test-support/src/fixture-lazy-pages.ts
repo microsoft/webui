@@ -19,7 +19,7 @@ function resolveLazyChunkPaths(
   packs: readonly { region: string; path: string; scripts: readonly string[]; stylesheets: readonly string[] }[],
 ): { region: string; path: string; scripts: readonly string[]; stylesheets: readonly string[] }[] {
   const slugByRegion = new Map<string, string>();
-  for (const match of lazyClientSource.matchAll(/"([^"]+)":\(\)=>import\("\.\/lazy\/([^"]+)\.client\.mjs"\)/g)) {
+  for (const match of lazyClientSource.matchAll(/"([^"]+)"[:,]\(\)=>import\("\.\/lazy\/([^"]+)\.client\.mjs"\)/g)) {
     slugByRegion.set(match[1], match[2]);
   }
   const outputEntries = Object.entries(outputs);

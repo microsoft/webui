@@ -76,12 +76,6 @@ let virtualFallbackHydrate:
   ) => Node | null | false)
   | undefined;
 
-/** Register the missing-virtualizer SSR fallback only in bundles that compile `<for virtual>`. */
-export function _vp(plan: VirtualPlanV1): VirtualPlanV1 {
-  virtualFallbackHydrate = hydrateVirtualFallback;
-  return plan;
-}
-
 // ── Node-Range & Disposal Utilities ─────────────────────────────────
 
 function lastNonEmptyView(
@@ -678,20 +672,21 @@ export function _cond(
   truthy: boolean,
   spec: AotBlockSpec | string,
   requireKnown: boolean,
-  cascade: boolean | number = 1,
+  cascade?: boolean | number,
   descendKey?: string,
-  full: boolean = !!cascade,
+  full?: boolean,
 ): void {
   let cas = cascade ? 1 : 0;
+  let fl = full === void 0 ? !!cas : full;
   const q = condQ[0];
   if (condQ[3]) {
-    q.push(host, owner, idx, truthy, spec, requireKnown, cas, descendKey, full);
+    q.push(host, owner, idx, truthy, spec, requireKnown, cas, descendKey, fl);
     return;
   }
   condQ[3] = 1;
   try {
     for (;;) {
-      runCondStep(host, owner, idx, truthy, spec, requireKnown, cas, descendKey, full);
+      runCondStep(host, owner, idx, truthy, spec, requireKnown, cas, descendKey, fl);
       let c = condQ[2];
       if (c >= q.length) break;
       condQ[2] = c + 9;
@@ -703,7 +698,7 @@ export function _cond(
       requireKnown = q[c++] as boolean;
       cas = q[c++] as number;
       descendKey = q[c++] as string | undefined;
-      full = q[c] as boolean;
+      fl = q[c] as boolean;
     }
   } finally {
     q.length = condQ[2] = condQ[1];
@@ -1695,6 +1690,32 @@ export function _stb(h: string | 0 | AotHtmlBox, flags?: number): AotBlockSpec {
     : { h: box, m: _stM, y: _stY, p: _noop, e: 1, d };
 }
 
+type VpHookFn = (
+  v: AotView | 0,
+  e: readonly (Node | undefined)[] | null,
+  r: Node,
+  spec: readonly unknown[],
+  ri?: number,
+) => readonly [VirtualPlanV1, Element | null | undefined, ((h: AotHost, s: AotScope) => boolean) | undefined] | undefined;
+
+const resolveLazy = <T>(x: T | (() => T)): T => (typeof x === 'function' ? (x as () => T)() : x);
+
+function assignAttrEls(
+  v: AotView,
+  ae: readonly number[] | 0 | undefined,
+  e: readonly (Node | undefined)[] | null,
+  r: Node,
+  tc: number,
+): void {
+  if (!ae) return;
+  const base = tc - ae.length;
+  for (let i = 0; i < ae.length; i++) {
+    const idx = ae[i];
+    if (idx) v.t[base + i] = e![idx];
+    else if (r.nodeType === 1) v.t[base + i] = r;
+  }
+}
+
 function _bm(
   this: AotBlockSpec,
   h: AotHost,
@@ -1703,9 +1724,9 @@ function _bm(
   ct: (ParentNode & Node) | null,
 ): AotView {
   const d = this.d as AotBlockDef;
-  const f = d[0], tc = d[1], ms = d[3], ae = d[4], cd = d[6], w = d[7], rp = d[8];
-  const conds = typeof cd === 'function' ? cd() : cd;
-  const reps = typeof rp === 'function' ? rp() : rp;
+  const f = d[0], tc = d[1], ms = d[3], ae = d[4], cd = d[6], w = d[7], rp = d[8], vp = d[10];
+  const conds = resolveLazy(cd);
+  const reps = resolveLazy(rp);
   const cLen = conds ? conds.length / 3 : 0;
   const rLen = reps ? reps.length >> 3 : 0;
   const doc = h.ownerDocument;
@@ -1742,15 +1763,9 @@ function _bm(
           s,
         );
     }
+    if (vp) (vp[0] as VpHookFn)(v, e, r, vp);
   }
-  if (ae) {
-    const base = tc - ae.length;
-    for (let i = 0; i < ae.length; i++) {
-      const idx = ae[i];
-      if (idx) v.t[base + i] = e![idx];
-      else if (r.nodeType === 1) v.t[base + i] = r;
-    }
-  }
+  assignAttrEls(v, ae, e, r, tc);
   wireBlock(h, v, s, r, e, w, f);
   if (!(f & 2)) {
     v.n = _cn(r);
@@ -1770,9 +1785,9 @@ function _by(
   re: Node | null = null,
 ): AotView {
   const d = this.d as AotBlockDef;
-  const f = d[0], tc = d[1], ly = d[2], ae = d[4], tx = d[5], cd = d[6], w = d[7], rp = d[8], pr = d[9];
-  const conds = typeof cd === 'function' ? cd() : cd;
-  const reps = typeof rp === 'function' ? rp() : rp;
+  const f = d[0], tc = d[1], ly = d[2], ae = d[4], tx = d[5], cd = d[6], w = d[7], rp = d[8], pr = d[9], vp = d[10];
+  const conds = resolveLazy(cd);
+  const reps = resolveLazy(rp);
   const cLen = conds ? conds.length / 3 : 0;
   const rLen = reps ? reps.length >> 3 : 0;
   let fusedCount = 0;
@@ -1800,14 +1815,7 @@ function _by(
         v.t[ti] = pIdx ? _ft(p, succ, void 0, null, mk) : _ft(p, succ, rs, re, mk);
       }
     }
-    if (ae) {
-      const base = tc - ae.length;
-      for (let i = 0; i < ae.length; i++) {
-        const idx = ae[i];
-        if (idx) v.t[base + i] = e[idx];
-        else if (rt.nodeType === 1) v.t[base + i] = rt;
-      }
-    }
+    assignAttrEls(v, ae, e, rt, tc);
     if (pr && ((f & 8) || !h.$mp)) {
       (typeof pr === 'function' ? pr : (pr[0] as PrimeFn))(h, v, s, pr as readonly unknown[]);
     }
@@ -1831,44 +1839,33 @@ function _by(
           const kind = reps[i] as number;
           const col = reps[i + 6] as PathSpec;
           const rd = reps[i + 7] as 0 | ((h: AotHost, s?: AotScope) => unknown);
-          if (kind === 1) {
-            _hrg(
-              h, v, ri,
-              reps[i + 1] as AotBlockSpec,
-              reps[i + 2] as string,
-              reps[i + 3] as AotKeyFn,
-              rmk?.[pri++],
-              e, rt, s, rs, re,
-              reps[i + 4] as number,
-              reps[i + 5] as number,
-              col, rd ? rd(h, s) : _r(h, col as string), st,
-            );
+          const va = vp ? (vp[0] as VpHookFn)(0, e, rt, vp, ri) : void 0;
+          let mk: SSRRepeatRange | undefined;
+          let val: unknown;
+          let hasCol: boolean | undefined;
+          if (kind >= 2) {
+            const origCi = kind - 2;
+            const cs = reps[i + 2] as string | ((h: AotHost, s?: AotScope) => number);
+            const state = typeof cs === 'string'
+              ? (h.$k(cs, s) ? (_t(_r(h, cs)) ? 1 : 0) : -1)
+              : cs(h, s);
+            mk = _ufc(cm?.[origCi * 2], cm?.[origCi * 2 + 1], st);
+            val = state === 1 ? (rd ? rd(h, s) : _r(h, col as string)) : EMPTY_ITEMS;
+            hasCol = state === 0 ? true : state === 1 ? h.$k(col, s) : false;
           } else {
-            let mk = kind ? void 0 : rmk?.[pri++];
-            let val: unknown;
-            let hasCol: boolean | undefined;
-            if (kind) {
-              const origCi = kind - 2;
-              const cs = reps[i + 2] as string | ((h: AotHost, s?: AotScope) => number);
-              const state = typeof cs === 'string'
-                ? (h.$k(cs, s) ? (_t(_r(h, cs)) ? 1 : 0) : -1)
-                : cs(h, s);
-              mk = _ufc(cm?.[origCi * 2], cm?.[origCi * 2 + 1], st);
-              val = state === 1 ? (rd ? rd(h, s) : _r(h, col as string)) : EMPTY_ITEMS;
-              hasCol = state === 0 ? true : state === 1 ? h.$k(col, s) : false;
-            } else {
-              val = rd ? rd(h, s) : _r(h, col as string);
-            }
-            _hrf(
-              h, v, ri,
-              reps[i + 1] as AotLeafSpec,
-              reps[i + 3] as AotKeyFn,
-              mk,
-              e, rt, s, rs, re,
-              reps[i + 4] as number,
-              reps[i + 5] as number,
-              col, val, st, void 0, void 0, void 0, hasCol,
-            );
+            mk = rmk?.[pri++];
+            val = rd ? rd(h, s) : _r(h, col as string);
+          }
+          const target = resolveHydrateRepeatTarget(
+            h, mk, e, rt, rs, re, reps[i + 4] as number, reps[i + 5] as number, st,
+          );
+          if (target) {
+            const rep = kind === 1
+              ? _rg(reps[i + 1] as AotBlockSpec, reps[i + 2] as string, reps[i + 3] as AotKeyFn, target[0], target[1], s, v, col)
+              : _rf(reps[i + 1] as AotLeafSpec, reps[i + 3] as AotKeyFn, target[0], target[1], col, s);
+            if (va?.[0]) { rep.vp = va[0]; if (va[1]) rep.vs = va[1]; if (va[2]) rep.vsk = va[2]; }
+            hydrateRepeatCommon(h, rep, mk, target[0], Array.isArray(val) ? val : EMPTY_ITEMS, hasCol ?? h.$k(col, s), st);
+            v.rp[ri] = rep;
           }
         }
       }
@@ -1905,5 +1902,85 @@ export function _db(
   if (x & 2) spec.fs = 3;
   if (lz) spec.lz = lz;
   return spec as AotBlockSpec;
+}
+
+/** Mutually exclusive `<if>` / `<else>` conditional pair — evaluates guard & condition once. */
+export function _ce(
+  h: AotHost,
+  v: AotView,
+  i: number,
+  c: boolean,
+  bT: AotBlockSpec | string,
+  bF: AotBlockSpec | string,
+  rk: boolean,
+  fl?: boolean | number,
+  kT?: string,
+  kF?: string,
+): void {
+  _cond(h, v, i, c, bT, rk, fl, kT);
+  _cond(h, v, i + 1, !c, bF, rk, fl, kF);
+}
+
+/** Batch patch simple single-property boolean `<if>` conditionals on a hoisted object (`raw = (slot << 2) | neg | (hasDk << 1)`). */
+export function _pc(
+  h: AotHost,
+  v: AotView,
+  o: Record<string, unknown> | undefined,
+  u: 1 | 2,
+  rk: boolean,
+  fl: boolean | number | undefined,
+  d: readonly (number | string | AotBlockSpec)[],
+  dk?: string,
+): void {
+  for (let i = 0; i < d.length; ) {
+    const raw = d[i++] as number;
+    const prop = d[i++] as string;
+    const spec = d[i++] as AotBlockSpec | string;
+    if (u > 1 || (o != null && Object.hasOwn(o, prop))) {
+      const tv = _t(o?.[prop]);
+      _cond(h, v, raw >> 2, raw & 1 ? !tv : tv, spec, rk, fl, raw & 2 ? dk : void 0);
+    }
+  }
+}
+
+/**
+ * Register the missing-virtualizer SSR fallback (1-arg legacy form) OR attach/lookup
+ * `<for virtual>` plans for data-driven `_db` blocks (`d[10] = [_vp, repIdx, plan, sr, vsk, ...]`).
+ */
+export function _vp(plan: VirtualPlanV1): VirtualPlanV1;
+export function _vp(
+  v: AotView | 0,
+  e: readonly (Node | undefined)[] | null,
+  r: Node,
+  spec: readonly unknown[],
+  ri?: number,
+): readonly [VirtualPlanV1, Element | null | undefined, ((h: AotHost, s: AotScope) => boolean) | undefined] | undefined;
+export function _vp(
+  first: VirtualPlanV1 | AotView | 0,
+  e?: readonly (Node | undefined)[] | null,
+  r?: Node,
+  spec?: readonly unknown[],
+  ri?: number,
+): unknown {
+  virtualFallbackHydrate = hydrateVirtualFallback;
+  if (!spec) return first;
+  for (let i = 1; i < spec.length; i += 4) {
+    const idx = spec[i] as number;
+    const plan = spec[i + 1] as VirtualPlanV1;
+    const sr = spec[i + 2] as number;
+    const vs = sr < 0 ? void 0 : (sr ? e?.[sr] : r) as Element | undefined;
+    const vsk = (spec[i + 3] || void 0) as ((h: AotHost, s: AotScope) => boolean) | undefined;
+    if (first) {
+      const rep = (first as AotView).rp[idx];
+      if (rep) {
+        rep.vp = plan;
+        if (vs) rep.vs = vs;
+        if (vsk) rep.vsk = vsk;
+      }
+    } else if (idx === ri) {
+      return [plan, vs, vsk] as const;
+    }
+  }
+  return void 0;
 }
 

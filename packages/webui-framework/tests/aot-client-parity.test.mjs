@@ -2610,4 +2610,235 @@ test("Checkpoint 1 Chromium DOM & runtime parity: HTML5 unquoted/SVG/MathML/void
   }
 });
 
+test("Checkpoint 2 _cl() tuple-collision regression: plain pairs, inline members, and 0 owner shorthand with shared 3-tuples", async () => {
+  const { _cl } = await import("../dist/element/dom.js");
+  const { requireComponentStyles } = await import("../dist/element/style-catalog.js");
+
+  const sm5 = ["_tier-5", "_tier-5.abc.webui.css", ["comp-x", "comp-y"]];
+  const sm6 = ["_tier-6", "_tier-6.def.webui.css", ["comp-z", "comp-w"]];
+
+  // Case 1: plain (id, href) immediately followed by shared 3-tuples `_sm5`, `_sm6`, then owner `(0, href)`
+  const s1 = _cl("owner-a", ["comp-a", "comp-a.hash.webui.css", sm5, sm6, 0, "owner-a.hash.webui.css"]);
+  assert.doesNotThrow(() => requireComponentStyles(s1));
+  assert.deepEqual(s1.closures, { "owner-a": ["comp-a", "_tier-5", "_tier-6", "owner-a"] });
+  assert.deepEqual(s1.resources["comp-a"], { kind: "link", href: "comp-a.hash.webui.css" });
+  assert.deepEqual(s1.resources["_tier-5"], { kind: "link", href: "_tier-5.abc.webui.css", members: ["comp-x", "comp-y"] });
+  assert.deepEqual(s1.resources["_tier-6"], { kind: "link", href: "_tier-6.def.webui.css", members: ["comp-z", "comp-w"] });
+  assert.deepEqual(s1.resources["owner-a"], { kind: "link", href: "owner-a.hash.webui.css" });
+
+  // Case 2: plain (id, href, inlineMembers) immediately followed by shared 3-tuple (both 2- and 3-member inline arrays)
+  const s2 = _cl("owner-b", [
+    "chunk-inline2", "chunk2.hash.webui.css", ["m1", "m2"],
+    "chunk-inline3", "chunk3.hash.webui.css", ["m3", "m4", "m5"],
+    sm5,
+    0, "owner-b.hash.webui.css",
+  ]);
+  assert.doesNotThrow(() => requireComponentStyles(s2));
+  assert.deepEqual(s2.closures, { "owner-b": ["chunk-inline2", "chunk-inline3", "_tier-5", "owner-b"] });
+  assert.deepEqual(s2.resources["chunk-inline2"], { kind: "link", href: "chunk2.hash.webui.css", members: ["m1", "m2"] });
+  assert.deepEqual(s2.resources["chunk-inline3"], { kind: "link", href: "chunk3.hash.webui.css", members: ["m3", "m4", "m5"] });
+  assert.deepEqual(s2.resources["_tier-5"], { kind: "link", href: "_tier-5.abc.webui.css", members: ["comp-x", "comp-y"] });
+
+  // Case 3: owner `(0, href)` immediately followed by shared 3-tuple
+  const s3 = _cl("owner-c", [0, "owner-c.hash.webui.css", sm5]);
+  assert.doesNotThrow(() => requireComponentStyles(s3));
+  assert.deepEqual(s3.closures, { "owner-c": ["owner-c", "_tier-5"] });
+  assert.deepEqual(s3.resources["owner-c"], { kind: "link", href: "owner-c.hash.webui.css" });
+  assert.deepEqual(s3.resources["_tier-5"], { kind: "link", href: "_tier-5.abc.webui.css", members: ["comp-x", "comp-y"] });
+
+  // ISSUE-002 regression: passing `undefined` (`false || undefined`) to `_cond`/`_ce`/`_pc`
+  // must keep `cascade = 0` and forward `descendKey` with `fl = false` (never escalate to full cascade).
+  const { _cond, _ce, _pc } = await import("../dist/element/diff.js");
+  const calls = [];
+  const makeChild = (tag) => ({
+    s: undefined,
+    n: [],
+    rp: [],
+    cd: [],
+    t: [],
+    up(_h, _v, _s, k, rk, fl) { calls.push({ tag, k, rk, fl }); },
+  });
+  const owner = { cd: [makeChild("c0"), undefined, makeChild("c2")], s: undefined };
+  const fakeHost = { $us: false };
+  _cond(fakeHost, owner, 0, true, {}, false, undefined, "pane");
+  _ce(fakeHost, owner, 0, true, {}, {}, false, undefined, "pane", "pane");
+  _pc(fakeHost, owner, { a: true }, 2, false, undefined, [(2 << 2) | 2, "a", {}], "pane");
+  assert.deepEqual(calls, [
+    { tag: "c0", k: "pane", rk: false, fl: false },
+    { tag: "c0", k: "pane", rk: false, fl: false },
+    { tag: "c2", k: "pane", rk: false, fl: false },
+  ]);
+});
+
+test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-driven conds, non-adjacent root grouping, child-block _po hoist, and unified _rll", async () => {
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><cp2-live></cp2-live><script type="module" src="/app.js"></script></body></html>`,
+    "cp2-live/cp2-live.html": `<template>
+      <section class="wrap" ?data-has-items="{{vm.items.length > 0}}" ?data-many="{{vm.items.length > 3}}">
+        <span class="pa" data-a="{{pane.a}}">{{pane.title}}</span>
+        <cp2-leaf :label="{{leafLabel}}"></cp2-leaf>
+        <p class="pb" data-b="{{pane.b}}">{{pane.sub}}</p>
+        <if condition="pane.mode == 'edit'">
+          <div class="edit-box" data-x="{{layout.x}}" data-y="{{layout.y}}">{{layout.z}}</div>
+        </if>
+        <if condition="pane.mode != 'edit'">
+          <span class="read-box">readonly</span>
+        </if>
+        <if condition="pane.a && pane.b"><b class="both">BOTH</b></if>
+        <if condition="!pane.a || !pane.b"><i class="not-both">NOT_BOTH</i></if>
+        <if condition="flags.s1"><em class="f1">F1:{{flags.tag}}</em></if>
+        <if condition="!flags.s2"><em class="f2">F2_OFF</em></if>
+        <if condition="flags.s3"><em class="f3">F3</em></if>
+        <div class="guard-m" ?data-m1="{{vm.mode == 'a'}}" ?data-m2="{{vm.mode == 'b'}}"></div>
+      </section>
+    </template>`,
+    "cp2-live/cp2-live.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class Cp2Live extends WebUIElement {
+        @observable leafLabel = "Init";
+        @observable vm = { items: [1, 2], mode: "a" };
+        @observable pane = { a: "A", b: "", title: "T0", sub: "S0", mode: "read" };
+        @observable layout = { x: "lx0", y: "ly0", z: "lz0" };
+        @observable flags = { s1: true, s2: false, s3: false, tag: "v1" };
+        protected override hydratedCallback(): void {
+          (window as Record<string, unknown>).__CP2_HOST__ = this;
+        }
+      }
+      Cp2Live.define("cp2-live");
+    `,
+    "cp2-leaf/cp2-leaf.html": `<template><u class="leaf-u">{{label}}</u></template>`,
+    "cp2-leaf/cp2-leaf.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class Cp2Leaf extends WebUIElement {
+        @observable label = "";
+      }
+      Cp2Leaf.define("cp2-leaf");
+    `,
+  };
+  const initialState = {
+    leafLabel: "SSRLeaf",
+    vm: { items: [1, 2], mode: "a" },
+    pane: { a: "A1", b: "", title: "T1", sub: "S1", mode: "read" },
+    layout: { x: "X1", y: "Y1", z: "Z1" },
+    flags: { s1: true, s2: false, s3: false, tag: "t1" },
+  };
+  const dual = await compileAotApp({
+    files,
+    componentImports: ["cp2-leaf/cp2-leaf.ts", "cp2-live/cp2-live.ts"],
+    initialState,
+    dom: "light",
+    css: "style",
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__CP2_HOST__));
+    const res = await page.evaluate(async () => {
+      const h = window.__CP2_HOST__;
+      const snap = () => ({
+        hasItems: h.querySelector(".wrap").hasAttribute("data-has-items"),
+        many: h.querySelector(".wrap").hasAttribute("data-many"),
+        pa: [h.querySelector(".pa").getAttribute("data-a"), h.querySelector(".pa").textContent],
+        pb: [h.querySelector(".pb").getAttribute("data-b"), h.querySelector(".pb").textContent],
+        leaf: h.querySelector(".leaf-u").textContent,
+        edit: h.querySelector(".edit-box")
+          ? [
+            h.querySelector(".edit-box").getAttribute("data-x"),
+            h.querySelector(".edit-box").getAttribute("data-y"),
+            h.querySelector(".edit-box").textContent,
+          ]
+          : null,
+        read: Boolean(h.querySelector(".read-box")),
+        both: Boolean(h.querySelector(".both")),
+        notBoth: Boolean(h.querySelector(".not-both")),
+        f1: h.querySelector(".f1")?.textContent ?? null,
+        f2: Boolean(h.querySelector(".f2")),
+        f3: Boolean(h.querySelector(".f3")),
+        m1: h.querySelector(".guard-m").hasAttribute("data-m1"),
+        m2: h.querySelector(".guard-m").hasAttribute("data-m2"),
+      });
+      const initial = snap();
+
+      h.leafLabel = "LiveLeaf";
+      h.vm = { items: [1, 2, 3, 4], mode: "b" };
+      h.pane = { a: "A2", b: "B2", title: "T2", sub: "S2", mode: "edit" };
+      h.layout = { x: "X2", y: "Y2", z: "Z2" };
+      h.flags = { s1: true, s2: true, s3: true, tag: "t2" };
+      await h.$whenRendered();
+      const toggled = snap();
+
+      h.flags = { s1: true, s2: false, s3: false, tag: "t3" };
+      h.pane = { a: "", b: "B3", title: "T3", sub: "S3", mode: "read" };
+      await h.$whenRendered();
+      const restored = snap();
+
+      return { initial, toggled, restored };
+    });
+
+    assert.deepEqual(res.initial, {
+      hasItems: true,
+      many: false,
+      pa: ["A1", "T1"],
+      pb: ["", "S1"],
+      leaf: "SSRLeaf",
+      edit: null,
+      read: true,
+      both: false,
+      notBoth: true,
+      f1: "F1:t1",
+      f2: true,
+      f3: false,
+      m1: true,
+      m2: false,
+    });
+    assert.deepEqual(res.toggled, {
+      hasItems: true,
+      many: true,
+      pa: ["A2", "T2"],
+      pb: ["B2", "S2"],
+      leaf: "LiveLeaf",
+      edit: ["X2", "Y2", "Z2"],
+      read: false,
+      both: true,
+      notBoth: false,
+      f1: "F1:t2",
+      f2: false,
+      f3: true,
+      m1: false,
+      m2: true,
+    });
+    assert.deepEqual(res.restored, {
+      hasItems: true,
+      many: true,
+      pa: ["", "T3"],
+      pb: ["B3", "S3"],
+      leaf: "LiveLeaf",
+      edit: null,
+      read: true,
+      both: false,
+      notBoth: true,
+      f1: "F1:t3",
+      f2: true,
+      f3: false,
+      m1: false,
+      m2: true,
+    });
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
 

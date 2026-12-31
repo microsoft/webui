@@ -39,17 +39,29 @@ const MIN_EVENT_TABLE_LEN: usize = 4;
 /// Minimum text/cond placeholder slots in `_m` before emitting a batch `_ms(...)` table.
 const MIN_MOUNT_SLOT_TABLE_LEN: usize = 4;
 
+/// Minimum simple boolean conditionals on a hoisted object before emitting a `_pc` table.
+const MIN_PC_TABLE_LEN: usize = 3;
+
 /// Module-level interned pools for identical event dispatchers (`_ea*`) and
-/// repeat key extractors (`_k*`), deduplicated across all components in a module.
+/// repeat key extractors (`_k*`), deduplicated across all components in a module,
+/// plus module-wide count of blocks carrying `w-ref` bindings (to keep `_wr` out
+/// of tiny single-ref startup bundles).
 #[derive(Default)]
 pub(crate) struct SharedFnPools {
     event_dispatchers: Vec<String>,
     event_dispatcher_map: HashMap<String, usize>,
     key_fns: Vec<String>,
     key_fn_map: HashMap<String, usize>,
+    pub(crate) ref_block_count: usize,
 }
 
 impl SharedFnPools {
+    pub(crate) fn add_ref_blocks(&mut self, meta: &ComponentMeta) {
+        self.ref_block_count += std::iter::once(&meta.root)
+            .chain(meta.blocks.iter())
+            .filter(|b| !b.refs.is_empty())
+            .count();
+    }
     pub(crate) fn intern_event_dispatcher(&mut self, body: String) -> String {
         if let Some(&idx) = self.event_dispatcher_map.get(&body) {
             return format!("_ea{idx}");
@@ -586,10 +598,7 @@ pub(crate) fn emit_lazy_fragment(
         }
         if analysis.is_leaf_row {
             boxes.push(format!("_lh0_{bi}"));
-        } else if !meta.blocks[bi].html.is_empty()
-            || meta.blocks[bi].has_raw_text()
-            || !meta.blocks[bi].virtual_plans.is_empty()
-        {
+        } else if !meta.blocks[bi].html.is_empty() || meta.blocks[bi].has_raw_text() {
             boxes.push(format!("_b0_{bi}.h"));
         }
     }
@@ -626,6 +635,7 @@ pub(crate) fn emit_component(
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
     let mut pools = SharedFnPools::default();
+    pools.add_ref_blocks(meta);
     let mut body = String::with_capacity(2048);
     emit_component_indexed(
         &mut body,
@@ -1154,7 +1164,7 @@ fn emit_general_block_with_suffix<'b>(
     let needed = collect_needed_elements(block);
     let (attr_slots, unique_attr_targets) = build_attr_slots(block);
     let wire_needs_elements = block.has_inner_bindings() && !needed.is_empty();
-    let use_data_block = !block.has_raw_text() && block.virtual_plans.is_empty();
+    let use_data_block = !block.has_raw_text();
     let fusion = plan_section_fusion(block, ctx.meta, &ctx.analysis);
 
     if use_data_block {
@@ -1449,6 +1459,249 @@ fn is_order_sensitive_attr(name: &str) -> bool {
     )
 }
 
+fn is_js_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Deterministic, zero-regex scanner returning byte offsets of true JS identifier
+/// references to `ident` in `src` (skipping string literals, member properties after `.`,
+/// and object literal keys before `:`).
+fn find_js_ident_positions(src: &str, ident: &str) -> Vec<usize> {
+    let bytes = src.as_bytes();
+    let pat = ident.as_bytes();
+    let n = bytes.len();
+    let m = pat.len();
+    let mut hits = Vec::new();
+    if m == 0 || m > n {
+        return hits;
+    }
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + m <= n && &bytes[i..i + m] == pat {
+            let prev_ok = i == 0 || (!is_js_ident_byte(bytes[i - 1]) && bytes[i - 1] != b'.');
+            let next_ok = i + m == n || (!is_js_ident_byte(bytes[i + m]) && bytes[i + m] != b':');
+            if prev_ok && next_ok {
+                hits.push(i);
+                i += m;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    hits
+}
+
+fn plan_atoms_eq(a: &PlanAtom, b: &PlanAtom) -> bool {
+    match (a, b) {
+        (PlanAtom::Int(x), PlanAtom::Int(y)) => x == y,
+        (PlanAtom::Float(x), PlanAtom::Float(y)) => x.to_bits() == y.to_bits(),
+        (PlanAtom::Str(x), PlanAtom::Str(y)) => x == y,
+        (PlanAtom::Bool(x), PlanAtom::Bool(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn plan_atom_i64(a: &PlanAtom) -> Option<i64> {
+    match a {
+        PlanAtom::Int(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn plan_path_ref(paths: &[usize], atom: &PlanAtom) -> Option<usize> {
+    let slot = usize::try_from(plan_atom_i64(atom)?).ok()?;
+    paths.get(slot).copied()
+}
+
+fn cond_test_eq(
+    a_paths: &[usize],
+    a_slice: &[PlanAtom],
+    b_paths: &[usize],
+    b_slice: &[PlanAtom],
+) -> bool {
+    let (Some(op_a), Some(op_b)) = (plan_atom_i64(&a_slice[0]), plan_atom_i64(&b_slice[0])) else {
+        return false;
+    };
+    if op_a != op_b {
+        return false;
+    }
+    if op_a == 7 {
+        return plan_atoms_eq(&a_slice[2], &b_slice[2]);
+    }
+    if plan_path_ref(a_paths, &a_slice[1]) != plan_path_ref(b_paths, &b_slice[1]) {
+        return false;
+    }
+    if (op_a & 8) != 0 {
+        plan_path_ref(a_paths, &a_slice[2]) == plan_path_ref(b_paths, &b_slice[2])
+    } else {
+        plan_atoms_eq(&a_slice[2], &b_slice[2])
+    }
+}
+
+fn cond_test_opposite_eq(
+    a_paths: &[usize],
+    a_slice: &[PlanAtom],
+    b_paths: &[usize],
+    b_slice: &[PlanAtom],
+) -> bool {
+    let (Some(op_a), Some(op_b)) = (plan_atom_i64(&a_slice[0]), plan_atom_i64(&b_slice[0])) else {
+        return false;
+    };
+    if op_a == 7 && op_b == 7 {
+        return matches!(
+            (&a_slice[2], &b_slice[2]),
+            (PlanAtom::Bool(x), PlanAtom::Bool(y)) if x != y
+        );
+    }
+    if (op_a & 8) != (op_b & 8) || !matches!((op_a & 7, op_b & 7), (3, 4) | (4, 3)) {
+        return false;
+    }
+    if plan_path_ref(a_paths, &a_slice[1]) != plan_path_ref(b_paths, &b_slice[1]) {
+        return false;
+    }
+    if (op_a & 8) != 0 {
+        plan_path_ref(a_paths, &a_slice[2]) == plan_path_ref(b_paths, &b_slice[2])
+    } else {
+        plan_atoms_eq(&a_slice[2], &b_slice[2])
+    }
+}
+
+fn swap_terminal(t: i64) -> i64 {
+    match t {
+        -2 => -1,
+        -1 => -2,
+        other => other,
+    }
+}
+
+fn dag_plans_complementary(a: &PlannedCond, b: &PlannedCond) -> bool {
+    for off in (0..a.plan.len()).step_by(5) {
+        let (Some(ya), Some(na), Some(yb), Some(nb)) = (
+            plan_atom_i64(&a.plan[off + 3]),
+            plan_atom_i64(&a.plan[off + 4]),
+            plan_atom_i64(&b.plan[off + 3]),
+            plan_atom_i64(&b.plan[off + 4]),
+        ) else {
+            return false;
+        };
+        let a_s = &a.plan[off..off + 3];
+        let b_s = &b.plan[off..off + 3];
+        let same_test = cond_test_eq(&a.paths, a_s, &b.paths, b_s)
+            && yb == swap_terminal(ya)
+            && nb == swap_terminal(na);
+        let flipped_test = cond_test_opposite_eq(&a.paths, a_s, &b.paths, b_s)
+            && yb == swap_terminal(na)
+            && nb == swap_terminal(ya);
+        if !same_test && !flipped_test {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when `b` is the exact JS-sound boolean complement (`!a`) for every possible value
+/// (including `NaN`, `null`, `undefined`, and De Morgan compound plans).
+fn are_complementary_conds(a: &PlannedCond, b: &PlannedCond) -> bool {
+    if a.paths.len() != b.paths.len() || !a.paths.iter().all(|p| b.paths.contains(p)) {
+        return false;
+    }
+    match (a.plan.len(), b.plan.len()) {
+        (1, 1) => matches!(
+            (plan_atom_i64(&a.plan[0]), plan_atom_i64(&b.plan[0])),
+            (Some(0), Some(1)) | (Some(1), Some(0))
+        ),
+        (3, 3) => cond_test_opposite_eq(&a.paths, &a.plan, &b.paths, &b.plan),
+        (3, 5) => {
+            cond_test_eq(&a.paths, &a.plan, &b.paths, &b.plan[..3])
+                && plan_atom_i64(&b.plan[3]) == Some(-1)
+                && plan_atom_i64(&b.plan[4]) == Some(-2)
+        }
+        (5, 3) => {
+            cond_test_eq(&b.paths, &b.plan, &a.paths, &a.plan[..3])
+                && plan_atom_i64(&a.plan[3]) == Some(-1)
+                && plan_atom_i64(&a.plan[4]) == Some(-2)
+        }
+        (la, lb) if la == lb && la >= 5 && la.is_multiple_of(5) => dag_plans_complementary(a, b),
+        _ => false,
+    }
+}
+
+struct GuardedStmt {
+    guard: Option<String>,
+    action: String,
+    hs_barrier: bool,
+}
+
+fn flush_guarded_stmts(out: &mut String, indent: &str, buf: &mut Vec<GuardedStmt>) {
+    let mut i = 0usize;
+    while i < buf.len() {
+        let Some(ref g) = buf[i].guard else {
+            out.push_str(indent);
+            out.push_str(&buf[i].action);
+            out.push('\n');
+            i += 1;
+            continue;
+        };
+        let is_local_guard = !g.contains("_hs(");
+        let mut end = i + 1;
+        if is_local_guard || !buf[i].hs_barrier {
+            while end < buf.len() && buf[end].guard.as_deref() == Some(g.as_str()) {
+                let stop_after = !is_local_guard && buf[end].hs_barrier;
+                end += 1;
+                if stop_after {
+                    break;
+                }
+            }
+        }
+        out.push_str(indent);
+        out.push_str("if(");
+        out.push_str(g);
+        if end - i == 1 {
+            out.push(')');
+            out.push_str(&buf[i].action);
+        } else {
+            out.push_str("){");
+            for stmt in &buf[i..end] {
+                out.push_str(&stmt.action);
+            }
+            out.push('}');
+        }
+        out.push('\n');
+        i = end;
+    }
+    buf.clear();
+}
+
+fn is_raw_barrier_slot(block: &BlockMeta, canonical: usize) -> bool {
+    canonical < block.texts.len() && block.texts[canonical].raw
+}
+
+fn attr_target_elem(block: &BlockMeta, attr_idx: usize) -> Option<usize> {
+    for g in &block.attr_groups {
+        if attr_idx >= g.start && attr_idx < g.start + g.count {
+            return Some(g.target);
+        }
+    }
+    None
+}
+
 fn is_hard_barrier_slot(block: &BlockMeta, canonical: usize) -> bool {
     let tx_len = block.texts.len();
     if canonical < tx_len {
@@ -1529,34 +1782,76 @@ fn structural_slots_share_refs(
     !ra.is_disjoint(&rb)
 }
 
-fn can_coalesce_slot(
-    meta: &ComponentMeta,
-    block: &BlockMeta,
-    chunks: &[UnifiedChunk],
-    target_group_idx: usize,
-    canonical: usize,
+fn elem_may_be_custom(block: &BlockMeta, ce_flags: Option<&[bool]>, elem: usize) -> bool {
+    if !html_may_have_custom_elements(&block.html) {
+        return false;
+    }
+    ce_flags.is_none_or(|v| v.get(elem).copied().unwrap_or(false))
+}
+
+fn is_form_order_sensitive_attr_slot(block: &BlockMeta, canonical: usize) -> bool {
+    let tx_len = block.texts.len();
+    if canonical < tx_len {
+        return false;
+    }
+    block
+        .attrs
+        .get(canonical - tx_len)
+        .is_some_and(|attr| matches!(attr.kind, 4..=6) || is_order_sensitive_attr(&attr.name))
+}
+
+fn slots_conflict_order(
+    meta_and_block: (&ComponentMeta, &BlockMeta),
+    ce_flags: Option<&[bool]>,
+    a: usize,
+    b: usize,
 ) -> bool {
+    let (meta, block) = meta_and_block;
+    if is_raw_barrier_slot(block, a) || is_raw_barrier_slot(block, b) {
+        return true;
+    }
     let tx_len = block.texts.len();
     let attr_end = tx_len + block.attrs.len();
-    let is_structural = canonical >= attr_end;
-    let hard = is_hard_barrier_slot(block, canonical);
-    let sensitive = is_order_sensitive_attr_slot(block, canonical);
+    if a >= attr_end && b >= attr_end {
+        return structural_slots_share_refs(meta, block, a, b);
+    }
+    if a >= tx_len && a < attr_end && b >= tx_len && b < attr_end {
+        let form_a = is_form_order_sensitive_attr_slot(block, a);
+        let form_b = is_form_order_sensitive_attr_slot(block, b);
+        // Form-control attributes (`name`, `checked`, `selected`, `type`, `value`, etc.)
+        // interact across sibling elements (e.g. radio groups and <select>/<option>).
+        if form_a && form_b {
+            return true;
+        }
+        let ta = attr_target_elem(block, a - tx_len);
+        let tb = attr_target_elem(block, b - tx_len);
+        if ta.is_some() && ta == tb {
+            let elem = ta.unwrap_or(0);
+            if elem_may_be_custom(block, ce_flags, elem)
+                || is_order_sensitive_attr_slot(block, a)
+                || is_order_sensitive_attr_slot(block, b)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
+fn can_coalesce_slot(
+    meta_and_block: (&ComponentMeta, &BlockMeta),
+    ce_flags: Option<&[bool]>,
+    chunks: &[UnifiedChunk],
+    target_and_slot: (usize, usize),
+) -> bool {
+    let (target_group_idx, canonical) = target_and_slot;
     for chunk in &chunks[target_group_idx + 1..] {
         let intervening: &[usize] = match chunk {
             UnifiedChunk::PbRun(slots) => slots,
             UnifiedChunk::KeyGroup { members, .. } => members,
         };
         for &other in intervening {
-            let other_hard = is_hard_barrier_slot(block, other);
-            if (hard || other_hard) && (is_structural || other >= tx_len) {
-                return false;
-            }
-            if is_structural {
-                if other >= attr_end && structural_slots_share_refs(meta, block, canonical, other) {
-                    return false;
-                }
-            } else if sensitive && is_order_sensitive_attr_slot(block, other) {
+            if slots_conflict_order(meta_and_block, ce_flags, canonical, other) {
                 return false;
             }
         }
@@ -1617,6 +1912,29 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         if self.block.refs.is_empty() {
             return events_js;
         }
+        let use_wr =
+            !self.is_root || self.ctx.pools.ref_block_count >= 2 || self.block.refs.len() >= 3;
+        if !use_wr {
+            let mut buf = String::with_capacity(events_js.len() + self.block.refs.len() * 44 + 28);
+            buf.push_str("[(h,v,s,r,e)=>{");
+            if total_listeners > 0 {
+                self.ctx.imports.need("_evs");
+                let _ = write!(buf, "_evs(h,v,s,r,e,{events_js});");
+            }
+            for &(ref name, target) in &self.block.refs {
+                if target == 0 {
+                    buf.push_str("if(r?.nodeType===1)");
+                    push_prop_access(&mut buf, "h", name);
+                    buf.push_str("=r;");
+                } else {
+                    let _ = write!(buf, "if(e?.[{target}]?.nodeType===1)");
+                    push_prop_access(&mut buf, "h", name);
+                    let _ = write!(buf, "=e[{target}];");
+                }
+            }
+            buf.push_str("}]");
+            return buf;
+        }
         self.ctx.imports.need("_wr");
         let mut buf = String::with_capacity(events_js.len() + self.block.refs.len() * 16 + 8);
         let _ = write!(buf, "[_wr,{events_js}");
@@ -1626,6 +1944,32 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         }
         buf.push(']');
         buf
+    }
+
+    fn encode_virtual_plans_literal(&mut self) -> Result<String, CodegenError> {
+        if self.block.virtual_plans.is_empty() {
+            return Ok("0".to_owned());
+        }
+        self.ctx.imports.need("_vp");
+        let mut buf = String::with_capacity(self.block.virtual_plans.len() * 96 + 8);
+        buf.push_str("[_vp");
+        for plan in &self.block.virtual_plans {
+            let sr: isize = plan
+                .scroll_root_elem
+                .map_or(-1, |idx| isize::try_from(idx).unwrap_or(-1));
+            let _ = write!(buf, ",{},{},{sr},", plan.repeat_index, plan.raw_json);
+            if let Some(sk) = &plan.sticky {
+                let rep = self.block.repeats.get(plan.repeat_index).ok_or_else(|| {
+                    CodegenError::InvalidProtocol("virtual plan repeat index out of bounds".into())
+                })?;
+                let sk_fn = self.emit_sticky_fn(rep, sk)?;
+                buf.push_str(&sk_fn);
+            } else {
+                buf.push('0');
+            }
+        }
+        buf.push(']');
+        Ok(buf)
     }
 
     fn encode_prime_literal(&mut self) -> Result<String, CodegenError> {
@@ -1807,6 +2151,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let wire_js = self.encode_wire_literal();
         let reps_js = self.encode_repeats_literal()?;
         let prime_js = self.encode_prime_literal()?;
+        let vp_js = self.encode_virtual_plans_literal()?;
 
         let mut parts = [
             layout_js,
@@ -1817,6 +2162,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             wire_js,
             reps_js,
             prime_js,
+            vp_js,
         ];
         let mut end = parts.len();
         while end > 0 && parts[end - 1] == "0" {
@@ -3095,15 +3441,31 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         }
 
         out.push_str(&pre);
-        let _ = writeln!(out, "function _p{ci}_{suffix}(h,v,s,k,rk,fl){{");
+        let mut fn_body = String::with_capacity(body.len() + 48);
         if flags.uses_tmp {
-            out.push_str("  let _a;\n");
+            fn_body.push_str("  let _a;\n");
         }
         if flags.uses_sv {
             self.ctx.imports.need("_ob");
-            out.push_str("  const _sv=_ob(s?.v);\n");
+            fn_body.push_str("  const _sv=_ob(s?.v);\n");
         }
-        out.push_str(&body);
+        fn_body.push_str(&body);
+        const PARAMS: [&str; 6] = ["h", "v", "s", "k", "rk", "fl"];
+        let mut param_count = PARAMS.len();
+        while param_count > 0
+            && find_js_ident_positions(&fn_body, PARAMS[param_count - 1]).is_empty()
+        {
+            param_count -= 1;
+        }
+        let _ = write!(out, "function _p{ci}_{suffix}(");
+        for (i, p) in PARAMS[..param_count].iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(p);
+        }
+        out.push_str("){\n");
+        out.push_str(&fn_body);
         out.push_str("}\n");
         Ok(())
     }
@@ -3118,7 +3480,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let tx_len = self.block.texts.len();
         let attr_end = tx_len + self.block.attrs.len();
         let total = attr_end + self.block.conds.len() + self.block.repeats.len();
-        let mut hoisted_sv: Option<&str> = None;
+        let mut po_counter = 0usize;
         if let Some(sv_name) = depth0_sv {
             if total >= 2
                 && can_hoist_partial_group(self.block, &self.ctx.meta.paths, 0..total, sv_name)
@@ -3128,29 +3490,127 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 push_js_string(body, sv_name);
                 body.push_str(");if(!_u)return;\n");
                 flags.uses_sv = true;
-                hoisted_sv = Some(sv_name);
                 self.hoisted = Some(ActiveHoist::Partial {
                     root: sv_name.to_owned(),
                     obj_var: "_sv",
                 });
+                let mut pb = PatchBuf { pre, body };
+                let members: Vec<usize> = (0..total).collect();
+                self.emit_hoisted_member_sequence(
+                    &mut pb,
+                    &members,
+                    MemberSeqCfg {
+                        partial: Some((sv_name, "_sv")),
+                        unified: None,
+                        indent: "  ",
+                        po_counter: &mut po_counter,
+                    },
+                    flags,
+                )?;
+                self.hoisted = None;
+                return Ok(());
             }
         }
         let mut pb = PatchBuf { pre, body };
-        let mut po_counter = 0usize;
+        if total >= 2 {
+            let slot_roots = self.infer_slot_single_roots(total);
+            let chunks = self.plan_unified_chunks(&slot_roots, false);
+            let has_hoistable = chunks.iter().any(|ch| {
+                matches!(
+                    ch,
+                    UnifiedChunk::KeyGroup { keys, members }
+                        if keys.len() == 1
+                            && members.len() >= 2
+                            && can_hoist_partial_group(
+                                self.block,
+                                &self.ctx.meta.paths,
+                                members.iter().copied(),
+                                &keys[0],
+                            )
+                )
+            });
+            if has_hoistable {
+                for ch in &chunks {
+                    let UnifiedChunk::KeyGroup { keys, members } = ch else {
+                        continue;
+                    };
+                    if keys.len() == 1
+                        && members.len() >= 2
+                        && can_hoist_partial_group(
+                            self.block,
+                            &self.ctx.meta.paths,
+                            members.iter().copied(),
+                            &keys[0],
+                        )
+                    {
+                        pb.body.push_str("  {\n");
+                        let obj_var = self.begin_partial_hoist(pb.body, &keys[0], flags);
+                        self.emit_hoisted_member_sequence(
+                            &mut pb,
+                            members,
+                            MemberSeqCfg {
+                                partial: obj_var.map(|ov| (keys[0].as_str(), ov)),
+                                unified: None,
+                                indent: if obj_var.is_some() { "    " } else { "  " },
+                                po_counter: &mut po_counter,
+                            },
+                            flags,
+                        )?;
+                        self.hoisted = None;
+                        flags.hoisted_obj = None;
+                        if obj_var.is_some() {
+                            pb.body.push_str("    }\n");
+                        }
+                        pb.body.push_str("  }\n");
+                    } else {
+                        self.emit_hoisted_member_sequence(
+                            &mut pb,
+                            members,
+                            MemberSeqCfg {
+                                partial: None,
+                                unified: None,
+                                indent: "  ",
+                                po_counter: &mut po_counter,
+                            },
+                            flags,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+        }
         let members: Vec<usize> = (0..total).collect();
         self.emit_hoisted_member_sequence(
             &mut pb,
             &members,
             MemberSeqCfg {
-                partial: hoisted_sv.map(|r| (r, "_sv")),
+                partial: None,
                 unified: None,
                 indent: "  ",
                 po_counter: &mut po_counter,
             },
             flags,
         )?;
-        self.hoisted = None;
         Ok(())
+    }
+
+    fn infer_slot_single_roots(&self, total: usize) -> Vec<Vec<String>> {
+        let mut out = Vec::with_capacity(total);
+        for c in 0..total {
+            let refs = slot_path_refs(self.block, c);
+            let mut roots: Vec<String> = Vec::new();
+            for r in refs {
+                if let Some(p) = self.ctx.meta.paths.get(r) {
+                    if let Some(&root) = p.segments().first() {
+                        if !root.is_empty() && !roots.iter().any(|k| k == root) {
+                            roots.push(root.to_owned());
+                        }
+                    }
+                }
+            }
+            out.push(roots);
+        }
+        out
     }
 
     fn emit_patch_descents(
@@ -3777,59 +4237,231 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
     }
 
     fn reorder_safe_partial_members(&self, members: &[usize], root: &str) -> Vec<usize> {
-        // Coalesce order-safe non-structural bindings sharing the same `_po` tier or
-        // 2-hop `root.sub` prefix while preserving exact order around any order-sensitive
-        // attribute, hard barrier (`:prop`/raw), or structural `<if>`/`<for>` slot.
-        let attr_end = self.block.texts.len() + self.block.attrs.len();
+        // Coalesce order-safe `_po` and 2-hop `root.sub` bindings across non-conflicting
+        // slots (stopping only at `raw_text` or same-element order-sensitive/custom-element
+        // conflicts) while preserving exact relative order of all structural `<if>`/`<for>`
+        // and conflicting attr slots.
+        #[derive(Clone, Copy)]
+        enum PartialBucket {
+            DirectPo,
+            Sub(usize),
+            Rest,
+        }
+        let ce_flags = scan_custom_element_ordinals(&self.block.html, &self.block.layout);
         let mut out: Vec<usize> = Vec::with_capacity(members.len());
         let mut i = 0usize;
         while i < members.len() {
-            let m = members[i];
-            if m >= attr_end
-                || is_hard_barrier_slot(self.block, m)
-                || is_order_sensitive_attr_slot(self.block, m)
-            {
-                out.push(m);
+            if is_raw_barrier_slot(self.block, members[i]) {
+                out.push(members[i]);
                 i += 1;
                 continue;
             }
             let start = i;
-            while i < members.len() {
-                let c = members[i];
-                if c >= attr_end
-                    || is_hard_barrier_slot(self.block, c)
-                    || is_order_sensitive_attr_slot(self.block, c)
-                {
-                    break;
-                }
+            while i < members.len() && !is_raw_barrier_slot(self.block, members[i]) {
                 i += 1;
             }
             let seg = &members[start..i];
+            let mut assigned: Vec<PartialBucket> = Vec::with_capacity(seg.len());
             let mut direct_po: Vec<usize> = Vec::new();
             let mut sub_order: Vec<&str> = Vec::new();
-            let mut sub_buckets: HashMap<&str, Vec<usize>> = HashMap::new();
-            let mut other: Vec<usize> = Vec::new();
-            for &c in seg {
+            let mut sub_buckets: Vec<Vec<usize>> = Vec::new();
+            let mut rest: Vec<usize> = Vec::new();
+            for (idx, &c) in seg.iter().enumerate() {
                 if self.is_po_eligible(c, root) {
-                    direct_po.push(c);
-                } else if let Some(sub) = self.sole_sub_prop(c, root) {
-                    if !sub_buckets.contains_key(sub) {
-                        sub_order.push(sub);
+                    let blocked = seg[..idx].iter().enumerate().any(|(prev_i, &other)| {
+                        !matches!(assigned[prev_i], PartialBucket::DirectPo)
+                            && slots_conflict_order(
+                                (self.ctx.meta, self.block),
+                                ce_flags.as_deref(),
+                                c,
+                                other,
+                            )
+                    });
+                    if !blocked {
+                        direct_po.push(c);
+                        assigned.push(PartialBucket::DirectPo);
+                        continue;
                     }
-                    sub_buckets.entry(sub).or_default().push(c);
-                } else {
-                    other.push(c);
+                } else if let Some(sub) = self.sole_sub_prop(c, root) {
+                    let existing_sub = sub_order.iter().position(|&s| s == sub);
+                    let target_sub = existing_sub.unwrap_or(sub_order.len());
+                    let blocked = seg[..idx].iter().enumerate().any(|(prev_i, &other)| {
+                        let moves_before = match assigned[prev_i] {
+                            PartialBucket::Rest => true,
+                            PartialBucket::Sub(prev_sub) => prev_sub > target_sub,
+                            PartialBucket::DirectPo => false,
+                        };
+                        moves_before
+                            && slots_conflict_order(
+                                (self.ctx.meta, self.block),
+                                ce_flags.as_deref(),
+                                c,
+                                other,
+                            )
+                    });
+                    if !blocked {
+                        if existing_sub.is_none() {
+                            sub_order.push(sub);
+                            sub_buckets.push(Vec::new());
+                        }
+                        sub_buckets[target_sub].push(c);
+                        assigned.push(PartialBucket::Sub(target_sub));
+                        continue;
+                    }
                 }
+                rest.push(c);
+                assigned.push(PartialBucket::Rest);
             }
             out.extend(direct_po);
-            for sub in sub_order {
-                if let Some(list) = sub_buckets.remove(sub) {
-                    out.extend(list);
-                }
+            for list in sub_buckets {
+                out.extend(list);
             }
-            out.extend(other);
+            out.extend(rest);
         }
         out
+    }
+
+    fn is_pc_eligible(
+        &self,
+        canonical: usize,
+        root: &str,
+        sub: Option<&str>,
+        unified: Option<UnifiedMemberCtx<'_>>,
+    ) -> Option<(usize, bool, bool)> {
+        let attr_end = self.block.texts.len() + self.block.attrs.len();
+        let c_len = self.block.conds.len();
+        if canonical < attr_end || canonical >= attr_end + c_len {
+            return None;
+        }
+        let ci_idx = canonical - attr_end;
+        if self.fusion.cond_to_fused[ci_idx].is_some() {
+            return None;
+        }
+        let rt_ci = self.fusion.cond_to_runtime[ci_idx]?;
+        let c = &self.block.conds[ci_idx];
+        if c.cond.plan.len() != 1 || c.cond.paths.len() != 1 {
+            return None;
+        }
+        let neg = match plan_atom_i64(&c.cond.plan[0]) {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return None,
+        };
+        if let BlockRef::Local(bi) = c.target {
+            if !self.ctx.emitted_blocks.get(bi).copied().unwrap_or(false) {
+                return None;
+            }
+        }
+        let path = self.ctx.meta.paths.get(c.cond.paths[0])?;
+        let segs = path.segments();
+        let prop_ok = match sub {
+            None => segs.len() == 2 && segs[0] == root && segs[1] != "length",
+            Some(s) => segs.len() == 3 && segs[0] == root && segs[1] == s && segs[2] != "length",
+        };
+        if !prop_ok {
+            return None;
+        }
+        let has_dk = match unified {
+            None => false,
+            Some(uctx) => {
+                let dks = &uctx.cond_desc_keys[ci_idx];
+                if dks.is_empty() {
+                    false
+                } else if dks.len() == 1 && uctx.sole_key == Some(dks[0].as_str()) {
+                    true
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some((rt_ci, neg, has_dk))
+    }
+
+    fn emit_pc_table_run(
+        &mut self,
+        pb: &mut PatchBuf<'_>,
+        cfg: (&str, &str, &str, &str),
+        members: &[usize],
+        ctx: (Option<&str>, Option<UnifiedMemberCtx<'_>>, usize),
+    ) {
+        let (obj_var, u_var, tag, indent) = cfg;
+        let (root_for_dk, unified, prop_seg_idx) = ctx;
+        let ci = self.ctx.ci;
+        let suffix = self.suffix;
+        let attr_end = self.block.texts.len() + self.block.attrs.len();
+        self.ctx.imports.need("_pc");
+        let mut any_dk = false;
+        let _ = write!(pb.pre, "const _dc{ci}_{suffix}_{tag}=[");
+        for (i, &c) in members.iter().enumerate() {
+            let ci_idx = c - attr_end;
+            let rt_ci = self.fusion.cond_to_runtime[ci_idx].unwrap_or(ci_idx);
+            let cond = &self.block.conds[ci_idx];
+            let neg = usize::from(plan_atom_i64(&cond.cond.plan[0]) == Some(1));
+            let has_dk = unified.is_some_and(|u| !u.cond_desc_keys[ci_idx].is_empty());
+            if has_dk {
+                any_dk = true;
+            }
+            let raw = (rt_ci << 2) | neg | (usize::from(has_dk) << 1);
+            let Some(path) = self.ctx.meta.paths.get(cond.cond.paths[0]) else {
+                continue;
+            };
+            let prop = path.segments()[prop_seg_idx];
+            if i > 0 {
+                pb.pre.push(',');
+            }
+            let _ = write!(pb.pre, "{raw},");
+            push_js_string(pb.pre, prop);
+            pb.pre.push(',');
+            emit_block_target_expr(pb.pre, ci, &cond.target, self.ctx.external_blocks);
+        }
+        pb.pre.push_str("];\n");
+        let fl_arg = if unified.is_some() { "_f||fl" } else { "1" };
+        let _ = write!(
+            pb.body,
+            "{indent}_pc(h,v,{obj_var},{u_var},rk,{fl_arg},_dc{ci}_{suffix}_{tag}"
+        );
+        if any_dk {
+            if let Some(rk) = root_for_dk {
+                pb.body.push(',');
+                push_js_string(pb.body, rk);
+            }
+        }
+        pb.body.push_str(");\n");
+    }
+
+    fn try_ce_pair(
+        &self,
+        a: usize,
+        b: usize,
+        unified: Option<UnifiedMemberCtx<'_>>,
+    ) -> Option<(usize, usize, usize)> {
+        let attr_end = self.block.texts.len() + self.block.attrs.len();
+        let c_len = self.block.conds.len();
+        if a < attr_end || a >= attr_end + c_len || b < attr_end || b >= attr_end + c_len {
+            return None;
+        }
+        let ca = a - attr_end;
+        let cb = b - attr_end;
+        if self.fusion.cond_to_fused[ca].is_some() || self.fusion.cond_to_fused[cb].is_some() {
+            return None;
+        }
+        let rt_a = self.fusion.cond_to_runtime[ca]?;
+        let rt_b = self.fusion.cond_to_runtime[cb]?;
+        if rt_b != rt_a + 1 {
+            return None;
+        }
+        if let Some(uctx) = unified {
+            if self.is_bitmask()
+                && (uctx.cond_desc_keys[ca].len() >= 2 || uctx.cond_desc_keys[cb].len() >= 2)
+            {
+                return None;
+            }
+        }
+        if are_complementary_conds(&self.block.conds[ca].cond, &self.block.conds[cb].cond) {
+            Some((ca, cb, rt_a))
+        } else {
+            None
+        }
     }
 
     fn emit_hoisted_member_sequence(
@@ -3853,6 +4485,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         };
         let members = ordered.as_ref();
         let mut mi = 0usize;
+        let mut guarded_buf: Vec<GuardedStmt> = Vec::new();
         while mi < members.len() {
             if let Some((root, obj_var)) = partial {
                 let mut end = mi;
@@ -3860,13 +4493,36 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     end += 1;
                 }
                 if end - mi >= MIN_COMPACT_PATCH_TABLE_LEN {
+                    flush_guarded_stmts(pb.body, indent, &mut guarded_buf);
                     let tag = format!("p{}", *po_counter);
                     *po_counter += 1;
                     self.emit_po_table_run(pb, (obj_var, "_u", &tag, indent), &members[mi..end], 1);
                     mi = end;
                     continue;
                 }
+                let mut pc_end = mi;
+                while pc_end < members.len()
+                    && self
+                        .is_pc_eligible(members[pc_end], root, None, unified)
+                        .is_some()
+                {
+                    pc_end += 1;
+                }
+                if pc_end - mi >= MIN_PC_TABLE_LEN {
+                    flush_guarded_stmts(pb.body, indent, &mut guarded_buf);
+                    let tag = format!("c{}", *po_counter);
+                    *po_counter += 1;
+                    self.emit_pc_table_run(
+                        pb,
+                        (obj_var, "_u", &tag, indent),
+                        &members[mi..pc_end],
+                        (Some(root), unified, 1),
+                    );
+                    mi = pc_end;
+                    continue;
+                }
                 if let Some((sub, sub_end)) = self.find_sub_hoist_run(members, mi, root) {
+                    flush_guarded_stmts(pb.body, indent, &mut guarded_buf);
                     self.emit_sub_hoisted_run(
                         pb,
                         (root, &sub, obj_var, &members[mi..sub_end]),
@@ -3882,9 +4538,21 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     continue;
                 }
             }
-            self.emit_one_member_stmt(pb.body, (members[mi], indent), unified, flags)?;
+            if mi + 1 < members.len() {
+                if let Some((ca, cb, rt_a)) =
+                    self.try_ce_pair(members[mi], members[mi + 1], unified)
+                {
+                    let stmt = self.build_ce_pair_stmt((ca, cb, rt_a), unified, flags)?;
+                    guarded_buf.push(stmt);
+                    mi += 2;
+                    continue;
+                }
+            }
+            let stmt = self.build_guarded_member_stmt(members[mi], unified, flags)?;
+            guarded_buf.push(stmt);
             mi += 1;
         }
+        flush_guarded_stmts(pb.body, indent, &mut guarded_buf);
         Ok(())
     }
 
@@ -3950,13 +4618,6 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             ..
         } = cfg;
         self.ctx.imports.need("_ho");
-        self.ctx.imports.need("_ob");
-        let _ = write!(pb.body, "{indent}{{const _u1=_u>1?2:_ho({parent_obj_var},");
-        push_js_string(pb.body, sub);
-        pb.body.push_str(")?1:0;if(_u1){\n");
-        let _ = write!(pb.body, "{indent}  const _o1=_ob(");
-        crate::js_str::push_opt_prop_access(pb.body, parent_obj_var, sub);
-        pb.body.push_str(");\n");
 
         let prev_hoisted = self.hoisted.replace(ActiveHoist::SubPartial {
             root: root.to_owned(),
@@ -3969,6 +4630,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             .replace((root.to_owned(), sub.to_owned(), "_o1"));
 
         let sub_indent = format!("{indent}  ");
+        let mut sub_body = String::with_capacity(run.len() * 48);
+        let mut sub_pb = PatchBuf {
+            pre: pb.pre,
+            body: &mut sub_body,
+        };
+        let mut guarded_buf: Vec<GuardedStmt> = Vec::new();
         let mut i = 0usize;
         while i < run.len() {
             let mut end = i;
@@ -3976,55 +4643,257 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 end += 1;
             }
             if end - i >= MIN_COMPACT_PATCH_TABLE_LEN {
+                flush_guarded_stmts(sub_pb.body, &sub_indent, &mut guarded_buf);
                 let tag = format!("s{}", *po_counter);
                 *po_counter += 1;
-                self.emit_po_table_run(pb, ("_o1", "_u1", &tag, &sub_indent), &run[i..end], 2);
+                self.emit_po_table_run(
+                    &mut sub_pb,
+                    ("_o1", "_u1", &tag, &sub_indent),
+                    &run[i..end],
+                    2,
+                );
                 i = end;
                 continue;
             }
-            self.emit_one_member_stmt(pb.body, (run[i], &sub_indent), unified, flags)?;
+            let mut pc_end = i;
+            while pc_end < run.len()
+                && self
+                    .is_pc_eligible(run[pc_end], root, Some(sub), unified)
+                    .is_some()
+            {
+                pc_end += 1;
+            }
+            if pc_end - i >= MIN_PC_TABLE_LEN {
+                flush_guarded_stmts(sub_pb.body, &sub_indent, &mut guarded_buf);
+                let tag = format!("sc{}", *po_counter);
+                *po_counter += 1;
+                self.emit_pc_table_run(
+                    &mut sub_pb,
+                    ("_o1", "_u1", &tag, &sub_indent),
+                    &run[i..pc_end],
+                    (Some(root), unified, 2),
+                );
+                i = pc_end;
+                continue;
+            }
+            if i + 1 < run.len() {
+                if let Some((ca, cb, rt_a)) = self.try_ce_pair(run[i], run[i + 1], unified) {
+                    let stmt = self.build_ce_pair_stmt((ca, cb, rt_a), unified, flags)?;
+                    guarded_buf.push(stmt);
+                    i += 2;
+                    continue;
+                }
+            }
+            let stmt = self.build_guarded_member_stmt(run[i], unified, flags)?;
+            guarded_buf.push(stmt);
             i += 1;
         }
+        flush_guarded_stmts(sub_pb.body, &sub_indent, &mut guarded_buf);
 
         self.hoisted = prev_hoisted;
         flags.hoisted_sub = prev_sub;
+
+        let _ = write!(pb.body, "{indent}{{const _u1=_u>1?2:_ho({parent_obj_var},");
+        push_js_string(pb.body, sub);
+        pb.body.push_str(")?1:0;if(_u1){\n");
+        let o1_uses = find_js_ident_positions(&sub_body, "_o1");
+        if o1_uses.len() >= 2 {
+            self.ctx.imports.need("_ob");
+            let _ = write!(pb.body, "{indent}  const _o1=_ob(");
+            crate::js_str::push_opt_prop_access(pb.body, parent_obj_var, sub);
+            pb.body.push_str(");\n");
+            pb.body.push_str(&sub_body);
+        } else if o1_uses.len() == 1 {
+            self.ctx.imports.need("_ob");
+            let pos = o1_uses[0];
+            pb.body.push_str(&sub_body[..pos]);
+            pb.body.push_str("_ob(");
+            crate::js_str::push_opt_prop_access(pb.body, parent_obj_var, sub);
+            pb.body.push(')');
+            pb.body.push_str(&sub_body[pos + 3..]);
+        } else {
+            pb.body.push_str(&sub_body);
+        }
         let _ = writeln!(pb.body, "{indent}}}}}");
         Ok(())
     }
 
-    fn emit_one_member_stmt(
+    fn build_guarded_member_stmt(
         &mut self,
-        body: &mut String,
-        target: (usize, &str),
+        canonical: usize,
         unified: Option<UnifiedMemberCtx<'_>>,
         flags: &mut ExprFlags,
-    ) -> Result<(), CodegenError> {
-        let (canonical, indent) = target;
+    ) -> Result<GuardedStmt, CodegenError> {
         let tx_len = self.block.texts.len();
         let attr_end = tx_len + self.block.attrs.len();
         let c_len = self.block.conds.len();
-        body.push_str(indent);
         if canonical < tx_len {
-            self.emit_patch_text_stmt(body, canonical, flags)?;
-        } else if canonical < attr_end {
-            self.emit_patch_attr_stmt(body, canonical - tx_len, true, flags)?;
-        } else if canonical < attr_end + c_len {
+            let t = &self.block.texts[canonical];
+            let path_refs: Vec<usize> = t
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    AttrPart::Path(r) => Some(*r),
+                    AttrPart::Static(_) => None,
+                })
+                .collect();
+            let guard = self.build_known_guard(&path_refs)?;
+            let mut action = String::new();
+            self.emit_patch_text_action(&mut action, canonical, flags)?;
+            return Ok(GuardedStmt {
+                guard,
+                action,
+                hs_barrier: t.raw,
+            });
+        }
+        if canonical < attr_end {
+            let idx = canonical - tx_len;
+            let attr = &self.block.attrs[idx];
+            let path_refs: Vec<usize> = match &attr.operand {
+                AttrOperand::Path(r) => vec![*r],
+                AttrOperand::Condition(c) => c.paths.clone(),
+                AttrOperand::Parts(parts) => parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        AttrPart::Path(r) => Some(*r),
+                        AttrPart::Static(_) => None,
+                    })
+                    .collect(),
+            };
+            let guard = self.build_known_guard(&path_refs)?;
+            let mut action = String::new();
+            self.emit_patch_attr_action(&mut action, idx, true, flags)?;
+            return Ok(GuardedStmt {
+                guard,
+                action,
+                hs_barrier: attr.kind == 1,
+            });
+        }
+        if canonical < attr_end + c_len {
             let ci_idx = canonical - attr_end;
             let mode = match unified {
                 Some(ctx) => CondPatchMode::Unified(&ctx.cond_desc_keys[ci_idx], ctx.sole_key),
                 None => CondPatchMode::Cascade,
             };
-            self.emit_patch_cond_stmt(body, ci_idx, mode, flags)?;
-        } else {
-            let full_arg = if unified.is_some() {
-                RepeatFullArg::Unified
-            } else {
-                RepeatFullArg::AlwaysTrue
-            };
-            self.emit_patch_repeat_stmt(body, canonical - attr_end - c_len, full_arg, flags)?;
+            let can_separate = self.fusion.cond_to_fused[ci_idx].is_none()
+                && !matches!(mode, CondPatchMode::Unified(dks, _) if self.is_bitmask() && dks.len() >= 2);
+            if can_separate {
+                let guard = self.build_known_guard(&self.block.conds[ci_idx].cond.paths)?;
+                let mut action = String::new();
+                self.emit_patch_cond_action(&mut action, ci_idx, mode, flags)?;
+                return Ok(GuardedStmt {
+                    guard,
+                    action,
+                    hs_barrier: false,
+                });
+            }
+            let mut action = String::new();
+            self.emit_patch_cond_stmt(&mut action, ci_idx, mode, flags)?;
+            return Ok(GuardedStmt {
+                guard: None,
+                action,
+                hs_barrier: false,
+            });
         }
-        body.push('\n');
-        Ok(())
+        let idx = canonical - attr_end - c_len;
+        let full_arg = if unified.is_some() {
+            RepeatFullArg::Unified
+        } else {
+            RepeatFullArg::AlwaysTrue
+        };
+        let guard = self.build_known_guard(&[self.block.repeats[idx].collection])?;
+        let mut action = String::new();
+        self.emit_patch_repeat_action(&mut action, idx, full_arg, flags)?;
+        Ok(GuardedStmt {
+            guard,
+            action,
+            hs_barrier: false,
+        })
+    }
+
+    fn build_ce_pair_stmt(
+        &mut self,
+        pair: (usize, usize, usize),
+        unified: Option<UnifiedMemberCtx<'_>>,
+        flags: &mut ExprFlags,
+    ) -> Result<GuardedStmt, CodegenError> {
+        let (ca, cb, rt_a) = pair;
+        let ci = self.ctx.ci;
+        let c_a = &self.block.conds[ca];
+        let c_b = &self.block.conds[cb];
+        let guard = self.build_known_guard(&c_a.cond.paths)?;
+        self.ctx.imports.need("_ce");
+        let mut action = String::with_capacity(96);
+        let _ = write!(action, "_ce(h,v,{rt_a},");
+        {
+            let mut ec = self.expr_ctx(flags);
+            emit_condition_expr(&mut action, &c_a.cond, &mut ec)?;
+        }
+        action.push(',');
+        emit_block_target_expr(&mut action, ci, &c_a.target, self.ctx.external_blocks);
+        action.push(',');
+        emit_block_target_expr(&mut action, ci, &c_b.target, self.ctx.external_blocks);
+        match unified {
+            None => action.push_str(",rk,1);"),
+            Some(uctx) => {
+                let k_a = self.cond_desc_key_expr(&uctx.cond_desc_keys[ca], uctx.sole_key);
+                let k_b = self.cond_desc_key_expr(&uctx.cond_desc_keys[cb], uctx.sole_key);
+                match (k_a, k_b) {
+                    (None, None) => action.push_str(",rk,_f||fl);"),
+                    (Some(ka), None) => {
+                        let _ = write!(action, ",rk,_f||fl,{ka});");
+                    }
+                    (None, Some(kb)) => {
+                        let _ = write!(action, ",rk,_f||fl,void 0,{kb});");
+                    }
+                    (Some(ka), Some(kb)) => {
+                        let _ = write!(action, ",rk,_f||fl,{ka},{kb});");
+                    }
+                }
+            }
+        }
+        Ok(GuardedStmt {
+            guard,
+            action,
+            hs_barrier: false,
+        })
+    }
+
+    fn cond_desc_key_expr(
+        &self,
+        desc_keys: &[String],
+        sole_group_key: Option<&str>,
+    ) -> Option<String> {
+        if desc_keys.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        if desc_keys.len() == 1 && sole_group_key == Some(desc_keys[0].as_str()) {
+            push_js_string(&mut out, &desc_keys[0]);
+            return Some(out);
+        }
+        if self.is_bitmask() {
+            let dk = &desc_keys[0];
+            if self.block.deps.len() == 1 {
+                push_js_string(&mut out, dk);
+            } else {
+                let bit = self.key_bit(dk).unwrap_or(0);
+                let _ = write!(out, "(_m&{bit})?");
+                push_js_string(&mut out, dk);
+                out.push_str(":void 0");
+            }
+        } else {
+            out.push('(');
+            for (i, dk) in desc_keys.iter().enumerate() {
+                if i > 0 {
+                    out.push_str("||");
+                }
+                out.push_str("k===");
+                push_js_string(&mut out, dk);
+            }
+            out.push_str(")?k:void 0");
+        }
+        Some(out)
     }
 
     fn simple_binding(&self, canonical: usize) -> Option<SimpleBinding<'_>> {
@@ -4148,6 +5017,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
 
     fn plan_unified_chunks(&self, slot_keys: &[Vec<String>], allow_pb: bool) -> Vec<UnifiedChunk> {
         let total = slot_keys.len();
+        let ce_flags = scan_custom_element_ordinals(&self.block.html, &self.block.layout);
         let min_pb = if self.is_bitmask() {
             MIN_BM_PATCH_TABLE_LEN
         } else {
@@ -4161,7 +5031,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     .iter()
                     .rposition(|ch| matches!(ch, UnifiedChunk::PbRun(_)))
                 {
-                    if can_coalesce_slot(self.ctx.meta, self.block, &chunks, pbi, i) {
+                    if can_coalesce_slot(
+                        (self.ctx.meta, self.block),
+                        ce_flags.as_deref(),
+                        &chunks,
+                        (pbi, i),
+                    ) {
                         if let UnifiedChunk::PbRun(slots) = &mut chunks[pbi] {
                             slots.push(i);
                         }
@@ -4184,7 +5059,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 |ch| matches!(ch, UnifiedChunk::KeyGroup { keys: gk, .. } if gk.as_slice() == keys),
             );
             if let Some(gi) = target_idx {
-                if can_coalesce_slot(self.ctx.meta, self.block, &chunks, gi, i) {
+                if can_coalesce_slot(
+                    (self.ctx.meta, self.block),
+                    ce_flags.as_deref(),
+                    &chunks,
+                    (gi, i),
+                ) {
                     if let UnifiedChunk::KeyGroup { members, .. } = &mut chunks[gi] {
                         members.push(i);
                     }
@@ -4198,10 +5078,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             });
             i += 1;
         }
-        // Promote adjacent or order-safe single-member KeyGroups that are pb-eligible into
-        // a single PbRun when >= min_pb exist consecutively or coalesce cleanly.
+        // Fuse non-adjacent order-safe single-member `pb`-eligible KeyGroups into ONE PbRun.
         if allow_pb {
-            self.promote_eligible_groups_to_pb(&mut chunks, slot_keys, min_pb);
+            self.promote_eligible_groups_to_pb(&mut chunks, slot_keys, ce_flags.as_deref(), min_pb);
         }
         chunks
     }
@@ -4210,39 +5089,47 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         &self,
         chunks: &mut Vec<UnifiedChunk>,
         slot_keys: &[Vec<String>],
+        ce_flags: Option<&[bool]>,
         min_pb: usize,
     ) {
         let mut idx = 0usize;
         while idx < chunks.len() {
-            let is_single_pb = matches!(
-                &chunks[idx],
+            let first_slot = match &chunks[idx] {
                 UnifiedChunk::KeyGroup { members, .. }
-                    if members.len() == 1 && self.is_pb_eligible(members[0], slot_keys)
-            );
-            if !is_single_pb {
-                idx += 1;
-                continue;
-            }
-            let mut end = idx + 1;
-            while end < chunks.len() {
-                let next_ok = matches!(
-                    &chunks[end],
-                    UnifiedChunk::KeyGroup { members, .. }
-                        if members.len() == 1 && self.is_pb_eligible(members[0], slot_keys)
-                );
-                if !next_ok {
-                    break;
+                    if members.len() == 1 && self.is_pb_eligible(members[0], slot_keys) =>
+                {
+                    members[0]
                 }
-                end += 1;
-            }
-            if end - idx >= min_pb {
-                let mut slots = Vec::with_capacity(end - idx);
-                for ch in &chunks[idx..end] {
-                    if let UnifiedChunk::KeyGroup { members, .. } = ch {
-                        slots.push(members[0]);
-                    }
+                _ => {
+                    idx += 1;
+                    continue;
                 }
-                chunks.splice(idx..end, std::iter::once(UnifiedChunk::PbRun(slots)));
+            };
+            let mut gather_indices: Vec<usize> = vec![idx];
+            let mut gather_slots: Vec<usize> = vec![first_slot];
+            for j in (idx + 1)..chunks.len() {
+                let UnifiedChunk::KeyGroup { members, .. } = &chunks[j] else {
+                    continue;
+                };
+                if members.len() != 1 || !self.is_pb_eligible(members[0], slot_keys) {
+                    continue;
+                }
+                let cand = members[0];
+                if can_coalesce_slot(
+                    (self.ctx.meta, self.block),
+                    ce_flags,
+                    &chunks[..j],
+                    (idx, cand),
+                ) {
+                    gather_indices.push(j);
+                    gather_slots.push(cand);
+                }
+            }
+            if gather_slots.len() >= min_pb {
+                for &rm in gather_indices.iter().skip(1).rev() {
+                    chunks.remove(rm);
+                }
+                chunks[idx] = UnifiedChunk::PbRun(gather_slots);
             }
             idx += 1;
         }
@@ -4354,13 +5241,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         Some(obj_var)
     }
 
-    fn emit_known_if_prefix(
-        &mut self,
-        out: &mut String,
-        path_refs: &[usize],
-    ) -> Result<(), CodegenError> {
+    fn build_known_guard(&mut self, path_refs: &[usize]) -> Result<Option<String>, CodegenError> {
         if path_refs.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let mut guard = String::new();
         if emit_paths_known_guard_skip(
@@ -4370,6 +5253,18 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             self.ctx.imports,
             self.hoisted.as_ref().map(ActiveHoist::as_guard),
         )? {
+            Ok(Some(guard))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn emit_known_if_prefix(
+        &mut self,
+        out: &mut String,
+        path_refs: &[usize],
+    ) -> Result<(), CodegenError> {
+        if let Some(guard) = self.build_known_guard(path_refs)? {
             out.push_str("if(");
             out.push_str(&guard);
             out.push(')');
@@ -4394,6 +5289,16 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             .collect();
 
         self.emit_known_if_prefix(out, &path_refs)?;
+        self.emit_patch_text_action(out, idx, flags)
+    }
+
+    fn emit_patch_text_action(
+        &mut self,
+        out: &mut String,
+        idx: usize,
+        flags: &mut ExprFlags,
+    ) -> Result<(), CodegenError> {
+        let t: &TextRunMeta = &self.block.texts[idx];
         if t.raw {
             self.ctx.imports.need("_raw");
             let _ = write!(out, "_raw(v.t[{idx}],v.rw[{idx}],");
@@ -4420,7 +5325,6 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         flags: &mut ExprFlags,
     ) -> Result<(), CodegenError> {
         let attr: &AttrBindingMeta = &self.block.attrs[idx];
-        let target_slot = self.block.texts.len() + self.attr_slots[idx];
         let path_refs: Vec<usize> = match &attr.operand {
             AttrOperand::Path(r) => vec![*r],
             AttrOperand::Condition(c) => c.paths.clone(),
@@ -4453,6 +5357,18 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 self.emit_known_if_prefix(out, &path_refs)?;
             }
         }
+        self.emit_patch_attr_action(out, idx, replay, flags)
+    }
+
+    fn emit_patch_attr_action(
+        &mut self,
+        out: &mut String,
+        idx: usize,
+        replay: bool,
+        flags: &mut ExprFlags,
+    ) -> Result<(), CodegenError> {
+        let attr: &AttrBindingMeta = &self.block.attrs[idx];
+        let target_slot = self.block.texts.len() + self.attr_slots[idx];
 
         match attr.kind {
             0 => {
@@ -4642,7 +5558,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         emit_block_target_expr(out, ci, &c.target, self.ctx.external_blocks);
         match mode {
             CondPatchMode::Toggle => out.push_str(",rk,fl);"),
-            CondPatchMode::Cascade => out.push_str(",rk);"),
+            CondPatchMode::Cascade => out.push_str(",rk,1);"),
             CondPatchMode::Unified(desc_keys, sole_group_key) => {
                 self.emit_cond_unified_tail(out, desc_keys, sole_group_key, is_lazy_cond);
             }
@@ -4716,7 +5632,37 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         out.push_str(");");
     }
 
-    fn emit_patch_repeat_stmt(
+    fn emit_patch_cond_action(
+        &mut self,
+        out: &mut String,
+        idx: usize,
+        mode: CondPatchMode<'_>,
+        flags: &mut ExprFlags,
+    ) -> Result<(), CodegenError> {
+        let ci = self.ctx.ci;
+        let rt_ci = self.fusion.cond_to_runtime[idx].unwrap_or(idx);
+        let c = &self.block.conds[idx];
+        let is_lazy_cond = matches!(
+            &c.target,
+            BlockRef::External(id) if !self.ctx.external_blocks.contains_key(id)
+        );
+        self.ctx.imports.need("_cond");
+        let _ = write!(out, "_cond(h,v,{rt_ci},");
+        let mut ec = self.expr_ctx(flags);
+        emit_condition_expr(out, &c.cond, &mut ec)?;
+        out.push(',');
+        emit_block_target_expr(out, ci, &c.target, self.ctx.external_blocks);
+        match mode {
+            CondPatchMode::Toggle => out.push_str(",rk,fl);"),
+            CondPatchMode::Cascade => out.push_str(",rk,1);"),
+            CondPatchMode::Unified(desc_keys, sole_group_key) => {
+                self.emit_cond_unified_tail(out, desc_keys, sole_group_key, is_lazy_cond);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_patch_repeat_action(
         &mut self,
         out: &mut String,
         idx: usize,
@@ -4731,8 +5677,6 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             matches!(rep.target, BlockRef::Local(bi) if self.ctx.analysis[bi].is_leaf_row);
         let helper = if is_leaf { "_forF" } else { "_forG" };
         self.ctx.imports.need(helper);
-
-        self.emit_known_if_prefix(out, &[rep.collection])?;
         let _ = write!(out, "{helper}(h,v.rp[{idx}],");
         emit_path_expr(out, coll_path, self.scope, self.ctx.imports, flags);
         let full_str = match full_arg {
@@ -5061,10 +6005,7 @@ fn emit_component_descriptor(
         }
         if analysis.is_leaf_row {
             boxes.push(format!("_lh{ci}_{bi}"));
-        } else if !meta.blocks[bi].html.is_empty()
-            || meta.blocks[bi].has_raw_text()
-            || !meta.blocks[bi].virtual_plans.is_empty()
-        {
+        } else if !meta.blocks[bi].html.is_empty() || meta.blocks[bi].has_raw_text() {
             boxes.push(format!("_b{ci}_{bi}.h"));
         }
     }

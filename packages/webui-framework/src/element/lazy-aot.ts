@@ -424,14 +424,49 @@ export function _rlz(
   releaseIntentRegion(id, metaOwner(id, r.m));
 }
 
-/** Register bundler-splittable dynamic `import()` loaders and optional trigger/style metadata for `<if lazy>` regions. */
+/** Compact flat-array registration tuple for `_rll`: `[id, loader, pathsOr0?, stylesOr0?, scriptsOr0?, trigger?, owner?]`. */
+export type AotLazyFlatEntry = readonly [
+  id: string,
+  loader: () => Promise<{ register(): void }>,
+  paths?: readonly string[] | 0,
+  styles?: readonly (string | number)[] | 0,
+  scripts?: readonly (() => Promise<unknown>)[] | 0,
+  trigger?: number | 0,
+  owner?: string,
+];
+
+/** Register bundler-splittable dynamic `import()` loaders and optional trigger/style/script metadata for `<if lazy>` regions. */
 export function _rll(
-  map: Readonly<Record<string, () => Promise<{ register(): void }>>>,
-  meta?: Readonly<Record<string, AotLazyRegionMeta | 0>>,
+  mapOrEntries:
+    | readonly AotLazyFlatEntry[]
+    | Readonly<Record<string, () => Promise<{ register(): void }>>>,
+  metaOrHrefs?: Readonly<Record<string, AotLazyRegionMeta | 0>> | readonly string[],
   hrefs?: readonly string[],
 ): void {
   ensureLazyEngine();
   requestLazyComponentStyles();
+  if (Array.isArray(mapOrEntries)) {
+    const hList = metaOrHrefs as readonly string[] | undefined;
+    for (let i = 0; i < mapOrEntries.length; i++) {
+      const e = mapOrEntries[i];
+      const r = reg(e[0]);
+      r.l = e[1];
+      const p = e[2] || void 0;
+      const s = e[3] || void 0;
+      const sc = e[4] || void 0;
+      const t = e[5] || void 0;
+      const o = e[6] || void 0;
+      r.m = p || s || t || o ? { t, o, p, s } : {};
+      if (hList) r.h = hList;
+      if (sc) {
+        r.s = sc;
+        r.sr = undefined;
+      }
+    }
+    return;
+  }
+  const map = mapOrEntries as Readonly<Record<string, () => Promise<{ register(): void }>>>;
+  const meta = metaOrHrefs as Readonly<Record<string, AotLazyRegionMeta | 0>> | undefined;
   for (const id in map) reg(id).l = map[id];
   if (meta) {
     for (const id in meta) {

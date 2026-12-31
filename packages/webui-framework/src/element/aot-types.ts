@@ -81,10 +81,12 @@ export type AotBlockDef = readonly [
   conds?: readonly (AotBlockSpec | string | number)[] | (() => readonly (AotBlockSpec | string | number)[]) | 0,
   /** event table for `_evs` OR `[_wr, eventsOr0, elemIdx, refName, ...]` (`0` if none) */
   wire?: readonly unknown[] | 0,
-  /** non-virtual repeat entries `[kind, spec, itemVar, keyFn, parentIdx, beforeIdx, colPath, colRead, ...]` (`0` if none) */
+  /** repeat entries `[kind, spec, itemVar, keyFn, parentIdx, beforeIdx, colPath, colRead, ...]` (`0` if none) */
   reps?: readonly unknown[] | (() => readonly unknown[]) | 0,
   /** SSR hydration prime spec: `[_pr, slot, attrName, pathOr0, ...]` or callback (`0` if none) */
   prime?: readonly unknown[] | ((h: AotHost, v: AotView, s?: AotScope) => void) | 0,
+  /** virtualized repeat plans: `[_vp, repIdx, plan, scrollRootIdxOrNeg1, stickyFnOr0, ...]` (`0` if none) */
+  vp?: readonly unknown[] | 0,
 ];
 
 /** Compiled general section descriptor (component root, `<if>`, or non-leaf `<for>`). */
