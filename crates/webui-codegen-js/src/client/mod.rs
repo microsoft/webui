@@ -20,6 +20,8 @@ mod parse_meta;
 mod routes;
 mod styles;
 
+// Verification-only re-export for out-of-workspace property and fuzz tests.
+#[doc(hidden)]
 pub use html_compact::compact_client_html;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
