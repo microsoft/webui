@@ -77,10 +77,10 @@ impl StringPool {
             return "";
         }
         let idx = (id.0 - 1) as usize;
-        let Some(&start) = self.offsets.get(idx) else {
+        let Some(end_idx) = idx.checked_add(2) else {
             return "";
         };
-        let Some(&end) = self.offsets.get(idx + 1) else {
+        let Some(&[start, end]) = self.offsets.get(idx..end_idx) else {
             return "";
         };
         self.blob.get(start as usize..end as usize).unwrap_or("")
@@ -265,5 +265,19 @@ impl StringPoolBuilder {
             ids,
             prop_override_ids.into_boxed_slice(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_handles_empty_and_extreme_out_of_range_ids_without_overflow() {
+        let pool = StringPool::default();
+        assert_eq!(pool.get(StrId::EMPTY), "");
+        assert_eq!(pool.get(StrId(1)), "");
+        assert_eq!(pool.get(StrId(u32::MAX)), "");
+        assert_eq!(pool.get(StrId(u32::MAX - 1)), "");
     }
 }

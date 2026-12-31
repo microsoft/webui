@@ -738,19 +738,25 @@ impl SessionCore {
         entry_id: &str,
         request_path: &str,
     ) -> Result<Self> {
-        if !protocol.has_fragment(entry_id) {
-            return Err(HandlerError::MissingFragment(entry_id.to_string()));
-        }
+        let entry_slot = protocol
+            .fragment_slot(entry_id)
+            .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
         let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
         let reads_route_state = render
             .plugin
             .as_ref()
             .is_some_and(|p| p.reads_route_component_state());
-        let mut state_plan = protocol.continuation_state_plan(entry_id, request_path)?;
+        let mut state_plan =
+            protocol.continuation_state_plan_at_slot(entry_id, entry_slot, request_path)?;
         if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
             state_plan = ContinuationStatePlan::full_state_for_route_plugin();
         }
-        Self::from_parts(protocol, entry_id, render, Some(state_plan))
+        Ok(Self::from_parts(
+            protocol,
+            entry_slot,
+            render,
+            Some(state_plan),
+        ))
     }
 
     #[cfg(feature = "shards")]
@@ -761,9 +767,9 @@ impl SessionCore {
         request_path: &str,
         resident: Option<&crate::shards::store::ResidentSnapshot>,
     ) -> Result<Self> {
-        if !protocol.has_fragment(entry_id) {
-            return Err(HandlerError::MissingFragment(entry_id.to_string()));
-        }
+        let entry_slot = protocol
+            .fragment_slot(entry_id)
+            .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
         let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
         let reads_route_state = render
             .plugin
@@ -779,12 +785,17 @@ impl SessionCore {
             .resolve()
             .map(Arc::clone)?
         } else {
-            protocol.continuation_state_plan(entry_id, request_path)?
+            protocol.continuation_state_plan_at_slot(entry_id, entry_slot, request_path)?
         };
         if state_plan.has_route_host && reads_route_state && !state_plan.requires_full_state {
             state_plan = ContinuationStatePlan::full_state_for_route_plugin();
         }
-        Self::from_parts(protocol, entry_id, render, Some(state_plan))
+        Ok(Self::from_parts(
+            protocol,
+            entry_slot,
+            render,
+            Some(state_plan),
+        ))
     }
 
     pub(crate) fn new_one_shot(
@@ -792,21 +803,22 @@ impl SessionCore {
         protocol: &Protocol,
         entry_id: &str,
     ) -> Result<Self> {
-        if !protocol.has_fragment(entry_id) {
-            return Err(HandlerError::MissingFragment(entry_id.to_string()));
-        }
+        let entry_slot = protocol
+            .fragment_slot(entry_id)
+            .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
         let render = PersistentRenderState::new(handler.plugin_factory.map(|factory| factory()));
-        Self::from_parts(protocol, entry_id, render, None)
+        Ok(Self::from_parts(protocol, entry_slot, render, None))
     }
 
     fn from_parts(
         protocol: &Protocol,
-        entry_id: &str,
+        entry_slot: u32,
         render: PersistentRenderState,
         state_plan: Option<Arc<ContinuationStatePlan>>,
-    ) -> Result<Self> {
-        Ok(Self {
-            vm: ContinuationVm::new(entry_id, protocol)?,
+    ) -> Self {
+        let component_count = protocol.component_index().len();
+        Self {
+            vm: ContinuationVm::new_at_slot(entry_slot, component_count),
             state_plan,
             frozen_state: SessionState::empty(),
             frozen_i18n: FrozenI18nPack::Unset,
@@ -816,12 +828,12 @@ impl SessionCore {
             awaiting_advance: false,
             render,
             streaming: StreamingProgress::new(
-                protocol.component_index().len(),
+                component_count,
                 protocol.style_resource_index().len(),
                 protocol.check_streaming_root_openings(),
             ),
             deferred_scratch: None,
-        })
+        }
     }
 
     #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
@@ -837,7 +849,7 @@ impl SessionCore {
                 "the streaming response has already started",
             ));
         }
-        let plan = self.state_plan.as_deref().ok_or_else(|| {
+        let plan = self.state_plan.as_ref().ok_or_else(|| {
             HandlerError::Invariant("streaming session is missing its state plan".to_string())
         })?;
         #[cfg(feature = "prepared-locale")]
@@ -876,6 +888,12 @@ impl SessionCore {
         self.frozen_state.retained_base_tape()
     }
 
+    #[cfg(feature = "streaming-tape")]
+    #[inline]
+    pub(crate) fn has_object_state(&self) -> bool {
+        self.started && self.frozen_state.is_object_or_empty_projected()
+    }
+
     pub(crate) fn resume_current(
         &mut self,
         call: SessionCall<'_, '_>,
@@ -896,7 +914,7 @@ impl SessionCore {
         let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
         if let Some(state) = state {
-            let plan = self.state_plan.as_deref().ok_or_else(|| {
+            let plan = self.state_plan.as_ref().ok_or_else(|| {
                 HandlerError::Invariant("streaming session is missing its state plan".to_string())
             })?;
             let changed = self.frozen_state.overlay_tracking(

@@ -23,9 +23,9 @@ use crate::{
 };
 
 pub(crate) use error::streaming_boundary_error;
-#[cfg(feature = "serde-json")]
-pub(crate) use inventory::record_checkpoint_tag_index;
-pub(crate) use inventory::{record_checkpoint_tag, streaming_template_already_sent};
+pub(crate) use inventory::{
+    record_checkpoint_tag, record_checkpoint_tag_index, streaming_template_already_sent,
+};
 pub use owned::{BufferSink, SessionOptions, StreamStep, StreamingSession};
 pub(crate) use root::{
     consume_streaming_component_root, ensure_no_pending_streaming_root,

@@ -7,10 +7,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 const INITIAL_RENDER_CAPACITY: usize = 4 * 1024;
 const MAX_RENDER_CAPACITY_HINT: usize = 1024 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STREAM_STEP_CAPACITY_HINT: usize = 512 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const RENDER_CAPACITY_BUCKETS: usize = 128;
+#[cfg(target_arch = "wasm32")]
 const RENDER_CAPACITY_BUCKETS: usize = 64;
 const RENDER_CAPACITY_MASK: usize = (1 << 21) - 1;
 const _: () = assert!(RENDER_CAPACITY_BUCKETS.is_power_of_two());
 const _: () = assert!(MAX_RENDER_CAPACITY_HINT <= RENDER_CAPACITY_MASK);
+#[cfg(not(target_arch = "wasm32"))]
+const _: () = assert!(MAX_STREAM_STEP_CAPACITY_HINT <= MAX_RENDER_CAPACITY_HINT);
 
 #[cfg(target_pointer_width = "64")]
 const CAPACITY_HASH_OFFSET: usize = 14_695_981_039_346_656_037;
@@ -47,20 +54,51 @@ impl RenderCapacityHints {
     /// Return the initial output capacity for a route's next full render.
     #[must_use]
     pub fn load(&self, entry_id: &str, request_path: &str) -> usize {
-        let hash = capacity_hint_hash(entry_id, request_path);
+        self.load_tagged(entry_id, request_path, 0, INITIAL_RENDER_CAPACITY)
+    }
+
+    /// Return the cached capacity for one streaming step `(entry_id, request_path, step_tag)`,
+    /// or `0` on a miss so small steps do not over-allocate.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn load_step(&self, entry_id: &str, request_path: &str, step_tag: u16) -> usize {
+        self.load_tagged(entry_id, request_path, step_tag, 0)
+    }
+
+    fn load_tagged(&self, entry_id: &str, request_path: &str, tag: u16, default: usize) -> usize {
+        let hash = capacity_hint_hash_tagged(entry_id, request_path, tag);
         let encoded = self.buckets[hash & (RENDER_CAPACITY_BUCKETS - 1)].load(Ordering::Relaxed);
         if encoded & !RENDER_CAPACITY_MASK == capacity_hint_fingerprint(hash) {
             encoded & RENDER_CAPACITY_MASK
         } else {
-            INITIAL_RENDER_CAPACITY
+            default
         }
     }
 
     /// Record a completed render's output length, clamped to a bounded range.
     pub fn store(&self, entry_id: &str, request_path: &str, capacity: usize) {
-        let hash = capacity_hint_hash(entry_id, request_path);
-        let encoded = capacity_hint_fingerprint(hash)
-            | capacity.clamp(INITIAL_RENDER_CAPACITY, MAX_RENDER_CAPACITY_HINT);
+        self.store_tagged(
+            entry_id,
+            request_path,
+            0,
+            capacity.clamp(INITIAL_RENDER_CAPACITY, MAX_RENDER_CAPACITY_HINT),
+        );
+    }
+
+    /// Record an observed streaming step length for `(entry_id, request_path, step_tag)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn store_step(&self, entry_id: &str, request_path: &str, step_tag: u16, capacity: usize) {
+        self.store_tagged(
+            entry_id,
+            request_path,
+            step_tag,
+            capacity.min(MAX_STREAM_STEP_CAPACITY_HINT),
+        );
+    }
+
+    fn store_tagged(&self, entry_id: &str, request_path: &str, tag: u16, clamped: usize) {
+        let hash = capacity_hint_hash_tagged(entry_id, request_path, tag);
+        let encoded = capacity_hint_fingerprint(hash) | clamped;
         self.buckets[hash & (RENDER_CAPACITY_BUCKETS - 1)].store(encoded, Ordering::Relaxed);
     }
 }
@@ -71,7 +109,12 @@ impl Default for RenderCapacityHints {
     }
 }
 
+#[cfg(test)]
 fn capacity_hint_hash(entry_id: &str, request_path: &str) -> usize {
+    capacity_hint_hash_tagged(entry_id, request_path, 0)
+}
+
+fn capacity_hint_hash_tagged(entry_id: &str, request_path: &str, tag: u16) -> usize {
     let mut hash = CAPACITY_HASH_OFFSET;
     for byte in entry_id
         .bytes()
@@ -81,6 +124,15 @@ fn capacity_hint_hash(entry_id: &str, request_path: &str) -> usize {
         hash ^= usize::from(byte);
         hash = hash.wrapping_mul(CAPACITY_HASH_PRIME);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if tag != 0 {
+        for byte in tag.to_le_bytes() {
+            hash ^= usize::from(byte);
+            hash = hash.wrapping_mul(CAPACITY_HASH_PRIME);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = tag;
     hash
 }
 
@@ -161,5 +213,24 @@ mod tests {
 
         hints.store("index.html", "/", usize::MAX);
         assert_eq!(hints.load("index.html", "/"), MAX_RENDER_CAPACITY_HINT);
+    }
+
+    #[test]
+    fn render_capacity_hints_step_tags_isolate_ordinals_and_full_render() {
+        let hints = RenderCapacityHints::new();
+        assert_eq!(hints.load_step("index.html", "/stream", 1), 0);
+
+        hints.store("index.html", "/stream", 300 * 1024);
+        hints.store_step("index.html", "/stream", 0x100, 976);
+        hints.store_step("index.html", "/stream", 0x101, 98_255);
+        hints.store_step("index.html", "/stream", 0x201, 900 * 1024);
+
+        assert_eq!(hints.load("index.html", "/stream"), 300 * 1024);
+        assert_eq!(hints.load_step("index.html", "/stream", 0x100), 976);
+        assert_eq!(hints.load_step("index.html", "/stream", 0x101), 98_255);
+        assert_eq!(
+            hints.load_step("index.html", "/stream", 0x201),
+            MAX_STREAM_STEP_CAPACITY_HINT
+        );
     }
 }

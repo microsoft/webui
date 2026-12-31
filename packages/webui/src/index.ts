@@ -619,19 +619,18 @@ export class Protocol {
    * server owns the socket, the write order, and backpressure.
    */
   streamResponse(options?: StreamOptions): StreamingSession {
+    const extra = extractExtraRenderOptions(options);
     return new StreamingSession(
-      this.#native.streamResponse(
-        options?.entry ?? "index.html",
-        options?.requestPath ?? "/",
-        {
-          nonce: options?.nonce,
-          headInject: options?.headInject,
-          bodyInject: options?.bodyInject,
-          inventory: options?.inventory,
-          styleInventory: options?.styleInventory,
-          localePack: options?.localePack,
-        },
-      ),
+      extra
+        ? this.#native.streamResponse(
+            options?.entry ?? "index.html",
+            options?.requestPath ?? "/",
+            extra,
+          )
+        : this.#native.streamResponse(
+            options?.entry ?? "index.html",
+            options?.requestPath ?? "/",
+          ),
     );
   }
 }

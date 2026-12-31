@@ -161,10 +161,14 @@ pub struct StreamingSession {
     opening_buf: String,
     resume_capacity_hint: usize,
     advance_capacity_hint: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    next_capacity_hint: usize,
 }
 
 impl StreamingSession {
     const MAX_CAPACITY_HINT: usize = 16 * 1024;
+    #[cfg(not(target_arch = "wasm32"))]
+    const MAX_EXTERNAL_CAPACITY_HINT: usize = 512 * 1024;
 
     /// Create an unstarted owned session.
     pub fn new(
@@ -187,6 +191,25 @@ impl StreamingSession {
             #[cfg(feature = "shards")]
             resident,
         )
+    }
+
+    /// Provide a one-shot advisory buffer capacity for the immediately following
+    /// step (`start`, `resume`, `resume_current`, or `advance`), avoiding
+    /// repeated geometric `Vec<u8>` reallocations on large streaming chunks.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_next_capacity_hint(&mut self, hint: usize) {
+        self.next_capacity_hint = hint.min(Self::MAX_EXTERNAL_CAPACITY_HINT);
+    }
+
+    /// Borrow `(entry_id, request_path)` configured for this session.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn route_keys(&self) -> (&str, &str) {
+        (&self.options.entry_id, &self.options.request_path)
     }
 
     #[cfg(feature = "shards")]
@@ -244,6 +267,8 @@ impl StreamingSession {
             opening_buf: String::new(),
             resume_capacity_hint: 0,
             advance_capacity_hint: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            next_capacity_hint: 0,
         })
     }
 
@@ -399,6 +424,15 @@ impl StreamingSession {
         self.core.retained_base_tape()
     }
 
+    /// True when the session has started with an object (or empty projected)
+    /// snapshot, so an empty `{}` overlay is a guaranteed no-op.
+    #[cfg(feature = "streaming-tape")]
+    #[must_use]
+    #[inline]
+    pub fn has_object_state(&self) -> bool {
+        self.core.has_object_state()
+    }
+
     /// Commit the pending or deferred occurrence against the session's retained state.
     ///
     /// The call still returns immediately after the checkpoint flush, preserving
@@ -539,7 +573,18 @@ impl StreamingSession {
         hint_kind: StepHint,
         operation: impl FnOnce(&mut SessionCore, SessionCall<'_, '_>) -> Result<StreamStatus>,
     ) -> Result<StreamStep> {
-        let status = self.run_in_place(reserve_hint, operation)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let effective_hint = {
+            let external_hint = std::mem::take(&mut self.next_capacity_hint);
+            if external_hint > 0 {
+                external_hint
+            } else {
+                reserve_hint
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let effective_hint = reserve_hint;
+        let status = self.run_in_place(effective_hint, operation)?;
         let bytes = std::mem::take(&mut self.sink.bytes);
         if !bytes.is_empty() {
             let capped = bytes.len().min(Self::MAX_CAPACITY_HINT);
