@@ -97,7 +97,7 @@ external ffi.Pointer<webui_render_t> webui_handler_render(
   ffi.Pointer<ffi.Char> request_path,
 );
 
-/// Render with a prepared server locale instead of `$webui.i18n` in request state.
+/// Render a localized document with a prepared server locale, separate from state.
 /// Other request metadata and nonce options are unchanged. Use `webui_render_bytes`
 /// and `webui_render_free` on success, or `webui_last_error` on `NULL`.
 ///

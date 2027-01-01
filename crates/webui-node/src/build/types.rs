@@ -218,8 +218,8 @@ pub struct JsBuildResult {
     /// Ahead-of-time JavaScript ESM SSR module source (`*.ssr.mjs`) when
     /// `emitJsSsr: true` was requested.
     pub js_ssr: Option<String>,
-    /// Static TypeScript declaration source (`*.ssr.d.mts`) accompanying
-    /// `js_ssr` when `emitJsSsr: true` was requested.
+    /// TypeScript declarations (`*.ssr.d.mts`) matching the generated
+    /// `js_ssr` module when `emitJsSsr: true` was requested.
     pub js_ssr_declaration: Option<String>,
     /// Startup entry module path (`"aot/entry.client.mjs"`) for `--plugin webui` builds.
     pub js_client_entry: Option<String>,
@@ -262,7 +262,7 @@ pub struct JsSsrOptions {
 pub struct JsSsrOutput {
     /// Generated ESM SSR module source (`*.ssr.mjs`).
     pub code: String,
-    /// Static TypeScript declaration source (`*.ssr.d.mts`).
+    /// TypeScript declaration source (`*.ssr.d.mts`) for this server graph.
     pub declaration: String,
 }
 

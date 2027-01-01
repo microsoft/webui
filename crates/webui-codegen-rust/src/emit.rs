@@ -131,6 +131,23 @@ fn emit_header(
         out,
         "pub const fn build_id() -> &'static str {{ BUILD_ID }}\n"
     );
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(
+            out,
+            "/// Validate the compiled server.json once for reuse across renders."
+        );
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(
+            out,
+            "pub fn prepare_locale_pack(json: &str) -> aot::Result<aot::PreparedLocalePack> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    aot::PreparedLocalePack::from_slots(BUILD_ID, json, &{:?})",
+            analyzed.message_masks
+        );
+        let _ = writeln!(out, "}}\n");
+    }
 }
 
 fn static_css_strategy_lit(strategy: CssStrategy) -> &'static str {
@@ -494,15 +511,8 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_boundaries {
         let _ = writeln!(out, "    streaming_root_attr: Option<&'opt str>,");
     }
-    if analyzed.has_messages {
-        let _ = writeln!(
-            out,
-            "    i18n_pack_source: Option<aot::LocalePackSource<'state>>,"
-        );
-        let _ = writeln!(
-            out,
-            "    locale_pack: Option<aot::ResolvedLocalePack<'state>>,"
-        );
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "    locale_pack: &'state aot::PreparedLocalePack,");
     }
     let _ = writeln!(out, "    scratch: Vec<u8>,");
     let _ = writeln!(out, "}}\n");
@@ -517,11 +527,7 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         out,
         "        let state_inject = aot::AotStateInject::resolve(root)?;"
     );
-    // Reject foreign handles before writing, even for a renderer with no message sites.
-    let _ = writeln!(
-        out,
-        "        let __source = options.locale_source(root, BUILD_ID)?;"
-    );
+    emit_locale_check(out, analyzed, "        ");
     let _ = writeln!(
         out,
         "        if let Some(s) = options.inventory.filter(|s| !s.is_empty()) {{ let _ = aot::routes::resolve_client_inventory(BUILD_ID, Some(s))?; }}"
@@ -576,9 +582,8 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_boundaries {
         let _ = writeln!(out, "            streaming_root_attr: None,");
     }
-    if analyzed.has_messages {
-        let _ = writeln!(out, "            i18n_pack_source: __source,");
-        let _ = writeln!(out, "            locale_pack: None,");
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "            locale_pack: __locale,");
     }
     let _ = writeln!(out, "            scratch: Vec::new(),");
     let _ = writeln!(out, "        }})");
@@ -610,26 +615,15 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         "        self.rendered_bits[(bit / 64) as usize] |= 1u64 << (bit % 64);"
     );
     let _ = writeln!(out, "    }}");
-    if analyzed.has_messages {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "    #[inline]");
-        let _ = writeln!(
-            out,
-            "    fn locale_pack(&mut self) -> aot::Result<aot::ResolvedLocalePack<'state>> {{"
-        );
-        let _ = writeln!(
-            out,
-            "        if let Some(pack) = self.locale_pack {{ return Ok(pack); }}"
-        );
-        let _ = writeln!(
-            out,
-            "        let pack = aot::ResolvedLocalePack::from_input(self.root, self.i18n_pack_source, BUILD_ID)?;"
-        );
-        let _ = writeln!(out, "        self.locale_pack = Some(pack);");
-        let _ = writeln!(out, "        Ok(pack)");
-        let _ = writeln!(out, "    }}");
-    }
     let _ = writeln!(out, "}}\n");
+}
+
+fn emit_locale_check(out: &mut String, analyzed: &AnalyzedProtocol, indent: &str) {
+    if analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "{indent}options.checked_locale(BUILD_ID)?;");
+    } else {
+        let _ = writeln!(out, "{indent}let __locale = aot::require_locale(options.checked_locale(BUILD_ID)?, BUILD_ID)?;");
+    }
 }
 
 fn entry_is_missing_style_root(
@@ -971,17 +965,15 @@ fn emit_public_api(
         "    let inventory_hex = options.style_inventory.unwrap_or(\"\");"
     );
     let _ = writeln!(out, "    let __root = state.as_state_ref();");
-    let _ = writeln!(
-        out,
-        "    let __source = options.locale_source(__root, BUILD_ID)?;"
-    );
+    emit_locale_check(out, analyzed, "    ");
+    let _ = writeln!(out, "    aot::reject_state_pack(__root)?;");
     let _ = writeln!(
         out,
         "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, true);"
     );
     if analyzed.has_lazy {
-        let source = if analyzed.has_messages {
-            ", __source"
+        let source = if !analyzed.message_masks.is_empty() {
+            ", __locale"
         } else {
             ""
         };
@@ -1645,9 +1637,8 @@ fn emit_streaming_bridge(
                 "        streaming_root_attr: call.streaming_root_attr,"
             );
         }
-        if analyzed.has_messages {
-            let _ = writeln!(out, "        i18n_pack_source: call.i18n_pack_source,");
-            let _ = writeln!(out, "        locale_pack: None,");
+        if !analyzed.message_masks.is_empty() {
+            let _ = writeln!(out, "        locale_pack: match aot::require_locale(call.locale_pack, BUILD_ID) {{ Ok(pack) => pack, Err(err) => return Some(Err(err)) }},");
         }
         let _ = writeln!(out, "        scratch: Vec::new(),");
         let _ = writeln!(out, "    }};");

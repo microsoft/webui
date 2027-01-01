@@ -12,9 +12,8 @@ use std::path::{Path, PathBuf};
 use crate::commands::build::output_paths::paths_collide;
 use crate::utils::output::{self, OutputFormat};
 
-/// Maximum size in bytes accepted for an `i18n-manifest.json` or locale catalog
-/// JSON file (64 MiB), bounding memory on untrusted or malformed inputs.
-const MAX_I18N_INPUT_BYTES: u64 = 64 * 1024 * 1024;
+// Bound each manifest, catalog or server pack read, including concurrent writes.
+pub(super) const MAX_I18N_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum I18nError {
@@ -46,6 +45,18 @@ pub(crate) enum I18nError {
         source: serde_json::Error,
     },
 
+    #[error("localized templates require a compiled server pack (--locale-pack <FILE>)")]
+    MissingServerPack,
+
+    #[error("multiple --locale-pack files require --api-port to select a pack per response")]
+    ServerPacksRequireApi,
+
+    #[error("server locale pack not found: '{}'", path.display())]
+    ServerPackNotFound { path: PathBuf },
+
+    #[error("invalid --locale-pack '{}': {reason}", path.display())]
+    InvalidServerPack { path: PathBuf, reason: String },
+
     #[error("invalid client scope id '{id}': expected 'sha256:<64-lowercase-hex>'")]
     InvalidScopeId { id: String },
 
@@ -72,6 +83,10 @@ impl I18nError {
             Self::InputTooLarge { .. } => "i18n-input-too-large",
             Self::InvalidManifest { .. } => "i18n-invalid-manifest",
             Self::InvalidCatalog { .. } => "i18n-invalid-catalog",
+            Self::MissingServerPack => "i18n-missing-server-pack",
+            Self::ServerPacksRequireApi => "i18n-server-packs-require-api",
+            Self::ServerPackNotFound { .. } => "i18n-server-pack-not-found",
+            Self::InvalidServerPack { .. } => "i18n-invalid-server-pack",
             Self::InvalidScopeId { .. } => "i18n-invalid-scope-id",
             Self::InvalidCompiledOutput { .. } => "i18n-invalid-compiled-output",
             Self::OutputCollision { .. } => "i18n-output-collision",
@@ -85,13 +100,19 @@ impl I18nError {
                 "Use language[-Script][-REGION], for example en, es-419 or zh-Hant-TW."
             }
             Self::InputTooLarge { .. } => {
-                "Pass a valid i18n-manifest.json or flat JSON locale catalog under 64 MiB."
+                "Pass a valid i18n-manifest.json, flat JSON locale catalog or server pack under 64 MiB."
             }
             Self::InvalidManifest { .. } => {
                 "Pass a valid JSON i18n-manifest.json emitted by `webui build`."
             }
             Self::InvalidCatalog { .. } => {
                 "Pass a valid flat JSON object mapping message keys to translation strings or plural category objects."
+            }
+            Self::MissingServerPack | Self::ServerPackNotFound { .. } | Self::InvalidServerPack { .. } => {
+                "Run `webui build` with the same options, compile the catalog with `webui i18n` and pass its server.json to `webui serve --locale-pack`."
+            }
+            Self::ServerPacksRequireApi => {
+                "Pass one --locale-pack or configure an API that returns X-WebUI-Locale-Pack."
             }
             Self::InvalidScopeId { .. } => {
                 "Regenerate i18n-manifest.json with `webui build`; client scope IDs must be sha256:<64-lowercase-hex>."
@@ -107,7 +128,11 @@ impl I18nError {
 
     #[must_use]
     pub(crate) fn exit_code(&self) -> i32 {
-        65
+        match self {
+            Self::ServerPacksRequireApi => 2,
+            Self::ServerPackNotFound { .. } => 66,
+            _ => 65,
+        }
     }
 }
 
@@ -157,7 +182,7 @@ pub(crate) fn validate_scope_digest_hex(id: &str) -> Result<&str> {
     Ok(hex)
 }
 
-fn read_bounded_json(path: &Path, kind: &'static str, limit: u64) -> Result<String> {
+pub(super) fn read_bounded_json(path: &Path, kind: &'static str, limit: u64) -> Result<String> {
     let file = fs::File::open(path)
         .with_context(|| format!("Failed to read i18n {kind} '{}'", path.display()))?;
     let metadata = file

@@ -2,7 +2,8 @@
 // Licensed under the MIT license.
 
 import { expect, test, type Page, type Response } from '@playwright/test';
-import { readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
 interface ScopePackResponse {
@@ -88,8 +89,23 @@ test.describe('i18n example', () => {
     expect(esDataText).not.toContain('paquetes en cola');
 
     // Server packs must never be exposed via static serving.
-    const privateFiles = readdirSync(new URL('../.i18n-server/', import.meta.url));
-    expect(privateFiles).toEqual(expect.arrayContaining(['default-state.json', 'release.json']));
+    const privateDir = new URL('../.i18n-server/', import.meta.url);
+    const privateFiles = readdirSync(privateDir, { recursive: true, withFileTypes: true })
+      .filter(file => file.isFile()).map(file => file.name);
+    expect(privateFiles).toEqual(expect.arrayContaining(['default-state.json', 'release.json', 'server.json']));
+    const defaults = JSON.parse(readFileSync(new URL('default-state.json', privateDir), 'utf8'));
+    expect(defaults.i18nRelease).toBe(release);
+    expect('$webui' in defaults).toBe(false);
+    const metadata = JSON.parse(readFileSync(new URL('release.json', privateDir), 'utf8'));
+    expect(metadata.release).toBe(release);
+    for (const locale of ['en', 'es']) {
+      const bytes = readFileSync(new URL(`${locale}/server.json`, privateDir));
+      const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+      expect(metadata.packIds[locale]).toBe(digest);
+      expect(JSON.parse(bytes.toString()).locale).toBe(locale);
+      expect(enHtml).not.toContain(digest);
+      expect(esHtml).not.toContain(digest);
+    }
     const publicFiles = readdirSync(new URL('../dist/', import.meta.url), { recursive: true })
       .map(file => basename(file));
     for (const file of privateFiles) expect(publicFiles).not.toContain(file);
@@ -97,6 +113,18 @@ test.describe('i18n example', () => {
     expect((await request.get('/i18n/es/server.json')).status()).toBe(404);
     expect((await request.get(`/i18n/${release}/en/server.json`)).status()).toBe(404);
     expect((await request.get(`/i18n/${release}/es/server.json`)).status()).toBe(404);
+  });
+
+  test('language links open a new localized document without changing the wording release', async ({ page }) => {
+    await page.goto('/');
+    const release = await page.locator('html').getAttribute('data-i18n-release');
+    await page.getByTestId('lang-es').click();
+    await expect(page.getByTestId('page-heading')).toHaveText('Cola de lanzamientos');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'es');
+    expect(await page.locator('html').getAttribute('data-i18n-release')).toBe(release);
+    await page.getByTestId('lang-en').click();
+    await expect(page.getByTestId('page-heading')).toHaveText('Release Queue');
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en');
   });
 
   test('supports live plurals, reordered args, quoted vs scoped values, repeat, and plain-text safety in English', async ({ page }) => {

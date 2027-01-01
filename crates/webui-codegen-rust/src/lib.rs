@@ -1102,7 +1102,7 @@ mod tests {
             },
         );
         let generated = Codegen::from_protocol(WebUIProtocol::new(fragments)).generate_string()?;
-        assert!(!generated.contains("ResolvedLocalePack"));
+        assert!(!generated.contains("PreparedLocalePack"));
         assert!(!generated.contains("locale_pack"));
         Ok(())
     }
@@ -1317,11 +1317,10 @@ mod tests {
             .generate_string()?;
 
         assert!(generated.contains("use ::webui::aot_runtime as aot;"));
-        assert!(generated.contains("locale_pack: Option<aot::ResolvedLocalePack<'state>>,"));
-        assert!(generated
-            .contains("fn locale_pack(&mut self) -> aot::Result<aot::ResolvedLocalePack<'state>>"));
-        assert!(generated.contains("ctx.locale_pack()?.write_escaped(0u32, &[], out)?;"));
-        assert!(generated.contains("ctx.locale_pack()?.write_escaped(3u32, &["));
+        assert!(generated.contains("locale_pack: &'state aot::PreparedLocalePack,"));
+        assert!(generated.contains("pub fn prepare_locale_pack(json: &str)"));
+        assert!(generated.contains("ctx.locale_pack.write_escaped(0u32, &[], out)?;"));
+        assert!(generated.contains("ctx.locale_pack.write_escaped(3u32, &["));
         assert!(
             generated.contains(", None, "),
             "constant arg slots must pass None to preserve original sorted arg indices"
@@ -1337,14 +1336,13 @@ mod tests {
         );
         assert!(
             generated.contains("select_lazy_entry_")
-                && generated.contains("ctx.locale_pack()?.append_raw(6u32, &["),
+                && generated.contains("ctx.locale_pack.append_raw(6u32, &["),
             "lazy selection must format Fragment::Message inside component template attributes"
         );
         assert!(
             generated.contains("fn aot_streaming_comp_hook(")
-                && generated.contains("i18n_pack_source: call.i18n_pack_source,")
-                && generated.contains("locale_pack: None,"),
-            "streaming AOT hook must forward frozen i18n_pack_source and initialize locale_pack"
+                && generated.contains("aot::require_locale(call.locale_pack, BUILD_ID)"),
+            "the AOT streaming hook must borrow the session's prepared locale"
         );
         assert!(
             !generated.contains("format_message") && !generated.contains("static_messages"),

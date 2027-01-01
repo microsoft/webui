@@ -1602,14 +1602,11 @@ fn parity_mixed_css_strategies_render_partial_and_stream() {
 
 #[test]
 fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
-    let server_pack: serde_json::Value =
-        serde_json::from_str(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
-    let opts = RenderOptions::new("index.html", "/");
-    let pack = webui_handler::PreparedLocalePack::from_json(
-        fx::i18n_messages::build_id(),
-        fx::I18N_MESSAGES_SERVER_PACK_JSON,
-    ).unwrap();
+    let rt_proto = Protocol::from_bytes(fx::I18N_MESSAGES_PROTO).unwrap();
+    let pack = fx::i18n_messages::prepare_locale_pack(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
+    let native = rt_proto.prepare_locale_pack(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
     let prepared = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
+    let opts = RenderOptions::new("index.html", "/").with_locale_pack(&native);
     let mut output = Vec::new();
     let unrelated = json!({});
     let wrong = fx::routing::render_into_bytes(&unrelated, &prepared, &mut output).unwrap_err();
@@ -1643,7 +1640,6 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
             "showLazy": show_lazy,
             "total": items.len(),
             "items": items,
-            "$webui": { "i18n": server_pack.clone() },
         });
 
         let rt_webui = render_runtime(fx::I18N_MESSAGES_PROTO, true, &state, &opts).unwrap();
@@ -1684,14 +1680,13 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
                     },
                 })
                 .collect(),
-            webui: json!({ "i18n": server_pack.clone() }),
+            webui: json!({}),
         };
         let rt_typed = render_runtime(fx::I18N_MESSAGES_PROTO, true, &typed_state, &opts).unwrap();
         let aot_typed = fx::i18n_messages::render_to_bytes(&typed_state, &opts).unwrap();
         assert_bytes_eq(&format!("i18n/{case}/typed"), &aot_typed, &rt_typed);
 
         // Streaming parity (boundary + localized AOT component).
-        let rt_proto = Protocol::from_bytes(fx::I18N_MESSAGES_PROTO).unwrap();
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let mut rt_stream = VecWriter::new();
         handler
@@ -1704,46 +1699,49 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
             &aot_stream.buf,
             &rt_stream.buf,
         );
-        let mut request = state.clone();
-        request.as_object_mut().unwrap().remove("$webui");
-        let buffered = fx::i18n_messages::render_to_bytes(&request, &prepared).unwrap();
+        let buffered = fx::i18n_messages::render_to_bytes(&state, &prepared).unwrap();
         assert_bytes_eq("prepared buffered", &buffered, &rt_webui);
         let mut stream = VecWriter::new();
-        fx::i18n_messages::render_streaming(&request, &prepared, &mut stream).unwrap();
+        fx::i18n_messages::render_streaming(&state, &prepared, &mut stream).unwrap();
         assert_bytes_eq("prepared stream", &stream.buf, &rt_stream.buf);
-        let typed = fx::I18nPageState { webui: json!({}), ..typed_state };
-        let typed_html = fx::i18n_messages::render_to_bytes(&typed, &prepared).unwrap();
+        let typed_html = fx::i18n_messages::render_to_bytes(&typed_state, &prepared).unwrap();
         assert_bytes_eq("prepared typed", &typed_html, &rt_typed);
-        let aot = fx::i18n_messages::render_partial_with_options(&request, &prepared).unwrap();
-        let rt = rt_proto.render_partial_with_options(request.clone(), &prepared).unwrap();
-        let original = rt_proto.render_partial(state.clone(), "index.html", "/", "").unwrap();
-        assert_eq!(aot, original);
-        assert_eq!(rt, original);
-        assert_eq!(rt_proto.render_partial_json_with_options(&request.to_string(), &prepared).unwrap(), original);
-        let rt = render_runtime(fx::I18N_MESSAGES_PROTO, true, &state, &prepared).unwrap_err();
-        let aot = fx::i18n_messages::render_to_bytes(&state, &prepared).unwrap_err();
+        let aot = fx::i18n_messages::render_partial_with_options(&state, &prepared).unwrap();
+        let rt = rt_proto.render_partial_with_options(state.clone(), &opts).unwrap();
+        assert_eq!(aot, rt);
+        assert_eq!(rt_proto.render_partial_json_with_options(&json_str, &prepared).unwrap(), rt);
+        let mut embedded = state;
+        embedded["$webui"] = json!({"i18n": null});
+        let rt = render_runtime(fx::I18N_MESSAGES_PROTO, true, &embedded, &prepared).unwrap_err();
+        let aot = fx::i18n_messages::render_to_bytes(&embedded, &prepared).unwrap_err();
         assert_eq!(rt.to_string(), aot.to_string());
     }
 
-    // Partial render does not require `$webui.i18n` when only selecting lazy gates.
+    // Even partial selection must have the document's prepared locale.
     let no_pack_state = json!({
         "searchQuery": "q",
         "showLazy": true,
         "items": [],
     });
-    let rt_proto = Protocol::from_bytes(fx::I18N_MESSAGES_PROTO).unwrap();
     let rt_partial = rt_proto
         .render_partial(no_pack_state.clone(), "index.html", "/", "")
-        .unwrap();
+        .unwrap_err();
     let aot_partial =
-        fx::i18n_messages::render_partial(&no_pack_state, "index.html", "/", "").unwrap();
-    assert_bytes_eq(
-        "i18n/partial_no_pack",
-        aot_partial.as_bytes(),
-        rt_partial.as_bytes(),
+        fx::i18n_messages::render_partial(&no_pack_state, "index.html", "/", "").unwrap_err();
+    assert_eq!(aot_partial.to_string(), rt_partial.to_string());
+
+    let opts = RenderOptions::new("index.html", "/");
+    let mut out = VecWriter::new();
+    assert!(fx::i18n_messages::render_streaming(&no_pack_state, &opts, &mut out).is_err());
+    assert!(out.buf.is_empty());
+    let mut malformed: serde_json::Value = serde_json::from_str(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
+    malformed["messages"][0] = json!(["",15,""]);
+    let bad = malformed.to_string();
+    assert_eq!(
+        rt_proto.prepare_locale_pack(&bad).unwrap_err().to_string(),
+        fx::i18n_messages::prepare_locale_pack(&bad).unwrap_err().to_string(),
     );
 
-    // Missing pack and mismatched build_id must fail identically to runtime.
     let bad_pack_state = json!({
         "searchQuery": "q",
         "showLazy": false,
@@ -1762,20 +1760,17 @@ fn parity_i18n_messages_static_dynamic_typed_lazy_and_streaming() {
 #[test]
 fn parity_i18n_lazy_gate_defers_only_missing_inputs() {
     let protocol = Protocol::from_bytes(fx::I18N_MESSAGES_PROTO).unwrap();
-    let pack: serde_json::Value =
-        serde_json::from_str(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
+    let pack = protocol.prepare_locale_pack(fx::I18N_MESSAGES_SERVER_PACK_JSON).unwrap();
+    let opts = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
     let partial = |state: &serde_json::Value| {
-        let rt = protocol.render_partial(state.clone(), "index.html", "/", "").unwrap();
-        let aot = fx::i18n_messages::render_partial(state, "index.html", "/", "").unwrap();
+        let rt = protocol.render_partial_with_options(state.clone(), &opts).unwrap();
+        let aot = fx::i18n_messages::render_partial_with_options(state, &opts).unwrap();
         assert_bytes_eq("lazy message prop", aot.as_bytes(), rt.as_bytes());
         aot
     };
     // Neither the prefix nor a colliding root should activate a pending prop.
-    let mut state = json!({"label": "root", "items": [], "$webui": {"i18n": null}});
+    let mut state = json!({"label": "root", "items": []});
     assert!(!partial(&state).contains("gated-detail"));
-    state["$webui"]["i18n"] = pack;
-    assert!(!partial(&state).contains("gated-detail"));
-    let opts = RenderOptions::new("index.html", "/");
     let rt = render_runtime(fx::I18N_MESSAGES_PROTO, true, &state, &opts).unwrap_err();
     let aot = fx::i18n_messages::render_to_bytes(&state, &opts).unwrap_err();
     assert!(matches!(rt, HandlerError::TypeError(_)));
@@ -1787,8 +1782,8 @@ fn parity_i18n_lazy_gate_defers_only_missing_inputs() {
     for invalid in [json!({"total": null}), json!({"total": -1}), json!({"$webui": {"i18n": {"id": "stale"}}})] {
         let mut bad = state.clone();
         bad.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
-        let rt = protocol.render_partial(bad.clone(), "index.html", "/", "").unwrap_err();
-        let aot = fx::i18n_messages::render_partial(&bad, "index.html", "/", "").unwrap_err();
+        let rt = protocol.render_partial_with_options(bad.clone(), &opts).unwrap_err();
+        let aot = fx::i18n_messages::render_partial_with_options(&bad, &opts).unwrap_err();
         assert_eq!(std::mem::discriminant(&aot), std::mem::discriminant(&rt));
         assert_eq!(aot.to_string(), rt.to_string());
     }

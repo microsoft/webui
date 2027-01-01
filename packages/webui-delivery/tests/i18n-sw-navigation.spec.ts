@@ -78,7 +78,7 @@ test('real compilation, compileLocale, SSR isolation, and initial hydration with
   expect(harness.scopeGroups.items.length).toBeGreaterThan(0);
   expect(harness.scopeGroups.settings.length).toBeGreaterThan(0);
 
-  // Verify raw SSR HTML is localized and does not leak $webui.i18n server pack into #webui-data.
+  // Localized SSR must not leak the server pack into #webui-data.
   const ssrResponse = await request.get(`${harness.baseUrl}/`);
   expect(ssrResponse.ok()).toBe(true);
   const ssrHtml = await ssrResponse.text();
@@ -227,6 +227,39 @@ test('SSR -> SPA -> lazy block -> collectI18n eviction -> Back with provider loa
   expect(errors).toEqual([]);
 });
 
+test('a registered error boundary waits for its evicted scope and keeps the working route on failure', async ({ page }) => {
+  const [id] = harness.scopeGroups.error;
+  expect(id).toBeTruthy();
+  const packUrl = `${harness.baseUrl}/i18n/${harness.release}/${harness.locale}/${encodeURIComponent(id)}.json`;
+  const pageErrors: string[] = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  await page.route(url => url.pathname === '/items', route => route.fulfill({ status: 503 }));
+  await page.goto(`${harness.baseUrl}/`);
+  await waitForAppReady(page);
+  await waitForActiveRoute(page, 'i18n-home');
+  const error = page.getByRole('alert');
+  await page.locator('nav a[href="/items"]').click();
+  await expect(error).toHaveText('Items are unavailable offline');
+  await page.locator('nav a[href="/settings"]').click();
+  await waitForActiveRoute(page, 'i18n-settings');
+  await expect(error).toHaveCount(0);
+  const live = harness.scopeGroups.allClient.filter(scope => scope !== id);
+  expect(await page.evaluate(ids => window.__i18nTest!.collectI18n(ids), live)).toBe(1);
+  expect(await page.evaluate(() => !!customElements.get('i18n-unavailable'))).toBe(true);
+
+  await page.route(packUrl, route => route.fulfill({ status: 503 }));
+  const reported = page.waitForEvent('console', message =>
+    message.type() === 'warning' && message.text().includes('Error UI preparation failed'));
+  await page.locator('nav a[href="/items"]').click();
+  await reported;
+  await expect(page.locator('i18n-settings h2')).toBeVisible();
+  await expect(page.locator('i18n-unavailable')).toHaveCount(0);
+  await page.unroute(packUrl);
+  await page.evaluate(() => window.__i18nTest!.router.navigate('/items?retry=1'));
+  await expect(error).toHaveText('Items are unavailable offline');
+  expect(pageErrors).toEqual([]);
+});
+
 test('real Service Worker caches immutable packs and routes for reload CSR and true offline navigation', async ({
   browserName,
   context,
@@ -278,6 +311,11 @@ test('real Service Worker caches immutable packs and routes for reload CSR and t
   const packBase = `/i18n/${harness.release}/${harness.locale}/`;
   expect(cachedPackUrls.length).toBeGreaterThan(0);
   expect(cachedPackUrls.every(p => p.startsWith(packBase) && p.endsWith('.json'))).toBe(true);
+  for (const url of cachedPackUrls) {
+    const scope = decodeURIComponent(url.slice(packBase.length, -'.json'.length));
+    expect(harness.scopeGroups.allClient).toContain(scope);
+  }
+  expect((await request.get(`${harness.baseUrl}${packBase}server.json`)).status()).toBe(404);
   const itemUrl = `${packBase}${encodeURIComponent(harness.scopeGroups.items[0])}.json`;
   expect(cachedPackUrls).toContain(itemUrl);
   const otherReleaseUrl = itemUrl.replace(harness.release, 'previous-release');
@@ -347,16 +385,18 @@ test('real Service Worker caches immutable packs and routes for reload CSR and t
   expect(errors).toEqual([]);
 });
 
-test('createShardedProtocol integrates real compiled protocolShards with localized server pack and LRU eviction', async () => {
+test('createShardedProtocol reuses prepared translations across shard eviction without locale state', async () => {
   const { manager, fetchCounts } = harness.createShardedTestManager({ maxShards: 1 });
   try {
     const cachedArtifacts = await manager.precacheToDisk();
     expect(cachedArtifacts).toBeGreaterThanOrEqual(1);
 
-    const homeHtml = await manager.renderBuffered(
-      '/',
-      JSON.stringify(harness.stateForPath('/', true)),
-    );
+    const home = JSON.stringify(harness.stateForPath('/'));
+    const items = JSON.stringify(harness.stateForPath('/items'));
+    expect(home).not.toContain('"$webui"');
+    expect(items).not.toContain('"$webui"');
+    harness.compiled.server.messages.fill('mutated after preparation');
+    const homeHtml = await manager.renderBuffered('/', home);
     expect(homeHtml).toContain('WebUI Localized App');
     expect(homeHtml).toContain('Localized Home');
     expect(homeHtml).toContain('Welcome back, Ada');
@@ -364,31 +404,33 @@ test('createShardedProtocol integrates real compiled protocolShards with localiz
 
     expectIsolatedBootstrap(homeHtml);
 
-    const itemsHtml = await manager.renderBuffered(
-      '/items',
-      JSON.stringify(harness.stateForPath('/items', true)),
-    );
+    const itemsHtml = await manager.renderBuffered('/items', items);
     expect(itemsHtml).toContain('Items Catalog');
     expect(itemsHtml).toContain('1 item');
     expect(itemsHtml).toContain('Showing 1 matches for reports');
 
-    const partialJson = await manager.renderPartial(
-      '/items',
-      JSON.stringify(harness.stateForPath('/items', true)),
-      '',
-    );
+    const partialJson = await manager.renderPartial('/items', items, '');
     const partial = JSON.parse(partialJson) as {
       state?: Record<string, unknown>;
       chain?: Array<{ component?: string }>;
     };
     expect(partial.chain?.some(entry => entry.component === 'i18n-items')).toBe(true);
     expect(partial.state?.['$webui']).toBeUndefined();
+    expect(partialJson).not.toContain('"messages"');
+    expect(partialJson).not.toContain('Items Catalog');
 
-    // Re-rendering / under maxShards: 1 reloads any evicted shard from Cache Storage without new network fetches.
-    const homeHtmlAgain = await manager.renderBuffered(
-      '/',
-      JSON.stringify(harness.stateForPath('/', true)),
+    // Both pages have their own shard; the home page lives in the shell.
+    const itemShards = (await manager.stats()).loadedShardIds;
+    expect(itemShards).toHaveLength(1);
+    const settingsHtml = await manager.renderBuffered(
+      '/settings',
+      JSON.stringify(harness.stateForPath('/settings')),
     );
+    expect(settingsHtml).toContain('Workspace Settings');
+    expect((await manager.stats()).loadedShardIds).not.toContain(itemShards[0]);
+    expect(await manager.renderBuffered('/items', items)).toBe(itemsHtml);
+
+    const homeHtmlAgain = await manager.renderBuffered('/', home);
     expect(homeHtmlAgain).toContain('Localized Home');
 
     const stats = await manager.stats();

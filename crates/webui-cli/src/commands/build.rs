@@ -389,9 +389,9 @@ fn run(args: &BuildArgs) -> Result<()> {
         .map(|theme| load_theme(theme, &app))
         .transpose()?;
     let result = webui::build(build_options).with_context(|| "Build failed")?;
-    let js_ssr_source = match js_ssr_plugin {
+    let js_ssr_module = match js_ssr_plugin {
         Some(plugin) => Some(
-            webui::emit_js_ssr_from_bytes(
+            webui::JsSsrModule::from_bytes(
                 &result.protocol_bytes,
                 &webui::JsSsrOptions {
                     default_entry: args.app_args.entry.clone(),
@@ -428,23 +428,21 @@ fn run(args: &BuildArgs) -> Result<()> {
             )
         })?;
     }
-    if let (Some((module_name, decl_name)), Some(source)) = (&js_ssr_names, &js_ssr_source) {
-        fs::write(out_dir.join(module_name), source).with_context(|| {
+    if let (Some((module_name, decl_name)), Some(module)) = (&js_ssr_names, &js_ssr_module) {
+        fs::write(out_dir.join(module_name), &module.code).with_context(|| {
             format!(
                 "Failed to write {} to {}",
                 Path::new(module_name).display(),
                 out_dir.display()
             )
         })?;
-        fs::write(out_dir.join(decl_name), webui::emit_js_ssr_declaration()).with_context(
-            || {
-                format!(
-                    "Failed to write {} to {}",
-                    Path::new(decl_name).display(),
-                    out_dir.display()
-                )
-            },
-        )?;
+        fs::write(out_dir.join(decl_name), &module.declaration).with_context(|| {
+            format!(
+                "Failed to write {} to {}",
+                Path::new(decl_name).display(),
+                out_dir.display()
+            )
+        })?;
     }
     if let Some(client_out) = js_client_output {
         webui::write_js_client_files(modules_out, client_out).with_context(|| {
@@ -2220,6 +2218,8 @@ mod tests {
         assert!(mjs.contains("export function renderPartial("));
         assert!(!mjs.contains("new Function("));
         assert!(!mjs.contains("eval("));
+        assert!(!mjs.contains("prepareLocalePack"));
+        assert!(!fs::read_to_string(&dmts_path).unwrap().contains("Locale"));
 
         // Custom .bin output path derives matching .ssr.mjs/.ssr.d.mts stem.
         let custom_out = TempDir::new().unwrap();
@@ -2266,6 +2266,39 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            app_dir.path().join("index.html"),
+            "<html><head></head><body>{{@hello name}}</body></html>",
+        )
+        .unwrap();
+        run(&BuildArgs {
+            out: ts_check_dir.path().join("localized.bin"),
+            ..custom_args
+        })
+        .unwrap();
+        fs::copy(
+            ts_check_dir.path().join("localized.ssr.d.mts"),
+            ts_check_dir.path().join("other.ssr.d.mts"),
+        )
+        .unwrap();
+        let linked = std::process::Command::new("node")
+            .current_dir(ts_check_dir.path())
+            .args([
+                "--input-type=module",
+                "--eval",
+                r#"import * as plain from './protocol.ssr.mjs';
+import { prepareLocalePack } from './localized.ssr.mjs';
+import assert from 'node:assert/strict';
+assert.equal('prepareLocalePack' in plain, false);
+assert.equal(typeof prepareLocalePack, 'function');"#,
+            ])
+            .output()
+            .expect("link emitted SSR modules");
+        assert!(
+            linked.status.success(),
+            "ESM linking failed: {}",
+            String::from_utf8_lossy(&linked.stderr)
+        );
+        fs::write(
             ts_check_dir.path().join("package.json"),
             r#"{"type":"module"}"#,
         )
@@ -2298,6 +2331,13 @@ mod tests {
   type StreamingSession,
 } from "./protocol.ssr.mjs";
 import { render as renderCustom } from "./custom-app.ssr.mjs";
+import * as localized from "./localized.ssr.mjs";
+import { prepareLocalePack, type PreparedLocalePack } from "./localized.ssr.mjs";
+import { render as otherRender } from "./other.ssr.mjs";
+// @ts-expect-error A plain module has no named locale preparation export.
+import { prepareLocalePack as plainPrepare } from "./protocol.ssr.mjs";
+// @ts-expect-error The private type brand has no corresponding runtime export.
+import { preparedLocalePackBrand } from "./localized.ssr.mjs";
 
 const opts: RenderOptions = { requestPath: "/", nonce: "n" };
 const html: string = render({ msg: "hi" }, opts);
@@ -2309,6 +2349,35 @@ const partial: string = renderPartial({ msg: "hi" }, "index.html", "/", "");
 const toks: string[] = tokens();
 const customHtml: string = renderCustom({ msg: "hi" });
 void [html, bytes, step, partial, toks, customHtml];
+
+const server = { id: "build", locale: "en", messages: [["Hello ", 0, "!"]] } as const;
+const localePack: PreparedLocalePack = prepareLocalePack(server);
+const request = { name: "Ada" };
+localized.render(request, { localePack });
+localized.renderToBytes(request, { localePack: prepareLocalePack(JSON.stringify(server)) });
+localized.renderStreaming(request, chunk => void chunk, { localePack });
+localized.streamResponse({ localePack }).start(request);
+localized.renderPartial(request, undefined, "/", "", { localePack });
+// @ts-expect-error Plain render options do not take a locale pack.
+render(request, { localePack });
+// @ts-expect-error Plain stream options do not take a locale pack.
+streamResponse({ localePack });
+// @ts-expect-error Plain partials do not have a locale parameter.
+renderPartial(request, undefined, "/", "", { localePack });
+// @ts-expect-error Localized options require a prepared handle, not the release input.
+localized.render(request, { localePack: server });
+// @ts-expect-error Each generated module owns its handle brand.
+otherRender(request, { localePack });
+// @ts-expect-error A localized render cannot omit options.
+localized.render(request);
+// @ts-expect-error Passing other render options does not replace localePack.
+localized.renderToBytes(request, { nonce: "n" });
+// @ts-expect-error One-shot streaming also requires a pack.
+localized.renderStreaming(request, () => {});
+// @ts-expect-error A streaming session must bind its locale at creation.
+localized.streamResponse();
+// @ts-expect-error Localized partials require the fifth argument.
+localized.renderPartial(request, undefined, "/", "");
 "#,
         )
         .unwrap();

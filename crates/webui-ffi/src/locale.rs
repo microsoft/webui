@@ -79,8 +79,7 @@ pub unsafe extern "C" fn webui_locale_pack_destroy(locale_ptr: *mut webui_locale
     }
 }
 
-// None selects the legacy state input. An explicit NULL must never silently
-// fall back to state after a failed pack creation.
+// Unlocalized entry points omit the handle. An explicit NULL is always an error.
 pub(super) unsafe fn borrow<'a>(
     ptr: Option<*const webui_locale_pack_t>,
 ) -> Result<Option<&'a PreparedLocalePack>, ()> {

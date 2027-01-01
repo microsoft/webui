@@ -349,7 +349,7 @@ export interface JsSsrOptions {
 export interface JsSsrOutput {
   /** Generated ESM SSR module source (`*.ssr.mjs`). */
   code: string;
-  /** Static TypeScript declaration source (`*.ssr.d.mts`). */
+  /** TypeScript declaration source matching this module's exports (`*.ssr.d.mts`). */
   declaration: string;
 }
 
@@ -555,7 +555,7 @@ export interface I18nLocalePack {
 
 /** Compiled release packs returned by {@link compileLocale}. */
 export interface CompiledLocale {
-  /** Server pack for `protocol.prepareLocalePack()` or `state.$webui.i18n` (never inline into browser JS). */
+  /** Input to `protocol.prepareLocalePack()`, not request state or client data. */
   server: I18nLocalePack;
   /** Client packs keyed by `scope.id`. */
   client: Record<string, I18nLocalePack>;

@@ -82,7 +82,6 @@ pub struct SessionOptions {
     /// Optional client style-resource inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
     pub style_inventory: Option<String>,
     /// Immutable server translations pinned independently of request state.
-    #[cfg(feature = "prepared-locale")]
     pub locale_pack: Option<crate::PreparedLocalePack>,
 }
 
@@ -98,13 +97,11 @@ impl SessionOptions {
             body_inject: None,
             inventory: None,
             style_inventory: None,
-            #[cfg(feature = "prepared-locale")]
             locale_pack: None,
         }
     }
 
     /// Share a prepared locale pack until this session is released.
-    #[cfg(feature = "prepared-locale")]
     #[must_use]
     pub fn with_locale_pack(mut self, pack: &crate::PreparedLocalePack) -> Self {
         self.locale_pack = Some(pack.clone());
@@ -228,10 +225,7 @@ impl StreamingSession {
         options: SessionOptions,
         #[cfg(feature = "shards")] resident: Option<Arc<crate::shards::store::ResidentSnapshot>>,
     ) -> Result<Self> {
-        #[cfg(feature = "prepared-locale")]
-        if let Some(pack) = &options.locale_pack {
-            pack.check_build(protocol.build_id())?;
-        }
+        protocol.check_locale(options.locale_pack.as_ref())?;
         let _ = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory.as_deref(),
@@ -642,7 +636,6 @@ fn render_options(options: &SessionOptions) -> RenderOptions<'_> {
         mpa_navigation: None,
         inventory: options.inventory.as_deref(),
         style_inventory: options.style_inventory.as_deref(),
-        #[cfg(feature = "prepared-locale")]
         locale_pack: options.locale_pack.as_ref(),
     }
 }

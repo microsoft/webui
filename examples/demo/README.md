@@ -67,6 +67,7 @@ plugin = "webui"                    # plugin identifier (see WebUI docs)
 source = "src"                      # Source directory
 servedir = "dist"                   # Static assets directory
 state = "data/state.json"           # Optional state file
+locale-pack = [".i18n-server/en/server.json"] # Optional, repeat for API-selected languages
 theme = "@microsoft/webui-examples-theme"  # Optional theme
 css = "style"                             # Optional CSS strategy
 projection-manifest = ["dist/webui-projection.json"] # Optional, repeatable CLI values

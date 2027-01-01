@@ -241,21 +241,22 @@ render, and `webui_last_error()` explains why.
 The `$webui` object is excluded from client state, but its HTML is emitted
 into the document. No extra API call is needed.
 
-For one-off [localized renders](/learn/directives/signals#localized-messages),
-pass the selected `server.json` from [`webui i18n`](/reference/cli/#webui-i18n)
-as the `$webui.i18n` object, not an encoded string. For repeated renders,
-use a [prepared pack](#prepared-locale-packs) instead.
-
 **Safety.** HTML injection values are written verbatim with no escaping, exactly like the
 Rust `head_inject` / `body_inject` options. Never let untrusted request input
 reach the `$webui` key.
 
 ### Prepared locale packs
 
-Prepare once from a compiled UTF-8 `server.json` byte range, not a
-null-terminated state wrapper, catalog or client pack. A host that resolves
-strings natively can produce the same ordered server pack. WebUI owns its
-copy after creation; the source bytes can be released.
+For [localized renders](/learn/directives/signals#localized-messages), prepare
+once from the UTF-8 bytes of `server.json` from
+[`webui i18n`](/reference/cli/#webui-i18n), not a state wrapper, catalog or
+client pack. A native host can generate a table mapping the manifest's server
+slots to native resource IDs, resolve the strings in that order and supply
+the same compiled pack. For example, a two-label pack is
+`{"id":"<buildId>","locale":"en","messages":["Open","Close"]}`.
+Use the release compiler for patterns and plurals; the renderer does not
+interpret native format strings. The source bytes can be released after
+creation.
 
 ```c
 // Once per build, translation release, locale and wording variant.
@@ -284,8 +285,10 @@ webui_locale_pack_destroy(pack);
 ```
 
 Different requests can use different immutable handles with the same protocol
-and handler. A mismatched build, null locale handle or `$webui.i18n` in the
-initial state is an error. Other settings such as `$webui.bodyEnd` still work.
+and handler. Builds with server messages require the `*_with_locale` calls.
+A mismatched build, a missing handle or `$webui.i18n` in request state or
+patches is an error. Other settings such as `$webui.bodyEnd` still work.
+Keep user-specific choices in arguments or conditions, not a shared pack.
 
 - `webui_protocol_render_partial_with_locale(protocol, pack, state_json, &options, inventory_hex)`
   uses the entry and path to select resources for localized lazy gates. Release

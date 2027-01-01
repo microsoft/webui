@@ -1,5 +1,7 @@
 {
   "app.heading": "Immutable Localization",
+  "fixed.before": "Known prefix: ",
+  "fixed.after": " (fixed suffix)",
   "empty": "",
   "echo": "{value}",
   "quote.banner": "Notice: {text}",

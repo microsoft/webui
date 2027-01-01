@@ -220,6 +220,22 @@ pub(crate) enum SessionStateInput<'a> {
     BorrowedTape(JsonTape<'a>),
 }
 
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+impl SessionStateInput<'_> {
+    fn root(&self) -> StateRef<'_> {
+        match self {
+            #[cfg(feature = "serde-json")]
+            Self::Borrowed(value) => StateRef::from_json_value(value),
+            #[cfg(feature = "serde-json")]
+            Self::Owned(value) => StateRef::from_json_value(value),
+            #[cfg(feature = "streaming-tape")]
+            Self::Tape(tape) => tape.root(),
+            #[cfg(feature = "streaming-tape")]
+            Self::BorrowedTape(tape) => tape.root(),
+        }
+    }
+}
+
 #[cfg(feature = "serde-json")]
 impl<'a> From<StreamingState<'a>> for SessionStateInput<'a> {
     fn from(state: StreamingState<'a>) -> Self {
@@ -327,10 +343,7 @@ impl WebUIHandler {
         one_shot: bool,
     ) -> Result<StreamingResponse<'a, W>> {
         protocol.ensure_style_metadata()?;
-        #[cfg(feature = "prepared-locale")]
-        if let Some(pack) = options.locale_pack {
-            pack.check_build(protocol.build_id())?;
-        }
+        protocol.check_locale(options.locale_pack)?;
         let _ = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory,
@@ -378,7 +391,6 @@ impl WebUIHandler {
                 mpa_navigation: options.mpa_navigation,
                 inventory: options.inventory,
                 style_inventory: options.style_inventory,
-                #[cfg(feature = "prepared-locale")]
                 locale_pack: options.locale_pack,
             },
             sink: StreamingSink::new(writer),
@@ -594,102 +606,9 @@ impl PersistentRenderState {
     }
 }
 
-/// Maximum non-pack slack bytes allowed when pinning a superseded request tape
-/// solely for `$webui.i18n`. Larger superseded tapes have only the raw
-/// `$webui.i18n` span compacted into a standalone tape so the old request drops.
-#[cfg(feature = "streaming-tape")]
-const MAX_PINNED_I18N_TAPE_SLACK_BYTES: usize = 4096;
-
-/// Immutable `$webui.i18n` locale pack pinned at streaming `start`.
-///
-/// Later `resume` overlays may update ordinary state (and non-i18n `$webui`
-/// fields such as `assetBase`), but cannot replace or inject the document's
-/// locale pack. Nonlocalized streams store `Absent` with zero allocation, and
-/// tape-backed streams share the base `Arc<OwnedJsonTape>` until a rebase would
-/// leave disproportionate superseded request bytes pinned.
-enum FrozenI18nPack {
-    Unset,
-    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
-    Absent,
-    #[cfg(feature = "streaming-tape")]
-    Tape(Arc<OwnedJsonTape>),
-    #[cfg(feature = "streaming-tape")]
-    StandaloneTape(Box<OwnedJsonTape>),
-    #[cfg(feature = "serde-json")]
-    Json(Value),
-}
-
-impl FrozenI18nPack {
-    #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
-    fn capture(state: &mut SessionState) -> Self {
-        #[cfg(feature = "serde-json")]
-        if let Some(pack) = state.take_json_i18n() {
-            return Self::Json(pack);
-        }
-        #[cfg(feature = "streaming-tape")]
-        if let Some(tape) = state.retained_base_tape() {
-            if crate::i18n::ResolvedLocalePack::source(tape.root()).is_some() {
-                return Self::Tape(Arc::clone(tape));
-            }
-        }
-        Self::Absent
-    }
-
-    /// Release a superseded request tape after `state` rebases onto a new base
-    /// tape when pinning the old tape would retain disproportionate slack.
-    #[cfg(feature = "streaming-tape")]
-    fn release_superseded_tape(&mut self, state: &SessionState) -> Result<()> {
-        let Self::Tape(tape) = self else {
-            return Ok(());
-        };
-        if state
-            .retained_base_tape()
-            .is_some_and(|base| Arc::ptr_eq(base, tape))
-        {
-            return Ok(());
-        }
-        let Some(raw_pack) = tape
-            .root()
-            .as_object()
-            .and_then(|root| root.get(crate::STATE_INJECT_KEY))
-            .and_then(StateRef::as_object)
-            .and_then(|webui| webui.get_raw_json("i18n"))
-        else {
-            return Err(HandlerError::Invariant(
-                "lost pinned streaming locale pack".into(),
-            ));
-        };
-        let slack = tape.raw_json().len().saturating_sub(raw_pack.len());
-        if slack <= MAX_PINNED_I18N_TAPE_SLACK_BYTES && slack.saturating_mul(4) <= raw_pack.len() {
-            return Ok(());
-        }
-        let compact = OwnedJsonTape::parse_str(raw_pack)
-            .map_err(super::snapshot::borrowed_tape_parse_error)?;
-        *self = Self::StandaloneTape(Box::new(compact));
-        Ok(())
-    }
-
-    fn as_pack_source(&self) -> Option<StateRef<'_>> {
-        match self {
-            Self::Unset => None,
-            #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
-            Self::Absent => Some(StateRef::null()),
-            #[cfg(feature = "streaming-tape")]
-            Self::Tape(tape) => Some(
-                crate::i18n::ResolvedLocalePack::source(tape.root()).unwrap_or_else(StateRef::null),
-            ),
-            #[cfg(feature = "streaming-tape")]
-            Self::StandaloneTape(tape) => Some(tape.root()),
-            #[cfg(feature = "serde-json")]
-            Self::Json(value) => Some(StateRef::from_json_value(value)),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct StepState<'state> {
     state_ref: StateRef<'state>,
-    i18n_pack_source: Option<StateRef<'state>>,
     #[cfg(feature = "serde-json")]
     root_json_value: Option<&'state Value>,
 }
@@ -698,7 +617,6 @@ pub(crate) struct SessionCore {
     pub(crate) vm: ContinuationVm,
     state_plan: Option<Arc<ContinuationStatePlan>>,
     frozen_state: SessionState,
-    frozen_i18n: FrozenI18nPack,
     started: bool,
     pub(crate) done: bool,
     failed: bool,
@@ -821,7 +739,6 @@ impl SessionCore {
             vm: ContinuationVm::new_at_slot(entry_slot, component_count),
             state_plan,
             frozen_state: SessionState::empty(),
-            frozen_i18n: FrozenI18nPack::Unset,
             started: false,
             done: false,
             failed: false,
@@ -852,22 +769,8 @@ impl SessionCore {
         let plan = self.state_plan.as_ref().ok_or_else(|| {
             HandlerError::Invariant("streaming session is missing its state plan".to_string())
         })?;
-        #[cfg(feature = "prepared-locale")]
-        if call.options.locale_pack.is_some() {
-            let root = match &state {
-                #[cfg(feature = "serde-json")]
-                SessionStateInput::Borrowed(value) => StateRef::from_json_value(value),
-                #[cfg(feature = "serde-json")]
-                SessionStateInput::Owned(value) => StateRef::from_json_value(value),
-                #[cfg(feature = "streaming-tape")]
-                SessionStateInput::Tape(tape) => tape.root(),
-                #[cfg(feature = "streaming-tape")]
-                SessionStateInput::BorrowedTape(tape) => tape.root(),
-            };
-            crate::i18n::ResolvedLocalePack::reject_duplicate(root)?;
-        }
+        crate::i18n::reject_state_pack(state.root())?;
         self.frozen_state.init(state, plan)?;
-        self.frozen_i18n = FrozenI18nPack::capture(&mut self.frozen_state);
         self.started = true;
         self.run_step(call, StepGoal::NextBoundary, None)
     }
@@ -914,6 +817,8 @@ impl SessionCore {
         let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
         if let Some(state) = state {
+            #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+            crate::i18n::reject_state_pack(state.root())?;
             let plan = self.state_plan.as_ref().ok_or_else(|| {
                 HandlerError::Invariant("streaming session is missing its state plan".to_string())
             })?;
@@ -922,9 +827,6 @@ impl SessionCore {
                 plan,
                 &mut self.streaming.range_state.changed_keys,
             )?;
-            #[cfg(feature = "streaming-tape")]
-            self.frozen_i18n
-                .release_superseded_tape(&self.frozen_state)?;
             self.record_state_change(changed)?;
         }
         match kind {
@@ -992,10 +894,6 @@ impl SessionCore {
                 "the streaming response has already started",
             ));
         }
-        #[cfg(feature = "prepared-locale")]
-        if call.options.locale_pack.is_some() {
-            crate::i18n::ResolvedLocalePack::reject_duplicate(state)?;
-        }
         self.started = true;
         self.streaming.one_shot = true;
         let handler = call.handler;
@@ -1004,7 +902,6 @@ impl SessionCore {
             call,
             StepState {
                 state_ref: state,
-                i18n_pack_source: None,
                 #[cfg(feature = "serde-json")]
                 root_json_value: json_value,
             },
@@ -1096,12 +993,12 @@ impl SessionCore {
             return Err(state_update_type_error());
         }
         let target = self.vm.validate_update(instance_id)?;
+        crate::i18n::reject_state_pack(patch)?;
         let handler = call.handler;
         let result = self.with_context(
             call,
             StepState {
                 state_ref: patch,
-                i18n_pack_source: None,
                 #[cfg(feature = "serde-json")]
                 root_json_value: json_patch,
             },
@@ -1114,7 +1011,6 @@ impl SessionCore {
         if result.is_err() {
             self.failed = true;
             self.frozen_state = SessionState::empty();
-            self.frozen_i18n = FrozenI18nPack::Unset;
         }
         result
     }
@@ -1149,14 +1045,12 @@ impl SessionCore {
         ) -> Result<StreamStatus>,
     ) -> Result<StreamStatus> {
         let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
-        let i18n = std::mem::replace(&mut self.frozen_i18n, FrozenI18nPack::Unset);
         let result = {
             let view = state.view();
             self.with_context(
                 call,
                 StepState {
                     state_ref: view.as_state_ref(),
-                    i18n_pack_source: i18n.as_pack_source(),
                     #[cfg(feature = "serde-json")]
                     root_json_value: view.as_json_value(),
                 },
@@ -1173,7 +1067,6 @@ impl SessionCore {
                 }
                 if !status.done {
                     self.frozen_state = state;
-                    self.frozen_i18n = i18n;
                 }
                 self.done = status.done;
                 self.awaiting_advance = awaiting_advance_on_open && !status.done;
@@ -1196,7 +1089,6 @@ impl SessionCore {
         let deferred = self.vm.take_deferred(instance_id)?;
         let declaration_id = deferred.target.declaration_id;
         let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
-        let i18n = std::mem::replace(&mut self.frozen_i18n, FrozenI18nPack::Unset);
         let SessionCall {
             handler,
             protocol,
@@ -1254,7 +1146,6 @@ impl SessionCore {
                 direct_call,
                 StepState {
                     state_ref: view.as_state_ref(),
-                    i18n_pack_source: i18n.as_pack_source(),
                     #[cfg(feature = "serde-json")]
                     root_json_value: view.as_json_value(),
                 },
@@ -1296,7 +1187,6 @@ impl SessionCore {
                 dispatch_call,
                 StepState {
                     state_ref: view.as_state_ref(),
-                    i18n_pack_source: i18n.as_pack_source(),
                     #[cfg(feature = "serde-json")]
                     root_json_value: view.as_json_value(),
                 },
@@ -1368,7 +1258,6 @@ impl SessionCore {
         match commit_result {
             Ok(()) => {
                 self.frozen_state = state;
-                self.frozen_i18n = i18n;
                 self.awaiting_advance = false;
                 Ok(StreamStatus {
                     boundary: None,
@@ -1400,7 +1289,6 @@ impl SessionCore {
     ) -> Result<T> {
         let StepState {
             state_ref,
-            i18n_pack_source,
             #[cfg(feature = "serde-json")]
             root_json_value,
         } = step_state;
@@ -1414,12 +1302,6 @@ impl SessionCore {
         } = call;
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
         let state_inject = crate::StateInject::resolve(state_ref)?;
-        let i18n_pack_source = i18n_pack_source.map(crate::i18n::LocalePackSource::Frozen);
-        #[cfg(feature = "prepared-locale")]
-        let i18n_pack_source = options
-            .locale_pack
-            .map(crate::i18n::LocalePackSource::Prepared)
-            .or(i18n_pack_source);
         let render = &mut self.render;
         let mut streaming =
             StreamingRenderState::new(&mut self.streaming, protocol.component_reachability());
@@ -1475,8 +1357,7 @@ impl SessionCore {
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
-            locale_pack: None,
-            i18n_pack_source,
+            locale_pack: options.locale_pack,
             head_end_emitted: render.head_end_emitted,
             body_start_emitted: render.body_start_emitted,
             component_asset_styles_emitted: render.component_asset_styles_emitted,

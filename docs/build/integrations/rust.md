@@ -538,9 +538,9 @@ For [localized templates](/learn/directives/signals#localized-messages),
 `BuildResult::i18n_manifest` contains the `I18nManifest`. Call
 `webui::compile_locale(&manifest, "en", &catalog)` at release time with a
 `serde_json::Value` catalog, or use [`webui i18n`](/reference/cli/#webui-i18n).
-One protocol serves all languages. For repeated rendering, prepare the
-compiled `server.json` **outside** the request path. The `prepared-locale`
-feature of `microsoft-webui-handler` enables this API and is on by default.
+One protocol serves all languages. If the build contains server messages,
+prepare the compiled `server.json` **outside** the request path. This API
+is available without extra Cargo features.
 
 ```rust
 let locale = protocol.prepare_locale_pack(&server_json)?;
@@ -551,17 +551,25 @@ handler.render(&protocol, &request_state, &options, &mut writer)?;
 `PreparedLocalePack` is `Send + Sync`; clones share storage. Cache by
 protocol build, translation release, full language tag and wording variant.
 Use `heap_bytes()` to budget the native storage once per pack, not per clone.
-For [AOT Rust](#aot-rust-codegen) without a loaded protocol, prepare with
-`webui::PreparedLocalePack::from_json(page::build_id(), &server_json)`.
-The same options work for buffered and streaming rendering. For a host-owned
+For [AOT Rust](#aot-rust-codegen) without a loaded protocol, use the
+localized module's `page::prepare_locale_pack(&server_json)?`.
+Pass the same options for buffered rendering, `stream_response` and
+`render_partial_with_options`. A loaded `Protocol` also accepts
+`prepare_partial_with_options` for owned state or
+`render_partial_json_with_options` for serialized state. For a host-owned
 `StreamingSession`, use `SessionOptions::new(entry, path).with_locale_pack(&locale)`.
 The session retains its selection while later steps supply message arguments.
 
-For one-off renders, pass the `server` object as `$webui.i18n` in initial
-state instead. Supplying both sources or using a pack from another build
-fails before any HTML is written. Other `$webui` settings remain per request.
-Use `RenderOptions::new` and `SessionOptions::new` rather than exhaustive
-struct literals; the new optional `locale_pack` field defaults to `None`.
+Missing or wrong-build handles fail before any HTML is written, even if
+the first message is in a later boundary. Do not put `$webui.i18n` in
+initial state or patches. Other `$webui` settings remain per request.
+Builds without server messages can omit the handle.
+
+When emitting a JavaScript SSR module from Rust, use
+`webui::JsSsrModule::from_protocol(&result.protocol, &options)` or
+`webui::JsSsrModule::from_bytes(&bytes, &options)` with `JsSsrOptions`.
+Publish the returned `code` and `declaration` together. The types match
+the [module's locale API](/build/integrations/node#localized-messages).
 
 `assetBase` overrides the build's `BuildOptions::asset_base` for this response:
 stylesheet links are prefixed with it, the document head carries it as
@@ -790,7 +798,7 @@ component.
 | Field / builder | Type | Description |
 |---|---|---|
 | `RenderOptions::new(entry_id, request_path)` | constructor | Entry fragment + route-matching path |
-| `with_locale_pack(&PreparedLocalePack)` | builder | Use the matching immutable server pack instead of `state.$webui.i18n` |
+| `with_locale_pack(&PreparedLocalePack)` | builder | Bind the matching prepared pack for a localized build |
 | `with_nonce(&str)` | builder | CSP nonce reflected onto inline `<script>` tags (including the `<script type="importmap">` tags that register Module-strategy CSS). Empty string normalises to `None`. |
 | `with_head_inject(&str)` | builder | Raw HTML emitted immediately before `</head>` at the parser's structural boundary (see [Streaming SSR](#streaming-ssr)). |
 | `with_body_inject(&str)` | builder | Raw HTML emitted immediately before `</body>`. Same structural-boundary contract. |

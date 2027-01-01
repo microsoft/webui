@@ -173,7 +173,7 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
         let args_expr = format_message_args_expr(msg, scope);
         let _ = writeln!(
             self.out,
-            "{indent}ctx.locale_pack()?.write_escaped({}u32, {args_expr}, out)?;",
+            "{indent}ctx.locale_pack.write_escaped({}u32, {args_expr}, out)?;",
             msg.slot
         );
     }
@@ -2032,13 +2032,13 @@ pub(crate) fn emit_template_attr_fill(
                 if speculative {
                     let _ = writeln!(
                         out,
-                        "{indent}if !__pack.append_if_ready({}u32, {args_expr}, &mut {buf_expr})? {{ break 'attr aot::PropValue::Absent; }}",
+                        "{indent}if !ctx.locale_pack.append_if_ready({}u32, {args_expr}, &mut {buf_expr})? {{ break 'attr aot::PropValue::Absent; }}",
                         msg.slot
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "{indent}ctx.locale_pack()?.append_raw({}u32, {args_expr}, &mut {buf_expr})?;",
+                        "{indent}ctx.locale_pack.append_raw({}u32, {args_expr}, &mut {buf_expr})?;",
                         msg.slot
                     );
                 }

@@ -34,7 +34,7 @@ import {
   type PreparedBuild,
   type RequiredStyleCapability,
 } from '@microsoft/webui/build.js';
-import { Protocol } from '@microsoft/webui';
+import { Protocol, type PreparedLocalePack } from '@microsoft/webui';
 
 export interface RenderedFixture {
   /** Fixture directory name (e.g. "counter"). */
@@ -305,21 +305,6 @@ function createFixtureBuildOptions(
   };
 }
 
-function attachServerI18n(stateJson: string, serverPack: unknown): string {
-  const parsed = JSON.parse(stateJson) as Record<string, unknown>;
-  const existingWebui =
-    parsed.$webui && typeof parsed.$webui === 'object' && !Array.isArray(parsed.$webui)
-      ? (parsed.$webui as Record<string, unknown>)
-      : {};
-  return JSON.stringify({
-    ...parsed,
-    $webui: {
-      ...existingWebui,
-      i18n: serverPack,
-    },
-  });
-}
-
 function finalizeRenderedFixture(
   name: string,
   result: BuildResult,
@@ -335,7 +320,8 @@ function finalizeRenderedFixture(
     );
   }
 
-  let serverPack: unknown;
+  const protocol = new Protocol(result.protocol, scriptPath ? { plugin: 'webui' } : undefined);
+  let localePack: PreparedLocalePack | undefined;
   let i18nPacks: Map<string, string> | undefined;
   if (i18n) {
     if (!result.i18nManifest) {
@@ -344,7 +330,7 @@ function finalizeRenderedFixture(
       );
     }
     const compiled = compileLocale(result.i18nManifest, i18n.locale, i18n.catalog);
-    serverPack = compiled.server;
+    localePack = protocol.prepareLocalePack(compiled.server);
     const clientEntries = Object.entries(compiled.client);
     if (clientEntries.length > 0) {
       i18nPacks = new Map<string, string>();
@@ -354,10 +340,6 @@ function finalizeRenderedFixture(
     }
   }
 
-  const prepareState = (rawState: string): string =>
-    serverPack !== undefined ? attachServerI18n(rawState, serverPack) : rawState;
-
-  const protocol = new Protocol(result.protocol, scriptPath ? { plugin: 'webui' } : undefined);
   const scriptTag = scriptPath ? `<script type="module" src="${scriptPath}"></script>` : '';
   const inject = (source: string): string => {
     if (!scriptTag) return source;
@@ -366,11 +348,10 @@ function finalizeRenderedFixture(
       ? source + scriptTag
       : source.slice(0, bodyEnd) + scriptTag + source.slice(bodyEnd);
   };
-  const html = inject(protocol.render(prepareState(state), { entry: renderEntry }).toString('utf8'));
-  const rerender = retainProtocol
-    ? (nextState: string): string =>
-      inject(protocol.render(prepareState(nextState), { entry: renderEntry }).toString('utf8'))
-    : undefined;
+  const options = { entry: renderEntry, localePack };
+  const render = (rawState: string): string =>
+    inject(protocol.render(rawState, options).toString('utf8'));
+  const html = render(state);
 
   let packs: Map<string, string> | undefined;
   for (const pack of result.lazyPackFiles) {
@@ -381,9 +362,9 @@ function finalizeRenderedFixture(
     (styles ??= new Map()).set(result.cssFiles[i], result.cssFiles[i + 1]);
   }
   const rendered: RenderedFixture = { name, html };
-  if (rerender) {
+  if (retainProtocol) {
     rendered.protocol = protocol;
-    rendered.render = rerender;
+    rendered.render = render;
   }
   if (packs) rendered.packs = packs;
   if (styles) rendered.styles = styles;

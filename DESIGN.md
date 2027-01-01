@@ -128,10 +128,13 @@ assigns slots independently for the server graph and each browser consumer.
 A release step checks translations against those slots, folds constant
 operands and emits data, not executable translation code. The product selects
 and loads one release and language per document, including worker renders.
-Native hosts can prepare and share the immutable server pack independently
-of the protocol and request state. Each response binds its own pack, not a
-mutable language on the shared renderer. Streaming retains the selection
-across suspensions, even when the host evicts its cached copy.
+Every localized renderer admits its server pack once against the build's
+complete slot and operand contract. A split protocol retains this contract
+in the shell even when no route bodies are resident. Only the resulting
+immutable handle participates in rendering; translations are not request
+state. A document, its partial navigation requests and its suspended
+boundaries use the same selection. There is no mutable language on a shared
+renderer, and eviction by the host does not invalidate an active stream.
 Only ordinary scoped operands participate in projection and reactive updates.
 An adopted label needs no work; a label that can be created later is prepared
 on an inert template before cloning. Registration can outlive its locale data,
@@ -251,7 +254,7 @@ reconstruct and expose JSON for debugging, but hosts render `CompactProtocol`
 directly with zero `compiler-ir` runtime tax. Schema evolution is explicit and
 fail-closed: unknown section IDs, non-zero header flags, and mismatched
 magic/version bytes are rejected, so any wire change (including additive
-sections) bumps `PROTOCOL_V2_VERSION` or the 8-byte magic, and stale artifacts
+sections) bumps the affected envelope's version or 8-byte magic, and stale artifacts
 fail fast with an actionable `webui build` rebuild error.
 [`specs/protocol-wire.md`](specs/protocol-wire.md) and
 `crates/webui-protocol/src/compact/` define the exact binary layout.

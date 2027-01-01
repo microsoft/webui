@@ -16,9 +16,7 @@ categories = ["web-programming", "template-engine"]
 name = "webui_handler"
 
 [features]
-default = ["streaming-tape", "prepared-locale", "fast-plugins", "derive", "compiler-ir", "serde-json"]
-# Native server-pack preparation is independent of the JSON state adapter.
-prepared-locale = ["full-ssr"]
+default = ["streaming-tape", "fast-plugins", "derive", "compiler-ir", "serde-json"]
 # Retain immutable OwnedJsonTape snapshots across streaming steps (host bindings).
 streaming-tape = ["microsoft-webui-state/owned-tape-ref", "full-ssr"]
 # FAST v2/v3 hydration marker plugins (omitted by browser WASM handler builds).

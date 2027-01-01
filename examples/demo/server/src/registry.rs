@@ -25,6 +25,8 @@ pub(crate) struct ServerConfig {
     pub binary: Option<String>,
     pub args: Option<Vec<String>>,
     pub state: Option<String>,
+    #[serde(rename = "locale-pack", default)]
+    pub locale_packs: Vec<String>,
     pub theme: Option<String>,
     pub css: Option<String>,
     #[serde(rename = "projection-manifest", default)]
@@ -68,6 +70,7 @@ pub(crate) enum AppRunConfig {
         source: String,
         servedir: String,
         state: Option<String>,
+        locale_packs: Vec<String>,
         theme: Option<String>,
         css: Option<String>,
         projection_manifests: Vec<String>,
@@ -132,6 +135,7 @@ pub(crate) fn discover(apps_dir: &Path, base_port: u16) -> anyhow::Result<Vec<Ap
                 source: config.server.source.unwrap_or_else(|| "src".to_string()),
                 servedir: config.server.servedir.unwrap_or_else(|| "dist".to_string()),
                 state: config.server.state,
+                locale_packs: config.server.locale_packs,
                 theme: config.server.theme,
                 css: config.server.css,
                 projection_manifests: config.server.projection_manifests,

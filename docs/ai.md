@@ -308,9 +308,11 @@ safe integer for the count. Use only text, `title`, `label`, `placeholder`,
 `alt`, `aria-label` or `aria-description`. No translation HTML.
 
 Compile the selected catalog against the build's `i18nManifest` before
-publication. Supply the server pack via `$webui.i18n` or reuse a prepared
-server pack in [Rust](/build/integrations/rust), [Node](/build/integrations/node#localized-messages)
-or the [C ABI](/build/integrations/ffi#prepared-locale-packs), never both. For localized client
+publication. For server messages, **prepare `server.json` once**, separately
+from state. Use the matching handle for HTML, partials and streams in
+[Rust](/build/integrations/rust), [Node or AOT JS](/build/integrations/node#localized-messages),
+the [C ABI](/build/integrations/ffi#prepared-locale-packs) or
+[WASM](/build/integrations/wasm#prepared-locale-packs). For localized client
 modules, configure `@microsoft/webui-framework/i18n.js` once per document
 with `{ locale, load }` and await `prepareI18n(i18nScopes)` before activating
 the entry or registering a component asset that exports `i18nScopes`.
@@ -1696,8 +1698,8 @@ and roots used to render the route still carry their whole values.
 
 ### Reserved `$webui` state
 
-The top-level `"$webui"` object is reserved for trusted host metadata:
-the optional compiled `i18n` server pack and these document settings:
+The top-level `"$webui"` object is reserved for trusted host metadata.
+Do not put translations in it. Its document settings are:
 
 ```json
 {
@@ -2030,6 +2032,7 @@ webui build ./src --out ./dist --plugin=webui --minify
 
 # For localized builds, compile one release pack per language
 webui i18n --manifest ./dist/i18n-manifest.json --locale en --catalog ./locales/en.json --out ./packs/en
+webui serve ./src --plugin=webui --minify --state ./data/state.json --locale-pack ./packs/en/server.json
 
 # Optional: also emit a zero-addon AOT ESM SSR module (protocol.ssr.mjs + .d.mts)
 # Note: rejects protocols with <if lazy> or virtualized <for> repeats; omit and use native SSR for those (see CLI reference).
@@ -2071,8 +2074,8 @@ not the root:
 
 - **Programmatic AOT JS SSR:** pass `emitJsSsr: true` to `build({ appDir, emitJsSsr: true })`
   or `prepared.finish({ emitJsSsr: true })` to receive `result.jsSsr`
-  (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) without re-decoding
-  `protocol.bin`, or call `emitJsSsr(protocolBytes, { plugin, defaultEntry })`
+  (`.ssr.mjs`) and matching `result.jsSsrDeclaration` (`.ssr.d.mts`),
+  or call `emitJsSsr(protocolBytes, { plugin, defaultEntry })`
   to emit `{ code, declaration }` from existing `protocol.bin` bytes.
 - **Opt-in route-split protocol shards (Service Workers & edge WASM):** long-lived
   servers should keep loading monolithic `protocol.bin`. For memory-constrained

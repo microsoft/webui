@@ -11,11 +11,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use webui_handler::aot_runtime::ResolvedLocalePack;
+use webui_handler::aot_runtime::PreparedLocalePack;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryMode, HandlerError, JsonTapeBuf, OwnedJsonTape, Protocol, RenderOptions,
-    ResponseWriter, SessionOptions, StateRef, StateSource, StreamingSession, WebUIHandler,
+    BoundaryMode, FlushWriter, HandlerError, JsonTapeBuf, OwnedJsonTape, PatchedStateObject,
+    Protocol, RenderOptions, ResponseWriter, SessionOptions, StateRef, StreamingSession,
+    WebUIHandler,
 };
 use webui_protocol::i18n::{MessageArg, MessageUse, MessageValue, MAX_COUNT};
 use webui_protocol::web_ui_fragment::Fragment;
@@ -33,6 +34,12 @@ impl ResponseWriter for StringWriter {
     }
 
     fn end(&mut self) -> webui_handler::Result<()> {
+        Ok(())
+    }
+}
+
+impl FlushWriter for StringWriter {
+    fn flush(&mut self) -> webui_handler::Result<()> {
         Ok(())
     }
 }
@@ -77,39 +84,33 @@ fn render_html(
 }
 
 fn format_message(
-    state: StateRef<'_>,
-    build_id: &str,
+    pack: &PreparedLocalePack,
     slot: u32,
     args: &[Option<StateRef<'_>>],
 ) -> webui_handler::Result<String> {
     let mut text = String::new();
-    ResolvedLocalePack::resolve(state, build_id)?.append_raw(slot, args, &mut text)?;
+    pack.append_raw(slot, args, &mut text)?;
     Ok(text)
 }
 
 #[test]
 fn aot_reexport_and_cldr_plurals_work() {
-    let state = json!({
-        "$webui": {
-            "i18n": {
-                "id": "build-ru",
-                "locale": "ru",
-                "messages": [
-                    {
-                        "n": 0,
-                        "=0": "Нет файлов",
-                        "one": ["", 0, " файл"],
-                        "few": ["", 0, " файла"],
-                        "many": ["", 0, " файлов"],
-                        "other": ["", 0, " файла (other)"]
-                    },
-                    ["Constant folded: ", 0, " / ", 2, ""]
-                ]
-            }
-        }
+    let server = json!({
+        "id": "build-ru",
+        "locale": "ru",
+        "messages": [
+            {
+                "n": 0,
+                "=0": "Нет файлов",
+                "one": ["", 0, " файл"],
+                "few": ["", 0, " файла"],
+                "many": ["", 0, " файлов"],
+                "other": ["", 0, " файла (other)"]
+            },
+            ["Constant folded: ", 0, " / ", 2, ""]
+        ]
     });
-    let sr = state.as_state_ref();
-    let pack = ResolvedLocalePack::resolve(sr, "build-ru").unwrap();
+    let pack = PreparedLocalePack::from_slots("build-ru", &server.to_string(), &[1, 5]).unwrap();
     let mut writer = StringWriter(String::new());
     for (count, expected) in [
         (0, "Нет файлов"),
@@ -125,8 +126,7 @@ fn aot_reexport_and_cldr_plurals_work() {
     // Constant slot 1 is passed as None and never read; slots 0 and 2 are read.
     assert_eq!(
         format_message(
-            sr,
-            "build-ru",
+            &pack,
             1,
             &[Some(StateRef::bool(true)), None, Some(StateRef::float(3.5))],
         )
@@ -137,82 +137,24 @@ fn aot_reexport_and_cldr_plurals_work() {
 
 #[test]
 fn format_message_rejects_malformed_plurals_and_unknown_locale() {
-    // Missing `other` branch
-    let missing_other = json!({
-        "$webui": { "i18n": { "id": "b1", "locale": "en", "messages": [{ "n": 0, "one": "1" }] } }
-    });
-    assert!(matches!(
-        format_message(
-            missing_other.as_state_ref(),
-            "b1",
-            0,
-            &[Some(StateRef::uint(2))]
-        ),
-        Err(HandlerError::InvalidState(_))
-    ));
-
-    // Nested plural object is forbidden (no recursion)
-    let nested_plural = json!({
-        "$webui": {
-            "i18n": {
-                "id": "b1",
-                "locale": "en",
-                "messages": [{ "n": 0, "other": { "n": 0, "other": "nested" } }]
-            }
-        }
-    });
-    assert!(matches!(
-        format_message(
-            nested_plural.as_state_ref(),
-            "b1",
-            0,
-            &[Some(StateRef::uint(2))]
-        ),
-        Err(HandlerError::InvalidState(_))
-    ));
-
-    // Unknown locale has no implicit English fallback
-    let unknown_locale = json!({
-        "$webui": {
-            "i18n": {
-                "id": "b1",
-                "locale": "zz-ZZ",
-                "messages": [{ "n": 0, "=0": "Zero", "other": "Other" }]
-            }
-        }
-    });
-    // Exact =0 still wins before locale rules
-    assert_eq!(
-        format_message(
-            unknown_locale.as_state_ref(),
-            "b1",
-            0,
-            &[Some(StateRef::uint(0))]
-        )
-        .unwrap(),
-        "Zero"
-    );
-    // Count 2 needs CLDR rule -> explicit error
-    assert!(matches!(
-        format_message(
-            unknown_locale.as_state_ref(),
-            "b1",
-            0,
-            &[Some(StateRef::uint(2))]
-        ),
-        Err(HandlerError::InvalidState(_))
-    ));
-
-    // Invalid plural counts (null, string, negative, float, > MAX_COUNT)
-    let valid_pack = json!({
-        "$webui": {
-            "i18n": {
-                "id": "b1",
-                "locale": "en",
-                "messages": [{ "n": 0, "one": "1", "other": "many" }]
-            }
-        }
-    });
+    // Invalid branches and unsupported cardinal languages are rejected
+    // before any count is known, even if one exact case would have worked.
+    for json in [
+        r#"{"id":"b1","locale":"en","messages":[{"n":0,"one":"1"}]}"#,
+        r#"{"id":"b1","locale":"en","messages":[{"n":0,"other":{"n":0,"other":"nested"}}]}"#,
+        r#"{"id":"b1","locale":"zz-ZZ","messages":[{"n":0,"=0":"Zero","other":"Other"}]}"#,
+    ] {
+        assert!(matches!(
+            PreparedLocalePack::from_slots("b1", json, &[1]),
+            Err(HandlerError::InvalidState(_))
+        ));
+    }
+    let valid_pack = PreparedLocalePack::from_slots(
+        "b1",
+        r#"{"id":"b1","locale":"en","messages":[{"n":0,"one":"1","other":"many"}]}"#,
+        &[1],
+    )
+    .unwrap();
     for bad in [
         None,
         Some(StateRef::null()),
@@ -223,7 +165,7 @@ fn format_message_rejects_malformed_plurals_and_unknown_locale() {
         Some(StateRef::uint(MAX_COUNT + 1)),
     ] {
         assert!(matches!(
-            format_message(valid_pack.as_state_ref(), "b1", 0, &[bad]),
+            format_message(&valid_pack, 0, &[bad]),
             Err(HandlerError::TypeError(_))
         ));
     }
@@ -336,26 +278,29 @@ fn ssr_renders_text_loops_attrs_forwarded_props_and_escapes_once() {
             { "name": "a&b", "count": 0 },
             { "name": "<c>", "count": 1 }
         ],
-        "$webui": {
-            "i18n": {
-                "id": "sha256:test-build-id",
-                "locale": "en",
-                "messages": [
-                    "Downloads & <Archive>",
-                    {
-                        "n": 0,
-                        "=0": ["Empty: ", 1, " [fixed]"],
-                        "one": ["One: ", 1, " (", 0, ")"],
-                        "other": ["Many: ", 1, " (", 0, ")"]
-                    },
-                    ["Remove \"", 0, "\""],
-                    ["Hello ", 0, "!"]
-                ]
-            }
-        }
     });
-
-    let html = render_html(&handler, &protocol, &state).unwrap();
+    let server = json!({
+        "id": "sha256:test-build-id",
+        "locale": "en",
+        "messages": [
+            "Downloads & <Archive>",
+            {
+                "n": 0,
+                "=0": ["Empty: ", 1, " [fixed]"],
+                "one": ["One: ", 1, " (", 0, ")"],
+                "other": ["Many: ", 1, " (", 0, ")"]
+            },
+            ["Remove \"", 0, "\""],
+            ["Hello ", 0, "!"]
+        ]
+    });
+    let pack = protocol.prepare_locale_pack(&server.to_string()).unwrap();
+    let options = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
+    let mut writer = StringWriter(String::new());
+    handler
+        .render(&protocol, &state, &options, &mut writer)
+        .unwrap();
+    let html = writer.0;
 
     // Static message escaped once (raw rendering forbidden).
     assert!(
@@ -385,7 +330,7 @@ fn ssr_renders_text_loops_attrs_forwarded_props_and_escapes_once() {
         "{html}"
     );
 
-    // Reserved `$webui.i18n` MUST NOT leak into bootstrap `#webui-data`.
+    // The prepared pack must not leak into bootstrap `#webui-data`.
     assert!(!html.contains("$webui"), "bootstrap leaked $webui: {html}");
     assert!(
         !html.contains("\"i18n\""),
@@ -398,37 +343,35 @@ fn ssr_renders_text_loops_attrs_forwarded_props_and_escapes_once() {
     let tape = tape_buf.parse(&raw_json).unwrap();
     let mut tape_writer = StringWriter(String::new());
     handler
-        .render(
-            &protocol,
-            &tape,
-            &RenderOptions::new("index.html", "/"),
-            &mut tape_writer,
-        )
+        .render(&protocol, &tape, &options, &mut tape_writer)
         .unwrap();
     assert_eq!(tape_writer.0, html);
 
-    #[cfg(feature = "prepared-locale")]
+    // Layer request data over a shared base without ever putting the catalog
+    // in either object, including when the patch replaces the host metadata.
+    let patch = json!({"user":{"name":"Grace"}, "$webui":{"bodyEnd":"<!--tail-->"}});
+    let layers = PatchedStateObject::new(
+        tape.root().as_object().unwrap(),
+        StateRef::from_json_value(&patch).as_object().unwrap(),
+    );
+    let mut layered = StringWriter(String::new());
+    handler
+        .render(&protocol, &layers, &options, &mut layered)
+        .unwrap();
+    assert!(layered.0.contains("Hello Grace!"));
+    assert!(layered.0.contains("<!--tail-->"));
+    assert!(layered.0.contains("Empty: a&amp;b [fixed]"));
+    assert!(!layered.0.contains("\"messages\""));
+
     {
-        let pack = protocol
-            .prepare_locale_pack(&state["$webui"]["i18n"].to_string())
-            .unwrap();
-        let options = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
         let mut request = state.clone();
-        request.as_object_mut().unwrap().remove("$webui");
         let mut prepared = StringWriter(String::new());
-        handler
-            .render(&protocol, &request, &options, &mut prepared)
-            .unwrap();
-        assert_eq!(prepared.0, html);
         let partial = protocol
             .render_partial_with_options(request.clone(), &options)
             .unwrap();
-        assert_eq!(
-            partial,
-            protocol
-                .render_partial(state.clone(), "index.html", "/", "")
-                .unwrap()
-        );
+        assert!(protocol
+            .render_partial(state.clone(), "index.html", "/", "")
+            .is_err());
         assert_eq!(
             partial,
             protocol
@@ -447,12 +390,14 @@ fn ssr_renders_text_loops_attrs_forwarded_props_and_escapes_once() {
         assert!(!prepared.0.contains("\"$webui\""));
 
         prepared.0.clear();
+        let legacy = json!({"$webui": {"i18n": server}});
+        assert!(render_html(&handler, &protocol, &legacy).is_err());
         assert!(handler
-            .render(&protocol, &state, &options, &mut prepared)
+            .render(&protocol, &legacy, &options, &mut prepared)
             .is_err());
         assert!(prepared.0.is_empty());
         assert!(protocol
-            .prepare_partial_with_options(state.clone(), &options)
+            .prepare_partial_with_options(legacy, &options)
             .is_err());
         assert!(protocol
             .render_partial_json_with_options(r#"{"\u0024webui":{"i18\u006e":null}}"#, &options)
@@ -475,19 +420,12 @@ fn ssr_renders_text_loops_attrs_forwarded_props_and_escapes_once() {
     ));
 
     // Mismatched build_id fails with typed InvalidState.
-    let wrong_id = json!({
-        "code": "X",
-        "user": { "name": "Ada" },
-        "items": [],
-        "$webui": { "i18n": { "id": "wrong", "locale": "en", "messages": ["A"] } }
-    });
     assert!(matches!(
-        render_html(&handler, &protocol, &wrong_id),
+        protocol.prepare_locale_pack(r#"{"id":"wrong","locale":"en","messages":["A"]}"#),
         Err(HandlerError::InvalidState(_))
     ));
 }
 
-#[cfg(feature = "prepared-locale")]
 #[test]
 fn prepared_pack_rejects_incompatible_input_before_any_output() {
     fn shareable<T: Send + Sync>() {}
@@ -506,6 +444,8 @@ fn prepared_pack_rejects_incompatible_input_before_any_output() {
         r#"{"id":"old","locale":"en","messages":["test"]}"#,
         r#"{"id":"new","locale":"en_US","messages":["test"]}"#,
         r#"{"id":"new","locale":"en","messages":[]}"#,
+        r#"{"id":"new","locale":"en","messages":["A","unexpected"]}"#,
+        r#"{"id":"new","locale":"en","messages":[["not folded"]]}"#,
         r#"{"id":"new","locale":"en","messages":[["x",0]]}"#,
         r#"{"id":"new","locale":"en","messages":[["x",16,""]]}"#,
         r#"{"id":"new","locale":"en","messages":[["x",0,""]]}"#,
@@ -521,14 +461,29 @@ fn prepared_pack_rejects_incompatible_input_before_any_output() {
             "{invalid}"
         );
     }
-    let previous = webui_handler::PreparedLocalePack::from_json(
+    let previous = PreparedLocalePack::from_slots(
         "old",
         r#"{"id":"old","locale":"en","messages":["previous"]}"#,
+        &[0],
     )
     .unwrap();
     let options = RenderOptions::new("index.html", "/").with_locale_pack(&previous);
     let handler = Arc::new(WebUIHandler::new());
     let mut output = StringWriter(String::new());
+    let missing = RenderOptions::new("index.html", "/");
+    assert!(handler
+        .render(&protocol, &json!({}), &missing, &mut output)
+        .is_err());
+    assert!(output.0.is_empty());
+    assert!(protocol
+        .render_partial_json("{}", "index.html", "/", "")
+        .is_err());
+    assert!(StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&protocol),
+        SessionOptions::new("index.html", "/")
+    )
+    .is_err());
     assert!(handler
         .render(&protocol, &json!({}), &options, &mut output)
         .is_err());
@@ -544,7 +499,6 @@ fn prepared_pack_rejects_incompatible_input_before_any_output() {
     .is_err());
 }
 
-#[cfg(feature = "prepared-locale")]
 #[test]
 fn prepared_storage_drops_the_source_and_validates_unselected_branches() {
     let programs: Vec<_> = (0..10_000)
@@ -557,10 +511,11 @@ fn prepared_storage_drops_the_source_and_validates_unselected_branches() {
     let mut input = json!({"id":"test", "locale":"en", "messages":programs});
     let raw = input.to_string();
     let tape = OwnedJsonTape::parse_str(&raw).unwrap();
-    let pack = webui_handler::PreparedLocalePack::from_json("test", &raw).unwrap();
+    let masks = vec![1; 10_000];
+    let pack = PreparedLocalePack::from_slots("test", &raw, &masks).unwrap();
     assert!(pack.heap_bytes() < tape.heap_bytes() * 3 / 4);
     input["unused"] = json!("x".repeat(1 << 20));
-    let large = webui_handler::PreparedLocalePack::from_json("test", &input.to_string()).unwrap();
+    let large = PreparedLocalePack::from_slots("test", &input.to_string(), &masks).unwrap();
     assert_eq!(large.heap_bytes(), pack.heap_bytes());
     for invalid in [
         json!({"n":0,"one":"1"}),
@@ -569,8 +524,35 @@ fn prepared_storage_drops_the_source_and_validates_unselected_branches() {
         json!({"n":0,"other":"ok","one":{"n":0,"other":"nested"}}),
     ] {
         let json = json!({"id":"test","locale":"en","messages":[invalid]}).to_string();
-        assert!(webui_handler::PreparedLocalePack::from_json("test", &json).is_err());
+        assert!(PreparedLocalePack::from_slots("test", &json, &[1]).is_err());
     }
+}
+
+#[test]
+fn prepared_pack_enforces_release_limits_even_on_unused_plural_forms() {
+    let prepare = |program: &Value| {
+        let raw = json!({"id":"b", "locale":"en", "messages":[program]}).to_string();
+        PreparedLocalePack::from_slots("b", &raw, &[1])
+    };
+    let mut parts = vec![json!("")];
+    for _ in 0..1024 {
+        parts.extend([json!(0), json!("")]);
+    }
+    let mut program = json!({"n":0,"one":parts,"other":"many"});
+    assert!(prepare(&program).is_ok());
+    program["one"]
+        .as_array_mut()
+        .unwrap()
+        .extend([json!(0), json!("")]);
+    assert!(prepare(&program).is_err());
+
+    program = json!({"n":0,"other":"many"});
+    for count in 0..255 {
+        program[format!("={count}")] = json!("exact");
+    }
+    assert!(prepare(&program).is_ok());
+    program["=255"] = json!("too many");
+    assert!(prepare(&program).is_err());
 }
 
 #[test]
@@ -592,13 +574,20 @@ fn nonlocalized_render_and_partial_state_do_not_require_or_leak_pack() {
     let protocol = Protocol::new(ir);
     let handler = WebUIHandler::new();
 
-    // No `$webui.i18n` needed for nonlocalized renders.
     let html = render_html(&handler, &protocol, &json!({ "title": "Plain" })).unwrap();
     assert_eq!(html, "<p>Plain</p>");
+    let invalid = json!({"$webui":{"i18n": null}});
+    assert!(render_html(&handler, &protocol, &invalid).is_err());
+    assert!(protocol
+        .render_partial_json(&invalid.to_string(), "index.html", "/", "")
+        .is_err());
+    assert!(protocol
+        .render_partial(invalid, "index.html", "/", "")
+        .is_err());
 }
 
 #[test]
-fn streaming_projects_message_paths_and_freezes_initial_locale_pack() {
+fn streaming_projects_message_paths_and_pins_the_prepared_locale() {
     let mut fragments = HashMap::new();
     fragments.insert(
         "index.html".to_string(),
@@ -651,27 +640,43 @@ fn streaming_projects_message_paths_and_freezes_initial_locale_pack() {
     let initial_state = json!({
         "projectedUser": { "name": "Initial" },
         "projectedTip": "Hint",
-        "unreferenced": "should-not-matter",
-        "$webui": {
-            "i18n": {
-                "id": "sha256:stream-i18n",
-                "locale": "en",
-                "messages": [
-                    "Shell Title",
-                    ["Welcome ", 0, "!"],
-                    ["Tip: ", 0, ""]
-                ]
-            }
-        }
+        "unreferenced": "should-not-matter"
     });
+    let pack = protocol
+        .prepare_locale_pack(
+            r#"{
+        "id":"sha256:stream-i18n","locale":"en",
+        "messages":["Shell Title", ["Welcome ",0,"!"], ["Tip: ",0,""]]
+    }"#,
+        )
+        .unwrap();
+    let mut out = StringWriter(String::new());
+    {
+        let options = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
+        let mut borrowed = handler
+            .stream_response(&protocol, &options, &mut out)
+            .unwrap();
+        let id = borrowed
+            .start(&initial_state)
+            .unwrap()
+            .boundary
+            .unwrap()
+            .instance_id;
+        borrowed.resume_current(id, BoundaryMode::Final).unwrap();
+        assert!(borrowed.advance().unwrap().done);
+    }
+    assert!(out
+        .0
+        .contains(r#"<p title="Tip: Hint">Welcome Initial!</p>"#));
+    assert!(!out.0.contains("\"messages\""));
 
-    // 1. Value-based streaming session: later resume tries to swap `$webui.i18n` -> MUST be ignored!
     let mut session = StreamingSession::new(
         Arc::clone(&handler),
         Arc::clone(&protocol),
-        SessionOptions::new("index.html", "/"),
+        SessionOptions::new("index.html", "/").with_locale_pack(&pack),
     )
     .unwrap();
+    assert!(session.start(json!({"$webui":{"i18n":null}})).is_err());
     let start = session.start(&initial_state).unwrap();
     let boundary = start.boundary.unwrap();
     let start_html = String::from_utf8(start.bytes).unwrap();
@@ -691,13 +696,17 @@ fn streaming_projects_message_paths_and_freezes_initial_locale_pack() {
             }
         }
     });
-    let resumed = session
+    assert!(session
         .resume(boundary.instance_id, &hostile_resume, BoundaryMode::Final)
+        .is_err());
+    let patch = json!({"projectedUser":{"name":"Resumed"}});
+    let resumed = session
+        .resume(boundary.instance_id, &patch, BoundaryMode::Final)
         .unwrap();
     let resumed_html = String::from_utf8(resumed.bytes).unwrap();
     assert!(
         resumed_html.contains(r#"<p title="Tip: Hint">Welcome Resumed!</p>"#),
-        "frozen initial pack and projected keys must be preserved: {resumed_html}"
+        "prepared pack and projected keys must be preserved: {resumed_html}"
     );
     assert!(!resumed_html.contains("Bonjour"), "{resumed_html}");
     assert!(!resumed_html.contains("$webui"), "{resumed_html}");
@@ -707,49 +716,37 @@ fn streaming_projects_message_paths_and_freezes_initial_locale_pack() {
     let tail_html = String::from_utf8(tail.bytes).unwrap();
     assert!(!tail_html.contains("$webui"), "{tail_html}");
 
-    #[cfg(feature = "prepared-locale")]
-    {
-        // The host can evict its cached handle after opening a response.
-        let pack = protocol
-            .prepare_locale_pack(&initial_state["$webui"]["i18n"].to_string())
-            .unwrap();
-        let mut prepared = StreamingSession::new(
-            Arc::clone(&handler),
-            Arc::clone(&protocol),
-            SessionOptions::new("index.html", "/").with_locale_pack(&pack),
-        )
-        .unwrap();
-        drop(pack);
-        assert!(prepared.start(&initial_state).is_err());
-        let first = prepared.start(json!({ "projectedTip": "Hint" })).unwrap();
-        assert_eq!(String::from_utf8(first.bytes).unwrap(), start_html);
-        let step = prepared
-            .resume(
-                first.boundary.unwrap().instance_id,
-                &hostile_resume,
-                BoundaryMode::Final,
-            )
-            .unwrap();
-        assert_eq!(String::from_utf8(step.bytes).unwrap(), resumed_html);
-        assert!(prepared.advance().unwrap().done);
-    }
-
-    // 2. Tape-based streaming session: same immutability guarantee for OwnedJsonTape overlays.
-    let mut tape_session =
-        StreamingSession::new(handler, protocol, SessionOptions::new("index.html", "/")).unwrap();
+    // The host cache can evict the pack while a tape-backed stream is open.
+    drop(session);
+    let mut tape_session = StreamingSession::new(
+        handler,
+        protocol,
+        SessionOptions::new("index.html", "/").with_locale_pack(&pack),
+    )
+    .unwrap();
+    drop(pack);
     let init_tape = Arc::new(OwnedJsonTape::from_string(initial_state.to_string()).unwrap());
     let hostile_tape = Arc::new(OwnedJsonTape::from_string(hostile_resume.to_string()).unwrap());
     let t_start = tape_session.start_tape(init_tape).unwrap();
+    assert_eq!(String::from_utf8(t_start.bytes).unwrap(), start_html);
     let t_boundary = t_start.boundary.unwrap();
-    let t_resumed = tape_session
+    assert!(tape_session
         .resume_tape(t_boundary.instance_id, hostile_tape, BoundaryMode::Final)
+        .is_err());
+    let clean_tape = Arc::new(OwnedJsonTape::from_string(patch.to_string()).unwrap());
+    let t_resumed = tape_session
+        .resume_tape(t_boundary.instance_id, clean_tape, BoundaryMode::Updatable)
         .unwrap();
     let t_html = String::from_utf8(t_resumed.bytes).unwrap();
     assert!(
         t_html.contains(r#"<p title="Tip: Hint">Welcome Resumed!</p>"#),
-        "tape streaming must preserve frozen initial locale pack: {t_html}"
+        "tape streaming must preserve the prepared locale: {t_html}"
     );
     assert!(!t_html.contains("Bonjour"), "{t_html}");
+    assert!(tape_session
+        .update(t_boundary.instance_id, &hostile_resume)
+        .is_err());
+    assert!(tape_session.advance().unwrap().done);
 }
 
 #[cfg(feature = "shards")]
@@ -863,6 +860,7 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
 
     let shell_bytes = encode_protocol_shell_deterministic(&ProtocolShell {
         schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+        message_masks: lowered.message_masks,
         catalog: lowered.catalog,
         entry_id: "index.html".to_string(),
         shell_global_slots: lowered.shell_global_slots,
@@ -886,22 +884,20 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
     assert!(protocol.is_sharded());
 
     let handler = WebUIHandler::new();
-    let state = json!({
-        "unread": 3,
-        "$webui": {
-            "i18n": {
-                "id": "sha256:sharded-build",
-                "locale": "en",
-                "messages": [
-                    { "n": 0, "one": "1 unread", "other": ["", 0, " unread"] },
-                    "Mailbox & <Inbox>"
-                ]
-            }
-        }
-    });
-    #[cfg(feature = "prepared-locale")]
+    let state = json!({"unread": 3});
+    // No message resides in this shell. Unloaded route contracts must still
+    // reject missing slots and operand references on static labels.
+    for bad in [r#"["one"]"#, r#"["one",["",0,""]]"#] {
+        let json = format!(r#"{{"id":"sha256:sharded-build","locale":"en","messages":{bad}}}"#);
+        assert!(protocol.prepare_locale_pack(&json).is_err());
+    }
     let locale = protocol
-        .prepare_locale_pack(&state["$webui"]["i18n"].to_string())
+        .prepare_locale_pack(
+            r#"{
+            "id":"sha256:sharded-build", "locale":"en",
+            "messages":[{"n":0,"one":"1 unread","other":["",0," unread"]},"Mailbox & <Inbox>"]
+        }"#,
+        )
         .unwrap();
     protocol.load_shard(1, &shard_bytes).unwrap();
     let mut writer = StringWriter(String::new());
@@ -909,7 +905,7 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
         .render(
             &protocol,
             &state,
-            &RenderOptions::new("index.html", "/mail"),
+            &RenderOptions::new("index.html", "/mail").with_locale_pack(&locale),
             &mut writer,
         )
         .unwrap();
@@ -917,7 +913,6 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
         writer.0,
         r#"<main><webui-route path="/mail" component="mail-view" data-ri="0" active><mail-view><section aria-label="Mailbox &amp; &lt;Inbox&gt;">3 unread</section></mail-view></webui-route></main>"#
     );
-    #[cfg(feature = "prepared-locale")]
     {
         let route = protocol
             .prepare_shard_route(
@@ -935,7 +930,8 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
         let projected = route
             .render_partial_with_options(json!({"unread":3}), &options)
             .unwrap();
-        assert_eq!(projected, route.render_partial(state, "").unwrap());
+        assert!(route.render_partial(state, "").is_err());
+        assert!(!projected.contains("Mailbox"));
         assert_eq!(
             projected,
             route
@@ -946,7 +942,7 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
 }
 
 #[test]
-fn streaming_lazy_css_preload_defers_boundary_message_and_partial_nav_needs_no_pack() {
+fn streaming_and_partial_lazy_css_defer_only_the_missing_operand() {
     use webui_protocol::{ConditionExpr, CssStrategy};
 
     let mut fragments = HashMap::new();
@@ -1050,28 +1046,25 @@ fn streaming_lazy_css_preload_defers_boundary_message_and_partial_nav_needs_no_p
         Box::new(WebUIHydrationPlugin::new())
     }));
 
-    let pack_state = json!({
-        "open": true,
-        "$webui": {
-            "i18n": {
-                "id": "sha256:lazy-i18n",
-                "locale": "en",
-                "messages": [
-                    { "n": 0, "one": "1 file", "other": ["", 0, " files"] }
-                ]
-            }
-        }
-    });
+    let state = json!({"open":true});
+    let pack = protocol
+        .prepare_locale_pack(
+            r#"{
+        "id":"sha256:lazy-i18n", "locale":"en",
+        "messages":[{"n":0,"one":"1 file","other":["",0," files"]}]
+    }"#,
+        )
+        .unwrap();
 
     // 1. Streaming `start()` with pack + `open: true` and NO `n` yet must succeed
     //    (speculative head CSS preload must not fail before the boundary resumes).
     let mut session = StreamingSession::new(
         Arc::clone(&handler),
         Arc::clone(&protocol),
-        SessionOptions::new("index.html", "/"),
+        SessionOptions::new("index.html", "/").with_locale_pack(&pack),
     )
     .unwrap();
-    let start = session.start(&pack_state).unwrap();
+    let start = session.start(&state).unwrap();
     let boundary = start.boundary.unwrap();
     let start_html = String::from_utf8(start.bytes).unwrap();
     assert!(
@@ -1096,29 +1089,34 @@ fn streaming_lazy_css_preload_defers_boundary_message_and_partial_nav_needs_no_p
     let mut bad_session = StreamingSession::new(
         Arc::clone(&handler),
         Arc::clone(&protocol),
-        SessionOptions::new("index.html", "/"),
+        SessionOptions::new("index.html", "/").with_locale_pack(&pack),
     )
     .unwrap();
-    let bad_start = bad_session.start(&pack_state).unwrap();
+    let bad_start = bad_session.start(&state).unwrap();
     let bad_boundary = bad_start.boundary.unwrap();
     assert!(matches!(
         bad_session.resume(bad_boundary.instance_id, json!({}), BoundaryMode::Final),
         Err(HandlerError::TypeError(_))
     ));
 
-    // 3. Partial navigation selects lazy styles without requiring `$webui.i18n`.
+    // 3. Partial selection uses the same pack but does not require the future count.
+    let options = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
     let partial = protocol
-        .prepare_partial(json!({ "open": true }), "index.html", "/", "")
+        .prepare_partial_with_options(state.clone(), &options)
         .unwrap();
     let partial_json = serde_json::to_string(&partial).unwrap();
     assert!(
         partial_json.contains("styles/lazy-child.css"),
-        "partial navigation should select active lazy CSS without i18n pack: {partial_json}"
+        "partial navigation should select active lazy CSS: {partial_json}"
     );
-    let mut stale = pack_state;
-    stale["$webui"]["i18n"]["id"] = json!("previous-release");
+    assert_eq!(
+        protocol
+            .render_partial_json_with_options(&state.to_string(), &options)
+            .unwrap(),
+        partial_json
+    );
     assert!(matches!(
-        protocol.prepare_partial(stale, "index.html", "/", ""),
+        protocol.prepare_partial(state, "index.html", "/", ""),
         Err(HandlerError::InvalidState(_))
     ));
 }
@@ -1162,28 +1160,29 @@ fn streaming_tape_rebase_releases_superseded_large_tape_and_preserves_pack() {
     let protocol = Arc::new(Protocol::new(ir));
     let handler = Arc::new(WebUIHandler::new());
 
-    // Initial tape: tiny `$webui.i18n` pack + ~64 KiB `rows` payload.
+    let pack = protocol
+        .prepare_locale_pack(
+            r#"{
+        "id":"sha256:rebase-i18n","locale":"en",
+        "messages":["Shell Title",["Hello ",0,"!"]]
+    }"#,
+        )
+        .unwrap();
     let big_payload = "x".repeat(64 * 1024);
     let initial_json = json!({
         "name": "Initial",
-        "rows": [big_payload],
-        "$webui": {
-            "i18n": {
-                "id": "sha256:rebase-i18n",
-                "locale": "en",
-                "messages": [
-                    "Shell Title",
-                    ["Hello ", 0, "!"]
-                ]
-            }
-        }
+        "rows": [big_payload]
     })
     .to_string();
     let init_tape = Arc::new(OwnedJsonTape::from_string(initial_json).unwrap());
     let weak_init = Arc::downgrade(&init_tape);
 
-    let mut session =
-        StreamingSession::new(handler, protocol, SessionOptions::new("index.html", "/")).unwrap();
+    let mut session = StreamingSession::new(
+        handler,
+        protocol,
+        SessionOptions::new("index.html", "/").with_locale_pack(&pack),
+    )
+    .unwrap();
     let start = session.start_tape(init_tape).unwrap();
     let boundary = start.boundary.unwrap();
     assert!(
@@ -1209,13 +1208,13 @@ fn streaming_tape_rebase_releases_superseded_large_tape_and_preserves_pack() {
     // Superseded 64 KiB initial tape must be completely released, not pinned!
     assert!(
         weak_init.upgrade().is_none(),
-        "superseded large initial tape must not remain pinned by FrozenI18nPack"
+        "superseded large initial tape must not remain pinned by translations"
     );
 
     let resumed_html = String::from_utf8(resumed.bytes).unwrap();
     assert!(
         resumed_html.contains("<p>Hello Resumed!</p>"),
-        "compacted frozen pack must still render after rebase: {resumed_html}"
+        "the prepared pack must still render after rebase: {resumed_html}"
     );
 
     let tail = session.advance().unwrap();

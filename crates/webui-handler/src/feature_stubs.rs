@@ -208,7 +208,7 @@ pub(crate) mod lazy {
         pub(crate) resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
         pub(crate) index: &'protocol LazyIndex,
         pub(crate) state: StateRef<'state>,
-        pub(crate) i18n_pack_source: Option<crate::i18n::LocalePackSource<'state>>,
+        pub(crate) locale_pack: Option<&'state crate::PreparedLocalePack>,
         pub(crate) entry: &'protocol str,
         pub(crate) request_path: &'protocol str,
         pub(crate) routes: &'protocol route_matcher::CompiledRouteIndex,

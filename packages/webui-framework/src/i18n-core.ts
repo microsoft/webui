@@ -19,6 +19,8 @@ import type { AotHtmlBox } from './element/aot-types.js';
 
 /** Maximum number of positional/named message arguments supported per message. */
 export const MAX_MESSAGE_ARGS = 16;
+const MAX_MESSAGE_INSERTIONS = 1024;
+const MAX_PLURAL_FORMS = 256;
 
 /** Alternating literal string and numeric argument index parts (`odd` length >= 1). */
 export type MessageParts = readonly (string | number)[];
@@ -122,8 +124,8 @@ function isCldrCategory(key: string): boolean {
 
 function validateParts(raw: unknown[], scopeId: string, slot: number): readonly (string | number)[] {
   const len = raw.length;
-  if (len === 0 || (len & 1) === 0) {
-    fail(`Invalid i18n parts program at slot ${slot} in scope "${scopeId}": expected odd-length array.`);
+  if ((len & 1) === 0 || len > 2 * MAX_MESSAGE_INSERTIONS + 1) {
+    fail(`Invalid i18n parts program at slot ${slot} in scope "${scopeId}": expected an odd-length array with at most ${MAX_MESSAGE_INSERTIONS} insertions.`);
   }
   const copy = new Array<string | number>(len);
   for (let i = 0; i < len; i++) {
@@ -154,7 +156,8 @@ function validatePlural(
   scopeId: string,
   slot: number,
 ): CompiledPlural {
-  if (!Object.hasOwn(raw, 'n') || !isArgIndex(raw.n)) {
+  const n = Object.hasOwn(raw, 'n') ? raw.n : undefined;
+  if (!isArgIndex(n)) {
     fail(`Invalid i18n plural selector "n" at slot ${slot} in scope "${scopeId}".`);
   }
   if (!Object.hasOwn(raw, 'other')) {
@@ -163,7 +166,10 @@ function validatePlural(
   let exact: Map<number, CompiledBranch> | undefined;
   let categories: Record<string, CompiledBranch> | undefined;
   let other: CompiledBranch | undefined;
-  const keys = Object.keys(raw);
+  const keys = Object.getOwnPropertyNames(raw);
+  if (keys.length > MAX_PLURAL_FORMS + 1) {
+    fail(`Too many i18n plural forms at slot ${slot} in scope "${scopeId}": maximum ${MAX_PLURAL_FORMS}.`);
+  }
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
     if (key === 'n') continue;
@@ -186,7 +192,7 @@ function validatePlural(
     fail(`Missing mandatory "other" plural branch at slot ${slot} in scope "${scopeId}".`);
   }
   if (categories) Object.freeze(categories);
-  return Object.freeze({ n: raw.n, e: exact, c: categories, o: other });
+  return Object.freeze({ n, e: exact, c: categories, o: other });
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -343,7 +349,11 @@ export function prepareI18n(ids: readonly string[]): Promise<void> {
     }
   }
   if (!single) return Promise.resolve();
-  return list ? Promise.all(list).then(() => undefined) : single;
+  if (len === 1) return single;
+  // A sibling that was already ready can be collected while the rest load.
+  return (list ? Promise.all(list) : single).then(() => {
+    if (!lazyBridge.r(ids)) fail('Preparation of i18n scopes was cancelled by collection.');
+  });
 }
 
 function evictScopeHandle(scope: I18nScope): void {

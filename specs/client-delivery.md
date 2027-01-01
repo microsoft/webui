@@ -70,7 +70,11 @@ The delivery layer does not negotiate language or store message programs.
 The route index exposes `getRouteI18nScopes(path)` when it has localized
 deltas or boundaries. It uses the same path matcher as the code loader.
 This reports route dependencies only. A style inventory or a registered
-module cannot acknowledge a locale pack.
+module cannot acknowledge a locale pack. A boundary loader that requires
+data must complete successfully even when its custom element is already
+defined. Failed preparation must not hide the current route to mount a
+pending or error view. Code-only boundaries retain the existing fallback
+to an already registered element.
 
 ### Style readiness
 

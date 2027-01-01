@@ -5,16 +5,17 @@ import { createServer } from 'node:http';
 import { readFileSync, statSync } from 'node:fs';
 
 const SUPPORTED_LOCALES = new Set(['en', 'es']);
-const initialState = JSON.parse(readFileSync(new URL('../data/state.json', import.meta.url), 'utf8'));
+const stateUrl = new URL('../data/state.json', import.meta.url);
 const releaseUrl = new URL('../.i18n-server/release.json', import.meta.url);
 
 function loadServerRelease(previous) {
-  const mtimeMs = statSync(releaseUrl).mtimeMs;
-  if (previous && previous.mtimeMs === mtimeMs) {
+  const { mtimeNs, ino } = statSync(releaseUrl, { bigint: true });
+  if (previous && previous.mtimeNs === mtimeNs && previous.ino === ino) {
     return previous;
   }
-  const parsed = JSON.parse(readFileSync(releaseUrl, 'utf8'));
-  return { mtimeMs, release: parsed.release, packs: parsed.packs };
+  const { release, packIds } = JSON.parse(readFileSync(releaseUrl, 'utf8'));
+  const initialState = JSON.parse(readFileSync(stateUrl, 'utf8'));
+  return { mtimeNs, ino, release, packIds, initialState };
 }
 
 function normalizeLocale(raw) {
@@ -31,14 +32,11 @@ function json(response, status, value) {
   response.end(JSON.stringify(value));
 }
 
-/**
- * Serves domain state plus the reserved `$webui.i18n` server pack for SSR.
- * WebUI strips `$webui` before emitting `#webui-data`, so the server pack is
- * never serialized into the browser document.
- */
-export function createStateServer({ serverPacks, release = '0000000000000000' } = {}) {
+// The product owns language selection. Only a content digest crosses to the
+// CLI, which already has the prepared server packs for this build.
+export function createStateServer({ loadRelease = loadServerRelease } = {}) {
   // The dev launcher starts the API before the first client build.
-  let cachedRelease = serverPacks ? { mtimeMs: -1, release, packs: serverPacks } : undefined;
+  let cachedRelease;
   return createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     if (request.method !== 'GET') {
@@ -52,26 +50,25 @@ export function createStateServer({ serverPacks, release = '0000000000000000' } 
     }
     if (url.pathname === '/' || url.pathname === '/index.html') {
       const locale = normalizeLocale(url.searchParams.get('lang'));
-      if (!serverPacks) {
-        try {
-          cachedRelease = loadServerRelease(cachedRelease);
-        } catch (error) {
-          console.error('Cannot load compiled server translations:', error);
-          json(response, 503, { error: 'Build the i18n example before requesting a page.' });
-          return;
-        }
+      try {
+        cachedRelease = loadRelease(cachedRelease);
+      } catch (error) {
+        console.error('Cannot load the i18n release:', error);
+        json(response, 503, { error: 'Build the i18n example before requesting a page.' });
+        return;
       }
-      const serverPack = cachedRelease?.packs?.[locale];
-      if (!serverPack) {
-        json(response, 500, { error: `Missing compiled server i18n pack for locale "${locale}".` });
+      const packId = cachedRelease?.packIds?.[locale];
+      if (typeof cachedRelease?.release !== 'string' || !/^[0-9a-f]{16}$/.test(cachedRelease.release)
+        || typeof packId !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(packId)) {
+        json(response, 500, { error: `Missing or invalid release metadata for locale "${locale}".` });
         return;
       }
       const state = {
-        ...initialState,
+        ...cachedRelease.initialState,
         language: locale,
         i18nRelease: cachedRelease.release,
-        $webui: { i18n: serverPack },
       };
+      response.setHeader('X-WebUI-Locale-Pack', packId);
       json(response, 200, { state });
       return;
     }

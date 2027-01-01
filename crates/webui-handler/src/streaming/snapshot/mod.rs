@@ -99,18 +99,6 @@ impl SessionState {
         }
     }
 
-    /// Move `$webui.i18n` out of an owned JSON snapshot without cloning it.
-    #[cfg(feature = "serde-json")]
-    pub(crate) fn take_json_i18n(&mut self) -> Option<Value> {
-        let Self::Json(Value::Object(root)) = self else {
-            return None;
-        };
-        let Value::Object(webui) = root.get_mut(crate::STATE_INJECT_KEY)? else {
-            return None;
-        };
-        webui.remove("i18n")
-    }
-
     #[cfg(all(test, feature = "serde-json"))]
     #[allow(clippy::panic)]
     pub(crate) fn as_json(&self) -> &Value {
@@ -572,7 +560,7 @@ fn non_object_snapshot_error() -> HandlerError {
 #[cfg(feature = "streaming-tape")]
 #[cold]
 #[inline(never)]
-pub(super) fn borrowed_tape_parse_error(error: webui_state::TapeError) -> HandlerError {
+fn borrowed_tape_parse_error(error: webui_state::TapeError) -> HandlerError {
     HandlerError::Invariant(format!(
         "failed to materialize streaming state tape: {error}"
     ))

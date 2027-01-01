@@ -83,6 +83,15 @@ export { parseQuery, filterQuery, WebUIRouteElement };
 
 const SSR_PRELOAD_SELECTOR = 'link[data-webui-ssr-preload]';
 
+function loadBoundary(tag: string): Promise<void> | undefined {
+  const load = window.__webui?._lb;
+  const task = load?.(tag);
+  if (!task || load?.requiresData) return task;
+  return task.catch((error: unknown) => {
+    if (!customElements.get(tag)) throw error;
+  });
+}
+
 interface PartialReadResult {
   readonly data: StreamingPartialResponse | null;
   readonly hasDeferredReader: boolean;
@@ -562,27 +571,14 @@ export class WebUIRouter {
         } else {
           const pendingBoundary = this.config.boundaries?.pending(this.activeChain, requestPath);
           if (pendingBoundary && !pendingBoundary.keepAlive) {
-            this.pendingTimer = setTimeout(() => {
+            this.pendingTimer = setTimeout(async () => {
               if (boundaryGen !== this.boundaryGeneration) return;
               this.pendingTimer = null;
               try {
-                const pending = this.pendingState();
-                const mount = (): void => {
-                  if (
-                    thisGen === this.navGeneration &&
-                    boundaryGen === this.boundaryGeneration
-                  ) {
-                    pending.mountPending(
-                      pendingBoundary.component,
-                      pendingBoundary.container,
-                    );
-                  }
-                };
-                const lb = (window.__webui as { _lb?: (t: string) => Promise<void> | undefined } | undefined)?._lb?.(
-                  pendingBoundary.component,
-                );
-                if (lb) void lb.then(mount, () => { if (customElements.get(pendingBoundary.component)) mount(); });
-                else mount();
+                const ready = loadBoundary(pendingBoundary.component);
+                if (ready) await ready;
+                if (thisGen !== this.navGeneration || boundaryGen !== this.boundaryGeneration) return;
+                this.pendingState().mountPending(pendingBoundary.component, pendingBoundary.container);
               } catch (error) {
                 if (error instanceof DOMException && error.name === 'AbortError') return;
                 console.error('[Router] Pending UI preparation failed:', error);
@@ -599,19 +595,12 @@ export class WebUIRouter {
             if (errorBoundary) {
               const errorBoundaryGen = this.invalidateBoundaryState(boundaryGen);
               if (errorBoundaryGen === null) return;
-              const pending = this.pendingState();
-              const lb = (window.__webui as { _lb?: (t: string) => Promise<void> | undefined } | undefined)?._lb?.(
-                errorBoundary.component,
-              );
-              if (lb) {
-                try {
-                  await lb;
-                } catch {
-                  if (!customElements.get(errorBoundary.component)) {
-                    console.warn('[Router] Navigation fetch failed for:', requestPath);
-                    return;
-                  }
-                }
+              try {
+                const ready = loadBoundary(errorBoundary.component);
+                if (ready) await ready;
+              } catch (error) {
+                console.warn('[Router] Error UI preparation failed:', requestPath, error);
+                return;
               }
               if (
                 thisGen !== this.navGeneration ||
@@ -619,7 +608,7 @@ export class WebUIRouter {
               ) {
                 return;
               }
-              pending.mountError(
+              this.pendingState().mountError(
                 errorBoundary.component,
                 {
                   error: 'Navigation failed',

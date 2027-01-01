@@ -39,8 +39,10 @@ pub const PROTOCOL_V2_MAGIC: [u8; 8] = *b"\x00WUPR002";
 pub const PROTOCOL_SHELL_V2_MAGIC: [u8; 8] = *b"\x00WUSHL02";
 /// Route-split `WUP2` shard magic header (Step 3 composition).
 pub const PROTOCOL_SHARD_V2_MAGIC: [u8; 8] = *b"\x00WUSHD02";
-/// Current `WUP2` binary format version.
+/// Current `WUP2` binary format version for monolithic `WUPR002` and shard `WUSHD02`.
 pub const PROTOCOL_V2_VERSION: u16 = 3;
+/// Current `WUP2` binary format version for route-split shell `WUSHL02`.
+pub const PROTOCOL_SHELL_V2_VERSION: u16 = 4;
 
 // ── Section IDs (strictly ascending in WUP2 streams) ────────────────────
 pub(crate) const SEC_HEADER: u8 = 0x01;
@@ -366,6 +368,115 @@ impl CompactBodyBlock {
         let e = s.saturating_add(message.args_len as usize);
         self.message_args.get(s..e).unwrap_or(&[])
     }
+
+    pub(crate) fn message_live_mask(&self, message: &CompactMessage) -> crate::Result<u16> {
+        const _: () = assert!(crate::i18n::MAX_MESSAGE_ARGS <= u16::BITS as usize);
+        let args_len = message.args_len as usize;
+        if args_len > crate::i18n::MAX_MESSAGE_ARGS {
+            return Err(message_mask_error(format!(
+                "message slot {} has {args_len} args (max {})",
+                message.slot,
+                crate::i18n::MAX_MESSAGE_ARGS
+            )));
+        }
+        let start = message.args_start as usize;
+        let end = start.checked_add(args_len).ok_or_else(|| {
+            message_mask_error(format!("message slot {} args span overflow", message.slot))
+        })?;
+        let args = self.message_args.get(start..end).ok_or_else(|| {
+            message_mask_error(format!("message slot {} args out of range", message.slot))
+        })?;
+        let mut mask = 0u16;
+        for (idx, arg) in args.iter().enumerate() {
+            if arg.kind == MessageArgKind::Path {
+                mask |= 1u16 << idx;
+            }
+        }
+        Ok(mask)
+    }
+
+    // The two passes borrow the same immutable monolithic or split build.
+    pub(crate) fn message_masks_from_bodies<'a, I>(bodies: I) -> crate::Result<Box<[u16]>>
+    where
+        I: IntoIterator<Item = &'a Self>,
+        I::IntoIter: Clone,
+    {
+        let iter = bodies.into_iter();
+        let mut total_sites = 0usize;
+        let mut max_slot = 0u32;
+        for body in iter.clone() {
+            total_sites = total_sites
+                .checked_add(body.messages.len())
+                .ok_or_else(|| {
+                    message_mask_error("message site count overflows usize".to_string())
+                })?;
+            for message in &body.messages {
+                if message.slot > max_slot {
+                    max_slot = message.slot;
+                }
+            }
+        }
+        if total_sites == 0 {
+            return Ok(Box::default());
+        }
+        let max_slot_usize = usize::try_from(max_slot).map_err(|_| {
+            message_mask_error(format!(
+                "message slot index {max_slot} overflows table length"
+            ))
+        })?;
+        // In a dense 0..len table, every slot has at least one site, so len <= total_sites.
+        if max_slot_usize >= total_sites {
+            return Err(message_mask_error(format!(
+                "sparse message slots: max slot {max_slot} >= total message sites {total_sites}"
+            )));
+        }
+        let len = max_slot_usize + 1;
+        let mut masks = vec![0u16; len];
+        let mut seen = vec![0u64; len.div_ceil(64)];
+        let mut unique_slots = 0usize;
+
+        for body in iter {
+            for message in &body.messages {
+                let slot = message.slot as usize;
+                let mask = body.message_live_mask(message)?;
+                let word = &mut seen[slot >> 6];
+                let bit = 1u64 << (slot & 63);
+                if (*word & bit) != 0 {
+                    let prev = masks[slot];
+                    if prev != mask {
+                        return Err(message_mask_error(format!(
+                            "conflicting live-operand masks for message slot {}: 0x{prev:04x} vs 0x{mask:04x}",
+                            message.slot
+                        )));
+                    }
+                } else {
+                    *word |= bit;
+                    masks[slot] = mask;
+                    unique_slots += 1;
+                }
+            }
+        }
+        if unique_slots != len {
+            return Err(message_mask_error(format!(
+                "sparse message slots: found {unique_slots} unique slot(s) for range 0..{len}"
+            )));
+        }
+        Ok(masks.into_boxed_slice())
+    }
+
+    /// Derive the live-operand masks for a monolithic build. Each bit marks
+    /// a state path at that original argument position. All uses of a slot
+    /// must agree, and slot indices must be dense and zero-based.
+    #[must_use = "validate the locale against the server slot contract"]
+    pub fn message_masks(&self) -> crate::Result<Box<[u16]>> {
+        Self::message_masks_from_bodies(std::iter::once(self))
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn message_mask_error(message: String) -> crate::ProtocolError {
+    crate::ProtocolError::Validation(message)
 }
 
 /// Dense component catalog entry (sorted by `tag`; index == [`CompId`]).
@@ -1686,5 +1797,97 @@ mod message_wire_tests {
             &multi_arg_smuggled_empty_name
         ))
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod message_mask_tests {
+    use super::*;
+
+    fn body_with_messages(entries: &[(u32, &[MessageArgKind])]) -> CompactBodyBlock {
+        let mut messages = Vec::with_capacity(entries.len());
+        let mut message_args = Vec::new();
+        for &(slot, kinds) in entries {
+            let args_start = u32::try_from(message_args.len()).expect("args_start");
+            let args_len = u32::try_from(kinds.len()).expect("args_len");
+            for &kind in kinds {
+                message_args.push(CompactMessageArg {
+                    name: StrId(0),
+                    kind,
+                    value: StrId(0),
+                });
+            }
+            messages.push(CompactMessage {
+                slot,
+                key: StrId(0),
+                args_start,
+                args_len,
+            });
+        }
+        CompactBodyBlock {
+            messages: messages.into_boxed_slice(),
+            message_args: message_args.into_boxed_slice(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn derives_empty_static_and_mixed_masks_deterministically() {
+        let empty = CompactBodyBlock::default();
+        assert!(empty.message_masks().expect("empty").is_empty());
+
+        let b1 = body_with_messages(&[
+            (0, &[]),
+            (1, &[MessageArgKind::Text, MessageArgKind::Number]),
+            (
+                2,
+                &[
+                    MessageArgKind::Path,
+                    MessageArgKind::Text,
+                    MessageArgKind::Path,
+                ],
+            ),
+        ]);
+        let b2 = body_with_messages(&[
+            (
+                2,
+                &[
+                    MessageArgKind::Path,
+                    MessageArgKind::Number,
+                    MessageArgKind::Path,
+                ],
+            ),
+            (3, &[MessageArgKind::Path; 16]),
+        ]);
+
+        let masks_fwd = CompactBodyBlock::message_masks_from_bodies([&b1, &b2]).expect("fwd");
+        let masks_rev = CompactBodyBlock::message_masks_from_bodies([&b2, &b1]).expect("rev");
+        assert_eq!(masks_fwd, masks_rev);
+        assert_eq!(masks_fwd.as_ref(), &[0u16, 0u16, 0b101u16, u16::MAX]);
+    }
+
+    #[test]
+    fn rejects_sparse_malicious_and_conflicting_message_slots() {
+        // Malicious huge slot index must fail without allocating proportionally.
+        let huge = body_with_messages(&[(u32::MAX, &[MessageArgKind::Path])]);
+        assert!(huge.message_masks().is_err());
+
+        // Sparse slot where max_slot >= total_sites (only slot 1, missing slot 0).
+        let only_one = body_with_messages(&[(1, &[])]);
+        assert!(only_one.message_masks().is_err());
+
+        // Sparse slot where max_slot < total_sites (two slot-0 sites + slot 2, missing slot 1).
+        let hidden_gap = body_with_messages(&[(0, &[]), (0, &[]), (2, &[MessageArgKind::Path])]);
+        assert!(hidden_gap.message_masks().is_err());
+
+        // Conflicting live-operand masks on the same slot.
+        let conflict =
+            body_with_messages(&[(0, &[MessageArgKind::Text]), (0, &[MessageArgKind::Path])]);
+        assert!(conflict.message_masks().is_err());
+
+        // Corrupted args_len > MAX_MESSAGE_ARGS.
+        let mut over = body_with_messages(&[(0, &[])]);
+        over.messages[0].args_len = u32::try_from(crate::i18n::MAX_MESSAGE_ARGS + 1).expect("len");
+        assert!(over.message_masks().is_err());
     }
 }

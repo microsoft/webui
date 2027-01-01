@@ -10,7 +10,7 @@ import {
 import { startRuntime } from '@microsoft/webui-framework/runtime.js';
 import { linkStyles } from '@microsoft/webui-framework/styles/link.js';
 import { staticHosts } from '@microsoft/webui-framework/static-hosts.js';
-import { WebUIRouter } from '@microsoft/webui-delivery/router.js';
+import { routeBoundaries, WebUIRouter } from '@microsoft/webui-delivery/router.js';
 import * as entryAot from '#aot/entry';
 import { getRouteI18nScopes, loadRouteAotClient } from '#aot/routes';
 import type { I18nLoadCall } from './types.js';
@@ -64,6 +64,7 @@ const ready = (async () => {
   const startRouter = () =>
     router.start({
       aotRoutes: loadRouteAotClient,
+      boundaries: routeBoundaries,
       loaders: {
         'i18n-shell': () => Promise.resolve(),
         'i18n-home': () => Promise.resolve(),

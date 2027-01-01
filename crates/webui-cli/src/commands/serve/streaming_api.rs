@@ -18,8 +18,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{Stream, StreamExt};
 use webui::streaming::{ChunkPool, StreamingWriter};
 use webui::{
-    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError, Protocol,
-    RenderOptions, StreamStatus, StreamingResponse,
+    BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, HandlerError,
+    PreparedLocalePack, Protocol, RenderOptions, StreamStatus, StreamingResponse,
 };
 
 use super::create_handler;
@@ -36,14 +36,14 @@ const MAX_QUEUED_DEFERRED_BYTES: usize = MAX_PRECOMMIT_BYTES;
 const INITIAL_RECORD_CAPACITY: usize = 4 * 1024;
 
 pub(super) struct StateDefaults {
-    token_css: Option<HashMap<String, String>>,
+    token_css: Option<Arc<HashMap<String, String>>>,
     base_path: String,
     route_params: HashMap<String, String>,
 }
 
 impl StateDefaults {
     pub(super) fn new(
-        token_css: Option<HashMap<String, String>>,
+        token_css: Option<Arc<HashMap<String, String>>>,
         base_path: String,
         route_params: HashMap<String, String>,
     ) -> Self {
@@ -80,9 +80,21 @@ pub(super) struct RenderConfig {
     pub(super) protocol: Arc<Protocol>,
     pub(super) entry: String,
     pub(super) route_path: String,
+    pub(super) locale_pack: Option<PreparedLocalePack>,
     pub(super) plugin: Option<Plugin>,
     pub(super) body_inject: Option<Arc<str>>,
     pub(super) chunk_pool: Arc<ChunkPool>,
+}
+
+impl RenderConfig {
+    pub(super) fn options(&self) -> RenderOptions<'_> {
+        let options =
+            super::render_options(&self.entry, &self.route_path, self.locale_pack.as_ref());
+        match self.body_inject.as_deref() {
+            Some(body) => options.with_body_inject(body),
+            None => options,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -684,11 +696,7 @@ fn run_renderer(
         }
     };
     let handler = create_handler(config.plugin);
-    let options = RenderOptions::new(&config.entry, &config.route_path);
-    let options = match config.body_inject.as_deref() {
-        Some(body) => options.with_body_inject(body),
-        None => options,
-    };
+    let options = config.options();
     let mut response = match handler.stream_response(&config.protocol, &options, writer) {
         Ok(response) => response,
         Err(error) => {
@@ -1339,6 +1347,7 @@ mod tests {
             protocol: Arc::new(Protocol::new(document)),
             entry: "index.html".to_owned(),
             route_path: "/".to_owned(),
+            locale_pack: None,
             plugin: None,
             body_inject: None,
             chunk_pool: Arc::new(ChunkPool::new(

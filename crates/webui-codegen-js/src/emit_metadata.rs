@@ -877,10 +877,22 @@ pub(crate) fn emit_exports(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 }
 
 fn emit_render_partial(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    let options = if analyzed.flags.has_messages {
+        ", options"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        r#"export function renderPartial(state, entryId = _DEF_ENTRY, requestPath = "/", inventoryHex = ""{options}) {{"#,
+    );
+    out.push_str("  const s = _parseState(state);\n");
+    out.push_str("  _stateMetadata(s);\n");
+    if analyzed.flags.has_messages {
+        out.push_str("  _requireLocalePack(options);\n");
+    }
     out.push_str(
-        r#"export function renderPartial(state, entryId = _DEF_ENTRY, requestPath = "/", inventoryHex = "") {
-  const s = _parseState(state);
-  const clientStyleInv = inventoryHex ? _resolveClientInv(inventoryHex) : [];
+        r#"  const clientStyleInv = inventoryHex ? _resolveClientInv(inventoryHex) : [];
   const activeLazy = null;
   const ic = _collectInvAndChain(entryId, requestPath, activeLazy);
   const comps = ic.comps, chain = ic.chain;

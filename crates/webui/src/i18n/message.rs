@@ -6,11 +6,10 @@ use crate::WebUIError;
 use serde_json::{Map, Value};
 use webui_protocol::i18n::{
     cardinal_index, exact_form, CardinalRules, MessageUse, MessageValue, MAX_COUNT,
+    MAX_MESSAGE_INSERTIONS, MAX_PLURAL_FORMS,
 };
 
 const MAX_TEXT_BYTES: usize = 1024 * 1024;
-const MAX_INSERTIONS: usize = 1024;
-const MAX_FORMS: usize = 256;
 
 pub(super) fn compile(site: &MessageUse, locale: &str, value: &Value) -> Result<Value, WebUIError> {
     let mut compiler = Compiler {
@@ -127,7 +126,7 @@ impl<'a> Compiler<'a> {
             };
             tail = rest;
             insertions += 1;
-            if insertions > MAX_INSERTIONS {
+            if insertions > MAX_MESSAGE_INSERTIONS {
                 return Err(self.error("split the message; too many placeholder insertions"));
             }
             let index = self.operand(name)?;
@@ -151,7 +150,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn plural(&mut self, forms: &'a Map<String, Value>) -> Result<Value, WebUIError> {
-        if !forms.contains_key("other") || forms.len() > MAX_FORMS {
+        if !forms.contains_key("other") || forms.len() > MAX_PLURAL_FORMS {
             return Err(self.error("provide an `other` plural form and at most 256 forms"));
         }
         let rules = CardinalRules::for_locale(self.locale)

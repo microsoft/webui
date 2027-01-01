@@ -11,6 +11,12 @@ pub use plural::{cardinal, CardinalRules};
 /// Bound temporary storage for formatting a message without a heap argument list.
 pub const MAX_MESSAGE_ARGS: usize = 16;
 
+/// Maximum operand insertions in one message or one plural branch.
+pub const MAX_MESSAGE_INSERTIONS: usize = 1024;
+
+/// Maximum cardinal and exact-count forms in one plural program.
+pub const MAX_PLURAL_FORMS: usize = 256;
+
 /// Largest integer that can be transported losslessly as a JavaScript number.
 pub const MAX_COUNT: u64 = (1 << 53) - 1;
 

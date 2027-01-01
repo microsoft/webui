@@ -4,12 +4,11 @@
 use std::{fmt, mem, ops::Range, sync::Arc};
 
 use webui_protocol::i18n::{
-    cardinal_index, exact_form, valid_locale, CardinalRules, MessageArgKind, MAX_MESSAGE_ARGS,
+    cardinal_index, exact_form, valid_locale, CardinalRules, MAX_MESSAGE_ARGS, MAX_PLURAL_FORMS,
 };
-use webui_protocol::CompactBodyBlock;
 use webui_state::{JsonTapeBuf, StateKind, StateObjectRef, StateRef};
 
-use super::{MessageSink, Messages, Part, ResolvedLocalePack};
+use super::{MessageSink, Part};
 use crate::{HandlerError, Protocol, Result};
 
 /// Immutable server translations shared by renders of one protocol build.
@@ -87,25 +86,40 @@ struct Plural {
 impl Protocol {
     /// Prepare a compiled server pack (the contents of `server.json`, not state).
     /// Slot numbers are global across shards; loading a pack needs no route shards.
+    #[must_use = "pass the prepared locale to the document's render options"]
     pub fn prepare_locale_pack(&self, json: &str) -> Result<PreparedLocalePack> {
-        PreparedLocalePack::parse(self.build_id(), json, Some(&self.protocol().body))
+        PreparedLocalePack::from_slots(self.build_id(), json, self.server_message_masks()?)
+    }
+
+    #[inline]
+    pub(crate) fn check_locale(&self, pack: Option<&PreparedLocalePack>) -> Result<()> {
+        if let Some(pack) = pack {
+            return pack.check_build(self.build_id());
+        }
+        if !self.protocol().body.messages.is_empty() {
+            return Err(super::missing_pack_error(self.build_id()));
+        }
+        #[cfg(feature = "shards")]
+        if self
+            .sharded_store()
+            .is_some_and(|store| !store.message_masks.is_empty())
+        {
+            return Err(super::missing_pack_error(self.build_id()));
+        }
+        Ok(())
     }
 }
 
 impl PreparedLocalePack {
-    /// Prepare the compiled `server.json` for a generated Rust renderer's `build_id()`.
-    /// With a loaded protocol, prefer [`Protocol::prepare_locale_pack`].
-    pub fn from_json(build_id: &str, json: &str) -> Result<Self> {
-        Self::parse(build_id, json, None)
-    }
-
-    fn parse(build_id: &str, json: &str, body: Option<&CompactBodyBlock>) -> Result<Self> {
+    /// Prepare against the live-operand table emitted by the AOT compiler.
+    #[doc(hidden)]
+    pub fn from_slots(build_id: &str, json: &str, masks: &[u16]) -> Result<Self> {
         if build_id.is_empty() {
             return Err(missing_build_id());
         }
         let mut scratch = JsonTapeBuf::new();
         let tape = scratch.parse(json).map_err(invalid_pack_json)?;
-        let (locale, messages) = ResolvedLocalePack::read_pack(Some(tape.root()), build_id)?;
+        let (locale, messages) = super::read_pack(tape.root(), build_id)?;
         if !valid_locale(locale) {
             return Err(super::invalid_pack_field_error(
                 "locale",
@@ -113,7 +127,9 @@ impl PreparedLocalePack {
             ));
         }
         let len = messages.len();
-        let allowed = body.map(|body| allowed_arguments(body, len)).transpose()?;
+        if len != masks.len() {
+            return Err(slot_count_error(masks.len(), len));
+        }
         let mut storage = Storage {
             build_id: build_id.into(),
             locale: locale.into(),
@@ -124,15 +140,16 @@ impl PreparedLocalePack {
             plurals: Vec::new(),
             exact: Vec::new(),
         };
-        for index in 0..len {
+        for (index, &mask) in masks.iter().enumerate() {
             let slot = u32::try_from(index).map_err(|_| pack_too_large())?;
             let raw = messages
                 .get(index)
                 .ok_or_else(|| super::missing_slot_error(slot, len))?;
-            let mask = allowed.as_ref().map_or(u16::MAX, |args| args[index]);
-            let plan = match raw.as_object() {
-                Some(forms) => storage.plural(forms, slot, mask)?,
-                None => Slot::Value(storage.phrase(raw, slot, mask)?),
+            let plan = match raw.kind() {
+                StateKind::Str(text) => Slot::Value(Phrase::Literal(storage.literal(text)?)),
+                _ if mask == 0 => return Err(expected_literal(slot)),
+                StateKind::Object(forms) => storage.plural(forms, slot, mask)?,
+                _ => Slot::Value(storage.phrase(raw, slot, mask)?),
             };
             storage.slots.push(plan);
         }
@@ -157,15 +174,6 @@ impl PreparedLocalePack {
             + s.exact.capacity() * mem::size_of::<(u64, Phrase)>()
     }
 
-    pub(super) fn view(&self, build_id: &str) -> Result<ResolvedLocalePack<'_>> {
-        self.check_build(build_id)?;
-        Ok(ResolvedLocalePack {
-            locale: &self.0.locale,
-            rules: self.0.rules,
-            messages: Messages::Prepared(self),
-        })
-    }
-
     #[inline]
     pub(super) fn program(&self, slot: u32) -> Result<Invocation<'_>> {
         let data = &self.0;
@@ -183,30 +191,6 @@ impl PreparedLocalePack {
         }
         Ok(())
     }
-}
-
-// One transient mask per slot, not per use. Unloaded shards still check
-// operands at evaluation; literals were folded and cannot be read at runtime.
-fn allowed_arguments(body: &CompactBodyBlock, len: usize) -> Result<Vec<u16>> {
-    const _: () = assert!(MAX_MESSAGE_ARGS <= u16::BITS as usize);
-    let mut masks = vec![u16::MAX; len];
-    for message in &body.messages {
-        let mask = masks
-            .get_mut(message.slot as usize)
-            .ok_or_else(|| super::missing_slot_error(message.slot, len))?;
-        let args = body.message_args(message);
-        if args.len() > MAX_MESSAGE_ARGS {
-            return Err(crate::too_many_message_args_error(message.slot, args.len()));
-        }
-        let mut paths = 0;
-        for (index, arg) in args.iter().enumerate() {
-            if arg.kind == MessageArgKind::Path {
-                paths |= 1 << index;
-            }
-        }
-        *mask &= paths;
-    }
-    Ok(masks)
 }
 
 impl Storage {
@@ -238,6 +222,9 @@ impl Storage {
     }
 
     fn plural(&mut self, forms: StateObjectRef<'_>, slot: u32, allowed: u16) -> Result<Slot> {
+        if forms.len() > MAX_PLURAL_FORMS + 1 {
+            return Err(too_many_forms(slot));
+        }
         let selector = super::selector_index(forms, slot, MAX_MESSAGE_ARGS)?;
         check_argument(allowed, slot, selector)?;
         let fallback = forms
@@ -288,6 +275,7 @@ impl<'a> Invocation<'a> {
         }
     }
 
+    #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
     pub(super) fn selector(self, slot: u32, len: usize) -> Result<Option<usize>> {
         let Slot::Plural(id) = *self.op else {
             return Ok(None);
@@ -381,6 +369,32 @@ fn missing_build_id() -> HandlerError {
         "a prepared locale pack requires a nonempty protocol build_id; rebuild the application"
             .into(),
     )
+}
+
+#[cold]
+#[inline(never)]
+fn slot_count_error(expected: usize, actual: usize) -> HandlerError {
+    HandlerError::InvalidState(if actual < expected {
+        format!("server locale pack is missing slot {actual}; supply all {expected} slots from the matching manifest")
+    } else {
+        format!(
+            "server locale pack has {actual} slots; expected {expected} from the matching manifest"
+        )
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn expected_literal(slot: u32) -> HandlerError {
+    HandlerError::InvalidState(format!("expected a static string at message slot {slot}; fold literal operands when compiling the catalog"))
+}
+
+#[cold]
+#[inline(never)]
+fn too_many_forms(slot: u32) -> HandlerError {
+    HandlerError::InvalidState(format!(
+        "message slot {slot} exceeds {MAX_PLURAL_FORMS} plural forms; split the message"
+    ))
 }
 
 #[cold]

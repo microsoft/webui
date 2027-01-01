@@ -85,10 +85,9 @@ extern crate self as webui;
 // Re-export core types from downstream crates
 pub use style_bundle::{CssBundleTier, CssManifest, CssManifestChunk};
 pub use webui_codegen_js::{
-    emit as emit_js_ssr, emit_client as emit_js_client,
-    emit_declaration as emit_js_ssr_declaration, emit_from_bytes as emit_js_ssr_from_bytes,
-    CodegenError, JsClientFile, JsClientOptions, JsClientOutput, JsSsrOptions, JsSsrPlugin,
-    AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
+    emit as emit_js_ssr, emit_client as emit_js_client, emit_from_bytes as emit_js_ssr_from_bytes,
+    CodegenError, JsClientFile, JsClientOptions, JsClientOutput, JsSsrModule, JsSsrOptions,
+    JsSsrPlugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
     DEFAULT_CLIENT_RUNTIME_SPECIFIER,
 };
 #[doc(hidden)]

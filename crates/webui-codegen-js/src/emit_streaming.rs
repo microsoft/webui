@@ -52,7 +52,10 @@ pub(crate) fn emit_streaming<'a>(
     keys: &mut KeyPool,
 ) -> Result<(), CodegenError> {
     if !analyzed.flags.has_boundaries {
-        emit_zero_boundary_streaming(out);
+        if analyzed.flags.has_message_paths && analyzed.hydration {
+            emit_clone_unwrapped(out);
+        }
+        emit_zero_boundary_streaming(out, analyzed.flags.has_messages);
         return Ok(());
     }
     emit_streaming_helpers(out, analyzed);
@@ -94,7 +97,7 @@ pub(crate) fn emit_streaming<'a>(
     Ok(())
 }
 
-fn emit_zero_boundary_streaming(out: &mut String) {
+fn emit_zero_boundary_streaming(out: &mut String, has_messages: bool) {
     out.push_str(
         r#"function _strRecordStyleSource() { return false; }
 function _strRecordTag() {}
@@ -112,20 +115,41 @@ export function streamResponse(options) {
   if (!_FNS[entryId]) throw new Error("Missing fragment: " + entryId);
   if (options && options.inventory) _resolveClientInv(options.inventory);
   if (options && options.styleInventory) _resolveClientInv(options.styleInventory);
-  let started = false, done = false, failed = false;
+"#,
+    );
+    // The compact session doesn't create a render context until start().
+    if has_messages {
+        out.push_str("  let pinned = _requireLocalePack(options);\n");
+    }
+    out.push_str(
+        r#"  let started = false, done = false, failed = false;
   return {
     start(state) {
       if (failed) throw new Error("the session is poisoned by a previous failure");
       if (started) throw new Error("the streaming response has already started");
-      started = true;
-      try {
-        const bytes = _renderInternal(state, options, true, true);
-        done = true;
+      const s = _parseState(state);
+      const inj = _resolveInject(s);
+"#,
+    );
+    let pinned = if has_messages { ", pinned" } else { "" };
+    out.push_str("      started = true;\n      try {\n");
+    let _ = writeln!(
+        out,
+        "        const bytes = _renderChecked(s, options, true, true, inj{pinned});"
+    );
+    out.push_str(
+        r#"        done = true;
         return { bytes, done: true };
       } catch (err) {
         failed = true;
         throw err;
-      }
+      }"#,
+    );
+    if has_messages {
+        out.push_str(" finally { pinned = options = null; }");
+    }
+    out.push_str(
+        r#"
     },
     resume() {
       if (failed) throw new Error("the session is poisoned by a previous failure");
@@ -2134,21 +2158,20 @@ function* _strRenderOutlet(ctx) {
         );
     }
 
-    let has_lazy = if analyzed.flags.has_lazy_if {
-        "true"
-    } else {
-        "false"
-    };
     if analyzed.flags.has_deferrable_boundaries {
         emit_deferred_patch_helpers(out);
     }
-    crate::runtime::emit_unwrap_clone(out);
-    out.push_str(&format!(
-        r#"function _copyOwnObj(obj) {{
-  const out = {{ ...obj }};
-  return out;
-}}
-function _cloneUnwrapped(root, allow, outer) {{
+    emit_clone_unwrapped(out);
+    emit_streaming_methods(out, analyzed);
+}
+
+// The cold buffered projection path uses the same JSON snapshot as streaming,
+// reusing values already converted by a scoped read rather than re-running hooks.
+fn emit_clone_unwrapped(out: &mut String) {
+    let _ = write!(
+        out,
+        r#"function _cloneUnwrapped(root, allow, outer, converted) {{
+  const rootOnly = converted?.size === 1 && converted.has(root);
   const rootArr = Array.isArray(root);
   const out = rootArr ? new Array(root.length) : {{}};
   let rootKeys = null;
@@ -2166,16 +2189,18 @@ function _cloneUnwrapped(root, allow, outer) {{
   while (stack.length > 0) {{
     const f = stack[stack.length - 1];
     const src = f.s, dst = f.d, n = f.n;
+    const values = converted?.get(src);
     let pushed = false;
     if (f.a) {{
       while (f.i < n) {{
         const idx = f.i++;
-        let v = src[idx];
+        const cached = values?.has(idx);
+        let v = cached ? values.get(idx) : src[idx];
         const t = typeof v;
         if (t === "string" || t === "boolean" || v === null || t === "bigint") {{ dst[idx] = v; continue; }}
         if (t === "number") {{ dst[idx] = Number.isFinite(v) ? v : null; continue; }}
         if (t === "object" || t === "function") {{
-          v = _unwrapClone(v, "" + idx);
+          if (!cached) v = _unwrapClone(v, "" + idx);
           if (v !== null && typeof v === "object") {{
             if (v === outer) throw new TypeError("Converting circular structure to JSON");
             if (anc !== null) {{
@@ -2209,12 +2234,16 @@ function _cloneUnwrapped(root, allow, outer) {{
       const ks = f.k;
       while (f.i < n) {{
         const k = ks[f.i++];
-        let v = src[k];
+        const cached = values?.has(k);
+        if (converted && src === root && k === "$webui") {{ dst[k] = null; continue; }}
+        if (rootOnly && src === root && !cached) {{ _setOwn(dst, k, src[k]); continue; }}
+        let v = cached ? values.get(k) : src[k];
         const t = typeof v;
         if (t === "string" || t === "boolean" || v === null || t === "bigint") {{ _setOwn(dst, k, v); continue; }}
         if (t === "number") {{ _setOwn(dst, k, Number.isFinite(v) ? v : null); continue; }}
         if (t === "object" || t === "function") {{
-          v = _unwrapClone(v, k);
+          if (!cached) v = _unwrapClone(v, k);
+          if (k === "$webui" && src === root && outer === null) _rejectStateLocale(v);
           if (v !== null && typeof v === "object") {{
             if (v === outer) throw new TypeError("Converting circular structure to JSON");
             if (anc !== null) {{
@@ -2247,6 +2276,17 @@ function _cloneUnwrapped(root, allow, outer) {{
       stack.pop();
     }}
   }}
+  return out;
+}}
+"#
+    );
+}
+
+fn emit_streaming_methods(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
+    let has_lazy = analyzed.flags.has_lazy_if;
+    out.push_str(&format!(
+        r#"function _copyOwnObj(obj) {{
+  const out = {{ ...obj }};
   return out;
 }}
 function _snapshotStreamState(rawState, allow) {{
@@ -2314,6 +2354,7 @@ function _overlayState(cur, next, clone, curKeyJson) {{
   for (let i = 0; i < keys.length; i++) {{
     const k = keys[i];
     const nv = clone ? _unwrapClone(next[k], k) : next[k];
+    if (k === "$webui") _rejectStateLocale(nv);
     if (nv === undefined || typeof nv === "function" || typeof nv === "symbol") continue;
     const had = _h(cur, k);
     const cv = had ? cur[k] : undefined;
@@ -2479,7 +2520,7 @@ export function streamResponse(options) {{
       const inj = _resolveInject(init.state);
       const ab = _effBase(inj);
       ctx.s = init.state;
-      ctx._so = _isObj(ctx.s);{i18n_init}
+      ctx._so = _isObj(ctx.s);
       st.keyJson = init.keyJson;
       ctx.inj = inj;
       ctx.ab = ab;
@@ -2640,6 +2681,7 @@ export function streamResponse(options) {{
       if (!started || done) throw new Error("update called outside active streaming response");
       const parsed = _parseState(patch);
       if (!_isObj(parsed)) throw new Error("state update payload must be a JSON object");
+      _stateMetadata(parsed);
       if (st.committedModes[instanceId] !== "updatable") throw new Error("boundary " + instanceId + " is not updatable");
       const plan = st.updatePlans[instanceId];
       if (!plan) throw new Error("boundary " + instanceId + " has no update plan");
@@ -2729,7 +2771,7 @@ export function renderStreaming(state, onChunk, options) {{
   const inj = _resolveInject(s);
   const ab = _effBase(inj);
   ctx.s = s;
-  ctx._so = _isObj(s);{i18n_init}
+  ctx._so = _isObj(s);
   ctx.inj = inj;
   ctx.ab = ab;
   function emitFlush() {{
@@ -2785,19 +2827,12 @@ export function renderStreaming(state, onChunk, options) {{
             "null"
         },
         i18n_ctx = if analyzed.flags.has_messages {
-            ", i18n: null, i18nSource: null"
-        } else {
-            ""
-        },
-        // A boundary can be the first use of a message. Pin the source at
-        // start, not the first use, without retaining the initial state tree.
-        i18n_init = if analyzed.flags.has_messages {
-            " ctx.i18nSource = _i18nSource(ctx.s);"
+            ", i18n: _requireLocalePack(options)"
         } else {
             ""
         },
         i18n_reset = if analyzed.flags.has_messages {
-            " ctx.i18n = ctx.i18nSource = null;"
+            " ctx.i18n = null;"
         } else {
             ""
         }

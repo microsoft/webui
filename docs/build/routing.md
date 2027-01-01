@@ -766,6 +766,8 @@ When route or pending/error scopes exist, `aot/routes.client.mjs` also
 exports `getRouteI18nScopes(path)`. Use it to retain the current and
 keep-alive routes during `collectI18n()`. Include the entry, active lazy
 regions, mounted assets and in-flight consumers separately.
+If a pending or error view cannot reload its translations, the router
+leaves the current route visible instead of mounting an incomplete view.
 
 For routed `--plugin webui` builds, WebUI emits a generated route loader
 (`loadRouteAotClient` in `aot/routes.client.mjs`). Pass it to

@@ -413,7 +413,6 @@ mod tests {
                 &state,
             ))?,
             locale_pack: None,
-            i18n_pack_source: None,
             head_end_emitted: false,
             body_start_emitted: false,
             component_asset_styles_emitted: false,

@@ -348,8 +348,9 @@ fn emit_route_runtime_tail(
         if has_boundary_i18n {
             out.push_str(";const _bs=");
             push_js_string_array(out, boundary_scopes);
+            // A registered tag cannot substitute for a collected translation scope.
             out.push_str(
-                ";let _bp,_bd;const _lb=()=>(_bd?_ip(_bs):(_bp??=Promise.all([import(\"./routes/_boundaries.client.mjs\"),_ip(_bs)]).then(([m])=>{_rb(m.registerRoute);_bd=1;},(e)=>{_bp=void 0;throw e;})));if(typeof window<\"u\")(window.__webui??={})._lb=(t)=>(_bt.includes(t)?_lb():void 0);\n",
+                ";let _bp,_bd;const _lb=()=>(_bd?_ip(_bs):(_bp??=Promise.all([import(\"./routes/_boundaries.client.mjs\"),_ip(_bs)]).then(([m])=>{_rb(m.registerRoute);_bd=1;},(e)=>{_bp=void 0;throw e;})));if(typeof window<\"u\"){const w=window.__webui??={};w._lb=t=>_bt.includes(t)?_lb():void 0;w._lb.requiresData=true;}\n",
             );
         } else {
             out.push_str(

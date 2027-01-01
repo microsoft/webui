@@ -5,7 +5,9 @@
 //!
 //! Generates self-contained, zero-`eval`, zero-native-addon ES modules
 //! (`render`, `renderToBytes`, `streamResponse`, `renderPartial`, and `tokens`)
-//! directly from the compiled WUP2 artifact (`protocol.bin`), maintaining
+//! directly from the compiled WUP2 artifact (`protocol.bin`). Localized modules
+//! additionally export `prepareLocalePack` to prepare the server's immutable
+//! message programs once. Generated renderers maintain
 //! byte-for-byte parity with `webui-handler` for buffered rendering and partials, and full wire/hydration
 //! parity for progressive streaming (where `stateRef`/`stateDelta` compression
 //! gating uses a bounded decoded-value walk rather than native `JsonTape` raw
@@ -28,6 +30,8 @@ pub use client::{
 
 use thiserror::Error;
 use webui_protocol::WebUIProtocol;
+
+use analyze::AnalyzedProtocol;
 
 /// Handler plugin semantics compiled into the generated ESM SSR module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -83,8 +87,46 @@ pub enum CodegenError {
     Serialization(String),
 }
 
+/// An ESM SSR renderer and the matching declaration for its server graph.
+#[derive(Debug)]
+pub struct JsSsrModule {
+    /// Self-contained JavaScript source (`*.ssr.mjs`).
+    pub code: String,
+    /// TypeScript declarations (`*.ssr.d.mts`) for exactly the emitted exports.
+    pub declaration: String,
+}
+
+impl JsSsrModule {
+    /// Generate a renderer and its types from the same analyzed protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodegenError`] for invalid or unsupported protocol features.
+    #[must_use = "the generated module and its declaration must be written or evaluated"]
+    pub fn from_protocol(
+        protocol: &WebUIProtocol,
+        options: &JsSsrOptions,
+    ) -> Result<Self, CodegenError> {
+        let analyzed = AnalyzedProtocol::build(protocol, options)?;
+        Ok(Self {
+            code: emit_code(&analyzed)?,
+            declaration: emit_declaration(analyzed.flags.has_messages),
+        })
+    }
+
+    /// Decode `protocol.bin` once and generate the renderer and its types.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodegenError`] if decoding, validation or generation fails.
+    #[must_use = "the generated module and its declaration must be written or evaluated"]
+    pub fn from_bytes(bytes: &[u8], options: &JsSsrOptions) -> Result<Self, CodegenError> {
+        Self::from_protocol(&WebUIProtocol::from_bytes(bytes)?, options)
+    }
+}
+
 /// Compile an already-decoded [`WebUIProtocol`] IR into a self-contained ESM
-/// SSR module (`*.ssr.mjs`).
+/// SSR module (`*.ssr.mjs`). Use [`JsSsrModule::from_protocol`] to also emit types.
 ///
 /// The emitted module has zero external imports, uses no `eval` or
 /// `new Function()`, and runs identically on Node.js, Bun, Deno, and
@@ -96,8 +138,10 @@ pub enum CodegenError {
 /// or uses a feature not yet supported by the AOT JS SSR backend.
 #[must_use = "the generated ESM source must be written or evaluated"]
 pub fn emit(protocol: &WebUIProtocol, options: &JsSsrOptions) -> Result<String, CodegenError> {
-    let analyzed = analyze::AnalyzedProtocol::build(protocol, options)?;
+    emit_code(&AnalyzedProtocol::build(protocol, options)?)
+}
 
+fn emit_code(analyzed: &AnalyzedProtocol<'_>) -> Result<String, CodegenError> {
     // Estimate output size from fragment count and static payload bytes.
     let estimated_cap = 8192 + analyzed.estimated_source_bytes();
     let mut out = String::with_capacity(estimated_cap);
@@ -107,29 +151,29 @@ pub fn emit(protocol: &WebUIProtocol, options: &JsSsrOptions) -> Result<String, 
         "// Zero-eval, zero-dependency ESM compatible with Node, Bun, Deno, and Workers.\n\n",
     );
 
-    runtime::emit_runtime(&mut out, &analyzed);
-    emit_metadata::emit_metadata(&mut out, &analyzed)?;
+    runtime::emit_runtime(&mut out, analyzed);
+    emit_metadata::emit_metadata(&mut out, analyzed)?;
     let mut keys = expr::KeyPool::default();
     let mut render_buf = String::with_capacity(estimated_cap);
-    let mut emitted_frags = emit_render::emit_renderers(&mut render_buf, &analyzed, &mut keys)?;
+    let mut emitted_frags = emit_render::emit_renderers(&mut render_buf, analyzed, &mut keys)?;
     let mut extra_needed = std::collections::BTreeSet::new();
-    emit_streaming::emit_streaming(&mut render_buf, &analyzed, &mut extra_needed, &mut keys)?;
+    emit_streaming::emit_streaming(&mut render_buf, analyzed, &mut extra_needed, &mut keys)?;
     emit_render::emit_extra_standalone_fragments(
         &mut render_buf,
-        &analyzed,
+        analyzed,
         &mut emitted_frags,
         &mut extra_needed,
         &mut keys,
     )?;
     keys.emit_declarations(&mut out);
     out.push_str(&render_buf);
-    emit_metadata::emit_exports(&mut out, &analyzed);
+    emit_metadata::emit_exports(&mut out, analyzed);
 
     Ok(out)
 }
 
 /// Decode WUP2 bytes (`protocol.bin`) and compile them into an AOT JS SSR
-/// ESM module.
+/// ESM module. Use [`JsSsrModule::from_bytes`] to also emit types.
 ///
 /// # Errors
 ///
@@ -140,18 +184,61 @@ pub fn emit_from_bytes(bytes: &[u8], options: &JsSsrOptions) -> Result<String, C
     emit(&protocol, options)
 }
 
-/// Static TypeScript declaration source (`*.ssr.d.mts`) matching every emitted
-/// AOT JS SSR module.
-#[must_use]
-pub const fn emit_declaration() -> &'static str {
-    DECLARATION_SOURCE
+// An explicit export list keeps the ambient type brand private in a .d.mts.
+const LOCALE_TYPES: &str = r#"export {};
+declare const preparedLocalePackBrand: unique symbol;
+
+/** An immutable handle owned by the module that prepared it. */
+export interface PreparedLocalePack {
+  readonly [preparedLocalePackBrand]: never;
 }
 
-const DECLARATION_SOURCE: &str = r#"// Generated by WebUI AOT JS SSR backend. Do not edit.
+/** The compiled server object from compileLocale(), not the source catalog. */
+export interface ServerLocalePack {
+  readonly id: string;
+  readonly locale: string;
+  readonly messages: readonly unknown[];
+}
+
+/** Validate and snapshot the compiled server pack once for use by this module. */
+export function prepareLocalePack(server: ServerLocalePack | string): PreparedLocalePack;
+
+export interface LocaleOptions {
+  /** Required for localized builds, including partials. Pinned when opening a stream. */
+  localePack: PreparedLocalePack;
+}
+
+"#;
+
+fn emit_declaration(localized: bool) -> String {
+    // In a localized partial the trailing options are required; explicit
+    // `undefined` still selects the JS defaults for earlier positional inputs.
+    let (locale, base, optional, partial) = if localized {
+        (
+            LOCALE_TYPES,
+            " extends LocaleOptions",
+            "",
+            r#"  entryId: string | undefined,
+  requestPath: string | undefined,
+  inventoryHex: string | undefined,
+  options: LocaleOptions,"#,
+        )
+    } else {
+        (
+            "",
+            "",
+            "?",
+            r#"  entryId?: string,
+  requestPath?: string,
+  inventoryHex?: string,"#,
+        )
+    };
+    format!(
+        r#"// Generated by WebUI AOT JS SSR backend. Do not edit.
 
 export type BoundaryMode = "final" | "updatable";
 
-export interface RenderOptions {
+{locale}export interface RenderOptions{base} {{
   /** Fragment ID to start rendering from (defaults to the build entry). */
   entry?: string;
   /** URL path to match routes against (default: "/"). */
@@ -166,9 +253,9 @@ export interface RenderOptions {
   inventory?: string;
   /** Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`). */
   styleInventory?: string;
-}
+}}
 
-export interface StreamOptions {
+export interface StreamOptions{base} {{
   /** Fragment ID to start rendering from (defaults to the build entry). */
   entry?: string;
   /** URL path to match routes against (default: "/"). */
@@ -183,24 +270,24 @@ export interface StreamOptions {
   inventory?: string;
   /** Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`). */
   styleInventory?: string;
-}
+}}
 
-export interface BoundaryDescriptor {
+export interface BoundaryDescriptor {{
   instanceId: number;
   declarationId: number;
   owner: string;
   name: string;
   key?: string | number;
   deferrable: boolean;
-}
+}}
 
-export interface StreamStep {
+export interface StreamStep {{
   bytes: Uint8Array;
   done: boolean;
   boundary?: BoundaryDescriptor;
-}
+}}
 
-export interface StreamingSession {
+export interface StreamingSession {{
   start(state: object | string | Uint8Array): StreamStep;
   resume(
     instanceId: number,
@@ -211,18 +298,18 @@ export interface StreamingSession {
   advance(): StreamStep;
   deferredCount(): number;
   update(instanceId: number, patch: object | string | Uint8Array): Uint8Array;
-}
+}}
 
 /** Render a complete HTML response string directly from JS state. */
 export function render(
   state: object | string | Uint8Array,
-  options?: RenderOptions,
+  options{optional}: RenderOptions,
 ): string;
 
 /** Render a complete UTF-8 encoded HTML response (`Buffer` on Node/Bun, `Uint8Array` elsewhere). */
 export function renderToBytes(
   state: object | string | Uint8Array,
-  options?: RenderOptions,
+  options{optional}: RenderOptions,
 ): Uint8Array;
 
 /**
@@ -235,23 +322,23 @@ export function renderToBytes(
 export function renderStreaming(
   state: object | string | Uint8Array,
   onChunk: (chunk: Uint8Array) => void,
-  options?: StreamOptions,
+  options{optional}: StreamOptions,
 ): void;
 
 /** Open a host-driven progressive streaming SSR session. */
-export function streamResponse(options?: StreamOptions): StreamingSession;
+export function streamResponse(options{optional}: StreamOptions): StreamingSession;
 
 /** Produce a complete JSON partial-navigation response string. */
 export function renderPartial(
   state: object | string | Uint8Array,
-  entryId?: string,
-  requestPath?: string,
-  inventoryHex?: string,
+{partial}
 ): string;
 
 /** Return CSS custom property token names in build order. */
 export function tokens(): string[];
-"#;
+"#
+    )
+}
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
@@ -315,7 +402,19 @@ mod tests {
 
     #[test]
     fn emit_declaration_covers_all_exports() {
-        let dts = emit_declaration();
+        let mut proto = WebUIProtocol::default();
+        proto.fragments.insert(
+            "index.html".into(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("export function prepareLocalePack(")],
+                ..Default::default()
+            },
+        );
+        let module = JsSsrModule::from_protocol(&proto, &JsSsrOptions::default()).expect("emit");
+        let dts = &module.declaration;
+        assert!(!dts.contains("Locale"));
+        assert!(dts.contains("options?: RenderOptions"));
+        assert!(dts.contains("options?: StreamOptions"));
         assert!(dts.contains("export function render("));
         assert!(dts.contains("export function renderToBytes("));
         assert!(dts.contains("export function renderStreaming("));
@@ -634,6 +733,11 @@ mod tests {
         let js = emit(&proto, &JsSsrOptions::default()).expect("emit");
         assert!(js.contains("function _cloneUnwrapped("));
         assert!(js.contains("function _initStreamState("));
+        assert!(js.contains("remove state.$webui.i18n"));
+        assert!(!js.contains("_localePacks"));
+        assert!(!js.contains("export function prepareLocalePack"));
+        assert!(!js.contains("Intl.PluralRules"));
+        assert!(!js.contains("_imd("));
         assert!(
             !js.contains("JSON.parse(JSON.stringify("),
             "streaming state init must not eagerly JSON-roundtrip objects"

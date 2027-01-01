@@ -125,6 +125,51 @@ fn scopes_follow_ownership_not_catalog_size_or_path_spelling() -> TestResult {
 }
 
 #[test]
+fn inline_string_lengths_fold_as_numeric_plural_operands() -> TestResult {
+    use webui::server::{serve_request, ServeRequest, ServeResponse};
+    use webui::{DomStrategy, Protocol, RenderOptions, WebUIHandler};
+
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("index.html"),
+        r#"<size-tag label="caf&#233;"></size-tag><size-tag label="a"></size-tag><size-tag label=""></size-tag>"#,
+    )?;
+    fs::write(
+        dir.path().join("size-tag.html"),
+        r#"<template w-inline><span>{{@bytes label.length}}</span></template>"#,
+    )?;
+    let built = build(BuildOptions {
+        app_dir: dir.path().into(),
+        dom: DomStrategy::Light,
+        ..Default::default()
+    })?;
+    let manifest = built.i18n_manifest.ok_or("missing inline messages")?;
+    let compiled = compile_locale(
+        &manifest,
+        "en",
+        &json!({"bytes":{"=0":"empty","one":"{count} byte","other":"{count} bytes"}}),
+    )?;
+    let protocol = Protocol::new(built.protocol);
+    let pack = protocol.prepare_locale_pack(&compiled["server"].to_string())?;
+    let options = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
+    let request = ServeRequest::new(options, false, "");
+    let ServeResponse::Html(html) = serve_request(
+        &protocol,
+        &WebUIHandler::new(),
+        json!({"label":"caller"}),
+        &request,
+    )?
+    else {
+        return Err("expected inline HTML".into());
+    };
+    assert_eq!(
+        html,
+        "<span>5 bytes</span><span>1 byte</span><span>empty</span>"
+    );
+    Ok(())
+}
+
+#[test]
 fn release_linker_folds_constants_but_never_chooses_a_branch_from_initial_state() -> TestResult {
     let dir = tempfile::tempdir()?;
     fs::write(

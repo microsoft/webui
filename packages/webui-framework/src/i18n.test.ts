@@ -339,6 +339,22 @@ describe('i18n runtime', () => {
     await assert.rejects(prepareI18n(['count']), /cardinal plural rules/);
   });
 
+  test('enforces release limits before admitting a phrase or any plural branch', async () => {
+    const parts = Array.from({ length: 2049 }, (_, i) => i % 2 ? 0 : '');
+    const forms = { n: 0, other: parts, ...Object.fromEntries(
+      Array.from({ length: 255 }, (_, i) => [`=${i}`, 'exact']),
+    ) };
+    configureI18n({ locale: 'en', load: id => ({ id, locale: 'en', messages: [forms] }) });
+    await prepareI18n(['limit']);
+    assert.equal(_im(_is('limit'), 0, 255), '255'.repeat(1024));
+    parts.push(0, '');
+    await assert.rejects(prepareI18n(['oversized-phrase']), /parts/);
+    parts.length = 1;
+    Object.assign(forms, { '=255': 'extra' });
+    await assert.rejects(prepareI18n(['oversized-plural']), /plural/);
+    assert.equal(collectI18n(new Set()), 1);
+  });
+
   test('checked immutable admission rejects invalid shapes, mismatched id/locale, and isolates mutations', async () => {
     const badPacks: Record<string, unknown> = {
       'null-pack': null,
@@ -770,6 +786,29 @@ describe('i18n runtime', () => {
     await p3;
     assert.equal(_ix(_is('r3'), 0), 'Live');
   });
+
+  for (const fastMode of ['sync', 'async'] as const) {
+    test(`a multi-scope preparation rejects if an earlier ${fastMode} scope is collected`, async () => {
+      let finish!: (pack: LocalePack) => void;
+      configureI18n({
+        locale: 'en',
+        load(id) {
+          if (id === 'slow') return new Promise<LocalePack>(resolve => { finish = resolve; });
+          const pack = { id, locale: 'en', messages: ['Fast'] };
+          return fastMode === 'sync' ? pack : Promise.resolve(pack);
+        },
+      });
+      const batch = prepareI18n(['fast', 'slow']);
+      await prepareI18n(['fast']);
+      assert.equal(collectI18n(new Set(['slow'])), 1);
+      finish({ id: 'slow', locale: 'en', messages: ['Slow'] });
+      await assert.rejects(batch, /cancelled by collection/);
+      assert.throws(() => _ix(_is('fast'), 0), /Missing i18n pack/);
+      await prepareI18n(['fast', 'slow']);
+      assert.equal(_ix(_is('fast'), 0), 'Fast');
+      assert.equal(_ix(_is('slow'), 0), 'Slow');
+    });
+  }
 
   test('a missing pack cannot register a lazy module or redirect its script retry', async () => {
     const env = installDomEnv();

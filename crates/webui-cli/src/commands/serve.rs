@@ -3,6 +3,7 @@
 
 mod component_assets;
 mod host;
+mod locale;
 mod streaming_api;
 
 use actix_web::body::BoxBody;
@@ -25,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_stream::StreamExt;
 use webui::streaming::StreamingWriter;
-use webui::{Diagnostic, Protocol, WebUIHandler};
+use webui::{Diagnostic, PreparedLocalePack, Protocol, WebUIHandler};
 
 use super::build::output_paths;
 use super::component_asset_output;
@@ -65,6 +66,12 @@ pub struct ServeArgs {
     /// Path to the JSON state file used for rendering
     #[arg(long)]
     pub state: Option<PathBuf>,
+
+    /// Compiled server.json from `webui i18n`, prepared once per build.
+    /// Repeat with --api-port to select by the API response header
+    /// X-WebUI-Locale-Pack: sha256:<hex digest of the exact server.json bytes>.
+    #[arg(long = "locale-pack", value_name = "FILE")]
+    pub locale_packs: Vec<PathBuf>,
 
     /// Optional directory to serve static assets from at /*
     #[arg(long)]
@@ -274,11 +281,19 @@ struct SharedState {
     /// Lazy-region packs keyed by their `_webui/packs/<file>` request path.
     lazy_packs: HashMap<String, String>,
     protocol: Option<Arc<Protocol>>,
-    state_data: Option<Arc<Value>>,
-    token_css: Option<Arc<HashMap<String, String>>>,
+    inputs: Arc<RenderInputs>,
     rebuild_error: Option<String>,
     /// Entry fragment ID used for rendering (e.g., "index.html").
     entry: String,
+}
+
+// Snapshot with the protocol under the same lock, before awaiting an API
+// response. A watch rebuild must not mix packs or defaults across generations.
+#[derive(Default)]
+struct RenderInputs {
+    state: Value,
+    token_css: Option<Arc<HashMap<String, String>>>,
+    locales: locale::LocalePacks,
 }
 
 /// SSE endpoint path. Root-relative so the script works under any
@@ -369,6 +384,7 @@ fn execute_mode(args: &ServeArgs) -> Result<i32> {
 fn run(args: &ServeArgs, control: Option<Control>) -> Result<()> {
     let host_policy = host::HostPolicy::new(args.port, &args.allowed_hosts)?;
     let paths = ServePaths::from_args(args)?;
+    let locale_files = locale::resolve_files(args, &paths)?;
     let api = build_api_context(args.api_port)?;
     // Allow E2E / CI runs to suppress watch mode without editing the
     // package.json `start:server` script that devs share.
@@ -400,6 +416,7 @@ fn run(args: &ServeArgs, control: Option<Control>) -> Result<()> {
         app_args: args.app_args.clone(),
         app_dir: paths.app_dir.clone(),
         state_file: paths.state_file.clone(),
+        locale_files,
         token_file,
         component_asset_roots: args.emit_component_assets.clone(),
         modules_out: paths.modules_out.clone(),
@@ -413,6 +430,9 @@ fn run(args: &ServeArgs, control: Option<Control>) -> Result<()> {
     match &paths.state_file {
         Some(f) => output::field("State", &f.display()),
         None => output::field("State", &"(none)"),
+    }
+    for file in &render_config.locale_files {
+        output::field("Locale pack", &file.display());
     }
     match &paths.serve_dir {
         Some(serve_dir) => output::field("ServeDir", &serve_dir.display()),
@@ -492,8 +512,7 @@ fn run(args: &ServeArgs, control: Option<Control>) -> Result<()> {
         component_assets: initial_result.component_assets,
         lazy_packs: initial_result.lazy_packs,
         protocol: Some(initial_result.protocol),
-        state_data: Some(Arc::new(initial_result.state_data)),
-        token_css: initial_result.token_css.map(Arc::new),
+        inputs: initial_result.inputs,
         rebuild_error: None,
         entry: args.app_args.entry.clone(),
     }));
@@ -634,6 +653,7 @@ struct RenderConfig {
     app_args: AppArgs,
     app_dir: PathBuf,
     state_file: Option<PathBuf>,
+    locale_files: Vec<PathBuf>,
     /// Loaded theme file used to validate and resolve tokens on each build.
     token_file: Option<webui::TokenFile>,
     /// Root component tags emitted as static assets (`--emit-component-assets`).
@@ -663,8 +683,7 @@ struct BuildRenderResult {
     /// Whether the build generated `lazy.webui.js`, because it has lazy regions.
     has_lazy_scripts: bool,
     protocol: Arc<Protocol>,
-    state_data: Value,
-    token_css: Option<HashMap<String, String>>,
+    inputs: Arc<RenderInputs>,
     /// Non-fatal build advisories (warning-severity diagnostics) to frame under
     /// the rebuild line.
     warnings: Vec<Diagnostic>,
@@ -722,6 +741,11 @@ fn build_and_render(
     }
 
     let protocol = Arc::new(Protocol::new(build_result.protocol));
+    let requires_pack = build_result
+        .i18n_manifest
+        .as_ref()
+        .is_some_and(|manifest| !manifest.server.messages.is_empty());
+    let locales = locale::LocalePacks::prepare(&protocol, &config.locale_files, requires_pack)?;
 
     // Render to memory
     let mut writer = MemoryWriter::with_capacity(4096);
@@ -729,7 +753,7 @@ fn build_and_render(
     handler.render(
         &protocol,
         &state,
-        &RenderOptions::new(&config.app_args.entry, "/"),
+        &render_options(&config.app_args.entry, "/", locales.initial.as_ref()),
         &mut writer,
     )?;
 
@@ -808,10 +832,25 @@ fn build_and_render(
         lazy_packs,
         has_lazy_scripts,
         protocol,
-        state_data: state,
-        token_css,
+        inputs: Arc::new(RenderInputs {
+            state,
+            token_css: token_css.map(Arc::new),
+            locales,
+        }),
         warnings: build_result.warnings,
     })
+}
+
+fn render_options<'a>(
+    entry: &'a str,
+    path: &'a str,
+    locale_pack: Option<&'a PreparedLocalePack>,
+) -> RenderOptions<'a> {
+    let options = RenderOptions::new(entry, path);
+    match locale_pack {
+        Some(pack) => options.with_locale_pack(pack),
+        None => options,
+    }
 }
 
 fn watcher_ignore_paths(
@@ -1092,85 +1131,103 @@ async fn read_bounded_body(
     Ok(body)
 }
 
-/// Fetch state from the user's API server for a given request path, including query parameters.
+#[derive(Debug)]
+enum ApiPayload {
+    Buffered(Value),
+    Stream(reqwest::Response),
+}
+
+#[derive(Debug)]
+enum ApiStateError {
+    Backend(String),
+    Locale(&'static str),
+}
+
+// Select the pack from trusted backend response metadata, never from the
+// browser request or the application's state object.
 async fn fetch_api_state(
-    client: &reqwest::Client,
-    api_port: u16,
+    api: &ApiContext,
     path: &str,
-) -> Result<Value, String> {
-    fetch_api_state_with_timeout(client, api_port, path, API_RESPONSE_TIMEOUT).await
-}
-
-async fn fetch_api_state_with_timeout(
-    client: &reqwest::Client,
-    api_port: u16,
-    path: &str,
+    allow_stream: bool,
     timeout: Duration,
-) -> Result<Value, String> {
-    let url = format!("http://127.0.0.1:{api_port}{path}");
-    let request = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT, "application/json");
-    let resp = send_bounded_api_request(request, timeout)
+    locales: &locale::LocalePacks,
+) -> Result<(ApiPayload, Option<PreparedLocalePack>), ApiStateError> {
+    let url = format!("http://127.0.0.1:{}{path}", api.port);
+    let accept = if allow_stream {
+        streaming_api::ACCEPT
+    } else {
+        "application/json"
+    };
+    let request = api.client.get(&url).header(reqwest::header::ACCEPT, accept);
+    let (response, deadline) = send_api_stream_candidate(request, timeout)
         .await
-        .map_err(|e| format!("API proxy error: {e}"))?;
-    let body = read_bounded_body(resp, MAX_BUFFERED_API_BODY_BYTES)
-        .await
-        .map_err(|e| format!("API body error: {e}"))?;
-    let json: Value = serde_json::from_slice(&body).map_err(|e| format!("API JSON error: {e}"))?;
-    // Expect { "state": { ... } }, fall back to entire response
-    Ok(extract_api_state(json))
+        .map_err(ApiStateError::Backend)?;
+    let pack = locales
+        .select(response.headers())
+        .map_err(ApiStateError::Locale)?;
+    if allow_stream
+        && streaming_api::is_stream_content_type(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+        )
+    {
+        // No record was committed if the upstream refused the stream.
+        if !response.status().is_success() {
+            return Err(ApiStateError::Backend(format!(
+                "API stream unavailable (HTTP {}); rendering with fallback state",
+                response.status()
+            )));
+        }
+        return Ok((ApiPayload::Stream(response), pack));
+    }
+
+    let body = tokio::time::timeout_at(
+        deadline,
+        read_bounded_body(response, MAX_BUFFERED_API_BODY_BYTES),
+    )
+    .await
+    .map_err(|_| ApiStateError::Backend("API body error: request timed out".into()))?
+    .map_err(|error| ApiStateError::Backend(format!("API body error: {error}")))?;
+    let state = parse_api_state(&body).map_err(ApiStateError::Backend)?;
+    // Ordinary HTML starts sending HTTP 200 before the blocking render. Reject
+    // the retired API input here rather than returning a truncated document.
+    if state
+        .get(webui_handler::STATE_INJECT_KEY)
+        .is_some_and(|metadata| metadata.get("i18n").is_some())
+    {
+        return Err(ApiStateError::Locale(
+            "Remove $webui.i18n from API state and pass the server pack using --locale-pack",
+        ));
+    }
+    Ok((ApiPayload::Buffered(state), pack))
 }
 
-/// Resolve state for a request: try API proxy first, then fall back to file state.
-async fn resolve_state(context: &ServerContext, request_path: &str) -> Value {
-    let (mut state, token_css) = if let Some(api) = &context.api {
-        match fetch_api_state(&api.client, api.port, request_path).await {
-            Ok(state) => {
-                let token_css = context.state.lock().ok().and_then(|s| s.token_css.clone());
-                (state, token_css)
-            }
-            Err(e) => {
-                eprintln!("  {} {e}", console::style("\u{26a0}").yellow());
-                match context.state.lock() {
-                    Ok(s) => (
-                        s.state_data
-                            .as_deref()
-                            .cloned()
-                            .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
-                        s.token_css.clone(),
-                    ),
-                    Err(_) => (Value::Object(serde_json::Map::new()), None),
-                }
-            }
+async fn resolve_state(
+    context: &ServerContext,
+    inputs: &RenderInputs,
+    path: &str,
+    allow_stream: bool,
+) -> Result<(ApiPayload, Option<PreparedLocalePack>), &'static str> {
+    if let Some(api) = &context.api {
+        match fetch_api_state(
+            api,
+            path,
+            allow_stream,
+            API_RESPONSE_TIMEOUT,
+            &inputs.locales,
+        )
+        .await
+        {
+            Ok(response) => return Ok(response),
+            Err(ApiStateError::Locale(message)) => return Err(message),
+            Err(ApiStateError::Backend(error)) => log_api_state_warning(&error),
         }
-    } else {
-        match context.state.lock() {
-            Ok(s) => (
-                s.state_data
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(|| Value::Object(serde_json::Map::new())),
-                s.token_css.clone(),
-            ),
-            Err(_) => (Value::Object(serde_json::Map::new()), None),
-        }
-    };
-
-    // Inject resolved token CSS into state so signals like
-    // /*{{{tokens.light}}}*/ resolve at render time, regardless of
-    // whether state came from a static file or the API server.
-    if let Some(ref token_css) = token_css {
-        webui_tokens::inject_token_css(&mut state, token_css);
     }
-
-    // Inject basePath into state — default "/" for correct CSS resolution.
-    if let Value::Object(ref mut map) = state {
-        let bp = context.base_path.as_deref().unwrap_or("/").to_string();
-        map.insert("basePath".into(), Value::String(bp));
-    }
-
-    state
+    // A fallback page is safe only if the locale selection is unambiguous.
+    let pack = inputs.locales.implicit()?;
+    Ok((ApiPayload::Buffered(inputs.state.clone()), pack))
 }
 
 /// Render a full HTML page using route matching from `route_path` and state lookup from
@@ -1188,117 +1245,55 @@ async fn render_page_response(
     // One lock acquisition for a consistent snapshot of the rebuild status and
     // the protocol/entry it produced. Reading these separately could mix a
     // "no error" check with a protocol from a different rebuild generation.
-    let (rebuild_error, protocol, entry) = match context.state.lock() {
-        Ok(s) => (s.rebuild_error.clone(), s.protocol.clone(), s.entry.clone()),
+    let (protocol, entry, inputs) = match context.state.lock() {
+        Ok(s) => {
+            if let Some(error) = s.rebuild_error.as_deref() {
+                return rebuild_error_response(error, context.livereload.as_ref());
+            }
+            (s.protocol.clone(), s.entry.clone(), Arc::clone(&s.inputs))
+        }
         Err(_) => return HttpResponse::InternalServerError().body("Internal Server Error"),
     };
-
-    if let Some(error) = rebuild_error.as_deref() {
-        return rebuild_error_response(error, context.livereload.as_ref());
-    }
 
     let Some(proto) = protocol else {
         return HttpResponse::InternalServerError().body("Protocol not available");
     };
-    let plugin = context.plugin;
-    let livereload_script: Option<Arc<str>> =
-        context.livereload.as_ref().map(|lr| lr.client_script_arc());
+    let (payload, locale_pack) = match resolve_state(context, &inputs, request_path, true).await {
+        Ok(response) => response,
+        Err(message) => {
+            return HttpResponse::BadGateway()
+                .content_type("text/plain; charset=utf-8")
+                .body(message);
+        }
+    };
     let route_params =
         webui_handler::route_handler::collect_nested_route_params(&proto, &entry, route_path);
-
-    let mut state = if let Some(api) = &context.api {
-        let url = format!("http://127.0.0.1:{}{request_path}", api.port);
-        let request = api
-            .client
-            .get(&url)
-            .header(reqwest::header::ACCEPT, streaming_api::ACCEPT);
-        match send_api_stream_candidate(request, API_RESPONSE_TIMEOUT).await {
-            Ok((response, _))
-                if streaming_api::is_stream_content_type(
-                    response
-                        .headers()
-                        .get(reqwest::header::CONTENT_TYPE)
-                        .and_then(|value| value.to_str().ok()),
-                ) =>
-            {
-                let status = response.status();
-                if !status.is_success() {
-                    // The upstream refused before writing a single record, so no
-                    // boundary has reached the browser and rule 19's "never
-                    // degrade a live stream to buffering" does not apply. Treat
-                    // it like any other pre-stream acquisition failure and
-                    // render the page from fallback state, rather than handing
-                    // the browser a raw upstream error body in place of the app.
-                    log_api_state_warning(&format!(
-                        "API stream unavailable (HTTP {status}); rendering with fallback state"
-                    ));
-                    fallback_state(context)
-                } else {
-                    let backend = response
-                        .bytes_stream()
-                        .map(|chunk| chunk.map_err(|error| error.to_string()));
-                    let defaults = streaming_state_defaults(context, route_params);
-                    return streaming_api::render(
-                        backend,
-                        streaming_api::RenderConfig {
-                            protocol: proto,
-                            entry,
-                            route_path: route_path.to_owned(),
-                            plugin,
-                            body_inject: livereload_script,
-                            chunk_pool: Arc::clone(&context.chunk_pool),
-                        },
-                        defaults,
-                    )
-                    .await;
-                }
-            }
-            Ok((response, deadline)) => {
-                match tokio::time::timeout_at(
-                    deadline,
-                    read_bounded_body(response, MAX_BUFFERED_API_BODY_BYTES),
-                )
-                .await
-                {
-                    Ok(Ok(body)) => match parse_api_state(&body) {
-                        Ok(state) => state,
-                        Err(error) => {
-                            log_api_state_warning(&error);
-                            fallback_state(context)
-                        }
-                    },
-                    Ok(Err(error)) => {
-                        log_api_state_warning(&format!("API body error: {error}"));
-                        fallback_state(context)
-                    }
-                    Err(_) => {
-                        log_api_state_warning("API body error: request timed out");
-                        fallback_state(context)
-                    }
-                }
-            }
-            Err(error) => {
-                log_api_state_warning(&error);
-                fallback_state(context)
-            }
-        }
-    } else {
-        fallback_state(context)
+    let defaults = streaming_api::StateDefaults::new(
+        inputs.token_css.clone(),
+        context.base_path.as_deref().unwrap_or("/").to_owned(),
+        route_params,
+    );
+    let config = streaming_api::RenderConfig {
+        protocol: proto,
+        entry,
+        route_path: route_path.to_owned(),
+        locale_pack,
+        plugin: context.plugin,
+        body_inject: context.livereload.as_ref().map(|lr| lr.client_script_arc()),
+        chunk_pool: Arc::clone(&context.chunk_pool),
     };
-
-    let defaults = streaming_state_defaults(context, route_params);
-    defaults.apply(&mut state);
-    render_buffered_page(
-        streaming_api::RenderConfig {
-            protocol: proto,
-            entry,
-            route_path: route_path.to_owned(),
-            plugin,
-            body_inject: livereload_script,
-            chunk_pool: Arc::clone(&context.chunk_pool),
-        },
-        state,
-    )
+    match payload {
+        ApiPayload::Buffered(mut state) => {
+            defaults.apply(&mut state);
+            render_buffered_page(config, state)
+        }
+        ApiPayload::Stream(response) => {
+            let backend = response
+                .bytes_stream()
+                .map(|chunk| chunk.map_err(|error| error.to_string()));
+            streaming_api::render(backend, config, defaults).await
+        }
+    }
 }
 
 fn parse_api_state(body: &[u8]) -> Result<Value, String> {
@@ -1314,31 +1309,6 @@ fn extract_api_state(mut json: Value) -> Value {
         }
     }
     json
-}
-
-fn fallback_state(context: &ServerContext) -> Value {
-    context
-        .state
-        .lock()
-        .ok()
-        .and_then(|state| state.state_data.as_deref().cloned())
-        .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
-}
-
-fn streaming_state_defaults(
-    context: &ServerContext,
-    route_params: HashMap<String, String>,
-) -> streaming_api::StateDefaults {
-    let token_css = context
-        .state
-        .lock()
-        .ok()
-        .and_then(|state| state.token_css.as_deref().cloned());
-    streaming_api::StateDefaults::new(
-        token_css,
-        context.base_path.as_deref().unwrap_or("/").to_owned(),
-        route_params,
-    )
 }
 
 fn log_api_state_warning(message: &str) {
@@ -1365,11 +1335,7 @@ fn render_buffered_page(config: streaming_api::RenderConfig, state: Value) -> Ht
         // body_end boundary identified by the parser — zero scan cost,
         // no risk of false-marker mis-firing on `</body>` literals
         // appearing inside HTML comments / srcdoc / inline scripts.
-        let opts_owner = RenderOptions::new(&config.entry, &config.route_path);
-        let opts = match config.body_inject.as_deref() {
-            Some(script) => opts_owner.with_body_inject(script),
-            None => opts_owner,
-        };
+        let opts = config.options();
         let handler = create_handler(config.plugin);
         if let Err(e) = handler.render(&config.protocol, &state, &opts, &mut writer) {
             // Status 200 + headers are already on the wire — we cannot
@@ -1695,22 +1661,36 @@ async fn handle_json_partial(
     paths: RequestPaths,
 ) -> HttpResponse {
     // Clone protocol from shared state (release lock quickly)
-    let (protocol, entry) = match context.state.lock() {
+    let (protocol, entry, inputs) = match context.state.lock() {
         Ok(s) => {
             if let Some(error) = s.rebuild_error.as_deref() {
                 return rebuild_error_json_response(error);
             }
-            (s.protocol.clone(), s.entry.clone())
+            (s.protocol.clone(), s.entry.clone(), Arc::clone(&s.inputs))
         }
         Err(_) => {
             return HttpResponse::InternalServerError().body(r#"{"error":"Internal server error"}"#)
         }
     };
 
-    let mut state_data = resolve_state(context, &paths.request_path).await;
+    let (mut state_data, locale_pack) =
+        match resolve_state(context, &inputs, &paths.request_path, false).await {
+            Ok((ApiPayload::Buffered(state), pack)) => (state, pack),
+            Ok((ApiPayload::Stream(_), _)) => {
+                return HttpResponse::BadGateway()
+                    .json(HashMap::from([("error", "Expected JSON state")]))
+            }
+            Err(message) => {
+                return HttpResponse::BadGateway().json(HashMap::from([("error", message)]))
+            }
+        };
 
-    // Inject route params into state from walking the fragment graph.
+    if let Some(tokens) = &inputs.token_css {
+        webui_tokens::inject_token_css(&mut state_data, tokens);
+    }
     if let Value::Object(ref mut map) = state_data {
+        let base = context.base_path.as_deref().unwrap_or("/").to_owned();
+        map.insert("basePath".into(), Value::String(base));
         if let Some(proto) = &protocol {
             let nested_params = webui_handler::route_handler::collect_nested_route_params(
                 proto,
@@ -1730,11 +1710,12 @@ async fn handle_json_partial(
         .unwrap_or_default();
 
     let (partial, preload_links) = if let Some(proto) = &protocol {
-        let response =
-            match proto.prepare_partial(state_data, &entry, &paths.route_path, style_inventory) {
-                Ok(value) => value,
-                Err(error) => return partial_error_response(error),
-            };
+        let options = render_options(&entry, &paths.route_path, locale_pack.as_ref())
+            .with_style_inventory(style_inventory);
+        let response = match proto.prepare_partial_with_options(state_data, &options) {
+            Ok(value) => value,
+            Err(error) => return partial_error_response(error),
+        };
         let link_base = response
             .asset_base()
             .or(context.base_path.as_deref())
@@ -1935,6 +1916,8 @@ fn start_file_watcher(
     let retry_state = Arc::clone(&state);
     let metafile_ignore = render_config.metafile.clone();
     let modules_ignore = render_config.modules_out.clone();
+    let mut explicit_files = projection_manifests;
+    explicit_files.extend(render_config.locale_files.iter().cloned());
     let worker = webui_dev_server::spawn_rebuild_worker(livereload, move || {
         let warnings =
             rebuild_and_update_state(&render_config, &lr_for_inject, &state_for_rebuild)?;
@@ -1953,7 +1936,7 @@ fn start_file_watcher(
     let watcher = spawn_watcher(
         WatchConfig {
             paths: watch_paths,
-            explicit_files: projection_manifests,
+            explicit_files,
             ignore,
             debounce: WATCH_DEBOUNCE,
             retry_unchanged_when: Some(retry_unchanged_when),
@@ -2011,8 +1994,7 @@ fn rebuild_and_update_state(
                 s.component_assets = result.component_assets;
                 s.lazy_packs = result.lazy_packs;
                 s.protocol = Some(result.protocol);
-                s.state_data = Some(Arc::new(result.state_data));
-                s.token_css = result.token_css.map(Arc::new);
+                s.inputs = result.inputs;
                 s.rebuild_error = None;
                 // The rebuild worker prints these under the "rebuilt" line.
                 Ok(result.warnings)
@@ -2064,6 +2046,13 @@ mod tests {
         }
     }
 
+    fn test_inputs(state: Value) -> Arc<RenderInputs> {
+        Arc::new(RenderInputs {
+            state,
+            ..Default::default()
+        })
+    }
+
     #[test]
     fn static_server_context_does_not_build_http_client() {
         let api = build_api_context_with(None, || {
@@ -2082,8 +2071,7 @@ mod tests {
                 component_assets: HashMap::new(),
                 lazy_packs: HashMap::new(),
                 protocol: None,
-                state_data: None,
-                token_css: None,
+                inputs: Default::default(),
                 rebuild_error: None,
                 entry: "index.html".to_string(),
             })),
@@ -2109,8 +2097,7 @@ mod tests {
                 component_assets: HashMap::new(),
                 lazy_packs: HashMap::new(),
                 protocol: Some(protocol),
-                state_data: Some(Arc::new(Value::Object(serde_json::Map::new()))),
-                token_css: None,
+                inputs: test_inputs(serde_json::json!({})),
                 rebuild_error: None,
                 entry: "index.html".to_string(),
             })),
@@ -2332,12 +2319,19 @@ mod tests {
     async fn test_stalled_state_and_proxy_requests_time_out() {
         let (port, handle) = start_http_client_test_server();
         let timeout = Duration::from_millis(20);
-        let client = test_http_client();
-
-        let state_error = fetch_api_state_with_timeout(&client, port, "/stall", timeout)
-            .await
-            .unwrap_err();
-        assert!(state_error.contains("timed out"), "{state_error}");
+        let state_error = fetch_api_state(
+            &test_api_context(port),
+            "/stall",
+            false,
+            timeout,
+            &Default::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(state_error, ApiStateError::Backend(ref message) if message.contains("timed out")),
+            "{state_error:?}"
+        );
 
         let context = test_server_context(port);
         let request = actix_test::TestRequest::get()
@@ -2446,6 +2440,7 @@ mod tests {
                 },
                 app_dir: app.path().to_path_buf(),
                 state_file: Some(app.path().join("state.json")),
+                locale_files: Vec::new(),
                 token_file: None,
                 component_asset_roots: Vec::new(),
                 modules_out: None,
@@ -2504,6 +2499,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: Some(app.path().join("state.json")),
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: Vec::new(),
             modules_out: None,
@@ -2552,6 +2548,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: Some(app.path().join("state.json")),
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: Vec::new(),
             modules_out: None,
@@ -2587,6 +2584,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: Some(app.path().join("state.json")),
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: Vec::new(),
             modules_out: None,
@@ -2722,9 +2720,17 @@ mod tests {
         let handle = server.handle();
         actix_web::rt::spawn(server);
 
-        let state = fetch_api_state(&test_http_client(), port, "/search?q=shirt&sort=price-desc")
-            .await
-            .unwrap();
+        let (ApiPayload::Buffered(state), None) = fetch_api_state(
+            &test_api_context(port),
+            "/search?q=shirt&sort=price-desc",
+            false,
+            API_RESPONSE_TIMEOUT,
+            &Default::default(),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ordinary JSON state");
+        };
 
         assert_eq!(state["query"], "shirt");
         assert_eq!(state["sort"], "price-desc");
@@ -2808,8 +2814,7 @@ mod tests {
                 component_assets: HashMap::new(),
                 lazy_packs: HashMap::new(),
                 protocol: Some(protocol),
-                state_data: Some(Arc::new(Value::Object(serde_json::Map::new()))),
-                token_css: None,
+                inputs: test_inputs(serde_json::json!({})),
                 rebuild_error: None,
                 entry: "index.html".to_string(),
             })),
@@ -3174,6 +3179,7 @@ mod tests {
             },
             app_dir,
             state_file: Some(manifest_dir.join("../../examples/app/hello-world/data/state.json")),
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: Vec::new(),
             modules_out: None,
@@ -3201,8 +3207,7 @@ mod tests {
                 component_assets: HashMap::new(),
                 lazy_packs: HashMap::new(),
                 protocol: None,
-                state_data: None,
-                token_css: None,
+                inputs: Default::default(),
                 rebuild_error: None,
                 entry: "index.html".to_string(),
             })),
@@ -3276,8 +3281,7 @@ mod tests {
                 component_assets: HashMap::new(),
                 lazy_packs: HashMap::new(),
                 protocol: None,
-                state_data: None,
-                token_css: None,
+                inputs: Default::default(),
                 rebuild_error: Some(
                     "missing theme token [missing-theme-token]\n    --token-c".to_string(),
                 ),
@@ -3338,7 +3342,7 @@ mod tests {
             .render_partial(state.clone(), "index.html", "/", "")
             .unwrap();
         let context = test_route_context(protocol);
-        context.state.lock().unwrap().state_data = Some(Arc::new(state));
+        context.state.lock().unwrap().inputs = test_inputs(state);
         let app = actix_test::init_service(
             App::new()
                 .app_data(context)
@@ -3374,9 +3378,9 @@ mod tests {
         .unwrap();
         let protocol = Arc::new(Protocol::new(built.protocol));
         let context = test_route_context(protocol);
-        context.state.lock().unwrap().state_data = Some(Arc::new(serde_json::json!({
+        context.state.lock().unwrap().inputs = test_inputs(serde_json::json!({
             "name": "Ada"
-        })));
+        }));
         let app = actix_test::init_service(
             App::new()
                 .app_data(context)
@@ -3464,8 +3468,7 @@ mod tests {
                 component_assets: HashMap::new(),
                 lazy_packs: HashMap::new(),
                 protocol: None,
-                state_data: None,
-                token_css: None,
+                inputs: Default::default(),
                 rebuild_error: Some(
                     "missing theme token [missing-theme-token]\n    --token-c".to_string(),
                 ),
@@ -3540,8 +3543,7 @@ mod tests {
                 component_assets: HashMap::new(),
                 lazy_packs: HashMap::new(),
                 protocol: None,
-                state_data: None,
-                token_css: None,
+                inputs: Default::default(),
                 rebuild_error: Some(
                     "missing theme token [missing-theme-token]\n    --token-c".to_string(),
                 ),
@@ -3608,6 +3610,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: Some(webui::TokenFile {
                 themes: HashMap::from([(
                     "light".to_string(),
@@ -3626,8 +3629,7 @@ mod tests {
             component_assets: HashMap::new(),
             lazy_packs: HashMap::new(),
             protocol: None,
-            state_data: None,
-            token_css: None,
+            inputs: Default::default(),
             rebuild_error: None,
             entry: "index.html".to_string(),
         }));
@@ -3685,6 +3687,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: Some(webui::TokenFile {
                 themes: HashMap::from([(
                     "light".to_string(),
@@ -3703,8 +3706,7 @@ mod tests {
             component_assets: HashMap::new(),
             lazy_packs: HashMap::new(),
             protocol: None,
-            state_data: None,
-            token_css: None,
+            inputs: Default::default(),
             rebuild_error: None,
             entry: "index.html".to_string(),
         }));
@@ -3758,6 +3760,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: Some(webui::TokenFile {
                 themes: HashMap::from([(
                     "light".to_string(),
@@ -3772,7 +3775,11 @@ mod tests {
         };
 
         let result = build_and_render(&config, None).unwrap();
-        let token_css = result.token_css.expect("resolved token css");
+        let token_css = result
+            .inputs
+            .token_css
+            .as_ref()
+            .expect("resolved token css");
         assert_eq!(token_css["light"], "--brand: var(--missing);");
         assert!(
             result.warnings.is_empty(),
@@ -3811,6 +3818,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: vec!["lazy-panel".to_string()],
             modules_out: Some(generated.clone()),
@@ -3922,6 +3930,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: Vec::new(),
             modules_out: Some(generated.clone()),
@@ -4015,6 +4024,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: vec!["lazy-panel".to_string()],
             modules_out: None,
@@ -4158,6 +4168,7 @@ mod tests {
             },
             app_dir: app.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: Some(webui::TokenFile {
                 themes: HashMap::from([(
                     "light".to_string(),
@@ -4361,8 +4372,7 @@ mod tests {
                 )]),
                 lazy_packs: HashMap::new(),
                 protocol: None,
-                state_data: None,
-                token_css: None,
+                inputs: Default::default(),
                 rebuild_error: None,
                 entry: "index.html".to_string(),
             })),
@@ -4457,6 +4467,7 @@ mod tests {
             },
             app_dir: app_dir.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: Vec::new(),
             modules_out: None,
@@ -4483,8 +4494,7 @@ mod tests {
                 component_assets: HashMap::new(),
                 lazy_packs: result.lazy_packs.clone(),
                 protocol: Some(result.protocol),
-                state_data: None,
-                token_css: None,
+                inputs: result.inputs,
                 rebuild_error: None,
                 entry: "index.html".to_string(),
             })),
@@ -4566,8 +4576,7 @@ mod tests {
                     r#"{"type":"webui-pack"}"#.to_string(),
                 )]),
                 protocol: None,
-                state_data: None,
-                token_css: None,
+                inputs: Default::default(),
                 rebuild_error: None,
                 entry: "index.html".to_string(),
             })),
@@ -4654,6 +4663,7 @@ mod tests {
             },
             app_dir: app_dir.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: Vec::new(),
             modules_out: None,
@@ -4708,6 +4718,7 @@ mod tests {
             },
             app_dir: app_dir.path().to_path_buf(),
             state_file: None,
+            locale_files: Vec::new(),
             token_file: None,
             component_asset_roots: Vec::new(),
             modules_out: None,
@@ -4722,9 +4733,8 @@ mod tests {
             component_assets: rendered.component_assets,
             lazy_packs: rendered.lazy_packs,
             protocol: Some(rendered.protocol),
-            state_data: Some(Arc::new(rendered.state_data)),
+            inputs: rendered.inputs,
             entry: "index.html".to_string(),
-            token_css: rendered.token_css.map(Arc::new),
             rebuild_error: None,
         }));
         let context = web::Data::new(ServerContext {

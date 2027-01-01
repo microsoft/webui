@@ -3590,7 +3590,8 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       }
     });
 
-    test('offline navigation error keeps current route visible when lazy boundary loader rejects and element is undefined', async () => {
+    test('offline boundary fallback needs a defined element and no missing required data', async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
       const router = new WebUIRouter();
       const priv = router as unknown as {
         activeChain: Array<{ component: string; path: string }>;
@@ -3598,7 +3599,7 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
         clearSsrPreloads: () => void;
         config: {
           boundaries?: {
-            pending: () => null;
+            pending: () => { component: string; container: Element } | null;
             error: () => { component: string; container: Element } | null;
             create: () => unknown;
           };
@@ -3609,6 +3610,7 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
       const prevWebui = window.__webui;
       const prevCe = (globalThis as { customElements?: unknown }).customElements;
       let mountErrorCalled = 0;
+      let mountPendingCalled = 0;
       const lbTags: string[] = [];
       let ceDefined = false;
       priv.isInitialNavigation = false;
@@ -3622,7 +3624,7 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
           create: () => ({
             clearElements() {},
             destroy() {},
-            mountPending() {},
+            mountPending() { mountPendingCalled++; },
             mountError() { mountErrorCalled++; },
           }),
         },
@@ -3631,12 +3633,11 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
         configurable: true,
         value: { get: () => (ceDefined ? class {} : undefined) },
       });
-      window.__webui = {
-        _lb: (tag: string) => {
-          lbTags.push(tag);
-          return Promise.reject(new TypeError('Failed to fetch dynamically imported module'));
-        },
-      } as unknown as Window['__webui'];
+      const load = Object.assign((tag: string) => {
+        lbTags.push(tag);
+        return Promise.reject(new TypeError('Resource unavailable offline'));
+      }, { requiresData: false });
+      window.__webui = { ...prevWebui, _lb: load };
 
       try {
         await priv.handleNavigation({ requestPath: '/offline-dest' });
@@ -3647,6 +3648,20 @@ describe('SSR bootstrap state lease lifecycle across soft navigation', () => {
         await priv.handleNavigation({ requestPath: '/offline-dest-defined' });
         assert.deepEqual(lbTags, ['offline-error-display', 'offline-error-display']);
         assert.equal(mountErrorCalled, 1, 'must mount error boundary when already defined even if _lb rejects');
+
+        load.requiresData = true;
+        priv.config.boundaries!.pending = () => ({ component: 'offline-loading', container: {} as Element });
+        let finish!: () => void;
+        priv.fetchPartial = () => new Promise(resolve => { finish = () => resolve(null); });
+        const navigation = priv.handleNavigation({ requestPath: '/offline-after-eviction' });
+        await new Promise(resolve => setImmediate(resolve));
+        t.mock.timers.tick(150);
+        await new Promise(resolve => setImmediate(resolve));
+        finish();
+        await navigation;
+        assert.deepEqual(lbTags.slice(2), ['offline-loading', 'offline-error-display']);
+        assert.deepEqual([mountPendingCalled, mountErrorCalled], [0, 1],
+          'a registered tag must not hide the active route when its data could not be reloaded');
       } finally {
         window.__webui = prevWebui;
         Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });

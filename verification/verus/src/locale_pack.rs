@@ -1,29 +1,51 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Operand permissions and native span narrowing in `webui-handler/src/i18n/prepared.rs`.
+//! Server slot permissions, dense visitation, and native text span narrowing.
 
 use vstd::prelude::*;
 
 verus! {
 
-/// Intersecting permissions for repeated uses never revives a folded operand.
-pub fn allowed_argument(previous: u16, paths: u16, index: u32) -> (allowed: bool)
+/// All uses of one slot must agree on its mask; a zero bit cannot be
+/// referenced even by a plural branch that the current count never selects.
+pub fn allowed_argument(paths: u16, index: u32) -> (allowed: bool)
     requires
         index < 16,
     ensures
-        allowed == (((previous >> index) & 1u16) != 0 && ((paths >> index) & 1u16) != 0),
+        allowed == (((paths >> index) & 1u16) != 0),
 {
-    let allowed = ((previous & paths) & (1u16 << index)) != 0;
+    let allowed = (paths & (1u16 << index)) != 0;
     proof {
-        assert(allowed == (((previous >> index) & 1u16) != 0 && ((paths >> index) & 1u16) != 0))
+        assert(allowed == (((paths >> index) & 1u16) != 0))
             by (bit_vector)
             requires
                 index < 16,
-                allowed == (((previous & paths) & (1u16 << index)) != 0),
+                allowed == ((paths & (1u16 << index)) != 0),
         ;
     }
     allowed
+}
+
+/// Marking a server slot cannot change a different slot's presence in the word.
+pub fn mark_seen(word: u64, slot: u32, other: u32) -> (updated: u64)
+    requires
+        other < 64,
+    ensures
+        ((updated >> (slot & 63u32)) & 1u64) == 1,
+        other != (slot & 63u32) ==> ((updated >> other) & 1u64) == ((word >> other) & 1u64),
+{
+    let bit = slot & 63u32;
+    assert((slot & 63u32) < 64u32) by (bit_vector);
+    let updated = word | (1u64 << bit);
+    proof {
+        assert(((updated >> bit) & 1u64) == 1) by (bit_vector)
+            requires bit < 64, updated == (word | (1u64 << bit));
+        assert(other != bit ==> ((updated >> other) & 1u64) == ((word >> other) & 1u64))
+            by (bit_vector)
+            requires other < 64, bit < 64, updated == (word | (1u64 << bit));
+    }
+    updated
 }
 
 /// An append-only text or opcode arena preserves both checked endpoints

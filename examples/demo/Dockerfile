@@ -162,7 +162,7 @@ COPY --from=builder --chown=app:app /build/examples/app/lazy-ui/data/ ./apps/laz
 COPY --from=builder --chown=app:app /build/examples/app/lazy-ui/server/api.mjs /build/examples/app/lazy-ui/server/index.mjs ./apps/lazy-ui/server/
 COPY --from=builder --chown=app:app /build/examples/app/lazy-ui/demo.toml ./apps/lazy-ui/demo.toml
 
-# i18n (Node state API serves reserved $webui.i18n server packs; per-scope client packs live in dist/i18n/)
+# i18n (Node selects prepared private packs by digest; only client scopes live in dist/i18n/)
 COPY --from=builder --chown=app:app /build/examples/app/i18n/src/ ./apps/i18n/src/
 COPY --from=builder --chown=app:app /build/examples/app/i18n/dist/ ./apps/i18n/dist/
 COPY --from=builder --chown=app:app /build/examples/app/i18n/data/ ./apps/i18n/data/

@@ -208,6 +208,7 @@ impl ShardRegistry {
 /// Core runtime shard registry owned directly by the SINGLE shell [`Protocol`].
 pub(crate) struct ShardedStore {
     pub(crate) directory: Arc<ShardDirectory>,
+    pub(crate) message_masks: Box<[u16]>,
     registry: Mutex<ShardRegistry>,
 }
 
@@ -295,7 +296,7 @@ impl ShardedStore {
             bytes,
             &protocol.protocol().build_id,
             desc,
-            &*self.directory,
+            self,
             protocol.protocol(),
         )?;
         if let Some(error) = crate::route_handler::validate_shard_shadow_style_hooks(
@@ -446,23 +447,27 @@ impl ShardedStore {
     }
 }
 
-impl ShardDirectoryView for ShardDirectory {
+impl ShardDirectoryView for ShardedStore {
     fn len(&self) -> usize {
-        self.locations.len()
+        self.directory.locations.len()
+    }
+
+    fn message_masks(&self) -> &[u16] {
+        &self.message_masks
     }
 
     fn slot_by_id(&self, id: &str) -> Option<u32> {
-        self.slot(id)
+        self.directory.slot(id)
     }
 
     fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>> {
         let idx = usize::try_from(slot).ok()?;
-        let rec = *self.records.get(idx)?;
-        let loc = *self.locations.get(idx)?;
-        let id = self.fragment_ids.get(idx)?;
+        let rec = *self.directory.records.get(idx)?;
+        let loc = *self.directory.locations.get(idx)?;
+        let id = self.directory.fragment_ids.get(idx)?;
         let start = rec.edge_start as usize;
         let end = start.checked_add(rec.edge_len as usize)?;
-        let edge_words = self.edge_words.get(start..end)?;
+        let edge_words = self.directory.edge_words.get(start..end)?;
         Some(BorrowedShardFragmentInfo {
             fragment_id: id.as_ref(),
             owner_shard: loc.owner,
@@ -768,7 +773,7 @@ fn build_sharded_route_reachability_bits(dir: &ShardDirectory) -> Box<[u8]> {
     bits.into_boxed_slice()
 }
 
-/// Decode and construct a zero-clone sharded [`Protocol`] from `WUSHL02` shell bytes.
+/// Decode and construct a zero-clone sharded [`Protocol`] from shell bytes.
 pub(crate) fn protocol_from_shell_bytes(
     bytes: &[u8],
 ) -> std::result::Result<Protocol, webui_protocol::ProtocolError> {
@@ -804,6 +809,7 @@ pub(crate) fn protocol_from_decoded_shell(
     let shard_count = directory.descriptors.len();
     let store = Arc::new(ShardedStore {
         directory,
+        message_masks: shell.message_masks,
         registry: Mutex::new(ShardRegistry::new(shard_count)),
     });
     protocol.attach_sharded_store(store);

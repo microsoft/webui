@@ -59,8 +59,9 @@ impl I18nManifest {
 /// Compile just the messages consumed by a build into immutable locale data.
 ///
 /// `catalog` maps literal keys to text with `{name}` placeholders or an object
-/// of cardinal plural forms with a required `other` arm. Supply the returned
-/// `server` pack at `$webui.i18n`; serve individual `client` packs by scope ID.
+/// of cardinal plural forms with a required `other` arm. Prepare the returned
+/// `server` pack with [`crate::Protocol::prepare_locale_pack`]; serve individual
+/// `client` packs by scope ID.
 /// Use the same release and locale for the lifetime of a document.
 ///
 /// # Errors

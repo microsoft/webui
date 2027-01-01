@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use webui_protocol::i18n::{MessageUse, MessageValue, MAX_MESSAGE_ARGS};
 use webui_protocol::{
     condition_expr, web_ui_fragment::Fragment, ComponentAssetStylePreload, ComponentWorkPolicy,
     ConditionExpr, CssStrategy, InitialStateStrategy, StateProjectionMode, WebUIFragment,
@@ -162,6 +163,8 @@ pub(crate) struct AnalyzedProtocol<'a> {
     pub(crate) uses_style: bool,
     pub(crate) uses_module: bool,
     pub(crate) flags: FeatureFlags,
+    /// One live-operand bitmask per server slot, in manifest order.
+    pub(crate) message_slots: BTreeMap<u32, u16>,
     /// Sorted fragment IDs; position is the numeric fragment slot `_f0`, `_f1`, ...
     pub(crate) fragment_ids: Vec<&'a str>,
     pub(crate) fragment_slots: HashMap<&'a str, usize>,
@@ -230,7 +233,7 @@ impl<'a> AnalyzedProtocol<'a> {
         };
         let style_chunk_index = protocol.style_chunk_index();
 
-        let mut flags = scan_features(protocol);
+        let (mut flags, message_slots) = scan_features(protocol)?;
         let components = build_prepared_components(protocol, &mut flags);
         let style_chunks = build_prepared_style_chunks(protocol, &mut flags);
         let (shadow_asset_manifest, light_asset_hrefs, light_asset_links_html) =
@@ -256,6 +259,7 @@ impl<'a> AnalyzedProtocol<'a> {
             uses_style,
             uses_module,
             flags,
+            message_slots,
             fragment_ids,
             fragment_slots,
             inline_fragments,
@@ -509,15 +513,13 @@ fn validate_supported_features(protocol: &WebUIProtocol) -> Result<(), CodegenEr
                         for_loop.item, for_loop.collection, for_loop.fragment_id
                     )));
                 }
-                Some(Fragment::Message(msg))
-                    if msg.args.len() > webui_protocol::i18n::MAX_MESSAGE_ARGS =>
-                {
+                Some(Fragment::Message(msg)) if msg.args.len() > MAX_MESSAGE_ARGS => {
                     let owner = describe_fragment_owner(protocol, owner_id);
                     return Err(CodegenError::InvalidProtocol(format!(
                         "message `@{}` in {owner} has {} arguments, exceeding the maximum of {}",
                         msg.key,
                         msg.args.len(),
-                        webui_protocol::i18n::MAX_MESSAGE_ARGS
+                        MAX_MESSAGE_ARGS
                     )));
                 }
                 _ => {}
@@ -611,7 +613,36 @@ fn scan_condition_features(condition: &ConditionExpr, flags: &mut FeatureFlags) 
     }
 }
 
-fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
+fn scan_message_features(
+    message: &MessageUse,
+    flags: &mut FeatureFlags,
+    slots: &mut BTreeMap<u32, u16>,
+) -> Result<(), CodegenError> {
+    const _: () = assert!(MAX_MESSAGE_ARGS <= u16::BITS as usize);
+    let mut live = 0u16;
+    for (index, arg) in message.args.iter().enumerate() {
+        if let MessageValue::Path(path) = &arg.value {
+            live |= 1 << index;
+            flags.has_string_length |= path_mentions_length(path);
+        }
+    }
+    // Different lexical paths may share a slot, not different live positions.
+    if *slots.entry(message.slot).or_insert(live) != live {
+        return Err(CodegenError::InvalidProtocol(format!(
+            "inconsistent live arguments for message slot {}; rebuild the application",
+            message.slot
+        )));
+    }
+    flags.has_messages = true;
+    flags.has_message_paths |= live != 0;
+    Ok(())
+}
+
+fn scan_features(
+    protocol: &WebUIProtocol,
+) -> Result<(FeatureFlags, BTreeMap<u32, u16>), CodegenError> {
+    // Never allocate a dense array by an unchecked slot ID.
+    let mut slots = BTreeMap::new();
     let mut flags = FeatureFlags {
         has_hydration_reads: !protocol.hydration_reads.is_empty(),
         has_style_closures: !protocol.style_closures.is_empty(),
@@ -682,20 +713,22 @@ fn scan_features(protocol: &WebUIProtocol) -> FeatureFlags {
                     }
                 }
                 Some(Fragment::Message(msg)) => {
-                    flags.has_messages = true;
-                    for path in msg.paths() {
-                        flags.has_message_paths = true;
-                        if path_mentions_length(path) {
-                            flags.has_string_length = true;
-                        }
-                    }
+                    scan_message_features(msg, &mut flags, &mut slots)?;
                 }
                 _ => {}
             }
         }
     }
 
-    flags
+    if slots
+        .last_key_value()
+        .is_some_and(|(&last, _)| last as usize != slots.len() - 1)
+    {
+        return Err(CodegenError::InvalidProtocol(
+            "message slots must be dense and zero-based; rebuild the application".into(),
+        ));
+    }
+    Ok((flags, slots))
 }
 
 fn build_prepared_components<'a>(

@@ -60,13 +60,14 @@ under Miri and cross-language Python/Go/C#/Dart test suites):
 | Returned `*mut c_char` | `webui_protocol_render_partial`, `webui_protocol_render_partial_with_locale`, `webui_protocol_tokens`, `webui_protocol_missing_shards_for_route` | `webui_free` (NULL-safe) | Owned NUL-terminated UTF-8 C string; caller must free with `webui_free` (never host `free()`). |
 | `webui_streaming_session_t` | `webui_streaming_session_create`, `webui_streaming_session_create_with_locale` | `webui_streaming_session_destroy` (NULL-safe) | **Single-driver** per session; owns references to the configured handler, protocol and optional locale storage. Step byte buffers are owned/freed per header contract. |
 
-The additive `*_with_locale` calls require a non-null prepared handle.
-They preserve the original `webui_render_options_t` layout. A missing
-handle, stale build or duplicate initial `$webui.i18n` is an error, not a
-request to fall back to ordinary state.
+Builds with server messages require `*_with_locale` and a non-null prepared
+handle for buffered, partial and streaming requests. These calls preserve
+the `webui_render_options_t` layout. Reject a missing handle, stale build
+or `$webui.i18n` in state, including stream patches. Only request arguments
+and host metadata travel in state.
 
 ### Route-split protocol sharding (`webui_protocol_create_from_shell`)
-- Shell (`\x00WUSHL01` + `ProtocolShell`) and shard (`\x00WUSHD01` + `ProtocolShard`)
+- [Shell and shard](protocol-wire.md) (`ProtocolShell` and `ProtocolShard`)
   binaries use invalid-Protobuf-tag magic prefixes so monolithic
   `webui_protocol_create` rejects them immediately.
 - `webui_protocol_missing_shards_for_route(proto, entry, path, streaming)` returns

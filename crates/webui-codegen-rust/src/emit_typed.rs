@@ -696,13 +696,13 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
             if let Some(bv) = target_buf {
                 let _ = writeln!(
                     self.out,
-                    "{ind}ctx.locale_pack()?.append_raw({}u32, &[], &mut {bv})?;",
+                    "{ind}ctx.locale_pack.append_raw({}u32, &[], &mut {bv})?;",
                     msg.slot
                 );
             } else {
                 let _ = writeln!(
                     self.out,
-                    "{ind}ctx.locale_pack()?.write_escaped({}u32, &[], out)?;",
+                    "{ind}ctx.locale_pack.write_escaped({}u32, &[], out)?;",
                     msg.slot
                 );
             }
@@ -744,14 +744,14 @@ impl<'a, 'out> TypedBodyEmitter<'a, 'out> {
         if let Some(bv) = target_buf {
             let _ = writeln!(
                 self.out,
-                "{ind}    ctx.locale_pack()?.append_raw({}u32, &[{}], &mut {bv})?;",
+                "{ind}    ctx.locale_pack.append_raw({}u32, &[{}], &mut {bv})?;",
                 msg.slot,
                 arg_tokens.join(", ")
             );
         } else {
             let _ = writeln!(
                 self.out,
-                "{ind}    ctx.locale_pack()?.write_escaped({}u32, &[{}], out)?;",
+                "{ind}    ctx.locale_pack.write_escaped({}u32, &[{}], out)?;",
                 msg.slot,
                 arg_tokens.join(", ")
             );

@@ -1663,13 +1663,12 @@ impl<'a> FragCtx<'a> {
                 })?;
                 Ok(MessageValue::Path(rewritten))
             }
-            PropBinding::StaticString(lit) => {
-                if rest.is_some() {
-                    Ok(MessageValue::Text(String::new()))
-                } else {
-                    Ok(MessageValue::Text(lit.clone()))
-                }
-            }
+            PropBinding::StaticString(lit) => Ok(match rest {
+                None => MessageValue::Text(lit.clone()),
+                // WebUI string length is the UTF-8 byte count, including for plural selectors.
+                Some("length") => MessageValue::Number(lit.len().to_string()),
+                Some(_) => MessageValue::Text(String::new()),
+            }),
             PropBinding::BareBoolean => {
                 if rest.is_some() {
                     Ok(MessageValue::Text(String::new()))

@@ -352,7 +352,7 @@ webui_render_t *webui_handler_render_with_options(void *handler_ptr,
                                                   const struct webui_render_options_t *options);
 
 /**
- * Render with a prepared server locale instead of `$webui.i18n` in request state.
+ * Render a localized document with a prepared server locale, separate from state.
  * Other request metadata and nonce options are unchanged. Use `webui_render_bytes`
  * and `webui_render_free` on success, or `webui_last_error` on `NULL`.
  *

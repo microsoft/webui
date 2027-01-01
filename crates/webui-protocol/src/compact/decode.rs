@@ -65,19 +65,27 @@ fn bad_magic_error(bytes: &[u8]) -> ProtocolError {
 
 #[cold]
 #[inline(never)]
-fn bad_version_error(version: u16) -> ProtocolError {
+fn bad_version_error(version: u16, expected: u16) -> ProtocolError {
     ProtocolError::Validation(format!(
-        "unsupported WUP2 protocol version {version} (expected {PROTOCOL_V2_VERSION}); rebuild with 'webui build'"
+        "unsupported WUP2 protocol version {version} (expected {expected}); rebuild with 'webui build'"
     ))
 }
 
 pub(crate) fn check_header<'a>(bytes: &'a [u8], expected_magic: &[u8; 8]) -> Result<&'a [u8]> {
+    check_header_version(bytes, expected_magic, PROTOCOL_V2_VERSION)
+}
+
+pub(crate) fn check_header_version<'a>(
+    bytes: &'a [u8],
+    expected_magic: &[u8; 8],
+    expected_version: u16,
+) -> Result<&'a [u8]> {
     if bytes.len() < 12 || &bytes[..8] != expected_magic {
         return Err(bad_magic_error(bytes));
     }
     let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-    if version != PROTOCOL_V2_VERSION {
-        return Err(bad_version_error(version));
+    if version != expected_version {
+        return Err(bad_version_error(version, expected_version));
     }
     let flags = u16::from_le_bytes([bytes[10], bytes[11]]);
     if flags != 0 {

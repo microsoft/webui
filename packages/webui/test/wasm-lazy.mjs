@@ -2,8 +2,7 @@
 // Licensed under the MIT license.
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build, compileLocale } from '../dist/build.js';
@@ -34,7 +33,77 @@ function portable(pack) {
   return rest;
 }
 
-const directory = mkdtempSync(join(tmpdir(), 'webui-wasm-lazy-'));
+function openLocalizedStreams(handler, appDir) {
+  // Every message is in /mail, not in the shell. A translated attribute also
+  // controls whether partial navigation needs the lazy component's styles.
+  const files = {
+    'index.html': '<html><head></head><body><route path="/mail" component="mail-page" exact /></body></html>',
+    'mail-page.html': '<template><h1>{{@heading}}</h1><mail-gate label="{{@gate}}"></mail-gate>' +
+      '<boundary name="later" defer><fallback>Wait</fallback><p>{{@files total}}</p></boundary></template>',
+    'mail-gate.html': '<template><if condition="label" lazy><mail-detail></mail-detail></if></template>',
+    'mail-detail.html': '<template shadowrootmode="open"><b>Detail</b></template>',
+    'mail-detail.link.css': 'b { color: navy; }',
+  };
+  mkdirSync(appDir);
+  for (const [name, content] of Object.entries(files)) writeFileSync(join(appDir, name), content);
+  const built = build({ appDir, plugin: 'webui', protocolShards: true });
+  const en = compileLocale(built.i18nManifest, 'en', {
+    heading: 'Inbox', gate: 'Open mail', files: { one: '{count} file', other: '{count} files' },
+  }).server;
+  const fr = compileLocale(built.i18nManifest, 'fr', {
+    heading: 'Boîte', gate: '', files: { one: '{count} fichier', other: '{count} fichiers' },
+  }).server;
+  const native = new Protocol(built.protocol, { plugin: 'webui' });
+  const localePack = native.prepareLocalePack(en);
+  const state = '{"total":0}';
+  const expectedHtml = native.render(state, { requestPath: '/mail', localePack }).toString();
+  const expectedPartial = native.renderPartial(state, 'index.html', '/mail', '', localePack);
+  assert.match(expectedPartial, /mail-detail/);
+  assert.doesNotMatch(expectedPartial, /Open mail|"messages"|\$webui/);
+
+  const shell = handler.Protocol.fromShell(built.protocolShards.shell.bytes, 'webui');
+  try {
+    assert.throws(() => shell.withLocalePack(JSON.stringify({ ...en, messages: [] })), /slot|message/);
+    const english = shell.withLocalePack(JSON.stringify(en));
+    const french = shell.withLocalePack(JSON.stringify(fr));
+    const route = english.prepareShardRoute('index.html', '/mail', 'streaming');
+    english.free();
+    try {
+      assert.ok(route.missingShardIds().length > 0);
+      for (const shard of built.protocolShards.shards) shell.loadShard(shard.id, shard.bytes);
+      assert.ok(route.refresh());
+      assert.deepEqual(french.loadedShards(), shell.loadedShards());
+      assert.throws(() => shell.renderPartial(state, 'index.html', '/mail', ''), /locale pack/);
+      assert.throws(() => shell.streamResponse('index.html', '/mail'), /locale pack/);
+      assert.equal(route.render(state), expectedHtml);
+      assert.equal(route.renderPartial(state, ''), expectedPartial);
+      assert.doesNotMatch(french.renderPartial(state, 'index.html', '/mail', ''), /mail-detail/);
+      const invalid = '{"$webui":{"i18n":null}}';
+      assert.throws(() => route.render(invalid), /\$webui\.i18n/);
+      assert.throws(() => route.renderPartial(invalid, ''), /\$webui\.i18n/);
+      for (const method of ['resume', 'update']) {
+        const probe = route.streamResponse();
+        try {
+          const id = probe.start('{}').boundary.instanceId;
+          if (method === 'update') probe.resume(id, state, 'updatable');
+          assert.throws(() => probe[method](id, invalid), /\$webui\.i18n/);
+        } finally {
+          probe.free();
+        }
+      }
+      return [route.streamResponse(), french.streamResponse('index.html', '/mail')];
+    } finally {
+      route.free();
+      french.free();
+      for (const id of shell.loadedShards()) assert.ok(shell.evictShard(id));
+    }
+  } finally {
+    shell.free();
+  }
+}
+
+const directory = join(dirname(fileURLToPath(import.meta.url)), `.generated-wasm-lazy-${process.pid}`);
+mkdirSync(directory);
 try {
   for (const [name, content] of Object.entries(files)) {
     writeFileSync(join(directory, name), content);
@@ -77,21 +146,83 @@ try {
   });
   const items = [0, 2, 3, 100].map(n => ({ n, text: '<A&B>' }));
   items.push({ n: 1, text: 1e-6 }, { n: 2, text: -1.23456789e20 });
-  const state = { $webui: { i18n: selected.server }, items };
+  const state = JSON.stringify({ items, $webui: { bodyEnd: '<!--request-->' } });
+  const rawPackState = JSON.stringify({ items, $webui: { i18n: selected.server } });
+  const nativeLocalized = new Protocol(Buffer.from(translated.protocol), { plugin: 'webui' });
+  const localePack = nativeLocalized.prepareLocalePack(selected.server);
   const wasm = new handler.Protocol(translated.protocol, 'webui');
+  const view = wasm.withLocalePack(JSON.stringify(selected.server));
   try {
-    const html = wasm.render(JSON.stringify(state));
-    const native = new Protocol(Buffer.from(translated.protocol), { plugin: 'webui' });
-    assert.equal(html, native.render(state).toString());
+    assert.throws(() => wasm.withLocalePack('{'), /JSON/);
+    assert.throws(() => wasm.withLocalePack(JSON.stringify(selected)), /id|locale pack/);
+    assert.throws(() => wasm.withLocalePack(JSON.stringify({ ...selected.server, id: 'stale' })), /build_id/);
+    assert.throws(() => wasm.withLocalePack(JSON.stringify({ ...selected.server, messages: [] })), /slot|message/);
+    const malformed = structuredClone(selected.server);
+    const filesSlot = translated.i18nManifest.server.messages.find(m => m.key === 'files').slot;
+    malformed.messages[filesSlot].many = ['', 99, ''];
+    assert.throws(() => wasm.withLocalePack(JSON.stringify(malformed)), /argument/);
+    assert.throws(() => wasm.render(state), /locale pack/);
+    assert.throws(() => wasm.renderStream(state, () => {}), /locale pack/);
+    assert.throws(() => wasm.renderPartial(state, 'index.html', '/', ''), /locale pack/);
+    assert.throws(() => wasm.streamResponse('index.html', '/'), /locale pack/);
+    assert.throws(() => wasm.render(rawPackState), /\$webui\.i18n/);
+    assert.throws(() => view.render(rawPackState), /\$webui\.i18n/);
+    assert.throws(() => view.renderPartial(rawPackState, 'index.html', '/', ''), /\$webui\.i18n/);
+    const session = view.streamResponse('index.html', '/');
+    try {
+      assert.throws(() => session.start(rawPackState), /\$webui\.i18n/);
+    } finally {
+      session.free();
+    }
+  } finally {
+    wasm.free();
+  }
+  try {
+    selected.server.messages.fill('changed after preparation');
+    const html = view.render(state);
+    assert.equal(html, nativeLocalized.render(state, { localePack }).toString());
+    assert.equal(
+      view.renderPartial(state, 'index.html', '/', ''),
+      nativeLocalized.renderPartial(state, 'index.html', '/', '', localePack),
+    );
     assert.match(html, /<h1>Files<\/h1>/);
     assert.match(html, /title="Open &lt;A&amp;B&gt;">Empty<\/p>/);
     assert.match(html, />Pair<\/p>.*>3 few<\/p>.*>100 other<\/p>/);
     assert.ok(html.includes('title="Open 0.000001"'));
     assert.ok(html.includes('title="Open -123456789000000000000"'));
-    assert.ok(!html.includes('$webui'));
+    assert.match(html, /<!--request-->/);
+    assert.doesNotMatch(html, /"messages"|\$webui/);
+    const largeState = JSON.stringify({ items: [{ n: 3, text: '文件📂'.repeat(4096) }] });
+    const chunks = [];
+    assert.throws(() => view.renderStream(rawPackState, chunk => chunks.push(chunk)), /\$webui\.i18n/);
+    assert.equal(chunks.length, 0);
+    view.renderStream(largeState, chunk => chunks.push(chunk));
+    assert.ok(chunks.length > 1);
+    assert.equal(chunks.join(''), nativeLocalized.render(largeState, { localePack }).toString());
   } finally {
-    wasm.free();
+    view.free();
   }
+
+  // Both sessions outlive their views, shard reservations and resident shards.
+  const [english, french] = openLocalizedStreams(handler, join(directory, 'localized'));
+  try {
+    const en = english.start('{}');
+    const fr = french.start('{"total":0}');
+    assert.match(Buffer.from(en.bytes).toString(), /Inbox/);
+    assert.match(Buffer.from(fr.bytes).toString(), /Boîte/);
+    assert.match(Buffer.from(english.advance().bytes).toString(), /Wait/);
+    const frPatch = Buffer.from(french.resumeCurrent(fr.boundary.instanceId).bytes).toString();
+    const enPatch = Buffer.from(english.resume(en.boundary.instanceId, '{"total":0}').bytes).toString();
+    assert.match(frPatch, /<p>0 fichier<\/p>/);
+    assert.match(enPatch, /<p>0 files<\/p>/);
+    assert.doesNotMatch(frPatch + enPatch, /"messages"|\$webui/);
+    assert.ok(french.advance().done);
+    assert.ok(english.advance().done);
+  } finally {
+    english.free();
+    french.free();
+  }
+  console.log('WASM locale views isolate requests, partials and pinned streams after shard eviction.');
   assert.throws(
     () => combined.build_protocol(files, 'index.html'),
     error => String(error).includes('buildApp'),
@@ -149,7 +280,8 @@ try {
 
   // Unconditional byte-for-byte streaming parity between native Node addon and
   // freshly built WASM handler for routed Light-DOM `<boundary defer>` (B -> C -> A).
-  const routedDir = mkdtempSync(join(tmpdir(), 'webui-wasm-light-routed-'));
+  const routedDir = join(directory, 'routed');
+  mkdirSync(routedDir);
   try {
     const routedFiles = {
       'index.html':
@@ -241,7 +373,8 @@ try {
     'leaf-b.html': '<p>B</p>',
     'leaf-c.html': '<p>C</p>',
   };
-  const splitDir = mkdtempSync(join(tmpdir(), 'webui-wasm-lazy-split-'));
+  const splitDir = join(directory, 'split');
+  mkdirSync(splitDir);
   try {
     for (const [name, content] of Object.entries(splitFiles)) {
       writeFileSync(join(splitDir, name), content);

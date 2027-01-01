@@ -108,13 +108,14 @@ fn run_node_batch(
     js_module_path: &std::path::Path,
     states_json: &[String],
     nonce: &str,
+    server_packs: Option<&[String]>,
 ) -> Vec<String> {
     let dir = js_module_path.parent().expect("module parent");
     let states_file = dir.join("states.json");
     let runner_file = dir.join("runner.mjs");
     fs::write(
         &states_file,
-        serde_json::to_string(states_json).expect("serialize states"),
+        serde_json::to_vec(&(states_json, server_packs)).expect("serialize states and packs"),
     )
     .expect("write states");
 
@@ -127,9 +128,13 @@ fn run_node_batch(
     let nonce_json = serde_json::to_string(nonce).expect("serialize nonce");
     let runner_src = format!(
         r#"import {{ readFileSync }} from 'node:fs';
-import {{ render }} from {mod_url:?};
-const states = JSON.parse(readFileSync({states_path_json}, 'utf8'));
-const results = states.map(raw => render(raw, {{ entry: 'index.html', requestPath: '/', nonce: {nonce_json} }}));
+import * as renderer from {mod_url:?};
+const [states, packs] = JSON.parse(readFileSync({states_path_json}, 'utf8'));
+const results = states.map((raw, i) => {{
+  const options = {{ entry: 'index.html', requestPath: '/', nonce: {nonce_json} }};
+  if (packs) options.localePack = renderer.prepareLocalePack(packs[i]);
+  return renderer.render(raw, options);
+}});
 process.stdout.write(JSON.stringify(results));
 "#
     );
@@ -218,21 +223,27 @@ fn localized_value_tape_and_js_agree_on_plural_branch_order_and_escaping() {
         "cs", "sk", "pl", "sl", "dsb", "is", "mk", "ro", "lt", "lv", "he", "cy", "mt", "br", "fil",
         "ga", "gd", "gv", "hi", "ksh", "shi", "tzm",
     ];
-    let states: Vec<String> = languages
+    let packs: Vec<String> = languages
         .iter()
         .map(|locale| {
             let packs =
                 webui::compile_locale(contract, locale, &catalog).expect("compile translation");
-            json!({"rows":rows, "$webui":{"i18n":packs["server"]}}).to_string()
+            packs["server"].to_string()
         })
         .collect();
     let nonce = test_nonce();
-    let outputs = run_node_batch(&js_path, &states, &nonce);
-    let opts = RenderOptions::new("index.html", "/").with_nonce(&nonce);
+    let value = json!({"rows":rows});
+    let states = vec![value.to_string(); languages.len()];
+    let outputs = run_node_batch(&js_path, &states, &nonce, Some(&packs));
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let mut tape = JsonTapeBuf::new();
     for (i, raw) in states.iter().enumerate() {
-        let value: Value = serde_json::from_str(raw).expect("parse");
+        let pack = protocol
+            .prepare_locale_pack(&packs[i])
+            .expect("prepare compiled locale");
+        let opts = RenderOptions::new("index.html", "/")
+            .with_nonce(&nonce)
+            .with_locale_pack(&pack);
         let mut expected = StringWriter::default();
         handler
             .render(&protocol, &value, &opts, &mut expected)
@@ -247,22 +258,6 @@ fn localized_value_tape_and_js_agree_on_plural_branch_order_and_escaping() {
             )
             .expect("tape");
         assert_eq!(actual.0, expected.0, "tape vs value: {}", languages[i]);
-        let pack = protocol
-            .prepare_locale_pack(&value["$webui"]["i18n"].to_string())
-            .expect("prepare compiled locale");
-        let mut prepared = StringWriter::default();
-        let request = json!({"rows": rows});
-        let options = RenderOptions::new("index.html", "/")
-            .with_nonce(&nonce)
-            .with_locale_pack(&pack);
-        handler
-            .render(&protocol, &request, &options, &mut prepared)
-            .expect("prepared render");
-        assert_eq!(
-            prepared.0, expected.0,
-            "prepared vs value: {}",
-            languages[i]
-        );
         assert_eq!(outputs[i], expected.0, "JS vs native: {}", languages[i]);
         assert!(actual.0.contains("exact &lt;11&gt;"));
         assert!(!actual.0.contains("$webui"));
@@ -356,7 +351,7 @@ fn differential_oracle_rust_value_tape_and_aot_js_byte_parity() {
         fs::write(&js_path, &js_src).expect("write js module");
 
         let nonce = test_nonce();
-        let node_outputs = run_node_batch(&js_path, &raw_states, &nonce);
+        let node_outputs = run_node_batch(&js_path, &raw_states, &nonce, None);
         let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
         let mut tape_buf = JsonTapeBuf::new();
 
@@ -731,7 +726,7 @@ fn differential_oracle_whitespace_preserving_elements_and_shared_named_repeats()
         .map(|v| serde_json::to_string(v).expect("json"))
         .collect();
     let nonce = test_nonce();
-    let js_outputs = run_node_batch(&js_path, &raw_states, &nonce);
+    let js_outputs = run_node_batch(&js_path, &raw_states, &nonce, None);
     let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
     let mut tape_buf = JsonTapeBuf::new();
 

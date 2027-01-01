@@ -8,6 +8,7 @@ plugin = "webui"
 source = "src"
 servedir = "dist"
 state = ".i18n-server/default-state.json"
+locale-pack = [".i18n-server/en/server.json", ".i18n-server/es/server.json"]
 theme = "@microsoft/webui-examples-theme"
 
 [api]

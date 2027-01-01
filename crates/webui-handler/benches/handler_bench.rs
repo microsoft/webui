@@ -251,10 +251,10 @@ fn handler_localized_rows(c: &mut Criterion) {
     use webui_protocol::i18n::{MessageArg, MessageUse, MessageValue};
     use webui_protocol::web_ui_fragment::Fragment;
 
-    let message = |slot, path: Option<&str>| WebUIFragment {
+    let message = |path: Option<&str>| WebUIFragment {
         fragment: Some(Fragment::Message(Box::new(MessageUse {
             key: "label".into(),
-            slot,
+            slot: 0,
             args: path
                 .into_iter()
                 .map(|p| MessageArg {
@@ -266,28 +266,31 @@ fn handler_localized_rows(c: &mut Criterion) {
     };
     let mut group = c.benchmark_group("handler_localized_rows");
     let mut state = build_state(2000);
-    state["$webui"] = json!({"i18n":{
-        "id":"bench", "locale":"en",
-        "messages":["Open", ["Item ",0,""], {"n":0,"one":["Item ",0,""],"other":["Item ",0,""]}]
-    }});
     state["strings"] = json!({"label":"Open"});
-    let options = RenderOptions::new("index.html", "/");
-    #[cfg(feature = "prepared-locale")]
-    let pack =
-        webui_handler::PreparedLocalePack::from_json("bench", &state["$webui"]["i18n"].to_string())
-            .unwrap_or_else(|e| panic!("prepare benchmark locale: {e}"));
-    #[cfg(feature = "prepared-locale")]
-    let prepared = RenderOptions::new("index.html", "/").with_locale_pack(&pack);
-    #[cfg(feature = "prepared-locale")]
-    let request = build_state(2000);
     let handler = WebUIHandler::new();
-    for (name, fragment) in [
-        ("literal", WebUIFragment::raw("Open")),
-        ("dictionary", WebUIFragment::signal("strings.label", false)),
-        ("static_slot", message(0, None)),
-        ("preformatted", WebUIFragment::signal("item.name", false)),
-        ("parameter", message(1, Some("item.id"))),
-        ("plural", message(2, Some("item.id"))),
+    for (name, fragment, program) in [
+        ("literal", WebUIFragment::raw("Open"), None),
+        (
+            "dictionary",
+            WebUIFragment::signal("strings.label", false),
+            None,
+        ),
+        ("prepared_static_slot", message(None), Some(json!("Open"))),
+        (
+            "preformatted",
+            WebUIFragment::signal("item.name", false),
+            None,
+        ),
+        (
+            "prepared_parameter",
+            message(Some("item.id")),
+            Some(json!(["Item ", 0, ""])),
+        ),
+        (
+            "prepared_plural",
+            message(Some("item.id")),
+            Some(json!({"n":0,"one":["Item ",0,""],"other":["Item ",0,""]})),
+        ),
     ] {
         let mut ir = WebUIProtocol {
             build_id: "bench".into(),
@@ -312,6 +315,14 @@ fn handler_localized_rows(c: &mut Criterion) {
             },
         );
         let protocol = Protocol::new(ir);
+        let pack = program.map(|program| {
+            let json = json!({"id":"bench","locale":"en","messages":[program]});
+            protocol
+                .prepare_locale_pack(&json.to_string())
+                .unwrap_or_else(|e| panic!("prepare benchmark locale: {e}"))
+        });
+        let mut options = RenderOptions::new("index.html", "/");
+        options.locale_pack = pack.as_ref();
         let mut writer = BenchWriter::new(48 * 1024);
         handler
             .render(&protocol, &state, &options, &mut writer)
@@ -326,23 +337,6 @@ fn handler_localized_rows(c: &mut Criterion) {
                 black_box(writer.len())
             })
         });
-        #[cfg(feature = "prepared-locale")]
-        if matches!(name, "static_slot" | "parameter" | "plural") {
-            let mut output = BenchWriter::new(48 * 1024);
-            handler
-                .render(&protocol, &request, &prepared, &mut output)
-                .unwrap_or_else(|e| panic!("prepared locale warmup: {e}"));
-            assert_eq!(output.output, writer.output);
-            group.bench_function(format!("prepared_{name}"), |b| {
-                b.iter(|| {
-                    output.clear();
-                    handler
-                        .render(&protocol, black_box(&request), &prepared, &mut output)
-                        .unwrap_or_else(|e| panic!("prepared locale render: {e}"));
-                    black_box(output.len())
-                });
-            });
-        }
     }
     group.finish();
 }

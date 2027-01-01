@@ -246,11 +246,20 @@ fn locale_pack_stream_and_result_outlive_their_input_handles() {
             &mut step
         ));
         assert!(step.has_boundary);
+        let boundary = step.boundary_instance_id;
         let patch = c"{\"name\":\"Max\",\"$webui\":{\"i18n\":{\"id\":\"stale\"}}}";
+        assert!(!webui_streaming_session_resume(
+            session,
+            boundary,
+            patch.as_ptr(),
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step
+        ));
+        assert!(last_error_string().unwrap().contains("$webui.i18n"));
         assert!(webui_streaming_session_resume(
             session,
-            step.boundary_instance_id,
-            patch.as_ptr(),
+            boundary,
+            c"{\"name\":\"Max\"}".as_ptr(),
             WEBUI_BOUNDARY_MODE_FINAL,
             &mut step
         ));
@@ -311,6 +320,28 @@ fn locale_pack_rejects_invalid_bytes_handles_conflicts_and_build_mismatches() {
             .is_null());
         }
         let duplicate = c"{\"$webui\":{\"i18n\":null}}";
+        assert!(
+            webui_handler_render_with_options(handler, protocol, c"{}".as_ptr(), &options)
+                .is_null()
+        );
+        assert!(last_error_string()
+            .unwrap()
+            .contains("prepared server locale"));
+        assert!(webui_protocol_render_partial(
+            protocol,
+            c"{}".as_ptr(),
+            options.entry_id,
+            options.request_path,
+            c"".as_ptr()
+        )
+        .is_null());
+        assert!(webui_streaming_session_create(
+            handler,
+            protocol,
+            options.entry_id,
+            options.request_path
+        )
+        .is_null());
         assert!(webui_handler_render_with_locale(
             handler,
             protocol,
@@ -2562,6 +2593,7 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
     let route_idx = lowered.route_idx_by_pos[&(0, 0)];
     let shell = ProtocolShell {
         schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+        message_masks: lowered.message_masks,
         catalog: lowered.catalog,
         entry_id: "index.html".to_string(),
         shell_global_slots: lowered.shell_global_slots,

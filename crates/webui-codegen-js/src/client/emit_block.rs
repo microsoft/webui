@@ -6312,6 +6312,165 @@ mod tests {
     }
 
     #[test]
+    fn ssr_only_root_elides_constant_localized_tx_adjacent_to_raw_preserving_raw_slots() {
+        // `<div>{{{raw}}}{{@after}}</div>`
+        let after_json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["raw"],
+            "tr": ["raw"],
+            "tx": [
+                [[1, 0, 0], [0], 1],
+                [[1, 0, 1], [{"m": {"key": "after", "args": []}}]]
+            ],
+            "dp": {"raw": [0]}
+        }"#;
+        let Ok(mut meta_after) = parse_component_meta("raw-after", after_json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta_after.assign_messages(true).is_ok());
+        assert!(
+            meta_after.i18n.id.is_empty(),
+            "ssr_only_html root with only static tx adjacent to raw must not create a client i18n scope: {:?}",
+            meta_after.i18n
+        );
+        let mut out_after = String::new();
+        let mut imp_after = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(
+            emit_component(&mut out_after, &meta_after, true, &exports, &mut imp_after).is_ok()
+        );
+        assert!(
+            !out_after.contains("_is(")
+                && !out_after.contains("_ix(")
+                && !out_after.contains("_im(")
+                && !out_after.contains("_pt("),
+            "ssr_only_html root must emit no i18n scope/formatter or static _pt for label after raw:\n{out_after}"
+        );
+        assert!(
+            out_after.contains("v.rw=new Array(1);")
+                && out_after.contains("v.t[0]=_rr0[0];v.rw[0]=")
+                && out_after.contains("_raw(v.t[0],v.rw[0],_s(_r(h,\"raw\")),v);")
+                && !out_after.contains("v.t[1]="),
+            "raw slot 0 hydration/patching must be preserved while static slot 1 is elided:\n{out_after}"
+        );
+        let mut imp_js = String::new();
+        imp_after.emit_import(&mut imp_js, "@microsoft/webui-framework/aot-runtime.js");
+        assert!(
+            !imp_js.contains("_is")
+                && !imp_js.contains("_ix")
+                && !imp_js.contains("_im")
+                && !imp_js.contains("_pt"),
+            "unexpected i18n/_pt runtime import: {imp_js}"
+        );
+
+        // Same template on CSR (`ssr_only_html = false`) must keep scope, mount, and static _pt.
+        let Ok(mut meta_csr) = parse_component_meta("raw-after-csr", after_json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta_csr.assign_messages(false).is_ok());
+        assert!(!meta_csr.i18n.id.is_empty());
+        let mut out_csr = String::new();
+        let mut imp_csr = RuntimeImports::default();
+        assert!(emit_component(&mut out_csr, &meta_csr, false, &exports, &mut imp_csr).is_ok());
+        assert!(
+            out_csr.contains("const _i0=_is(")
+                && out_csr.contains("function _m0_r(")
+                && out_csr.contains("_pt(v.t[1],_ix(_i0,0));"),
+            "CSR root must keep i18n scope, mount, and static label patch:\n{out_csr}"
+        );
+
+        // `<div>{{@before}}{{{raw}}}{{@after}}</div>` with surrounding attribute binding:
+        // Only the raw and attribute targets need slots on adoption.
+        let both_json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["raw", "cls"],
+            "tr": ["raw", "cls"],
+            "tx": [
+                [[1, 0, 0], [{"m": {"key": "before", "args": []}}]],
+                [[1, 0, 1], [0], 1],
+                [[1, 0, 2], [{"m": {"key": "after", "args": []}}]]
+            ],
+            "a": [["class", 0, 1]],
+            "ag": [[1, 0, 1]],
+            "dp": {"raw": [1], "cls": [3]}
+        }"#;
+        let Ok(mut meta_both) = parse_component_meta("raw-both", both_json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta_both.assign_messages(true).is_ok());
+        assert!(meta_both.i18n.id.is_empty());
+        let mut out_both = String::new();
+        let mut imp_both = RuntimeImports::default();
+        assert!(emit_component(&mut out_both, &meta_both, true, &exports, &mut imp_both).is_ok());
+        assert!(
+            !out_both.contains("_is(")
+                && !out_both.contains("_ix(")
+                && !out_both.contains("_pt("),
+            "ssr_only_html root must emit no i18n or static _pt for labels before/after raw:\n{out_both}"
+        );
+        assert!(
+            out_both.contains("const v=_vw(rt,s,void 0,2,0,0,_p0_r);")
+                && out_both.contains("v.rw=new Array(1);")
+                && out_both.contains("v.t[0]=_rr0[0];v.rw[0]=")
+                && out_both.contains("v.t[1]=_e[1];")
+                && out_both.contains("_raw(v.t[0],v.rw[0],_s(_r(h,\"raw\")),v);")
+                && out_both.contains("_sa(v.t[1],\"class\",_r(h,\"cls\"));")
+                && !out_both.contains("v.t[2]="),
+            "the raw range and attribute should use compact, correctly remapped targets:\n{out_both}"
+        );
+    }
+
+    #[test]
+    fn ssr_only_root_preserves_mixed_live_and_path_messages_and_inactive_blocks_adjacent_to_raw() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["raw", "count", "user", "show"],
+            "tr": ["raw", "count", "user", "show"],
+            "tx": [
+                [[1, 0, 0], [0], 1],
+                [[1, 0, 1], [{"m": {"key": "after.live", "args": []}}, " ", 1]],
+                [[1, 0, 2], [{"m": {"key": "after.path", "args": [{"name": "u", "value": {"Path": "user"}}]}}]]
+            ],
+            "c": [[[[0], [3]], 0, [1, 0, 3], 4]],
+            "b": [
+                {
+                    "h": "<p></p>",
+                    "l": [2, 0],
+                    "tx": [
+                        [[1, 0, 0], [0], 1],
+                        [[1, 0, 1], [{"m": {"key": "block.static", "args": []}}]]
+                    ],
+                    "dp": {"raw": [0]}
+                }
+            ],
+            "dp": {"raw": [0], "count": [1], "user": [2], "show": [3]}
+        }"#;
+        let Ok(mut meta) = parse_component_meta("raw-live", json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta.assign_messages(true).is_ok());
+        assert_eq!(meta.i18n.messages.len(), 3);
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, true, &exports, &mut imports).is_ok());
+        assert!(
+            out.contains("const _i0=_is(")
+                && out.contains("_ix(_i0,")
+                && out.contains("_im(_i0,")
+                && out.contains("_pt(v.t[1],")
+                && out.contains("_pt(v.t[2],"),
+            "mixed live sentence, path message, and inactive block static label must be preserved:\n{out}"
+        );
+    }
+
+    #[test]
     fn scope_names_never_collide_between_inlined_components_and_lazy_fragment() {
         let json = r#"{
             "v": 8,

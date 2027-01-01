@@ -418,6 +418,7 @@ pub fn partition_protocol(
         boundaries: facts.boundaries,
         has_virtual_repeats: facts.has_virtual_repeats,
         misplaced_streaming_root_openings: facts.misplaced_streaming_root_openings,
+        message_masks: lowered.message_masks,
     };
 
     // Measure shell sub-section sizes for the shell-metadata budget report.
@@ -1402,14 +1403,9 @@ mod tests {
             assert!(seen_fragment_ids.insert(id.clone()));
         }
         for (idx, artifact) in shards.shards.iter().enumerate() {
-            let decoded_shard = decode_protocol_shard(
-                &artifact.bytes,
-                &catalog.build_id,
-                &decoded_shell.shards[idx],
-                &decoded_shell.directory,
-                catalog,
-            )
-            .expect("decode shard");
+            let decoded_shard =
+                decode_protocol_shard(&artifact.bytes, &decoded_shell, &decoded_shell.shards[idx])
+                    .expect("decode shard");
             for (local_idx, &global_slot) in decoded_shard.global_slots.iter().enumerate() {
                 let id = &decoded_shell.directory[global_slot as usize].fragment_id;
                 assert_eq!(

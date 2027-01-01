@@ -71,7 +71,7 @@ test('non-localized build and prepared.finish omit i18nManifest and compileLocal
   }
 });
 
-test('localized build and prepared.finish expose i18nManifest and compileLocale renders via $webui.i18n', () => {
+test('build and prepared.finish expose the same manifest and only a prepared locale can render it', () => {
   const directory = mkdtempSync(join(tmpdir(), 'webui-i18n-positive-'));
   try {
     writeFileSync(
@@ -109,21 +109,24 @@ test('localized build and prepared.finish expose i18nManifest and compileLocale 
     }
 
     const protocol = new Protocol(built.protocol, { plugin: 'webui' });
-    const base = { $webui: { i18n: compiled.server } };
+    const legacy = { $webui: { i18n: compiled.server } };
     const request = { user: { name: 'Ada' }, total: 3 };
-    const html = protocol.render({ ...base, ...request }).toString('utf8');
-    const cached = protocol.prepareState(base);
-    assert.equal(protocol.renderPreparedWithPatch(cached, request).toString('utf8'), html);
-    assert.match(protocol.renderPreparedWithPatch(cached, { ...request, total: 0 }).toString('utf8'), /<p>None<\/p>/);
+    const localePack = protocol.prepareLocalePack(compiled.server);
+    const optionsWithPack = { localePack };
+    const html = protocol.render(request, optionsWithPack).toString('utf8');
+    assert.throws(() => protocol.render({ ...legacy, ...request }), /\$webui\.i18n/);
+    assert.throws(() => protocol.prepareState(legacy), /\$webui\.i18n/);
+    assert.throws(() => protocol.render(request), /prepared server locale/);
+    assert.throws(() => protocol.renderPartial(request, 'index.html', '/', ''), /prepared server locale/);
+    assert.throws(() => protocol.streamResponse(), /prepared server locale/);
     assert.match(html, /<h1>Hello Ada<\/h1>/);
     assert.match(html, /<h2>Details<\/h2>/);
     assert.match(html, /<p>3 items<\/p>/);
     assert.equal(html.includes('"$webui"'), false);
 
-    const localePack = protocol.prepareLocalePack(compiled.server);
-    const optionsWithPack = { localePack };
     const requestBase = protocol.prepareState(request);
-    assert.equal(protocol.render(request, optionsWithPack).toString(), html);
+    assert.equal(protocol.render(Buffer.from(JSON.stringify(request)), optionsWithPack).toString(), html);
+    assert.throws(() => protocol.renderPrepared(requestBase), /prepared server locale/);
     assert.equal(protocol.renderPrepared(requestBase, optionsWithPack).toString(), html);
     const patched = protocol.renderPreparedWithPatch(requestBase, {
       total: 0, $webui: { bodyEnd: '<!--request-->' },
@@ -135,10 +138,10 @@ test('localized build and prepared.finish expose i18nManifest and compileLocale 
     protocol.renderStream(request, chunk => { callbackHtml += chunk; }, optionsWithPack);
     assert.equal(callbackHtml, html);
     const partial = protocol.renderPartial(request, 'index.html', '/', '', localePack);
-    assert.equal(partial, protocol.renderPartial({ ...base, ...request }, 'index.html', '/', ''));
+    assert.equal(partial, protocol.renderPartial(JSON.stringify(request), 'index.html', '/', '', localePack));
     assert.ok(!partial.includes('"messages"'));
-    assert.throws(() => protocol.renderPrepared(cached, optionsWithPack), /\$webui\.i18n/);
-    assert.throws(() => protocol.renderPartial(base, 'index.html', '/', '', localePack), /\$webui\.i18n/);
+    assert.throws(() => protocol.renderPreparedWithPatch(requestBase, legacy, optionsWithPack), /\$webui\.i18n/);
+    assert.throws(() => protocol.renderPartial(legacy, 'index.html', '/', '', localePack), /\$webui\.i18n/);
     assert.throws(() => protocol.prepareLocalePack({ ...compiled.server, id: 'stale' }), /build_id/);
     assert.throws(() => protocol.prepareLocalePack(Buffer.from([0xff])), /UTF-8/);
     assert.throws(() => protocol.prepareLocalePack({ ...compiled.server, messages: [] }), /missing slot/);
@@ -187,7 +190,9 @@ test('a prepared locale is pinned across streamed boundary patches and independe
     protocol.renderStreaming({ total: 2 }, chunk => { chunks.push(chunk); }, { localePack: second });
     const english = Buffer.concat(chunks).toString();
     assert.match(english, /<p>2 files<\/p>/);
-    const step = session.resume(first.boundary.instanceId, { total: 0, $webui: { i18n: en } });
+    const id = first.boundary.instanceId;
+    assert.throws(() => session.resume(id, { total: 2, $webui: { i18n: en } }), /\$webui\.i18n/);
+    const step = session.resume(id, { total: 0 });
     assert.match(step.bytes.toString(), /<p>0 fichier<\/p>/);
     assert.ok(!step.bytes.includes('"messages"'));
     assert.ok(session.advance().done);
@@ -208,16 +213,20 @@ test('prepared pack selects localized lazy styles for a sharded partial without 
     assert.ok(built.i18nManifest && built.protocolShards);
     const protocol = Protocol.fromShell(built.protocolShards.shell.bytes, { plugin: 'webui' });
     const server = compileLocale(built.i18nManifest, 'en', { heading: 'Open mail' }).server;
+    assert.throws(() => protocol.prepareLocalePack({ ...server, messages: [] }), /missing slot/);
+    assert.throws(() => protocol.prepareLocalePack({ ...server, messages: [['', 0, '']] }));
     const localePack = protocol.prepareLocalePack(server);
+    const empty = protocol.prepareLocalePack(compileLocale(built.i18nManifest, 'en', { heading: '' }).server);
     for (const shard of built.protocolShards.shards) protocol.loadShard(shard.id, shard.bytes);
     const route = protocol.prepareShardRoute('index.html', '/mail');
     try {
       assert.ok(route.render({}, { localePack }).includes('Open mail'));
       const partial = route.renderPartial({}, '', localePack);
-      assert.equal(partial, route.renderPartial({ $webui: { i18n: server } }));
+      assert.throws(() => route.renderPartial({ $webui: { i18n: server } }), /prepared server locale/);
       assert.equal(partial, protocol.renderPartial({}, 'index.html', '/mail', '', localePack));
       assert.match(partial, /mail-detail/);
-      assert.doesNotMatch(route.renderPartial({}), /mail-detail/);
+      assert.throws(() => route.renderPartial({}), /prepared server locale/);
+      assert.doesNotMatch(route.renderPartial({}, '', empty), /mail-detail/);
       assert.doesNotMatch(partial, /Open mail/);
     } finally {
       route.release();

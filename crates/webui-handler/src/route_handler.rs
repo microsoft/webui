@@ -62,6 +62,7 @@ pub struct Protocol {
     style_metadata_error: Option<String>,
     css_strategy_mask: u8,
     tokens_cache: OnceLock<Box<[String]>>,
+    message_masks: OnceLock<Result<Box<[u16]>, String>>,
     lazy_index: OnceLock<Option<crate::lazy::LazyIndex>>,
     component_asset_style_manifest: std::result::Result<String, String>,
     component_asset_style_links: String,
@@ -267,6 +268,7 @@ impl Protocol {
             style_metadata_error,
             css_strategy_mask,
             tokens_cache: OnceLock::new(),
+            message_masks: OnceLock::new(),
             lazy_index: OnceLock::new(),
             component_asset_style_manifest,
             component_asset_style_links,
@@ -389,6 +391,7 @@ impl Protocol {
             style_metadata_error,
             css_strategy_mask,
             tokens_cache: OnceLock::new(),
+            message_masks: OnceLock::new(),
             lazy_index: crate::shards::store::initialized_once_lock(parts.lazy_index),
             component_asset_style_manifest,
             component_asset_style_links,
@@ -460,6 +463,24 @@ impl Protocol {
     #[must_use]
     pub fn build_id(&self) -> &str {
         &self.protocol.build_id
+    }
+
+    // All languages share the same contract. Keep concurrent cold preparations
+    // from rescanning every template or allocating a scratch table per language.
+    pub(crate) fn server_message_masks(&self) -> Result<&[u16], HandlerError> {
+        #[cfg(feature = "shards")]
+        if let Some(store) = &self.shards {
+            return Ok(&store.message_masks);
+        }
+        self.message_masks
+            .get_or_init(|| {
+                self.protocol
+                    .body
+                    .message_masks()
+                    .map_err(|e| e.to_string())
+            })
+            .as_deref()
+            .map_err(|error| HandlerError::Invariant(error.clone()))
     }
 
     /// Whether any fragment in this protocol contains a virtualized `<for>`.
@@ -879,8 +900,8 @@ impl Protocol {
         )
     }
 
-    /// Render partial JSON using the entry, path, style inventory and optional
-    /// prepared locale. Document-only options such as HTML injections do not apply.
+    /// Render partial JSON using the entry, path, style inventory and the
+    /// document's prepared locale. HTML injections do not apply.
     pub fn render_partial_json_with_options(
         &self,
         state_json: &str,
@@ -920,6 +941,7 @@ impl Protocol {
         #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
     ) -> Result<String, HandlerError> {
         self.ensure_style_metadata()?;
+        self.check_locale(options.locale_pack)?;
         let (entry_id, request_path) = (options.entry_id, options.request_path);
         let inventory_hex = options.style_inventory.unwrap_or("");
         if let Some(lazy_index) = self.lazy_index().filter(|index| {
@@ -933,7 +955,7 @@ impl Protocol {
                     resident,
                     index: lazy_index,
                     state: tape.root(),
-                    i18n_pack_source: options.locale_source(tape.root(), self.build_id())?,
+                    locale_pack: options.locale_pack,
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),
@@ -950,11 +972,10 @@ impl Protocol {
                     inventory_hex,
                     &mut index,
                 )?;
-                serialize_partial_response(&response, state_json, &state_selection, false)
+                serialize_partial_response(&response, state_json, &state_selection)
             })
             .unwrap_or_else(|error| Err(invalid_state_json(&error.to_string())));
         }
-        let check_locale = options.checked_locale(self.build_id())?.is_some();
         #[cfg(feature = "shards")]
         let mut index = self.request_index_with_resident(resident);
         #[cfg(not(feature = "shards"))]
@@ -966,7 +987,7 @@ impl Protocol {
             inventory_hex,
             &mut index,
         )?;
-        serialize_partial_response(&response, state_json, &state_selection, check_locale)
+        serialize_partial_response(&response, state_json, &state_selection)
     }
 
     /// Produce a complete partial-navigation response from parsed state.
@@ -1085,7 +1106,8 @@ impl Protocol {
         let (entry_id, request_path) = (options.entry_id, options.request_path);
         let inventory_hex = options.style_inventory.unwrap_or("");
         let root = webui_state::StateSource::as_state_ref(&state);
-        let i18n_pack_source = options.locale_source(root, self.build_id())?;
+        self.check_locale(options.locale_pack)?;
+        crate::i18n::reject_state_pack(root)?;
         let active = self
             .lazy_index()
             .map(|index| {
@@ -1095,7 +1117,7 @@ impl Protocol {
                     resident,
                     index,
                     state: root,
-                    i18n_pack_source,
+                    locale_pack: options.locale_pack,
                     entry: entry_id,
                     request_path,
                     routes: self.route_index(),
@@ -3409,9 +3431,8 @@ fn serialize_partial_response(
     response: &PartialResponseBody<'_>,
     state_json: &str,
     state_selection: &NavigationState<'_>,
-    check_locale: bool,
 ) -> Result<String, HandlerError> {
-    let state = select_raw_state(state_json, state_selection, check_locale)?;
+    let state = select_raw_state(state_json, state_selection)?;
     event_json::serialize(response, state, state_selection.events.as_ref())
 }
 
@@ -3449,7 +3470,6 @@ enum SelectedRawState<'de> {
 fn select_raw_state<'de>(
     state_json: &'de str,
     selection: &NavigationState<'_>,
-    check_locale: bool,
 ) -> Result<SelectedRawState<'de>, HandlerError> {
     let state_keys = match &selection.whole {
         StateSelection::Full => {
@@ -3497,14 +3517,14 @@ fn select_raw_state<'de>(
     })
     .map_err(|error| invalid_state_json(&error.to_string()))?;
     // Check only the discarded metadata span, not the entire response state.
-    if let Some(metadata) = reserved.filter(|_| cfg!(feature = "prepared-locale") && check_locale) {
-        let mut duplicate = false;
+    if let Some(metadata) = reserved {
+        let mut has_pack = false;
         raw_json::visit_object(metadata, |key, _| {
-            duplicate |= key == crate::i18n::I18N_MEMBER
+            has_pack |= key == crate::i18n::I18N_MEMBER
         })
         .map_err(|error| invalid_state_json(&error.to_string()))?;
-        if duplicate {
-            return Err(crate::i18n::conflicting_inputs());
+        if has_pack {
+            return Err(crate::i18n::state_pack_error());
         }
     }
     if state_keys.is_some() {

@@ -778,8 +778,11 @@ a flat JSON object. Missing translations, incompatible placeholders or
 invalid plural forms fail the command. Supply fallback messages before
 compilation. Extra keys not used by the app are omitted.
 
-Use `server.json` as the value of `$webui.i18n` in render state. Publish
-only the necessary `client/<hex>.json` packs to the browser. The file name
+Prepare `server.json` once with your host's locale-pack API and pass the
+prepared pack separately from state when rendering. For a local preview use
+[`webui serve --locale-pack`](#localized-previews). Putting a pack in
+`$webui.i18n` is an error. Publish only the necessary
+`client/<hex>.json` packs to the browser. The file name
 is the scope ID without its `sha256:` prefix. Scope IDs describe compatibility,
 not the wording: use release- and language-specific URLs. Keep the manifest
 and server pack out of public page bundles.
@@ -821,7 +824,7 @@ webui inspect dist/protocol.bin | jq '.fragments | keys | length'
 Start a development server that builds, renders, and serves a WebUI application. Enable live reload with `--watch`.
 
 ```bash
-webui serve [APP] --state <FILE> [--servedir <DIR>] [--watch] [--port <PORT>] [--allowed-host <HOST[:PORT]>]... [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--css-bundle] [--minify] [--plugin <NAME>] [--components <SOURCE>]... [--projection-manifest <PATH>]... [--api-port <PORT>] [--emit-component-assets <TAGS>] [--modules-out <DIR>] [--component-module <TAG=SPECIFIER>]... [--metafile <PATH>] [--theme <VALUE>] [--asset-file-name-template <TEMPLATE>] [--asset-base <BASE>] [--legal-comments <MODE>]
+webui serve [APP] [--state <FILE>] [--locale-pack <FILE>]... [--servedir <DIR>] [--watch] [--port <PORT>] [--allowed-host <HOST[:PORT]>]... [--entry <FILE>] [--css <MODE>] [--dom <MODE>] [--css-bundle] [--minify] [--plugin <NAME>] [--components <SOURCE>]... [--projection-manifest <PATH>]... [--api-port <PORT>] [--emit-component-assets <TAGS>] [--modules-out <DIR>] [--component-module <TAG=SPECIFIER>]... [--metafile <PATH>] [--theme <VALUE>] [--asset-file-name-template <TEMPLATE>] [--asset-base <BASE>] [--legal-comments <MODE>]
 ```
 
 **Arguments:**
@@ -829,7 +832,8 @@ webui serve [APP] --state <FILE> [--servedir <DIR>] [--watch] [--port <PORT>] [-
 | Argument | Description | Default |
 |----------|-------------|---------|
 | `APP` | Path to the template/component directory | `.` (current directory) |
-| `--state <FILE>` | Path to JSON state file for rendering | *(required)* |
+| `--state <FILE>` | Path to a JSON file with application state | `{}` |
+| `--locale-pack <FILE>` | Compiled `server.json` from `webui i18n`, required when the server graph contains localized messages. Repeatable with `--api-port`. | *(none)* |
 | `--servedir <DIR>` | Directory served at `/*` | *(optional)* |
 | `--watch` | Rebuild and reload after watched files change | `false` |
 | `--shutdown-timeout <SECONDS>` | Opt in to supervised shutdown with a positive integer grace period, with or without `--watch` | *(none)* |
@@ -866,6 +870,43 @@ for that exact name at the server's port (or without a port), or
 Add only names whose DNS you control; this option does not enable CORS or
 authenticate proxied API requests.
 
+#### Localized previews
+
+Use the same build flags as the [release build](#webui-i18n), including
+the plugin and projection settings. Keep the server pack outside
+`--servedir`. One file supplies the language for every request:
+
+```bash
+webui serve ./src --plugin webui --state ./data/state.json --locale-pack ./packs/en-US/server.json --watch
+```
+
+The CLI prepares each file (up to 64 MiB) once per build, not once per
+request. With `--watch`, edits to a pack also trigger a rebuild. A missing,
+malformed or incompatible pack prevents startup or causes a rebuild error.
+If you change the templates, run `webui build` and `webui i18n` again for
+the new build.
+
+To preview multiple languages, repeat `--locale-pack` and let your API
+choose the language and wording release:
+
+```bash
+webui serve ./src --plugin webui --state ./data/state.json --api-port 4000 \
+  --locale-pack ./packs/en-US/server.json --locale-pack ./packs/es/server.json
+```
+
+The first pack is used for the initial render check. Supply any required
+message arguments in `--state`, even if the API also provides them. For each
+request the **API response** must include `X-WebUI-Locale-Pack: sha256:<hex>`,
+where `<hex>` is the 64 lowercase hexadecimal digits of the SHA-256 digest
+of the selected `server.json` file's exact bytes. Compute these identifiers
+when publishing the release, not while handling requests. The digest
+identifies wording as well as language; the protocol build ID alone does not.
+Use the same header for buffered JSON state, navigation partials and
+progressive HTML streams. A stream keeps its initial pack across all steps.
+Missing, duplicate or unknown selectors return HTTP 502 rather than guessing
+a language. Neither state fields nor headers from the browser select a file.
+See `examples/app/i18n` for a bilingual API and release-pinned browser loader.
+
 #### Bounded dev-server shutdown
 
 Both `webui serve` and `webui press serve` accept `--shutdown-timeout`:
@@ -901,7 +942,7 @@ On Unix, output is relayed by the foreground supervisor so terminals with
 1. Builds the protocol from your `APP` directory (no separate `webui build` step needed)
 2. Renders the entry template with state data
 3. Serves the rendered HTML and configured static assets
-4. If `--watch` is enabled, watches app, state, asset, and explicit projection manifest files for changes
+4. If `--watch` is enabled, watches app, state, locale pack, and explicit projection manifest files for changes
 5. If `--watch` is enabled, automatically rebuilds and re-renders when files change
 6. If `--watch` is enabled, reloads connected browsers through the live-reload script
 
@@ -971,7 +1012,8 @@ cap concurrent streams. Returning JSON retains ordinary buffered behavior. See
 If the backend is unreachable, returns state the server cannot parse, or answers
 a stream request with a non-success status such as `503` from its concurrency
 cap, `webui serve` logs one warning and still renders the page from fallback
-state. A refused request never started a stream, so it degrades the same way an
+state unless multiple packs require an explicit selector. A refused request
+never started a stream, so it degrades the same way an
 unreachable backend does instead of replacing your app with the upstream error
 body. A failure that occurs *after* the stream is live still fails the response,
 because bytes already sent to the browser cannot be rewound.
@@ -1133,8 +1175,8 @@ The process exit code follows the BSD `sysexits.h` conventions so scripts and CI
 | `0` | Success |
 | `1` | Generic failure |
 | `2` | Invalid arguments / usage |
-| `65` | Template or authoring error (`EX_DATAERR`) |
-| `66` | Missing input: app folder, `--state` file, `--servedir`, or entry file (`EX_NOINPUT`) |
+| `65` | Template or authoring error, including an omitted required pack or invalid server pack (`EX_DATAERR`) |
+| `66` | Missing input: app folder, `--state` or `--locale-pack` file, `--servedir`, or entry file (`EX_NOINPUT`) |
 | `69` | Requested `--port` is already in use (`EX_UNAVAILABLE`) |
 | `73` | Nonempty `webui init` destination (`EX_CANTCREAT`) |
 | `74` | I/O error reading or writing files (`EX_IOERR`) |

@@ -2,12 +2,17 @@
 // Licensed under the MIT license.
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { compileLocale, createRuntimeDefines, prepareBuild } from '@microsoft/webui/build.js';
 import { runWebUIClientBuild } from '../../build-client.mjs';
 
 const LOCALES = ['en', 'es'];
+const watching = process.argv.includes('--watch');
+const outDir = path.resolve('dist');
+const clientI18nRoot = path.join(outDir, 'i18n');
+const serverI18nRoot = path.resolve('.i18n-server');
+const releaseFile = path.join(serverI18nRoot, 'release.json');
 
 function scopeDigestHex(id) {
   if (typeof id !== 'string' || !id.startsWith('sha256:')) {
@@ -26,89 +31,86 @@ function writeAtomic(targetPath, content) {
   renameSync(staged, targetPath);
 }
 
-// Use WebUI's regular automatic source projection (no external --projection-manifest)
-// so `webui serve` locally, in watch mode, and in Docker computes the exact same build_id.
-const prepared = prepareBuild({
-  appDir: 'src',
-  modulesOut: '.webui',
-  plugin: 'webui',
-  theme: '@microsoft/webui-examples-theme',
-  minify: true,
-});
-prepared.writeModules();
-
-await runWebUIClientBuild({
-  outDir: 'dist',
-  defines: createRuntimeDefines(prepared),
-});
-
-const result = prepared.finish();
-if (!result.i18nManifest) {
-  throw new Error('Expected WebUI build to emit i18nManifest for localized templates.');
-}
-
-const outDir = path.resolve('dist');
-mkdirSync(outDir, { recursive: true });
-for (let i = 0; i < result.cssFiles.length; i += 2) {
-  writeFileSync(path.join(outDir, result.cssFiles[i]), result.cssFiles[i + 1]);
-}
-for (const pack of result.lazyPackFiles ?? []) {
-  const file = path.join(outDir, pack.path);
-  mkdirSync(path.dirname(file), { recursive: true });
-  if (!existsSync(file) || readFileSync(file, 'utf8') !== pack.content) {
-    writeFileSync(file, pack.content);
+function prepareRelease() {
+  // Use the same source projection and build flags as `webui serve`.
+  const prepared = prepareBuild({
+    appDir: 'src',
+    modulesOut: '.webui',
+    plugin: 'webui',
+    theme: '@microsoft/webui-examples-theme',
+    minify: true,
+  });
+  prepared.writeModules();
+  const defines = watching ? createRuntimeDefines({ development: true }) : createRuntimeDefines(prepared);
+  const result = prepared.finish();
+  if (!result.i18nManifest) {
+    throw new Error('Expected WebUI build to emit i18nManifest for localized templates.');
   }
-}
-for (const warning of result.warnings) console.warn(warning);
-writeAtomic(path.join(outDir, 'protocol.bin'), result.protocol);
-
-const baseState = JSON.parse(readFileSync(path.resolve('data/state.json'), 'utf8'));
-const clientI18nRoot = path.join(outDir, 'i18n');
-// Keep generated server packs and default-state outside both dist/ and --modules-out (.webui/).
-const serverI18nRoot = path.resolve('.i18n-server');
-mkdirSync(clientI18nRoot, { recursive: true });
-mkdirSync(serverI18nRoot, { recursive: true });
-
-const compiledByLocale = {};
-const releaseHash = createHash('sha256');
-for (const locale of LOCALES) {
-  const catalog = JSON.parse(readFileSync(path.resolve(`locales/${locale}.json`), 'utf8'));
-  const compiled = compileLocale(result.i18nManifest, locale, catalog);
-  compiledByLocale[locale] = compiled;
-  releaseHash.update(`${locale}\0${JSON.stringify(compiled)}\0`);
-}
-const release = releaseHash.digest('hex').slice(0, 16);
-
-// Retain prior release directories on rebuild so open tabs can still demand-load lazy scopes.
-const serverPacks = {};
-for (const locale of LOCALES) {
-  const compiled = compiledByLocale[locale];
-  serverPacks[locale] = compiled.server;
-
-  const localeClientDir = path.join(clientI18nRoot, release, locale);
-  mkdirSync(localeClientDir, { recursive: true });
-  for (const [scopeId, pack] of Object.entries(compiled.client)) {
-    const hex = scopeDigestHex(scopeId);
-    writeAtomic(
-      path.join(localeClientDir, `${hex}.json`),
-      JSON.stringify(pack),
-    );
+  const baseState = JSON.parse(readFileSync('data/state.json', 'utf8'));
+  const compiledByLocale = {};
+  const releaseHash = createHash('sha256');
+  for (const locale of LOCALES) {
+    const catalog = JSON.parse(readFileSync(`locales/${locale}.json`, 'utf8'));
+    const compiled = compileLocale(result.i18nManifest, locale, catalog);
+    compiledByLocale[locale] = compiled;
+    releaseHash.update(`${locale}\0${JSON.stringify(compiled)}\0`);
   }
+  const release = releaseHash.digest('hex').slice(0, 16);
+
+  mkdirSync(outDir, { recursive: true });
+  for (let i = 0; i < result.cssFiles.length; i += 2) {
+    writeFileSync(path.join(outDir, result.cssFiles[i]), result.cssFiles[i + 1]);
+  }
+  for (const pack of result.lazyPackFiles ?? []) {
+    const file = path.join(outDir, pack.path);
+    mkdirSync(path.dirname(file), { recursive: true });
+    if (!existsSync(file) || readFileSync(file, 'utf8') !== pack.content) {
+      writeFileSync(file, pack.content);
+    }
+  }
+  for (const warning of result.warnings) console.warn(warning);
+  writeAtomic(path.join(outDir, 'protocol.bin'), result.protocol);
+
+  // Keep old URLs available to tabs that have not opened the lazy region yet.
+  for (const locale of LOCALES) {
+    const localeClientDir = path.join(clientI18nRoot, release, locale);
+    mkdirSync(localeClientDir, { recursive: true });
+    for (const [scopeId, pack] of Object.entries(compiledByLocale[locale].client)) {
+      writeAtomic(path.join(localeClientDir, `${scopeDigestHex(scopeId)}.json`), JSON.stringify(pack));
+    }
+  }
+
+  // The API reads only the atomic release selector, never the message tables.
+  const packIds = {};
+  for (const locale of LOCALES) {
+    const dir = path.join(serverI18nRoot, locale);
+    mkdirSync(dir, { recursive: true });
+    const json = JSON.stringify(compiledByLocale[locale].server);
+    packIds[locale] = `sha256:${createHash('sha256').update(json).digest('hex')}`;
+    writeAtomic(path.join(dir, 'server.json'), json);
+  }
+  const defaultState = { ...baseState, language: 'en', i18nRelease: release };
+  writeAtomic(path.join(serverI18nRoot, 'default-state.json'), JSON.stringify(defaultState));
+  writeAtomic(releaseFile, JSON.stringify({ release, packIds }));
+  return defines;
 }
 
-// Write one atomic release bundle so the API never observes mixed stale packs across locales.
-writeAtomic(
-  path.join(serverI18nRoot, 'release.json'),
-  JSON.stringify({ release, packs: serverPacks }),
-);
-
-const defaultState = {
-  ...baseState,
-  language: 'en',
-  i18nRelease: release,
-  $webui: { i18n: serverPacks.en },
-};
-writeAtomic(
-  path.join(serverI18nRoot, 'default-state.json'),
-  JSON.stringify(defaultState),
-);
+// xtask dev starts the CLI once esbuild has published its first projection manifest.
+await runWebUIClientBuild({ outDir, defines: prepareRelease() });
+if (watching) {
+  let timer;
+  function refresh() {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      try {
+        prepareRelease();
+      } catch (error) {
+        rmSync(releaseFile, { force: true });
+        console.error('Cannot rebuild the i18n release:', error);
+      }
+    }, 50);
+  }
+  watch('src', { recursive: true }, refresh);
+  watch('locales', refresh);
+  watch('data', refresh);
+}

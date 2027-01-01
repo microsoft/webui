@@ -470,3 +470,112 @@ fn lazy_loaders_share_one_scope_list_for_first_open_retries_and_reopens() {
     assert!(owner_js.contains("_rll([["));
     assert!(owner_js.contains(",0,0,0,0,[\"sha256:"));
 }
+
+#[test]
+fn ssr_only_raw_adjacent_static_label_emits_no_entry_scope_while_csr_and_lazy_preserve_theirs() {
+    let mut protocol = WebUIProtocol {
+        build_id: "sha256:00112233445566778899aabbccddeeff".to_owned(),
+        ..WebUIProtocol::default()
+    };
+    protocol
+        .components
+        .insert("ssr-raw-host".to_owned(), comp_data(true, false));
+    protocol
+        .components
+        .insert("csr-raw-card".to_owned(), comp_data(false, false));
+
+    protocol.fragments.insert(
+        "index.html".to_owned(),
+        frag_list(vec![frag_component("ssr-raw-host")]),
+    );
+    protocol.fragments.insert(
+        "ssr-raw-host".to_owned(),
+        frag_list(vec![frag_lazy_if("ssr-raw-host::lazy:@0")]),
+    );
+    protocol.client_fragments.insert(
+        "ssr-raw-host::lazy:@0".to_owned(),
+        ClientFragmentData {
+            owner: "ssr-raw-host".to_owned(),
+            entry: true,
+            ..ClientFragmentData::default()
+        },
+    );
+
+    let mut jsons = HashMap::new();
+    // SSR-only root with constant localized labels before & after raw + a lazy region.
+    jsons.insert(
+        "ssr-raw-host".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[2,0],"p":["raw","open"],"tr":["raw","open"],"tx":[[[1,0,0],[{"m":{"key":"ssr.before","args":[]}}]],[[1,0,1],[0],1],[[1,0,2],[{"m":{"key":"ssr.after","args":[]}}]]],"c":[[[[0],[1]],"ssr-raw-host::lazy:@0",[1,0,3],4]],"dp":{"raw":[1],"open":[3]}}"#.to_owned(),
+    );
+    // Standalone CSR component asset with raw + static localized label must keep its scope.
+    jsons.insert(
+        "csr-raw-card".to_owned(),
+        r#"{"v":8,"h":"<div></div>","l":[2,0],"p":["raw"],"tr":["raw"],"tx":[[[1,0,0],[0],1],[[1,0,1],[{"m":{"key":"csr.after","args":[]}}]]],"dp":{"raw":[0]}}"#.to_owned(),
+    );
+    // Lazy region with raw + static localized label must keep its scope.
+    jsons.insert(
+        "ssr-raw-host::lazy:@0".to_owned(),
+        r#"{"v":8,"o":"ssr-raw-host","h":"<section></section>","l":[2,0],"p":["raw"],"tx":[[[1,0,0],[0],1],[[1,0,1],[{"m":{"key":"lazy.after","args":[]}}]]],"dp":{"raw":[0]}}"#.to_owned(),
+    );
+
+    let out = match emit_client(&protocol, &jsons, &JsClientOptions::default()) {
+        Ok(o) => o,
+        Err(err) => panic!("emit_client failed: {err}"),
+    };
+
+    let scope_id_for = |key: &str| -> Option<&str> {
+        out.i18n_scopes
+            .iter()
+            .find(|(_, scope)| scope.messages.iter().any(|m| m.key == key))
+            .map(|(id, _)| id.as_str())
+    };
+    assert!(
+        scope_id_for("ssr.before").is_none() && scope_id_for("ssr.after").is_none(),
+        "ssr_only_html root static labels adjacent to raw must not emit client scopes: {:?}",
+        out.i18n_scopes
+    );
+    let csr_id = scope_id_for("csr.after").unwrap_or("");
+    let lazy_id = scope_id_for("lazy.after").unwrap_or("");
+    assert!(!csr_id.is_empty());
+    assert!(!lazy_id.is_empty());
+
+    // Entry has zero startup i18n export/preparation because ssr-raw-host has no root scope.
+    let entry = out.file(AOT_ENTRY_MODULE_PATH).unwrap_or("");
+    let entry_dts = out.file("aot/entry.client.d.mts").unwrap_or("");
+    assert!(!entry.contains("i18nScopes"), "{entry}");
+    assert!(!entry_dts.contains("i18nScopes"), "{entry_dts}");
+    assert!(
+        !entry.contains("_is(") && !entry.contains("_ix("),
+        "{entry}"
+    );
+
+    // Component asset for ssr-raw-host has no _is/_ix for its own root, while keeping lazy metadata.
+    let host_js = out
+        .file("aot/components/ssr-raw-host.client.mjs")
+        .unwrap_or("");
+    assert!(!host_js.contains("export const i18nScopes="), "{host_js}");
+    assert!(
+        !host_js.contains("_is(") && !host_js.contains("_ix("),
+        "{host_js}"
+    );
+    assert!(
+        host_js.contains("v.t[0]=_rr0[0];v.rw[0]=")
+            && host_js.contains("_raw(v.t[0],v.rw[0],_s(_r(h,\"raw\")),v);")
+            && !host_js.contains("v.t[1]="),
+        "{host_js}"
+    );
+
+    // Standalone CSR component asset preserves its scope and formatter.
+    let csr_js = out
+        .file("aot/components/csr-raw-card.client.mjs")
+        .unwrap_or("");
+    assert!(
+        csr_js.contains(&format!("export const i18nScopes=[\"{csr_id}\"];"))
+            && csr_js.contains("_ix(_i0,0)"),
+        "{csr_js}"
+    );
+
+    // Lazy loader preserves its scope and formatter.
+    let lazy_index = out.file("aot/lazy.client.mjs").unwrap_or("");
+    assert!(lazy_index.contains(lazy_id), "{lazy_index}");
+}

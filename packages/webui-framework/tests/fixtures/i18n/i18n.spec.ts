@@ -12,6 +12,30 @@ async function activateInitialNote(page: Page): Promise<void> {
 }
 
 test.describe('i18n immutable localization fixture', () => {
+  test('adopts fixed text surrounding a raw range without loading those labels into JS', async ({ page }) => {
+    const packs: Promise<string>[] = [];
+    page.on('response', response => {
+      if (isI18nPack(response.url())) packs.push(response.text());
+    });
+    await page.goto('/i18n/fixture.html');
+    await page.waitForSelector('i18n-demo[data-hydrated]');
+    const owner = page.locator('i18n-adopt');
+    await expect(owner.locator('p')).toHaveText('Known prefix: First (fixed suffix)');
+    await owner.getByRole('button').click();
+    await expect(owner.locator('em')).toHaveText('Second');
+    await expect(owner.locator('p')).toHaveText('Known prefix: Second (fixed suffix)');
+    await expect(owner.locator('output')).toHaveText('1');
+    await owner.getByRole('button').click();
+    await expect(owner.locator('p')).toHaveAttribute('data-edits', '2');
+    await expect(owner.locator('p')).toHaveText('Known prefix: (fixed suffix)');
+    await expect(owner.locator('output')).toHaveText('2');
+    expect(packs.length).toBeGreaterThan(0);
+    for (const pack of await Promise.all(packs)) {
+      expect(pack).not.toContain('Known prefix');
+      expect(pack).not.toContain('fixed suffix');
+    }
+  });
+
   test('adopts the painted sentences in place, without rewriting them on an unrelated edit', async ({ page }) => {
     const ready = Promise.withResolvers<void>();
     await page.route('**/i18n/_webui/i18n/*.json', async route => {

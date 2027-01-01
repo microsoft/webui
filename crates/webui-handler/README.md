@@ -75,7 +75,7 @@ traversal still requires a unique string or numeric `key`.
 
 ## Cargo features
 
-By default, `microsoft-webui-handler` enables `streaming-tape`, `prepared-locale`,
+By default, `microsoft-webui-handler` enables `streaming-tape`,
 `fast-plugins`, `compiler-ir`, `derive`, and `serde-json`.
 
 - `serde-json` *(default)*: Enables `serde` and `serde_json::Value` host APIs
@@ -87,9 +87,6 @@ By default, `microsoft-webui-handler` enables `streaming-tape`, `prepared-locale
   `features = ["streaming-tape"]` when default features are disabled).
 - `streaming-tape` *(default)*: Retains immutable `OwnedJsonTape` snapshots
   across streaming steps.
-- `prepared-locale` *(default)*: Enables `Protocol::prepare_locale_pack` and
-  `with_locale_pack` on render and session options. The ordinary `$webui.i18n`
-  state input does not require this feature.
 - `fast-plugins` *(default)*: Includes FAST v2/v3 hydration marker plugins.
 - `derive` *(default)*: Re-exports `#[derive(WebUIState)]`.
 - `shards`: Enables opt-in route-split protocol sharding (`Protocol::from_shell_bytes`,

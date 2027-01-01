@@ -37,7 +37,7 @@ pub(super) struct Values<'context, 'protocol, 'state> {
     pub(super) scope: &'context Scope<'protocol, 'state>,
     pub(super) loops: &'context [LoopBinding<'protocol, 'state>],
     pub(super) state: StateRef<'state>,
-    pub(super) i18n_pack_source: Option<crate::i18n::LocalePackSource<'state>>,
+    pub(super) locale_pack: Option<&'state crate::PreparedLocalePack>,
 }
 
 impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
@@ -239,17 +239,8 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
                     }
                 }
                 CompactOp::Message(msg_idx) => {
-                    // Speculative lazy CSS selection runs before streaming
-                    // boundaries resume and during partial navigation without a
-                    // locale pack; defer unresolved messages to authoritative SSR.
-                    let Some(pack) = crate::i18n::ResolvedLocalePack::for_selection(
-                        self.state,
-                        self.i18n_pack_source,
-                        &protocol.build_id,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
+                    // A future streaming boundary can still supply a missing count.
+                    let pack = crate::i18n::require_locale(self.locale_pack, &protocol.build_id)?;
                     if pack.pending_count(tpl_body, msg_idx, |path| self.resolve(path).is_none())? {
                         return Ok(None);
                     }

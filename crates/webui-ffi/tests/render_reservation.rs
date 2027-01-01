@@ -113,7 +113,6 @@ fn warm_render_allocation_is_independent_of_unvisited_locale_slots() {
         },
     )]));
     ir.build_id = "same".into();
-    let bytes = ir.to_bytes().unwrap();
     let options = webui_render_options_t {
         entry_id: c"index.html".as_ptr(),
         request_path: c"/".as_ptr(),
@@ -123,9 +122,28 @@ fn warm_render_allocation_is_independent_of_unvisited_locale_slots() {
     // The document is released before its inputs, after the final read.
     unsafe {
         let handler = webui_handler_create();
-        let protocol = webui_protocol_create(bytes.as_ptr(), bytes.len());
-        assert!(!handler.is_null() && !protocol.is_null());
-        let measure = |slots: usize| {
+        assert!(!handler.is_null());
+        let mut measure = |slots: usize| {
+            // Only slot 0 is visible, but every server slot must have a real site.
+            let other = (1..slots)
+                .map(|slot| WebUIFragment {
+                    fragment: Some(Fragment::Message(Box::new(MessageUse {
+                        key: format!("label{slot}"),
+                        slot: u32::try_from(slot).unwrap(),
+                        args: Vec::new(),
+                    }))),
+                })
+                .collect();
+            ir.fragments.insert(
+                "other".into(),
+                FragmentList {
+                    fragments: other,
+                    ..Default::default()
+                },
+            );
+            let bytes = ir.to_bytes().unwrap();
+            let protocol = webui_protocol_create(bytes.as_ptr(), bytes.len());
+            assert!(!protocol.is_null());
             let input =
                 serde_json::json!({"id":"same","locale":"en","messages":vec!["Inbox";slots]})
                     .to_string();
@@ -151,13 +169,13 @@ fn warm_render_allocation_is_independent_of_unvisited_locale_slots() {
                 webui_render_free(rendered);
             }
             webui_locale_pack_destroy(pack);
+            webui_protocol_destroy(protocol);
             measured
         };
         let small = measure(1);
         let large = measure(10_000);
         assert_eq!(large, small);
         assert!(large < 8192, "warm render requested {large} bytes");
-        webui_protocol_destroy(protocol);
         webui_handler_destroy(handler);
     }
 }

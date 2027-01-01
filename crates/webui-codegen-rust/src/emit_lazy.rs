@@ -60,15 +60,9 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
             "    route_children: &'static [aot::routes::StaticRouteNode],"
         );
     }
-    if analyzed.has_messages {
-        let _ = writeln!(
-            out,
-            "    i18n_pack_source: Option<aot::LocalePackSource<'state>>,"
-        );
-        let _ = writeln!(
-            out,
-            "    locale_pack: Option<aot::ResolvedLocalePack<'state>>,"
-        );
+    let source = lazy_locale_param(analyzed);
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "    locale_pack: &'state aot::PreparedLocalePack,");
     }
     let _ = writeln!(out, "}}\n");
 
@@ -79,7 +73,7 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    #[inline]");
     let _ = writeln!(
         out,
-        "    fn new(root: aot::StateRef<'state>, request_path: &'opt str) -> Self {{"
+        "    fn new(root: aot::StateRef<'state>, request_path: &'opt str{source}) -> Self {{"
     );
     let _ = writeln!(out, "        Self {{");
     let _ = writeln!(out, "            root,");
@@ -92,9 +86,8 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
         let _ = writeln!(out, "            route_base_segs: 0,");
         let _ = writeln!(out, "            route_children: &[],");
     }
-    if analyzed.has_messages {
-        let _ = writeln!(out, "            i18n_pack_source: None,");
-        let _ = writeln!(out, "            locale_pack: None,");
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "            locale_pack,");
     }
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}\n");
@@ -136,28 +129,24 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     );
     let _ = writeln!(out, "        Ok(())");
     let _ = writeln!(out, "    }}");
-    if analyzed.has_messages {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "    #[inline]");
-        let _ = writeln!(
-            out,
-            "    fn locale_pack(&mut self) -> aot::Result<Option<aot::ResolvedLocalePack<'state>>> {{"
-        );
-        let _ = writeln!(out, "        if self.locale_pack.is_none() {{");
-        let _ = writeln!(out, "            self.locale_pack = aot::ResolvedLocalePack::for_selection(self.root, self.i18n_pack_source, BUILD_ID)?;");
-        let _ = writeln!(out, "        }}");
-        let _ = writeln!(out, "        Ok(self.locale_pack)");
-        let _ = writeln!(out, "    }}");
-    }
     let _ = writeln!(out, "}}\n");
+}
+
+fn lazy_locale_param(analyzed: &AnalyzedProtocol) -> &'static str {
+    if analyzed.message_masks.is_empty() {
+        ""
+    } else {
+        ", locale_pack: &'state aot::PreparedLocalePack"
+    }
 }
 
 fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     let lazy_words = analyzed.lazy_bit_words;
-    let source = if analyzed.has_messages {
-        ", i18n_pack_source: Option<aot::LocalePackSource<'state>>"
-    } else {
+    let source = lazy_locale_param(analyzed);
+    let arg = if source.is_empty() {
         ""
+    } else {
+        ", locale_pack"
     };
     let _ = writeln!(out, "#[allow(dead_code, unused_mut)]");
     let _ = writeln!(
@@ -166,11 +155,8 @@ fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     );
     let _ = writeln!(
         out,
-        "    let mut ctx = LazySelectCtx::new(root, request_path);"
+        "    let mut ctx = LazySelectCtx::new(root, request_path{arg});"
     );
-    if analyzed.has_messages {
-        let _ = writeln!(out, "    ctx.i18n_pack_source = i18n_pack_source;");
-    }
     let _ = writeln!(out, "    match entry_id {{");
     for entry_id in &analyzed.entry_targets {
         if let Some(&slot) = analyzed.fragment_slots.get(entry_id) {
@@ -823,7 +809,6 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                     // Defer the entire prop, not just the message: a literal
                     // prefix or a same-named root must not activate the gate.
                     let _ = writeln!(self.out, "{inner}__props_{var_id}.{field} = 'attr: {{");
-                    let _ = writeln!(self.out, "{inner}    let Some(__pack) = ctx.locale_pack()? else {{ break 'attr aot::PropValue::Absent; }};");
                 }
                 emit_template_attr_fill(
                     self.out,

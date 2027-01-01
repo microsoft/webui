@@ -53,6 +53,17 @@ fn replay_fuzz_parser_html_corpus() {
             let _ = parser
                 .component_registry_mut()
                 .register_component(ComponentRegistration::new("fuzz-card", input, None, true));
+            if input.contains("<fuzz-label") {
+                let _ =
+                    parser
+                        .component_registry_mut()
+                        .register_component(ComponentRegistration::new(
+                            "fuzz-label",
+                            "<template w-inline>{{@size label.length}}</template>",
+                            None,
+                            false,
+                        ));
+            }
             let _ = parser.parse("index.html", input);
         }
     }
@@ -105,8 +116,10 @@ fn replay_fuzz_protocol_decode_corpus() {
     seeds.push(current_header(b"\x00\x00\x02\x06\x01\x02\xff\xfe\x00\x00"));
     for data in seeds {
         if let Ok(compact) = CompactProtocol::from_bytes(&data) {
+            let _ = compact.body.message_masks();
             let _ = compact.to_ir();
         }
+        let _ = webui_protocol::shards::decode_protocol_shell(&data);
         let _ = CompactShard::from_bytes(&data);
         let _ = Protocol::from_bytes(&data);
     }

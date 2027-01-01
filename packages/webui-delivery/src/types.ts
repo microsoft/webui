@@ -24,6 +24,8 @@ declare global {
     staticHosts?: string[];
     templateHostExclusions?: Set<string>;
     componentStyles?: ComponentStyles;
+    /** @internal AOT boundary loader. A defined tag only guarantees code, not data. */
+    _lb?: ((tag: string) => Promise<void> | undefined) & { requiresData?: boolean };
   }
 
   interface Window {

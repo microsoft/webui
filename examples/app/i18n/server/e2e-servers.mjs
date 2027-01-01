@@ -28,7 +28,7 @@ async function waitForUrl(url, timeoutMs) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
-// Build first so both API server packs and webui serve state/manifest exist before launch.
+// Build first so the server packs, release selector and default state are ready.
 runStep(['run', 'build']);
 
 const children = [];
@@ -66,10 +66,12 @@ const server = spawn(
     './src',
     '--state',
     './.i18n-server/default-state.json',
+    '--locale-pack',
+    './.i18n-server/en/server.json',
+    '--locale-pack',
+    './.i18n-server/es/server.json',
     '--plugin=webui',
     '--theme=@microsoft/webui-examples-theme',
-    '--modules-out',
-    './.webui',
     '--servedir',
     './dist',
     '--port',

@@ -67,20 +67,16 @@ mod tests {
         assert_eq!(app.server_messages.id, protocol.build_id);
         assert_eq!(app.server_messages.messages.len(), 2);
         assert_eq!(app.server_messages.messages[0].key, "first");
-        let state = serde_json::json!({
-            "$webui": { "i18n": {
-                "id": protocol.build_id, "locale": "de", "messages": ["eins", "zwei"]
-            }}
+        let server = serde_json::json!({
+            "id": protocol.build_id, "locale": "de", "messages": ["eins", "zwei"]
         });
-        let html = handler::render_protocol_to_string(
-            &protocol,
-            &state.to_string(),
-            "index.html",
-            "/",
-            None,
-        )
-        .unwrap();
-        assert_eq!(html, "<p>zwei / eins / zwei</p>");
+        let base = Protocol::new(app.protocol, None).unwrap();
+        let german = base.with_locale_pack(&server.to_string()).unwrap();
+        drop(base);
+        assert_eq!(
+            german.render("{}", None).unwrap(),
+            "<p>zwei / eins / zwei</p>"
+        );
     }
 
     #[test]

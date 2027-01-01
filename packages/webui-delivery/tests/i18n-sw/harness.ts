@@ -7,7 +7,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build as esbuild } from 'esbuild';
-import { Protocol } from '@microsoft/webui';
+import { Protocol, type PreparedLocalePack } from '@microsoft/webui';
 import {
   build,
   compileLocale,
@@ -35,6 +35,7 @@ export const EN_CATALOG: I18nCatalog = {
   'nav.home': 'Home',
   'nav.items': 'Items',
   'nav.settings': 'Settings',
+  'error.offline': 'Items are unavailable offline',
   'home.heading': 'Localized Home',
   'home.version': 'Release {ver}',
   'home.greeting': 'Welcome back, {name}',
@@ -72,6 +73,7 @@ export interface ScopeGroups {
   home: string[];
   items: string[];
   settings: string[];
+  error: string[];
   allClient: string[];
 }
 
@@ -84,7 +86,7 @@ export interface I18nSwHarness {
   readonly compiled: CompiledLocale;
   readonly scopeGroups: ScopeGroups;
   readonly metrics: ServerMetrics;
-  stateForPath(pathname: string, includeServerI18n?: boolean): Record<string, unknown>;
+  stateForPath(pathname: string): Record<string, unknown>;
   createShardedTestManager(options?: { maxShards?: number }): {
     manager: ShardedProtocolManager<ShardedWasmProtocol>;
     fetchCounts: Map<string, number>;
@@ -116,13 +118,14 @@ function writeFileEnsureDir(root: string, relPath: string, content: string): voi
 }
 
 function classifyClientScopes(manifest: I18nManifest): ScopeGroups {
-  const groups: ScopeGroups = { home: [], items: [], settings: [], allClient: [] };
+  const groups: ScopeGroups = { home: [], items: [], settings: [], error: [], allClient: [] };
   for (const [scopeId, scope] of Object.entries(manifest.client)) {
     groups.allClient.push(scopeId);
     const keys = scope.messages.map(m => m.key);
     if (keys.some(k => k.startsWith('home.'))) groups.home.push(scopeId);
     if (keys.some(k => k.startsWith('items.'))) groups.items.push(scopeId);
     if (keys.some(k => k.startsWith('settings.'))) groups.settings.push(scopeId);
+    if (keys.includes('error.offline')) groups.error.push(scopeId);
   }
   return groups;
 }
@@ -186,7 +189,9 @@ function makeMemoryCaches(): CacheStorage {
   };
 }
 
-const nativeShardedProtocol: ShardedProtocolConstructor<ShardedWasmProtocol> = {
+const nativeShardedProtocol = (
+  localePack: PreparedLocalePack,
+): ShardedProtocolConstructor<ShardedWasmProtocol> => ({
   fromShell(shellBytes, plugin) {
     const protocol = Protocol.fromShell(Buffer.from(shellBytes), { plugin });
     return {
@@ -202,16 +207,17 @@ const nativeShardedProtocol: ShardedProtocolConstructor<ShardedWasmProtocol> = {
           missingShardIds: () => Uint32Array.from(route.missingShardIds()),
           isReady: () => route.isReady(),
           refresh: () => route.refresh(),
-          render: (stateJson, options) => route.render(stateJson, options).toString('utf8'),
+          render: (stateJson, options) =>
+            route.render(stateJson, { ...options, localePack }).toString('utf8'),
           renderPartial: (stateJson, styleInventory) =>
-            route.renderPartial(stateJson, styleInventory),
+            route.renderPartial(stateJson, styleInventory, localePack),
           free: () => route.release(),
         };
       },
       free() {},
     };
   },
-};
+});
 
 export async function startI18nSwHarness(): Promise<I18nSwHarness> {
   const runId = `${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -304,15 +310,12 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
       },
     };
 
-    const stateForPath = (pathname: string, includeServerI18n = true): Record<string, unknown> => {
-      const base: Record<string, unknown> =
-        pathname === '/items'
-          ? { itemCount: 1, filterQuery: 'reports' }
-          : pathname === '/settings'
-            ? { workspaceName: 'Core', planName: 'Enterprise', showDetails: false }
-            : { userName: 'Ada', unreadCount: 0 };
-      return includeServerI18n ? { ...base, $webui: { i18n: compiled.server } } : base;
-    };
+    const stateForPath = (pathname: string): Record<string, unknown> =>
+      pathname === '/items'
+        ? { itemCount: 1, filterQuery: 'reports' }
+        : pathname === '/settings'
+          ? { workspaceName: 'Core', planName: 'Enterprise', showDetails: false }
+          : { userName: 'Ada', unreadCount: 0 };
 
     const handleRequest = (req: IncomingMessage, res: ServerResponse): void => {
       metrics.totalRequests += 1;
@@ -353,14 +356,14 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
             Vary: 'Accept',
           });
           res.end(
-            protocol.renderPartial(stateForPath(pathname, false), 'index.html', pathname, styleInventory, localePack),
+            protocol.renderPartial(stateForPath(pathname), 'index.html', pathname, styleInventory, localePack),
           );
           return;
         }
 
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Vary: 'Accept' });
         res.end(
-          protocol.render(stateForPath(pathname, false), {
+          protocol.render(stateForPath(pathname), {
             entry: 'index.html',
             requestPath: pathname,
             localePack,
@@ -416,7 +419,7 @@ export async function startI18nSwHarness(): Promise<I18nSwHarness> {
       };
 
       const manager = createShardedProtocol({
-        Protocol: nativeShardedProtocol,
+        Protocol: nativeShardedProtocol(localePack),
         manifest,
         assetBase: '/',
         maxShards: options?.maxShards,

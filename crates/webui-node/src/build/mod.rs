@@ -81,17 +81,21 @@ pub fn emit_js_ssr(protocol: Buffer, options: Option<JsSsrOptions>) -> napi::Res
             )));
         }
     };
-    let code = webui::emit_js_ssr_from_bytes(
+    emit_ssr_module(
         &protocol,
         &webui::JsSsrOptions {
             default_entry,
             plugin,
         },
     )
-    .map_err(|e| NapiError::from_reason(format!("JS SSR codegen error: {e}")))?;
+}
+
+fn emit_ssr_module(protocol: &[u8], options: &webui::JsSsrOptions) -> napi::Result<JsSsrOutput> {
+    let module = webui::JsSsrModule::from_bytes(protocol, options)
+        .map_err(|e| NapiError::from_reason(format!("JS SSR codegen error: {e}")))?;
     Ok(JsSsrOutput {
-        code,
-        declaration: webui::emit_js_ssr_declaration().to_string(),
+        code: module.code,
+        declaration: module.declaration,
     })
 }
 
@@ -276,18 +280,14 @@ pub(super) fn js_build_result(
 ) -> napi::Result<JsBuildResult> {
     let (js_ssr, js_ssr_declaration) = if emit_cfg.emit_ssr {
         let ssr_plugin = resolve_build_js_ssr_plugin(plugin)?;
-        let code = webui::emit_js_ssr_from_bytes(
+        let module = emit_ssr_module(
             &result.protocol_bytes,
             &webui::JsSsrOptions {
                 default_entry: default_entry.to_string(),
                 plugin: ssr_plugin,
             },
-        )
-        .map_err(|e| NapiError::from_reason(format!("JS SSR codegen error: {e}")))?;
-        (
-            Some(code),
-            Some(webui::emit_js_ssr_declaration().to_string()),
-        )
+        )?;
+        (Some(module.code), Some(module.declaration))
     } else {
         (None, None)
     };

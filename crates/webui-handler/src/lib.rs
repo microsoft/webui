@@ -18,7 +18,6 @@ mod hydration_reads;
 mod i18n;
 #[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 use feature_stubs::hydration_reads;
-#[cfg(feature = "prepared-locale")]
 pub use i18n::PreparedLocalePack;
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 mod lazy;
@@ -602,8 +601,7 @@ pub struct RenderOptions<'a> {
     pub inventory: Option<&'a str>,
     /// Optional client style-resource inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
     pub style_inventory: Option<&'a str>,
-    /// Immutable server translations, supplied instead of `$webui.i18n` in state.
-    #[cfg(feature = "prepared-locale")]
+    /// Immutable server translations, required for builds with server messages.
     pub locale_pack: Option<&'a PreparedLocalePack>,
 }
 
@@ -659,7 +657,8 @@ impl<'state> StateInject<'state> {
     /// # Errors
     ///
     /// Returns [`HandlerError::InvalidState`] when `assetBase` is present but
-    /// is not a string or fails [`webui_protocol::validate_asset_base`].
+    /// is not a string or fails [`webui_protocol::validate_asset_base`], or
+    /// if the host attempted to supply translations in request state.
     pub(crate) fn resolve(state: StateRef<'state>) -> Result<Self> {
         let Some(root) = state.as_object() else {
             return Ok(Self::default());
@@ -670,6 +669,7 @@ impl<'state> StateInject<'state> {
         let Some(map) = root.get(STATE_INJECT_KEY).and_then(StateRef::as_object) else {
             return Ok(Self::default());
         };
+        i18n::reject_metadata_pack(map)?;
         let field = |name: &str| {
             map.get(name)
                 .and_then(StateRef::as_str)
@@ -769,44 +769,25 @@ impl<'a> RenderOptions<'a> {
             mpa_navigation: None,
             inventory: None,
             style_inventory: None,
-            #[cfg(feature = "prepared-locale")]
             locale_pack: None,
         }
     }
 
     /// Borrow a prepared server pack for this render without merging it into state.
-    #[cfg(feature = "prepared-locale")]
     #[must_use]
     pub fn with_locale_pack(mut self, pack: &'a PreparedLocalePack) -> Self {
         self.locale_pack = Some(pack);
         self
     }
 
-    /// Check an explicit pack before writing output in native and generated renderers.
+    /// Check the build identity of an optional handle in generated renderers.
     #[doc(hidden)]
     #[inline]
-    pub fn locale_source(
-        &self,
-        state: StateRef<'_>,
-        build_id: &str,
-    ) -> Result<Option<i18n::LocalePackSource<'a>>> {
-        let source = self.checked_locale(build_id)?;
-        if cfg!(feature = "prepared-locale") && source.is_some() {
-            i18n::ResolvedLocalePack::reject_duplicate(state)?;
-        }
-        Ok(source)
-    }
-
-    #[inline]
-    fn checked_locale(&self, build_id: &str) -> Result<Option<i18n::LocalePackSource<'a>>> {
-        #[cfg(feature = "prepared-locale")]
+    pub fn checked_locale(&self, build_id: &str) -> Result<Option<&'a PreparedLocalePack>> {
         if let Some(pack) = self.locale_pack {
             pack.check_build(build_id)?;
-            return Ok(Some(i18n::LocalePackSource::Prepared(pack)));
         }
-        #[cfg(not(feature = "prepared-locale"))]
-        let _ = build_id;
-        Ok(None)
+        Ok(self.locale_pack)
     }
 
     /// Set the CSP nonce for generated scripts and module-preload hints.
@@ -1297,11 +1278,8 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// emissions at each structural boundary, and after the corresponding
     /// `RenderOptions` inject at `head_end` and `body_end`.
     pub(crate) state_inject: StateInject<'state>,
-    /// Lazily resolved and validated server locale pack (`$webui.i18n`),
-    /// cached on first localized message so loops never re-validate per row.
-    pub(crate) locale_pack: Option<i18n::ResolvedLocalePack<'state>>,
-    /// A prepared pack or a streaming session's frozen initial locale input.
-    pub(crate) i18n_pack_source: Option<i18n::LocalePackSource<'state>>,
+    /// Checked once before the first write, independently of state and overlays.
+    pub(crate) locale_pack: Option<&'protocol PreparedLocalePack>,
     /// Tracks whether the `head_end` hook has already fired in this
     /// render. Defends against malformed protocols that emit the
     /// signal more than once (e.g., a template with multiple `<head>`
@@ -3988,7 +3966,7 @@ impl WebUIHandler {
             resident: context.resident_shards,
             index,
             state: context.state,
-            i18n_pack_source: context.i18n_pack_source,
+            locale_pack: context.locale_pack,
             entry: context.entry_id,
             request_path: context.request_path,
             routes: context.route_index,
@@ -4464,7 +4442,7 @@ impl WebUIHandler {
         let mut inline_style_bits = [0u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS];
         let mut call = aot_runtime::AotStreamingCall {
             root: context.state,
-            i18n_pack_source: context.i18n_pack_source,
+            locale_pack: context.locale_pack,
             request_path: context.request_path,
             nonce: context.nonce,
             state_inject: aot_runtime::AotStateInject {
@@ -4901,7 +4879,7 @@ impl WebUIHandler {
         msg_idx: u32,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
-        resolve_context_locale_pack(context)?.render_compact(
+        i18n::require_locale(context.locale_pack, &context.protocol.build_id)?.render_compact(
             context.body,
             msg_idx,
             |path| {
@@ -5902,7 +5880,7 @@ impl WebUIHandler {
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
         // Validate metadata before allocating the plugin or constructing the render context.
         let state_inject = StateInject::resolve(state)?;
-        let i18n_pack_source = options.locale_source(state, &document.build_id)?;
+        protocol.check_locale(options.locale_pack)?;
         let _ = route_handler::resolve_client_inventory(&document.build_id, options.inventory)?;
         let _ =
             route_handler::resolve_client_inventory(&document.build_id, options.style_inventory)?;
@@ -5952,8 +5930,7 @@ impl WebUIHandler {
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
-            locale_pack: None,
-            i18n_pack_source,
+            locale_pack: options.locale_pack,
             head_end_emitted: false,
             body_start_emitted: false,
             component_asset_styles_emitted: false,
@@ -6054,29 +6031,13 @@ fn missing_attribute_template_error(template_id: &str) -> HandlerError {
     HandlerError::MissingFragment(template_id.to_owned())
 }
 
-#[inline]
-fn resolve_context_locale_pack<'state>(
-    context: &mut WebUIProcessContext<'_, 'state, '_>,
-) -> Result<i18n::ResolvedLocalePack<'state>> {
-    if let Some(pack) = context.locale_pack {
-        return Ok(pack);
-    }
-    let resolved = i18n::ResolvedLocalePack::from_input(
-        context.state,
-        context.i18n_pack_source,
-        &context.protocol.build_id,
-    )?;
-    context.locale_pack = Some(resolved);
-    Ok(resolved)
-}
-
 fn append_template_message(
     tpl_body: &webui_protocol::CompactBodyBlock,
     msg_idx: u32,
     context: &mut WebUIProcessContext<'_, '_, '_>,
     raw_value: &mut String,
 ) -> Result<()> {
-    resolve_context_locale_pack(context)?.render_compact(
+    i18n::require_locale(context.locale_pack, &context.protocol.build_id)?.render_compact(
         tpl_body,
         msg_idx,
         |path| {
@@ -8378,7 +8339,7 @@ mod tests {
             resident: None,
             index: lazy_index,
             state: state.as_state_ref(),
-            i18n_pack_source: None,
+            locale_pack: None,
             entry: "index.html",
             request_path: "/",
             routes: protocol.route_index(),
@@ -8395,7 +8356,7 @@ mod tests {
             resident: None,
             index: lazy_index,
             state: empty_state.as_state_ref(),
-            i18n_pack_source: None,
+            locale_pack: None,
             entry: "index.html",
             request_path: "/",
             routes: protocol.route_index(),

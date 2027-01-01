@@ -8,16 +8,13 @@ use crate::analyze::AnalyzedProtocol;
 /// Emit only the runtime helpers required by `analyzed`.
 pub(crate) fn emit_runtime(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     emit_core_helpers(out, analyzed);
-    if analyzed.flags.has_message_paths && !analyzed.flags.has_boundaries {
-        emit_unwrap_clone(out);
-    }
     if analyzed.flags.has_messages {
-        crate::i18n::emit_i18n_runtime(out, analyzed.flags.has_message_paths);
+        crate::i18n::emit_i18n_runtime(out, analyzed);
     }
     if analyzed.flags.has_predicates {
         emit_predicate_helpers(out);
     }
-    emit_inventory_and_base_helpers(out);
+    emit_inventory_and_base_helpers(out, analyzed.flags.has_messages);
     emit_style_helpers(out, analyzed);
     if analyzed.flags.has_routes {
         emit_route_helpers(out);
@@ -29,24 +26,6 @@ pub(crate) fn emit_runtime(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
         emit_virtual_ssr_helpers(out);
     }
     emit_bootstrap_helpers(out, analyzed);
-}
-
-// Normalize once per operand, before the translation may use it multiple
-// times. Shared with the streaming state snapshot for boxed/JSON values.
-pub(crate) fn emit_unwrap_clone(out: &mut String) {
-    out.push_str(
-        r#"function _unwrapClone(v, key) {
-  if (v !== null && (typeof v === "object" || typeof v === "function")) {
-    if (typeof v.toJSON === "function") v = v.toJSON(key);
-    if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-      const p = Object.getPrototypeOf(v);
-      if (p !== Object.prototype && p !== null) v = _unboxObj(v);
-    }
-  }
-  return v;
-}
-"#,
-    );
 }
 
 fn emit_core_helpers(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
@@ -325,31 +304,25 @@ function _unboxObj(v) {
   if (tag === "[object BigInt]") return BigInt.prototype.valueOf.call(v);
   return v;
 }
-function _parseState(v) {
-  if (typeof v === "object" && v !== null) {
-    if (v instanceof Uint8Array) {
-      if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
-      return _parseJsonStr(_td.decode(v));
-    }
-    if (typeof v.toJSON === "function") v = v.toJSON("");
+function _unwrapClone(v, key) {
+  if (v !== null && (typeof v === "object" || typeof v === "function")) {
+    const toJSON = v.toJSON;
+    if (typeof toJSON === "function") v = toJSON.call(v, key);
+    else if (typeof v === "function") return undefined;
     if (v !== null && typeof v === "object" && !Array.isArray(v)) {
       const p = Object.getPrototypeOf(v);
       if (p !== Object.prototype && p !== null) v = _unboxObj(v);
     }
-    return typeof v === "number" && !Number.isFinite(v) ? null : v;
   }
+  return v;
+}
+function _parseState(v) {
   if (typeof v === "string") return _parseJsonStr(v);
-  if (typeof v === "function") {
-    if (typeof v.toJSON === "function") {
-      v = v.toJSON("");
-      if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-        const p = Object.getPrototypeOf(v);
-        if (p !== Object.prototype && p !== null) v = _unboxObj(v);
-      }
-      return typeof v === "number" && !Number.isFinite(v) ? null : v;
-    }
-    return undefined;
+  if (v instanceof Uint8Array) {
+    if (_td === null) _td = new TextDecoder("utf-8", { fatal: true });
+    return _parseJsonStr(_td.decode(v));
   }
+  v = _unwrapClone(v, "");
   return typeof v === "number" && !Number.isFinite(v) ? null : v;
 }
 function _unwrapJson(v, key) {
@@ -767,7 +740,7 @@ function _cmp3(l, op, r) {
     );
 }
 
-fn emit_inventory_and_base_helpers(out: &mut String) {
+fn emit_inventory_and_base_helpers(out: &mut String, has_messages: bool) {
     out.push_str(
         r#"const _HEX = "0123456789abcdef";
 function _setBit(arr, idx) {
@@ -868,9 +841,25 @@ function _valBase(base) {
   }
   if (!base.endsWith("/")) throw new Error("invalid state JSON: `$webui.assetBase`: must end with '/'");
 }
+function _rejectStateLocale(w) {
+  if (_isObj(w) && _h(w, "i18n")) throw new TypeError("remove state.$webui.i18n; "#,
+    );
+    if has_messages {
+        out.push_str("pass { localePack: prepareLocalePack(server) } instead");
+    } else {
+        out.push_str("translations cannot be supplied in request state");
+    }
+    out.push_str(
+        r#"");
+}
+function _stateMetadata(s) {
+  if (!_isObj(s) || !_h(s, "$webui")) return null;
+  const w = _unwrapClone(s.$webui, "$webui");
+  _rejectStateLocale(w);
+  return w;
+}
 function _resolveInject(s) {
-  if (!_isObj(s) || !_h(s, "$webui")) return { he: null, bs: null, be: null, ab: null };
-  const w = s["$webui"];
+  const w = _stateMetadata(s);
   if (!_isObj(w)) return { he: null, bs: null, be: null, ab: null };
   let ab = null;
   if (_h(w, "assetBase") && w.assetBase !== null && w.assetBase !== undefined) {

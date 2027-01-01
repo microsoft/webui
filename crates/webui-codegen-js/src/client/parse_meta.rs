@@ -98,6 +98,20 @@ pub(crate) struct TextRunMeta {
     pub(crate) static_successor: usize,
 }
 
+impl TextRunMeta {
+    fn is_static_label(&self) -> bool {
+        let mut localized = false;
+        for part in &self.parts {
+            match part {
+                AttrPart::Static(_) => {}
+                AttrPart::Message(mp) if mp.message.is_static() => localized = true,
+                _ => return false,
+            }
+        }
+        localized
+    }
+}
+
 /// Compiled attribute operand (`a[i][2]`).
 #[derive(Debug, Clone)]
 pub(crate) enum AttrOperand {
@@ -245,6 +259,36 @@ impl BlockMeta {
     pub(crate) fn has_raw_text(&self) -> bool {
         self.texts.iter().any(|t| t.raw)
     }
+
+    // Labels next to raw HTML are separate text runs, not prototype initializers.
+    // Remove them before slot allocation. DOM coordinates and negative child
+    // descents stay fixed; direct dependencies index texts, then all other slots.
+    fn elide_adopted_labels(&mut self) -> Result<(), CodegenError> {
+        if !self.texts.iter().any(TextRunMeta::is_static_label) {
+            return Ok(());
+        }
+        let mut shifts = Vec::with_capacity(self.texts.len());
+        let mut removed = 0isize;
+        self.texts.retain(|run| {
+            let elide = run.is_static_label();
+            shifts.push((!elide).then_some(removed));
+            removed += isize::from(elide);
+            !elide
+        });
+        for slot in self.deps.values_mut().flatten() {
+            let Ok(index) = usize::try_from(*slot) else {
+                continue;
+            };
+            *slot -= match shifts.get(index) {
+                Some(Some(shift)) => *shift,
+                None => removed,
+                Some(None) => return Err(CodegenError::InvalidProtocol(format!(
+                    "reactive dependency targets static message slot {index}; rebuild the application"
+                ))),
+            };
+        }
+        Ok(())
+    }
 }
 
 /// Descendant bootstrap state capture specification (`ds`).
@@ -283,9 +327,13 @@ pub(crate) struct ComponentMeta {
 
 impl ComponentMeta {
     /// Assign deterministic message slots to all emitted client `MessageUse`
-    /// sites in this component (or lazy fragment), suppressing root `il` entries
-    /// when `ssr_only_html` is true (elided SSR-only root HTML).
+    /// sites in this component (or lazy fragment), suppressing root `il`
+    /// entries and constant-only root `tx` runs when `ssr_only_html` is true
+    /// (elided SSR-only root HTML).
     pub(crate) fn assign_messages(&mut self, ssr_only_html: bool) -> Result<(), CodegenError> {
+        if ssr_only_html {
+            self.root.elide_adopted_labels()?;
+        }
         let mut uses: Vec<&mut MessageUse> = Vec::new();
         collect_block_message_uses(&mut self.root, !ssr_only_html, &mut uses);
         for block in &mut self.blocks {
@@ -1675,6 +1723,81 @@ mod tests {
         assert!(meta.assign_messages(true).is_ok());
         assert!(meta.i18n.id.is_empty());
         assert!(meta.i18n.messages.is_empty());
+    }
+
+    #[test]
+    fn assign_messages_elides_constant_root_tx_only_for_ssr_only_html() {
+        // Root has: constant-only tx before & after raw, a mixed live tx, a path message tx,
+        // and an inactive local block with a constant-only tx adjacent to raw.
+        let json = r#"{
+            "v": 8,
+            "h": "<div><span></span><em></em></div>",
+            "l": [2, 4, 0, 0],
+            "p": ["raw", "count", "user", "show"],
+            "tx": [
+                [[1, 0, 0], [{"m": {"key": "before", "args": []}}]],
+                [[1, 0, 1], [0], 1],
+                [[1, 0, 2], [" ", {"m": {"key": "after", "args": [{"name": "", "value": {"Number": "2"}}]}}]],
+                [[2, 0, 0], [{"m": {"key": "mixed.label", "args": []}}, " ", 1]],
+                [[3, 0, 0], [{"m": {"key": "greet", "args": [{"name": "name", "value": {"Path": "user"}}]}}]]
+            ],
+            "c": [[[[0], [3]], 0, [1, 2, 0], 4]],
+            "dp": {"raw": [1, -1], "count": [3], "user": [4], "show": [5]},
+            "b": [
+                {
+                    "h": "<p></p>",
+                    "l": [2, 0],
+                    "tx": [
+                        [[1, 0, 0], [0], 1],
+                        [[1, 0, 1], [{"m": {"key": "block.after", "args": []}}]]
+                    ]
+                }
+            ]
+        }"#;
+
+        let Ok(mut meta_ssr) = parse_component_meta("raw-mix", json) else {
+            panic!("expected valid metadata");
+        };
+        assert!(meta_ssr.assign_messages(true).is_ok());
+        assert!(meta_ssr.has_message_updates);
+        assert_eq!(meta_ssr.root.deps["raw"], [0, -1]);
+        assert_eq!(meta_ssr.root.deps["count"], [1]);
+        assert_eq!(meta_ssr.root.deps["user"], [2]);
+        assert_eq!(meta_ssr.root.deps["show"], [3]);
+        let ssr_keys: Vec<&str> = meta_ssr
+            .i18n
+            .messages
+            .iter()
+            .map(|m| m.key.as_str())
+            .collect();
+        assert_eq!(ssr_keys, vec!["block.after", "greet", "mixed.label"]);
+
+        let Ok(mut meta_csr) = parse_component_meta("raw-mix", json) else {
+            panic!("expected valid metadata");
+        };
+        assert!(meta_csr.assign_messages(false).is_ok());
+        assert!(meta_csr.has_message_updates);
+        assert_eq!(meta_csr.root.deps["raw"], [1, -1]);
+        assert_eq!(meta_csr.root.deps["show"], [5]);
+        let csr_keys: Vec<&str> = meta_csr
+            .i18n
+            .messages
+            .iter()
+            .map(|m| m.key.as_str())
+            .collect();
+        assert_eq!(
+            csr_keys,
+            vec!["after", "before", "block.after", "greet", "mixed.label"]
+        );
+
+        let Ok(mut malformed) = parse_component_meta("raw-mix", json) else {
+            panic!("expected valid metadata");
+        };
+        malformed.root.deps.insert("raw".into(), vec![2]);
+        assert!(matches!(
+            malformed.assign_messages(true),
+            Err(CodegenError::InvalidProtocol(_))
+        ));
     }
 
     #[test]

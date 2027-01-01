@@ -9,7 +9,7 @@ import type { I18nLocalePack } from "./build.js";
 
 /** Options for rendering a protocol. */
 export interface RenderOptions {
-  /** Immutable server translations, supplied instead of `state.$webui.i18n`. */
+  /** Prepared translations, required for builds with server messages. */
   localePack?: PreparedLocalePack;
   /** Fragment ID to start rendering from (default: "index.html"). */
   entry?: string;

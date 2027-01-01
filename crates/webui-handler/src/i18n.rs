@@ -1,195 +1,81 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Immutable server locale pack resolution and message formatting.
-//!
-//! Prepared packs and reserved `$webui.i18n` state share the same slot evaluator.
-//! Neither source is part of the state sent to clients.
+//! Formatting from a document's prepared locale. Only operands come from state.
 
-#[cfg(feature = "prepared-locale")]
 mod prepared;
-#[cfg(feature = "prepared-locale")]
 pub use prepared::PreparedLocalePack;
 
-use webui_protocol::i18n::{CardinalRules, MessageArgKind, MAX_COUNT, MAX_MESSAGE_ARGS};
+use webui_protocol::i18n::{MessageArgKind, MAX_COUNT, MAX_MESSAGE_ARGS, MAX_MESSAGE_INSERTIONS};
 use webui_protocol::CompactBodyBlock;
-use webui_state::{format_u64_bytes, StateArrayRef, StateKind, StateObjectRef, StateRef};
+use webui_state::{StateArrayRef, StateKind, StateObjectRef, StateRef};
 
 use crate::{HandlerError, ResponseWriter, Result, STATE_INJECT_KEY};
 
 pub(crate) const I18N_MEMBER: &str = "i18n";
 
-/// A document's fixed locale input. A frozen null pins the absence of a pack.
+/// Extract the checked handle for a localized renderer.
 #[doc(hidden)]
-#[derive(Clone, Copy)]
-pub enum LocalePackSource<'a> {
-    Frozen(StateRef<'a>),
-    #[cfg(feature = "prepared-locale")]
-    Prepared(&'a PreparedLocalePack),
+#[inline]
+pub fn require_locale<'a>(
+    pack: Option<&'a PreparedLocalePack>,
+    build_id: &str,
+) -> Result<&'a PreparedLocalePack> {
+    pack.ok_or_else(|| missing_pack_error(build_id))
 }
 
-/// Validated, borrowed handle to a server locale pack for one render.
-///
-/// Resolved lazily on the first localized message and cached in the render
-/// context so loops never re-validate `$webui.i18n` or re-parse the locale tag.
-#[derive(Clone, Copy)]
-pub struct ResolvedLocalePack<'state> {
-    locale: &'state str,
-    rules: Option<CardinalRules>,
-    messages: Messages<'state>,
+/// Reject translations before projection can discard the reserved namespace.
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+#[doc(hidden)]
+#[inline]
+pub fn reject_state_pack(state: StateRef<'_>) -> Result<()> {
+    if let Some(metadata) = state
+        .as_object()
+        .filter(|root| root.has_webui_key())
+        .and_then(|root| root.get(STATE_INJECT_KEY))
+        .and_then(StateRef::as_object)
+    {
+        return reject_metadata_pack(metadata);
+    }
+    Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Messages<'a> {
-    State(StateArrayRef<'a>),
-    #[cfg(feature = "prepared-locale")]
-    Prepared(&'a PreparedLocalePack),
+#[inline]
+pub(crate) fn reject_metadata_pack(metadata: StateObjectRef<'_>) -> Result<()> {
+    if metadata.get(I18N_MEMBER).is_some() {
+        return Err(state_pack_error());
+    }
+    Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum Program<'a> {
-    State(StateRef<'a>),
-    #[cfg(feature = "prepared-locale")]
-    Prepared(prepared::Invocation<'a>),
+fn read_pack<'a>(value: StateRef<'a>, build_id: &str) -> Result<(&'a str, StateArrayRef<'a>)> {
+    let pack = value
+        .as_object()
+        .ok_or_else(|| invalid_pack_kind_error(value))?;
+    let id = pack
+        .get("id")
+        .and_then(StateRef::as_str)
+        .ok_or_else(|| invalid_pack_field_error("id", "a string"))?;
+    if id != build_id {
+        return Err(pack_id_mismatch_error(id, build_id));
+    }
+    let locale = pack
+        .get("locale")
+        .and_then(StateRef::as_str)
+        .ok_or_else(|| invalid_pack_field_error("locale", "a language tag"))?;
+    let messages = pack
+        .get("messages")
+        .and_then(StateRef::as_array)
+        .ok_or_else(|| invalid_pack_field_error("messages", "an array"))?;
+    Ok((locale, messages))
 }
 
-impl<'a> Program<'a> {
-    #[inline]
-    fn literal(self) -> Option<&'a str> {
-        match self {
-            Self::State(value) => value.as_str(),
-            #[cfg(feature = "prepared-locale")]
-            Self::Prepared(program) => program.literal(),
-        }
-    }
-
-    #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
-    fn selector(self, slot: u32, arg_len: usize) -> Result<Option<usize>> {
-        match self {
-            Self::State(value) => value
-                .as_object()
-                .map(|p| selector_index(p, slot, arg_len))
-                .transpose(),
-            #[cfg(feature = "prepared-locale")]
-            Self::Prepared(program) => program.selector(slot, arg_len),
-        }
-    }
-}
-
-impl<'state> ResolvedLocalePack<'state> {
-    /// Resolve and validate `$webui.i18n` against the protocol's final `build_id`.
-    pub fn resolve(state: StateRef<'state>, build_id: &str) -> Result<Self> {
-        Self::resolve_pack(Self::source(state), build_id)
-    }
-
-    pub(super) fn source(state: StateRef<'state>) -> Option<StateRef<'state>> {
-        state
-            .as_object()
-            .filter(|root| root.has_webui_key())
-            .and_then(|root| root.get(STATE_INJECT_KEY))
-            .and_then(StateRef::as_object)
-            .and_then(|webui| webui.get(I18N_MEMBER))
-    }
-
-    pub(super) fn reject_duplicate(state: StateRef<'state>) -> Result<()> {
-        if Self::source(state).is_some() {
-            return Err(conflicting_inputs());
-        }
-        Ok(())
-    }
-
-    /// Resolve the document's fixed locale before consulting request state.
-    pub fn from_input(
-        state: StateRef<'state>,
-        pinned: Option<LocalePackSource<'state>>,
-        build_id: &str,
-    ) -> Result<Self> {
-        Self::for_selection(state, pinned, build_id)?.ok_or_else(|| missing_pack_error(build_id))
-    }
-
-    /// Resolve an optional pack for speculative lazy selection. A pinned null
-    /// means the initial render had no pack, even if a later overlay has one.
-    pub fn for_selection(
-        state: StateRef<'state>,
-        pinned: Option<LocalePackSource<'state>>,
-        build_id: &str,
-    ) -> Result<Option<Self>> {
-        let source = match pinned {
-            #[cfg(feature = "prepared-locale")]
-            Some(LocalePackSource::Prepared(pack)) => return pack.view(build_id).map(Some),
-            Some(LocalePackSource::Frozen(source)) => Some(source),
-            None => Self::source(state),
-        };
-        if source.is_none_or(StateRef::is_null) {
-            return Ok(None);
-        }
-        Self::resolve_pack(source, build_id).map(Some)
-    }
-
-    /// Validate a pre-extracted `$webui.i18n` value against `build_id`.
-    pub fn resolve_pack(pack_val: Option<StateRef<'state>>, build_id: &str) -> Result<Self> {
-        let (locale, messages) = Self::read_pack(pack_val, build_id)?;
-        Ok(Self {
-            locale,
-            rules: CardinalRules::for_locale(locale),
-            messages: Messages::State(messages),
-        })
-    }
-
-    fn read_pack(
-        pack_val: Option<StateRef<'state>>,
-        build_id: &str,
-    ) -> Result<(&'state str, StateArrayRef<'state>)> {
-        let Some(pack_val) = pack_val else {
-            return Err(missing_pack_error(build_id));
-        };
-        if pack_val.is_null() {
-            return Err(missing_pack_error(build_id));
-        }
-        let Some(pack) = pack_val.as_object() else {
-            return Err(invalid_pack_kind_error(pack_val));
-        };
-
-        let Some(id) = pack.get("id").and_then(StateRef::as_str) else {
-            return Err(invalid_pack_field_error("id", "a string"));
-        };
-        if id != build_id {
-            return Err(pack_id_mismatch_error(id, build_id));
-        }
-
-        let Some(locale) = pack
-            .get("locale")
-            .and_then(StateRef::as_str)
-            .filter(|tag| !tag.is_empty())
-        else {
-            return Err(invalid_pack_field_error("locale", "a non-empty string"));
-        };
-
-        let Some(messages) = pack.get("messages").and_then(StateRef::as_array) else {
-            return Err(invalid_pack_field_error("messages", "an array"));
-        };
-
-        Ok((locale, messages))
-    }
-
-    /// Look up the compiled program for `slot`.
-    #[inline]
-    fn program(self, slot: u32) -> Result<Program<'state>> {
-        match self.messages {
-            Messages::State(messages) => messages
-                .get(slot as usize)
-                .map(Program::State)
-                .ok_or_else(|| missing_slot_error(slot, messages.len())),
-            #[cfg(feature = "prepared-locale")]
-            Messages::Prepared(pack) => pack.program(slot).map(Program::Prepared),
-        }
-    }
-
+impl PreparedLocalePack {
     // Only a missing selector can be pending during speculative lazy style
     // planning. Do not disguise malformed programs or invalid supplied counts.
     #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
     pub(super) fn pending_count(
-        self,
+        &self,
         body: &CompactBodyBlock,
         index: u32,
         missing: impl FnOnce(&str) -> bool,
@@ -209,39 +95,39 @@ impl<'state> ResolvedLocalePack<'state> {
     /// Write an AOT message directly to its HTML sink. No intermediate label
     /// or per-row argument vector is allocated.
     #[cfg(feature = "serde-json")]
+    #[doc(hidden)]
     #[inline]
     pub fn write_escaped<W: ResponseWriter + ?Sized>(
-        self,
+        &self,
         slot: u32,
         args: &[Option<StateRef<'_>>],
         writer: &mut W,
     ) -> Result<()> {
-        self.eval_program(
-            self.program(slot)?,
-            slot,
-            args,
-            &mut EscapedWriterSink(writer),
-        )
+        self.program(slot)?
+            .render(slot, args, &mut EscapedWriterSink(writer))
     }
 
     /// Append plain text to an AOT attribute or forwarded property buffer.
     /// The enclosing attribute writer performs HTML escaping once.
-    #[cfg(feature = "serde-json")]
+    #[cfg(any(feature = "serde-json", test))]
+    #[doc(hidden)]
     #[inline]
     pub fn append_raw(
-        self,
+        &self,
         slot: u32,
         args: &[Option<StateRef<'_>>],
         out: &mut String,
     ) -> Result<()> {
-        self.eval_program(self.program(slot)?, slot, args, &mut RawStringSink(out))
+        self.program(slot)?
+            .render(slot, args, &mut RawStringSink(out))
     }
 
     /// Append a speculative AOT attribute part, returning `false` only for a
     /// pending selector. Invalid supplied values are still render errors.
     #[cfg(feature = "serde-json")]
+    #[doc(hidden)]
     pub fn append_if_ready(
-        self,
+        &self,
         slot: u32,
         args: &[Option<StateRef<'_>>],
         out: &mut String,
@@ -252,14 +138,14 @@ impl<'state> ResolvedLocalePack<'state> {
                 return Ok(false);
             }
         }
-        self.eval_program(program, slot, args, &mut RawStringSink(out))?;
+        program.render(slot, args, &mut RawStringSink(out))?;
         Ok(true)
     }
 
     // Labels, including folded calls, skip the operand table. The common
     // single-path case also avoids clearing storage for the other 15 operands.
     pub(super) fn render_compact<'v>(
-        self,
+        &self,
         body: &CompactBodyBlock,
         index: u32,
         resolve: impl Fn(&str) -> Option<StateRef<'v>>,
@@ -277,7 +163,7 @@ impl<'state> ResolvedLocalePack<'state> {
         let operands = body.message_args(message);
         if let [arg] = operands {
             if arg.kind == MessageArgKind::Path {
-                return self.eval_program(program, slot, &[resolve(body.str(arg.value))], sink);
+                return program.render(slot, &[resolve(body.str(arg.value))], sink);
             }
         }
         let mut args = [None; MAX_MESSAGE_ARGS];
@@ -289,78 +175,8 @@ impl<'state> ResolvedLocalePack<'state> {
                 *value = resolve(body.str(arg.value));
             }
         }
-        self.eval_program(program, slot, args, sink)
+        program.render(slot, args, sink)
     }
-
-    fn eval_program(
-        self,
-        program: Program<'state>,
-        slot: u32,
-        args: &[Option<StateRef<'_>>],
-        sink: &mut impl MessageSink,
-    ) -> Result<()> {
-        let value = match program {
-            Program::State(value) => value,
-            #[cfg(feature = "prepared-locale")]
-            Program::Prepared(plan) => return plan.render(slot, args, sink),
-        };
-        match value.kind() {
-            StateKind::Str(text) => sink.write_text(text),
-            StateKind::Array(parts) => eval_parts(parts, slot, args, sink),
-            StateKind::Object(plural) => {
-                let branch = self.select_plural_branch(plural, slot, args)?;
-                match branch.kind() {
-                    StateKind::Str(text) => sink.write_text(text),
-                    StateKind::Array(parts) => eval_parts(parts, slot, args, sink),
-                    _ => Err(invalid_plural_branch_error(slot, branch)),
-                }
-            }
-            _ => Err(invalid_program_kind_error(slot, value)),
-        }
-    }
-
-    fn select_plural_branch(
-        self,
-        plural: StateObjectRef<'state>,
-        slot: u32,
-        args: &[Option<StateRef<'_>>],
-    ) -> Result<StateRef<'state>> {
-        let selector_idx = selector_index(plural, slot, args.len())?;
-        let count = parse_plural_count(args[selector_idx], slot, selector_idx)?;
-
-        // Exact `=N` match always takes precedence over CLDR cardinal categories.
-        let mut exact_buf = [0u8; 21];
-        let exact_key = format_exact_key(count, &mut exact_buf)?;
-        if let Some(branch) = plural.get(exact_key) {
-            return Ok(branch);
-        }
-
-        let Some(rules) = self.rules else {
-            return Err(unsupported_locale_error(self.locale, slot));
-        };
-        let category = rules.select(count);
-        if let Some(branch) = plural.get(category) {
-            return Ok(branch);
-        }
-
-        plural
-            .get("other")
-            .ok_or_else(|| missing_plural_other_error(slot))
-    }
-}
-
-#[cfg(test)]
-fn format_message(
-    state: StateRef<'_>,
-    build_id: &str,
-    slot: u32,
-    args: &[Option<StateRef<'_>>],
-) -> Result<String> {
-    let pack = ResolvedLocalePack::resolve(state, build_id)?;
-    let program = pack.program(slot)?;
-    let mut out = String::new();
-    pack.eval_program(program, slot, args, &mut RawStringSink(&mut out))?;
-    Ok(out)
 }
 
 pub(super) trait MessageSink {
@@ -400,18 +216,6 @@ impl MessageSink for RawStringSink<'_> {
     }
 }
 
-fn eval_parts(
-    parts: StateArrayRef<'_>,
-    slot: u32,
-    args: &[Option<StateRef<'_>>],
-    sink: &mut impl MessageSink,
-) -> Result<()> {
-    visit_parts(parts, slot, args.len(), |part| match part {
-        Part::Text(text) => sink.write_text(text),
-        Part::Argument(index) => write_scalar_arg(args[index], slot, index, sink),
-    })
-}
-
 enum Part<'a> {
     Text(&'a str),
     Argument(usize),
@@ -425,7 +229,7 @@ fn visit_parts(
     mut visit: impl FnMut(Part<'_>) -> Result<()>,
 ) -> Result<()> {
     let len = parts.len();
-    if len.is_multiple_of(2) {
+    if len.is_multiple_of(2) || len > 2 * MAX_MESSAGE_INSERTIONS + 1 {
         return Err(invalid_parts_length_error(slot, len));
     }
     for index in 0..len {
@@ -575,23 +379,11 @@ fn parse_plural_count(arg: Option<StateRef<'_>>, slot: u32, arg_idx: usize) -> R
     }
 }
 
-#[inline]
-fn format_exact_key(count: u64, buf: &mut [u8; 21]) -> Result<&str> {
-    let mut digits_buf = [0u8; 20];
-    let digits = format_u64_bytes(count, &mut digits_buf);
-    buf[0] = b'=';
-    let end = 1 + digits.len();
-    buf[1..end].copy_from_slice(digits);
-    // `=` and ASCII decimal digits are always valid UTF-8.
-    std::str::from_utf8(&buf[..end])
-        .map_err(|_| HandlerError::Invariant("invalid decimal count formatting".into()))
-}
-
 #[cold]
 #[inline(never)]
-pub(crate) fn conflicting_inputs() -> HandlerError {
+pub(crate) fn state_pack_error() -> HandlerError {
     HandlerError::InvalidState(format!(
-        "remove `{STATE_INJECT_KEY}.{I18N_MEMBER}` from initial state when using a prepared locale pack"
+        "remove `{STATE_INJECT_KEY}.{I18N_MEMBER}` from state; prepare the compiled server locale pack separately and pass it in the render options"
     ))
 }
 
@@ -599,7 +391,7 @@ pub(crate) fn conflicting_inputs() -> HandlerError {
 #[inline(never)]
 fn missing_pack_error(build_id: &str) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "missing server locale pack in `{STATE_INJECT_KEY}.{I18N_MEMBER}` for build `{build_id}`. Pass the compiled server pack via state.`{STATE_INJECT_KEY}.{I18N_MEMBER}`"
+        "missing prepared server locale pack for build `{build_id}`. Prepare server.json for this build and pass the handle in the render options"
     ))
 }
 
@@ -607,7 +399,7 @@ fn missing_pack_error(build_id: &str) -> HandlerError {
 #[inline(never)]
 fn invalid_pack_kind_error(value: StateRef<'_>) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}` must be a locale pack object, found {}",
+        "expected a compiled server locale pack object, found {}",
         value.kind_name()
     ))
 }
@@ -615,16 +407,14 @@ fn invalid_pack_kind_error(value: StateRef<'_>) -> HandlerError {
 #[cold]
 #[inline(never)]
 fn invalid_pack_field_error(field: &str, expected: &str) -> HandlerError {
-    HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.{field}` must be {expected}"
-    ))
+    HandlerError::InvalidState(format!("server locale pack `{field}` must be {expected}"))
 }
 
 #[cold]
 #[inline(never)]
 fn pack_id_mismatch_error(actual: &str, expected: &str) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.id` (`{actual}`) does not match protocol build_id (`{expected}`)"
+        "server locale pack id `{actual}` does not match protocol build_id `{expected}`; regenerate the pack from the matching manifest"
     ))
 }
 
@@ -632,7 +422,7 @@ fn pack_id_mismatch_error(actual: &str, expected: &str) -> HandlerError {
 #[inline(never)]
 fn missing_slot_error(slot: u32, len: usize) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages` is missing slot {slot} (pack has {len} slots)"
+        "server locale pack is missing slot {slot} (pack has {len} slots)"
     ))
 }
 
@@ -640,7 +430,7 @@ fn missing_slot_error(slot: u32, len: usize) -> HandlerError {
 #[inline(never)]
 fn invalid_program_kind_error(slot: u32, value: StateRef<'_>) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages[{slot}]` must be a string, parts array, or plural object, found {}",
+        "server locale pack `messages[{slot}]` must be a string, parts array, or plural object, found {}",
         value.kind_name()
     ))
 }
@@ -649,7 +439,7 @@ fn invalid_program_kind_error(slot: u32, value: StateRef<'_>) -> HandlerError {
 #[inline(never)]
 fn invalid_parts_length_error(slot: u32, len: usize) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages[{slot}]` parts array must have odd length, found {len}"
+        "server locale pack `messages[{slot}]` parts array must have odd length and at most {MAX_MESSAGE_INSERTIONS} insertions, found {len} parts"
     ))
 }
 
@@ -657,7 +447,7 @@ fn invalid_parts_length_error(slot: u32, len: usize) -> HandlerError {
 #[inline(never)]
 fn invalid_parts_literal_error(slot: u32, index: usize, value: StateRef<'_>) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages[{slot}][{index}]` must be a literal string, found {}",
+        "server locale pack `messages[{slot}][{index}]` must be a literal string, found {}",
         value.kind_name()
     ))
 }
@@ -666,7 +456,7 @@ fn invalid_parts_literal_error(slot: u32, index: usize, value: StateRef<'_>) -> 
 #[inline(never)]
 fn invalid_arg_index_error(slot: u32, value: StateRef<'_>) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages[{slot}]` has invalid argument index ({})",
+        "server locale pack `messages[{slot}]` has invalid argument index ({})",
         value.kind_name()
     ))
 }
@@ -675,7 +465,7 @@ fn invalid_arg_index_error(slot: u32, value: StateRef<'_>) -> HandlerError {
 #[inline(never)]
 fn arg_index_out_of_range_error(slot: u32, index: usize, arg_len: usize) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages[{slot}]` references argument index {index}, but only {arg_len} arguments are available"
+        "server locale pack `messages[{slot}]` references argument index {index}, but only {arg_len} arguments are available"
     ))
 }
 
@@ -692,7 +482,7 @@ fn non_scalar_arg_error(slot: u32, arg_idx: usize, value: StateRef<'_>) -> Handl
 #[inline(never)]
 fn missing_plural_selector_error(slot: u32) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages[{slot}]` plural object is missing selector field `n`"
+        "server locale pack `messages[{slot}]` plural object is missing selector field `n`"
     ))
 }
 
@@ -716,273 +506,195 @@ fn unsupported_locale_error(locale: &str, slot: u32) -> HandlerError {
 #[inline(never)]
 fn missing_plural_other_error(slot: u32) -> HandlerError {
     HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages[{slot}]` plural object is missing mandatory `other` branch"
-    ))
-}
-
-#[cold]
-#[inline(never)]
-fn invalid_plural_branch_error(slot: u32, value: StateRef<'_>) -> HandlerError {
-    HandlerError::InvalidState(format!(
-        "`{STATE_INJECT_KEY}.{I18N_MEMBER}.messages[{slot}]` plural branch must be a string or parts array, found {}",
-        value.kind_name()
+        "server locale pack `messages[{slot}]` plural object is missing mandatory `other` branch"
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use webui_state::{JsonTapeBuf, StateSource};
+    use webui_state::JsonTapeBuf;
 
-    fn with_tape<T>(json: &str, f: impl FnOnce(StateRef<'_>) -> T) -> T {
-        let mut buf = JsonTapeBuf::new();
-        let tape = match buf.parse(json) {
-            Ok(tape) => tape,
-            Err(error) => panic!("test JSON should parse: {error}"),
-        };
-        f(tape.as_state_ref())
+    fn format_message(
+        pack: &PreparedLocalePack,
+        slot: u32,
+        args: &[Option<StateRef<'_>>],
+    ) -> Result<String> {
+        let mut out = String::new();
+        pack.append_raw(slot, args, &mut out)?;
+        Ok(out)
     }
 
     #[cfg(feature = "serde-json")]
     #[test]
-    fn lazy_selection_pins_the_initial_pack_including_absence() -> Result<()> {
-        with_tape(
-            r#"{"$webui":{"i18n":{"id":"stale"}},"initial":{"id":"b","locale":"en","messages":[{"n":0,"other":"ready"}]}}"#,
-            |state| {
-                assert!(ResolvedLocalePack::for_selection(state, None, "b").is_err());
-                assert!(ResolvedLocalePack::for_selection(
-                    state,
-                    Some(LocalePackSource::Frozen(StateRef::null())),
-                    "b"
-                )?
-                .is_none());
-                let Some(pack) = ResolvedLocalePack::for_selection(
-                    state,
-                    state.get("initial").map(LocalePackSource::Frozen),
-                    "b",
-                )?
-                else {
-                    panic!("expected pinned pack");
-                };
-                let mut text = String::new();
-                assert!(!pack.append_if_ready(0, &[None], &mut text)?);
-                assert!(text.is_empty());
-                assert!(pack.append_if_ready(0, &[Some(StateRef::uint(2))], &mut text)?);
-                assert_eq!(text, "ready");
-                Ok(())
-            },
-        )
+    fn lazy_selection_waits_only_for_the_missing_count() -> Result<()> {
+        let pack = PreparedLocalePack::from_slots(
+            "b",
+            r#"{"id":"b","locale":"en","messages":[{"n":0,"other":"ready"}]}"#,
+            &[1],
+        )?;
+        let mut text = String::new();
+        assert!(!pack.append_if_ready(0, &[None], &mut text)?);
+        assert!(pack
+            .append_if_ready(0, &[Some(StateRef::null())], &mut text)
+            .is_err());
+        assert!(text.is_empty());
+        assert!(pack.append_if_ready(0, &[Some(StateRef::uint(2))], &mut text)?);
+        assert_eq!(text, "ready");
+        Ok(())
     }
 
     #[test]
     fn integral_floats_match_browser_cardinal_display() -> Result<()> {
-        with_tape(
-            r#"{"$webui":{"i18n":{"id":"b","locale":"en","messages":[
+        let pack = PreparedLocalePack::from_slots(
+            "b",
+            r#"{"id":"b","locale":"en","messages":[
                 {"n":0,"=0":["",0," empty"],"one":["",0," item"],"other":["",0," items"]}
-            ]}}}"#,
-            |state| {
-                for (value, expected) in [(-0.0, "0 empty"), (1.0, "1 item"), (2.0, "2 items")] {
-                    assert_eq!(
-                        format_message(state, "b", 0, &[Some(StateRef::float(value))])?,
-                        expected
-                    );
-                }
-                Ok(())
-            },
-        )
+            ]}"#,
+            &[1],
+        )?;
+        for (value, expected) in [(-0.0, "0 empty"), (1.0, "1 item"), (2.0, "2 items")] {
+            assert_eq!(
+                format_message(&pack, 0, &[Some(StateRef::float(value))])?,
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]
     fn number_substitutions_match_browser_notation_thresholds() -> Result<()> {
-        with_tape(
-            r#"{"$webui":{"i18n":{"id":"b","locale":"en","messages":[["",0,""]]}}}"#,
-            |state| {
-                for (value, expected) in [
-                    (1e-7, "1e-7"),
-                    (1e-6, "0.000001"),
-                    (-1.23e-6, "-0.00000123"),
-                    (1e-5, "0.00001"),
-                    (1.0000000000000002e16, "10000000000000002"),
-                    (-1.23456789e20, "-123456789000000000000"),
-                    (1e21, "1e+21"),
-                ] {
-                    assert_eq!(
-                        format_message(state, "b", 0, &[Some(StateRef::float(value))])?,
-                        expected
-                    );
-                }
-                Ok(())
-            },
-        )
+        let pack = PreparedLocalePack::from_slots(
+            "b",
+            r#"{"id":"b","locale":"en","messages":[["",0,""]]}"#,
+            &[1],
+        )?;
+        for (value, expected) in [
+            (1e-7, "1e-7"),
+            (1e-6, "0.000001"),
+            (-1.23e-6, "-0.00000123"),
+            (1e-5, "0.00001"),
+            (1.0000000000000002e16, "10000000000000002"),
+            (-1.23456789e20, "-123456789000000000000"),
+            (1e21, "1e+21"),
+        ] {
+            assert_eq!(
+                format_message(&pack, 0, &[Some(StateRef::float(value))])?,
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]
     fn format_message_static_parts_and_plural_via_tape() -> Result<()> {
-        with_tape(
+        let pack = PreparedLocalePack::from_slots(
+            "build-1",
             r#"{
-                "$webui": {
-                    "i18n": {
-                        "id": "build-1",
-                        "locale": "en-US",
-                        "messages": [
-                            "Static <label>",
-                            ["", 1, " / ", 0, " (", 1, ")"],
-                            {
-                                "n": 0,
-                                "=0": "No files",
-                                "one": ["", 0, " file"],
-                                "other": ["", 0, " files"]
-                            }
-                        ]
+                "id": "build-1",
+                "locale": "en-US",
+                "messages": [
+                    "Static <label>",
+                    ["", 1, " / ", 0, " (", 1, ")"],
+                    {
+                        "n": 0,
+                        "=0": "No files",
+                        "one": ["", 0, " file"],
+                        "other": ["", 0, " files"]
                     }
-                }
+                ]
             }"#,
-            |state| {
-                assert_eq!(format_message(state, "build-1", 0, &[])?, "Static <label>");
-                assert_eq!(
-                    format_message(
-                        state,
-                        "build-1",
-                        1,
-                        &[Some(StateRef::str("first")), Some(StateRef::uint(42))],
-                    )?,
-                    "42 / first (42)"
-                );
-                assert_eq!(
-                    format_message(state, "build-1", 2, &[Some(StateRef::uint(0))])?,
-                    "No files"
-                );
-                assert_eq!(
-                    format_message(state, "build-1", 2, &[Some(StateRef::uint(1))])?,
-                    "1 file"
-                );
-                assert_eq!(
-                    format_message(state, "build-1", 2, &[Some(StateRef::uint(5))])?,
-                    "5 files"
-                );
-                Ok(())
-            },
-        )
+            &[0, 3, 1],
+        )?;
+        assert_eq!(format_message(&pack, 0, &[])?, "Static <label>");
+        assert_eq!(
+            format_message(
+                &pack,
+                1,
+                &[Some(StateRef::str("first")), Some(StateRef::uint(42))]
+            )?,
+            "42 / first (42)"
+        );
+        for (n, expected) in [(0, "No files"), (1, "1 file"), (5, "5 files")] {
+            assert_eq!(
+                format_message(&pack, 2, &[Some(StateRef::uint(n))])?,
+                expected
+            );
+        }
+        Ok(())
     }
 
     #[test]
     fn format_message_exact_match_takes_precedence_over_cldr() -> Result<()> {
-        with_tape(
-            r#"{
-                "$webui": {
-                    "i18n": {
-                        "id": "b1",
-                        "locale": "en",
-                        "messages": [
-                            {
-                                "n": 0,
-                                "=1": "Exactly one",
-                                "one": "CLDR one",
-                                "other": "Many"
-                            }
-                        ]
-                    }
-                }
-            }"#,
-            |state| {
-                let msg = format_message(state, "b1", 0, &[Some(StateRef::uint(1))])?;
-                assert_eq!(msg, "Exactly one");
-                Ok(())
-            },
-        )
+        let pack = PreparedLocalePack::from_slots(
+            "b1",
+            r#"{"id":"b1","locale":"en","messages":[
+                {"n":0,"=1":"Exactly one","one":"CLDR one","other":"Many"}
+            ]}"#,
+            &[1],
+        )?;
+        assert_eq!(
+            format_message(&pack, 0, &[Some(StateRef::uint(1))])?,
+            "Exactly one"
+        );
+        Ok(())
     }
 
     #[test]
     fn format_message_rejects_missing_mismatched_and_malformed_packs() {
-        with_tape(r#"{}"#, |state| {
+        assert!(require_locale(None, "b1").is_err());
+        for input in [
+            r#"{}"#,
+            r#"{"id":"other","locale":"en","messages":["Hi"]}"#,
+            r#"{"id":"b1","locale":"en","messages":[["even", 0]]}"#,
+            r#"{"id":"b1","locale":"en","messages":[["a", 2, "b"]]}"#,
+        ] {
             assert!(matches!(
-                format_message(state, "b1", 0, &[]),
+                PreparedLocalePack::from_slots("b1", input, &[1]),
                 Err(HandlerError::InvalidState(_))
             ));
-        });
-
-        with_tape(
-            r#"{"$webui":{"i18n":{"id":"other","locale":"en","messages":["Hi"]}}}"#,
-            |state| {
-                assert!(matches!(
-                    format_message(state, "b1", 0, &[]),
-                    Err(HandlerError::InvalidState(_))
-                ));
-            },
-        );
-
-        with_tape(
-            r#"{"$webui":{"i18n":{"id":"b1","locale":"en","messages":[["even", 0]]}}}"#,
-            |state| {
-                assert!(matches!(
-                    format_message(state, "b1", 0, &[Some(StateRef::uint(1))]),
-                    Err(HandlerError::InvalidState(_))
-                ));
-            },
-        );
-
-        with_tape(
-            r#"{"$webui":{"i18n":{"id":"b1","locale":"en","messages":[["a", 2, "b"]]}}}"#,
-            |state| {
-                assert!(matches!(
-                    format_message(state, "b1", 0, &[Some(StateRef::uint(1))]),
-                    Err(HandlerError::InvalidState(_))
-                ));
-            },
-        );
+        }
     }
 
     #[test]
-    fn format_message_rejects_invalid_operands_without_coercion() {
-        with_tape(
-            r#"{
-                "$webui": {
-                    "i18n": {
-                        "id": "b1",
-                        "locale": "en",
-                        "messages": [
-                            ["Hi ", 0, "!"],
-                            { "n": 0, "one": "1", "other": "many" }
-                        ]
-                    }
-                },
-                "obj": { "a": 1 },
-                "arr": [1, 2]
-            }"#,
-            |state| {
-                let Some(root) = state.as_object() else {
-                    panic!("expected root object");
-                };
+    fn format_message_rejects_invalid_operands_without_coercion() -> Result<()> {
+        let pack = PreparedLocalePack::from_slots(
+            "b1",
+            r#"{"id":"b1","locale":"en","messages":[
+                ["Hi ",0,"!"], {"n":0,"one":"1","other":"many"}
+            ]}"#,
+            &[1, 1],
+        )?;
+        let mut buf = JsonTapeBuf::new();
+        let tape = buf
+            .parse(r#"{"obj":{"a":1},"arr":[1,2]}"#)
+            .map_err(|e| HandlerError::InvalidState(e.to_string()))?;
+        let root = tape.root();
+        for key in ["obj", "arr"] {
+            assert!(matches!(
+                format_message(&pack, 0, &[root.get(key)]),
+                Err(HandlerError::TypeError(_))
+            ));
+        }
 
-                // Non-scalar text operands are rejected.
-                assert!(matches!(
-                    format_message(state, "b1", 0, &[root.get("obj")]),
-                    Err(HandlerError::TypeError(_))
-                ));
-                assert!(matches!(
-                    format_message(state, "b1", 0, &[root.get("arr")]),
-                    Err(HandlerError::TypeError(_))
-                ));
-
-                // Plural count never coerces strings, rejects null, missing, negative, fractional, unsafe.
-                for bad in [
-                    None,
-                    Some(StateRef::null()),
-                    Some(StateRef::str("1")),
-                    Some(StateRef::str("0")),
-                    Some(StateRef::bool(true)),
-                    Some(StateRef::int(-1)),
-                    Some(StateRef::float(1.5)),
-                    Some(StateRef::uint(MAX_COUNT + 1)),
-                    root.get("obj"),
-                    root.get("arr"),
-                ] {
-                    assert!(matches!(
-                        format_message(state, "b1", 1, &[bad]),
-                        Err(HandlerError::TypeError(_))
-                    ));
-                }
-            },
-        );
+        // Plural count never coerces strings, rejects null, missing, negative, fractional, unsafe.
+        for bad in [
+            None,
+            Some(StateRef::null()),
+            Some(StateRef::str("1")),
+            Some(StateRef::str("0")),
+            Some(StateRef::bool(true)),
+            Some(StateRef::int(-1)),
+            Some(StateRef::float(1.5)),
+            Some(StateRef::uint(MAX_COUNT + 1)),
+            root.get("obj"),
+            root.get("arr"),
+        ] {
+            assert!(matches!(
+                format_message(&pack, 1, &[bad]),
+                Err(HandlerError::TypeError(_))
+            ));
+        }
+        Ok(())
     }
 }

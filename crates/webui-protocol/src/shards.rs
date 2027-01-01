@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use sha2::{Digest, Sha256};
 
 use crate::compact::decode::{
-    check_header, decode_protocol_sections_inner, validate_cross_section_refs_with_bound,
+    check_header_version, decode_protocol_sections_inner, validate_cross_section_refs_with_bound,
 };
 #[cfg(feature = "compiler-ir")]
 use crate::compact::encode::{encode_protocol_sections, lower_sharded_protocol};
@@ -19,13 +19,13 @@ use crate::compact::varint::{read_len_str, read_u32_vec, read_u8, read_varint, W
 use crate::compact::varint::{write_bytes_with_len, write_section, write_u32_slice, write_varint};
 use crate::compact::{
     CompactBodyBlock, CompactOp, CompactProtocol, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE,
-    PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_V2_VERSION, SEC_SHELL_META,
+    PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_SHELL_V2_VERSION, SEC_SHELL_META,
     SLOT_FLAG_CONTAINS_BOUNDARY,
 };
 use crate::{ProtocolError, Result};
 
-/// Current wire schema version for [`ProtocolShell`] and [`ProtocolShard`].
-pub const PROTOCOL_SHARD_SCHEMA_VERSION: u32 = PROTOCOL_V2_VERSION as u32;
+/// Current wire schema version for [`ProtocolShell`].
+pub const PROTOCOL_SHARD_SCHEMA_VERSION: u32 = PROTOCOL_SHELL_V2_VERSION as u32;
 
 /// Fixed 8-byte magic prefix for `shell.<64-hex>.bin` (`WUSHL02`).
 pub const PROTOCOL_SHELL_MAGIC: [u8; 8] = PROTOCOL_SHELL_V2_MAGIC;
@@ -166,6 +166,9 @@ pub struct ProtocolShell {
     pub boundaries: Vec<ShardBoundaryInfo>,
     pub has_virtual_repeats: bool,
     pub misplaced_streaming_root_openings: bool,
+    /// Flat table of live-operand masks indexed by globally assigned server
+    /// message slot (`bit i == 1` iff arg `i` is `Path`; `0` for static labels).
+    pub message_masks: Box<[u16]>,
 }
 
 /// Compute `"sha256:<64-lowercase-hex>"` over `bytes`.
@@ -196,6 +199,8 @@ pub struct LoweredShardedIr {
     pub shard_bodies: Vec<(Vec<u32>, CompactBodyBlock)>,
     /// Maps `(global_slot, op_pos)` of every `Fragment::Route` to its root index in `catalog.routes`.
     pub route_idx_by_pos: HashMap<(usize, usize), u32>,
+    /// Flat dense live-operand masks across shell + all shard bodies, indexed by server slot.
+    pub message_masks: Box<[u16]>,
 }
 
 /// Lower a finalized monolithic [`crate::WebUIProtocol`] into a shell
@@ -210,11 +215,16 @@ pub fn lower_sharded_ir(
 ) -> Result<LoweredShardedIr> {
     let lowered = lower_sharded_protocol(ir, sorted_ids, owner_shard_id, shard_count)
         .map_err(|e| shard_validation_error(format!("WUSHL02 lower error: {e}")))?;
+    let message_masks = CompactBodyBlock::message_masks_from_bodies(
+        std::iter::once(&lowered.catalog.body)
+            .chain(lowered.shard_bodies.iter().map(|(_, body)| body)),
+    )?;
     Ok(LoweredShardedIr {
         catalog: lowered.catalog,
         shell_global_slots: lowered.shell_global_slots,
         shard_bodies: lowered.shard_bodies,
         route_idx_by_pos: lowered.route_idx_by_pos,
+        message_masks,
     })
 }
 
@@ -246,7 +256,7 @@ fn encode_shell_v2(shell: &ProtocolShell) -> std::result::Result<Vec<u8>, WupErr
         shell.catalog.body.strings.blob_len() + shell.catalog.body.ops.len() * 4 + 1024,
     );
     buf.extend_from_slice(&PROTOCOL_SHELL_MAGIC);
-    buf.extend_from_slice(&PROTOCOL_V2_VERSION.to_le_bytes());
+    buf.extend_from_slice(&PROTOCOL_SHELL_V2_VERSION.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes());
 
     encode_protocol_sections(&shell.catalog, &mut buf)?;
@@ -314,6 +324,13 @@ fn encode_shell_meta(
         let cls = u8::try_from(b.hydration_class).map_err(|_| WupError::InvalidFlag)?;
         out.push((cls & 0x03) | if b.may_emit_link { 0x04 } else { 0 });
     }
+
+    let mask_len =
+        u32::try_from(shell.message_masks.len()).map_err(|_| WupError::VarintOverflow)?;
+    write_varint(mask_len, out);
+    for &mask in &shell.message_masks {
+        write_varint(u32::from(mask), out);
+    }
     Ok(())
 }
 
@@ -326,6 +343,7 @@ struct ShellMetaFields {
     boundaries: Vec<ShardBoundaryInfo>,
     has_virtual_repeats: bool,
     misplaced_streaming_root_openings: bool,
+    message_masks: Box<[u16]>,
 }
 
 fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, WupError> {
@@ -411,6 +429,17 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
         });
     }
 
+    let mask_len = read_varint(input)? as usize;
+    if mask_len > input.len() {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut message_masks = Vec::with_capacity(mask_len);
+    for _ in 0..mask_len {
+        let raw = read_varint(input)?;
+        let mask = u16::try_from(raw).map_err(|_| WupError::VarintOverflow)?;
+        message_masks.push(mask);
+    }
+
     Ok(ShellMetaFields {
         schema_version,
         entry_id,
@@ -420,12 +449,13 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
         boundaries,
         has_virtual_repeats: (sflags & SHELL_FLAG_HAS_VIRTUAL_REPEATS) != 0,
         misplaced_streaming_root_openings: (sflags & SHELL_FLAG_MISPLACED_STREAMING_ROOT) != 0,
+        message_masks: message_masks.into_boxed_slice(),
     })
 }
 
 /// Decode and strictly validate a `WUSHL02` [`ProtocolShell`] binary.
 pub fn decode_protocol_shell(bytes: &[u8]) -> Result<ProtocolShell> {
-    let mut cursor = check_header(bytes, &PROTOCOL_SHELL_MAGIC)?;
+    let mut cursor = check_header_version(bytes, &PROTOCOL_SHELL_MAGIC, PROTOCOL_SHELL_V2_VERSION)?;
     let mut meta: Option<ShellMetaFields> = None;
     let mut catalog = decode_protocol_sections_inner(&mut cursor, true, |sec_id, payload| {
         if sec_id == SEC_SHELL_META {
@@ -453,6 +483,7 @@ pub fn decode_protocol_shell(bytes: &[u8]) -> Result<ProtocolShell> {
         boundaries: meta.boundaries,
         has_virtual_repeats: meta.has_virtual_repeats,
         misplaced_streaming_root_openings: meta.misplaced_streaming_root_openings,
+        message_masks: meta.message_masks,
     };
     validate_protocol_shell(&shell)?;
     Ok(shell)
@@ -494,11 +525,14 @@ pub trait ShardDirectoryView {
     fn slot_by_id(&self, id: &str) -> Option<u32>;
     /// Borrow metadata for global `slot`.
     fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>>;
+    /// Borrow the shell's flat table of live-operand masks indexed by global server message slot.
+    fn message_masks(&self) -> &[u16];
 }
 
 struct SliceDirectoryView<'a> {
     directory: &'a [ShardFragmentInfo],
     slot_by_id: &'a HashMap<&'a str, u32>,
+    message_masks: &'a [u16],
 }
 
 impl ShardDirectoryView for SliceDirectoryView<'_> {
@@ -521,28 +555,38 @@ impl ShardDirectoryView for SliceDirectoryView<'_> {
             fragment_count: info.fragment_count,
         })
     }
+
+    fn message_masks(&self) -> &[u16] {
+        self.message_masks
+    }
 }
 
 /// Decode, verify SHA-256 + byte length, and strictly validate a [`ProtocolShard`]
-/// against the shell's build identity, descriptor, directory, and catalog bounds.
+/// against the shell's build identity, descriptor, directory, catalog bounds,
+/// and global message live-operand masks.
 pub fn decode_protocol_shard(
     bytes: &[u8],
-    expected_build_id: &str,
+    shell: &ProtocolShell,
     descriptor: &ProtocolShardDescriptor,
-    directory: &[ShardFragmentInfo],
-    catalog: &CompactProtocol,
 ) -> Result<ProtocolShard> {
-    let mut slot_by_id = HashMap::with_capacity(directory.len());
-    for (idx, info) in directory.iter().enumerate() {
+    let mut slot_by_id = HashMap::with_capacity(shell.directory.len());
+    for (idx, info) in shell.directory.iter().enumerate() {
         if let Ok(slot) = u32::try_from(idx) {
             slot_by_id.insert(info.fragment_id.as_str(), slot);
         }
     }
     let view = SliceDirectoryView {
-        directory,
+        directory: &shell.directory,
         slot_by_id: &slot_by_id,
+        message_masks: &shell.message_masks,
     };
-    decode_protocol_shard_with_view(bytes, expected_build_id, descriptor, &view, catalog)
+    decode_protocol_shard_with_view(
+        bytes,
+        &shell.catalog.build_id,
+        descriptor,
+        &view,
+        &shell.catalog,
+    )
 }
 
 /// Decode, verify SHA-256 + byte length, and strictly validate a [`ProtocolShard`]
@@ -632,6 +676,7 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
     let shell_view = SliceDirectoryView {
         directory: &shell.directory,
         slot_by_id: &slot_by_id,
+        message_masks: &shell.message_masks,
     };
     validate_body_block_against_directory(
         0,
@@ -946,6 +991,7 @@ fn validate_body_block_against_directory<D: ShardDirectoryView>(
     directory: &D,
     catalog: &CompactProtocol,
 ) -> Result<()> {
+    validate_body_messages_against_masks(owner_shard, body, directory.message_masks())?;
     let dir_len = directory.len();
     let mut prev_global: Option<u32> = None;
     for (local_idx, &global_slot) in global_slots.iter().enumerate() {
@@ -1103,8 +1149,11 @@ fn validate_single_compact_slot(
                     )));
                 }
             },
-            CompactOp::Message(msg_idx) => {
-                validate_compact_message(info.fragment_id, body, msg_idx)?;
+            CompactOp::Message(msg_idx) if (msg_idx as usize) >= body.messages.len() => {
+                return Err(shard_validation_error(format!(
+                    "fragment `{}` bad message idx {msg_idx}",
+                    info.fragment_id
+                )));
             }
             _ => {}
         }
@@ -1126,53 +1175,57 @@ fn validate_single_compact_slot(
     Ok(())
 }
 
-fn validate_compact_message(
-    fragment_id: &str,
+fn validate_body_messages_against_masks(
+    owner_shard: u32,
     body: &CompactBodyBlock,
-    msg_idx: u32,
+    message_masks: &[u16],
 ) -> Result<()> {
-    let msg = body.messages.get(msg_idx as usize).ok_or_else(|| {
-        shard_validation_error(format!(
-            "fragment `{fragment_id}` bad message idx {msg_idx}"
-        ))
-    })?;
+    for (msg_idx, msg) in body.messages.iter().enumerate() {
+        validate_single_compact_message(owner_shard, body, msg_idx, msg, message_masks)?;
+    }
+    Ok(())
+}
+
+fn validate_single_compact_message(
+    owner_shard: u32,
+    body: &CompactBodyBlock,
+    msg_idx: usize,
+    msg: &crate::compact::CompactMessage,
+    message_masks: &[u16],
+) -> Result<()> {
     if msg.key.is_empty() || !body.strings.contains(msg.key) {
         return Err(shard_validation_error(format!(
-            "fragment `{fragment_id}` message {msg_idx} has invalid key StrId"
+            "shard {owner_shard} message {msg_idx} has invalid key StrId"
         )));
     }
-    let args_len = msg.args_len as usize;
-    if args_len > crate::i18n::MAX_MESSAGE_ARGS {
-        return Err(shard_validation_error(format!(
-            "fragment `{fragment_id}` message {msg_idx} exceeds MAX_MESSAGE_ARGS"
-        )));
-    }
-    let args_end = (msg.args_start as usize)
-        .checked_add(args_len)
-        .ok_or_else(|| {
-            shard_validation_error(format!(
-                "fragment `{fragment_id}` message {msg_idx} args span overflow"
-            ))
-        })?;
-    let args = body
-        .message_args
-        .get(msg.args_start as usize..args_end)
-        .ok_or_else(|| {
-            shard_validation_error(format!(
-                "fragment `{fragment_id}` message {msg_idx} args out of range"
-            ))
-        })?;
-    for arg in args {
+    let actual_mask = body.message_live_mask(msg)?;
+    for arg in body.message_args(msg) {
         if !body.strings.contains(arg.name) || !body.strings.contains(arg.value) {
             return Err(shard_validation_error(format!(
-                "fragment `{fragment_id}` message {msg_idx} arg has out-of-range StrId"
+                "shard {owner_shard} message {msg_idx} arg has out-of-range StrId"
             )));
         }
-        if args_len > 1 && arg.name.is_empty() {
+        if msg.args_len > 1 && arg.name.is_empty() {
             return Err(shard_validation_error(format!(
-                "fragment `{fragment_id}` message {msg_idx} has unnamed arg in multi-arg call"
+                "shard {owner_shard} message {msg_idx} has unnamed arg in multi-arg call"
             )));
         }
+    }
+    let expected_mask = message_masks
+        .get(msg.slot as usize)
+        .copied()
+        .ok_or_else(|| {
+            shard_validation_error(format!(
+                "shard {owner_shard} message {msg_idx} slot {} out of shell message_masks range (len={})",
+                msg.slot,
+                message_masks.len()
+            ))
+        })?;
+    if actual_mask != expected_mask {
+        return Err(shard_validation_error(format!(
+            "shard {owner_shard} message {msg_idx} slot {} live-operand mask mismatch: shell expects 0x{expected_mask:04x}, body has 0x{actual_mask:04x}",
+            msg.slot
+        )));
     }
     Ok(())
 }
@@ -1319,6 +1372,7 @@ mod tests {
             boundaries: Vec::new(),
             has_virtual_repeats: false,
             misplaced_streaming_root_openings: false,
+            message_masks: lowered.message_masks,
         };
         let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
         (shell, shell_bytes, shard, shard_bytes)
@@ -1335,14 +1389,9 @@ mod tests {
         let decoded_shell = decode_protocol_shell(&shell_bytes).expect("decode shell");
         assert_eq!(decoded_shell, shell);
 
-        let decoded_shard = decode_protocol_shard(
-            &shard_bytes,
-            &decoded_shell.catalog.build_id,
-            &decoded_shell.shards[0],
-            &decoded_shell.directory,
-            &decoded_shell.catalog,
-        )
-        .expect("decode shard");
+        let decoded_shard =
+            decode_protocol_shard(&shard_bytes, &decoded_shell, &decoded_shell.shards[0])
+                .expect("decode shard");
         assert_eq!(decoded_shard, shard);
     }
 
@@ -1353,14 +1402,7 @@ mod tests {
         // Flip a payload byte -> SHA-256 verification fails.
         let last = shard_bytes.len() - 1;
         shard_bytes[last] ^= 0xff;
-        assert!(decode_protocol_shard(
-            &shard_bytes,
-            &shell.catalog.build_id,
-            &shell.shards[0],
-            &shell.directory,
-            &shell.catalog,
-        )
-        .is_err());
+        assert!(decode_protocol_shard(&shard_bytes, &shell, &shell.shards[0]).is_err());
     }
 
     #[test]
@@ -1487,23 +1529,20 @@ mod tests {
             boundaries: Vec::new(),
             has_virtual_repeats: false,
             misplaced_streaming_root_openings: false,
+            message_masks: lowered.message_masks,
         };
         let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
 
         let decoded_shell = decode_protocol_shell(&shell_bytes).expect("decode shell");
+        assert_eq!(decoded_shell.message_masks.as_ref(), &[0u16, 0b01u16]);
         assert_eq!(decoded_shell.catalog.body.messages.len(), 1);
         let shell_msg = decoded_shell.catalog.body.messages[0];
         assert_eq!(decoded_shell.catalog.str(shell_msg.key), "shell.title");
         assert_eq!(decoded_shell.catalog.body.message_args(&shell_msg).len(), 1);
 
-        let decoded_shard = decode_protocol_shard(
-            &shard_bytes,
-            &decoded_shell.catalog.build_id,
-            &decoded_shell.shards[0],
-            &decoded_shell.directory,
-            &decoded_shell.catalog,
-        )
-        .expect("decode shard");
+        let decoded_shard =
+            decode_protocol_shard(&shard_bytes, &decoded_shell, &decoded_shell.shards[0])
+                .expect("decode shard");
         assert_eq!(decoded_shard.body.messages.len(), 1);
         let shard_msg = decoded_shard.body.messages[0];
         assert_eq!(shard_msg.slot, 1);
@@ -1526,6 +1565,7 @@ mod tests {
         let view = SliceDirectoryView {
             directory: &decoded_shell.directory,
             slot_by_id: &slot_by_id,
+            message_masks: &decoded_shell.message_masks,
         };
         let mut bad_shard = decoded_shard.clone();
         bad_shard.body.messages[0].args_len =
@@ -1539,7 +1579,7 @@ mod tests {
         )
         .is_err());
 
-        let mut bad_idx_shard = decoded_shard;
+        let mut bad_idx_shard = decoded_shard.clone();
         bad_idx_shard.body.ops[0] = CompactOp::Message(99);
         assert!(validate_protocol_shard_with_view(
             &bad_idx_shard,
@@ -1549,5 +1589,296 @@ mod tests {
             &decoded_shell.catalog,
         )
         .is_err());
+
+        // Shard admission must reject a message slot out of shell.message_masks range.
+        let mut bad_slot_shard = decoded_shard.clone();
+        bad_slot_shard.body.messages[0].slot = 2;
+        assert!(validate_protocol_shard_with_view(
+            &bad_slot_shard,
+            &decoded_shell.catalog.build_id,
+            &decoded_shell.shards[0],
+            &view,
+            &decoded_shell.catalog,
+        )
+        .is_err());
+
+        // Shard admission must reject a live-operand mask mismatch against shell.message_masks.
+        let mut bad_mask_shard = decoded_shard;
+        bad_mask_shard.body.message_args[1].kind = MessageArgKind::Path;
+        assert!(validate_protocol_shard_with_view(
+            &bad_mask_shard,
+            &decoded_shell.catalog.build_id,
+            &decoded_shell.shards[0],
+            &view,
+            &decoded_shell.catalog,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn shell_carries_unresolved_route_only_message_masks_and_rejects_v3_and_corrupt_masks() {
+        use crate::i18n::{MessageArg, MessageUse, MessageValue};
+
+        // Shell has NO messages at all; route-only shard owns slots 0 (static) and 1 (path at bit 1).
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(crate::web_ui_fragment::Fragment::Route(Box::new(
+                        WebUIFragmentRoute {
+                            path: "/mail".to_string(),
+                            fragment_id: "mail-page".to_string(),
+                            ..Default::default()
+                        },
+                    ))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "mail-page".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment {
+                        fragment: Some(crate::web_ui_fragment::Fragment::Message(Box::new(
+                            MessageUse {
+                                key: "mail.static".to_string(),
+                                args: vec![MessageArg {
+                                    name: String::new(),
+                                    value: MessageValue::Text("Inbox".to_string()),
+                                }],
+                                slot: 0,
+                            },
+                        ))),
+                    },
+                    WebUIFragment {
+                        fragment: Some(crate::web_ui_fragment::Fragment::Message(Box::new(
+                            MessageUse {
+                                key: "mail.summary".to_string(),
+                                args: vec![
+                                    MessageArg {
+                                        name: "a".to_string(),
+                                        value: MessageValue::Number("1".to_string()),
+                                    },
+                                    MessageArg {
+                                        name: "b".to_string(),
+                                        value: MessageValue::Path("user.name".to_string()),
+                                    },
+                                ],
+                                slot: 1,
+                            },
+                        ))),
+                    },
+                ],
+                contains_boundary: false,
+            },
+        );
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.build_id =
+            "sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string();
+
+        let sorted_ids = vec!["index.html".to_string(), "mail-page".to_string()];
+        let owners = vec![0u32, 1u32];
+        let mut lowered = lower_sharded_ir(&ir, &sorted_ids, &owners, 1).expect("lower");
+        assert_eq!(lowered.message_masks.as_ref(), &[0u16, 0b10u16]);
+        let (mail_slots, mail_body) = lowered.shard_bodies.remove(0);
+
+        let shard = ProtocolShard {
+            build_id: ir.build_id.as_str().into(),
+            shard_id: 1,
+            name: "mail".into(),
+            depends_on: Box::default(),
+            global_slots: mail_slots.into_boxed_slice(),
+            body: mail_body,
+        };
+        let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
+        let shard_hash = sha256_prefixed(&shard_bytes);
+        let route_idx = lowered.route_idx_by_pos[&(0, 0)];
+
+        let shell = ProtocolShell {
+            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+            catalog: lowered.catalog,
+            entry_id: "index.html".to_string(),
+            shell_global_slots: lowered.shell_global_slots,
+            directory: vec![
+                ShardFragmentInfo {
+                    fragment_id: "index.html".to_string(),
+                    owner_shard: 0,
+                    local_slot: 0,
+                    edge_words: vec![0, ShardEdgeKind::Route as u32, route_idx],
+                    flags: SHARD_FLAG_REACHES_ROUTE | SHARD_FLAG_HAS_DIRECT_ROUTE,
+                    fragment_count: 1,
+                },
+                ShardFragmentInfo {
+                    fragment_id: "mail-page".to_string(),
+                    owner_shard: 1,
+                    local_slot: 0,
+                    edge_words: Vec::new(),
+                    flags: 0,
+                    fragment_count: 2,
+                },
+            ],
+            shards: vec![ProtocolShardDescriptor {
+                shard_id: 1,
+                name: "mail".to_string(),
+                href: format!(
+                    "protocol-shards/shard.mail.{}.bin",
+                    sha256_hex(&shard_bytes)
+                ),
+                content_hash: shard_hash,
+                byte_length: u32::try_from(shard_bytes.len()).expect("len"),
+                depends_on: Vec::new(),
+                record_count: 1,
+            }],
+            boundaries: Vec::new(),
+            has_virtual_repeats: false,
+            misplaced_streaming_root_openings: false,
+            message_masks: lowered.message_masks,
+        };
+        let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
+        assert_eq!(
+            u16::from_le_bytes([shell_bytes[8], shell_bytes[9]]),
+            PROTOCOL_SHELL_V2_VERSION
+        );
+
+        // Decoded shell exposes route-only masks before any shard is loaded.
+        let decoded_shell = decode_protocol_shell(&shell_bytes).expect("decode shell");
+        assert!(decoded_shell.catalog.body.messages.is_empty());
+        assert_eq!(decoded_shell.message_masks.as_ref(), &[0u16, 0b10u16]);
+
+        // Downgrading shell header version to 3 must be rejected explicitly.
+        let mut v3_shell = shell_bytes.clone();
+        v3_shell[8..10].copy_from_slice(&3u16.to_le_bytes());
+        let err = decode_protocol_shell(&v3_shell).unwrap_err();
+        assert!(
+            err.to_string().contains("version 3"),
+            "expected version 3 rejection, got: {err}"
+        );
+
+        // Corrupt shell meta: forged huge message_masks count must fail without OOM.
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&PROTOCOL_SHELL_MAGIC);
+        forged.extend_from_slice(&PROTOCOL_SHELL_V2_VERSION.to_le_bytes());
+        forged.extend_from_slice(&0u16.to_le_bytes());
+        encode_protocol_sections(&shell.catalog, &mut forged).expect("sections");
+        let mut bad_meta = Vec::new();
+        encode_shell_meta(&shell, &mut bad_meta).expect("meta");
+        // Strip the trailing `[2, 0, 2]` (len=2, masks=[0, 2]) and replace with forged huge len.
+        let tail_start = bad_meta.len() - 3;
+        bad_meta.truncate(tail_start);
+        write_varint(u32::MAX, &mut bad_meta);
+        write_section(SEC_SHELL_META, &mut forged, |out| {
+            out.extend_from_slice(&bad_meta);
+            Ok(())
+        })
+        .expect("write bad meta");
+        assert!(decode_protocol_shell(&forged).is_err());
+
+        // Corrupt shell meta: mask value > u16::MAX must be rejected.
+        let mut over_u16 = Vec::new();
+        over_u16.extend_from_slice(&PROTOCOL_SHELL_MAGIC);
+        over_u16.extend_from_slice(&PROTOCOL_SHELL_V2_VERSION.to_le_bytes());
+        over_u16.extend_from_slice(&0u16.to_le_bytes());
+        encode_protocol_sections(&shell.catalog, &mut over_u16).expect("sections");
+        let mut over_meta = Vec::new();
+        encode_shell_meta(&shell, &mut over_meta).expect("meta");
+        over_meta.truncate(tail_start);
+        write_varint(1, &mut over_meta);
+        write_varint(u32::from(u16::MAX) + 1, &mut over_meta);
+        write_section(SEC_SHELL_META, &mut over_u16, |out| {
+            out.extend_from_slice(&over_meta);
+            Ok(())
+        })
+        .expect("write over_u16 meta");
+        assert!(decode_protocol_shell(&over_u16).is_err());
+
+        // Shell validation rejects a shell whose message_masks disagree with shell body messages.
+        let mut bad_shell = shell;
+        bad_shell.message_masks = Box::from([0u16]); // drops slot 1
+        assert!(decode_protocol_shard(&shard_bytes, &bad_shell, &bad_shell.shards[0]).is_err());
+    }
+
+    #[test]
+    fn lower_sharded_ir_rejects_sparse_and_conflicting_message_slots() {
+        use crate::i18n::{MessageArg, MessageUse, MessageValue};
+
+        // Sparse slots: slot 0 in shell, slot 2 in shard (gap at slot 1).
+        let mut sparse_frags = HashMap::new();
+        sparse_frags.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(crate::web_ui_fragment::Fragment::Message(Box::new(
+                        MessageUse {
+                            key: "k0".to_string(),
+                            args: vec![],
+                            slot: 0,
+                        },
+                    ))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        sparse_frags.insert(
+            "mail-page".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(crate::web_ui_fragment::Fragment::Message(Box::new(
+                        MessageUse {
+                            key: "k2".to_string(),
+                            args: vec![],
+                            slot: 2,
+                        },
+                    ))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        let sparse_ir = WebUIProtocol::new(sparse_frags);
+        let sorted_ids = vec!["index.html".to_string(), "mail-page".to_string()];
+        let owners = vec![0u32, 1u32];
+        assert!(lower_sharded_ir(&sparse_ir, &sorted_ids, &owners, 1).is_err());
+
+        // Conflicting live masks on slot 0 between shell (static) and shard (path).
+        let mut conflict_frags = HashMap::new();
+        conflict_frags.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(crate::web_ui_fragment::Fragment::Message(Box::new(
+                        MessageUse {
+                            key: "k0".to_string(),
+                            args: vec![MessageArg {
+                                name: String::new(),
+                                value: MessageValue::Text("static".to_string()),
+                            }],
+                            slot: 0,
+                        },
+                    ))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        conflict_frags.insert(
+            "mail-page".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(crate::web_ui_fragment::Fragment::Message(Box::new(
+                        MessageUse {
+                            key: "k0".to_string(),
+                            args: vec![MessageArg {
+                                name: String::new(),
+                                value: MessageValue::Path("user.name".to_string()),
+                            }],
+                            slot: 0,
+                        },
+                    ))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        let conflict_ir = WebUIProtocol::new(conflict_frags);
+        assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &owners, 1).is_err());
     }
 }

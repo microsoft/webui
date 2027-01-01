@@ -88,4 +88,16 @@ export class I18nDemo extends WebUIElement {
 
 I18nDemo.define('i18n-demo');
 
+class I18nAdopt extends WebUIElement {
+  @observable snippet = '';
+  @observable edits = 0;
+
+  replaceSnippet(): void {
+    this.snippet = this.edits ? '' : '<em>Second</em>';
+    this.edits++;
+  }
+}
+
+I18nAdopt.define('i18n-adopt');
+
 startRuntime({ styles: inlineStyles });

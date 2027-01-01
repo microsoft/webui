@@ -585,6 +585,7 @@ pub struct PreparedState {
 impl PreparedState {
     fn from_json_input(state_json: StateJsonInput<'_>) -> napi::Result<Self> {
         let tape = parse_state_tape(state_json)?;
+        webui_handler::aot_runtime::reject_state_pack(tape.root()).map_err(state_tape_error)?;
         let size_hint = i64::try_from(tape.heap_bytes()).unwrap_or(i64::MAX);
         Ok(Self { tape, size_hint })
     }
