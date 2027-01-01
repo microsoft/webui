@@ -344,7 +344,7 @@ declare const __WEBUI_DEV__: boolean;
 
 function collectedLocaleError(): LazyErrorRecord {
   return {
-    error: new Error(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? '[WebUI] Lazy translations were collected before activation.' : '[WebUI] i18n'),
+    error: new Error(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? '[WebUI] Lazy translations were collected before activation.' : '[WebUI] i18n:lazy-collected'),
     transient: true,
   };
 }
@@ -354,7 +354,7 @@ function collectedLocaleError(): LazyErrorRecord {
 function prepareLocale(ids: readonly string[]): Promise<void> {
   const ready = i18nLazyBridge
     ? i18nLazyBridge.p(ids)
-    : Promise.reject(new Error(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? '[WebUI] Configure i18n before opening a localized lazy region.' : '[WebUI] i18n'));
+    : Promise.reject(new Error(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? '[WebUI] Configure i18n before opening a localized lazy region.' : '[WebUI] i18n:lazy-unconfigured'));
   return ready.catch(error => { throw { error, transient: true }; });
 }
 

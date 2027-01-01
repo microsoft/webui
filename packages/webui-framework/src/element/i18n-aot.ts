@@ -10,8 +10,8 @@
 
 import { _el, _els, evictTplBox } from './dom.js';
 import { setI18nBoxHooks } from './i18n-contract.js';
+import { fail } from '../fail.js';
 import {
-  failI18n,
   formatDynamicMessage,
   getI18nScope,
   getStaticMessage,
@@ -68,15 +68,15 @@ export function _ii(
     const slot = entry[1];
     const value = entry[2];
     if (!Number.isInteger(parentIdx) || parentIdx < 0) {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n target element index ${String(parentIdx)}.` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n target element index ${String(parentIdx)}.` : 'i18n:target');
     }
     const parent = parentIdx === 0 ? frag : (els ??= _els(frag))[parentIdx];
     if (!parent) {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Out-of-range i18n target element index ${parentIdx}.` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Out-of-range i18n target element index ${parentIdx}.` : 'i18n:target');
     }
     if (typeof slot === 'number') {
       if (!Number.isInteger(slot) || slot < 0 || slot >= parent.childNodes.length) {
-        failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Out-of-range i18n text node index ${String(slot)} on target element ${parentIdx}.` : '');
+        fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Out-of-range i18n text node index ${String(slot)} on target element ${parentIdx}.` : 'i18n:target');
       }
       const child = parent.childNodes[slot];
       if (child.nodeType === 3) {
@@ -86,12 +86,12 @@ export function _ii(
         // Replace its one-node separator before cloning, never on adoption.
         child.replaceWith(frag.ownerDocument.createTextNode(value));
       } else {
-        failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Expected text node at index ${slot} on target element ${parentIdx}.` : '');
+        fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Expected text node at index ${slot} on target element ${parentIdx}.` : 'i18n:target');
       }
     } else if (typeof slot === 'string' && slot.length > 0 && parent.nodeType === 1) {
       (parent as Element).setAttribute(slot, value);
     } else {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n attribute target "${String(slot)}" on target element ${parentIdx}.` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n attribute target "${String(slot)}" on target element ${parentIdx}.` : 'i18n:target');
     }
   }
 }

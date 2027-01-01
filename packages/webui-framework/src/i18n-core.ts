@@ -24,13 +24,8 @@ const MAX_PLURAL_FORMS = 256;
 
 declare const __WEBUI_DEV__: boolean;
 
-/** @internal Throw an i18n framework error with dev-only diagnostic prose. */
-export function failI18n(message?: string): never {
-  fail(message || 'Invalid i18n.');
-}
-
-function i18nTypeError(message?: string): TypeError {
-  return new TypeError(`[WebUI] ${message || 'Invalid i18n.'}`);
+function i18nTypeError(message: string): TypeError {
+  return new TypeError(`[WebUI] ${message}`);
 }
 
 /** Alternating literal string and numeric argument index parts (`odd` length >= 1). */
@@ -86,8 +81,6 @@ export interface I18nScope {
   l: Map<AotHtmlBox, Element> | undefined;
   /** Template boxes initialized via `box.i` that read this scope, evicted on `collectI18n`. */
   b: Set<AotHtmlBox> | undefined;
-  /** Whether a stable handle was handed to a client module via `_is()`. */
-  h: boolean;
 }
 
 interface InFlightEntry {
@@ -97,6 +90,7 @@ interface InFlightEntry {
 
 let config: I18nConfig | undefined;
 let pluralRules: Intl.PluralRules | undefined;
+const loaded = new Map<string, readonly CompiledProgram[]>();
 const inFlight = new Map<string, InFlightEntry>();
 const scopes = new Map<string, I18nScope>();
 let activeInitBox: AotHtmlBox | undefined;
@@ -104,7 +98,7 @@ let activeInitBox: AotHtmlBox | undefined;
 const lazyBridge: I18nLazyBridge = {
   r(ids: readonly string[]): boolean {
     for (let i = 0; i < ids.length; i++) {
-      if (!scopes.get(ids[i])?.m) return false;
+      if (!loaded.has(ids[i])) return false;
     }
     return true;
   },
@@ -133,17 +127,17 @@ function parseExactKey(key: string): number {
 function validateParts(raw: unknown[], scopeId: string, slot: number): readonly (string | number)[] {
   const len = raw.length;
   if ((len & 1) === 0 || len > 2 * MAX_MESSAGE_INSERTIONS + 1) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n parts program at slot ${slot} in scope "${scopeId}": expected an odd-length array with at most ${MAX_MESSAGE_INSERTIONS} insertions.` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n parts program at slot ${slot} in scope "${scopeId}": expected an odd-length array with at most ${MAX_MESSAGE_INSERTIONS} insertions.` : 'i18n:pack');
   }
   const copy = new Array<string | number>(len);
   for (let i = 0; i < len; i++) {
     const part = raw[i];
     if ((i & 1) === 0) {
       if (typeof part !== 'string') {
-        failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n literal part at slot ${slot}[${i}] in scope "${scopeId}".` : '');
+        fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n literal part at slot ${slot}[${i}] in scope "${scopeId}".` : 'i18n:pack');
       }
     } else if (!isArgIndex(part)) {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n argument index at slot ${slot}[${i}] in scope "${scopeId}".` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n argument index at slot ${slot}[${i}] in scope "${scopeId}".` : 'i18n:pack');
     }
     copy[i] = part as string | number;
   }
@@ -153,7 +147,7 @@ function validateParts(raw: unknown[], scopeId: string, slot: number): readonly 
 function validateBranch(raw: unknown, scopeId: string, slot: number): CompiledBranch {
   if (typeof raw === 'string') return raw;
   if (Array.isArray(raw)) return validateParts(raw, scopeId, slot);
-  failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n branch program at slot ${slot} in scope "${scopeId}".` : '');
+  fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n branch program at slot ${slot} in scope "${scopeId}".` : 'i18n:pack');
 }
 
 function validatePlural(
@@ -163,11 +157,11 @@ function validatePlural(
 ): CompiledPlural {
   const n = Object.hasOwn(raw, 'n') ? raw.n : undefined;
   if (!isArgIndex(n)) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n plural selector "n" at slot ${slot} in scope "${scopeId}".` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n plural selector "n" at slot ${slot} in scope "${scopeId}".` : 'i18n:plural');
   }
   const keys = Object.getOwnPropertyNames(raw);
   if (keys.length > MAX_PLURAL_FORMS + 1) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Too many i18n plural forms at slot ${slot} in scope "${scopeId}": maximum ${MAX_PLURAL_FORMS}.` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Too many i18n plural forms at slot ${slot} in scope "${scopeId}": maximum ${MAX_PLURAL_FORMS}.` : 'i18n:plural');
   }
   let z: CompiledBranch | undefined;
   let e: Map<number, CompiledBranch> | undefined;
@@ -191,16 +185,16 @@ function validatePlural(
     else if (key.charCodeAt(0) === 61) {
       const exactNum = parseExactKey(key);
       if (exactNum < 0) {
-        failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid exact plural key "${key}" at slot ${slot} in scope "${scopeId}".` : '');
+        fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid exact plural key "${key}" at slot ${slot} in scope "${scopeId}".` : 'i18n:plural');
       }
       if (exactNum === 0) z = branch;
       else (e ??= new Map()).set(exactNum, branch);
     } else {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Unsupported plural key "${key}" at slot ${slot} in scope "${scopeId}".` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Unsupported plural key "${key}" at slot ${slot} in scope "${scopeId}".` : 'i18n:plural');
     }
   }
   if (other === undefined) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Missing mandatory "other" plural branch at slot ${slot} in scope "${scopeId}".` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Missing mandatory "other" plural branch at slot ${slot} in scope "${scopeId}".` : 'i18n:plural');
   }
   return { n, z, e, h, zero, one, two, few, many, other };
 }
@@ -215,16 +209,20 @@ function validatePack(
   expectedLocale: string,
 ): readonly CompiledProgram[] {
   if (!isRecord(raw)) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n pack for scope "${expectedId}": expected an object.` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n pack for scope "${expectedId}": expected an object.` : 'i18n:pack');
   }
   if (raw.id !== expectedId) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Incompatible i18n pack id: expected "${expectedId}", got "${String(raw.id)}".` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `Incompatible i18n pack id: expected "${expectedId}", got ${typeof raw.id === 'string' ? `"${raw.id}"` : typeof raw.id}.`
+      : 'i18n:pack');
   }
   if (raw.locale !== expectedLocale) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Incompatible i18n pack locale for scope "${expectedId}": expected "${expectedLocale}", got "${String(raw.locale)}".` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+      ? `Incompatible i18n pack locale for scope "${expectedId}": expected "${expectedLocale}", got ${typeof raw.locale === 'string' ? `"${raw.locale}"` : typeof raw.locale}.`
+      : 'i18n:pack');
   }
   if (!Array.isArray(raw.messages)) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n pack for scope "${expectedId}": expected "messages" array.` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n pack for scope "${expectedId}": expected "messages" array.` : 'i18n:pack');
   }
   const rawMessages = raw.messages;
   const out = new Array<CompiledProgram>(rawMessages.length);
@@ -238,12 +236,12 @@ function validatePack(
       out[i] = validatePlural(prog, expectedId, i);
       if (!pluralRules) {
         if (!Intl.PluralRules.supportedLocalesOf(expectedLocale).length) {
-          failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `No cardinal plural rules for "${expectedLocale}".` : '');
+          fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `No cardinal plural rules for "${expectedLocale}".` : 'i18n:plural');
         }
         pluralRules = new Intl.PluralRules(expectedLocale);
       }
     } else {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n program at slot ${i} in scope "${expectedId}".` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n program at slot ${i} in scope "${expectedId}".` : 'i18n:pack');
     }
   }
   return out;
@@ -258,17 +256,17 @@ function validatePack(
  */
 export function configureI18n(options: I18nConfig): void {
   if (config) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'i18n is already configured for this document.' : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'i18n is already configured for this document.' : 'i18n:config');
   }
   if (!isRecord(options)) {
-    throw i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'configureI18n() requires an options object.' : '');
+    throw i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'configureI18n() requires an options object.' : 'i18n:config');
   }
   const { locale, load } = options;
   if (typeof locale !== 'string' || locale.trim().length === 0) {
-    throw i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'configureI18n() requires a non-empty locale string.' : '');
+    throw i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'configureI18n() requires a non-empty locale string.' : 'i18n:config');
   }
   if (typeof load !== 'function') {
-    throw i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'configureI18n() requires a load(id) function.' : '');
+    throw i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'configureI18n() requires a load(id) function.' : 'i18n:config');
   }
   Intl.getCanonicalLocales(locale);
   config = { locale, load };
@@ -277,9 +275,9 @@ export function configureI18n(options: I18nConfig): void {
 
 function admit(id: string, raw: unknown, locale: string): void {
   const compiled = validatePack(raw, id, locale);
-  const scope = scopes.get(id);
-  if (scope) scope.m = compiled;
-  else scopes.set(id, { id, m: compiled, l: undefined, b: undefined, h: false });
+  loaded.set(id, compiled);
+  const handle = scopes.get(id);
+  if (handle) handle.m = compiled;
 }
 
 function loadScope(id: string, cfg: I18nConfig): InFlightEntry | null {
@@ -294,7 +292,7 @@ function loadScope(id: string, cfg: I18nConfig): InFlightEntry | null {
       (resolved) => {
         if (inFlight.get(id) === entry) inFlight.delete(id);
         if (config !== cfg || entry.evicted) {
-          failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Preparation of i18n scope "${id}" was cancelled by collection.` : '');
+          fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Preparation of i18n scope "${id}" was cancelled by collection.` : 'i18n:cancelled');
         }
         admit(id, resolved, cfg.locale);
       },
@@ -319,25 +317,25 @@ function loadScope(id: string, cfg: I18nConfig): InFlightEntry | null {
  */
 export function prepareI18n(ids: readonly string[]): Promise<void> {
   if (!Array.isArray(ids)) {
-    return Promise.reject(i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'prepareI18n() requires an array of scope IDs.' : ''));
+    return Promise.reject(i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'prepareI18n() requires an array of scope IDs.' : 'i18n:config'));
   }
   const len = ids.length;
   if (len === 0) return Promise.resolve();
   const cfg = config;
   if (!cfg) {
-    return Promise.reject(new Error(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? '[WebUI] i18n is not configured. Call configureI18n() before prepareI18n().' : '[WebUI] Invalid i18n.'));
+    return Promise.reject(new Error(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? '[WebUI] i18n is not configured. Call configureI18n() before prepareI18n().' : '[WebUI] i18n:config'));
   }
   // Reject a malformed batch before any loader can start an unobserved promise.
   for (let i = 0; i < len; i++) {
     if (typeof ids[i] !== 'string' || ids[i].length === 0) {
-      return Promise.reject(i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'prepareI18n() scope IDs must be non-empty strings.' : ''));
+      return Promise.reject(i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'prepareI18n() scope IDs must be non-empty strings.' : 'i18n:config'));
     }
   }
   let single: Promise<void> | undefined;
   let list: Promise<void>[] | undefined;
   for (let i = 0; i < len; i++) {
     const id = ids[i];
-    if (scopes.get(id)?.m) continue;
+    if (loaded.has(id)) continue;
     let entry: InFlightEntry | null | undefined = inFlight.get(id);
     if (entry) {
       entry.evicted = false;
@@ -357,7 +355,7 @@ export function prepareI18n(ids: readonly string[]): Promise<void> {
   // A sibling that was already ready can be collected while the rest load.
   return (list ? Promise.all(list) : single).then(() => {
     if (!lazyBridge.r(ids)) {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'Preparation of i18n scopes was cancelled by collection.' : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'Preparation of i18n scopes was cancelled by collection.' : 'i18n:cancelled');
     }
   });
 }
@@ -389,17 +387,18 @@ function evictScopeHandle(scope: I18nScope): void {
  */
 export function collectI18n(liveIds: ReadonlySet<string>): number {
   if (liveIds === null || typeof liveIds !== 'object' || typeof liveIds.has !== 'function') {
-    throw i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'collectI18n() requires a Set of live scope IDs.' : '');
+    throw i18nTypeError(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? 'collectI18n() requires a Set of live scope IDs.' : 'i18n:config');
   }
   for (const [id, entry] of inFlight) {
     if (!liveIds.has(id)) entry.evicted = true;
   }
   let evicted = 0;
-  for (const [id, scope] of scopes) {
-    if (scope.m && !liveIds.has(id)) {
-      evictScopeHandle(scope);
-      if (!scope.h) scopes.delete(id);
+  for (const id of loaded.keys()) {
+    if (!liveIds.has(id)) {
+      loaded.delete(id);
       evicted++;
+      const handle = scopes.get(id);
+      if (handle) evictScopeHandle(handle);
     }
   }
   return evicted;
@@ -409,17 +408,15 @@ export function collectI18n(liveIds: ReadonlySet<string>): number {
 export function getI18nScope(id: string): I18nScope {
   let scope = scopes.get(id);
   if (!scope) {
-    scope = { id, m: undefined, l: undefined, b: undefined, h: true };
+    scope = { id, m: loaded.get(id), l: undefined, b: undefined };
     scopes.set(id, scope);
-  } else {
-    scope.h = true;
   }
   return scope;
 }
 
 /** @internal Throw an explicit missing-pack error for an unloaded or evicted scope. */
 export function missingPackError(id: string): never {
-  failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Missing i18n pack for scope "${id}". Call prepareI18n() before rendering.` : '');
+  fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Missing i18n pack for scope "${id}". Call prepareI18n() before rendering.` : 'i18n:missing');
 }
 
 /** @internal Run `box.i(frag)` while recording every scope read so `collectI18n` can evict `box`. */
@@ -441,7 +438,7 @@ function messageProgram(scope: I18nScope, slot: number): CompiledProgram {
   const msgs = scope.m;
   if (!msgs) missingPackError(scope.id);
   if (!Number.isInteger(slot) || slot < 0 || slot >= msgs.length) {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Out-of-range i18n slot ${String(slot)} for scope "${scope.id}".` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Out-of-range i18n slot ${String(slot)} for scope "${scope.id}".` : 'i18n:slot');
   }
   if (activeInitBox) (scope.b ??= new Set()).add(activeInitBox);
   return msgs[slot];
@@ -451,7 +448,7 @@ function messageProgram(scope: I18nScope, slot: number): CompiledProgram {
 export function getStaticMessage(scope: I18nScope, slot: number): string {
   const prog = messageProgram(scope, slot);
   if (typeof prog !== 'string') {
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Expected static string program at i18n slot ${slot} for scope "${scope.id}".` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Expected static string program at i18n slot ${slot} for scope "${scope.id}".` : 'i18n:slot');
   }
   return prog;
 }
@@ -462,10 +459,10 @@ function formatScalar(value: unknown, scopeId: string, slot: number, idx: number
   if (value === undefined || value === null) return '';
   if (t === 'number') {
     if (Number.isFinite(value)) return '' + value;
-    failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid non-finite i18n argument at slot ${slot} arg ${idx} in scope "${scopeId}".` : '');
+    fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid non-finite i18n argument at slot ${slot} arg ${idx} in scope "${scopeId}".` : 'i18n:arg');
   }
   if (t === 'boolean' || t === 'bigint') return '' + value;
-  failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Non-scalar i18n argument at slot ${slot} arg ${idx} in scope "${scopeId}".` : '');
+  fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Non-scalar i18n argument at slot ${slot} arg ${idx} in scope "${scopeId}".` : 'i18n:arg');
 }
 
 function isParts(prog: CompiledProgram): prog is MessageParts {
@@ -489,11 +486,11 @@ export function formatDynamicMessage(scope: I18nScope, slot: number): string {
   } else {
     const nIdx = prog.n;
     if (nIdx >= argc) {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Missing i18n plural selector arg ${nIdx} at slot ${slot} in scope "${scope.id}".` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Missing i18n plural selector arg ${nIdx} at slot ${slot} in scope "${scope.id}".` : 'i18n:count');
     }
     const rawCount: unknown = arguments[2 + nIdx];
     if (!Number.isSafeInteger(rawCount) || (rawCount as number) < 0) {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n plural count at slot ${slot} arg ${nIdx} in scope "${scope.id}": expected nonnegative safe integer.` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid i18n plural count at slot ${slot} arg ${nIdx} in scope "${scope.id}": expected nonnegative safe integer.` : 'i18n:count');
     }
     const count = rawCount as number;
     let selected = count === 0 ? prog.z : prog.e?.get(count);
@@ -508,7 +505,7 @@ export function formatDynamicMessage(scope: I18nScope, slot: number): string {
   for (let i = 1; i < branch.length; i += 2) {
     const idx = branch[i] as number;
     if (idx >= argc) {
-      failI18n(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Out-of-range i18n argument index ${idx} at slot ${slot} in scope "${scope.id}".` : '');
+      fail(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Out-of-range i18n argument index ${idx} at slot ${slot} in scope "${scope.id}".` : 'i18n:arg');
     }
     out += formatScalar(arguments[2 + idx], scope.id, slot, idx) + (branch[i + 1] as string);
   }
@@ -519,6 +516,7 @@ export function formatDynamicMessage(scope: I18nScope, slot: number): string {
 export function __resetI18nForTests(): void {
   for (const scope of scopes.values()) evictScopeHandle(scope);
   scopes.clear();
+  loaded.clear();
   inFlight.clear();
   config = undefined;
   pluralRules = undefined;
