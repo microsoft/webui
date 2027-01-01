@@ -1312,7 +1312,7 @@ describe('i18n runtime', () => {
     const { fileURLToPath } = await import('node:url');
     const here = dirname(fileURLToPath(import.meta.url));
     const repoRoot = resolve(here, '..', '..', '..');
-    const require = createRequire(resolve(repoRoot, 'packages/webui-delivery/package.json'));
+    const require = createRequire(resolve(repoRoot, 'packages/webui-test-support/package.json'));
     const { build } = require('esbuild') as {
       build: (opts: Record<string, unknown>) => Promise<{ outputFiles: Array<{ text: string }> }>;
     };
@@ -1367,11 +1367,11 @@ describe('i18n runtime', () => {
         return { id: 'wrong', locale: 'en', messages: [] };
       },
     });
-    await assert.rejects(() => mod.prepareI18n(['bad']), /\[WebUI\] i18n:pack/);
+    await assert.rejects(() => mod.prepareI18n(['bad']), /\[WebUI\] i18n:pack:bad/);
     const cancelled = mod.prepareI18n(['pending']);
     mod.collectI18n(new Set());
     resolvePending({ id: 'pending', locale: 'en', messages: ['Late'] });
-    await assert.rejects(() => cancelled, /\[WebUI\] i18n:cancelled/);
+    await assert.rejects(() => cancelled, /\[WebUI\] i18n:cancelled:pending/);
 
     await mod.prepareI18n(['good']);
     const s = mod._is('good');
@@ -1383,6 +1383,6 @@ describe('i18n runtime', () => {
     assert.throws(() => mod._im(s, 1, -1), /\[WebUI\] i18n:count/);
     assert.throws(() => mod._im(s, 2, {}), /\[WebUI\] i18n:arg/);
     assert.equal(mod.collectI18n(new Set()), 1);
-    assert.throws(() => mod._ix(s, 0), /\[WebUI\] i18n:missing/);
+    assert.throws(() => mod._ix(s, 0), /\[WebUI\] i18n:missing:good/);
   });
 });
