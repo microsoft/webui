@@ -1,1 +1,1 @@
-import{a as e,c as t,d as n,i as r,l as i,n as a,o,r as s}from"./docs-theme-toggle-BqpHu9UV.js";import{t as c}from"./code-block-TAgEBk9L.js";n({client:[c,o,e,r,s,a],styles:i,staticHosts:t});
+import{a as e,c as t,d as n,i as r,l as i,n as a,o,r as s}from"./docs-theme-toggle-CeKpsf9s.js";import{t as c}from"./code-block-CmTwYN0E.js";n({client:[c,o,e,r,s,a],styles:i,staticHosts:t});
