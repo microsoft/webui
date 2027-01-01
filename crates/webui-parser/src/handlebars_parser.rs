@@ -78,52 +78,34 @@ impl HandlebarsParser {
                         continue;
                     }
                 }
-
-                // }}} not found. If N >= 5 we can extract a valid {{…}} from the tail.
-                if brace_count >= 5 {
-                    if let Some(var_end) = crate::i18n::binding_end(text, i) {
-                        let var_name = text[i..var_end].trim();
-                        if !var_name.is_empty() {
-                            for _ in 0..(brace_count - 2) {
-                                raw_buf.push('{');
-                            }
-                            if !raw_buf.is_empty() {
-                                fragments.push(WebUIFragment::raw(std::mem::take(&mut raw_buf)));
-                            }
-                            fragments.push(double_brace_fragment(var_name)?);
-                            pos = var_end + 2;
-                            continue;
-                        }
-                    } else if text[i..].trim_start().starts_with('@') && text[i..].contains("}}") {
-                        return Err(crate::i18n::unterminated_string_error(&text[start..]));
-                    }
-                }
-
-                // Failed triple (N < 5): consume everything through }} as raw
-                if let Some(end_offset) = text[i..].find("}}") {
-                    let raw_end = i + end_offset + 2;
-                    raw_buf.push_str(&text[start..raw_end]);
-                    pos = raw_end;
-                } else {
-                    raw_buf.push_str(&text[start..]);
-                    pos = len;
-                }
-                continue;
             }
 
-            // Double brace: look for quote-aware }}
-            if let Some(var_end) = crate::i18n::binding_end(text, i) {
-                let var_name = text[i..var_end].trim();
-                if !var_name.is_empty() {
-                    if !raw_buf.is_empty() {
-                        fragments.push(WebUIFragment::raw(std::mem::take(&mut raw_buf)));
+            // A failed triple can end in a double binding only with at least five open braces.
+            if brace_count == 2 || brace_count >= 5 {
+                if let Some(var_end) = crate::i18n::binding_end(text, i) {
+                    let var_name = text[i..var_end].trim();
+                    if !var_name.is_empty() {
+                        if brace_count > 2 {
+                            raw_buf.push_str(&text[start..i - 2]);
+                        }
+                        if !raw_buf.is_empty() {
+                            fragments.push(WebUIFragment::raw(std::mem::take(&mut raw_buf)));
+                        }
+                        fragments.push(double_brace_fragment(var_name)?);
+                        pos = var_end + 2;
+                        continue;
                     }
-                    fragments.push(double_brace_fragment(var_name)?);
-                    pos = var_end + 2;
+                } else if text[i..].trim_start().starts_with('@') && text[i..].contains("}}") {
+                    return Err(crate::i18n::unterminated_string_error(&text[start..]));
+                }
+            }
+
+            if brace_count >= 3 {
+                if let Some(end_offset) = text[i..].find("}}") {
+                    pos = i + end_offset + 2;
+                    raw_buf.push_str(&text[start..pos]);
                     continue;
                 }
-            } else if text[i..].trim_start().starts_with('@') && text[i..].contains("}}") {
-                return Err(crate::i18n::unterminated_string_error(&text[start..]));
             }
 
             // No valid closing — rest is raw

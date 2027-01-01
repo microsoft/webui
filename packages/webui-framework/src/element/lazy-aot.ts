@@ -340,8 +340,13 @@ function needsI18n(r: RegionRec | undefined): boolean {
   return !!ids?.length && (!i18nLazyBridge || !i18nLazyBridge.r(ids));
 }
 
+declare const __WEBUI_DEV__: boolean;
+
 function collectedLocaleError(): LazyErrorRecord {
-  return { error: new Error('[WebUI] Lazy translations were collected before activation.'), transient: true };
+  return {
+    error: new Error(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? '[WebUI] Lazy translations were collected before activation.' : '[WebUI] i18n'),
+    transient: true,
+  };
 }
 
 // A data failure must not be classified as a failed module import. In
@@ -349,7 +354,7 @@ function collectedLocaleError(): LazyErrorRecord {
 function prepareLocale(ids: readonly string[]): Promise<void> {
   const ready = i18nLazyBridge
     ? i18nLazyBridge.p(ids)
-    : Promise.reject(new Error('[WebUI] Configure i18n before opening a localized lazy region.'));
+    : Promise.reject(new Error(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? '[WebUI] Configure i18n before opening a localized lazy region.' : '[WebUI] i18n'));
   return ready.catch(error => { throw { error, transient: true }; });
 }
 

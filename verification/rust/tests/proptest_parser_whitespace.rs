@@ -10,7 +10,7 @@
 use proptest::prelude::*;
 use webui_parser::plugin::webui::WebUIParserPlugin;
 use webui_parser::plugin::ParserPluginArtifacts;
-use webui_parser::{ComponentRegistration, HtmlParser};
+use webui_parser::{ComponentRegistration, HandlebarsParser, HtmlParser};
 use webui_protocol::web_ui_fragment::Fragment;
 use webui_protocol::FragmentList;
 
@@ -77,6 +77,20 @@ fn compiled_json(
 }
 
 proptest! {
+    #[test]
+    fn localized_double_binding_after_extra_open_braces(
+        extra in 3usize..24,
+        word in "[a-z]{1,16}",
+    ) {
+        let parser = HandlebarsParser::new();
+        let prefix = "{".repeat(extra);
+        let binding = [r#"{{@label "a }} "#, &word, r#""}}{{tail}}"#].concat();
+        let ordinary = parser.parse(&binding).expect("quoted operand and trailing binding");
+        let prefixed = parser.parse(&format!("{prefix}{binding}")).expect("double-brace fallback");
+        prop_assert!(matches!(prefixed[0].fragment.as_ref(), Some(Fragment::Raw(raw)) if raw.value == prefix));
+        prop_assert_eq!(&prefixed[1..], ordinary.as_slice());
+    }
+
     #[test]
     fn localized_inline_length_counts_decoded_utf8_bytes(
         parts in prop::collection::vec(prop::sample::select(vec![

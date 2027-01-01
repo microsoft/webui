@@ -1234,4 +1234,106 @@ describe('i18n runtime', () => {
       { numRuns: 60, seed: 0x1818_2026 },
     );
   });
+
+  test('flat plural =0/-0 slot, prototype-pollution isolation, and unreferenced scope eviction', async () => {
+    configureI18n({
+      locale: 'en',
+      load: (id) => ({
+        id,
+        locale: 'en',
+        messages: [
+          { n: 0, '=0': '', '=1': 'exact-one', one: 'cat-one', other: ['', 0, ' items'] },
+          { n: 0, '=0': ['zero:', 0, ''], other: 'nonzero' },
+          { n: 0, one: 'one-only', other: 'fallback' },
+        ],
+      }),
+    });
+
+    // Prepare without calling _is() first, then evict and verify zero retained stub.
+    await prepareI18n(['unreferenced']);
+    assert.equal(collectI18n(new Set()), 1);
+    assert.equal(collectI18n(new Set()), 0);
+    await prepareI18n(['unreferenced']);
+
+    const proto = Object.prototype as Record<string, unknown>;
+    proto['zero'] = 'polluted-zero';
+    proto['two'] = 'polluted-two';
+    try {
+      await prepareI18n(['p']);
+      const s = _is('p');
+      assert.equal(_im(s, 0, 0), '');
+      assert.equal(_im(s, 0, -0), '');
+      assert.equal(_im(s, 0, 1), 'exact-one');
+      assert.equal(_im(s, 0, 2), '2 items');
+      assert.equal(_im(s, 1, -0), 'zero:0');
+      assert.equal(_im(s, 1, 3), 'nonzero');
+      assert.equal(_im(s, 2, 0), 'fallback');
+      assert.equal(_im(s, 2, 1), 'one-only');
+      assert.equal(_im(s, 2, 2), 'fallback');
+    } finally {
+      delete proto['zero'];
+      delete proto['two'];
+    }
+  });
+
+  test('production bundle (__WEBUI_DEV__ = false) strips diagnostic prose while preserving strict validation', async () => {
+    const { createRequire } = await import('node:module');
+    const { dirname, resolve } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const repoRoot = resolve(here, '..', '..', '..');
+    const require = createRequire(resolve(repoRoot, 'packages/webui-delivery/package.json'));
+    const { build } = require('esbuild') as {
+      build: (opts: Record<string, unknown>) => Promise<{ outputFiles: Array<{ text: string }> }>;
+    };
+    const result = await build({
+      absWorkingDir: repoRoot,
+      stdin: {
+        contents: `export { configureI18n, prepareI18n, collectI18n } from './i18n.js';\nexport { _is, _ix, _im } from './element/i18n-aot.js';`,
+        resolveDir: resolve(repoRoot, 'packages/webui-framework/dist'),
+        loader: 'js',
+      },
+      bundle: true,
+      minify: true,
+      format: 'esm',
+      target: 'es2022',
+      write: false,
+      define: { __WEBUI_DEV__: 'false' },
+    });
+    const code = result.outputFiles[0].text;
+    assert.equal(code.includes('expected an odd-length array'), false);
+    assert.equal(code.includes('Missing mandatory "other"'), false);
+    assert.equal(code.includes('Out-of-range i18n slot'), false);
+    assert.equal(code.includes('expected nonnegative safe integer'), false);
+
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`) as {
+      configureI18n: typeof configureI18n;
+      prepareI18n: typeof prepareI18n;
+      collectI18n: typeof collectI18n;
+      _is: typeof _is;
+      _ix: typeof _ix;
+      _im: typeof _im;
+    };
+    assert.throws(() => mod.configureI18n(null as unknown as { locale: string; load: () => LocalePack }), TypeError);
+    await assert.rejects(() => mod.prepareI18n(['s']), /\[WebUI\] Invalid i18n\./);
+    assert.throws(() => mod.collectI18n(null as unknown as Set<string>), TypeError);
+
+    mod.configureI18n({
+      locale: 'en',
+      load: (id) => id === 'good'
+        ? { id, locale: 'en', messages: ['OK', { n: 0, '=0': 'None', one: 'One', other: ['', 0, ' items'] }] }
+        : ({ id: 'wrong', locale: 'en', messages: [] }),
+    });
+    await assert.rejects(() => mod.prepareI18n(['bad']), /\[WebUI\] Invalid i18n\./);
+    await mod.prepareI18n(['good']);
+    const s = mod._is('good');
+    assert.equal(mod._ix(s, 0), 'OK');
+    assert.equal(mod._im(s, 1, 0), 'None');
+    assert.equal(mod._im(s, 1, 3), '3 items');
+    assert.throws(() => mod._ix(s, 9), /\[WebUI\] Invalid i18n\./);
+    assert.throws(() => mod._im(s, 1, -1), /\[WebUI\] Invalid i18n\./);
+    assert.throws(() => mod._im(s, 1, {}), /\[WebUI\] Invalid i18n\./);
+    assert.equal(mod.collectI18n(new Set()), 1);
+    assert.throws(() => mod._ix(s, 0), /\[WebUI\] Invalid i18n\./);
+  });
 });

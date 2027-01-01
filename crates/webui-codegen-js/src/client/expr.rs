@@ -415,21 +415,6 @@ pub(crate) fn emit_parts_expr(
         out.push_str("\"\"");
         return Ok(());
     }
-    if parts.len() == 1 {
-        match &parts[0] {
-            AttrPart::Static(s) => push_js_string(out, s),
-            AttrPart::Path(idx) => {
-                let path = resolve_path(ec.paths, *idx)?;
-                ec.imports.need("_s");
-                out.push_str("_s(");
-                emit_path_expr(out, path, ec.scope, ec.imports, ec.flags);
-                out.push(')');
-            }
-            AttrPart::Message(mp) => emit_message_expr(out, mp, ec)?,
-        }
-        return Ok(());
-    }
-
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             out.push('+');

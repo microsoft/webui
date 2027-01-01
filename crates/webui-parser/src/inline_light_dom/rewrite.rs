@@ -731,28 +731,17 @@ impl<'a> RewriteCtx<'a> {
             self.output.push_str(text);
             return Some(());
         }
-        let bytes = text.as_bytes();
         let mut cursor = 0usize;
-        while cursor < bytes.len() {
+        while cursor < text.len() {
             let Some(rel) = text[cursor..].find("{{") else {
                 self.output.push_str(&text[cursor..]);
                 break;
             };
             let start = cursor + rel;
             self.output.push_str(&text[cursor..start]);
-            let raw = bytes.get(start + 2) == Some(&b'{');
-            let open_len = if raw { 3 } else { 2 };
-            let close_len = open_len;
-            let end_idx = if raw {
-                text[start + open_len..]
-                    .find("}}}")
-                    .map(|r| start + open_len + r)?
-            } else {
-                crate::i18n::binding_end(text, start + open_len)?
-            };
-            let expr = text[start + open_len..end_idx].trim();
+            let (expr, raw, after) = text_binding_at(text, start)?;
             self.emit_rewritten_handlebars(expr, raw, None)?;
-            cursor = end_idx + close_len;
+            cursor = after;
         }
         Some(())
     }
@@ -1415,6 +1404,19 @@ pub(super) fn record_path_root(path: &str, loop_vars: &[String], roots: &mut BTr
     }
 }
 
+// Root collection and both inline rewriters must consume the same source range.
+pub(super) fn text_binding_at(text: &str, start: usize) -> Option<(&str, bool, usize)> {
+    let raw = text.as_bytes().get(start + 2) == Some(&b'{');
+    let width = if raw { 3 } else { 2 };
+    let body = start + width;
+    let end = if raw {
+        body + text[body..].find("}}}")?
+    } else {
+        crate::i18n::binding_end(text, body)?
+    };
+    Some((text[body..end].trim(), raw, end + width))
+}
+
 pub(super) fn collect_handlebars_roots(
     text: &str,
     loop_vars: &[String],
@@ -1423,24 +1425,12 @@ pub(super) fn collect_handlebars_roots(
     if !HtmlParser::contains_handlebars(text) {
         return Some(());
     }
-    let bytes = text.as_bytes();
     let mut cursor = 0usize;
-    while cursor < bytes.len() {
+    while cursor < text.len() {
         let Some(rel) = text[cursor..].find("{{") else {
             break;
         };
-        let start = cursor + rel;
-        let raw = bytes.get(start + 2) == Some(&b'{');
-        let open_len = if raw { 3 } else { 2 };
-        let close_len = open_len;
-        let end_idx = if raw {
-            text[start + open_len..]
-                .find("}}}")
-                .map(|r| start + open_len + r)?
-        } else {
-            crate::i18n::binding_end(text, start + open_len)?
-        };
-        let expr = text[start + open_len..end_idx].trim();
+        let (expr, raw, after) = text_binding_at(text, cursor + rel)?;
         if expr.is_empty() {
             return None;
         }
@@ -1455,7 +1445,7 @@ pub(super) fn collect_handlebars_roots(
         } else {
             record_path_root(expr, loop_vars, roots);
         }
-        cursor = end_idx + close_len;
+        cursor = after;
     }
     Some(())
 }
