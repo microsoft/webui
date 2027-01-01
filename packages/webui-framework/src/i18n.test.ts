@@ -23,13 +23,17 @@ import {
   _rll,
   _rlz,
   _stb,
+  _vw,
   clearTplCache,
   getTplCacheSize,
   type AotBlockSpec,
+  type AotHost,
   type AotHtmlBox,
 } from './aot-runtime.js';
 import { registerTrustedBox } from './element/dom.js';
 import { lazyAotEngine } from './element/lazy-contract.js';
+import { installComponentStyleRuntime } from './element/style-runtime.js';
+import { requestWhenRendered } from './render-completion-contract.js';
 
 interface FakeNode {
   readonly nodeType: number;
@@ -877,6 +881,94 @@ describe('i18n runtime', () => {
       await prefetch;
       assert.equal(await open, block);
       assert.equal(_glz(id), block);
+    } finally {
+      env.restore();
+    }
+  });
+
+  for (const phase of ['initial', 'reopen', 'promotion'] as const) {
+    test(`lazy ${phase} rejects collected translations while scripts are pending and retries without reimporting`, async () => {
+      const env = installDomEnv();
+      try {
+        const owner = `x-script-${phase}`;
+        const id = `${owner}::r0`;
+        const block = _stb({ h: '<p></p>' });
+        const started = Promise.withResolvers<void>();
+        const script = Promise.withResolvers<void>();
+        let imports = 0;
+        let loads = 0;
+        let scripts = 0;
+        configureI18n({ locale: 'en', load(scope) {
+          loads++;
+          return { id: scope, locale: 'en', messages: ['Ready'] };
+        } });
+        _rll([[id, async () => {
+          imports++;
+          return { register() { _rlz(id, block); } };
+        }, 0, 0, [() => {
+          scripts++;
+          started.resolve();
+          return script.promise;
+        }], 0, 0, ['label']]]);
+
+        const open = fakeWindow.__webui._lp;
+        assert.ok(open && lazyAotEngine);
+        if (phase !== 'initial') {
+          const prefetch = lazyAotEngine.p(owner);
+          // Promote an in-flight prefetch or reopen an already registered block.
+          await (phase === 'promotion' ? started.promise : prefetch);
+        }
+        const pending = open(id);
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(_glz(id), block);
+        assert.equal(collectI18n(new Set()), 1);
+        script.resolve();
+        await assert.rejects(pending, { transient: true });
+        assert.equal(_glz(id), undefined);
+
+        assert.equal(await open(id), block);
+        assert.equal(_ix(_is('label'), 0), 'Ready');
+        assert.deepEqual([imports, scripts, loads], [1, 1, 2]);
+      } finally {
+        env.restore();
+      }
+    });
+  }
+
+  test('collection during lazy style installation fails activation before mounting', async () => {
+    const env = installDomEnv();
+    try {
+      const id = 'x-style::r0';
+      const block = _stb({ h: '<p></p>' });
+      const styling = Promise.withResolvers<void>();
+      const styles = Promise.withResolvers<void>();
+      installComponentStyleRuntime({
+        install: () => undefined,
+        lz() { styling.resolve(); return styles.promise; },
+      });
+      configureI18n({ locale: 'en', load: scope => ({ id: scope, locale: 'en', messages: ['Ready'] }) });
+      _rll([[id, async () => ({ register() { _rlz(id, block); } }), 0, 0, 0, 0, 0, ['label']]]);
+      const host = Object.assign(new EventTarget(), {
+        isConnected: true, nodeType: 1, ownerDocument: document, getRootNode: (): Node => document,
+      }) as AotHost;
+      const view = _vw(host, undefined, undefined, 0, 1, 0, () => {});
+      const anchor = { get parentNode(): ParentNode | null { return host; } } as Comment;
+      view.cd[0] = anchor;
+      let transient = false;
+      host.addEventListener('lazyerror', event => {
+        event.preventDefault();
+        transient = (event as CustomEvent<{ transient: boolean }>).detail.transient;
+      });
+      let mounts = 0;
+      assert.ok(lazyAotEngine);
+      lazyAotEngine.t(host, view, 0, anchor, id, false, 0, undefined, undefined, () => { mounts++; });
+      const completion = requestWhenRendered(host);
+      await styling.promise;
+      assert.equal(collectI18n(new Set()), 1);
+      styles.resolve();
+      await assert.rejects(completion, /translations were collected/);
+      assert.equal(transient, true);
+      assert.equal(mounts, 0);
     } finally {
       env.restore();
     }

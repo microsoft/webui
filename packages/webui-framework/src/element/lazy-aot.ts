@@ -264,6 +264,8 @@ function runLazyActivation(
   const commit = (block: AotBlockSpec): void => {
     hydratingTasks?.delete(task);
     if (abortIfStale()) return;
+    // Styles can finish after the loader handed off a ready block.
+    if (needsI18n(regions.get(state.id))) return failAct(collectedLocaleError());
     state.loading = false;
     lazySlots?.delete(anchor);
     const prev = enterRenderTask(task);
@@ -336,6 +338,10 @@ function dirtyLazySlot(anchor: Comment, rk: boolean, dk: string | undefined, fl:
 function needsI18n(r: RegionRec | undefined): boolean {
   const ids = r?.m?.i;
   return !!ids?.length && (!i18nLazyBridge || !i18nLazyBridge.r(ids));
+}
+
+function collectedLocaleError(): LazyErrorRecord {
+  return { error: new Error('[WebUI] Lazy translations were collected before activation.'), transient: true };
 }
 
 // A data failure must not be classified as a failed module import. In
@@ -610,6 +616,12 @@ function loadLazyBlock(
   const ownerKey = lazyOwnerKey(id, r);
   const ls = getLazyScriptState();
   const high = priority === 'high';
+  // Registration can finish before scripts, including on a promoted prefetch.
+  const ready = () => {
+    if (needsI18n(r)) throw collectedLocaleError();
+    if (high) ls.delete(ownerKey);
+    return r.b;
+  };
   if (r.b) {
     const missingI18n = needsI18n(r);
     if (!high && !missingI18n) return Promise.resolve(r.b);
@@ -619,13 +631,9 @@ function loadLazyBlock(
       if (high) onBeforeRegister?.();
       const before = resEntries().length;
       const scripts = high ? runRegionScripts(r, 'high') : Promise.resolve();
-      return (missingI18n && r.m?.i ? Promise.all([scripts, prepareLocale(r.m.i)]) : scripts).then(
-        () => {
-          if (high) ls.delete(ownerKey);
-          return r.b;
-        },
-        (err) => failScript(r, ownerKey, ls, err, before),
-      );
+      return (missingI18n && r.m?.i ? Promise.all([scripts, prepareLocale(r.m.i)]) : scripts)
+        .then(ready)
+        .catch(err => failScript(r, ownerKey, ls, err, before));
     });
   }
   if (r.e) return Promise.reject(r.e);
@@ -646,10 +654,9 @@ function loadLazyBlock(
           onBeforeRegister?.();
           const before = resEntries().length;
           const scripts = runRegionScripts(r, 'high');
-          return Promise.all([pending, r.ip ? Promise.all([scripts, r.ip]) : scripts]).then(
-            ([b]) => (ls.delete(ownerKey), b),
-            (err) => failScript(r, ownerKey, ls, err, before),
-          );
+          return Promise.all([pending, r.ip ? Promise.all([scripts, r.ip]) : scripts])
+            .then(ready)
+            .catch(err => failScript(r, ownerKey, ls, err, before));
         })
       : pending;
   }
@@ -676,9 +683,7 @@ function loadLazyBlock(
     : Promise.resolve();
 
   const register = (mod: { register(): void }) => {
-    if (needsI18n(r)) {
-      throw { error: new Error('[WebUI] Lazy translations were collected before registration.'), transient: true };
-    }
+    if (needsI18n(r)) throw collectedLocaleError();
     const prevRec = activeRec;
     const prevDefer = deferLinks;
     activeRec = r;
@@ -686,9 +691,7 @@ function loadLazyBlock(
     try { mod?.register(); } finally { activeRec = prevRec; deferLinks = prevDefer; }
     const isHigh = r.pr === 'high';
     if (isHigh) flushDeferred(r);
-    return isHigh
-      ? (scriptWork ?? Promise.resolve()).then(() => (ls.delete(ownerKey), r.b))
-      : r.b;
+    return isHigh ? (scriptWork ?? Promise.resolve()).then(ready) : r.b;
   };
   const pending = waitGate
     .then(() => {
