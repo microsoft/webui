@@ -87,7 +87,7 @@ Object.defineProperties(globalThis, {
   },
 });
 
-const { AotElement, WebUIElement, registerAotTemplates, startRuntime } = await import('./element.js');
+const { WebUIElement, registerAotTemplates, startRuntime } = await import('./element.js');
 const { _vw, queuePendingParentState, WEBUI_SET_STATE_KEY } = await import('./element/dom.js');
 const { flush } = await import('./render-scheduler.js');
 const { staticHosts } = await import('./static-hosts.js');
