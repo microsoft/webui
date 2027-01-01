@@ -669,10 +669,8 @@ function drainDeferred(ancestor: AotElement, visit: (child: AotElement) => void)
   return true;
 }
 
-const isStreamed = (el: Element): unknown =>
-  (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
-  && el.hasAttribute(STREAMED_HOST_ATTR)
-  && isStreamingHydrationMode();
+const isStreamed = (el: Element): boolean =>
+  el.hasAttribute(STREAMED_HOST_ATTR) && isStreamingHydrationMode();
 
 function releaseBarriers(ancestor: AotElement): void {
   if (!drainDeferred(ancestor, (c) => { barrierQueue.push(c); }) || drainingBarriers) return;
@@ -916,7 +914,7 @@ export class AotElement extends HTMLElement implements AotHost {
       }
       return;
     }
-    if (!this.$mp && isStreamed(this)) {
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && !this.$mp && isStreamed(this)) {
       takePreUpgrade(this);
       this.$deferredSSR = this.$ready = true;
       resumeStreamingRoot?.(this);
@@ -1127,7 +1125,8 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (
       const spec = specOf(this);
       if (!spec || this['$h']) return;
       if (
-        !isStreamedLazyActivation(this as unknown as Parameters<typeof isStreamedLazyActivation>[0])
+        (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+        && !isStreamedLazyActivation(this as unknown as Parameters<typeof isStreamedLazyActivation>[0])
         && isStreamed(this)
         && tryStreamedLazy(this, spec, state)
       ) return;
@@ -1234,10 +1233,11 @@ function setHostKey(host: AotElement, key: string, value: unknown, own?: boolean
 
 function recheckDeferredBarrier(host: AotElement): void {
   detachBarrier(host);
-  if (isStreamed(host)) return void resumeStreamingRoot?.(host);
-  const barrier = nearestBarrier(host), sp = !barrier && specOf(host);
-  if (barrier) registerBarrier(host, barrier);
-  else if (sp && (host['$sb'] as (a?: 1 | 2) => boolean)(2)) mountHost(host, sp, true, false);
+  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && isStreamed(host)) return void resumeStreamingRoot?.(host);
+  const barrier = nearestBarrier(host);
+  if (barrier) return registerBarrier(host, barrier);
+  const sp = specOf(host);
+  if (sp && (host['$sb'] as (a?: 1 | 2) => boolean)(2)) mountHost(host, sp, true, false);
 }
 
 function captureDescendant(host: AotElement, state: Record<string, unknown>, explicit = false): void {

@@ -247,7 +247,7 @@ function resumeRetainedElement(el: Element): boolean {
   const tag = tagOf(el);
   if (pendingBarrierRoots.has(el)) {
     try {
-      const err = outcomeFailure(tag, activatePendingBarrierRoot(el));
+      const err = outcomeFailure(tag, activatePendingBarrierRoot(el, 1));
       if (err) {
         abandonDeferredTree(el);
         fail(err);
@@ -263,11 +263,11 @@ function resumeRetainedElement(el: Element): boolean {
   return true;
 }
 
-function activatePendingBarrierRoot(el: Element): number {
+function activatePendingBarrierRoot(el: Element, walk?: 1): number {
   if (!pendingBarrierRoots.delete(el)) return ELEMENT_IGNORED;
   const [record, updates] = takePending(el);
   try {
-    const outcome = resumeRetainedRoot(el, record, updates);
+    const outcome = resumeRetainedRoot(el, record, updates, walk);
     return outcome === ACTIVATION_ANCESTOR_BARRIER
       ? ELEMENT_DEFERRED
       : outcome === ACTIVATION_MISSING_TEMPLATE || outcome === ELEMENT_INVALID_OUTCOME
@@ -282,13 +282,26 @@ function resumeRetainedRoot(
   el: Element,
   record: PendingRootRecord | undefined,
   updates: PendingBoundaryUpdates | undefined,
+  walk?: 1,
 ): number {
-  const outcome = invokeActivationHook(el, record?.[0], record?.[2]);
+  const state = record?.[0], bypass = record?.[2];
+  const outcome = invokeActivationHook(el, state, bypass);
   if (outcome === ACTIVATION_ANCESTOR_BARRIER) {
-    stashPendingRecord(el, record?.[0], updates, record?.[2]);
+    stashPendingRecord(el, state, updates, bypass);
     pendingBarrierRoots.add(el);
-  } else if (updates && retainsBoundaryUpdates(el, outcome)) {
-    joinBoundaryUpdates(el, updates);
+  } else if (outcome <= ACTIVATION_STATIC_HOST_OPT_OUT) {
+    if (updates && retainsBoundaryUpdates(el, outcome)) joinBoundaryUpdates(el, updates);
+    if (walk) {
+      const failure = activateDeferredTree(
+        firstNodeWithin(el),
+        el,
+        null,
+        state,
+        updates?.[2]! < 0 ? undefined : updates,
+        bypass,
+      );
+      if (failure) fail(failure);
+    }
   }
   return outcome;
 }
@@ -330,7 +343,7 @@ function activatePendingRoot(
   pendingUndefinedRoots--;
   const [record, updates] = takePending(el);
   try {
-    const outcome = resumeRetainedRoot(el, record, updates);
+    const outcome = resumeRetainedRoot(el, record, updates, 1);
     const err = outcomeFailure(
       tag,
       outcome === ACTIVATION_ANCESTOR_BARRIER && pendingBarrierRoots.size > MAX_PENDING_BARRIER_ROOTS
@@ -341,16 +354,6 @@ function activatePendingRoot(
       abandonDeferredTree(el);
       return fail(err);
     }
-    if (outcome === ACTIVATION_ANCESTOR_BARRIER) return;
-    const failure = activateDeferredTree(
-      firstNodeWithin(el),
-      el,
-      null,
-      record?.[0],
-      updates?.[2]! < 0 ? undefined : updates,
-      record?.[2],
-    );
-    if (failure) fail(failure);
   } catch (error) {
     abandonDeferredDescendants(el);
     reportActivationFailure(tag, error);

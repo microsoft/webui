@@ -23,6 +23,7 @@ class MockElement {
   assignedSlot: HTMLSlotElement | null = null;
   shadowRoot: ShadowRoot | null = null;
   firstChild: ChildNode | null = null;
+  nextSibling: ChildNode | null = null;
   private attrs = new Map<string, string>();
   ownerDocument = mockDocument;
 
@@ -93,16 +94,22 @@ const { _sa, _vw, queuePendingParentState, WEBUI_SET_STATE_KEY } = await import(
 const { flush } = await import('./render-scheduler.js');
 const { staticHosts } = await import('./static-hosts.js');
 const { renderCompletion } = await import('./render-completion-entry.js');
+const streamingMode = await import('./streaming-mode.js');
 const {
   ACTIVATION_ACTIVATED,
   ACTIVATION_ANCESTOR_BARRIER,
   ACTIVATION_STATIC_HOST_OPT_OUT,
   registerStreamingRootResume,
-  resumeStreamingRoot,
   STREAMED_HOST_ATTR,
   STREAMING_BOUNDARY_ABANDON,
   STREAMING_BOUNDARY_ACTIVATE,
-} = await import('./streaming-mode.js');
+} = streamingMode;
+const { activateRootsBetween, resetDeferredActivationForTests } = await import('./streaming-deferred.js');
+const {
+  __resetLazyHydrationContractForTests,
+  LAZY_HYDRATION_ACTIVATE,
+  registerLazyHydrationCoordinator,
+} = await import('./lazy-hydration-contract.js');
 const { observable } = await import('./decorators.js');
 
 type TestStaticHost = HTMLElement & {
@@ -183,7 +190,10 @@ function createHost(tag: string, withSsrChild = true): TestStaticHost {
   (el as unknown as MockElement).localName = tag;
   (el as unknown as MockElement).tagName = tag.toUpperCase();
   if (withSsrChild) {
-    (el as unknown as MockElement).firstChild = { nodeType: 1 } as ChildNode;
+    const child = new MockElement();
+    child.parentNode = el as unknown as Node;
+    child.parentElement = el;
+    (el as unknown as MockElement).firstChild = child as unknown as ChildNode;
   }
   return el;
 }
@@ -567,7 +577,7 @@ test('streamed static host with pending writes respects non-bypassed unfinished 
   assert.deepEqual(order, []);
 
   // Simulate coordinator's retained barrier resume hook when `outer` finishes hydrating.
-  const prevResume = resumeStreamingRoot;
+  const prevResume = streamingMode.resumeStreamingRoot;
   registerStreamingRootResume((el) => {
     if (el !== child) return false;
     const nextOutcome = activateHost(child, { items: ['SSR'], note: 'BoundaryNote' }, inner);
@@ -673,6 +683,124 @@ test('detached streamed static host activated on late definition primes boundary
   await el.$whenRendered();
 });
 
+test('lazy scripted parent -> Light-DOM StaticAotHost -> marked interactive child hydrates descendant on lazy release', async () => {
+  const staticUpdates: UpdateRecord[] = [];
+  const innerUpdates: UpdateRecord[] = [];
+  const innerPatch = (host: unknown, _v: unknown, _sc: unknown, key: unknown): void => {
+    innerUpdates.push({ key, ts: { count: (host as { count: number }).count } });
+  };
+  registerAotTemplates({
+    'test-lazy-parent': {
+      wp: 1,
+      dk: ['title'],
+      r: {
+        h: { h: '<div></div>' },
+        m: (_h, s, p, c) => _vw(c ?? (new MockElement() as unknown as ParentNode & Node), s, p, 0, 0, 0, () => {}),
+        y: (_h, root, s) => _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, () => {}),
+        p: () => {},
+      },
+    },
+    'test-lazy-inner-control': {
+      dk: ['count'],
+      r: {
+        h: { h: '<button></button>' },
+        m: (_h, s, p, c) => _vw(c ?? (new MockElement() as unknown as ParentNode & Node), s, p, 0, 0, 0, innerPatch),
+        y: (_h, root, s) => _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, innerPatch),
+        p: innerPatch,
+      },
+    },
+  });
+  registerStaticSpec('test-lazy-mid-static', ['note'], staticUpdates);
+
+  class LazyParent extends WebUIElement { @observable title = 'Lazy'; }
+  LazyParent.define('test-lazy-parent');
+  class InnerControl extends WebUIElement { @observable count = 0; }
+  InnerControl.define('test-lazy-inner-control');
+
+  let observedTarget: Element | undefined;
+  let observedState: Record<string, unknown> | undefined;
+  let streamedActivating: Element | undefined;
+  registerLazyHydrationCoordinator({
+    supportsLazyHydration: () => true,
+    observe() {},
+    observeStreamed(el, state) {
+      observedTarget = el as unknown as Element;
+      observedState = state;
+    },
+    disconnect() {},
+    isStreamedActivation: (el) => (el as unknown as Element) === streamedActivating,
+  });
+
+  resetDeferredActivationForTests();
+  try {
+    const container = new MockElement();
+    const startMarker = { nodeType: 8, data: 'wb:0', parentNode: container, nextSibling: null as unknown };
+    const endMarker = { nodeType: 8, data: '/wb:0', parentNode: container, nextSibling: null as unknown };
+
+    const parent = createHost('test-lazy-parent', false);
+    const mid = createHost('test-lazy-mid-static', false);
+    const inner = createHost('test-lazy-inner-control', true) as unknown as TestStaticHost & { count: number };
+
+    (parent as unknown as MockElement).parentNode = container as unknown as Node;
+    (parent as unknown as MockElement).parentElement = container as unknown as Element;
+    (parent as unknown as MockElement).firstChild = mid as unknown as ChildNode;
+    (parent as unknown as MockElement).nextSibling = endMarker as unknown as ChildNode;
+    (mid as unknown as MockElement).parentNode = parent as unknown as Node;
+    (mid as unknown as MockElement).parentElement = parent;
+    (mid as unknown as MockElement).firstChild = inner as unknown as ChildNode;
+    (inner as unknown as MockElement).parentNode = mid as unknown as Node;
+    (inner as unknown as MockElement).parentElement = mid;
+    startMarker.nextSibling = parent;
+    container.firstChild = startMarker as unknown as ChildNode;
+
+    parent.setAttribute(STREAMED_HOST_ATTR, '');
+    mid.setAttribute(STREAMED_HOST_ATTR, '');
+    inner.setAttribute(STREAMED_HOST_ATTR, '');
+    parent.connectedCallback();
+    mid.connectedCallback();
+    inner.connectedCallback();
+
+    activateRootsBetween(
+      startMarker as unknown as Comment,
+      endMarker as unknown as Comment,
+      { title: 'StreamedParent', note: 'StreamedNote', count: 42 },
+    );
+
+    assert.equal(observedTarget, parent, 'lazy parent must defer hydration to lazy coordinator');
+    assert.equal(parent.$h, false);
+    assert.equal(parent.hasAttribute(STREAMED_HOST_ATTR), false);
+    assert.equal(mid.$h, false, 'static host stays deferred behind lazy parent');
+    assert.equal(mid.hasAttribute(STREAMED_HOST_ATTR), true);
+    assert.equal(inner.$h, false, 'interactive descendant inside static host is skipped while deferred');
+    assert.equal(inner.hasAttribute(STREAMED_HOST_ATTR), true);
+
+    // Trigger lazy hydration of parent -> releaseBarriers(parent) -> resumeStreamingRoot(mid) -> walks subtree -> hydrates inner!
+    streamedActivating = parent;
+    (parent as unknown as Record<symbol, (s?: Record<string, unknown>) => void>)[LAZY_HYDRATION_ACTIVATE](observedState);
+    streamedActivating = undefined;
+
+    assert.equal(parent.$h, true);
+    assert.equal(mid.$h, false, 'static host remains dormant after opt-out');
+    assert.equal(mid.$st, 1);
+    assert.equal(mid.$ts?.note, 'StreamedNote');
+    assert.equal(mid.hasAttribute(STREAMED_HOST_ATTR), false);
+    assert.equal(inner.$h, true, 'marked interactive descendant inside static host must hydrate after lazy parent releases');
+    assert.equal(inner.$deferredSSR, false);
+    assert.equal(inner.hasAttribute(STREAMED_HOST_ATTR), false);
+    assert.equal(inner.count, 42, 'descendant must receive retained boundary state');
+
+    const before = innerUpdates.length;
+    inner.count = 43;
+    flush();
+    assert.equal(innerUpdates.length, before + 1);
+    assert.equal(innerUpdates.at(-1)?.ts.count, 43);
+    await inner.$whenRendered();
+  } finally {
+    resetDeferredActivationForTests();
+    __resetLazyHydrationContractForTests();
+  }
+});
+
 test('fast-check stateful lifecycle oracle: streamed StaticAotHost interleavings preserve boundary seeding, write precedence, and reactivity', () => {
   type Op =
     | { kind: 'connect' }
@@ -752,7 +880,7 @@ test('fast-check stateful lifecycle oracle: streamed StaticAotHost interleavings
       let liveA = false;
       let liveB = false;
 
-      const prevResume = resumeStreamingRoot;
+      const prevResume = streamingMode.resumeStreamingRoot;
       registerStreamingRootResume((target) => {
         if (target !== el || !stashedBoot || abandoned) return false;
         const boot = stashedBoot;

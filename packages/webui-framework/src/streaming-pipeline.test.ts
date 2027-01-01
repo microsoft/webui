@@ -5474,4 +5474,128 @@ describe('streaming coordinator pipeline', () => {
     assert.equal(__pendingBarrierRootCountForTests(), 0, 'the retained root is released');
     assert.equal(hasStreamingAttrs(child), false, 'fatal cleanup strips its markers');
   });
+
+  test('out-of-band barrier resume walks skipped descendants with retained state and pending boundary patches', async () => {
+    let parentHydrated = false;
+    let staticActivations = 0;
+    let innerActivations = 0;
+    const staticPatches: Array<Record<string, unknown>> = [];
+    const innerStates: Array<Record<string, unknown> | undefined> = [];
+    const innerPatches: Array<Record<string, unknown>> = [];
+
+    const inner = element('lazy-inner-interactive', {
+      attrs: { 'data-ws': '' },
+      hook(state) {
+        innerActivations++;
+        innerStates.push(state);
+        return ACTIVATION_ACTIVATED;
+      },
+      setState(patch) {
+        innerPatches.push({ ...patch });
+      },
+    });
+    const staticHost = element('lazy-mid-static', {
+      attrs: { 'data-ws': '' },
+      children: [inner],
+      hook() {
+        if (!parentHydrated) return ACTIVATION_ANCESTOR_BARRIER;
+        staticActivations++;
+        return ACTIVATION_STATIC_HOST_OPT_OUT;
+      },
+      setState(patch) {
+        staticPatches.push({ ...patch });
+      },
+    });
+    const lazyParent = element('lazy-outer-parent', {
+      attrs: { 'data-ws': '' },
+      children: [staticHost],
+      hook() {
+        // Streamed-lazy host: returns ACTIVATION_ACTIVATED while staying unhydrated.
+        return ACTIVATION_ACTIVATED;
+      },
+      setState() {},
+    });
+
+    predefine('lazy-outer-parent', 'lazy-mid-static', 'lazy-inner-interactive');
+    const b = buildUpdatableBoundary(0, 0, [lazyParent], { state: { label: 'init', count: 1 } });
+    enqueue(b.sentinel);
+    await flush();
+
+    assert.equal(hasWs(lazyParent), false, 'lazy parent consumes data-ws');
+    assert.equal(hasWs(staticHost), true, 'static host stays deferred behind lazy parent barrier');
+    assert.equal(hasWs(inner), true, 'marked descendant inside static host is skipped while static host is deferred');
+    assert.equal(innerActivations, 0);
+    assert.equal(__pendingBarrierRootCountForTests(), 1);
+
+    // Boundary update arrives BEFORE lazyParent hydrates.
+    const upd1 = buildStateUpdate(1, 0, { count: 2 });
+    enqueue(upd1.sentinel);
+    await flush();
+    assert.equal(staticPatches.length, 0);
+    assert.equal(innerPatches.length, 0);
+
+    // Lazy parent finishes hydrating and resumes its barrier-deferred static child out-of-band.
+    parentHydrated = true;
+    assert.equal(resumeStreamingRoot!(staticHost as unknown as Element), true);
+
+    assert.equal(staticActivations, 1);
+    assert.equal(innerActivations, 1, 'skipped marked descendant must activate when static barrier root resumes');
+    assert.equal(hasWs(staticHost), false);
+    assert.equal(hasWs(inner), false, 'descendant must clear data-ws after activation');
+    assert.deepEqual(innerStates, [{ label: 'init', count: 1 }]);
+    assert.deepEqual(staticPatches, [{ count: 2 }], 'static host must receive buffered boundary patch');
+    assert.deepEqual(innerPatches, [{ count: 2 }], 'descendant must receive buffered boundary patch before it is cleared');
+    assert.equal(__pendingBarrierRootCountForTests(), 0);
+
+    // Subsequent live boundary updates reach both staticHost and inner.
+    const upd2 = buildStateUpdate(2, 0, { count: 3 });
+    enqueue(upd2.sentinel);
+    await flush();
+    assert.deepEqual(staticPatches, [{ count: 2 }, { count: 3 }]);
+    assert.deepEqual(innerPatches, [{ count: 2 }, { count: 3 }]);
+  });
+
+  test('in-range barrier retry continues into descendants without double-activating them', async () => {
+    let parentActive = false;
+    let midActivations = 0;
+    let innerActivations = 0;
+
+    const inner = element('inrange-inner-item', {
+      attrs: { 'data-ws': '' },
+      hook() {
+        innerActivations++;
+        return ACTIVATION_ACTIVATED;
+      },
+    });
+    const child = element('inrange-mid-static', {
+      children: [inner],
+      hook() {
+        if (!parentActive) return ACTIVATION_ANCESTOR_BARRIER;
+        midActivations++;
+        return ACTIVATION_STATIC_HOST_OPT_OUT;
+      },
+    });
+    const parent = element('inrange-span-parent', {
+      hook() {
+        parentActive = true;
+      },
+    });
+    const scenario = buildSpanScenario(parent, child, { enclosingMarker: 1 });
+    predefine('inrange-inner-item', 'inrange-mid-static', 'inrange-span-parent');
+
+    enqueue(scenario.boundarySentinel);
+    await flush();
+    assert.equal(__pendingBarrierRootCountForTests(), 1);
+    assert.equal(midActivations, 0);
+    assert.equal(innerActivations, 0);
+
+    // Completing the span triggers the in-range retry via activateMarkedElement: each activates once.
+    enqueue(scenario.spanSentinel);
+    await flush();
+    assert.equal(midActivations, 1);
+    assert.equal(innerActivations, 1, 'in-range retry must activate descendant exactly once');
+    assert.equal(hasWs(child), false);
+    assert.equal(hasWs(inner), false);
+    assert.equal(__pendingBarrierRootCountForTests(), 0);
+  });
 });
