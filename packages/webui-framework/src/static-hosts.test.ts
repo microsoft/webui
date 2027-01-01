@@ -3,6 +3,7 @@
 
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import fc from 'fast-check';
 
 const savedHtml = Object.getOwnPropertyDescriptor(globalThis, 'HTMLElement');
 const savedElement = Object.getOwnPropertyDescriptor(globalThis, 'Element');
@@ -88,14 +89,18 @@ Object.defineProperties(globalThis, {
 });
 
 const { WebUIElement, registerAotTemplates, startRuntime } = await import('./element.js');
-const { _vw, queuePendingParentState, WEBUI_SET_STATE_KEY } = await import('./element/dom.js');
+const { _sa, _vw, queuePendingParentState, WEBUI_SET_STATE_KEY } = await import('./element/dom.js');
 const { flush } = await import('./render-scheduler.js');
 const { staticHosts } = await import('./static-hosts.js');
 const { renderCompletion } = await import('./render-completion-entry.js');
 const {
   ACTIVATION_ACTIVATED,
+  ACTIVATION_ANCESTOR_BARRIER,
   ACTIVATION_STATIC_HOST_OPT_OUT,
+  registerStreamingRootResume,
+  resumeStreamingRoot,
   STREAMED_HOST_ATTR,
+  STREAMING_BOUNDARY_ABANDON,
   STREAMING_BOUNDARY_ACTIVATE,
 } = await import('./streaming-mode.js');
 const { observable } = await import('./decorators.js');
@@ -109,12 +114,16 @@ type TestStaticHost = HTMLElement & {
   $ts?: Record<string, unknown>;
   $ds?: Record<string, unknown>;
   connectedCallback(): void;
+  disconnectedCallback(): void;
   setState(state: Record<string, unknown>): void;
   $whenRendered(): Promise<void>;
 };
 
 const activateHost = (el: TestStaticHost, state?: Record<string, unknown>, bypass?: Element): number =>
   (el as unknown as Record<symbol, (s?: Record<string, unknown>, b?: Element) => number>)[STREAMING_BOUNDARY_ACTIVATE](state, bypass);
+
+const abandonHost = (el: TestStaticHost): void =>
+  (el as unknown as Record<symbol, () => void>)[STREAMING_BOUNDARY_ABANDON]();
 
 const setHostProp = (el: TestStaticHost, key: string, value: unknown): boolean =>
   (el as unknown as Record<symbol, (k: string, v: unknown) => boolean>)[WEBUI_SET_STATE_KEY](key, value);
@@ -406,4 +415,430 @@ test('already-hydrated authored WebUIElement stays reactive if STREAMING_BOUNDAR
   assert.equal(updates.length, before + 1);
   assert.equal(updates.at(-1)?.ts.count, 6);
   await el.$whenRendered();
+});
+
+test('reconnect before streaming checkpoint does not wake static host prematurely or skip untouched boundary roots', async () => {
+  const updates: UpdateRecord[] = [];
+  registerStaticSpec('test-reconnect-before-checkpoint', ['items', 'currency'], updates);
+
+  const el = createHost('test-reconnect-before-checkpoint', true);
+  el.setAttribute(STREAMED_HOST_ATTR, '');
+  queuePendingParentState(el, 'items', ['ParentItem'], false);
+
+  // Initial connect sets $deferredSSR = true while waiting for checkpoint.
+  el.connectedCallback();
+  assert.equal(el.$h, false);
+  assert.equal(el.$deferredSSR, true);
+
+  // Detach and reinsert BEFORE checkpoint arrives: must stay deferred, not wake early.
+  (el as unknown as MockElement).isConnected = false;
+  el.disconnectedCallback();
+  (el as unknown as MockElement).isConnected = true;
+  el.connectedCallback();
+  assert.equal(el.$h, false, 'reconnect before checkpoint must not wake streamed static host');
+  assert.equal(el.$deferredSSR, true);
+  assert.equal(updates.length, 0);
+
+  // Checkpoint arrives: seeds untouched boundary root and wakes with parent prop winning.
+  const outcome = activateHost(el, { items: ['StaleSSR'], currency: 'JPY' });
+  assert.equal(outcome, ACTIVATION_ACTIVATED);
+  assert.equal(el.$h, true);
+  assert.equal(el.$deferredSSR, false);
+  assert.equal(el.$st, 0);
+  assert.deepEqual(el.$ts?.items, ['ParentItem']);
+  assert.equal(el.$ts?.currency, 'JPY', 'untouched boundary root must be seeded on checkpoint');
+  el.removeAttribute(STREAMED_HOST_ATTR);
+
+  const before = updates.length;
+  el.setState({ currency: 'USD' });
+  assert.equal(updates.length, before + 1);
+  assert.equal(el.$ts?.currency, 'USD');
+  await el.$whenRendered();
+});
+
+test('parent attribute removal before streamed static host upgrade overrides stale boundary state', async () => {
+  const updates: UpdateRecord[] = [];
+  const tag = 'test-attr-remove-before-upgrade';
+
+  // Simulate an unupgraded SSR element with attribute="Old" removed by hydrated parent before staticHosts defines it.
+  const raw = new MockElement();
+  raw.localName = tag;
+  raw.tagName = tag.toUpperCase();
+  raw.firstChild = { nodeType: 1 } as ChildNode;
+  raw.setAttribute(STREAMED_HOST_ATTR, '');
+  raw.setAttribute('label', 'Old');
+  (mockWindow.__webui as { staticHosts?: string[] }).staticHosts = [tag];
+  try {
+    _sa(raw as unknown as Node, 'label', null);
+    assert.equal(raw.hasAttribute('label'), false);
+    assert.equal(raw.getAttribute('label'), null);
+
+    // Register spec and upgrade element (no attributeChangedCallback runs because attribute is already absent).
+    registerStaticSpec(tag, ['label', 'note'], updates);
+    const Ctor = definitions.get(tag)!;
+    Object.setPrototypeOf(raw, Ctor.prototype);
+    const el = raw as unknown as TestStaticHost;
+
+    el.connectedCallback();
+    assert.equal(el.$h, false);
+    assert.equal(el.$deferredSSR, true);
+
+    const outcome = activateHost(el, { label: 'StaleBoundary', note: 'Kept' });
+    assert.equal(outcome, ACTIVATION_ACTIVATED);
+    assert.equal(el.$h, true);
+    assert.equal(el.$deferredSSR, false);
+    assert.equal(el.$ts?.label, null, 'removed attribute must not be overwritten with stale boundary value');
+    assert.equal(el.$ts?.note, 'Kept', 'untouched boundary root must still be seeded');
+    assert.ok(updates.length >= 1);
+    assert.equal(updates.at(-1)?.ts.label, null);
+    el.removeAttribute(STREAMED_HOST_ATTR);
+    await el.$whenRendered();
+  } finally {
+    delete (mockWindow.__webui as { staticHosts?: string[] }).staticHosts;
+  }
+});
+
+test('streamed static host with pending writes respects non-bypassed unfinished ancestor barrier before waking', async () => {
+  const order: string[] = [];
+  const childUpdates: UpdateRecord[] = [];
+  const patchOuter = (): void => { order.push('outer'); };
+  registerAotTemplates({
+    'test-outer-barrier': {
+      dk: ['title'],
+      r: {
+        h: { h: '<div></div>' },
+        m: (_h, s, p, c) => _vw(c ?? (new MockElement() as unknown as ParentNode & Node), s, p, 0, 0, 0, patchOuter),
+        y: (_h, root, s) => { order.push('outer-hydrate'); return _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, patchOuter); },
+        p: patchOuter,
+      },
+    },
+    'test-inner-span': {
+      dk: ['x'],
+      r: {
+        h: { h: '<div></div>' },
+        m: (_h, s, p, c) => _vw(c ?? (new MockElement() as unknown as ParentNode & Node), s, p, 0, 0, 0, () => {}),
+        y: (_h, root, s) => _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, () => {}),
+        p: () => {},
+      },
+    },
+  });
+  class OuterBarrier extends WebUIElement { @observable title = 'Outer'; }
+  OuterBarrier.define('test-outer-barrier');
+  class InnerSpan extends WebUIElement { @observable x = 1; }
+  InnerSpan.define('test-inner-span');
+
+  registerStaticSpec('test-barrier-static-child', ['items', 'note'], childUpdates, {
+    r: {
+      h: { h: '<div></div>' },
+      m: (_h, s, p, c) => _vw(c ?? (new MockElement() as unknown as ParentNode & Node), s, p, 0, 0, 0, () => {}),
+      y: (_h, root, s) => {
+        order.push('child-hydrate');
+        return _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, (host, _v, _sc, key) => {
+          const ts = (host as { $ts?: Record<string, unknown> }).$ts;
+          childUpdates.push({ key, ts: ts ? { ...ts } : {} });
+        });
+      },
+      p: () => {},
+    },
+  });
+
+  const outer = createHost('test-outer-barrier', true);
+  outer.setAttribute(STREAMED_HOST_ATTR, '');
+  outer.connectedCallback();
+  assert.equal(outer.$h, false);
+
+  const inner = createHost('test-inner-span', true);
+  (inner as unknown as MockElement).parentNode = outer as unknown as Node;
+  (inner as unknown as MockElement).parentElement = outer;
+  inner.setAttribute(STREAMED_HOST_ATTR, '');
+  inner.connectedCallback();
+
+  const child = createHost('test-barrier-static-child', true);
+  (child as unknown as MockElement).parentNode = inner as unknown as Node;
+  (child as unknown as MockElement).parentElement = inner;
+  child.setAttribute(STREAMED_HOST_ATTR, '');
+  queuePendingParentState(child, 'items', ['LiveParent'], true);
+  child.connectedCallback();
+
+  // bypassAncestor skips `inner`, but `outer` is still unfinished: child must return ACTIVATION_ANCESTOR_BARRIER!
+  const outcome = activateHost(child, { items: ['SSR'], note: 'BoundaryNote' }, inner);
+  assert.equal(outcome, ACTIVATION_ANCESTOR_BARRIER);
+  assert.equal(child.$h, false, 'static host must not hydrate ahead of unfinished non-bypassed ancestor barrier');
+  assert.deepEqual(order, []);
+
+  // Simulate coordinator's retained barrier resume hook when `outer` finishes hydrating.
+  const prevResume = resumeStreamingRoot;
+  registerStreamingRootResume((el) => {
+    if (el !== child) return false;
+    const nextOutcome = activateHost(child, { items: ['SSR'], note: 'BoundaryNote' }, inner);
+    assert.equal(nextOutcome, ACTIVATION_ACTIVATED);
+    child.removeAttribute(STREAMED_HOST_ATTR);
+    return true;
+  });
+  try {
+    assert.equal(activateHost(outer, { title: 'OuterReady' }), ACTIVATION_ACTIVATED);
+    outer.removeAttribute(STREAMED_HOST_ATTR);
+    assert.deepEqual(order, ['outer-hydrate', 'child-hydrate'], 'outer barrier must hydrate before static child');
+    assert.equal(child.$h, true);
+    assert.equal(child.$deferredSSR, false);
+    assert.deepEqual(child.$ts?.items, ['LiveParent']);
+    assert.equal(child.$ts?.note, 'BoundaryNote');
+    await child.$whenRendered();
+  } finally {
+    registerStreamingRootResume(prevResume);
+  }
+});
+
+test('completed empty Light DOM static host arms dormancy and wakes through SSR hydration', async () => {
+  const updates: UpdateRecord[] = [];
+  let clientMounts = 0;
+  let ssrHydrates = 0;
+  const patch = (host: unknown, _view: unknown, _scope: unknown, key: unknown): void => {
+    const ts = (host as { $ts?: Record<string, unknown> }).$ts;
+    updates.push({ key, ts: ts ? { ...ts } : {} });
+  };
+  registerStaticSpec('test-empty-light-static', ['label'], updates, {
+    r: {
+      h: { h: '<span></span>' },
+      m: (_h, s, p, c) => {
+        clientMounts++;
+        return _vw(c ?? (new MockElement() as unknown as ParentNode & Node), s, p, 0, 0, 0, patch);
+      },
+      y: (_h, root, s) => {
+        ssrHydrates++;
+        return _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, patch);
+      },
+      p: patch,
+    },
+  });
+
+  // Light DOM element whose SSR output was empty text -> firstChild === null.
+  const el = createHost('test-empty-light-static', false);
+  el.setAttribute(STREAMED_HOST_ATTR, '');
+  el.connectedCallback();
+  assert.equal(el.$h, false);
+  assert.equal(el.$deferredSSR, true);
+
+  const outcome = activateHost(el, { label: '' });
+  assert.equal(outcome, ACTIVATION_STATIC_HOST_OPT_OUT);
+  assert.equal(el.$h, false, 'empty completed Light DOM host must stay dormant');
+  assert.equal(el.$st, 1, 'empty completed Light DOM host must arm $st = 1');
+  assert.equal(el.$sr, true);
+  assert.equal(clientMounts, 0);
+  assert.equal(ssrHydrates, 0);
+  el.removeAttribute(STREAMED_HOST_ATTR);
+
+  // Subsequent setState must wake through SSR hydration (not client mounting) and remain reactive.
+  el.setState({ label: 'NowVisible' });
+  assert.equal(el.$h, true);
+  assert.equal(el.$deferredSSR, false);
+  assert.equal(el.$st, 0);
+  assert.equal(ssrHydrates, 1, 'first wake must use SSR hydration');
+  assert.equal(clientMounts, 0, 'first wake must not fall back to client mount');
+  assert.equal(el.$ts?.label, 'NowVisible');
+  assert.ok(updates.length >= 1);
+  await el.$whenRendered();
+});
+
+test('fast-check stateful lifecycle oracle: streamed StaticAotHost interleavings preserve boundary seeding, write precedence, and reactivity', () => {
+  type Op =
+    | { kind: 'connect' }
+    | { kind: 'reconnect' }
+    | { kind: 'pending_prop'; val: string }
+    | { kind: 'set_prop'; key: 'a' | 'b'; val: string }
+    | { kind: 'set_state'; key: 'a' | 'b'; val: string }
+    | { kind: 'activate'; a: string; b: string; blocked: boolean }
+    | { kind: 'release_barrier' }
+    | { kind: 'abandon' };
+
+  const arbOp: fc.Arbitrary<Op> = fc.oneof(
+    fc.constant({ kind: 'connect' as const }),
+    fc.constant({ kind: 'reconnect' as const }),
+    fc.record({ kind: fc.constant('pending_prop' as const), val: fc.constantFrom('p1', 'p2') }),
+    fc.record({ kind: fc.constant('set_prop' as const), key: fc.constantFrom('a' as const, 'b' as const), val: fc.constantFrom('w1', 'w2') }),
+    fc.record({ kind: fc.constant('set_state' as const), key: fc.constantFrom('a' as const, 'b' as const), val: fc.constantFrom('s1', 's2') }),
+    fc.record({
+      kind: fc.constant('activate' as const),
+      a: fc.constantFrom('ba1', 'ba2'),
+      b: fc.constantFrom('bb1', 'bb2'),
+      blocked: fc.boolean(),
+    }),
+    fc.constant({ kind: 'release_barrier' as const }),
+    fc.constant({ kind: 'abandon' as const }),
+  );
+
+  const updates: UpdateRecord[] = [];
+  let ssrHydrates = 0;
+  let clientMounts = 0;
+  const patch = (host: unknown, _v: unknown, _sc: unknown, key: unknown): void => {
+    const ts = (host as { $ts?: Record<string, unknown> }).$ts;
+    updates.push({ key, ts: ts ? { ...ts } : {} });
+  };
+  registerStaticSpec('test-fc-stream-static', ['a', 'b'], updates, {
+    r: {
+      h: { h: '<span></span>' },
+      m: (_h, s, p, c) => { clientMounts++; return _vw(c ?? (new MockElement() as unknown as ParentNode & Node), s, p, 0, 0, 0, patch); },
+      y: (_h, root, s) => { ssrHydrates++; return _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, patch); },
+      p: patch,
+    },
+  });
+  registerAotTemplates({
+    'test-fc-barrier': {
+      dk: ['x'],
+      r: {
+        h: { h: '<div></div>' },
+        m: (_h, s, p, c) => _vw(c ?? (new MockElement() as unknown as ParentNode & Node), s, p, 0, 0, 0, () => {}),
+        y: (_h, root, s) => _vw(root as ParentNode & Node, s, undefined, 0, 0, 0, () => {}),
+        p: () => {},
+      },
+    },
+  });
+  class FcBarrier extends WebUIElement { @observable x = 0; }
+  FcBarrier.define('test-fc-barrier');
+
+  fc.assert(
+    fc.property(fc.boolean(), fc.array(arbOp, { minLength: 1, maxLength: 18 }), (emptyLight, ops) => {
+      updates.length = 0;
+      ssrHydrates = 0;
+      clientMounts = 0;
+
+      const barrier = createHost('test-fc-barrier', true);
+      barrier.setAttribute(STREAMED_HOST_ATTR, '');
+      barrier.connectedCallback();
+
+      const el = createHost('test-fc-stream-static', !emptyLight);
+      el.setAttribute(STREAMED_HOST_ATTR, '');
+
+      let connected = false;
+      let activated = false;
+      let abandoned = false;
+      let barrierAttached = false;
+      let stashedBoot: Record<string, unknown> | undefined;
+      let expectedA: string | undefined;
+      let expectedB: string | undefined;
+      let liveA = false;
+      let liveB = false;
+
+      const prevResume = resumeStreamingRoot;
+      registerStreamingRootResume((target) => {
+        if (target !== el || !stashedBoot || abandoned) return false;
+        const boot = stashedBoot;
+        const out = activateHost(el, boot);
+        if (out === ACTIVATION_ANCESTOR_BARRIER) return true;
+        stashedBoot = undefined;
+        activated = true;
+        if (!liveA && expectedA === undefined) expectedA = boot.a as string;
+        if (!liveB && expectedB === undefined) expectedB = boot.b as string;
+        el.removeAttribute(STREAMED_HOST_ATTR);
+        return true;
+      });
+
+      try {
+        for (const op of ops) {
+          if (op.kind === 'connect') {
+            if (!connected) {
+              connected = true;
+              (el as unknown as MockElement).isConnected = true;
+              el.connectedCallback();
+            }
+            if (!activated && !abandoned) assert.equal(el.$h, false, 'connect before checkpoint must never wake');
+          } else if (op.kind === 'reconnect') {
+            if (connected) {
+              (el as unknown as MockElement).isConnected = false;
+              el.disconnectedCallback();
+              (el as unknown as MockElement).isConnected = true;
+              el.connectedCallback();
+              if (!activated && !abandoned) assert.equal(el.$h, false, 'reconnect before checkpoint must never wake');
+            }
+          } else if (op.kind === 'pending_prop') {
+            if (!activated && !abandoned && !el.$h) {
+              queuePendingParentState(el, 'a', op.val, false);
+              if (!liveA) expectedA = op.val;
+            }
+          } else if (op.kind === 'set_prop') {
+            if (connected && !abandoned) {
+              const before = updates.length;
+              assert.equal(setHostProp(el, op.key, op.val), true);
+              flush();
+              if (op.key === 'a') { expectedA = op.val; liveA = true; }
+              else { expectedB = op.val; liveB = true; }
+              if (activated) {
+                assert.equal(el.$h, true, 'activated host must wake on set_prop');
+                assert.equal(el.$deferredSSR, false);
+                assert.equal(el.$st, 0);
+                assert.ok(updates.length >= before);
+                assert.equal(el.$ts?.[op.key], op.val);
+              }
+            }
+          } else if (op.kind === 'set_state') {
+            if (connected && !abandoned) {
+              el.setState({ [op.key]: op.val });
+              if (op.key === 'a') { expectedA = op.val; liveA = true; }
+              else { expectedB = op.val; liveB = true; }
+              if (activated) {
+                assert.equal(el.$h, true, 'activated host must wake on setState');
+                assert.equal(el.$deferredSSR, false);
+                assert.equal(el.$st, 0);
+                assert.equal(el.$ts?.[op.key], op.val);
+              }
+            }
+          } else if (op.kind === 'activate') {
+            if (connected && !activated && !abandoned && !stashedBoot) {
+              if (op.blocked && !barrier.$h) {
+                (el as unknown as MockElement).parentNode = barrier as unknown as Node;
+                (el as unknown as MockElement).parentElement = barrier;
+                barrierAttached = true;
+              }
+              const boot = { a: op.a, b: op.b };
+              const out = activateHost(el, boot);
+              if (barrierAttached && !barrier.$h) {
+                assert.equal(out, ACTIVATION_ANCESTOR_BARRIER);
+                assert.equal(el.$h, false);
+                stashedBoot = boot;
+              } else {
+                activated = true;
+                if (!liveA && expectedA === undefined) expectedA = op.a;
+                if (!liveB && expectedB === undefined) expectedB = op.b;
+                el.removeAttribute(STREAMED_HOST_ATTR);
+                assert.ok(out === ACTIVATION_ACTIVATED || out === ACTIVATION_STATIC_HOST_OPT_OUT);
+                if (out === ACTIVATION_ACTIVATED) {
+                  assert.equal(el.$h, true);
+                  assert.equal(el.$deferredSSR, false);
+                  assert.equal(el.$st, 0);
+                } else {
+                  assert.equal(el.$h, false);
+                  assert.equal(el.$st, 1);
+                }
+                assert.equal(el.$ts?.a, expectedA, 'key a must preserve live precedence or seed boundary state');
+                assert.equal(el.$ts?.b, expectedB, 'key b must preserve live precedence or seed boundary state');
+              }
+            }
+          } else if (op.kind === 'release_barrier') {
+            if (barrierAttached && !barrier.$h) {
+              activateHost(barrier, { x: 1 });
+              barrier.removeAttribute(STREAMED_HOST_ATTR);
+              if (activated) {
+                assert.equal(el.$ts?.a, expectedA);
+                assert.equal(el.$ts?.b, expectedB);
+              }
+            }
+          } else if (op.kind === 'abandon') {
+            if (!activated && !abandoned) {
+              abandoned = true;
+              stashedBoot = undefined;
+              abandonHost(el);
+              el.removeAttribute(STREAMED_HOST_ATTR);
+              assert.equal(el.$deferredSSR, false, 'abandon must clear $deferredSSR');
+            }
+          }
+        }
+        if (!abandoned) {
+          assert.equal(clientMounts, 0, 'streamed static host must never fall back to client mount');
+        }
+      } finally {
+        registerStreamingRootResume(prevResume);
+      }
+    }),
+    { numRuns: 200, seed: 0x57a7_1c01 },
+  );
 });

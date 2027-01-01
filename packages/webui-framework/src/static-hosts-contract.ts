@@ -16,7 +16,7 @@ export interface AotStaticHostBridge {
     spec: AotComponentSpec,
   ): void;
   mount(host: AotHost, spec: AotComponentSpec, forceSSR: boolean, reconnecting: boolean): void;
-  prime(host: AotHost, spec: AotComponentSpec): void;
+  prime(host: AotHost, spec: AotComponentSpec, boot?: Record<string, unknown>, force?: 1): void;
   attrRoot(spec: AotComponentSpec, attrName: string): string | undefined;
   hasPending(tag: string): boolean;
   setHook(fn: (tag: string, spec: AotComponentSpec) => void): void;
