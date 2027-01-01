@@ -38,7 +38,14 @@ export function createStateServer({ loadRelease = loadServerRelease } = {}) {
   // The dev launcher starts the API before the first client build.
   let cachedRelease;
   return createServer((request, response) => {
-    const url = new URL(request.url ?? '/', 'http://127.0.0.1');
+    let url;
+    try {
+      url = new URL(request.url ?? '/', 'http://127.0.0.1');
+    } catch (error) {
+      if (error.code !== 'ERR_INVALID_URL') throw error;
+      json(response, 400, { error: 'Invalid request URL.' });
+      return;
+    }
     if (request.method !== 'GET') {
       response.setHeader('Allow', 'GET');
       json(response, 405, { error: 'This sample API is read-only.' });

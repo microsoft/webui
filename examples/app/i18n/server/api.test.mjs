@@ -68,6 +68,26 @@ test('selects a prepared pack outside SSR state and sends no translations', asyn
   }
 });
 
+test('a malformed request URL does not interrupt later localized renders', async () => {
+  const packId = `sha256:${'a'.repeat(64)}`;
+  const { baseUrl, close } = await startTestServer(() => ({
+    release: 'abcdef0123456789', packIds: { es: packId },
+  }));
+  try {
+    const invalid = await fetch(`${baseUrl}//`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.headers.has('X-WebUI-Locale-Pack'), false);
+    assert.equal(typeof (await invalid.json()).error, 'string');
+
+    const next = await fetch(`${baseUrl}/?lang=es`);
+    assert.equal(next.status, 200);
+    assert.equal(next.headers.get('X-WebUI-Locale-Pack'), packId);
+    assert.equal((await next.json()).state.language, 'es');
+  } finally {
+    await close();
+  }
+});
+
 test('changes wording release and pack selector together, rejecting missing or malformed metadata', async () => {
   let metadata = { release: '0123456789abcdef', packIds: { es: `sha256:${'1'.repeat(64)}` } };
   const { baseUrl, close } = await startTestServer(() => metadata);
