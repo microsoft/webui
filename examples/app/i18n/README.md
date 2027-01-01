@@ -18,9 +18,11 @@ cargo xtask dev i18n
 
 Open `http://127.0.0.1:3015/` or `http://127.0.0.1:3015/?lang=es`.
 Switching languages loads a new document. The client watcher recompiles
-the release after template, catalog or data edits. If a catalog fails
-validation, the last working translations stay available. Fix the error
-reported in the terminal and save the catalog to retry. Use
+the release after template, catalog or data edits. Both catalogs must
+validate before the watcher publishes new client modules. If a template
+uses a key missing in either language, the previous modules and their
+translation packs stay together. Fix the error reported in the terminal
+and save the catalog to retry. Use
 `pnpm --filter i18n-example build` for a standalone build.
 
 ## How requests select a release

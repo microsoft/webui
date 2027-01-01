@@ -4,11 +4,12 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { compileLocale, createRuntimeDefines, prepareBuild } from '@microsoft/webui/build.js';
+import { build, compileLocale, createRuntimeDefines } from '@microsoft/webui/build.js';
 import { runWebUIClientBuild } from '../../build-client.mjs';
 
 const LOCALES = ['en', 'es'];
 const watching = process.argv.includes('--watch');
+const modulesOut = '.webui';
 const outDir = path.resolve('dist');
 const clientI18nRoot = path.join(outDir, 'i18n');
 const serverI18nRoot = path.resolve('.i18n-server');
@@ -31,20 +32,28 @@ function writeAtomic(targetPath, content) {
   renameSync(staged, targetPath);
 }
 
+function writeIfChanged(file, content) {
+  if (existsSync(file) && readFileSync(file, 'utf8') === content) return;
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeAtomic(file, content);
+}
+
 function prepareRelease() {
-  // Use the same source projection and build flags as `webui serve`.
-  const prepared = prepareBuild({
+  // Source projection lets us keep the entire build in memory while linking both catalogs.
+  const result = build({
     appDir: 'src',
-    modulesOut: '.webui',
+    modulesOut,
     plugin: 'webui',
     theme: '@microsoft/webui-examples-theme',
     minify: true,
   });
-  prepared.writeModules();
-  const defines = watching ? createRuntimeDefines({ development: true }) : createRuntimeDefines(prepared);
-  const result = prepared.finish();
+  const defines = watching ? createRuntimeDefines({ development: true }) : createRuntimeDefines(result);
   if (!result.i18nManifest) {
     throw new Error('Expected WebUI build to emit i18nManifest for localized templates.');
+  }
+  const { jsClientFiles, jsClientEntry, lazyScriptsModule } = result;
+  if (!jsClientFiles?.[jsClientEntry]) {
+    throw new Error('Expected WebUI build to emit an AOT client entry.');
   }
   const baseState = JSON.parse(readFileSync('data/state.json', 'utf8'));
   const compiledByLocale = {};
@@ -62,11 +71,7 @@ function prepareRelease() {
     writeFileSync(path.join(outDir, result.cssFiles[i]), result.cssFiles[i + 1]);
   }
   for (const pack of result.lazyPackFiles ?? []) {
-    const file = path.join(outDir, pack.path);
-    mkdirSync(path.dirname(file), { recursive: true });
-    if (!existsSync(file) || readFileSync(file, 'utf8') !== pack.content) {
-      writeFileSync(file, pack.content);
-    }
+    writeIfChanged(path.join(outDir, pack.path), pack.content);
   }
   for (const warning of result.warnings) console.warn(warning);
   writeAtomic(path.join(outDir, 'protocol.bin'), result.protocol);
@@ -91,6 +96,18 @@ function prepareRelease() {
   }
   const defaultState = { ...baseState, language: 'en', i18nRelease: release };
   writeAtomic(path.join(serverI18nRoot, 'default-state.json'), JSON.stringify(defaultState));
+
+  // esbuild watches these files. Publish dependencies before the entry and only
+  // once every scope referenced by the new code has a pack in both languages.
+  if (lazyScriptsModule) {
+    for (const file of [...lazyScriptsModule.sidecars, lazyScriptsModule.declaration, lazyScriptsModule]) {
+      writeIfChanged(path.join(modulesOut, file.fileName), file.content);
+    }
+  }
+  for (const [name, content] of Object.entries(jsClientFiles)) {
+    if (name !== jsClientEntry) writeIfChanged(path.join(modulesOut, name), content);
+  }
+  writeIfChanged(path.join(modulesOut, jsClientEntry), jsClientFiles[jsClientEntry]);
   writeAtomic(releaseFile, JSON.stringify({ release, packIds }));
   return defines;
 }
