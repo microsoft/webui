@@ -24,6 +24,17 @@ Choose an integration with a compatible runtime and native target:
 | [Electron](./electron) | Repository example: render a prebuilt app once and serve it through a custom protocol |
 | [Tauri](./tauri) | Repository example: a Rust snapshot viewer, not a full application backend |
 
+## Localized server rendering
+
+If the server renders [localized messages](/learn/directives/signals#localized-messages),
+use [Rust](./rust), [Node.js, Bun or generated JavaScript](./node#localized-messages),
+the [C ABI](./ffi#prepared-locale-packs) or [WebAssembly](./wasm#prepared-locale-packs).
+Prepare `server.json` once for the selected build, wording release and language.
+
+The Dart, Go and .NET wrappers cannot pass a prepared locale pack. Putting
+translations in `$webui.i18n` is not a fallback. Messages confined to
+client-only component assets do not require a server pack.
+
 ## How Handlers Work
 
 1. Load `protocol.bin` once at host startup.

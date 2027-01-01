@@ -2,9 +2,11 @@
 // Licensed under the MIT license.
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { on, once } from 'node:events';
 import { createRequire } from 'node:module';
-import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
@@ -437,6 +439,49 @@ test('external watch rebuilds real edits, retains development output and recover
   } finally {
     process.argv = original;
     await context?.dispose();
+  }
+});
+
+test('a failed i18n watch refresh preserves the last published pack selectors',
+  { timeout: 20_000 }, async t => {
+  const app = path.join(workspaceRoot, 'examples/app/i18n');
+  const root = await mkdtemp(path.join(app, '.tmp-client-build-'));
+  let watcher;
+  t.after(async () => {
+    if (watcher?.exitCode === null && watcher.signalCode === null) {
+      const closed = once(watcher, 'close');
+      watcher.kill();
+      await closed;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  const theme = 'node_modules/@microsoft/webui-examples-theme';
+  for (const folder of ['src', 'locales', 'data', theme]) await mkdir(path.join(root, folder), { recursive: true });
+  await copyFile(path.join(app, theme, 'tokens.json'), path.join(root, theme, 'tokens.json'));
+  await writeFile(path.join(root, 'src/index.html'), '<h1>{{@title}}</h1>');
+  await writeFile(path.join(root, 'src/index.ts'), 'export const ready = true;');
+  await writeFile(path.join(root, 'data/state.json'), '{}');
+  await writeFile(path.join(root, 'locales/en.json'), '{"title":"Hello"}');
+  const spanish = path.join(root, 'locales/es.json');
+  await writeFile(spanish, '{"title":"Hola"}');
+
+  watcher = spawn(process.execPath, [path.join(app, 'build.mjs'), '--watch'], {
+    cwd: root, stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  await publishedWatchOutput(root);
+  const selector = path.join(root, '.i18n-server/release.json');
+  const original = await readFile(selector, 'utf8');
+  const diagnostics = on(watcher.stderr, 'data', { signal: t.signal });
+  await writeFile(spanish, '{}');
+  let output = '';
+  for await (const [chunk] of diagnostics) {
+    output += chunk;
+    if (output.includes('Cannot rebuild the i18n release:')) break;
+  }
+  assert.equal(await readFile(selector, 'utf8'), original);
+  const { packIds } = JSON.parse(original);
+  for (const locale of ['en', 'es']) {
+    assert.equal(hashContent(await readFile(path.join(root, '.i18n-server', locale, 'server.json'))), packIds[locale]);
   }
 });
 

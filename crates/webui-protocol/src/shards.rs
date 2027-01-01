@@ -1540,6 +1540,15 @@ mod tests {
         assert_eq!(decoded_shell.catalog.str(shell_msg.key), "shell.title");
         assert_eq!(decoded_shell.catalog.body.message_args(&shell_msg).len(), 1);
 
+        // Bypass encoder validation: shell.title has a literal operand, not a live path.
+        let mut bad_shell = shell;
+        bad_shell.message_masks[shell_msg.slot as usize] = 1;
+        let bad_bytes = encode_shell_v2(&bad_shell).expect("encode mismatched shell");
+        assert!(matches!(
+            decode_protocol_shell(&bad_bytes),
+            Err(ProtocolError::Validation(_))
+        ));
+
         let decoded_shard =
             decode_protocol_shard(&shard_bytes, &decoded_shell, &decoded_shell.shards[0])
                 .expect("decode shard");
@@ -1793,7 +1802,7 @@ mod tests {
         .expect("write over_u16 meta");
         assert!(decode_protocol_shell(&over_u16).is_err());
 
-        // Shell validation rejects a shell whose message_masks disagree with shell body messages.
+        // Shard admission rejects a route message whose slot is absent from the shell table.
         let mut bad_shell = shell;
         bad_shell.message_masks = Box::from([0u16]); // drops slot 1
         assert!(decode_protocol_shard(&shard_bytes, &bad_shell, &bad_shell.shards[0]).is_err());

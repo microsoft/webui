@@ -312,7 +312,8 @@ publication. For server messages, **prepare `server.json` once**, separately
 from state. Use the matching handle for HTML, partials and streams in
 [Rust](/build/integrations/rust), [Node or AOT JS](/build/integrations/node#localized-messages),
 the [C ABI](/build/integrations/ffi#prepared-locale-packs) or
-[WASM](/build/integrations/wasm#prepared-locale-packs). For localized client
+[WASM](/build/integrations/wasm#prepared-locale-packs). The Dart, Go and .NET
+wrappers cannot supply a server locale pack. For localized client
 modules, configure `@microsoft/webui-framework/i18n.js` once per document
 with `{ locale, load }` and await `prepareI18n(i18nScopes)` before activating
 the entry or registering a component asset that exports `i18nScopes`.

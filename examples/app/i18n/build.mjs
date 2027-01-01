@@ -2,7 +2,7 @@
 // Licensed under the MIT license.
 
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { compileLocale, createRuntimeDefines, prepareBuild } from '@microsoft/webui/build.js';
 import { runWebUIClientBuild } from '../../build-client.mjs';
@@ -105,7 +105,7 @@ if (watching) {
       try {
         prepareRelease();
       } catch (error) {
-        rmSync(releaseFile, { force: true });
+        // Keep the last published selector. The CLI still checks each pack's digest.
         console.error('Cannot rebuild the i18n release:', error);
       }
     }, 50);

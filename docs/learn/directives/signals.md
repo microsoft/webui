@@ -90,11 +90,14 @@ Translators can reorder or repeat placeholders.
   Triple braces and computed keys are unsupported.
 
 Build the templates once, then [compile each catalog](/reference/cli/#webui-i18n).
-Your host chooses the language, fallback policy and storage. For templates with
-server messages, prepare `server.json` once and pass the resulting handle
-separately from state. Use the same language and wording release for the
-whole document, including SPA navigation. A scriptless page needs only the
-rendered HTML. For an interactive app, see [loading client translations](/build/integrations/node#localized-messages)
+Your host chooses the language, fallback policy and storage. For server
+messages, [choose a host](/build/integrations/#localized-server-rendering)
+that can prepare `server.json` once and pass the handle separately from state.
+The Dart, Go and .NET wrappers do not support server messages.
+
+Use the same language and wording release for the whole document, including
+SPA navigation. A scriptless page needs only the rendered HTML. For an
+interactive app, see [loading client translations](/build/integrations/node#localized-messages)
 and `examples/app/i18n`.
 
 ## Raw Signals: `{{{}}}`
