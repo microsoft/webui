@@ -1,0 +1,9 @@
+<div class="controls">
+  <button type="button" class="btn-all" @click="{setFilter('all')}">All</button>
+  <button type="button" class="btn-active" @click="{setFilter('active')}">Active</button>
+</div>
+<boundary name="items">
+  <div class="streamed-banner">{{banner}}</div>
+</boundary>
+<test-stream-item-list :items="{{visibleItems}}"></test-stream-item-list>
+<test-stream-item-summary :summary="{{summary}}"></test-stream-item-summary>

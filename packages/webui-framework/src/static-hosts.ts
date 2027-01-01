@@ -20,25 +20,20 @@ import {
 import { aotStaticHostBridge } from './static-hosts-contract.js';
 import {
   ACTIVATION_STATIC_HOST_OPT_OUT,
+  isStreamingHydrationMode,
+  STREAMED_HOST_ATTR,
   STREAMING_BOUNDARY_ABANDON,
   STREAMING_BOUNDARY_ACTIVATE,
 } from './streaming-mode.js';
 import type { AotComponentSpec, AotHost } from './element/aot-types.js';
 
-const spOf = (h: StaticHostInstance): AotComponentSpec | undefined => h.$s ?? aotRegistry.get(h.localName);
+declare const __WEBUI_FEATURES__: number | undefined;
 
 function applyNoopPending(host: HTMLElement): void {
-  const pending = takePendingParentState(host);
-  if (pending) {
-    const target = host as unknown as Record<string, unknown>;
-    const copy = (src?: Record<string, unknown>): void => {
-      if (src) for (const k in src) if (!Object.hasOwn(target, k)) target[k] = src[k];
-    };
-    copy(pending.d);
-    copy(pending.s);
-  }
+  const p = takePendingParentState(host);
+  if (p) for (const s of [p.d, p.s]) for (const k in s) if (!Object.hasOwn(host, k)) (host as unknown as Record<string, unknown>)[k] = s[k];
   unblockRenderWork(host);
-  notifyStaticHost(host);
+  wbag()?._hc?.(host, 1);
 }
 
 type StaticBag = {
@@ -49,21 +44,11 @@ type StaticBag = {
 const wbag = (): StaticBag | undefined =>
   typeof window < 'u' ? (window.__webui as StaticBag | undefined) : undefined;
 
-function notifyStaticHost(host: Element): void {
-  wbag()?._hc?.(host, 1);
-}
-
 let NoopAotHost: CustomElementConstructor | undefined;
-function noopAotHost(): CustomElementConstructor {
-  return NoopAotHost ??= class extends HTMLElement {
-    connectedCallback(): void { applyNoopPending(this); }
-    [STREAMING_BOUNDARY_ACTIVATE](): number {
-      applyNoopPending(this);
-      return ACTIVATION_STATIC_HOST_OPT_OUT;
-    }
-    [STREAMING_BOUNDARY_ABANDON](): void {}
-  };
-}
+const setTs = (el: StaticHostInstance, k: string, v: unknown): void => {
+  (el.$ts ??= Object.create(null) as Record<string, unknown>)[k] = v;
+  (el.$dr ??= new Set()).add(k);
+};
 
 interface StaticHostInstance extends AotHost {
   $s?: AotComponentSpec;
@@ -81,97 +66,94 @@ interface StaticHostInstance extends AotHost {
   [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean;
 }
 
-function absorbStaticOwnProps(host: StaticHostInstance, sp: AotComponentSpec): void {
-  if (!sp.tr) return;
-  const rec = host as unknown as Record<string, unknown>;
-  for (const k of sp.tr) {
-    if (Object.hasOwn(host, k)) {
-      const v = rec[k];
-      delete rec[k];
-      (host.$ts ??= Object.create(null) as Record<string, unknown>)[k] = v;
-      (host.$dr ??= new Set()).add(k);
+const wakeStatic = (el: StaticHostInstance, sp = el.$s): void => {
+  if (sp && el.isConnected) { el.$st = 0; aotStaticHostBridge!.mount(el, sp, true, false); }
+};
+const markWake = (el: StaticHostInstance, k: string, sp?: AotComponentSpec): void => {
+  (el.$dr ??= new Set()).add(k);
+  if (el.$st) wakeStatic(el, sp);
+};
+
+function connectStatic(
+  el: StaticHostInstance,
+  fromBoundary?: 1,
+  boot?: Record<string, unknown>,
+): boolean {
+  const b = aotStaticHostBridge!, sp = el.$s ?? aotRegistry.get(el.localName);
+  if (!sp || el.$h) return false;
+  if (sp.tr) {
+    for (const k of sp.tr) if (Object.hasOwn(el, k)) {
+      setTs(el, k, (el as unknown as Record<string, unknown>)[k]);
+      delete (el as unknown as Record<string, unknown>)[k];
     }
   }
+  if (
+    el.$mp
+    || !(el.shadowRoot || (!sp.sd && (el.firstChild || fromBoundary || el.$sr)))
+    || (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
+      && !fromBoundary
+      && el.hasAttribute(STREAMED_HOST_ATTR)
+      && isStreamingHydrationMode()
+    )
+  ) return false;
+  const p = peekPendingParentState(el), pa = p?.a;
+  if (pa) {
+    for (const a of pa) {
+      const k = b.attrRoot(sp, a);
+      if (k && !el.$dr?.has(k)) setTs(el, k, el.getAttribute(a));
+    }
+    delete p.a;
+    if (!p.d && !p.s) takePendingParentState(el);
+  }
+  el.$sr = true;
+  el.$st = 1;
+  b.prime(el, sp, boot, fromBoundary);
+  if (p?.d || p?.s || el.$dr?.size) wakeStatic(el, sp);
+  else {
+    el.$deferredSSR = el.$ready = true;
+    if (pa) unblockRenderWork(el);
+    wbag()?._hc?.(el, 1);
+  }
+  return true;
 }
 
 function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
-  const b = aotStaticHostBridge;
-  if (
-    !b
-    || !spec.th
-    || wbag()?.templateHostExclusions?.has(tag)
-    || customElements.get(tag)
-    || b.hasPending(tag)
-  ) return;
+  const b = aotStaticHostBridge, w = wbag();
+  if (!b || !spec.th || w?.templateHostExclusions?.has(tag) || customElements.get(tag) || b.hasPending(tag)) return;
   if (!(spec.r.h.h || spec.dk?.length || spec.tr?.length || spec.ds || spec.sd || spec.hl || hasCatalogStyleWork(tag))) {
-    const Base = noopAotHost();
-    customElements.define(tag, wbag()?._hn?.(Base) ?? class extends Base {});
+    const Base = NoopAotHost ??= class extends HTMLElement {
+      connectedCallback(): void { applyNoopPending(this); }
+      [STREAMING_BOUNDARY_ACTIVATE](): number { applyNoopPending(this); return ACTIVATION_STATIC_HOST_OPT_OUT; }
+      [STREAMING_BOUNDARY_ABANDON](): void {}
+    };
+    customElements.define(tag, w?._hn?.(Base) ?? class extends Base {});
     return;
   }
   const Base = b.Base as unknown as new () => StaticHostInstance;
   class StaticAotHost extends Base {
-    protected $sb(): boolean { return false; }
-    override connectedCallback(): void {
-      const sp = spOf(this);
-      if (sp && !this.$h) {
-        absorbStaticOwnProps(this, sp);
-        if (!this.$mp && (this.shadowRoot || (!sp.sd && this.firstChild))) {
-          const pending = peekPendingParentState(this);
-          const pendingAttrs = pending?.a;
-          if (pendingAttrs) {
-            for (const attrName of pendingAttrs) {
-              const prop = b!.attrRoot(sp, attrName);
-              if (prop) (this.$dr ??= new Set()).add(prop);
-            }
-            delete pending.a;
-            if (!pending.d && !pending.s) takePendingParentState(this);
-          }
-          this.$sr = true;
-          this.$st = 1;
-          b!.prime(this, sp);
-          if (pending?.d || pending?.s || this.$dr?.size) this.$wake(sp);
-          else {
-            this.$deferredSSR = this.$ready = true;
-            if (pendingAttrs) unblockRenderWork(this);
-            notifyStaticHost(this);
-          }
-          return;
-        }
-      }
-      super.connectedCallback();
+    protected $sb(activate?: 1 | 2, boot?: Record<string, unknown>): boolean {
+      if (activate && (activate === 1 || this.isConnected)) connectStatic(this, activate === 1 ? 1 : undefined, boot);
+      return false;
     }
-    override $destroy(): void {
-      this.$st = 0;
-      super.$destroy();
-    }
+    override connectedCallback(): void { connectStatic(this) || super.connectedCallback(); }
+    override $destroy(): void { this.$st = 0; super.$destroy(); }
     override [WEBUI_SET_STATE_KEY](key: string, value: unknown): boolean {
       const applied = super[WEBUI_SET_STATE_KEY](key, value);
-      if (applied && !this.$h) {
-        (this.$dr ??= new Set()).add(key);
-        if (this.$st) this.$wake();
-      }
+      if (applied && !this.$h) markWake(this, key);
       return applied;
     }
     override setState(state: Record<string, unknown>): void {
       if (!this.$h) for (const k of Object.keys(state)) (this.$dr ??= new Set()).add(k);
       super.setState(state);
-      if (this.$st) this.$wake();
+      if (this.$st) wakeStatic(this);
     }
     override attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
       super.attributeChangedCallback(name, oldVal, newVal);
-      if (this.$st && !Object.is(oldVal, newVal)) {
-        const sp = spOf(this);
-        const prop = sp && b!.attrRoot(sp, name);
-        if (prop) {
-          (this.$dr ??= new Set()).add(prop);
-          this.$wake(sp);
-        }
+      if (this.$st && oldVal !== newVal) {
+        const sp = this.$s, prop = sp && b!.attrRoot(sp, name);
+        if (prop) markWake(this, prop, sp);
       }
-    }
-    private $wake(sp = spOf(this)): void {
-      if (!sp || !this.isConnected) return;
-      this.$st = 0;
-      b!.mount(this, sp, true, false);
     }
   }
   b.define(StaticAotHost as unknown as CustomElementConstructor, tag, spec);
@@ -180,7 +162,5 @@ function defineStaticHostFor(tag: string, spec: AotComponentSpec): void {
 /** Register compiler-owned dormant static hosts for scriptless components (`th === 1`). */
 export function staticHosts(): void {
   aotStaticHostBridge?.setHook(defineStaticHostFor);
-  for (const [tag, spec] of aotRegistry) {
-    defineStaticHostFor(tag, spec);
-  }
+  for (const [tag, spec] of aotRegistry) defineStaticHostFor(tag, spec);
 }

@@ -669,6 +669,9 @@ function drainDeferred(ancestor: AotElement, visit: (child: AotElement) => void)
   return true;
 }
 
+const isStreamed = (el: Element): boolean =>
+  el.hasAttribute(STREAMED_HOST_ATTR) && isStreamingHydrationMode();
+
 function releaseBarriers(ancestor: AotElement): void {
   if (!drainDeferred(ancestor, (c) => { barrierQueue.push(c); }) || drainingBarriers) return;
   drainingBarriers = true;
@@ -678,13 +681,10 @@ function releaseBarriers(ancestor: AotElement): void {
       const child = barrierQueue[barrierCursor]!;
       barrierQueue[barrierCursor++] = undefined;
       if (child.isConnected && !child['$h']) {
-        const sp = specOf(child);
-        if (sp) {
-          try {
-            mountHost(child, sp, true, false);
-          } catch (error) {
-            (errors ??= []).push(error);
-          }
+        try {
+          recheckDeferredBarrier(child);
+        } catch (error) {
+          (errors ??= []).push(error);
         }
       }
     }
@@ -914,12 +914,7 @@ export class AotElement extends HTMLElement implements AotHost {
       }
       return;
     }
-    if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
-      && !this.$mp
-      && this.hasAttribute(STREAMED_HOST_ATTR)
-      && isStreamingHydrationMode()
-    ) {
+    if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && !this.$mp && isStreamed(this)) {
       takePreUpgrade(this);
       this.$deferredSSR = this.$ready = true;
       resumeStreamingRoot?.(this);
@@ -1132,8 +1127,7 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (
       if (
         (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8))
         && !isStreamedLazyActivation(this as unknown as Parameters<typeof isStreamedLazyActivation>[0])
-        && isStreamingHydrationMode()
-        && this.hasAttribute(STREAMED_HOST_ATTR)
+        && isStreamed(this)
         && tryStreamedLazy(this, spec, state)
       ) return;
       this['$lm'] = undefined;
@@ -1161,10 +1155,10 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
       state?: Record<string, unknown>,
       bypassAncestor?: Element,
     ): ActivationOutcome {
-      if (!this.$deferredSSR) {
-        if (!this.hasAttribute(STREAMED_HOST_ATTR)) return ACTIVATION_ACTIVATED;
-        this.$deferredSSR = this['$ready'] = true;
+      if (this['$h'] || !(this.$deferredSSR || this.hasAttribute(STREAMED_HOST_ATTR))) {
+        return ACTIVATION_ACTIVATED;
       }
+      this.$deferredSSR = this['$ready'] = true;
       const spec = specOf(this);
       if (!spec) {
         if (wbag()?._sl) {
@@ -1175,18 +1169,16 @@ if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) {
         return ACTIVATION_MISSING_TEMPLATE;
       }
       this['$s'] = spec;
-      if (!this['$sb']()) {
-        installStyles(this, spec, false, this.shadowRoot ?? this, true);
-        primeBoot(this, state);
-        return ACTIVATION_STATIC_HOST_OPT_OUT;
-      }
       if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
         const barrier = nearestBarrier(this, bypassAncestor);
         if (barrier) {
-          primeBoot(this, state, 1);
+          if (this['$sb']()) primeBoot(this, state, 1);
           registerBarrier(this, barrier);
           return ACTIVATION_ANCESTOR_BARRIER;
         }
+      }
+      if (!(this['$sb'] as (a?: 1 | 2, b?: Record<string, unknown>) => boolean)(1, state)) {
+        return this['$h'] ? ACTIVATION_ACTIVATED : ACTIVATION_STATIC_HOST_OPT_OUT;
       }
       if (
         (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
@@ -1241,13 +1233,11 @@ function setHostKey(host: AotElement, key: string, value: unknown, own?: boolean
 
 function recheckDeferredBarrier(host: AotElement): void {
   detachBarrier(host);
+  if ((typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 8)) && isStreamed(host)) return void resumeStreamingRoot?.(host);
   const barrier = nearestBarrier(host);
-  if (barrier) {
-    registerBarrier(host, barrier);
-  } else {
-    const sp = specOf(host);
-    if (sp) mountHost(host, sp, true, false);
-  }
+  if (barrier) return registerBarrier(host, barrier);
+  const sp = specOf(host);
+  if (sp && (host['$sb'] as (a?: 1 | 2) => boolean)(2)) mountHost(host, sp, true, false);
 }
 
 function captureDescendant(host: AotElement, state: Record<string, unknown>, explicit = false): void {
@@ -1410,7 +1400,7 @@ function mountHost(
       componentStyleRuntime?.cb?.(root.children);
       root.replaceChildren(...retained);
     } else if (shadow) { root = shadow; isSSR = true; }
-    else if (!shadowInit && host.firstChild) isSSR = true;
+    else if (!shadowInit && (host.firstChild || forceSSR)) isSSR = true;
     else if (renderShadow) { freshShadow = !shadow; root = renderShadow; }
 
     if ((isSSR || forceSSR) && !reconnecting) host['$sr'] = true;
@@ -1874,11 +1864,11 @@ function activateAotRuntime(phase2?: 1): void {
       Base: AotElement,
       define: defineAotConstructor,
       mount: mountHost as (h: HTMLElement, sp: AotComponentSpec, f: boolean, r: boolean) => void,
-      prime: (h, sp) => {
+      prime: (h, sp, boot, force) => {
         const el = h as AotElement;
         el['$s'] = sp;
         if (!sp.sd || el.shadowRoot) installStyles(el, sp, false, el.shadowRoot ?? el, true);
-        primeBoot(el, wbag()?.state ?? deferredStaticBoot);
+        primeBoot(el, force ? boot : (wbag()?.state ?? deferredStaticBoot), force);
       },
       attrRoot: specRootForAttribute,
       hasPending: hasPendingDefinition,
