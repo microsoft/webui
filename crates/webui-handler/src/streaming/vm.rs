@@ -796,6 +796,9 @@ impl ContinuationVm {
                     }
                     self.process_signal(value, flags, handler, context)?;
                 }
+                CompactOp::Message(msg_idx) => {
+                    handler.process_message(msg_idx, context)?;
+                }
                 CompactOp::Attribute { .. } | CompactOp::AttributeExt(_) => {
                     handler.process_attribute_op(op, context)?;
                 }

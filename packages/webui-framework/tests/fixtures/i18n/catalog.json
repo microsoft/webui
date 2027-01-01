@@ -1,0 +1,28 @@
+{
+  "app.heading": "Immutable Localization",
+  "fixed.before": "Known prefix: ",
+  "fixed.after": " (fixed suffix)",
+  "empty": "",
+  "echo": "{value}",
+  "quote.banner": "Notice: {text}",
+  "downloads.remove": "Remove {name}",
+  "files.count": {
+    "=0": "No files selected",
+    "one": "{count} file selected",
+    "other": "{count} files selected"
+  },
+  "results.summary": "Query \"{query}\" matched {count} for {query} ({count} total)",
+  "special.echo": "<safe & \"quoted\">: {value}",
+  "attr.title": "Workspace summary",
+  "attr.placeholder": "Search downloads...",
+  "details.heading": "Details panel",
+  "details.status": "Active target: {name}",
+  "row.prefix": "Item",
+  "lazy.heading": "Lazy Localization Panel",
+  "lazy.body": "Opened for {name}",
+  "lazy.count": {
+    "=0": "Zero queued",
+    "one": "{count} queued",
+    "other": "{count} queued"
+  }
+}

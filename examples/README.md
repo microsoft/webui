@@ -18,6 +18,7 @@ Current entries:
 | `app/contact-book-manager` | Full CRUD contact manager with WebUI Framework + router + Node API |
 | `app/component-assets` | No-router WebUI Framework app that lazy-loads a static component asset on demand |
 | `app/lazy-ui` | Native popover and dialog with inline lazy bodies, build-time template packs, bundler-split region scripts, scoped `$prefetch`, failure handling, and cancellation |
+| `app/i18n` | Immutable build-time message markers (`{{@key}}`) in English and Spanish with SSR, live numeric plurals, reordered arguments, quoted vs. scoped values, and per-scope client packs |
 | `app/commerce` | WebUI Framework hydration app with a Rust backend for commerce demo app, dozens of controls |
 | `app/routes` | Nested declarative routing demo showing 4-level deep routes, full server side and client handoff |
 | `app/service-worker` | Static/CDN service worker app using `webui_wasm_handler` to stream WASM-rendered chunks from public API state |
@@ -46,6 +47,7 @@ cargo xtask dev calculator
 cargo xtask dev contact-book-manager
 cargo xtask dev component-assets
 cargo xtask dev lazy-ui
+cargo xtask dev i18n
 cargo xtask dev todo-webui
 ```
 

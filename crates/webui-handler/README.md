@@ -75,8 +75,8 @@ traversal still requires a unique string or numeric `key`.
 
 ## Cargo features
 
-By default, `microsoft-webui-handler` enables `streaming-tape`, `fast-plugins`,
-`derive`, and `serde-json`.
+By default, `microsoft-webui-handler` enables `streaming-tape`,
+`fast-plugins`, `compiler-ir`, `derive`, and `serde-json`.
 
 - `serde-json` *(default)*: Enables `serde` and `serde_json::Value` host APIs
   (`Protocol::render_partial`, `Protocol::prepare_partial`, and `Value`-backed

@@ -247,6 +247,100 @@ fn handler_loop_scaling_bench(c: &mut Criterion) {
     group.finish();
 }
 
+fn handler_localized_rows(c: &mut Criterion) {
+    use webui_protocol::i18n::{MessageArg, MessageUse, MessageValue};
+    use webui_protocol::web_ui_fragment::Fragment;
+
+    let message = |path: Option<&str>| WebUIFragment {
+        fragment: Some(Fragment::Message(Box::new(MessageUse {
+            key: "label".into(),
+            slot: 0,
+            args: path
+                .into_iter()
+                .map(|p| MessageArg {
+                    name: String::new(),
+                    value: MessageValue::Path(p.into()),
+                })
+                .collect(),
+        }))),
+    };
+    let mut group = c.benchmark_group("handler_localized_rows");
+    let mut state = build_state(2000);
+    state["strings"] = json!({"label":"Open"});
+    let handler = WebUIHandler::new();
+    for (name, fragment, program) in [
+        ("literal", WebUIFragment::raw("Open"), None),
+        (
+            "dictionary",
+            WebUIFragment::signal("strings.label", false),
+            None,
+        ),
+        ("prepared_static_slot", message(None), Some(json!("Open"))),
+        (
+            "preformatted",
+            WebUIFragment::signal("item.name", false),
+            None,
+        ),
+        (
+            "prepared_parameter",
+            message(Some("item.id")),
+            Some(json!(["Item ", 0, ""])),
+        ),
+        (
+            "prepared_plural",
+            message(Some("item.id")),
+            Some(json!({"n":0,"one":["Item ",0,""],"other":["Item ",0,""]})),
+        ),
+    ] {
+        let mut ir = WebUIProtocol {
+            build_id: "bench".into(),
+            ..Default::default()
+        };
+        ir.fragments.insert(
+            "index.html".into(),
+            FragmentList {
+                fragments: vec![WebUIFragment::for_loop("item", "items", "row")],
+                ..Default::default()
+            },
+        );
+        ir.fragments.insert(
+            "row".into(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<p>"),
+                    fragment,
+                    WebUIFragment::raw("</p>"),
+                ],
+                ..Default::default()
+            },
+        );
+        let protocol = Protocol::new(ir);
+        let pack = program.map(|program| {
+            let json = json!({"id":"bench","locale":"en","messages":[program]});
+            protocol
+                .prepare_locale_pack(&json.to_string())
+                .unwrap_or_else(|e| panic!("prepare benchmark locale: {e}"))
+        });
+        let mut options = RenderOptions::new("index.html", "/");
+        options.locale_pack = pack.as_ref();
+        let mut writer = BenchWriter::new(48 * 1024);
+        handler
+            .render(&protocol, &state, &options, &mut writer)
+            .unwrap_or_else(|e| panic!("localized warmup: {e}"));
+        group.throughput(Throughput::Bytes(writer.len() as u64));
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                writer.clear();
+                handler
+                    .render(&protocol, black_box(&state), &options, &mut writer)
+                    .unwrap_or_else(|e| panic!("localized render: {e}"));
+                black_box(writer.len())
+            })
+        });
+    }
+    group.finish();
+}
+
 fn build_condition_protocol() -> Protocol {
     let mut fragments = HashMap::new();
 
@@ -709,6 +803,7 @@ criterion_group!(
     benches,
     handler_plugin_fast_bench,
     handler_loop_scaling_bench,
+    handler_localized_rows,
     handler_condition_variety_bench,
     handler_nested_components_bench,
     handler_state_depth_bench,

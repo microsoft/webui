@@ -30,6 +30,7 @@ pub struct ReactiveReadTriggers {
     pub(super) conditionals: Vec<ReactiveConditionalEdge>,
     pub(super) repeats: Vec<ReactiveRepeatEdge>,
     pub(super) mixed_bindings: Vec<ReactiveMixedBinding>,
+    pub(super) message_nodes: Vec<u32>,
     pub(super) child_uses: Vec<ChildUseTrigger>,
     pub(super) complex_prop_reads: Vec<ReadRef>,
 }
@@ -114,6 +115,7 @@ struct Compiler<'a> {
     conditionals: Vec<ReactiveConditionalEdge>,
     pending_repeats: Vec<PendingRepeat<'a>>,
     mixed_bindings: Vec<ReactiveMixedBinding>,
+    message_nodes: Vec<u32>,
     child_uses: Vec<ChildUseTrigger>,
     complex_prop_reads: Vec<ReadRef>,
     remaining: usize,
@@ -130,6 +132,7 @@ pub(super) fn compile(owner: &str, meta: &TemplateMeta) -> Result<CompiledHydrat
         conditionals: Vec::new(),
         pending_repeats: Vec::new(),
         mixed_bindings: Vec::new(),
+        message_nodes: Vec::new(),
         child_uses: Vec::new(),
         complex_prop_reads: Vec::new(),
         remaining: MAX_PLAN_ENTRIES,
@@ -241,10 +244,21 @@ impl<'a> Compiler<'a> {
     ) -> Option<()> {
         reads.clear();
         for part in parts {
-            if let CompiledAttrPart::Dynamic(path) = part {
-                if let Some(read) = self.read_ref(section, path, false, false)? {
-                    reads.push(read);
+            match part {
+                CompiledAttrPart::Dynamic(path) => {
+                    if let Some(read) = self.read_ref(section, path, false, false)? {
+                        reads.push(read);
+                    }
                 }
+                CompiledAttrPart::Message(msg) => {
+                    for path in msg.paths() {
+                        if let Some(read) = self.read_ref(section, path, false, false)? {
+                            reads.push(read);
+                            self.message_nodes.push(read.0);
+                        }
+                    }
+                }
+                CompiledAttrPart::Static(_) => {}
             }
         }
         if has_distinct_nodes(reads) {
@@ -478,6 +492,8 @@ impl<'a> Compiler<'a> {
             (&mut self.child_uses, &mut self.complex_prop_reads),
         );
 
+        self.message_nodes.sort_unstable();
+        self.message_nodes.dedup();
         Some(CompiledHydrationReads {
             plan: HydrationReadPlan {
                 nodes: self.nodes,
@@ -492,6 +508,7 @@ impl<'a> Compiler<'a> {
                 conditionals: self.conditionals,
                 repeats,
                 mixed_bindings: self.mixed_bindings,
+                message_nodes: self.message_nodes,
                 child_uses: self.child_uses,
                 complex_prop_reads: self.complex_prop_reads,
             },

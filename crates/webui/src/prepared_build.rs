@@ -483,11 +483,16 @@ impl PreparedBuild {
         inherit_fragment_state(&mut self.raw);
         self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
-        let js_client_output = if let Some(prepared) = self.js_client_output.take() {
+        let mut js_client_output = if let Some(prepared) = self.js_client_output.take() {
             Some(prepared)
         } else {
             emit_default_js_client(&self.options, &self.raw, &self.lazy_pack_files)?
         };
+        let i18n_manifest = crate::I18nManifest::from_build(
+            &self.raw.protocol.build_id,
+            self.raw.server_messages,
+            js_client_output.as_mut(),
+        );
         let mut client_fragment_templates = std::collections::BTreeMap::new();
         if self.options.plugin == Some(Plugin::WebUI) {
             // Sync in-memory build artifacts (`component_templates` / `client_fragment_templates`)
@@ -547,6 +552,7 @@ impl PreparedBuild {
         Ok(BuildResult {
             protocol: self.raw.protocol,
             protocol_bytes,
+            i18n_manifest,
             css_files: self.raw.css_files,
             css_manifest: self.raw.css_manifest,
             component_asset_files: self.raw.component_asset_files,

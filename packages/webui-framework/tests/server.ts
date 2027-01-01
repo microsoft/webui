@@ -418,6 +418,18 @@ startFixtureServer({
       }
     }
 
+    // Serve compiled client i18n scope packs beside their page.
+    // URL pattern: /<fixture-name>/_webui/i18n/<scope-id>.json
+    const i18nPack = url.pathname.match(/^\/([^/]+)\/_webui\/i18n\/([^/]+)\.json$/);
+    if (i18nPack) {
+      const scopeId = decodeURIComponent(i18nPack[2]);
+      const content = rendered.get(i18nPack[1])?.i18nPacks?.get(scopeId);
+      if (content !== undefined) {
+        send(200, content, 'application/json; charset=utf-8');
+        return true;
+      }
+    }
+
     // Serve Link-mode CSS files emitted by pipeline-rendered fixtures.
     const style = url.pathname.match(/^\/([^/]+)\/([^/]+\.css)$/);
     if (style) {

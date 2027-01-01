@@ -172,6 +172,18 @@ const SUITES: &[PlaywrightSuite] = &[
         reads_browsers_env: false,
     },
     PlaywrightSuite {
+        name: "i18n",
+        dir: "examples/app/i18n",
+        ports: &[3025, 3015],
+        scripts: &["start:api", "start:server"],
+        build_client: false,
+        pre_script: Some("build"),
+        test_script: "test",
+        update_snapshots_script: "test:update-snapshots",
+        supported_browsers: &["chromium"],
+        reads_browsers_env: false,
+    },
+    PlaywrightSuite {
         name: "todo-webui",
         dir: "examples/app/todo-webui",
         ports: &[3006],

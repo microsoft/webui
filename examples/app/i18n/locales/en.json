@@ -1,0 +1,40 @@
+{
+  "page.title": "Release Queue — WebUI i18n",
+  "page.heading": "Release Queue",
+  "page.subtitle": "Immutable build-time message markers with per-scope packs.",
+  "nav.label": "Language",
+  "nav.english": "English",
+  "nav.spanish": "Spanish",
+  "badge.channel": "Track: {name}",
+  "queue.summary": {
+    "=0": "No packages queued",
+    "one": "{count} package queued",
+    "other": "{count} packages queued"
+  },
+  "queue.status": {
+    "=0": "{owner} has no active packages",
+    "one": "{owner} has {count} active package",
+    "other": "{owner} has {count} active packages"
+  },
+  "queue.empty": "Queue is empty. Add a package to resume.",
+  "controls.inputPlaceholder": "Package name (e.g. webui-cli)",
+  "controls.inputLabel": "New package name",
+  "controls.add": "Add package",
+  "controls.switchChannel": "Switch track",
+  "controls.clear": "Clear queue",
+  "controls.clearTitle": "Remove all queued packages",
+  "controls.showDetails": "Show release policy",
+  "controls.hideDetails": "Hide release policy",
+  "item.meta": "v{version} by {author}",
+  "item.remove": "Remove",
+  "item.removeAria": "Remove {name}",
+  "safety.literal": "Literal text <b>not HTML</b>: {sample}",
+  "details.heading": "Release retention policy",
+  "details.retention": {
+    "=0": "No archive retention",
+    "one": "Retained for {count} day",
+    "other": "Retained for {count} days"
+  },
+  "details.extend": "Extend +1 day",
+  "details.scopeNote": "Mode: {mode}"
+}

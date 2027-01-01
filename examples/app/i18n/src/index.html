@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="{{language}}" dir="{{textdirection}}" data-i18n-release="{{i18nRelease}}">
+<head>
+  <meta charset="utf-8">
+  <base href="{{basePath}}">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{@page.title}}</title>
+  <style>
+    :root { /*{{{tokens.light}}}*/ color-scheme: light; }
+    @media (prefers-color-scheme: dark) {
+      :root { /*{{{tokens.dark}}}*/ color-scheme: dark; }
+    }
+    body {
+      margin: 0;
+      background: var(--color-neutral-50);
+      color: var(--color-neutral-800);
+      font-family: var(--font-family-base);
+      font-size: var(--font-size-l);
+      line-height: var(--line-height-base);
+    }
+  </style>
+</head>
+<body>
+  <release-queue></release-queue>
+  <script type="module" src="./index.js"></script>
+</body>
+</html>

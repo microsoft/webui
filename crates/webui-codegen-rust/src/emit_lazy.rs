@@ -60,6 +60,10 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
             "    route_children: &'static [aot::routes::StaticRouteNode],"
         );
     }
+    let source = lazy_locale_param(analyzed);
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "    locale_pack: &'state aot::PreparedLocalePack,");
+    }
     let _ = writeln!(out, "}}\n");
 
     let _ = writeln!(
@@ -69,7 +73,7 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "    #[inline]");
     let _ = writeln!(
         out,
-        "    fn new(root: aot::StateRef<'state>, request_path: &'opt str) -> Self {{"
+        "    fn new(root: aot::StateRef<'state>, request_path: &'opt str{source}) -> Self {{"
     );
     let _ = writeln!(out, "        Self {{");
     let _ = writeln!(out, "            root,");
@@ -81,6 +85,9 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     if analyzed.has_routes {
         let _ = writeln!(out, "            route_base_segs: 0,");
         let _ = writeln!(out, "            route_children: &[],");
+    }
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "            locale_pack,");
     }
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}\n");
@@ -125,16 +132,30 @@ fn emit_lazy_ctx(out: &mut String, analyzed: &AnalyzedProtocol) {
     let _ = writeln!(out, "}}\n");
 }
 
+fn lazy_locale_param(analyzed: &AnalyzedProtocol) -> &'static str {
+    if analyzed.message_masks.is_empty() {
+        ""
+    } else {
+        ", locale_pack: &'state aot::PreparedLocalePack"
+    }
+}
+
 fn emit_select_lazy_for_entry(out: &mut String, analyzed: &AnalyzedProtocol) {
     let lazy_words = analyzed.lazy_bit_words;
+    let source = lazy_locale_param(analyzed);
+    let arg = if source.is_empty() {
+        ""
+    } else {
+        ", locale_pack"
+    };
     let _ = writeln!(out, "#[allow(dead_code, unused_mut)]");
     let _ = writeln!(
         out,
-        "fn select_lazy_for_entry(entry_id: &str, root: aot::StateRef<'_>, request_path: &str) -> aot::Result<[u64; {lazy_words}]> {{"
+        "fn select_lazy_for_entry<'state>(entry_id: &str, root: aot::StateRef<'state>, request_path: &str{source}) -> aot::Result<[u64; {lazy_words}]> {{"
     );
     let _ = writeln!(
         out,
-        "    let mut ctx = LazySelectCtx::new(root, request_path);"
+        "    let mut ctx = LazySelectCtx::new(root, request_path{arg});"
     );
     let _ = writeln!(out, "    match entry_id {{");
     for entry_id in &analyzed.entry_targets {
@@ -780,11 +801,34 @@ impl<'a, 'out> LazyBodyEmitter<'a, 'out> {
                     self.out,
                     "{inner}let mut {buf_var} = String::with_capacity({cap});"
                 );
-                emit_template_attr_fill(self.out, inner, &buf_var, &tmpl_list.fragments, scope);
-                let _ = writeln!(
+                let localized = tmpl_list
+                    .fragments
+                    .iter()
+                    .any(|frag| matches!(frag.fragment, Some(Fragment::Message(_))));
+                if localized {
+                    // Defer the entire prop, not just the message: a literal
+                    // prefix or a same-named root must not activate the gate.
+                    let _ = writeln!(self.out, "{inner}__props_{var_id}.{field} = 'attr: {{");
+                }
+                emit_template_attr_fill(
                     self.out,
-                    "{inner}__props_{var_id}.{field} = aot::PropValue::Value(aot::StateRef::str(&{buf_var}));"
+                    (inner, &buf_var),
+                    &tmpl_list.fragments,
+                    scope,
+                    localized,
                 );
+                if localized {
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}    aot::PropValue::Value(aot::StateRef::str(&{buf_var}))"
+                    );
+                    let _ = writeln!(self.out, "{inner}}};");
+                } else {
+                    let _ = writeln!(
+                        self.out,
+                        "{inner}__props_{var_id}.{field} = aot::PropValue::Value(aot::StateRef::str(&{buf_var}));"
+                    );
+                }
             }
             return;
         }

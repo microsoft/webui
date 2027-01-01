@@ -3,11 +3,14 @@
 
 import { types } from "node:util";
 import { addonInstallHelp, loadBinding } from "./binding.js";
+import type { I18nLocalePack } from "./build.js";
 
 // ── Types ────────────────────────────────────────────────────────────
 
 /** Options for rendering a protocol. */
 export interface RenderOptions {
+  /** Prepared translations, required for builds with server messages. */
+  localePack?: PreparedLocalePack;
   /** Fragment ID to start rendering from (default: "index.html"). */
   entry?: string;
   /** URL path to match routes against (default: "/"). */
@@ -83,6 +86,8 @@ export interface StreamStep {
 
 /** Per-response settings for a host-driven streaming session. */
 export interface StreamOptions {
+  /** Immutable server translations pinned through the final boundary. */
+  localePack?: PreparedLocalePack;
   /** Fragment ID to start rendering from (default: "index.html"). */
   entry?: string;
   /** URL path to match routes against (default: "/"). */
@@ -133,6 +138,7 @@ interface NativeAddon {
 type NativeStateJson = string | Uint8Array;
 
 interface NativeRenderExtraOptions {
+  localePack?: PreparedLocalePack;
   requestPath?: string;
   nonce?: string;
   headInject?: string;
@@ -149,6 +155,8 @@ interface NativeProtocol {
     options?: NativeRenderExtraOptions,
   ): Buffer;
   prepareState(stateJson: NativeStateJson): PreparedState;
+  prepareLocalePack(serverJson: NativeStateJson): PreparedLocalePack;
+  prepareLocalePackAsync(serverJson: NativeStateJson): Promise<PreparedLocalePack>;
   renderPrepared(
     state: PreparedState,
     entry: string,
@@ -188,19 +196,19 @@ interface NativeProtocol {
   streamResponse(
     entry: string,
     requestPath: string,
-    options?: {
-      nonce?: string;
-      headInject?: string;
-      bodyInject?: string;
-      inventory?: string;
-      styleInventory?: string;
-    },
+    options?: NativeRenderExtraOptions,
   ): NativeStreamingSession;
   renderPartial(
     stateJson: NativeStateJson,
     entryId: string,
     requestPath: string,
     inventoryHex: string,
+  ): string;
+  renderPartialWithLocale(
+    stateJson: NativeStateJson,
+    entryId: string,
+    requestPath: string,
+    options: NativeRenderExtraOptions,
   ): string;
   tokens(): string[];
   isSharded?(): boolean;
@@ -222,7 +230,7 @@ interface NativePreparedShardRoute {
   isReady(): boolean;
   refresh(): boolean;
   render(stateJson: NativeStateJson, options?: NativeRenderExtraOptions): Buffer;
-  renderPartial(stateJson: NativeStateJson, styleInventory: string): string;
+  renderPartial(stateJson: NativeStateJson, styleInventory: string, localePack?: PreparedLocalePack): string;
   release?(): void;
   free?(): void;
 }
@@ -237,6 +245,13 @@ declare const preparedStateBrand: unique symbol;
  */
 export interface PreparedState {
   readonly [preparedStateBrand]: never;
+}
+
+declare const preparedLocalePackBrand: unique symbol;
+
+/** Immutable native server translations returned by {@link Protocol.prepareLocalePack}. */
+export interface PreparedLocalePack {
+  readonly [preparedLocalePackBrand]: never;
 }
 
 type NativeStreamingState = PreparedState | NativeStateJson;
@@ -324,17 +339,18 @@ function extractExtraRenderOptions(
   options?: RenderOptions,
 ): NativeRenderExtraOptions | undefined {
   if (!options) return undefined;
-  const { nonce, headInject, bodyInject, inventory, styleInventory } = options;
+  const { nonce, headInject, bodyInject, inventory, styleInventory, localePack } = options;
   if (
     nonce === undefined &&
     headInject === undefined &&
     bodyInject === undefined &&
     inventory === undefined &&
-    styleInventory === undefined
+    styleInventory === undefined &&
+    localePack === undefined
   ) {
     return undefined;
   }
-  return { nonce, headInject, bodyInject, inventory, styleInventory };
+  return { nonce, headInject, bodyInject, inventory, styleInventory, localePack };
 }
 
 const NATIVE_WRAP = Symbol("webui.nativeProtocol");
@@ -393,6 +409,25 @@ export class Protocol {
     const prepared = this.#native.prepareState(encodeStateInput(state));
     preparedStates.add(prepared);
     return prepared;
+  }
+
+  /**
+   * Prepare compiled `server.json` once per build, release, locale and wording
+   * variant. The native handle does not retain or observe the JS input.
+   */
+  prepareLocalePack(server: I18nLocalePack | string | Uint8Array): PreparedLocalePack {
+    if (typeof this.#native.prepareLocalePack !== "function") {
+      throw new Error(`[webui] Native addon does not support prepareLocalePack(). ${addonInstallHelp()}`);
+    }
+    return this.#native.prepareLocalePack(encodeStateInput(server));
+  }
+
+  /** Snapshot compiled JSON and prepare it off the event loop on a cache miss. */
+  async prepareLocalePackAsync(serverJson: string | Uint8Array): Promise<PreparedLocalePack> {
+    if (typeof this.#native.prepareLocalePackAsync !== "function") {
+      throw new Error(`[webui] Native addon does not support prepareLocalePackAsync(). ${addonInstallHelp()}`);
+    }
+    return this.#native.prepareLocalePackAsync(encodeStateInput(serverJson));
   }
 
   /** Render a prepared state snapshot without serializing or parsing it again. */
@@ -470,7 +505,16 @@ export class Protocol {
     entryId: string,
     requestPath: string,
     inventoryHex: string,
+    localePack?: PreparedLocalePack,
   ): string {
+    if (localePack !== undefined) {
+      return this.#native.renderPartialWithLocale(
+        encodeStateInput(state),
+        entryId,
+        requestPath,
+        { localePack, styleInventory: inventoryHex },
+      );
+    }
     return this.#native.renderPartial(
       encodeStateInput(state),
       entryId,
@@ -626,8 +670,8 @@ export class PreparedShardRoute {
   }
 
   /** Produce a partial-navigation JSON response using the pinned view. */
-  renderPartial(state: object | string | Uint8Array, styleInventory = ""): string {
-    return this.#native.renderPartial(encodeStateInput(state), styleInventory);
+  renderPartial(state: object | string | Uint8Array, styleInventory = "", localePack?: PreparedLocalePack): string {
+    return this.#native.renderPartial(encodeStateInput(state), styleInventory, localePack);
   }
 
   /** Deterministically release this route's shard reservations. */

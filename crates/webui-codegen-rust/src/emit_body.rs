@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use webui_handler::aot_runtime::codegen;
+use webui_protocol::i18n::{MessageUse, MessageValue};
 use webui_protocol::web_ui_fragment::Fragment;
 use webui_protocol::{
     condition_expr, ComponentWorkPolicy, ConditionExpr, CssStrategy, WebUIFragment,
@@ -161,6 +162,20 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
 
     fn flush_lit(&mut self, indent: &str) {
         self.lit.flush(self.out, indent);
+    }
+
+    fn emit_message_write_escaped(
+        &mut self,
+        indent: &str,
+        msg: &MessageUse,
+        scope: &LexicalScope<'_>,
+    ) {
+        let args_expr = format_message_args_expr(msg, scope);
+        let _ = writeln!(
+            self.out,
+            "{indent}ctx.locale_pack.write_escaped({}u32, {args_expr}, out)?;",
+            msg.slot
+        );
     }
 
     /// Emit code for a fragment list slice iteratively (with explicit stack for
@@ -369,6 +384,18 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                             writeln!(self.out, "{ind}ctx.raw_index = __ri + 1;");
                                     }
                                 }
+                            }
+                            Some(Fragment::Message(msg)) => {
+                                for path in msg.paths() {
+                                    self.materialize_cse_for_path(
+                                        &ind,
+                                        path,
+                                        &mut scope,
+                                        &cse_candidates,
+                                    );
+                                }
+                                self.flush_lit(&ind);
+                                self.emit_message_write_escaped(&ind, msg, &scope);
                             }
                             Some(Fragment::Attribute(attr)) => {
                                 if attr.attr_start {
@@ -1072,7 +1099,13 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                     self.out,
                     "{indent}let mut {buf_var} = String::with_capacity({cap});"
                 );
-                emit_template_attr_fill(self.out, indent, &buf_var, &tmpl_list.fragments, scope);
+                emit_template_attr_fill(
+                    self.out,
+                    (indent, &buf_var),
+                    &tmpl_list.fragments,
+                    scope,
+                    false,
+                );
                 let prefix = format!(" {}=\"", attr.name);
                 let _ = writeln!(
                     self.out,
@@ -1116,6 +1149,13 @@ impl<'a, 'out> BodyEmitter<'a, 'out> {
                                 self.out,
                                 "{indent}if let Some(__v) = {path_expr} {{ aot::write_signal_escaped(out, __v)?; }}"
                             );
+                        }
+                        Some(Fragment::Message(msg)) => {
+                            for path in msg.paths() {
+                                self.materialize_cse_for_path(indent, path, scope, cse_candidates);
+                            }
+                            self.flush_lit(indent);
+                            self.emit_message_write_escaped(indent, msg, scope);
                         }
                         _ => {}
                     }
@@ -1687,6 +1727,11 @@ fn collect_cse_candidates(
                 Some(Fragment::Signal(sig)) if !(sig.raw && sig.value.starts_with("}}}webui:")) => {
                     bump_cse_path(&sig.value, &mut counts);
                 }
+                Some(Fragment::Message(msg)) => {
+                    for path in msg.paths() {
+                        bump_cse_path(path, &mut counts);
+                    }
+                }
                 Some(Fragment::Attribute(attr)) => {
                     if let Some(cond) = &attr.condition_tree {
                         bump_cse_cond(cond, &mut counts);
@@ -1781,6 +1826,11 @@ fn collect_loop_dotted_fields(protocol: &WebUIProtocol, frag_id: &str, item: &st
             match frag.fragment.as_ref() {
                 Some(Fragment::Signal(sig)) if !(sig.raw && sig.value.starts_with("}}}webui:")) => {
                     record_dotted_field(&sig.value, &prefix, &mut fields);
+                }
+                Some(Fragment::Message(msg)) => {
+                    for path in msg.paths() {
+                        record_dotted_field(path, &prefix, &mut fields);
+                    }
                 }
                 Some(Fragment::Attribute(attr)) => {
                     if let Some(cond) = &attr.condition_tree {
@@ -1936,12 +1986,30 @@ fn emit_shared_subfragment_call(
     }
 }
 
+fn format_message_args_expr(msg: &MessageUse, scope: &LexicalScope<'_>) -> String {
+    if msg.is_static() {
+        return "&[]".to_owned();
+    }
+    let mut out = String::from("&[");
+    for (idx, arg) in msg.args.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        match &arg.value {
+            MessageValue::Path(path) => out.push_str(&emit_path_expr(path, scope)),
+            MessageValue::Text(_) | MessageValue::Number(_) => out.push_str("None"),
+        }
+    }
+    out.push(']');
+    out
+}
+
 pub(crate) fn emit_template_attr_fill(
     out: &mut String,
-    indent: &str,
-    buf_expr: &str,
+    (indent, buf_expr): (&str, &str),
     fragments: &[WebUIFragment],
     scope: &LexicalScope<'_>,
+    speculative: bool,
 ) {
     for frag in fragments {
         match frag.fragment.as_ref() {
@@ -1959,6 +2027,22 @@ pub(crate) fn emit_template_attr_fill(
                     "{indent}if let Some(__v) = {path_expr} {{ aot::append_signal_to_string(&mut {buf_expr}, __v); }}"
                 );
             }
+            Some(Fragment::Message(msg)) => {
+                let args_expr = format_message_args_expr(msg, scope);
+                if speculative {
+                    let _ = writeln!(
+                        out,
+                        "{indent}if !ctx.locale_pack.append_if_ready({}u32, {args_expr}, &mut {buf_expr})? {{ break 'attr aot::PropValue::Absent; }}",
+                        msg.slot
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{indent}ctx.locale_pack.append_raw({}u32, {args_expr}, &mut {buf_expr})?;",
+                        msg.slot
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -1969,7 +2053,7 @@ pub(crate) fn estimate_template_attr_cap(fragments: &[WebUIFragment]) -> usize {
         .iter()
         .map(|f| match f.fragment.as_ref() {
             Some(Fragment::Raw(raw)) => raw.value.len(),
-            Some(Fragment::Signal(_)) => 32,
+            Some(Fragment::Signal(_)) | Some(Fragment::Message(_)) => 32,
             _ => 0,
         })
         .sum()

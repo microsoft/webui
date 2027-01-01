@@ -46,6 +46,11 @@ impl PreparedCodegenProtocol {
         build_component_index(&self.compact)
     }
 
+    /// Live operand positions by server slot for the generated locale preparer.
+    pub fn message_masks(&self) -> Result<Box<[u16]>> {
+        Ok(self.compact.body.message_masks()?)
+    }
+
     /// Deterministic style-resource → style-inventory bit-index map.
     #[must_use]
     pub fn style_resource_index(&self, comp_index: &HashMap<String, u32>) -> HashMap<String, u32> {

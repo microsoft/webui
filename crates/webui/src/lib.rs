@@ -29,6 +29,7 @@ mod component_assets;
 mod defined_tags;
 mod error;
 mod external_projection;
+mod i18n;
 mod lazy_defeats;
 mod lazy_report;
 mod lazy_scripts;
@@ -50,6 +51,7 @@ pub use chunk_groups::{ChunkGroup, ChunkGroupComponent, ChunkGroupKind};
 pub use component_assets::{render_component_assets, ComponentAssetFile, ComponentAssetGraph};
 pub use error::WebUIError;
 pub use external_projection::{compile_projection, ExternalProjection, ExternalProjectionError};
+pub use i18n::{compile_locale, I18nManifest, I18N_MANIFEST_FILE};
 pub use lazy_scripts::{GeneratedDeclaration, GeneratedModule, GeneratedSidecar};
 pub use prepared_build::{prepare_build, PreparedBuild};
 pub use protocol_shards::{
@@ -72,6 +74,9 @@ pub use webui_parser::codes::LAZY_STATIC_IMPORT_DEFEAT;
 pub use webui_parser::codes::NATIVE_CONTROL_ATTRIBUTE;
 pub use webui_parser::codes::UNSUPPORTED_CONDITION_OPERATORS;
 pub use webui_parser::component_modules::validate_component_module;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub use webui_protocol::i18n::valid_locale as is_valid_i18n_locale;
 pub use webui_protocol::{validate_asset_base, AssetBaseError, AssetBaseProblem};
 
 #[cfg(test)]
@@ -80,10 +85,9 @@ extern crate self as webui;
 // Re-export core types from downstream crates
 pub use style_bundle::{CssBundleTier, CssManifest, CssManifestChunk};
 pub use webui_codegen_js::{
-    emit as emit_js_ssr, emit_client as emit_js_client,
-    emit_declaration as emit_js_ssr_declaration, emit_from_bytes as emit_js_ssr_from_bytes,
-    CodegenError, JsClientFile, JsClientOptions, JsClientOutput, JsSsrOptions, JsSsrPlugin,
-    AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
+    emit as emit_js_ssr, emit_client as emit_js_client, emit_from_bytes as emit_js_ssr_from_bytes,
+    CodegenError, JsClientFile, JsClientOptions, JsClientOutput, JsSsrModule, JsSsrOptions,
+    JsSsrPlugin, AOT_ENTRY_MODULE_PATH, AOT_ROUTES_MODULE_PATH, DEFAULT_CLIENT_ENTRY,
     DEFAULT_CLIENT_RUNTIME_SPECIFIER,
 };
 #[doc(hidden)]
@@ -99,10 +103,11 @@ pub use webui_handler::{
     collect_get_route_patterns, plugin::HandlerPlugin, render_mpa_head_tags,
     with_thread_local_tape, write_mpa_head_tags, BoundaryDescriptor, BoundaryInstanceId,
     BoundaryKey, BoundaryMode, FlushWriter, HandlerError, JsonTape, JsonTapeBuf,
-    MpaNavigationConfig, OwnedJsonTape, Protocol, RenderOptions, ResponseWriter, SessionOptions,
-    SpanInstanceId, SpeculationAction, SpeculationEagerness, StateArrayRef, StateKind, StateObject,
-    StateObjectRef, StateRef, StateSeq, StateSource, StreamStatus, StreamStep, StreamingResponse,
-    StreamingSession, StreamingState, TapeError, WebUIHandler,
+    MpaNavigationConfig, OwnedJsonTape, PreparedLocalePack, Protocol, RenderOptions,
+    ResponseWriter, SessionOptions, SpanInstanceId, SpeculationAction, SpeculationEagerness,
+    StateArrayRef, StateKind, StateObject, StateObjectRef, StateRef, StateSeq, StateSource,
+    StreamStatus, StreamStep, StreamingResponse, StreamingSession, StreamingState, TapeError,
+    WebUIHandler,
 };
 #[doc(hidden)]
 pub use webui_handler::{
@@ -522,6 +527,9 @@ pub struct BuildResult {
     pub protocol: WebUIProtocol,
     /// Serialized WUP2 protocol bytes.
     pub protocol_bytes: Vec<u8>,
+    /// Language-neutral resource contracts for [`compile_locale`], only for
+    /// templates with localization markers.
+    pub i18n_manifest: Option<I18nManifest>,
     /// Component CSS files: `(filename, content)` — only components referenced in the protocol.
     pub css_files: Vec<(String, String)>,
     /// Structured manifest mapping logical CSS resources, bundled chunks, and
@@ -655,6 +663,9 @@ pub fn build_to_disk(mut options: BuildOptions, out_dir: &Path) -> Result<BuildS
             source,
         }
     })?;
+    if let Some(manifest) = &result.i18n_manifest {
+        manifest.write_to(out_dir)?;
+    }
 
     for (name, content) in &result.css_files {
         fs::write(out_dir.join(name), content).map_err(|source| WebUIError::Io {
@@ -783,6 +794,7 @@ pub(crate) struct PreparedComponentSource {
 /// Internal intermediate build output before stats are computed.
 struct RawBuildOutput {
     protocol: WebUIProtocol,
+    server_messages: webui_protocol::i18n::MessageScope,
     /// Build-time compiled template metadata JSON keyed by component tag and
     /// lazy fragment ID. Kept in memory for AOT JS client codegen, lazy-pack
     /// emission, and build-time inspection; never serialized into `protocol.bin`.
@@ -1527,6 +1539,9 @@ fn build_protocol_inner_with_sources(
         };
 
     component_asset_graph.retain_entry_protocol(&mut protocol)?;
+    // Component assets have their own client-only slots. Freeze the server
+    // slots before either the prepared client prefix or the full build ID.
+    let server_messages = protocol.assign_message_slots()?;
     if bundle_enabled && options.prune_standalone_css {
         style_bundle::prune_superseded_standalone_css(
             &protocol,
@@ -1546,6 +1561,7 @@ fn build_protocol_inner_with_sources(
 
     Ok(RawBuildOutput {
         protocol,
+        server_messages,
         template_jsons,
         unpruned_asset_protocol,
         css_files,
@@ -1638,6 +1654,9 @@ fn validate_output_file_names(
     let mut names =
         HashSet::with_capacity(2 + result.css_files.len() + result.component_asset_files.len());
     names.insert(protocol_name.to_os_string());
+    if result.i18n_manifest.is_some() && !names.insert(OsString::from(I18N_MANIFEST_FILE)) {
+        return Err(output_file_collision_error(OsStr::new(I18N_MANIFEST_FILE)));
+    }
     for (name, _) in &result.css_files {
         let file_name = OsString::from(name);
         if !names.insert(file_name.clone()) {

@@ -160,6 +160,12 @@ pub fn exit_code(err: &anyhow::Error) -> i32 {
     {
         return init.exit_code();
     }
+    if let Some(i18n) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::commands::i18n::I18nError>())
+    {
+        return i18n.exit_code();
+    }
     if let Some(cli) = err.chain().find_map(|c| c.downcast_ref::<CliError>()) {
         return i32::from(cli.exit_code());
     }

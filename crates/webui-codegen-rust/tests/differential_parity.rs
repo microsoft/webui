@@ -105,7 +105,8 @@ fn stage_consumer_harness() -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
          serde_json = {{ version = \"1\", features = [\"raw_value\"] }}\n\n\
          [build-dependencies]\n\
          microsoft-webui = {{ path = {} }}\n\
-         microsoft-webui-codegen-rust = {{ path = {} }}\n\n\
+         microsoft-webui-codegen-rust = {{ path = {} }}\n\
+         serde_json = \"1\"\n\n\
          [dev-dependencies]\n\
          criterion = \"0.8\"\n",
         toml_path(&harness_dir.join("build_fixtures.rs"))?,

@@ -73,5 +73,6 @@ export const LEVEL2_WIRE_AND_INTERNAL_SPECS: readonly string[] = [
 export const CHROMIUM_ONLY_L1_SPECS: readonly string[] = [
   'css-module/css-module.spec.ts',
   'form-associated/form-associated.spec.ts',
+  'i18n-component-assets/i18n-release.spec.ts',
   'mpa-navigation/mpa-navigation.spec.ts',
 ];

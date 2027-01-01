@@ -349,7 +349,7 @@ export interface JsSsrOptions {
 export interface JsSsrOutput {
   /** Generated ESM SSR module source (`*.ssr.mjs`). */
   code: string;
-  /** Static TypeScript declaration source (`*.ssr.d.mts`). */
+  /** TypeScript declaration source matching this module's exports (`*.ssr.d.mts`). */
   declaration: string;
 }
 
@@ -481,6 +481,86 @@ export interface CapabilityCheckResult {
   missing: MissingCapability[];
 }
 
+/** Typed value operand inside an immutable `{{@key}}` message use. */
+export type I18nMessageValue =
+  | { Path: string }
+  | { Text: string }
+  | { Number: string };
+
+/** One argument in a compiled `{{@key}}` message contract. */
+export interface I18nMessageArg {
+  /** Placeholder name, or `""` for a single positional argument. */
+  name: string;
+  /** Typed argument value (path values are erased to `""` in manifests). */
+  value: I18nMessageValue;
+}
+
+/** One deduplicated `{{@key}}` message slot in a scope contract. */
+export interface I18nMessageUse {
+  /** Literal message key without the leading `@`. */
+  key: string;
+  /** Arguments in canonical name order, or a single positional argument. */
+  args: I18nMessageArg[];
+  /** Dense 0-based slot index within its owning scope. */
+  slot: number;
+}
+
+/** Language-neutral message contract for one server or client consumer. */
+export interface I18nMessageScope {
+  /** Content digest (`sha256:<64-hex>`) or build ID; empty when unused. */
+  id: string;
+  /** Ordered message uses, indexed by `slot`. */
+  messages: I18nMessageUse[];
+}
+
+/** Build-time i18n manifest emitted when templates use `{{@key}}` markers. */
+export interface I18nManifest {
+  /** Server-side SSR message contract (`id` equals `protocol.buildId`). */
+  server: I18nMessageScope;
+  /** Client-side component message contracts keyed by `scope.id`. */
+  client: Record<string, I18nMessageScope>;
+}
+
+/** One entry in a flat JSON locale catalog: plain template or plural categories. */
+export type I18nCatalogEntry = string | Readonly<Record<string, string>>;
+
+/** Flat JSON locale catalog mapping message keys to templates or plural objects. */
+export type I18nCatalog = Readonly<Record<string, I18nCatalogEntry>>;
+
+/** Alternating literal strings and 0-based argument slot indices. */
+export type I18nMessageParts = Array<string | number>;
+
+/** Compiled plural program selecting by nonnegative safe integer argument `n`. */
+export interface I18nPluralProgram {
+  /** 0-based index of the numeric selector argument. */
+  n: number;
+  /** Mandatory fallback category. */
+  other: string | I18nMessageParts;
+  /** Optional exact (`=0`, `=1`, ...) and CLDR (`zero`, `one`, `two`, `few`, `many`) branches. */
+  [categoryOrExact: string]: number | string | I18nMessageParts;
+}
+
+/** Compiled immutable message program inside an {@link I18nLocalePack}. */
+export type I18nMessageProgram = string | I18nMessageParts | I18nPluralProgram;
+
+/** Compiled immutable locale pack for one server or client scope. */
+export interface I18nLocalePack {
+  /** Scope content ID (client) or protocol build ID (server). */
+  id: string;
+  /** BCP 47 locale tag this pack was compiled for. */
+  locale: string;
+  /** Ordered compiled message programs indexed by slot. */
+  messages: I18nMessageProgram[];
+}
+
+/** Compiled release packs returned by {@link compileLocale}. */
+export interface CompiledLocale {
+  /** Input to `protocol.prepareLocalePack()`, not request state or client data. */
+  server: I18nLocalePack;
+  /** Client packs keyed by `scope.id`. */
+  client: Record<string, I18nLocalePack>;
+}
+
 /** Compiler output to publish with the browser bundle. */
 export interface BuildResult {
   /** Serialized `WUP2` binary protocol. */
@@ -519,6 +599,8 @@ export interface BuildResult {
   warnings: string[];
   /** Route-split protocol shell, shards, and `shards.json` when `protocolShards` was enabled. */
   protocolShards?: ProtocolShardsOutput;
+  /** Immutable `{{@key}}` message manifest when the build contains localized messages. */
+  i18nManifest?: I18nManifest;
   /** Native build statistics. */
   stats: BuildStats;
 }
@@ -578,12 +660,17 @@ interface NativeRequiredCapabilities {
 
 type NativeBuildResult = Omit<
   BuildResult,
-  "requiredCapabilities" | "jsClientFiles" | "jsClientRoutesEntry" | "jsClientRouteModules"
+  | "requiredCapabilities"
+  | "jsClientFiles"
+  | "jsClientRoutesEntry"
+  | "jsClientRouteModules"
+  | "i18nManifest"
 > & {
   requiredCapabilities: NativeRequiredCapabilities;
   jsClientRoutesEntry?: string | null;
   jsClientRouteModules?: string[][] | null;
   jsClientFiles?: string[] | null;
+  i18nManifestJson?: string | null;
 };
 
 interface NativePreparedBuild {
@@ -615,6 +702,11 @@ interface NativeBuildAddon {
     protocol: Buffer,
     options?: { defaultEntry?: string; plugin?: string },
   ): JsSsrOutput;
+  compileLocale(
+    manifestJson: string,
+    locale: string,
+    catalogJson: string,
+  ): string;
 }
 
 function normalizeRequiredCapabilities(raw: NativeRequiredCapabilities): RequiredCapabilities {
@@ -678,6 +770,7 @@ function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
     jsClientRouteModules,
     cssManifest,
     protocolShards,
+    i18nManifestJson,
     ...rest
   } = raw;
   return {
@@ -687,6 +780,7 @@ function normalizeBuildResult(raw: NativeBuildResult): BuildResult {
     ...(jsClientRouteModules ? { jsClientRouteModules: routeModuleListsToRecord(jsClientRouteModules) } : {}),
     ...(jsClientFiles ? { jsClientFiles: pairsToRecord(jsClientFiles) } : {}),
     ...(protocolShards ? { protocolShards } : {}),
+    ...(i18nManifestJson ? { i18nManifest: JSON.parse(i18nManifestJson) as I18nManifest } : {}),
     requiredCapabilities: normalizeRequiredCapabilities(raw.requiredCapabilities),
   };
 }
@@ -1115,6 +1209,39 @@ export function emitJsSsr(protocol: Uint8Array, options?: JsSsrOptions): JsSsrOu
       }
     : undefined;
   return native.emitJsSsr(toUnsharedBuffer(protocol, "emitJsSsr"), nativeOptions);
+}
+
+/**
+ * Compile a flat JSON message catalog against a build's {@link I18nManifest}
+ * for one BCP 47 locale, returning immutable `{ server, client }` packs via
+ * the native build addon.
+ */
+export function compileLocale(
+  manifest: I18nManifest,
+  locale: string,
+  catalog: I18nCatalog,
+): CompiledLocale {
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new TypeError("[webui] compileLocale() expects an I18nManifest object.");
+  }
+  if (typeof locale !== "string" || locale.trim().length === 0) {
+    throw new TypeError("[webui] compileLocale() expects a non-empty locale string.");
+  }
+  if (!catalog || typeof catalog !== "object" || Array.isArray(catalog)) {
+    throw new TypeError("[webui] compileLocale() expects a catalog object.");
+  }
+  const native = loadBinding<Partial<NativeBuildAddon>>("build-addon");
+  if (typeof native.compileLocale !== "function") {
+    throw new Error(
+      `[webui] Native build addon is incompatible: compileLocale() is required. ${addonInstallHelp("build-addon")}`,
+    );
+  }
+  const json = native.compileLocale(
+    JSON.stringify(manifest),
+    locale,
+    JSON.stringify(catalog),
+  );
+  return JSON.parse(json) as CompiledLocale;
 }
 
 function nativeBuildOptions<T extends FinishBuildOptions>(options: T) {

@@ -156,6 +156,9 @@ preserving active user text selection. See
 
 ## Application guides
 
+- [Localized messages](https://microsoft.github.io/webui/build/integrations/node#localized-messages):
+  supply release-pinned translations with `configureI18n`, `prepareI18n` and
+  `collectI18n` from `@microsoft/webui-framework/i18n.js`. See `examples/app/i18n`.
 - [Template directives](https://microsoft.github.io/webui/learn/directives/):
   conditions, keyed lists, events, and DOM refs.
 - [Hydration](https://microsoft.github.io/webui/build/hydration):

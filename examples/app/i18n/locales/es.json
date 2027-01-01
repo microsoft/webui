@@ -1,0 +1,40 @@
+{
+  "page.title": "Cola de lanzamientos — WebUI i18n",
+  "page.heading": "Cola de lanzamientos",
+  "page.subtitle": "Marcadores de mensajes inmutables con paquetes por ámbito.",
+  "nav.label": "Idioma",
+  "nav.english": "Inglés",
+  "nav.spanish": "Español",
+  "badge.channel": "Canal: {name}",
+  "queue.summary": {
+    "=0": "No hay paquetes en cola",
+    "one": "{count} paquete en cola",
+    "other": "{count} paquetes en cola"
+  },
+  "queue.status": {
+    "=0": "No hay paquetes activos de {owner}",
+    "one": "Hay {count} paquete activo de {owner}",
+    "other": "Hay {count} paquetes activos de {owner}"
+  },
+  "queue.empty": "La cola está vacía. Agrega un paquete para continuar.",
+  "controls.inputPlaceholder": "Nombre del paquete (ej. webui-cli)",
+  "controls.inputLabel": "Nombre del nuevo paquete",
+  "controls.add": "Agregar paquete",
+  "controls.switchChannel": "Cambiar canal",
+  "controls.clear": "Vaciar cola",
+  "controls.clearTitle": "Eliminar todos los paquetes en cola",
+  "controls.showDetails": "Mostrar política",
+  "controls.hideDetails": "Ocultar política",
+  "item.meta": "Por {author} · v{version}",
+  "item.remove": "Quitar",
+  "item.removeAria": "Quitar {name}",
+  "safety.literal": "Texto literal <b>sin HTML</b>: {sample}",
+  "details.heading": "Política de retención",
+  "details.retention": {
+    "=0": "Sin retención de archivo",
+    "one": "Retenido durante {count} día",
+    "other": "Retenido durante {count} días"
+  },
+  "details.extend": "Extender +1 día",
+  "details.scopeNote": "Modo: {mode}"
+}

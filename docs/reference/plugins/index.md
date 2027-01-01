@@ -270,6 +270,7 @@ pub struct ComponentBuildContext<'a> {
 }
 
 pub trait ParserPlugin {
+    fn supports_messages(&self) -> bool { false }
     fn configure_parser(&mut self, options: &ParserOptions) {}
     fn component_processing(&self) -> ComponentProcessing { ComponentProcessing::default() }
     fn begin_fragment(&mut self, context: FragmentContext<'_>) {}
@@ -287,6 +288,10 @@ pub trait ParserPlugin {
 Implement only the phases your integration owns; the parser callbacks have
 no-op defaults. A source transform returns `Ok(None)` to leave a component's
 source unchanged.
+
+Plain SSR and the WebUI plugin support [localized messages](/learn/directives/signals#localized-messages).
+FAST plugins reject them. Override `supports_messages()` only if your client
+compiler handles immutable wording and tracks the message's state arguments.
 
 Artifact extraction calls `finish_with_fragments` with the read-only compiled
 graph. Its default delegates to `finish`, so existing plugins need no change.

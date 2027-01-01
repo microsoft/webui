@@ -15,6 +15,9 @@ use std::io;
 /// Compact `WUP2` section-tagged binary codec and flat runtime arena.
 pub mod compact;
 
+/// Immutable message operands and the compiler's locale scope contract.
+pub mod i18n;
+
 /// Shared protocol enum definitions.
 pub mod enums;
 
@@ -79,8 +82,8 @@ const _: () = {
 // Re-export shared enums, compact runtime types, and build-time IR at crate root.
 pub use compact::{
     CompId, CompactBodyBlock, CompactComponent, CompactOp, CompactProtocol, CondId, FragId, StrId,
-    StringPool, PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_V2_MAGIC,
-    PROTOCOL_V2_VERSION,
+    StringPool, PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_SHELL_V2_VERSION,
+    PROTOCOL_V2_MAGIC, PROTOCOL_V2_VERSION,
 };
 pub use enums::*;
 #[cfg(feature = "compiler-ir")]
@@ -3633,7 +3636,7 @@ mod tests {
 
         // Shell/shard magic passed to monolithic loader must fail with specific message.
         let mut shell_hdr = Vec::from(PROTOCOL_SHELL_V2_MAGIC);
-        shell_hdr.extend_from_slice(&PROTOCOL_V2_VERSION.to_le_bytes());
+        shell_hdr.extend_from_slice(&PROTOCOL_SHELL_V2_VERSION.to_le_bytes());
         shell_hdr.extend_from_slice(&0u16.to_le_bytes());
         let shell_err = CompactProtocol::from_bytes(&shell_hdr).unwrap_err();
         assert!(

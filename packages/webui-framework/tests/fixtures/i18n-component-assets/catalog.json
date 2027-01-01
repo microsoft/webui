@@ -1,0 +1,15 @@
+{
+  "shell.heading": "Component Asset Shell",
+  "shell.open": "Open CSR panel",
+  "shell.close": "Close CSR panel",
+  "shell.collect": "Collect unused scopes",
+  "panel.heading": "Standalone Localized Panel",
+  "panel.greeting": "Hello, {user}!",
+  "panel.items": {
+    "=0": "No items",
+    "one": "{count} item",
+    "other": "{count} items"
+  },
+  "panel.special": "Note: {note}",
+  "panel.actionLabel": "Add item for {user}"
+}

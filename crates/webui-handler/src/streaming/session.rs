@@ -220,6 +220,22 @@ pub(crate) enum SessionStateInput<'a> {
     BorrowedTape(JsonTape<'a>),
 }
 
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+impl SessionStateInput<'_> {
+    fn root(&self) -> StateRef<'_> {
+        match self {
+            #[cfg(feature = "serde-json")]
+            Self::Borrowed(value) => StateRef::from_json_value(value),
+            #[cfg(feature = "serde-json")]
+            Self::Owned(value) => StateRef::from_json_value(value),
+            #[cfg(feature = "streaming-tape")]
+            Self::Tape(tape) => tape.root(),
+            #[cfg(feature = "streaming-tape")]
+            Self::BorrowedTape(tape) => tape.root(),
+        }
+    }
+}
+
 #[cfg(feature = "serde-json")]
 impl<'a> From<StreamingState<'a>> for SessionStateInput<'a> {
     fn from(state: StreamingState<'a>) -> Self {
@@ -327,6 +343,7 @@ impl WebUIHandler {
         one_shot: bool,
     ) -> Result<StreamingResponse<'a, W>> {
         protocol.ensure_style_metadata()?;
+        protocol.check_locale(options.locale_pack)?;
         let _ = crate::route_handler::resolve_client_inventory(
             &protocol.protocol().build_id,
             options.inventory,
@@ -374,6 +391,7 @@ impl WebUIHandler {
                 mpa_navigation: options.mpa_navigation,
                 inventory: options.inventory,
                 style_inventory: options.style_inventory,
+                locale_pack: options.locale_pack,
             },
             sink: StreamingSink::new(writer),
             core,
@@ -588,6 +606,13 @@ impl PersistentRenderState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StepState<'state> {
+    state_ref: StateRef<'state>,
+    #[cfg(feature = "serde-json")]
+    root_json_value: Option<&'state Value>,
+}
+
 pub(crate) struct SessionCore {
     pub(crate) vm: ContinuationVm,
     state_plan: Option<Arc<ContinuationStatePlan>>,
@@ -744,6 +769,7 @@ impl SessionCore {
         let plan = self.state_plan.as_ref().ok_or_else(|| {
             HandlerError::Invariant("streaming session is missing its state plan".to_string())
         })?;
+        crate::i18n::reject_state_pack(state.root())?;
         self.frozen_state.init(state, plan)?;
         self.started = true;
         self.run_step(call, StepGoal::NextBoundary, None)
@@ -791,6 +817,8 @@ impl SessionCore {
         let kind = self.vm.validate_resume(instance_id)?;
         self.vm.validate_resume_mode(mode)?;
         if let Some(state) = state {
+            #[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
+            crate::i18n::reject_state_pack(state.root())?;
             let plan = self.state_plan.as_ref().ok_or_else(|| {
                 HandlerError::Invariant("streaming session is missing its state plan".to_string())
             })?;
@@ -872,9 +900,11 @@ impl SessionCore {
         let protocol = call.protocol;
         let result = self.with_context(
             call,
-            state,
-            #[cfg(feature = "serde-json")]
-            json_value,
+            StepState {
+                state_ref: state,
+                #[cfg(feature = "serde-json")]
+                root_json_value: json_value,
+            },
             |vm, context| {
                 let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
                 while !status.done {
@@ -963,12 +993,15 @@ impl SessionCore {
             return Err(state_update_type_error());
         }
         let target = self.vm.validate_update(instance_id)?;
+        crate::i18n::reject_state_pack(patch)?;
         let handler = call.handler;
         let result = self.with_context(
             call,
-            patch,
-            #[cfg(feature = "serde-json")]
-            json_patch,
+            StepState {
+                state_ref: patch,
+                #[cfg(feature = "serde-json")]
+                root_json_value: json_patch,
+            },
             |_, context| {
                 let sequence = super::streaming_state(context)?.next_record_sequence;
                 handler.emit_streaming_state_update(sequence, target, context)?;
@@ -1016,9 +1049,11 @@ impl SessionCore {
             let view = state.view();
             self.with_context(
                 call,
-                view.as_state_ref(),
-                #[cfg(feature = "serde-json")]
-                view.as_json_value(),
+                StepState {
+                    state_ref: view.as_state_ref(),
+                    #[cfg(feature = "serde-json")]
+                    root_json_value: view.as_json_value(),
+                },
                 operation,
             )
         };
@@ -1109,9 +1144,11 @@ impl SessionCore {
             let view = state.view();
             self.with_context(
                 direct_call,
-                view.as_state_ref(),
-                #[cfg(feature = "serde-json")]
-                view.as_json_value(),
+                StepState {
+                    state_ref: view.as_state_ref(),
+                    #[cfg(feature = "serde-json")]
+                    root_json_value: view.as_json_value(),
+                },
                 |vm, context| {
                     emit_deferred_direct(
                         vm,
@@ -1148,9 +1185,11 @@ impl SessionCore {
             let view = state.view();
             let res = self.with_context(
                 dispatch_call,
-                view.as_state_ref(),
-                #[cfg(feature = "serde-json")]
-                view.as_json_value(),
+                StepState {
+                    state_ref: view.as_state_ref(),
+                    #[cfg(feature = "serde-json")]
+                    root_json_value: view.as_json_value(),
+                },
                 |vm, context| {
                     vm.begin_deferred_body(target, mode, context)?;
                     let step = vm.advance(StepGoal::CommitBoundary, handler, protocol, context)?;
@@ -1239,16 +1278,20 @@ impl SessionCore {
         Ok(())
     }
 
-    fn with_context<'data, 'state, T>(
+    fn with_context<'data: 'state, 'state, T>(
         &mut self,
         call: SessionCall<'_, 'data>,
-        state_ref: StateRef<'state>,
-        #[cfg(feature = "serde-json")] root_json_value: Option<&'state Value>,
+        step_state: StepState<'state>,
         operation: impl for<'output> FnOnce(
             &mut ContinuationVm,
             &mut WebUIProcessContext<'data, 'state, 'output>,
         ) -> Result<T>,
     ) -> Result<T> {
+        let StepState {
+            state_ref,
+            #[cfg(feature = "serde-json")]
+            root_json_value,
+        } = step_state;
         let SessionCall {
             protocol,
             #[cfg(feature = "shards")]
@@ -1314,6 +1357,7 @@ impl SessionCore {
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
+            locale_pack: options.locale_pack,
             head_end_emitted: render.head_end_emitted,
             body_start_emitted: render.body_start_emitted,
             component_asset_styles_emitted: render.component_asset_styles_emitted,

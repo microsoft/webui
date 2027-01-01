@@ -15,8 +15,8 @@ use crate::client::styles::{
     ComponentStylePlan, MultiStyleImportSpec, SharedHrefTable, StyleUnitInfo,
 };
 use crate::client::{
-    compile_inlined_component, emit_block, graph, parse_meta, ComponentEmitCtx, InlineOwner,
-    JsClientFile, MultiCompModuleState,
+    compile_inlined_component, emit_block, graph, parse_meta, push_js_string_array,
+    ComponentEmitCtx, InlineOwner, JsClientFile, MultiCompModuleState,
 };
 use crate::js_str::push_js_string;
 use crate::CodegenError;
@@ -31,6 +31,7 @@ pub(crate) struct LazyPlanCtx<'a> {
     pub(crate) comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
     pub(crate) lazy_scripts: &'a BTreeMap<String, Vec<(String, String)>>,
     pub(crate) template_jsons: &'a HashMap<String, String>,
+    pub(crate) parsed_metas: &'a HashMap<&'a str, parse_meta::ComponentMeta>,
 }
 
 pub(crate) struct OwnerLazyEntry {
@@ -41,6 +42,7 @@ pub(crate) struct OwnerLazyEntry {
     pub(crate) paths: Vec<String>,
     pub(crate) hrefs: Vec<String>,
     pub(crate) scripts: Vec<(String, String)>,
+    pub(crate) i18n_scopes: Vec<String>,
 }
 
 pub(crate) struct PlannedLazyRegion {
@@ -54,6 +56,7 @@ pub(crate) struct PlannedLazyRegion {
     pub(crate) comp_deps: Vec<String>,
     pub(crate) meta: parse_meta::ComponentMeta,
     pub(crate) hrefs: Vec<String>,
+    pub(crate) i18n_scopes: Vec<String>,
 }
 
 pub(crate) struct LazyPlan {
@@ -243,8 +246,10 @@ fn emit_lazy_flat_entry(out: &mut String, e: &OwnerLazyEntry, ctx: &mut LazyFlat
 
     let slots = [paths_js, styles_js, scripts_js, trigger_js, owner_js];
     let mut end = slots.len();
-    while end > 0 && slots[end - 1] == "0" {
-        end -= 1;
+    if e.i18n_scopes.is_empty() {
+        while end > 0 && slots[end - 1] == "0" {
+            end -= 1;
+        }
     }
 
     out.push('[');
@@ -257,6 +262,10 @@ fn emit_lazy_flat_entry(out: &mut String, e: &OwnerLazyEntry, ctx: &mut LazyFlat
     for slot in &slots[..end] {
         out.push(',');
         out.push_str(slot);
+    }
+    if !e.i18n_scopes.is_empty() {
+        out.push(',');
+        push_js_string_array(out, &e.i18n_scopes);
     }
     out.push(']');
 }
@@ -439,7 +448,9 @@ pub(crate) fn plan_lazy_files(
 
     let mut trigger_map: HashMap<String, LazyTriggerInfo> = HashMap::new();
     for tag in protocol.components.keys() {
-        if let Some(json) = ctx.template_jsons.get(tag).filter(|j| !j.is_empty()) {
+        if let Some(meta) = ctx.parsed_metas.get(tag.as_str()) {
+            collect_cond_triggers(meta, &mut trigger_map);
+        } else if let Some(json) = ctx.template_jsons.get(tag).filter(|j| !j.is_empty()) {
             if let Ok(meta) = parse_meta::parse_component_meta(tag, json) {
                 collect_cond_triggers(&meta, &mut trigger_map);
             }
@@ -457,7 +468,8 @@ pub(crate) fn plan_lazy_files(
     let mut regions: Vec<PlannedLazyRegion> = Vec::with_capacity(ordered.len());
     for (&region_id, &frag) in &ordered {
         let frag_json = ctx.template_jsons.get(region_id).map_or("", String::as_str);
-        let meta = parse_meta::parse_component_meta(region_id, frag_json)?;
+        let mut meta = parse_meta::parse_component_meta(region_id, frag_json)?;
+        meta.assign_messages(false)?;
         collect_cond_triggers(&meta, &mut trigger_map);
         let (owner_refs, eager_ext_ids) = collect_fragment_block_refs(&meta, &ordered);
         let owner_tag = meta.owner.as_deref().unwrap_or(frag.owner.as_str());
@@ -510,8 +522,11 @@ pub(crate) fn plan_lazy_files(
             comp_deps,
             meta,
             hrefs,
+            i18n_scopes: Vec::new(),
         });
     }
+
+    compute_lazy_region_i18n_scopes(&mut regions, ctx.parsed_metas);
 
     let mut has_orphan_lazy = false;
     for r in &regions {
@@ -536,6 +551,7 @@ pub(crate) fn plan_lazy_files(
                     paths: info.map_or_else(Vec::new, |t| t.paths.clone()),
                     hrefs: r.hrefs.clone(),
                     scripts,
+                    i18n_scopes: r.i18n_scopes.clone(),
                 });
         } else {
             has_orphan_lazy = true;
@@ -550,6 +566,65 @@ pub(crate) fn plan_lazy_files(
         owner_exported_blocks,
         owner_lazy,
     })
+}
+
+fn compute_lazy_region_i18n_scopes(
+    regions: &mut [PlannedLazyRegion],
+    parsed_metas: &HashMap<&str, parse_meta::ComponentMeta>,
+) {
+    if !regions.iter().any(|r| !r.meta.i18n.id.is_empty())
+        && !parsed_metas.values().any(|meta| !meta.i18n.id.is_empty())
+    {
+        return;
+    }
+    let idx_by_id: HashMap<&str, usize> = regions
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.region_id.as_str(), i))
+        .collect();
+    let mut computed: Vec<Vec<String>> = Vec::with_capacity(regions.len());
+    for start in 0..regions.len() {
+        let mut scopes: BTreeSet<&str> = BTreeSet::new();
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = vec![start];
+        while let Some(ri) = stack.pop() {
+            if !visited.insert(ri) {
+                continue;
+            }
+            let r = &regions[ri];
+            if !r.meta.i18n.id.is_empty() {
+                scopes.insert(r.meta.i18n.id.as_str());
+            }
+            if r.needs_owner_blocks {
+                if let Some(owner_meta) = parsed_metas.get(r.owner_tag.as_str()) {
+                    if !owner_meta.i18n.id.is_empty() {
+                        scopes.insert(owner_meta.i18n.id.as_str());
+                    }
+                }
+            }
+            for dep in &r.comp_deps {
+                if let Some(dep_meta) = parsed_metas.get(dep.as_str()) {
+                    if !dep_meta.i18n.id.is_empty() {
+                        scopes.insert(dep_meta.i18n.id.as_str());
+                    }
+                }
+            }
+            for ext_id in &r.eager_ext_ids {
+                if let Some(&ext_idx) = idx_by_id.get(ext_id.as_str()) {
+                    stack.push(ext_idx);
+                }
+            }
+            for dep_id in &r.lazy_deps {
+                if let Some(&dep_idx) = idx_by_id.get(dep_id.as_str()) {
+                    stack.push(dep_idx);
+                }
+            }
+        }
+        computed.push(scopes.into_iter().map(str::to_owned).collect());
+    }
+    for (region, scopes) in regions.iter_mut().zip(computed) {
+        region.i18n_scopes = scopes;
+    }
 }
 
 pub(crate) fn emit_lazy_files(
@@ -590,6 +665,7 @@ pub(crate) fn emit_lazy_files(
                 paths: info.map_or_else(Vec::new, |t| t.paths.clone()),
                 hrefs: r.hrefs.clone(),
                 scripts: lazy_scripts.get(&r.region_id).cloned().unwrap_or_default(),
+                i18n_scopes: r.i18n_scopes.clone(),
             });
         }
     }
@@ -640,7 +716,12 @@ pub(crate) fn emit_lazy_files(
     loader_js.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n");
     loader_js
         .push_str("// Bundler-splittable dynamic import() loaders for <if lazy> AOT regions.\n\n");
-    loader_js.push_str("import {_rll} from ");
+    let has_i18n = index_entries.iter().any(|e| !e.i18n_scopes.is_empty());
+    loader_js.push_str(if has_i18n {
+        "import {_ip,_rll} from "
+    } else {
+        "import {_rll} from "
+    });
     push_js_string(&mut loader_js, ctx.runtime_spec);
     loader_js.push_str(";\n");
     let empty_standalone: BTreeMap<&str, usize> = BTreeMap::new();
@@ -665,9 +746,15 @@ pub(crate) fn emit_lazy_files(
     } else {
         "_rll(_le);"
     };
+    // Direct callers of the index do not pass through the runtime's `_rll` gate.
+    let loader = if has_i18n {
+        "e[7]?async()=>(await Promise.all([e[1](),_ip(e[7])]))[0]:e[1]"
+    } else {
+        "e[1]"
+    };
     let _ = writeln!(
         loader_js,
-        "export const lazyLoaders=/*#__PURE__*/Object.fromEntries(_le.map(e=>[e[0],e[1]]));\n\
+        "export const lazyLoaders=/*#__PURE__*/Object.fromEntries(_le.map(e=>[e[0],{loader}]));\n\
 let _wired;\n\
 export function registerAotLazyLoaders(){{if(_wired)return;_wired=1;{rll_call}}}\n\
 export async function loadLazyAotRegion(id){{if(!Object.hasOwn(lazyLoaders,id))return false;const m=await lazyLoaders[id]();m.register();return true;}}"

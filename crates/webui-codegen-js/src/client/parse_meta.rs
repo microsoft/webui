@@ -4,9 +4,10 @@
 //! Strongly-typed parser for compiled v8 `TemplateMeta` JSON stored in `WebUIProtocol`,
 //! plus iterative static DOM layout analysis for unrolled client slot walks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
+use webui_protocol::i18n::{MessageScope, MessageUse, MessageValue, MAX_MESSAGE_ARGS};
 
 use crate::client::layout::LayoutTree;
 use crate::CodegenError;
@@ -38,11 +39,38 @@ pub(crate) struct TemplateSlot {
     pub(crate) order: usize,
 }
 
-/// Static literal or path-table reference inside a text run or template attribute.
+/// Compiled localized message part inside `tx`, template `a`, or static `il`.
+#[derive(Debug, Clone)]
+pub(crate) struct MessagePart {
+    pub(crate) message: MessageUse,
+    /// Resolved indices into `ComponentMeta.paths` for each `MessageValue::Path`
+    /// operand in order. Empty for static messages and `il` entries.
+    pub(crate) path_refs: Vec<usize>,
+}
+
+/// Static literal, path-table reference, or localized message inside a text run or template attribute.
 #[derive(Debug, Clone)]
 pub(crate) enum AttrPart {
     Static(String),
     Path(usize),
+    Message(Box<MessagePart>),
+}
+
+/// Target of a static pre-clone localized init entry (`il[i][1]`).
+#[derive(Debug, Clone)]
+pub(crate) enum StaticI18nTarget {
+    /// Replace `childNodes[idx].data` on the target element (or fragment when `parent == 0`).
+    ChildNode(usize),
+    /// Set inert text attribute `name` on the target element.
+    Attr(String),
+}
+
+/// One static pre-clone localized initialization entry (`il[i]`).
+#[derive(Debug, Clone)]
+pub(crate) struct StaticI18nInit {
+    pub(crate) parent: usize,
+    pub(crate) target: StaticI18nTarget,
+    pub(crate) parts: Vec<AttrPart>,
 }
 
 /// One element in a compiled `ConditionPlan`.
@@ -68,6 +96,20 @@ pub(crate) struct TextRunMeta {
     pub(crate) parts: Vec<AttrPart>,
     pub(crate) raw: bool,
     pub(crate) static_successor: usize,
+}
+
+impl TextRunMeta {
+    fn is_static_label(&self) -> bool {
+        let mut localized = false;
+        for part in &self.parts {
+            match part {
+                AttrPart::Static(_) => {}
+                AttrPart::Message(mp) if mp.message.is_static() => localized = true,
+                _ => return false,
+            }
+        }
+        localized
+    }
 }
 
 /// Compiled attribute operand (`a[i][2]`).
@@ -199,6 +241,7 @@ pub(crate) struct BlockMeta {
     pub(crate) has_form_controls: bool,
     pub(crate) skip_mode: u8,
     pub(crate) blueprint: Option<BlueprintMeta>,
+    pub(crate) i18n_inits: Vec<StaticI18nInit>,
 }
 
 impl BlockMeta {
@@ -215,6 +258,36 @@ impl BlockMeta {
     #[must_use]
     pub(crate) fn has_raw_text(&self) -> bool {
         self.texts.iter().any(|t| t.raw)
+    }
+
+    // Labels next to raw HTML are separate text runs, not prototype initializers.
+    // Remove them before slot allocation. DOM coordinates and negative child
+    // descents stay fixed; direct dependencies index texts, then all other slots.
+    fn elide_adopted_labels(&mut self) -> Result<(), CodegenError> {
+        if !self.texts.iter().any(TextRunMeta::is_static_label) {
+            return Ok(());
+        }
+        let mut shifts = Vec::with_capacity(self.texts.len());
+        let mut removed = 0isize;
+        self.texts.retain(|run| {
+            let elide = run.is_static_label();
+            shifts.push((!elide).then_some(removed));
+            removed += isize::from(elide);
+            !elide
+        });
+        for slot in self.deps.values_mut().flatten() {
+            let Ok(index) = usize::try_from(*slot) else {
+                continue;
+            };
+            *slot -= match shifts.get(index) {
+                Some(Some(shift)) => *shift,
+                None => removed,
+                Some(None) => return Err(CodegenError::InvalidProtocol(format!(
+                    "reactive dependency targets static message slot {index}; rebuild the application"
+                ))),
+            };
+        }
+        Ok(())
     }
 }
 
@@ -248,6 +321,56 @@ pub(crate) struct ComponentMeta {
     pub(crate) static_host: bool,
     pub(crate) work_policy: Option<u8>,
     pub(crate) owner: Option<String>,
+    pub(crate) i18n: MessageScope,
+    pub(crate) has_message_updates: bool,
+}
+
+impl ComponentMeta {
+    /// Assign deterministic message slots to all emitted client `MessageUse`
+    /// sites in this component (or lazy fragment), suppressing root `il`
+    /// entries and constant-only root `tx` runs when `ssr_only_html` is true
+    /// (elided SSR-only root HTML).
+    pub(crate) fn assign_messages(&mut self, ssr_only_html: bool) -> Result<(), CodegenError> {
+        if ssr_only_html {
+            self.root.elide_adopted_labels()?;
+        }
+        let mut uses: Vec<&mut MessageUse> = Vec::new();
+        collect_block_message_uses(&mut self.root, !ssr_only_html, &mut uses);
+        for block in &mut self.blocks {
+            collect_block_message_uses(block, true, &mut uses);
+        }
+        self.has_message_updates = uses.iter().any(|site| !site.is_static());
+        self.i18n = MessageScope::assign(uses)?;
+        Ok(())
+    }
+}
+
+fn collect_parts_message_uses<'a>(parts: &'a mut [AttrPart], out: &mut Vec<&'a mut MessageUse>) {
+    for part in parts {
+        if let AttrPart::Message(mp) = part {
+            out.push(&mut mp.message);
+        }
+    }
+}
+
+fn collect_block_message_uses<'a>(
+    block: &'a mut BlockMeta,
+    include_inits: bool,
+    out: &mut Vec<&'a mut MessageUse>,
+) {
+    if include_inits {
+        for init in &mut block.i18n_inits {
+            collect_parts_message_uses(&mut init.parts, out);
+        }
+    }
+    for tx in &mut block.texts {
+        collect_parts_message_uses(&mut tx.parts, out);
+    }
+    for attr in &mut block.attrs {
+        if let AttrOperand::Parts(parts) = &mut attr.operand {
+            collect_parts_message_uses(parts, out);
+        }
+    }
 }
 
 /// Parse one component's `template_json` string into a validated [`ComponentMeta`].
@@ -273,7 +396,7 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         .map(str::to_owned);
     let is_lazy_fragment = owner.is_some();
 
-    let root = parse_block(tag, "root", obj, is_lazy_fragment)?;
+    let mut root = parse_block(tag, "root", obj, is_lazy_fragment)?;
 
     let mut blocks = Vec::new();
     if let Some(arr) = obj.get("b").and_then(Value::as_array) {
@@ -293,7 +416,8 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         }
     }
 
-    let paths = parse_path_table(tag, obj.get("p"))?;
+    let mut paths = parse_path_table(tag, obj.get("p"))?;
+    resolve_component_message_paths(tag, &mut root, &mut blocks, &mut paths)?;
     let root_events = parse_root_events(tag, obj.get("re"))?;
     let template_roots = parse_string_vec(tag, "tr", obj.get("tr"))?;
     let template_attrs = obj
@@ -368,7 +492,109 @@ pub(crate) fn parse_component_meta(tag: &str, json: &str) -> Result<ComponentMet
         static_host,
         work_policy,
         owner,
+        i18n: MessageScope::default(),
+        has_message_updates: false,
     })
+}
+
+fn path_spec_key(spec: &PathSpec) -> String {
+    match spec {
+        PathSpec::Single(s) => s.clone(),
+        PathSpec::Multi(segs) => segs.join("."),
+    }
+}
+
+fn path_spec_from_raw(raw: &str) -> PathSpec {
+    if raw.contains('.') {
+        PathSpec::Multi(raw.split('.').map(str::to_owned).collect())
+    } else {
+        PathSpec::Single(raw.to_owned())
+    }
+}
+
+fn block_has_dynamic_message(block: &BlockMeta) -> bool {
+    let parts_have = |parts: &[AttrPart]| {
+        parts
+            .iter()
+            .any(|p| matches!(p, AttrPart::Message(mp) if !mp.message.is_static()))
+    };
+    block.texts.iter().any(|t| parts_have(&t.parts))
+        || block.attrs.iter().any(|a| match &a.operand {
+            AttrOperand::Parts(parts) => parts_have(parts),
+            _ => false,
+        })
+}
+
+fn resolve_parts_message_paths(
+    tag: &str,
+    parts: &mut [AttrPart],
+    paths: &mut Vec<PathSpec>,
+    index: &mut HashMap<String, usize>,
+) -> Result<(), CodegenError> {
+    for part in parts {
+        let AttrPart::Message(mp) = part else {
+            continue;
+        };
+        mp.path_refs.clear();
+        for arg in &mp.message.args {
+            let MessageValue::Path(raw) = &arg.value else {
+                continue;
+            };
+            if raw.is_empty() {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "empty path argument in message `{}` for <{tag}>",
+                    mp.message.key
+                )));
+            }
+            let idx = if let Some(&existing) = index.get(raw.as_str()) {
+                existing
+            } else {
+                let next = paths.len();
+                paths.push(path_spec_from_raw(raw));
+                index.insert(raw.clone(), next);
+                next
+            };
+            mp.path_refs.push(idx);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_block_message_paths(
+    tag: &str,
+    block: &mut BlockMeta,
+    paths: &mut Vec<PathSpec>,
+    index: &mut HashMap<String, usize>,
+) -> Result<(), CodegenError> {
+    for tx in &mut block.texts {
+        resolve_parts_message_paths(tag, &mut tx.parts, paths, index)?;
+    }
+    for attr in &mut block.attrs {
+        if let AttrOperand::Parts(parts) = &mut attr.operand {
+            resolve_parts_message_paths(tag, parts, paths, index)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_component_message_paths(
+    tag: &str,
+    root: &mut BlockMeta,
+    blocks: &mut [BlockMeta],
+    paths: &mut Vec<PathSpec>,
+) -> Result<(), CodegenError> {
+    if !block_has_dynamic_message(root) && !blocks.iter().any(block_has_dynamic_message) {
+        return Ok(());
+    }
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(paths.len());
+    for (i, spec) in paths.iter().enumerate() {
+        index.entry(path_spec_key(spec)).or_insert(i);
+    }
+    resolve_block_message_paths(tag, root, paths, &mut index)?;
+    for block in blocks {
+        resolve_block_message_paths(tag, block, paths, &mut index)?;
+    }
+    Ok(())
 }
 
 fn validate_cond_cycles(tag: &str, blocks: &[BlockMeta]) -> Result<(), CodegenError> {
@@ -452,6 +678,9 @@ fn validate_block_refs(
             for b in &eg.bindings {
                 check_el(b.target, "event")?;
             }
+        }
+        for init in &block.i18n_inits {
+            check_el(init.parent, "i18n init")?;
         }
     }
     for vp in &block.virtual_plans {
@@ -589,6 +818,7 @@ fn parse_block(
         .get("bp")
         .map(|v| parse_blueprint(tag, label, v))
         .transpose()?;
+    let i18n_inits = parse_i18n_inits(tag, label, obj.get("il"))?;
 
     Ok(BlockMeta {
         html,
@@ -605,6 +835,7 @@ fn parse_block(
         has_form_controls,
         skip_mode,
         blueprint,
+        i18n_inits,
     })
 }
 
@@ -772,12 +1003,94 @@ fn parse_parts(val: &Value, ctx: &str) -> Result<Vec<AttrPart>, CodegenError> {
         match item {
             Value::String(s) => out.push(AttrPart::Static(s.clone())),
             Value::Number(_) => out.push(AttrPart::Path(as_usize(item, ctx)?)),
+            Value::Object(map) => {
+                let m_val = map.get("m").filter(|_| map.len() == 1).ok_or_else(|| {
+                    CodegenError::InvalidProtocol(format!("invalid message part object in {ctx}"))
+                })?;
+                let message: MessageUse = serde_json::from_value(m_val.clone()).map_err(|err| {
+                    CodegenError::InvalidProtocol(format!("invalid message use in {ctx}: {err}"))
+                })?;
+                if message.key.is_empty() {
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "empty message key in {ctx}"
+                    )));
+                }
+                if message.args.len() > MAX_MESSAGE_ARGS {
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "message `{}` exceeds maximum {MAX_MESSAGE_ARGS} arguments in {ctx}",
+                        message.key
+                    )));
+                }
+                out.push(AttrPart::Message(Box::new(MessagePart {
+                    message,
+                    path_refs: Vec::new(),
+                })));
+            }
             _ => {
                 return Err(CodegenError::InvalidProtocol(format!(
                     "invalid part entry in {ctx}"
                 )));
             }
         }
+    }
+    Ok(out)
+}
+
+fn parse_i18n_inits(
+    tag: &str,
+    label: &str,
+    val: Option<&Value>,
+) -> Result<Vec<StaticI18nInit>, CodegenError> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        CodegenError::InvalidProtocol(format!("expected `il` array in <{tag}> ({label})"))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let tuple = item.as_array().ok_or_else(|| {
+            CodegenError::InvalidProtocol(format!("expected `il` entry tuple in <{tag}> ({label})"))
+        })?;
+        if tuple.len() < 3 {
+            return Err(CodegenError::InvalidProtocol(format!(
+                "`il` entry tuple too short in <{tag}> ({label})"
+            )));
+        }
+        let parent = as_usize(&tuple[0], "il.parent")?;
+        let target = match &tuple[1] {
+            Value::Number(_) => StaticI18nTarget::ChildNode(as_usize(&tuple[1], "il.target")?),
+            Value::String(name) => {
+                if name.is_empty() {
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "empty attribute name in `il` for <{tag}> ({label})"
+                    )));
+                }
+                StaticI18nTarget::Attr(name.clone())
+            }
+            _ => {
+                return Err(CodegenError::InvalidProtocol(format!(
+                    "invalid `il` target in <{tag}> ({label})"
+                )));
+            }
+        };
+        let parts = parse_parts(&tuple[2], "il.parts")?;
+        for part in &parts {
+            match part {
+                AttrPart::Static(_) => {}
+                AttrPart::Message(mp) if mp.message.is_static() => {}
+                AttrPart::Path(_) | AttrPart::Message(_) => {
+                    return Err(CodegenError::InvalidProtocol(format!(
+                        "non-static part in `il` for <{tag}> ({label})"
+                    )));
+                }
+            }
+        }
+        out.push(StaticI18nInit {
+            parent,
+            target,
+            parts,
+        });
     }
     Ok(out)
 }
@@ -880,6 +1193,11 @@ fn parse_texts(
         let slot = parse_slot(&tuple[0], "tx.slot")?;
         let parts = parse_parts(&tuple[1], "tx.parts")?;
         let raw = tuple.get(2).and_then(Value::as_u64) == Some(1);
+        if raw && parts.iter().any(|p| matches!(p, AttrPart::Message(_))) {
+            return Err(CodegenError::InvalidProtocol(format!(
+                "localized message not allowed in raw HTML text run in <{tag}> ({label})"
+            )));
+        }
         let static_successor = tuple
             .get(3)
             .map(|v| as_usize(v, "tx.successor"))
@@ -1329,4 +1647,176 @@ fn parse_blueprint(tag: &str, label: &str, val: &Value) -> Result<BlueprintMeta,
         ak,
         am,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_il_and_message_parts_and_assigns_slots_respecting_ssr_only_html() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div>\u200b<span></span></div>",
+            "l": [2, 2, 0],
+            "p": ["count", ["user", "name"]],
+            "il": [
+                [1, 0, [{"m": {"key": "root.heading", "args": []}}]],
+                [1, "aria-label", ["Prefix ", {"m": {"key": "root.aria", "args": [{"name": "", "value": {"Text": "x"}}]}}]]
+            ],
+            "tx": [
+                [[2, 0, 0], [{"m": {"key": "results", "args": [
+                    {"name": "count", "value": {"Path": "count"}},
+                    {"name": "name", "value": {"Path": "user.name"}}
+                ]}}]]
+            ],
+            "b": [
+                {
+                    "h": "<p>\u200b</p>",
+                    "l": [2, 0],
+                    "il": [[1, 0, [{"m": {"key": "child.label", "args": []}}]]]
+                }
+            ]
+        }"#;
+        let Ok(mut meta_csr) = parse_component_meta("demo-card", json) else {
+            panic!("expected valid localized metadata");
+        };
+        assert_eq!(meta_csr.root.i18n_inits.len(), 2);
+        assert!(meta_csr.i18n.id.is_empty());
+
+        let AttrPart::Message(ref mp) = meta_csr.root.texts[0].parts[0] else {
+            panic!("expected message part in root.texts[0]");
+        };
+        assert_eq!(mp.path_refs, vec![0, 1]);
+
+        assert!(meta_csr.assign_messages(false).is_ok());
+        assert!(!meta_csr.i18n.id.is_empty());
+        assert_eq!(meta_csr.i18n.messages.len(), 4);
+
+        // When ssr_only_html is true, root `il` entries must be excluded while
+        // dynamic root `tx` and local block `il` entries remain in the client scope.
+        let Ok(mut meta_ssr) = parse_component_meta("demo-card", json) else {
+            panic!("expected valid localized metadata");
+        };
+        assert!(meta_ssr.assign_messages(true).is_ok());
+        assert_eq!(meta_ssr.i18n.messages.len(), 2);
+        let keys: Vec<&str> = meta_ssr
+            .i18n
+            .messages
+            .iter()
+            .map(|m| m.key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["child.label", "results"]);
+    }
+
+    #[test]
+    fn ssr_only_root_with_only_static_il_produces_empty_client_scope() {
+        let json = r#"{
+            "v": 8,
+            "h": "<h1>\u200b</h1>",
+            "l": [2, 0],
+            "il": [[1, 0, [{"m": {"key": "page.title", "args": []}}]]]
+        }"#;
+        let Ok(mut meta) = parse_component_meta("static-hero", json) else {
+            panic!("expected valid metadata");
+        };
+        assert!(meta.assign_messages(true).is_ok());
+        assert!(meta.i18n.id.is_empty());
+        assert!(meta.i18n.messages.is_empty());
+    }
+
+    #[test]
+    fn assign_messages_elides_constant_root_tx_only_for_ssr_only_html() {
+        // Root has: constant-only tx before & after raw, a mixed live tx, a path message tx,
+        // and an inactive local block with a constant-only tx adjacent to raw.
+        let json = r#"{
+            "v": 8,
+            "h": "<div><span></span><em></em></div>",
+            "l": [2, 4, 0, 0],
+            "p": ["raw", "count", "user", "show"],
+            "tx": [
+                [[1, 0, 0], [{"m": {"key": "before", "args": []}}]],
+                [[1, 0, 1], [0], 1],
+                [[1, 0, 2], [" ", {"m": {"key": "after", "args": [{"name": "", "value": {"Number": "2"}}]}}]],
+                [[2, 0, 0], [{"m": {"key": "mixed.label", "args": []}}, " ", 1]],
+                [[3, 0, 0], [{"m": {"key": "greet", "args": [{"name": "name", "value": {"Path": "user"}}]}}]]
+            ],
+            "c": [[[[0], [3]], 0, [1, 2, 0], 4]],
+            "dp": {"raw": [1, -1], "count": [3], "user": [4], "show": [5]},
+            "b": [
+                {
+                    "h": "<p></p>",
+                    "l": [2, 0],
+                    "tx": [
+                        [[1, 0, 0], [0], 1],
+                        [[1, 0, 1], [{"m": {"key": "block.after", "args": []}}]]
+                    ]
+                }
+            ]
+        }"#;
+
+        let Ok(mut meta_ssr) = parse_component_meta("raw-mix", json) else {
+            panic!("expected valid metadata");
+        };
+        assert!(meta_ssr.assign_messages(true).is_ok());
+        assert!(meta_ssr.has_message_updates);
+        assert_eq!(meta_ssr.root.deps["raw"], [0, -1]);
+        assert_eq!(meta_ssr.root.deps["count"], [1]);
+        assert_eq!(meta_ssr.root.deps["user"], [2]);
+        assert_eq!(meta_ssr.root.deps["show"], [3]);
+        let ssr_keys: Vec<&str> = meta_ssr
+            .i18n
+            .messages
+            .iter()
+            .map(|m| m.key.as_str())
+            .collect();
+        assert_eq!(ssr_keys, vec!["block.after", "greet", "mixed.label"]);
+
+        let Ok(mut meta_csr) = parse_component_meta("raw-mix", json) else {
+            panic!("expected valid metadata");
+        };
+        assert!(meta_csr.assign_messages(false).is_ok());
+        assert!(meta_csr.has_message_updates);
+        assert_eq!(meta_csr.root.deps["raw"], [1, -1]);
+        assert_eq!(meta_csr.root.deps["show"], [5]);
+        let csr_keys: Vec<&str> = meta_csr
+            .i18n
+            .messages
+            .iter()
+            .map(|m| m.key.as_str())
+            .collect();
+        assert_eq!(
+            csr_keys,
+            vec!["after", "before", "block.after", "greet", "mixed.label"]
+        );
+
+        let Ok(mut malformed) = parse_component_meta("raw-mix", json) else {
+            panic!("expected valid metadata");
+        };
+        malformed.root.deps.insert("raw".into(), vec![2]);
+        assert!(matches!(
+            malformed.assign_messages(true),
+            Err(CodegenError::InvalidProtocol(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_non_static_il_and_raw_html_messages() {
+        let non_static_il = r#"{
+            "v": 8,
+            "h": "<p>\u200b</p>",
+            "l": [2, 0],
+            "p": ["n"],
+            "il": [[1, 0, [{"m": {"key": "files", "args": [{"name": "", "value": {"Path": "n"}}]}}]]]
+        }"#;
+        assert!(parse_component_meta("bad-il", non_static_il).is_err());
+
+        let raw_msg = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "tx": [[[1, 0, 0], [{"m": {"key": "unsafe", "args": []}}], 1]]
+        }"#;
+        assert!(parse_component_meta("bad-raw", raw_msg).is_err());
+    }
 }

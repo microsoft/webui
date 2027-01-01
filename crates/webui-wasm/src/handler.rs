@@ -8,8 +8,8 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    with_thread_local_tape, HandlerError, Protocol as HandlerProtocol, RenderCapacityHints,
-    RenderOptions, ResponseWriter, StateSource, WebUIHandler,
+    with_thread_local_tape, HandlerError, PreparedLocalePack, Protocol as HandlerProtocol,
+    RenderCapacityHints, RenderOptions, ResponseWriter, StateSource, WebUIHandler,
 };
 #[cfg(feature = "handler-streaming")]
 use webui_handler::{
@@ -161,12 +161,49 @@ impl Default for WasmRenderOptions {
     }
 }
 
+// A prepared route can outlive its originating JS view. Keep the handler and
+// language together, borrowing the pack for synchronous calls only.
+#[derive(Clone)]
+struct Renderer {
+    handler: Arc<WebUIHandler>,
+    locale_pack: Option<PreparedLocalePack>,
+}
+
+impl Renderer {
+    fn options<'a>(&'a self, entry: &'a str, request_path: &'a str) -> RenderOptions<'a> {
+        let options = RenderOptions::new(entry, request_path);
+        match &self.locale_pack {
+            Some(pack) => options.with_locale_pack(pack),
+            None => options,
+        }
+    }
+
+    #[cfg(feature = "handler-streaming")]
+    fn session_options(
+        &self,
+        entry: String,
+        request_path: String,
+        options: Option<JsObject>,
+    ) -> Result<SessionOptions, JsValue> {
+        let mut session = SessionOptions::new(entry, request_path);
+        if let Some(options) = options {
+            session.nonce = optional_string_property(&options, "nonce")?;
+            session.head_inject = optional_string_property(&options, "headInject")?;
+            session.body_inject = optional_string_property(&options, "bodyInject")?;
+        }
+        if let Some(pack) = &self.locale_pack {
+            session = session.with_locale_pack(pack);
+        }
+        Ok(session)
+    }
+}
+
 /// A decoded protocol with reusable indices for repeated WASM renders.
 #[wasm_bindgen]
 pub struct Protocol {
     inner: Arc<HandlerProtocol>,
-    handler: Arc<WebUIHandler>,
-    output_capacity_hints: RenderCapacityHints,
+    renderer: Renderer,
+    output_capacity_hints: Arc<RenderCapacityHints>,
 }
 
 #[wasm_bindgen]
@@ -182,14 +219,30 @@ impl Protocol {
             .map_err(|error| JsValue::from_str(&error.to_string()))?;
         let inner = HandlerProtocol::from_owned_bytes(protocol_bytes)
             .map_err(|error| JsValue::from_str(&format!("Protocol error: {error}")))?;
+        Ok(Self::from_inner(inner, plugin))
+    }
+
+    /// Prepare the contents of `server.json` once and return a new `Protocol`
+    /// view. The original view is unchanged. Both share the decoded protocol,
+    /// handler and shard residency. Free each view independently with `free()`.
+    #[must_use = "the locale is bound only to the returned view"]
+    #[wasm_bindgen(js_name = withLocalePack)]
+    pub fn with_locale_pack(&self, server_json: &str) -> Result<Protocol, JsValue> {
+        let pack = self
+            .inner
+            .prepare_locale_pack(server_json)
+            .map_err(handler_error)?;
         Ok(Self {
-            inner: Arc::new(inner),
-            handler: Arc::new(create_handler(plugin)),
-            output_capacity_hints: RenderCapacityHints::new(),
+            inner: Arc::clone(&self.inner),
+            renderer: Renderer {
+                handler: Arc::clone(&self.renderer.handler),
+                locale_pack: Some(pack),
+            },
+            output_capacity_hints: Arc::clone(&self.output_capacity_hints),
         })
     }
 
-    /// Decode a route-split `WUSHL02` shell envelope (`shell.<64-hex>.bin`).
+    /// Decode a route-split shell envelope (`shell.<64-hex>.bin`).
     ///
     /// Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
     /// immediately after `WUP2` decode and before index construction.
@@ -203,11 +256,7 @@ impl Protocol {
         drop(shell_bytes);
         let inner = HandlerProtocol::from_decoded_shell(shell)
             .map_err(|error| JsValue::from_str(&format!("Protocol shell error: {error}")))?;
-        Ok(Self {
-            inner: Arc::new(inner),
-            handler: Arc::new(create_handler(plugin)),
-            output_capacity_hints: RenderCapacityHints::new(),
-        })
+        Ok(Self::from_inner(inner, plugin))
     }
 
     /// Whether this protocol was loaded from a route-split shell envelope.
@@ -276,7 +325,7 @@ impl Protocol {
             .map_err(shard_handler_error)?;
         Ok(PreparedShardRoute {
             inner: route,
-            handler: Arc::clone(&self.handler),
+            renderer: self.renderer.clone(),
             entry: entry.to_string(),
             request_path: request_path.to_string(),
         })
@@ -301,8 +350,13 @@ impl Protocol {
     ) -> Result<(), JsValue> {
         let options =
             parse_render_options(options).map_err(|error| JsValue::from_str(&error.to_string()))?;
+        let options = self.renderer.options(&options.entry, &options.request_path);
         let result = with_thread_local_tape(state_json, |tape| {
-            render_protocol_to_callback_value(&self.handler, &self.inner, tape, &options, on_chunk)
+            let mut writer = CallbackWriter::new(on_chunk);
+            self.renderer
+                .handler
+                .render(&self.inner, tape, &options, &mut writer)?;
+            writer.flush().map_err(WasmError::Render)
         })
         .unwrap_or_else(|error| Err(WasmError::State(error.to_string())));
         result.map_err(|error| JsValue::from_str(&error.to_string()))
@@ -318,8 +372,12 @@ impl Protocol {
         request_path: &str,
         inventory_hex: &str,
     ) -> Result<String, JsValue> {
+        let options = self
+            .renderer
+            .options(entry_id, request_path)
+            .with_style_inventory(inventory_hex);
         self.inner
-            .render_partial_json(state_json, entry_id, request_path, inventory_hex)
+            .render_partial_json_with_options(state_json, &options)
             .map_err(|error| {
                 #[cfg(feature = "handler-shards")]
                 {
@@ -351,20 +409,16 @@ impl Protocol {
         request_path: String,
         options: Option<JsObject>,
     ) -> Result<StreamingSession, JsValue> {
-        let mut session_options = SessionOptions::new(entry, request_path);
-        if let Some(options) = options {
-            session_options.nonce = optional_string_property(&options, "nonce")?;
-            session_options.head_inject = optional_string_property(&options, "headInject")?;
-            session_options.body_inject = optional_string_property(&options, "bodyInject")?;
-        }
-
+        let session_options = self
+            .renderer
+            .session_options(entry, request_path, options)?;
         HandlerStreamingSession::new(
-            Arc::clone(&self.handler),
+            Arc::clone(&self.renderer.handler),
             Arc::clone(&self.inner),
             session_options,
         )
         .map(|inner| StreamingSession { inner })
-        .map_err(streaming_error)
+        .map_err(handler_error)
     }
 }
 
@@ -402,7 +456,7 @@ impl StreamingSession {
     #[wasm_bindgen(js_name = start)]
     pub fn start(&mut self, state_json: &str) -> Result<JsObject, JsValue> {
         let state = session_tape(state_json)?;
-        let step = self.inner.start_tape(state).map_err(streaming_error)?;
+        let step = self.inner.start_tape(state).map_err(handler_error)?;
         stream_step_object(step)
     }
 
@@ -421,7 +475,7 @@ impl StreamingSession {
         let step = with_thread_local_tape(state_json, |tape| {
             self.inner
                 .resume_borrowed_tape(BoundaryInstanceId::from_raw(instance_id), *tape, mode)
-                .map_err(streaming_error)
+                .map_err(handler_error)
         })
         .unwrap_or_else(|error| {
             Err(JsValue::from_str(
@@ -442,7 +496,7 @@ impl StreamingSession {
         let step = self
             .inner
             .resume_current(BoundaryInstanceId::from_raw(instance_id), mode)
-            .map_err(streaming_error)?;
+            .map_err(handler_error)?;
         stream_step_object(step)
     }
 
@@ -450,7 +504,7 @@ impl StreamingSession {
     /// or emit the terminal record once all deferred boundaries have resumed.
     #[wasm_bindgen(js_name = advance)]
     pub fn advance(&mut self) -> Result<JsObject, JsValue> {
-        let step = self.inner.advance().map_err(streaming_error)?;
+        let step = self.inner.advance().map_err(handler_error)?;
         stream_step_object(step)
     }
 
@@ -466,7 +520,7 @@ impl StreamingSession {
         with_thread_local_tape(patch_json, |tape| {
             self.inner
                 .update_borrowed_tape(BoundaryInstanceId::from_raw(instance_id), *tape)
-                .map_err(streaming_error)
+                .map_err(handler_error)
         })
         .unwrap_or_else(|error| {
             Err(JsValue::from_str(
@@ -556,8 +610,9 @@ fn parse_boundary_mode(mode: Option<&str>) -> Result<BoundaryMode, JsValue> {
     }
 }
 
-#[cfg(feature = "handler-streaming")]
-fn streaming_error(error: HandlerError) -> JsValue {
+#[cold]
+#[inline(never)]
+fn handler_error(error: HandlerError) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
 
@@ -579,7 +634,7 @@ fn optional_string_property(options: &JsObject, key: &str) -> Result<Option<Stri
 #[wasm_bindgen]
 pub struct PreparedShardRoute {
     inner: HandlerPreparedShardRoute,
-    handler: Arc<WebUIHandler>,
+    renderer: Renderer,
     entry: String,
     request_path: String,
 }
@@ -628,7 +683,7 @@ impl PreparedShardRoute {
             inventory = shard_optional_string_prop(&opts, "inventory")?;
             style_inventory = shard_optional_string_prop(&opts, "styleInventory")?;
         }
-        let mut render_options = RenderOptions::new(&self.entry, &self.request_path);
+        let mut render_options = self.renderer.options(&self.entry, &self.request_path);
         render_options.nonce = nonce.as_deref();
         render_options.head_inject = head_inject.as_deref();
         render_options.body_inject = body_inject.as_deref();
@@ -640,7 +695,7 @@ impl PreparedShardRoute {
         };
         let result = with_thread_local_tape(state_json, |tape| {
             self.inner
-                .render_with(&self.handler, tape, &render_options, &mut writer)
+                .render_with(&self.renderer.handler, tape, &render_options, &mut writer)
                 .map_err(shard_handler_error)
         })
         .unwrap_or_else(|error| {
@@ -660,8 +715,12 @@ impl PreparedShardRoute {
         state_json: &str,
         style_inventory: &str,
     ) -> Result<String, JsValue> {
+        let options = self
+            .renderer
+            .options(&self.entry, &self.request_path)
+            .with_style_inventory(style_inventory);
         self.inner
-            .render_partial_json(state_json, style_inventory)
+            .render_partial_json_with_options(state_json, &options)
             .map_err(shard_handler_error)
     }
 
@@ -669,15 +728,13 @@ impl PreparedShardRoute {
     #[cfg(feature = "handler-streaming")]
     #[wasm_bindgen(js_name = streamResponse)]
     pub fn stream_response(&self, options: Option<JsObject>) -> Result<StreamingSession, JsValue> {
-        let mut session_options =
-            SessionOptions::new(self.entry.clone(), self.request_path.clone());
-        if let Some(options) = options {
-            session_options.nonce = optional_string_property(&options, "nonce")?;
-            session_options.head_inject = optional_string_property(&options, "headInject")?;
-            session_options.body_inject = optional_string_property(&options, "bodyInject")?;
-        }
+        let session_options = self.renderer.session_options(
+            self.entry.clone(),
+            self.request_path.clone(),
+            options,
+        )?;
         self.inner
-            .stream_response(Arc::clone(&self.handler), session_options)
+            .stream_response(Arc::clone(&self.renderer.handler), session_options)
             .map(|inner| StreamingSession { inner })
             .map_err(shard_handler_error)
     }
@@ -772,15 +829,22 @@ pub(crate) fn render_protocol_to_string(
         entry: entry.to_string(),
         request_path: request_path.to_string(),
     };
-    let protocol = Protocol {
-        inner: Arc::new(HandlerProtocol::new(protocol.clone())),
-        handler: Arc::new(create_handler(plugin)),
-        output_capacity_hints: RenderCapacityHints::new(),
-    };
+    let protocol = Protocol::from_inner(HandlerProtocol::new(protocol.clone()), plugin);
     protocol.render_json(state_json, &options)
 }
 
 impl Protocol {
+    fn from_inner(inner: HandlerProtocol, plugin: Option<HandlerPluginKind>) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            renderer: Renderer {
+                handler: Arc::new(create_handler(plugin)),
+                locale_pack: None,
+            },
+            output_capacity_hints: Arc::new(RenderCapacityHints::new()),
+        }
+    }
+
     fn render_json(
         &self,
         state_json: &str,
@@ -799,10 +863,10 @@ impl Protocol {
             .output_capacity_hints
             .load(&options.entry, &options.request_path);
         let mut writer = StringWriter::with_capacity(capacity);
-        self.handler.render(
+        self.renderer.handler.render(
             &self.inner,
             state,
-            &RenderOptions::new(&options.entry, &options.request_path),
+            &self.renderer.options(&options.entry, &options.request_path),
             &mut writer,
         )?;
         self.output_capacity_hints.store(
@@ -812,24 +876,6 @@ impl Protocol {
         );
         Ok(writer.content)
     }
-}
-
-fn render_protocol_to_callback_value<S: StateSource + ?Sized>(
-    handler: &WebUIHandler,
-    protocol: &HandlerProtocol,
-    state: &S,
-    options: &WasmRenderOptions,
-    on_chunk: &JsFunction,
-) -> Result<(), WasmError> {
-    let mut writer = CallbackWriter::new(on_chunk);
-    handler.render(
-        protocol,
-        state,
-        &RenderOptions::new(&options.entry, &options.request_path),
-        &mut writer,
-    )?;
-    writer.flush()?;
-    Ok(())
 }
 
 pub(crate) fn parse_optional_plugin(
@@ -943,6 +989,46 @@ mod tests {
             first.len()
         );
         assert_eq!(second, first);
+    }
+
+    #[test]
+    fn locale_views_share_the_runtime_but_not_the_language() {
+        use std::collections::HashMap;
+        use webui_protocol::{
+            i18n::MessageUse, web_ui_fragment::Fragment, FragmentList, WebUIFragment,
+        };
+
+        let mut ir = WebUIProtocol::new(HashMap::from([(
+            "index.html".into(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::Message(Box::new(MessageUse {
+                        key: "title".into(),
+                        args: Vec::new(),
+                        slot: 0,
+                    }))),
+                }],
+                ..Default::default()
+            },
+        )]));
+        ir.build_id = "test".into();
+        let base = Protocol::from_inner(HandlerProtocol::new(ir), None);
+        let en = base
+            .with_locale_pack(r#"{"id":"test","locale":"en","messages":["Inbox"]}"#)
+            .unwrap();
+        let fr = en
+            .with_locale_pack(r#"{"id":"test","locale":"fr","messages":["Boîte"]}"#)
+            .unwrap();
+        assert!(Arc::ptr_eq(&base.inner, &fr.inner));
+        assert!(Arc::ptr_eq(&base.renderer.handler, &fr.renderer.handler));
+        assert!(matches!(
+            base.render_json("{}", &WasmRenderOptions::default()),
+            Err(WasmError::Render(HandlerError::InvalidState(_)))
+        ));
+        assert_eq!(en.render("{}", None).unwrap(), "Inbox");
+        drop(en);
+        drop(base);
+        assert_eq!(fr.render("{}", None).unwrap(), "Boîte");
     }
 
     #[test]
@@ -1434,6 +1520,7 @@ mod tests {
             boundaries: Vec::new(),
             has_virtual_repeats: false,
             misplaced_streaming_root_openings: false,
+            message_masks: lowered.message_masks,
         };
         let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
 

@@ -69,6 +69,53 @@ fn arb_segment() -> impl Strategy<Value = String> {
 
 proptest! {
     #[test]
+    fn prepared_programs_match_escaped_output_and_only_reference_live_operands(
+        text in arb_html_like_string(),
+        suffix in arb_html_like_string(),
+        live in prop::collection::vec(any::<bool>(), 16),
+        arg in 0usize..16,
+        count in prop_oneof![Just(0u64), Just(1), Just(2), Just(11), Just(9_007_199_254_740_991), 3..1_000_000u64],
+    ) {
+        use webui_protocol::i18n::{MessageArg, MessageUse, MessageValue};
+        use webui_protocol::{web_ui_fragment::Fragment, FragmentList, WebUIFragment};
+        let args = live.iter().enumerate().map(|(i, &read)| MessageArg {
+            name: format!("a{i:02}"),
+            value: if read { MessageValue::Path("count".into()) } else { MessageValue::Number("2".into()) },
+        }).collect();
+        let message = |slot, args| WebUIFragment {
+            fragment: Some(Fragment::Message(Box::new(MessageUse {
+                key: format!("label{slot}"), args, slot,
+            }))),
+        };
+        let mut ir = WebUIProtocol { build_id: "test".into(), ..Default::default() };
+        ir.fragments.insert("index.html".into(), FragmentList {
+            fragments: vec![message(0, vec![]), message(1, args), message(2, vec![])],
+            ..Default::default()
+        });
+        let protocol = Protocol::new(ir);
+        let raw = json!({"id":"test", "locale":"en", "messages":[text, {
+            "n":arg, "=2":["",arg,"/",arg,""], "=11":suffix,
+            "=9007199254740991":"max", "one":text, "other":["<",arg,">"]
+        }, suffix]}).to_string();
+        let result = protocol.prepare_locale_pack(&raw);
+        prop_assert_eq!(result.is_ok(), live[arg]);
+        if let Ok(pack) = result {
+            let mut writer = PropStringWriter::with_capacity(256);
+            let options = RenderOptions::new("index.html","/").with_locale_pack(&pack);
+            WebUIHandler::new().render(&protocol, &json!({"count":count}), &options, &mut writer)
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            let value = match count {
+                1 => text.clone(),
+                2 => "2/2".to_owned(),
+                11 => suffix.clone(),
+                9_007_199_254_740_991 => "max".to_owned(),
+                _ => format!("<{count}>"),
+            };
+            prop_assert_eq!(writer.content, naive_html_escape(&format!("{text}{value}{suffix}")));
+        }
+    }
+
+    #[test]
     fn swar_html_escapers_match_naive_reference(
         prefix in "[a-z]{0,5}",
         input in prop_oneof![arb_html_like_string(), "\\PC{0,128}"],

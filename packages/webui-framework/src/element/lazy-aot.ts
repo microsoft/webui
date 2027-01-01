@@ -22,6 +22,7 @@ import {
   type RenderTask,
 } from '../render-completion-contract.js';
 import { registerTrustedTemplateBlock } from '../trusted-types-policy.js';
+import { i18nLazyBridge } from './i18n-contract.js';
 import {
   aotUpgradeDeferHook,
   lazyStylesSink,
@@ -54,6 +55,7 @@ interface RegionRec {
   s?: readonly (() => Promise<unknown>)[];
   sr?: Promise<void>;
   p?: Promise<AotBlockSpec | undefined>;
+  ip?: Promise<void>;
   e?: LazyErrorRecord;
   u?: string;
   r: number;
@@ -262,6 +264,8 @@ function runLazyActivation(
   const commit = (block: AotBlockSpec): void => {
     hydratingTasks?.delete(task);
     if (abortIfStale()) return;
+    // Styles can finish after the loader handed off a ready block.
+    if (needsI18n(regions.get(state.id))) return failAct(collectedLocaleError());
     state.loading = false;
     lazySlots?.delete(anchor);
     const prev = enterRenderTask(task);
@@ -331,6 +335,24 @@ function dirtyLazySlot(anchor: Comment, rk: boolean, dk: string | undefined, fl:
   if (state) noteDirty(state, rk, 0, dk, fl);
 }
 
+function needsI18n(r: RegionRec | undefined): boolean {
+  const ids = r?.m?.i;
+  return !!ids?.length && (!i18nLazyBridge || !i18nLazyBridge.r(ids));
+}
+
+function collectedLocaleError(): LazyErrorRecord {
+  return { error: new Error('[WebUI] Lazy translations were collected before activation.'), transient: true };
+}
+
+// A data failure must not be classified as a failed module import. In
+// particular, never feed a locale URL into the script retry mechanism.
+function prepareLocale(ids: readonly string[]): Promise<void> {
+  const ready = i18nLazyBridge
+    ? i18nLazyBridge.p(ids)
+    : Promise.reject(new Error('[WebUI] Configure i18n before opening a localized lazy region.'));
+  return ready.catch(error => { throw { error, transient: true }; });
+}
+
 function toggleLazySlotEntry(
   host: AotHost,
   owner: AotView,
@@ -357,7 +379,7 @@ function toggleLazySlotEntry(
     return true;
   }
   const resolved = rec?.b;
-  if (!resolved || componentStyleRuntime?.lz) {
+  if (!resolved || componentStyleRuntime?.lz || needsI18n(rec)) {
     if (state) {
       state.want = true;
       noteDirty(state, rk, cas, dk, fl);
@@ -424,7 +446,7 @@ export function _rlz(
   releaseIntentRegion(id, metaOwner(id, r.m));
 }
 
-/** Compact flat-array registration tuple for `_rll`: `[id, loader, pathsOr0?, stylesOr0?, scriptsOr0?, trigger?, owner?]`. */
+/** Compact `_rll` registration; trailing options are omitted, interior gaps use 0. */
 export type AotLazyFlatEntry = readonly [
   id: string,
   loader: () => Promise<{ register(): void }>,
@@ -432,7 +454,8 @@ export type AotLazyFlatEntry = readonly [
   styles?: readonly (string | number)[] | 0,
   scripts?: readonly (() => Promise<unknown>)[] | 0,
   trigger?: number | 0,
-  owner?: string,
+  owner?: string | 0,
+  i18nScopes?: readonly string[],
 ];
 
 /** Register bundler-splittable dynamic `import()` loaders and optional trigger/style/script metadata for `<if lazy>` regions. */
@@ -451,7 +474,8 @@ export function _rll(
     const sc = e[4] || void 0;
     const t = e[5] || void 0;
     const o = e[6] || void 0;
-    r.m = p || s || t || o ? { t, o, p, s } : {};
+    const scopes = e[7];
+    r.m = p || s || t || o || scopes ? { t, o, p, s, i: scopes } : {};
     if (hrefs) r.h = hrefs;
     if (sc) {
       r.s = sc;
@@ -472,9 +496,10 @@ export function _rls(
   }
 }
 
-/** Synchronously look up an already-registered `<if lazy>` block descriptor. */
+/** Synchronously look up an already-registered `<if lazy>` block descriptor (returns `undefined` if its i18n scopes were evicted). */
 export function _glz(id: string): AotBlockSpec | undefined {
-  return regions.get(id)?.b;
+  const r = regions.get(id);
+  return r?.b && !needsI18n(r) ? r.b : undefined;
 }
 
 function afterLoad(cb: () => void): void {
@@ -591,17 +616,24 @@ function loadLazyBlock(
   const ownerKey = lazyOwnerKey(id, r);
   const ls = getLazyScriptState();
   const high = priority === 'high';
+  // Registration can finish before scripts, including on a promoted prefetch.
+  const ready = () => {
+    if (needsI18n(r)) throw collectedLocaleError();
+    if (high) ls.delete(ownerKey);
+    return r.b;
+  };
   if (r.b) {
-    if (!high) return Promise.resolve(r.b);
-    promoteHigh(r);
-    if (r.s?.length) ls.set(ownerKey, 0);
+    const missingI18n = needsI18n(r);
+    if (!high && !missingI18n) return Promise.resolve(r.b);
+    if (high) promoteHigh(r);
+    if (high && r.s?.length) ls.set(ownerKey, 0);
     return Promise.resolve().then(() => {
-      onBeforeRegister?.();
+      if (high) onBeforeRegister?.();
       const before = resEntries().length;
-      return runRegionScripts(r, 'high').then(
-        () => (ls.delete(ownerKey), r.b),
-        (err) => failScript(r, ownerKey, ls, err, before),
-      );
+      const scripts = high ? runRegionScripts(r, 'high') : Promise.resolve();
+      return (missingI18n && r.m?.i ? Promise.all([scripts, prepareLocale(r.m.i)]) : scripts)
+        .then(ready)
+        .catch(err => failScript(r, ownerKey, ls, err, before));
     });
   }
   if (r.e) return Promise.reject(r.e);
@@ -613,16 +645,20 @@ function loadLazyBlock(
   }
 
   if (r.p) {
+    const pending = r.p;
+    // A previous prefetch can have finished loading data, but not code.
+    // Rejoin the data load now and gate registration on the new admission.
+    if (high && r.m?.i && needsI18n(r)) r.ip ??= prepareLocale(r.m.i);
     return high
       ? Promise.resolve().then(() => {
           onBeforeRegister?.();
           const before = resEntries().length;
-          return Promise.all([r.p, runRegionScripts(r, 'high')]).then(
-            ([b]) => (ls.delete(ownerKey), b),
-            (err) => failScript(r, ownerKey, ls, err, before),
-          );
+          const scripts = runRegionScripts(r, 'high');
+          return Promise.all([pending, r.ip ? Promise.all([scripts, r.ip]) : scripts])
+            .then(ready)
+            .catch(err => failScript(r, ownerKey, ls, err, before));
         })
-      : r.p;
+      : pending;
   }
 
   if (!r.l) return Promise.resolve(undefined);
@@ -646,28 +682,29 @@ function loadLazyBlock(
       })
     : Promise.resolve();
 
+  const register = (mod: { register(): void }) => {
+    if (needsI18n(r)) throw collectedLocaleError();
+    const prevRec = activeRec;
+    const prevDefer = deferLinks;
+    activeRec = r;
+    deferLinks = r.pr === 'low';
+    try { mod?.register(); } finally { activeRec = prevRec; deferLinks = prevDefer; }
+    const isHigh = r.pr === 'high';
+    if (isHigh) flushDeferred(r);
+    return isHigh ? (scriptWork ?? Promise.resolve()).then(ready) : r.b;
+  };
   const pending = waitGate
     .then(() => {
       onBeforeRegister?.();
       scriptWork = runRegionScripts(r, r.pr ?? priority);
-      return retryUrl
+      const code = retryUrl
         ? (import(/* @vite-ignore */ `${retryUrl}${retryUrl.includes('?') ? '&' : '?'}webui-retry=${attempt}`) as Promise<{ register(): void }>)
         : loader();
+      return r.m?.i ? Promise.all([code, prepareLocale(r.m.i)]).then(([module]) => module) : code;
     })
-    .then((mod) => {
-      const prevRec = activeRec;
-      const prevDefer = deferLinks;
-      activeRec = r;
-      deferLinks = r.pr === 'low';
-      try { mod?.register(); } finally { activeRec = prevRec; deferLinks = prevDefer; }
-      const isHigh = r.pr === 'high';
-      if (isHigh) flushDeferred(r);
-      return isHigh
-        ? (scriptWork ?? Promise.resolve()).then(() => (ls.delete(ownerKey), r.b))
-        : r.b;
-    })
+    .then(mod => r.ip ? r.ip.then(() => register(mod)) : register(mod))
     .catch((err) => failScript(r, ownerKey, ls, err, beforeCount, true))
-    .finally(() => { r.p = undefined; });
+    .finally(() => { r.p = r.ip = undefined; });
 
   r.p = pending;
   return pending;
@@ -675,7 +712,7 @@ function loadLazyBlock(
 
 function prefetchRegion(id: string): Promise<void> {
   const r = regions.get(id);
-  if (!r || r.b || r.e || !r.l) return Promise.resolve();
+  if (!r || (r.b && !needsI18n(r)) || r.e || (!r.b && !r.l)) return Promise.resolve();
   return (r.p ?? loadLazyBlock(id, 'low')).then(() => undefined, () => undefined);
 }
 

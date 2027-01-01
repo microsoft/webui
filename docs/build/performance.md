@@ -161,6 +161,11 @@ while leaving semantic tags intact for CSS `@scope`. Pass
 SSR-only tags via `document.createElement()`; `webui app build` enables this
 automatically when source scripts reference `createElement`.
 
+Static [localized messages](/learn/directives/signals#localized-messages) in
+SSR-only markup require no client translation data. A view the browser can
+create needs its own translations, but only state arguments participate in
+updates. Keep the server pack out of application state sent to the browser.
+
 ### Automatic inlining of pure Light-DOM scriptless leaves
 
 With zero configuration, `--plugin webui` builds (`webui build`, `webui serve`,
@@ -173,6 +178,8 @@ no `w-render`/`w-hydrate` policy) into their enclosing templates at build time:
   parent, and paired `.css` cascade stay identical.
 - Inlined leaves skip `customElements.define()`, eliminating per-instance
   browser upgrades and SSR scope switches.
+- A localized leaf or a call site passing localized attributes stays a
+  separate component. Use `w-inline` for explicit compile-time expansion.
 - In split `prepareBuild()` workflows, a bounded local `.define('tag')` scan
   preserves non-sibling registered classes up front, and `finish()` dematerializes
   any leaf claimed by a late projection manifest. Pass `--keep-client-templates`
@@ -352,6 +359,14 @@ while maximizing complete and streaming request throughput.
 When rendering throughput or server memory is the measured bottleneck:
 
 - load and index `protocol.bin` once and share the immutable `Protocol` across requests
+- for localized SSR, prepare each active language once in
+  [Rust](/build/integrations/rust), [Node or AOT JS](/build/integrations/node#localized-messages),
+  [WASM](/build/integrations/wasm#prepared-locale-packs) or
+  [C/C++](/build/integrations/ffi#prepared-locale-packs). Bound the cache by
+  bytes and coalesce concurrent misses. Measure cold preparation separately
+  from warm renders. Route sharding reduces template residency, not the size
+  of the compiled server pack. A browser doing only CSR needs client scopes,
+  not that server pack.
 - render directly from borrowed state and reuse request-state shapes and output buffers where safe
 - prefer Light DOM (`--dom light`) on large repeated surfaces to avoid per-root Shadow markup and style overhead
 - render directly in Rust (`webui-handler`) to avoid host-to-native serialization and runtime GC overhead

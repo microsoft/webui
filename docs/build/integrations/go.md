@@ -10,6 +10,9 @@ Rust C ABI. It has no third-party Go dependencies and does not run JavaScript
 to render HTML. The package owns native handles; your application owns HTTP,
 request state, and public asset delivery.
 
+The Go binding cannot pass a prepared locale pack. For server-rendered
+`{{@key}}` messages, [choose a supported host](/build/integrations/#localized-server-rendering).
+
 ## Installation
 
 You need Go 1.25 or newer, cgo, a compatible C compiler, and the WebUI native

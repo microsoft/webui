@@ -3,6 +3,10 @@
 The generated ESM graph is an input to the application bundler, not a second
 deployment or chunk loader. Only stable root paths belong in authored imports.
 
+For localized AOT component modules, the [i18n contract](i18n.md) applies
+before registration. The asset's eager scope list survives removal of
+asset-only bodies from the entry server protocol.
+
 ## Version 4 payloads
 
 A root default-exports a versioned `webui-component-asset` object with `root`,

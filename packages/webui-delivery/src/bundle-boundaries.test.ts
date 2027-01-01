@@ -626,6 +626,7 @@ const esmImportDepthCeilings: Readonly<Record<string, EsmDepthCeiling>> = {
   '@microsoft/webui-framework/island-delegation.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/features.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
   '@microsoft/webui-framework/stream-text.js': { maxWaterfallDepth: 1, maxChainDepth: 1, maxModules: 1 },
+  '@microsoft/webui-framework/i18n.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 4 },
   '@microsoft/webui-framework/interaction-hydration.js': { maxWaterfallDepth: 2, maxChainDepth: 2, maxModules: 2 },
   '@microsoft/webui-framework/streaming/spans.js': { maxWaterfallDepth: 2, maxChainDepth: 2, maxModules: 3 },
   '@microsoft/webui-framework/streaming/styles.js': { maxWaterfallDepth: 3, maxChainDepth: 3, maxModules: 6 },

@@ -208,6 +208,7 @@ impl ShardRegistry {
 /// Core runtime shard registry owned directly by the SINGLE shell [`Protocol`].
 pub(crate) struct ShardedStore {
     pub(crate) directory: Arc<ShardDirectory>,
+    pub(crate) message_masks: Box<[u16]>,
     registry: Mutex<ShardRegistry>,
 }
 
@@ -295,7 +296,7 @@ impl ShardedStore {
             bytes,
             &protocol.protocol().build_id,
             desc,
-            &*self.directory,
+            self,
             protocol.protocol(),
         )?;
         if let Some(error) = crate::route_handler::validate_shard_shadow_style_hooks(
@@ -446,23 +447,27 @@ impl ShardedStore {
     }
 }
 
-impl ShardDirectoryView for ShardDirectory {
+impl ShardDirectoryView for ShardedStore {
     fn len(&self) -> usize {
-        self.locations.len()
+        self.directory.locations.len()
+    }
+
+    fn message_masks(&self) -> &[u16] {
+        &self.message_masks
     }
 
     fn slot_by_id(&self, id: &str) -> Option<u32> {
-        self.slot(id)
+        self.directory.slot(id)
     }
 
     fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>> {
         let idx = usize::try_from(slot).ok()?;
-        let rec = *self.records.get(idx)?;
-        let loc = *self.locations.get(idx)?;
-        let id = self.fragment_ids.get(idx)?;
+        let rec = *self.directory.records.get(idx)?;
+        let loc = *self.directory.locations.get(idx)?;
+        let id = self.directory.fragment_ids.get(idx)?;
         let start = rec.edge_start as usize;
         let end = start.checked_add(rec.edge_len as usize)?;
-        let edge_words = self.edge_words.get(start..end)?;
+        let edge_words = self.directory.edge_words.get(start..end)?;
         Some(BorrowedShardFragmentInfo {
             fragment_id: id.as_ref(),
             owner_shard: loc.owner,
@@ -566,23 +571,55 @@ impl PreparedShardRoute {
 
     /// Produce a partial-navigation JSON response using the pinned zero-clone snapshot.
     pub fn render_partial_json(&self, state_json: &str, style_inventory: &str) -> Result<String> {
-        let snap = self.require_snapshot()?;
+        self.render_partial_json_with_options(
+            state_json,
+            &RenderOptions::new(&self.entry_id, &self.request_path)
+                .with_style_inventory(style_inventory),
+        )
+    }
+
+    /// Render a partial with the pinned entry and path, style inventory and optional locale.
+    pub fn render_partial_json_with_options(
+        &self,
+        state_json: &str,
+        options: &RenderOptions<'_>,
+    ) -> Result<String> {
+        let target = RenderOptions {
+            entry_id: &self.entry_id,
+            request_path: &self.request_path,
+            ..*options
+        };
         self.protocol.render_partial_json_with_snapshot(
             state_json,
-            (&self.entry_id, &self.request_path, style_inventory),
-            snap,
+            &target,
+            self.require_snapshot()?,
         )
     }
 
     /// Produce a partial-navigation JSON response from a parsed JSON [`Value`].
     #[cfg(feature = "serde-json")]
     pub fn render_partial(&self, state: Value, style_inventory: &str) -> Result<String> {
-        let snap = self.require_snapshot()?;
-        self.protocol.render_partial_with_snapshot(
+        self.render_partial_with_options(
             state,
-            (&self.entry_id, &self.request_path, style_inventory),
-            snap,
+            &RenderOptions::new(&self.entry_id, &self.request_path)
+                .with_style_inventory(style_inventory),
         )
+    }
+
+    /// Render parsed state with the pinned entry and path, style inventory and optional locale.
+    #[cfg(feature = "serde-json")]
+    pub fn render_partial_with_options(
+        &self,
+        state: Value,
+        options: &RenderOptions<'_>,
+    ) -> Result<String> {
+        let target = RenderOptions {
+            entry_id: &self.entry_id,
+            request_path: &self.request_path,
+            ..*options
+        };
+        self.protocol
+            .render_partial_with_snapshot(state, &target, self.require_snapshot()?)
     }
 
     /// Open a progressive [`StreamingSession`] pinned to this route's immutable
@@ -736,7 +773,7 @@ fn build_sharded_route_reachability_bits(dir: &ShardDirectory) -> Box<[u8]> {
     bits.into_boxed_slice()
 }
 
-/// Decode and construct a zero-clone sharded [`Protocol`] from `WUSHL02` shell bytes.
+/// Decode and construct a zero-clone sharded [`Protocol`] from shell bytes.
 pub(crate) fn protocol_from_shell_bytes(
     bytes: &[u8],
 ) -> std::result::Result<Protocol, webui_protocol::ProtocolError> {
@@ -772,6 +809,7 @@ pub(crate) fn protocol_from_decoded_shell(
     let shard_count = directory.descriptors.len();
     let store = Arc::new(ShardedStore {
         directory,
+        message_masks: shell.message_masks,
         registry: Mutex::new(ShardRegistry::new(shard_count)),
     });
     protocol.attach_sharded_store(store);

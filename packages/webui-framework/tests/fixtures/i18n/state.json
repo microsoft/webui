@@ -1,0 +1,19 @@
+{
+  "count": 0,
+  "snippet": "<b>First</b>",
+  "edits": 0,
+  "query": "alpha",
+  "selectedName": "archive.zip",
+  "specialValue": "<b>A & B</b>",
+  "showDetails": false,
+  "lazyOpen": false,
+  "lazyCount": 1,
+  "rows": [],
+  "showNote": true,
+  "note": "",
+  "fixedRows": [{ "name": "Initial" }],
+  "items": [
+    { "id": "a", "name": "notes.txt", "count": 1 },
+    { "id": "b", "name": "slides.pdf", "count": 3 }
+  ]
+}

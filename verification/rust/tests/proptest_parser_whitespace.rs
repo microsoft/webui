@@ -78,6 +78,55 @@ fn compiled_json(
 
 proptest! {
     #[test]
+    fn localized_inline_length_counts_decoded_utf8_bytes(
+        parts in prop::collection::vec(prop::sample::select(vec![
+            ("x", "x"), (" ", " "), ("&amp;", "&"), ("&#233;", "é"),
+            ("漢", "漢"), ("&#x1F334;", "\u{1F334}"),
+        ]), 0..32),
+    ) {
+        let mut parser = HtmlParser::new();
+        parser.component_registry_mut().register_component(ComponentRegistration::new(
+            "fuzz-label", "<template w-inline>{{@size label.length}}</template>", None, false,
+        )).expect("register inline fragment");
+        let encoded: String = parts.iter().map(|part| part.0).collect();
+        let bytes: usize = parts.iter().map(|part| part.1.len()).sum();
+        parser.parse("entry", &format!(r#"<fuzz-label label="{encoded}"></fuzz-label>"#))
+            .expect("expand inline label");
+        let records = parser.into_fragment_records();
+        let message = records["entry"].fragments.iter().find_map(|f| match &f.fragment {
+            Some(Fragment::Message(m)) => Some(m),
+            _ => None,
+        }).expect("localized label");
+        prop_assert_eq!(&message.args[0].value, &webui_protocol::i18n::MessageValue::Number(bytes.to_string()));
+    }
+
+    #[test]
+    fn localized_literal_delimiters_survive_both_scanners(
+        pieces in prop::collection::vec(prop::sample::select(
+            vec!["abc", " ", "=", "}}", "{", "\\", "\"", "\n", "é", "漢"]
+        ), 0..20),
+        path in "[a-z]{1,8}",
+    ) {
+        let literal = pieces.concat();
+        let quoted = serde_json::to_string(&literal).expect("quote operand");
+        let html = format!("<p>{{{{@result text={quoted} count={path}}}}}</p>");
+        let (records, meta) = compiled_json(&html);
+        let mut messages = records["prop-ws"].fragments.iter().filter_map(|f| {
+            if let Some(Fragment::Message(message)) = &f.fragment {
+                Some(message)
+            } else {
+                None
+            }
+        });
+        let message = messages.next().expect("one SSR message");
+        prop_assert!(messages.next().is_none());
+        prop_assert_eq!(message.paths().collect::<Vec<_>>(), [path.as_str()]);
+        prop_assert_eq!(&message.args[1].value, &webui_protocol::i18n::MessageValue::Text(literal));
+        prop_assert_eq!(&meta["tx"][0][1][0]["m"], &serde_json::to_value(message).expect("message"));
+        prop_assert_eq!(&meta["p"], &serde_json::json!([path]));
+    }
+
+    #[test]
     fn ssr_and_client_agree_on_preserving_vs_ordinary_elements(
         pres in arb_preserving_tag(),
         ord in arb_ordinary_tag(),

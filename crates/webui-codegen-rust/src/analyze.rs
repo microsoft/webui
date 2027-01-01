@@ -59,6 +59,7 @@ pub(crate) struct AnalyzedProtocol {
     pub(crate) has_hydration_reads: bool,
     pub(crate) hydration_reads_bytes: Option<Vec<u8>>,
     pub(crate) has_authored_raw_signals: bool,
+    pub(crate) message_masks: Box<[u16]>,
     pub(crate) has_style_closures: bool,
     pub(crate) has_style_chunks: bool,
     pub(crate) has_style_only_inlined: bool,
@@ -351,6 +352,7 @@ pub(crate) fn analyze_protocol(
     let has_style_only_inlined = style_resources.iter().any(|r| r.style_only_inlined);
 
     Ok(AnalyzedProtocol {
+        message_masks: prepared_codegen.message_masks()?,
         prepared: prepared_codegen,
         fragment_ids,
         fragment_slots,
@@ -1322,6 +1324,11 @@ fn collect_component_root_refs(
                         record_path_root(&sig.value, &mut roots, &mut dotted);
                     }
                 }
+                Some(Fragment::Message(msg)) => {
+                    for path in msg.paths() {
+                        record_path_root(path, &mut roots, &mut dotted);
+                    }
+                }
                 Some(Fragment::Attribute(attr)) => {
                     if let Some(cond) = &attr.condition_tree {
                         collect_condition_roots(cond, &mut roots, &mut dotted);
@@ -2028,6 +2035,9 @@ fn estimate_entry_capacity(
                 Some(Fragment::Attribute(attr)) => {
                     estimate = estimate.saturating_add(attr.name.len() + 20);
                 }
+                Some(Fragment::Message(_)) => {
+                    estimate = estimate.saturating_add(24);
+                }
                 Some(Fragment::Component(comp)) => {
                     stack.push(comp.fragment_id.as_str());
                 }
@@ -2075,6 +2085,9 @@ pub(crate) fn estimate_loop_iter_capacity(
                 }
                 Some(Fragment::Attribute(attr)) if !attr.complex => {
                     estimate = estimate.saturating_add((attr.name.len() + 24).saturating_mul(mult));
+                }
+                Some(Fragment::Message(_)) => {
+                    estimate = estimate.saturating_add(28usize.saturating_mul(mult));
                 }
                 Some(Fragment::Component(comp)) => {
                     stack.push((comp.fragment_id.as_str(), mult));

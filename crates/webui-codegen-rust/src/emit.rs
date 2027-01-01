@@ -131,6 +131,23 @@ fn emit_header(
         out,
         "pub const fn build_id() -> &'static str {{ BUILD_ID }}\n"
     );
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(
+            out,
+            "/// Validate the compiled server.json once for reuse across renders."
+        );
+        let _ = writeln!(out, "#[allow(dead_code)]");
+        let _ = writeln!(
+            out,
+            "pub fn prepare_locale_pack(json: &str) -> aot::Result<aot::PreparedLocalePack> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    aot::PreparedLocalePack::from_slots(BUILD_ID, json, &{:?})",
+            analyzed.message_masks
+        );
+        let _ = writeln!(out, "}}\n");
+    }
 }
 
 fn static_css_strategy_lit(strategy: CssStrategy) -> &'static str {
@@ -494,6 +511,9 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_boundaries {
         let _ = writeln!(out, "    streaming_root_attr: Option<&'opt str>,");
     }
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "    locale_pack: &'state aot::PreparedLocalePack,");
+    }
     let _ = writeln!(out, "    scratch: Vec<u8>,");
     let _ = writeln!(out, "}}\n");
 
@@ -502,11 +522,12 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
         "#[allow(dead_code)]\nimpl<'opt, 'state> RenderCtx<'opt, 'state> {{"
     );
     let _ = writeln!(out, "    #[inline]");
-    let _ = writeln!(out, "    fn new(root: aot::StateRef<'state>, options: &aot::RenderOptions<'opt>, buffered_style_source_scope: bool) -> aot::Result<Self> {{");
+    let _ = writeln!(out, "    fn new(root: aot::StateRef<'state>, options: &aot::RenderOptions<'opt>, buffered_style_source_scope: bool) -> aot::Result<Self> where 'opt: 'state {{");
     let _ = writeln!(
         out,
         "        let state_inject = aot::AotStateInject::resolve(root)?;"
     );
+    emit_locale_check(out, analyzed, "        ");
     let _ = writeln!(
         out,
         "        if let Some(s) = options.inventory.filter(|s| !s.is_empty()) {{ let _ = aot::routes::resolve_client_inventory(BUILD_ID, Some(s))?; }}"
@@ -561,6 +582,9 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     if analyzed.has_boundaries {
         let _ = writeln!(out, "            streaming_root_attr: None,");
     }
+    if !analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "            locale_pack: __locale,");
+    }
     let _ = writeln!(out, "            scratch: Vec::new(),");
     let _ = writeln!(out, "        }})");
     let _ = writeln!(out, "    }}\n");
@@ -592,6 +616,14 @@ fn emit_render_ctx(out: &mut String, _protocol: &WebUIProtocol, analyzed: &Analy
     );
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}\n");
+}
+
+fn emit_locale_check(out: &mut String, analyzed: &AnalyzedProtocol, indent: &str) {
+    if analyzed.message_masks.is_empty() {
+        let _ = writeln!(out, "{indent}options.checked_locale(BUILD_ID)?;");
+    } else {
+        let _ = writeln!(out, "{indent}let __locale = aot::require_locale(options.checked_locale(BUILD_ID)?, BUILD_ID)?;");
+    }
 }
 
 fn entry_is_missing_style_root(
@@ -916,14 +948,38 @@ fn emit_public_api(
     let _ = writeln!(out, "    request_path: &str,");
     let _ = writeln!(out, "    inventory_hex: &str,");
     let _ = writeln!(out, ") -> aot::Result<String> {{");
+    let _ = writeln!(out, "    render_partial_with_options(state, &aot::RenderOptions::new(entry_id, request_path).with_style_inventory(inventory_hex))");
+    let _ = writeln!(out, "}}\n");
+    let _ = writeln!(
+        out,
+        "/// Select partial resources using the entry, path, style inventory and fixed locale."
+    );
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(out, "pub fn render_partial_with_options<S: aot::StateSource + ?Sized>(state: &S, options: &aot::RenderOptions<'_>) -> aot::Result<String> {{");
+    let _ = writeln!(
+        out,
+        "    let (entry_id, request_path) = (options.entry_id, options.request_path);"
+    );
+    let _ = writeln!(
+        out,
+        "    let inventory_hex = options.style_inventory.unwrap_or(\"\");"
+    );
+    let _ = writeln!(out, "    let __root = state.as_state_ref();");
+    emit_locale_check(out, analyzed, "    ");
+    let _ = writeln!(out, "    aot::reject_state_pack(__root)?;");
     let _ = writeln!(
         out,
         "    let (__chain, _) = collect_route_chain_for(entry_id, request_path, true);"
     );
     if analyzed.has_lazy {
+        let source = if !analyzed.message_masks.is_empty() {
+            ", __locale"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "    let __active_lazy = select_lazy_for_entry(entry_id, state.as_state_ref(), request_path)?;"
+            "    let __active_lazy = select_lazy_for_entry(entry_id, __root, request_path{source})?;"
         );
         let _ = writeln!(
             out,
@@ -945,7 +1001,7 @@ fn emit_public_api(
     } else {
         "None"
     };
-    let _ = writeln!(out, "    aot::routes::render_static_partial(&PROTOCOL_META, aot::routes::StaticPartialRequest {{ state: state.as_state_ref(), request_path, inventory_hex, component_bits: &__reachable, chain: __chain, hydration_reads: {reads_expr}, template_cache: &PARTIAL_TEMPLATE_CACHE }})");
+    let _ = writeln!(out, "    aot::routes::render_static_partial(&PROTOCOL_META, aot::routes::StaticPartialRequest {{ state: __root, request_path, inventory_hex, component_bits: &__reachable, chain: __chain, hydration_reads: {reads_expr}, template_cache: &PARTIAL_TEMPLATE_CACHE }})");
     let _ = writeln!(out, "}}\n");
 }
 
@@ -1580,6 +1636,9 @@ fn emit_streaming_bridge(
                 out,
                 "        streaming_root_attr: call.streaming_root_attr,"
             );
+        }
+        if !analyzed.message_masks.is_empty() {
+            let _ = writeln!(out, "        locale_pack: match aot::require_locale(call.locale_pack, BUILD_ID) {{ Ok(pack) => pack, Err(err) => return Some(Err(err)) }},");
         }
         let _ = writeln!(out, "        scratch: Vec::new(),");
         let _ = writeln!(out, "    }};");

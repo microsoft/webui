@@ -241,9 +241,62 @@ render, and `webui_last_error()` explains why.
 The `$webui` object is excluded from client state, but its HTML is emitted
 into the document. No extra API call is needed.
 
-**Safety.** The values are written verbatim with no escaping, exactly like the
+**Safety.** HTML injection values are written verbatim with no escaping, exactly like the
 Rust `head_inject` / `body_inject` options. Never let untrusted request input
 reach the `$webui` key.
+
+### Prepared locale packs
+
+For [localized renders](/learn/directives/signals#localized-messages), prepare
+once from the UTF-8 bytes of `server.json` from
+[`webui i18n`](/reference/cli/#webui-i18n), not a state wrapper, catalog or
+client pack. A native host can generate a table mapping the manifest's server
+slots to native resource IDs, resolve the strings in that order and supply
+the same compiled pack. For example, a two-label pack is
+`{"id":"<buildId>","locale":"en","messages":["Open","Close"]}`.
+Use the release compiler for patterns and plurals; the renderer does not
+interpret native format strings. The source bytes can be released after
+creation.
+
+```c
+// Once per build, translation release, locale and wording variant.
+webui_locale_pack_t *pack = webui_locale_pack_create(protocol, bytes, len);
+if (!pack) {
+    report_error(webui_last_error());
+    return;
+}
+
+// Each request contains only dynamic data and optional host metadata.
+webui_render_options_t options = { "index.html", "/", nonce };
+webui_render_t *doc = webui_handler_render_with_locale(
+    handler, protocol, pack, state_json, &options);
+if (!doc) {
+    report_error(webui_last_error());
+} else {
+    uintptr_t size;
+    const uint8_t *html = webui_render_bytes(doc, &size);
+    if (html) write_response(html, size);
+    else report_error(webui_last_error());
+    webui_render_free(doc);
+}
+
+// On eviction, after all calls borrowing this handle have returned.
+webui_locale_pack_destroy(pack);
+```
+
+Different requests can use different immutable handles with the same protocol
+and handler. Builds with server messages require the `*_with_locale` calls.
+A mismatched build, a missing handle or `$webui.i18n` in request state or
+patches is an error. Other settings such as `$webui.bodyEnd` still work.
+Keep user-specific choices in arguments or conditions, not a shared pack.
+
+- `webui_protocol_render_partial_with_locale(protocol, pack, state_json, &options, inventory_hex)`
+  uses the entry and path to select resources for localized lazy gates. Release
+  the returned string with `webui_free`.
+- `webui_streaming_session_create_with_locale(handler, protocol, pack, entry_id, request_path)`
+  retains its own reference. The host may release the original handle after
+  creation, even before `start`. Later `resume` calls cannot replace the locale.
+  Use `webui_streaming_session_destroy` when finished.
 
 ### webui_protocol_create / webui_protocol_destroy
 

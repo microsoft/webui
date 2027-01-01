@@ -1,0 +1,12 @@
+<template shadowrootmode="open">
+  <main class="shell">
+    <h1 class="shell-heading">{{@shell.heading}}</h1>
+    <div class="controls">
+      <button class="open-panel" type="button" @click="{openPanel()}">{{@shell.open}}</button>
+      <button class="close-panel" type="button" @click="{closePanel()}">{{@shell.close}}</button>
+      <button class="collect-scopes" type="button" @click="{collectUnused()}">{{@shell.collect}}</button>
+    </div>
+    <output class="evicted-count">{{evicted}}</output>
+    <div class="panel-slot" w-ref="{panelSlot}"></div>
+  </main>
+</template>

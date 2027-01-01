@@ -210,6 +210,46 @@ fn test_build_with_custom_entry() {
 }
 
 #[test]
+fn test_build_without_i18n_omits_manifest_and_compile_locale_works() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("index.html"), "<h1>Plain</h1>").unwrap();
+
+    let result = build(JsBuildOptions {
+        app_dir: dir.path().to_string_lossy().to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(result.i18n_manifest_json.is_none());
+
+    let mut prepared = prepare_build(JsBuildOptions {
+        app_dir: dir.path().to_string_lossy().to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    let finished = prepared.finish(JsFinishBuildOptions::default()).unwrap();
+    assert!(finished.i18n_manifest_json.is_none());
+
+    let manifest = serde_json::json!({
+        "server": {
+            "id": format!("sha256:{}", "a".repeat(64)),
+            "messages": [{ "key": "hello", "args": [], "slot": 0 }]
+        },
+        "client": {}
+    });
+    let compiled_json = compile_locale(
+        manifest.to_string(),
+        "en".to_string(),
+        r#"{"hello":"Hello"}"#.to_string(),
+    )
+    .unwrap();
+    let compiled: serde_json::Value = serde_json::from_str(&compiled_json).unwrap();
+    assert_eq!(compiled["server"]["locale"], "en");
+    assert_eq!(compiled["server"]["messages"][0], "Hello");
+    assert!(compile_locale("{bad".into(), "en".into(), "{}".into()).is_err());
+    assert!(compile_locale(manifest.to_string(), "en".into(), "{bad".into()).is_err());
+}
+
+#[test]
 fn test_build_missing_app_dir() {
     let options = JsBuildOptions {
         app_dir: "/nonexistent/path".to_string(),
@@ -647,6 +687,7 @@ fn build_prepared_build_and_emit_js_ssr_produce_identical_modules() {
         .expect("build js_ssr_declaration");
     assert!(code.contains("export function render("));
     assert!(decl.contains("export function render("));
+    assert!(!decl.contains("Locale"));
 
     let standalone = emit_js_ssr(built.protocol, None).unwrap();
     assert_eq!(standalone.code, code);
@@ -675,6 +716,39 @@ fn build_prepared_build_and_emit_js_ssr_produce_identical_modules() {
     fast_opts.emit_js_ssr = Some(true);
     let err = build(fast_opts).err().expect("fast emit_js_ssr must fail");
     assert!(err.reason.contains("emitJsSsr"), "{err}");
+}
+
+#[test]
+fn localized_js_ssr_pairs_declarations_for_all_build_paths() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join("index.html"), "<p>{{@greeting name}}</p>").unwrap();
+    let mut opts = projection_build_options(dir.path());
+    opts.emit_js_ssr = Some(true);
+    let built = build(opts).unwrap();
+    let standalone = emit_js_ssr(built.protocol, None).unwrap();
+    let mut prepared = prepare_build(projection_build_options(dir.path())).unwrap();
+    let finished = prepared
+        .finish(JsFinishBuildOptions {
+            emit_js_ssr: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(standalone
+        .code
+        .contains("export function prepareLocalePack("));
+    assert!(standalone
+        .declaration
+        .contains("export function prepareLocalePack("));
+    assert!(standalone
+        .declaration
+        .contains("localePack: PreparedLocalePack;"));
+    assert_eq!(built.js_ssr.as_ref(), Some(&standalone.code));
+    assert_eq!(
+        built.js_ssr_declaration.as_ref(),
+        Some(&standalone.declaration)
+    );
+    assert_eq!(finished.js_ssr, built.js_ssr);
+    assert_eq!(finished.js_ssr_declaration, built.js_ssr_declaration);
 }
 
 #[test]

@@ -1,0 +1,5 @@
+<template shadowrootmode="open">
+  <p data-edits="{{edits}}">{{@fixed.before}}{{{snippet}}}{{@fixed.after}}</p>
+  <output>{{edits}}</output>
+  <button type="button" @click="{replaceSnippet()}">Replace snippet</button>
+</template>

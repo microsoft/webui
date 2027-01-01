@@ -18,7 +18,8 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["handler"]
-handler = ["dep:microsoft-webui-handler", "dep:microsoft-webui-protocol"]
+# Node >=18 supports N-API 8 type tags for native handles nested in options.
+handler = ["dep:microsoft-webui-handler", "dep:microsoft-webui-protocol", "napi/napi8"]
 build = ["dep:microsoft-webui"]
 
 [dependencies]

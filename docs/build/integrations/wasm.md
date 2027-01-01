@@ -20,8 +20,8 @@ Ordinary native SSR does not require browser WASM or a browser download of
 | Variant | Import path | Exports | Use when |
 |---------|-------------|---------|----------|
 | Handler | `wasm/handler/webui_wasm_handler.js` | `Protocol` (full SSR, streaming, partial nav) | You already have protocol bytes and need full rendering + streaming + partial navigation |
-| Handler Lite (`handler-lite` Cargo feature) | Custom `wasm-pack` build | `Protocol` (`render`, `renderStream`, `tokens`) | You only need buffered SSR + WebUI hydration (with virtual repeat, MPA, lazy, and read-plan projection) |
-| Handler Core (`handler-core` Cargo feature) | Custom `wasm-pack` build | `Protocol` (`render`, `renderStream`, `tokens`) | You want the smallest pure buffered SSR + WebUI hydration bundle without optional virtual-SSR, MPA, lazy-region, or narrow read-plan features |
+| Handler Lite (`handler-lite` Cargo feature) | Custom `wasm-pack` build | `Protocol` (`withLocalePack`, `render`, `renderStream`, `tokens`) | You only need buffered SSR + WebUI hydration (with virtual repeat, MPA, lazy, and read-plan projection) |
+| Handler Core (`handler-core` Cargo feature) | Custom `wasm-pack` build | `Protocol` (`withLocalePack`, `render`, `renderStream`, `tokens`) | You want the smallest pure buffered SSR + WebUI hydration bundle without optional virtual-SSR, MPA, lazy-region, or narrow read-plan features |
 | Parser | `wasm/parser/webui_wasm_parser.js` | `build_protocol` | You need to compile virtual browser files into protocol bytes |
 | All | `wasm/all/webui_wasm_all.js` | Parser and handler exports, plus `buildApp` | You need both sides in one module, such as the docs playground |
 
@@ -44,8 +44,9 @@ optional object:
 | `componentModules` | `Record<string, string>` | Module specifiers keyed by custom element tag, written verbatim in generated client modules |
 | `modulesOut` | `string` | Virtual directory that will receive generated client modules; relative specifiers start here, at the file map root by default |
 
-Unknown options throw. `buildApp` returns `{ protocol, warnings }` (where
-`protocol` is a `Uint8Array`). WASM builds do not emit external Link CSS files
+Unknown options throw. `buildApp` returns
+`{ protocol, lazyPackFiles, lazyScriptsModule?, i18nManifest?, warnings }`,
+where `protocol` is a `Uint8Array`. WASM builds do not emit external Link CSS files
 (they default to `CssStrategy::Style` and support `.style.css` and `.module.css`
 overrides while rejecting `.link.css`). Rendering needs no lazy API.
 
@@ -81,15 +82,49 @@ same bytes repeatedly.
 
 | Method | Description |
 |--------|-------------|
+| `withLocalePack(serverJson: string): Protocol` | Prepare the compiled server pack and return a new view bound to it |
 | `render(stateJson, options?)` | Return complete rendered HTML as a string |
 | `renderStream(stateJson, onChunk, options?)` | Invoke callbacks coalesced around a 16 KiB target |
 | `streamResponse(entry, requestPath, options?)` | Open a progressive [`StreamingSession`](#streamingsession) returning one `Uint8Array` per call |
 | `renderPartial(stateJson, entry, requestPath, inventoryHex)` | Return a complete JSON partial response with active-route projected state |
 | `tokens()` | Return CSS token names in build order |
+| `free()` | Release this protocol or view when no longer needed |
 
 For a service-worker example that drives a progressive session and prepares
 theme CSS at build time, see
 [Serverless Architecture](/build/serverless-architecture).
+
+### Prepared locale packs
+
+If the build uses [localized messages](/learn/directives/signals#localized-messages)
+on the server, bind a pack before rendering HTML, producing partials or opening
+a stream. Use the text of [`server.json`](/reference/cli/#webui-i18n), or
+`JSON.stringify(compiled.server)` from the release step's `compileLocale()`.
+Do not pass a catalog, a client scope or the entire compiler result.
+
+```js
+const view = protocol.withLocalePack(serverJson);
+try {
+  const html = view.render('{"total":1}', { requestPath: '/mail' });
+  const partial = view.renderPartial('{"total":2}', 'index.html', '/mail', '');
+} finally {
+  view.free();
+}
+```
+
+Prepare once and reuse the view. `withLocalePack` validates the pack against
+the build and throws on stale or malformed input. It shares the decoded
+protocol without changing the original view's language. Concurrent documents
+can use different views. Cache them by build, wording release, full locale and
+variant. The host chooses the matching view for each document; changing its
+language requires a new document.
+
+Pass only request data and ordinary host settings to render calls.
+`$webui.i18n` is rejected, including in stream start, resume and update data.
+`renderStream` uses the same binding as `render`. Each prepared route and
+`StreamingSession` keeps its own reference to the selected pack, even after
+the originating view or route is freed. Call `free()` on each handle when
+finished, including on error or cancellation.
 
 ### Route-split protocol sharding
 
@@ -145,6 +180,44 @@ prefer the standalone
 [`@microsoft/webui-delivery/sw-shards.js`](/build/routing#service-worker-protocol-shards)
 helper (`createShardedProtocol`), which handles Cache Storage, 1-RTT `routeHints`
 boot, speculative `webui:warm-route` prefetch, dynamic retry, and `release()`.
+
+For localized routes, call `withLocalePack` on the shell **before**
+`prepareShardRoute`, even if only unloaded shards contain messages. Views of
+one shell share shard loads and eviction. With `createShardedProtocol`, return
+the bound view from `fromShell` for the selected release and language. For
+example, after WASM initialization, given the release's `manifest` and a
+release-specific `serverUrl`:
+
+```js
+import { createShardedProtocol } from '@microsoft/webui-delivery/sw-shards.js';
+
+const shards = createShardedProtocol({
+  manifest,
+  Protocol: async () => {
+    const response = await fetch(serverUrl);
+    if (!response.ok) throw new Error(`Locale pack: HTTP ${response.status}`);
+    const serverJson = await response.text();
+    return {
+      fromShell(bytes, plugin) {
+        const shell = Protocol.fromShell(bytes, plugin);
+        try {
+          return shell.withLocalePack(serverJson);
+        } finally {
+          shell.free();
+        }
+      },
+    };
+  },
+});
+
+const html = await shards.renderBuffered('/mail', '{"total":1}');
+const partial = await shards.renderPartial('/mail', '{"total":2}');
+```
+
+Reuse the manager for that selection and call `await shards.release()` when
+retiring it. `precacheToDisk()` covers protocol artifacts only. For offline
+worker rendering, cache the matching server pack separately. Offline CSR
+needs the document's client scopes, not the server pack.
 
 ### `StreamingSession`
 
@@ -238,6 +311,13 @@ Parse virtual files into a WebUI protocol without rendering.
 | `dom` | `"shadow" \| "light"` | Optional unwrapped-component fallback; defaults to `"shadow"` |
 
 Returns `WUP2` compact binary protocol bytes as a `Uint8Array`. Throws on missing entry files, invalid templates, invalid component authoring, or protocol serialization errors.
+
+For [localized templates](/learn/directives/signals#localized-messages),
+use `buildApp()` instead of the bytes-only `build_protocol()`. Its
+`i18nManifest` describes the server slots, with an empty `client` map.
+Use the CLI or Node build for the interactive AOT client graph.
+Bind the matching [prepared locale pack](#prepared-locale-packs) on the
+handler, including in a Service Worker.
 
 Without manifests, initial and scripted navigation state remain full. With
 manifests, WASM applies the shared schema/build-ID validation, fragment merge,

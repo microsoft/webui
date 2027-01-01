@@ -15,8 +15,10 @@ mod feature_stubs;
 pub(crate) mod html_encode;
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 mod hydration_reads;
+mod i18n;
 #[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
 use feature_stubs::hydration_reads;
+pub use i18n::PreparedLocalePack;
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 mod lazy;
 #[cfg(all(feature = "slim-core", not(feature = "full-ssr")))]
@@ -599,6 +601,8 @@ pub struct RenderOptions<'a> {
     pub inventory: Option<&'a str>,
     /// Optional client style-resource inventory (`"<build_id>:<hex>"` or raw `"<hex>"`).
     pub style_inventory: Option<&'a str>,
+    /// Immutable server translations, required for builds with server messages.
+    pub locale_pack: Option<&'a PreparedLocalePack>,
 }
 
 /// Reserved top-level state key carrying host-supplied render metadata.
@@ -653,7 +657,8 @@ impl<'state> StateInject<'state> {
     /// # Errors
     ///
     /// Returns [`HandlerError::InvalidState`] when `assetBase` is present but
-    /// is not a string or fails [`webui_protocol::validate_asset_base`].
+    /// is not a string or fails [`webui_protocol::validate_asset_base`], or
+    /// if the host attempted to supply translations in request state.
     pub(crate) fn resolve(state: StateRef<'state>) -> Result<Self> {
         let Some(root) = state.as_object() else {
             return Ok(Self::default());
@@ -664,6 +669,7 @@ impl<'state> StateInject<'state> {
         let Some(map) = root.get(STATE_INJECT_KEY).and_then(StateRef::as_object) else {
             return Ok(Self::default());
         };
+        i18n::reject_metadata_pack(map)?;
         let field = |name: &str| {
             map.get(name)
                 .and_then(StateRef::as_str)
@@ -763,7 +769,25 @@ impl<'a> RenderOptions<'a> {
             mpa_navigation: None,
             inventory: None,
             style_inventory: None,
+            locale_pack: None,
         }
+    }
+
+    /// Borrow a prepared server pack for this render without merging it into state.
+    #[must_use]
+    pub fn with_locale_pack(mut self, pack: &'a PreparedLocalePack) -> Self {
+        self.locale_pack = Some(pack);
+        self
+    }
+
+    /// Check the build identity of an optional handle in generated renderers.
+    #[doc(hidden)]
+    #[inline]
+    pub fn checked_locale(&self, build_id: &str) -> Result<Option<&'a PreparedLocalePack>> {
+        if let Some(pack) = self.locale_pack {
+            pack.check_build(build_id)?;
+        }
+        Ok(self.locale_pack)
     }
 
     /// Set the CSP nonce for generated scripts and module-preload hints.
@@ -1254,6 +1278,8 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// emissions at each structural boundary, and after the corresponding
     /// `RenderOptions` inject at `head_end` and `body_end`.
     pub(crate) state_inject: StateInject<'state>,
+    /// Checked once before the first write, independently of state and overlays.
+    pub(crate) locale_pack: Option<&'protocol PreparedLocalePack>,
     /// Tracks whether the `head_end` hook has already fired in this
     /// render. Defends against malformed protocols that emit the
     /// signal more than once (e.g., a template with multiple `<head>`
@@ -3381,6 +3407,9 @@ impl WebUIHandler {
                 CompactOp::Signal { value, flags } => {
                     self.process_signal(value, flags, context)?;
                 }
+                CompactOp::Message(msg_idx) => {
+                    self.process_message(msg_idx, context)?;
+                }
                 CompactOp::IfCond { cond, target, lazy } => {
                     self.process_if(cond, target, lazy, context)?;
                 }
@@ -3937,6 +3966,7 @@ impl WebUIHandler {
             resident: context.resident_shards,
             index,
             state: context.state,
+            locale_pack: context.locale_pack,
             entry: context.entry_id,
             request_path: context.request_path,
             routes: context.route_index,
@@ -4412,6 +4442,7 @@ impl WebUIHandler {
         let mut inline_style_bits = [0u64; aot_runtime::AOT_STREAMING_INVENTORY_WORDS];
         let mut call = aot_runtime::AotStreamingCall {
             root: context.state,
+            locale_pack: context.locale_pack,
             request_path: context.request_path,
             nonce: context.nonce,
             state_inject: aot_runtime::AotStateInject {
@@ -4838,6 +4869,33 @@ impl WebUIHandler {
         } else {
             self.process_state_signal(context.body.str(value), false, false, context)
         }
+    }
+
+    /// Resolve and write a localized message (`CompactOp::Message`) as
+    /// HTML-escaped plain text. Static programs write borrowed text directly
+    /// with zero heap allocation.
+    pub(crate) fn process_message(
+        &self,
+        msg_idx: u32,
+        context: &mut WebUIProcessContext<'_, '_, '_>,
+    ) -> Result<()> {
+        i18n::require_locale(context.locale_pack, &context.protocol.build_id)?.render_compact(
+            context.body,
+            msg_idx,
+            |path| {
+                resolve_value_from_sources(
+                    path,
+                    &context.loop_vars,
+                    context.visible_loop_scope,
+                    LocalValueSources {
+                        owned: &context.local_vars,
+                        borrowed: &context.local_borrowed_vars,
+                    },
+                    context.state,
+                )
+            },
+            &mut i18n::EscapedWriterSink(context.writer),
+        )
     }
 
     #[inline(never)]
@@ -5626,7 +5684,7 @@ impl WebUIHandler {
     fn render_template_attr_value(
         &self,
         template_slot: FragId,
-        context: &WebUIProcessContext,
+        context: &mut WebUIProcessContext,
         buffer: Option<String>,
     ) -> Result<String> {
         #[cfg(feature = "shards")]
@@ -5674,6 +5732,9 @@ impl WebUIHandler {
                             }
                         }
                     }
+                }
+                CompactOp::Message(msg_idx) => {
+                    append_template_message(tpl_body, msg_idx, context, &mut raw_value)?;
                 }
                 _ => {}
             }
@@ -5817,8 +5878,9 @@ impl WebUIHandler {
         })
         .flatten();
         let component_asset_style_manifest = protocol.component_asset_style_manifest()?;
-        // Reject an invalid `$webui.assetBase` or raw-hex inventory before writing any byte.
+        // Validate metadata before allocating the plugin or constructing the render context.
         let state_inject = StateInject::resolve(state)?;
+        protocol.check_locale(options.locale_pack)?;
         let _ = route_handler::resolve_client_inventory(&document.build_id, options.inventory)?;
         let _ =
             route_handler::resolve_client_inventory(&document.build_id, options.style_inventory)?;
@@ -5868,6 +5930,7 @@ impl WebUIHandler {
             client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
             has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
+            locale_pack: options.locale_pack,
             head_end_emitted: false,
             body_start_emitted: false,
             component_asset_styles_emitted: false,
@@ -5968,6 +6031,48 @@ fn missing_attribute_template_error(template_id: &str) -> HandlerError {
     HandlerError::MissingFragment(template_id.to_owned())
 }
 
+fn append_template_message(
+    tpl_body: &webui_protocol::CompactBodyBlock,
+    msg_idx: u32,
+    context: &mut WebUIProcessContext<'_, '_, '_>,
+    raw_value: &mut String,
+) -> Result<()> {
+    i18n::require_locale(context.locale_pack, &context.protocol.build_id)?.render_compact(
+        tpl_body,
+        msg_idx,
+        |path| {
+            resolve_value_from_sources(
+                path,
+                &context.loop_vars,
+                context.visible_loop_scope,
+                LocalValueSources {
+                    owned: &context.local_vars,
+                    borrowed: &context.local_borrowed_vars,
+                },
+                context.state,
+            )
+        },
+        &mut i18n::RawStringSink(raw_value),
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn missing_message_record_error(msg_idx: u32) -> HandlerError {
+    HandlerError::Invariant(format!(
+        "compact body is missing message record at index {msg_idx}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn too_many_message_args_error(slot: u32, len: usize) -> HandlerError {
+    HandlerError::Invariant(format!(
+        "localized message slot {slot} exceeds MAX_MESSAGE_ARGS ({len} > {})",
+        webui_protocol::i18n::MAX_MESSAGE_ARGS
+    ))
+}
+
 // Owned component props retain the raw attribute value. Size its buffer from
 // the static text and a per-signal estimate to avoid repeated growth.
 fn template_attr_capacity_body(
@@ -5977,7 +6082,7 @@ fn template_attr_capacity_body(
     ops.iter()
         .map(|&op| match op {
             CompactOp::Raw(id) => body.str(id).len(),
-            CompactOp::Signal { .. } => TEMPLATE_SIGNAL_CAPACITY_HINT,
+            CompactOp::Signal { .. } | CompactOp::Message(_) => TEMPLATE_SIGNAL_CAPACITY_HINT,
             _ => 0,
         })
         .sum()
@@ -8234,6 +8339,7 @@ mod tests {
             resident: None,
             index: lazy_index,
             state: state.as_state_ref(),
+            locale_pack: None,
             entry: "index.html",
             request_path: "/",
             routes: protocol.route_index(),
@@ -8250,6 +8356,7 @@ mod tests {
             resident: None,
             index: lazy_index,
             state: empty_state.as_state_ref(),
+            locale_pack: None,
             entry: "index.html",
             request_path: "/",
             routes: protocol.route_index(),

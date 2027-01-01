@@ -3,7 +3,8 @@
 
 import '@microsoft/webui-framework/virtual.js';
 import { releaseSSRBootstrapState, startRuntime } from '@microsoft/webui-framework/runtime.js';
-import { _glz } from '@microsoft/webui-framework/aot-runtime.js';
+import { _clf, _glz, _ii, _il, _is, _ix, _rlz, _stb, type AotHtmlBox } from '@microsoft/webui-framework/aot-runtime.js';
+import { collectI18n, configureI18n, prepareI18n } from '@microsoft/webui-framework/i18n.js';
 import { hydrationCompletion, whenHydrated } from '@microsoft/webui-framework/hydration.js';
 import { FLUSH_UPDATES } from '../../../src/render-scheduler.js';
 import {
@@ -43,6 +44,7 @@ let itemClicks = 0;
 let rowClicks = 0;
 let branchClicks = 0;
 let lazyClicks = 0;
+let i18nConfigured = false;
 
 export class LeakItem extends WebUIElement {
   @attr title = '';
@@ -216,6 +218,11 @@ export interface LeakHarness {
   runRenderAndHydrationWaitsScenario(count: number): Promise<{
     resolvedWaits: number;
     preMountHydrated: boolean;
+    tracked: number;
+  }>;
+  runI18nCollectScenario(count: number): Promise<{
+    evicted: number;
+    keepOk: boolean;
     tracked: number;
   }>;
 }
@@ -814,6 +821,64 @@ window.__leakHarness = {
     return {
       resolvedWaits: resolved.length,
       preMountHydrated,
+      tracked: buckets.get(bucket)?.length ?? 0,
+    };
+  },
+
+  async runI18nCollectScenario(count: number) {
+    const bucket = 'i18n-collect';
+    buckets.delete(bucket);
+
+    if (!i18nConfigured) {
+      i18nConfigured = true;
+      configureI18n({
+        locale: 'en',
+        load: (id) => ({
+          id,
+          locale: 'en',
+          messages: [`Static-${id}`, ['Row ', 0, '']],
+        }),
+      });
+    }
+
+    const keepId = 'i18n-keep';
+    const transientIds: string[] = new Array(count);
+    for (let i = 0; i < count; i++) transientIds[i] = `i18n-transient-${i}`;
+
+    await prepareI18n([keepId, ...transientIds]);
+
+    const keepScope = _is(keepId);
+    const noopBlock = _stb(0);
+
+    for (let i = 0; i < count; i++) {
+      const s = _is(transientIds[i]);
+      if (s.m) track(bucket, s.m);
+
+      const htmlBox: AotHtmlBox = {
+        h: '<div>\u200b</div>',
+        i(frag) {
+          track(bucket, frag);
+          _ii(frag, [[1, 0, _ix(s, 0)]]);
+        },
+      };
+      const leafBox: AotHtmlBox = {
+        h: '<li><span></span><small>\u200b</small></li>',
+        i(frag) {
+          track(bucket, frag);
+          _ii(frag, [[3, 0, _ix(s, 0)]]);
+        },
+      };
+
+      _rlz(`i18n-leak-reg-${i}`, noopBlock, [htmlBox, leafBox]);
+      _clf(htmlBox, document, null, 0);
+      const leafProto = _il(s, leafBox, [0, ~1], [1]);
+      track(bucket, leafProto);
+    }
+
+    const evicted = collectI18n(new Set([keepId]));
+    return {
+      evicted,
+      keepOk: _ix(keepScope, 0) === `Static-${keepId}`,
       tracked: buckets.get(bucket)?.length ?? 0,
     };
   },

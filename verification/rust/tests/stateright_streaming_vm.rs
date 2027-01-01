@@ -11,6 +11,7 @@
 //! - Exactly one terminal record (`kind == 4, target == 0`) is emitted iff `done == true`.
 //! - Every `data-ws-style` inline style source is claimed at most once per response.
 //! - Recoverable out-of-order host errors never poison the session or emit partial bytes.
+//! - Rejected changes to a pinned locale do not affect inline or deferred output.
 
 #![allow(clippy::disallowed_methods)]
 
@@ -21,7 +22,8 @@ use serde_json::{json, Value};
 use stateright::{Checker, Model, Property};
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    BoundaryInstanceId, BoundaryMode, Protocol, SessionOptions, StreamingSession, WebUIHandler,
+    BoundaryInstanceId, BoundaryMode, PreparedLocalePack, Protocol, SessionOptions,
+    StreamingSession, WebUIHandler,
 };
 use webui_parser::{ComponentRegistration, HtmlParser};
 use webui_protocol::{ComponentData, CssStrategy, WebUIProtocol};
@@ -59,6 +61,7 @@ struct TraceState {
 
 struct StreamingVmModel {
     protocol: Arc<Protocol>,
+    locale: PreparedLocalePack,
     handler: Arc<WebUIHandler>,
 }
 
@@ -68,7 +71,7 @@ fn build_streaming_protocol() -> Arc<Protocol> {
         .component_registry_mut()
         .register_component(ComponentRegistration::new(
             "stream-card",
-            "<div class=\"card\">{{label}}</div>",
+            "<div class=\"card\">{{label}}<b>{{@badge}}</b></div>",
             Some(".card { color: teal; }"),
             true,
         ))
@@ -83,6 +86,8 @@ fn build_streaming_protocol() -> Arc<Protocol> {
     parser.parse("index.html", entry).expect("parse entry");
 
     let mut proto = WebUIProtocol::new(parser.into_fragment_records());
+    proto.assign_message_slots().expect("assign slots");
+    proto.build_id = "stream-model".into();
     proto.css_strategy = CssStrategy::Style as i32;
     proto.components.insert(
         "stream-card".to_string(),
@@ -150,7 +155,7 @@ impl StreamingVmModel {
         let mut session = StreamingSession::new(
             Arc::clone(&self.handler),
             Arc::clone(&self.protocol),
-            SessionOptions::new("index.html", "/"),
+            SessionOptions::new("index.html", "/").with_locale_pack(&self.locale),
         )
         .ok()?;
         let mut full_html = String::new();
@@ -206,7 +211,7 @@ impl StreamingVmModel {
         let mut session = StreamingSession::new(
             Arc::clone(&self.handler),
             Arc::clone(&self.protocol),
-            SessionOptions::new("index.html", "/"),
+            SessionOptions::new("index.html", "/").with_locale_pack(&self.locale),
         )
         .expect("create streaming session");
 
@@ -256,6 +261,14 @@ impl StreamingVmModel {
                     if was_deferred && deferred.first() != Some(&id) {
                         saw_reverse_dpu = true;
                     }
+                    let change = json!({"a":"discard", "b":"discard", "$webui":{"i18n":null}});
+                    if session
+                        .resume(BoundaryInstanceId::from_raw(id), change, mode)
+                        .is_ok()
+                    {
+                        violation = Some(format!("resume({id}) accepted a locale in state"));
+                        break;
+                    }
                     let res = if use_current {
                         session.resume_current(BoundaryInstanceId::from_raw(id), mode)
                     } else {
@@ -304,6 +317,14 @@ impl StreamingVmModel {
                     }
                 }
                 HostOp::Update { id } => {
+                    let change = json!({"$webui":{"i18n":null}});
+                    if session
+                        .update(BoundaryInstanceId::from_raw(id), &change)
+                        .is_ok()
+                    {
+                        violation = Some(format!("update({id}) accepted a locale in state"));
+                        break;
+                    }
                     let patch = json!({ "a": "upd-a", "b": "upd-b" });
                     match session.update(BoundaryInstanceId::from_raw(id), &patch) {
                         Ok(bytes) => {
@@ -333,7 +354,10 @@ impl StreamingVmModel {
 
         // Verify that rejected InvalidResume calls had zero side effects on subsequent
         // emitted bytes by comparing against an identical trace with InvalidResume omitted.
-        if violation.is_none() && invalids_tried > 0 {
+        if violation.is_none() && done && full_html.matches("<b>Fixed</b>").count() != 2 {
+            violation = Some("the pinned label was not rendered in both boundaries".into());
+        }
+        if violation.is_none() {
             let clean_ops: Vec<HostOp> = ops
                 .iter()
                 .cloned()
@@ -341,9 +365,8 @@ impl StreamingVmModel {
                 .collect();
             let clean_html = self.replay_html_only(&clean_ops);
             if clean_html.as_deref() != Some(full_html.as_str()) {
-                violation = Some(
-                    "rejected invalid resume altered subsequent emitted streaming HTML".to_string(),
-                );
+                violation =
+                    Some("a rejected call altered subsequent emitted streaming HTML".to_string());
             }
         }
 
@@ -494,8 +517,13 @@ impl Model for StreamingVmModel {
 
 #[test]
 fn stateright_exhaustively_verifies_streaming_vm_and_dpu_interleavings() {
+    let protocol = build_streaming_protocol();
+    let locale = protocol
+        .prepare_locale_pack(r#"{"id":"stream-model","locale":"en","messages":["Fixed"]}"#)
+        .expect("prepare immutable locale");
     let model = StreamingVmModel {
-        protocol: build_streaming_protocol(),
+        protocol,
+        locale,
         handler: Arc::new(WebUIHandler::with_plugin(|| {
             Box::new(WebUIHydrationPlugin::new())
         })),

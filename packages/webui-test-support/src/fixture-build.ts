@@ -19,6 +19,9 @@ export function bundleFixtureClient(options: ExampleClientOptions): Promise<Exam
     defaultAliases['@microsoft/webui-framework/aot-runtime.js'] = resolve(
       workspaceRoot, 'packages/webui-framework/src/aot-runtime.ts',
     );
+    defaultAliases['@microsoft/webui-framework/i18n.js'] = resolve(
+      workspaceRoot, 'packages/webui-framework/src/i18n.ts',
+    );
     defaultAliases['@microsoft/webui-framework/virtual.js'] = resolve(
       workspaceRoot, 'packages/webui-framework/src/virtual.ts',
     );

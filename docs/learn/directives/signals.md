@@ -38,6 +38,68 @@ Output:
 <p>Hello, John &lt;script&gt;alert(&#x27;XSS&#x27;)&lt;&#x2F;script&gt;!</p>
 ```
 
+## Localized messages
+
+Use `{{@key}}` for wording that stays fixed until the document reloads.
+`{{strings.title}}` still reads ordinary state. A message key is not a
+state path, a function call or a binding to a dictionary.
+
+```html
+<h1>{{@heading}}</h1>
+<button aria-label="{{@close}}">{{@close}}</button>
+<p>{{@title "foo"}}</p>
+<p>{{@title foo}}</p>
+<p>{{@files items.length}}</p>
+<for each="item in items">
+  <span title="{{@title item.name}}">{{@sent author=item.sender date=item.date}}</span>
+</for>
+```
+
+Provide a flat JSON catalog for each language. This is compiler input, not
+the object sent to the browser:
+
+```json
+{
+  "heading": "Downloads",
+  "close": "Close",
+  "title": "File: {name}",
+  "files": { "=0": "No files", "one": "{count} file", "other": "{count} files" },
+  "sent": "On {date}, {author} sent"
+}
+```
+
+With `foo` set to `report.pdf`, the two paragraphs say `File: foo` and
+`File: report.pdf`. Only the second changes when `foo` changes. Static
+messages and messages with only literal arguments create no reactive binding.
+If a sentence depends on two paths, either one can update the whole sentence.
+Translators can reorder or repeat placeholders.
+
+- Write one unquoted key, such as `downloads.remove`. Use one positional value
+  for a single placeholder, or name every argument (`author=item.sender`).
+  Use quotes for literal text and the opposite quote inside an HTML attribute.
+  Use `{{` and `}}` in catalog text for literal braces.
+- A plural object selects on `count`, even if some forms omit `{count}`.
+  Supply a nonnegative safe integer, not a numeric string or a fractional
+  count. Exact matches such as `=0` precede the language's cardinal category
+  (`zero`, `one`, `two`, `few`, `many`, `other`). Always supply `other`.
+  Numbers display as plain numbers. Supply preformatted date or list text
+  as a separate argument when needed.
+- Use plain text or `title`, `label`, `aria-label`, `aria-description`,
+  `alt` and `placeholder` values. WebUI escapes the result; translation
+  text cannot introduce HTML, links, event handlers, CSS or scripts.
+  Triple braces and computed keys are unsupported.
+
+Build the templates once, then [compile each catalog](/reference/cli/#webui-i18n).
+Your host chooses the language, fallback policy and storage. For server
+messages, [choose a host](/build/integrations/#localized-server-rendering)
+that can prepare `server.json` once and pass the handle separately from state.
+The Dart, Go and .NET wrappers do not support server messages.
+
+Use the same language and wording release for the whole document, including
+SPA navigation. A scriptless page needs only the rendered HTML. For an
+interactive app, see [loading client translations](/build/integrations/node#localized-messages)
+and `examples/app/i18n`.
+
 ## Raw Signals: `{{{}}}`
 
 The triple curly braces syntax (``{{{}}}``) inserts a value from the state object without HTML escaping:

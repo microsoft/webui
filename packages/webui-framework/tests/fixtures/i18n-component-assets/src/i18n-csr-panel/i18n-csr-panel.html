@@ -1,0 +1,14 @@
+<template shadowrootmode="open">
+  <section class="csr-panel">
+    <h2 class="panel-heading">{{@panel.heading}}</h2>
+    <p class="panel-greeting">{{@panel.greeting user}}</p>
+    <p class="panel-items">{{@panel.items count}}</p>
+    <p class="panel-special">{{@panel.special note}}</p>
+    <button
+      class="panel-add"
+      type="button"
+      aria-label="{{@panel.actionLabel user}}"
+      @click="{addItem()}"
+    >+1</button>
+  </section>
+</template>

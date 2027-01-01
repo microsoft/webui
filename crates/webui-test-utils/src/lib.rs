@@ -529,6 +529,7 @@ fn format_fragment(frag: &webui_protocol::WebUIFragment) -> String {
             format!("raw_text_signal({:?}, raw={})", s.value, s.raw)
         }
         Some(Fragment::Signal(s)) => format!("signal({:?}, raw={})", s.value, s.raw),
+        Some(Fragment::Message(m)) => format!("message({:?}, args={:?})", m.key, m.args),
         Some(Fragment::Attribute(a)) => format!(
             "attr({:?}, value={:?}, template={:?}, complex={}, start={}, skip={}, raw_value={})",
             a.name, a.value, a.template, a.complex, a.attr_start, a.attr_skip, a.raw_value

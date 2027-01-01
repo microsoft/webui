@@ -206,6 +206,65 @@ proptest! {
     }
 
     #[test]
+    fn localized_operands_roundtrip_without_interpreting_values(
+        key in arb_ident(),
+        path in arb_ident(),
+        literal in ".{0,64}",
+        slot in 0..10000u32,
+    ) {
+        use webui_protocol::i18n::{MessageArg, MessageUse, MessageValue};
+        use webui_protocol::web_ui_fragment::Fragment;
+        let site = MessageUse {
+            key,
+            args: vec![
+                MessageArg {name:"count".into(), value:MessageValue::Path(path)},
+                MessageArg {name:"label".into(), value:MessageValue::Text(literal)},
+            ],
+            slot,
+        };
+        let mut input = WebUIProtocol::default();
+        input.fragments.insert("index.html".into(), FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment {fragment: Some(Fragment::Message(Box::new(site)))}],
+        });
+        let bytes = input.to_bytes().expect("encode");
+        let output = WebUIProtocol::from_bytes(&bytes).expect("decode");
+        prop_assert_eq!(&output.fragments, &input.fragments);
+        prop_assert_eq!(output.to_bytes().expect("re-encode"), bytes);
+    }
+
+    #[test]
+    fn message_masks_are_dense_and_independent_of_visit_order(
+        slots in prop::collection::vec(0u16..=3, 1..140),
+        extra in 0..140usize,
+    ) {
+        use webui_protocol::i18n::MessageArgKind;
+        use webui_protocol::compact::{CompactBodyBlock, CompactMessage, CompactMessageArg};
+        use webui_protocol::StrId;
+        let mut messages = Vec::with_capacity(slots.len() + 1);
+        let mut args = Vec::with_capacity(slots.len() * 2);
+        for (slot, mask) in slots.iter().copied().enumerate().rev() {
+            messages.push(CompactMessage {
+                slot: slot as u32, key: StrId(0), args_start: args.len() as u32, args_len: 2,
+            });
+            for bit in [1, 2] {
+                let kind = if mask & bit == 0 { MessageArgKind::Text } else { MessageArgKind::Path };
+                args.push(CompactMessageArg { name: StrId(0), kind, value: StrId(0) });
+            }
+        }
+        messages.push(messages[extra % slots.len()]);
+        let mut body = CompactBodyBlock {
+            messages: messages.into_boxed_slice(),
+            message_args: args.into_boxed_slice(),
+            ..Default::default()
+        };
+        let masks = body.message_masks().expect("dense slots");
+        prop_assert_eq!(masks.as_ref(), slots.as_slice());
+        body.messages[0].slot = u32::MAX;
+        prop_assert!(body.message_masks().is_err());
+    }
+
+    #[test]
     fn arbitrary_bytes_never_panic_on_decode(bytes in prop::collection::vec(any::<u8>(), 0..256)) {
         if let Ok(compact) = CompactProtocol::from_bytes(&bytes) {
             let reencoded = compact.to_bytes().expect("re-encode valid decoded compact");
@@ -213,6 +272,7 @@ proptest! {
             prop_assert_eq!(compact, redecoded);
         }
         let _ = CompactShard::from_bytes(&bytes);
+        let _ = webui_protocol::shards::decode_protocol_shell(&bytes);
     }
 
     #[test]
@@ -220,18 +280,19 @@ proptest! {
         magic_kind in 0u8..3u8,
         tail in prop::collection::vec(any::<u8>(), 0..256),
     ) {
-        let magic: &[u8; 8] = match magic_kind {
-            0 => b"\x00WUPR002",
-            1 => b"\x00WUSHL02",
-            _ => b"\x00WUSHD02",
+        let (magic, version) = match magic_kind {
+            0 => (webui_protocol::PROTOCOL_V2_MAGIC, webui_protocol::PROTOCOL_V2_VERSION),
+            1 => (webui_protocol::PROTOCOL_SHELL_V2_MAGIC, webui_protocol::PROTOCOL_SHELL_V2_VERSION),
+            _ => (webui_protocol::PROTOCOL_SHARD_V2_MAGIC, webui_protocol::PROTOCOL_V2_VERSION),
         };
         let mut buf = Vec::with_capacity(12 + tail.len());
-        buf.extend_from_slice(magic);
-        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&magic);
+        buf.extend_from_slice(&version.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&tail);
         let _ = CompactProtocol::from_bytes(&buf);
         let _ = CompactShard::from_bytes(&buf);
+        let _ = webui_protocol::shards::decode_protocol_shell(&buf);
     }
 
     #[test]
@@ -280,8 +341,7 @@ fn component_optional_zero_vs_none_is_preserved() {
             ..Default::default()
         },
     );
-    let decoded = WebUIProtocol::from_bytes(&proto.to_bytes().expect("encode"))
-        .expect("decode");
+    let decoded = WebUIProtocol::from_bytes(&proto.to_bytes().expect("encode")).expect("decode");
     assert_eq!(decoded.components["c-none"].navigation_mode, None);
     assert_eq!(decoded.components["c-zero"].navigation_mode, Some(0));
     assert_eq!(std::mem::size_of::<CompactOp>(), 12);

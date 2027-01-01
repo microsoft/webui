@@ -304,6 +304,16 @@ pub mod codes {
     pub const INVALID_BINDING_EXPRESSION: &str = "invalid-binding-expression";
     /// A `?attr="{{...}}"` boolean attribute contains a malformed or unsupported condition expression.
     pub const INVALID_BOOLEAN_CONDITION: &str = "invalid-boolean-condition";
+    /// A `{{@...}}` localized message marker has invalid syntax, key, or arguments.
+    pub const INVALID_MESSAGE_EXPRESSION: &str = "invalid-message-expression";
+    /// A release catalog cannot supply a template's required message contract.
+    pub const INVALID_I18N_CATALOG: &str = "invalid-i18n-catalog";
+    /// A localization manifest has incompatible slot signatures or scope identities.
+    pub const INVALID_I18N_MANIFEST: &str = "i18n-invalid-manifest";
+    /// A `{{@...}}` localized message marker appears in a disallowed context (raw HTML, script/style, event, URL, or unsafe attribute).
+    pub const UNSUPPORTED_MESSAGE_CONTEXT: &str = "unsupported-message-context";
+    /// The selected client plugin does not support localized `{{@...}}` message markers.
+    pub const UNSUPPORTED_MESSAGE_PLUGIN: &str = "unsupported-message-plugin";
 }
 
 /// A build-time template-authoring diagnostic.

@@ -27,6 +27,7 @@ pub use html_compact::compact_client_html;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
+use webui_protocol::i18n::MessageScope;
 use webui_protocol::{ComponentData, WebUIProtocol};
 
 use crate::js_str::push_js_string;
@@ -105,6 +106,11 @@ pub struct JsClientOutput {
     /// to the ordered, deduplicated list of `aot/routes/<slug>.client.mjs` relative
     /// paths loaded for that route.
     pub route_modules: BTreeMap<String, Vec<String>>,
+    /// Content-addressed client i18n message scopes keyed by `scope.id` for all
+    /// emittable localized components and lazy regions (empty when unlocalized).
+    /// The application build moves these into `BuildResult::i18n_manifest`
+    /// at finalization rather than retaining a second copy of the contracts.
+    pub i18n_scopes: BTreeMap<String, MessageScope>,
     /// All emitted `.client.mjs` and `.client.d.mts` files in deterministic sorted order.
     pub files: Vec<JsClientFile>,
 }
@@ -165,13 +171,15 @@ pub fn emit_client(
     let known_set: BTreeSet<&str> = components.keys().copied().collect();
     let module_graph = graph::plan_client_module_graph(protocol, entry_name, &known_set)?;
 
-    // Parse all component metas once so we can detect trivial empty static-host placeholders
-    // (`th: 1, nb: 1, h: ""`, zero styles/lazy/bindings) before emitting route/lazy/component files.
+    // Parse all component metas once and assign client message slots before
+    // trivial-host detection and module emission.
     let mut parsed_metas: HashMap<&str, parse_meta::ComponentMeta> =
         HashMap::with_capacity(components.len());
-    for &tag in components.keys() {
+    for (&tag, &data) in &components {
         let json = template_jsons.get(tag).map_or("", String::as_str);
-        parsed_metas.insert(tag, parse_meta::parse_component_meta(tag, json)?);
+        let mut meta = parse_meta::parse_component_meta(tag, json)?;
+        meta.assign_messages(data.ssr_only_html)?;
+        parsed_metas.insert(tag, meta);
     }
 
     let reachable_tags = collect_reachable_tags(&module_graph);
@@ -195,8 +203,16 @@ pub fn emit_client(
         comp_style_plans: &comp_style_plans,
         lazy_scripts: &options.lazy_scripts,
         template_jsons,
+        parsed_metas: &parsed_metas,
     };
     let lazy_plan = lazy::plan_lazy_files(protocol, &lazy_plan_ctx)?;
+    for region in &lazy_plan.regions {
+        if region.meta.has_message_updates {
+            if let Some(owner) = parsed_metas.get_mut(region.owner_tag.as_str()) {
+                owner.has_message_updates = true;
+            }
+        }
+    }
     let route_plan = routes::plan_route_loaders(&module_graph, &trivial_empty_hosts);
     let inline_owners =
         compute_single_owner_inlining(&module_graph, &route_plan, &lazy_plan, &trivial_empty_hosts);
@@ -222,6 +238,8 @@ pub fn emit_client(
     styles::emit_shared_and_style_files(protocol, &style_units, &shared_hrefs, &mut files);
 
     let comp_ctx = ComponentEmitCtx {
+        protocol,
+        known_components: &known_set,
         components: &components,
         style_units: &style_units,
         comp_style_plans: &comp_style_plans,
@@ -272,12 +290,15 @@ pub fn emit_client(
             }
         }
     }
+    let i18n_scopes =
+        collect_emitted_i18n_scopes(parsed_metas, &trivial_empty_hosts, lazy_plan.regions);
 
     files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(JsClientOutput {
         entry: AOT_ENTRY_MODULE_PATH.to_owned(),
         routes_entry: route_out.routes_entry,
         route_modules: route_out.route_modules,
+        i18n_scopes,
         files,
     })
 }
@@ -386,6 +407,7 @@ fn collect_trivial_empty_hosts<'a>(
         };
         let is_empty_th = meta.static_host
             && !data.ssr_only_html
+            && meta.i18n.id.is_empty()
             && meta.root.html.is_empty()
             && meta.blocks.is_empty()
             && !meta.root.has_inner_bindings()
@@ -564,6 +586,8 @@ fn collect_module_link_href_sets(scan: &HrefScanCtx<'_>) -> Vec<HashSet<String>>
 }
 
 pub(crate) struct ComponentEmitCtx<'a> {
+    pub(crate) protocol: &'a WebUIProtocol,
+    pub(crate) known_components: &'a BTreeSet<&'a str>,
     pub(crate) components: &'a BTreeMap<&'a str, &'a ComponentData>,
     pub(crate) style_units: &'a BTreeMap<String, StyleUnitInfo>,
     pub(crate) comp_style_plans: &'a BTreeMap<String, ComponentStylePlan>,
@@ -576,6 +600,58 @@ pub(crate) struct ComponentEmitCtx<'a> {
     pub(crate) owner_exported_blocks: &'a HashMap<String, BTreeSet<usize>>,
     pub(crate) owner_lazy: &'a HashMap<String, Vec<lazy::OwnerLazyEntry>>,
     pub(crate) runtime_spec: &'a str,
+}
+
+pub(crate) fn collect_i18n_scopes_for_tags<'a>(
+    tags: impl IntoIterator<Item = &'a str>,
+    parsed_metas: &HashMap<&str, parse_meta::ComponentMeta>,
+) -> Vec<String> {
+    let mut scopes: BTreeSet<&str> = BTreeSet::new();
+    for tag in tags {
+        if let Some(meta) = parsed_metas.get(tag) {
+            if !meta.i18n.id.is_empty() {
+                scopes.insert(meta.i18n.id.as_str());
+            }
+        }
+    }
+    scopes.into_iter().map(str::to_owned).collect()
+}
+
+pub(crate) fn push_js_string_array(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_js_string(out, item);
+    }
+    out.push(']');
+}
+
+fn collect_component_i18n_scopes(
+    protocol: &WebUIProtocol,
+    tag: &str,
+    known_components: &BTreeSet<&str>,
+    parsed_metas: &HashMap<&str, parse_meta::ComponentMeta>,
+) -> Vec<String> {
+    let mut closure: BTreeSet<String> = BTreeSet::new();
+    graph::collect_component_closure(protocol, &[tag], known_components, &mut closure);
+    collect_i18n_scopes_for_tags(closure.iter().map(String::as_str), parsed_metas)
+}
+
+fn collect_emitted_i18n_scopes(
+    parsed_metas: HashMap<&str, parse_meta::ComponentMeta>,
+    trivial_empty_hosts: &BTreeSet<&str>,
+    lazy_regions: Vec<lazy::PlannedLazyRegion>,
+) -> BTreeMap<String, MessageScope> {
+    parsed_metas
+        .into_iter()
+        .filter(|(tag, _)| !trivial_empty_hosts.contains(tag))
+        .map(|(_, meta)| meta.i18n)
+        .chain(lazy_regions.into_iter().map(|region| region.meta.i18n))
+        .filter(|scope| !scope.id.is_empty())
+        .map(|scope| (scope.id.clone(), scope))
+        .collect()
 }
 
 #[derive(Default)]
@@ -731,7 +807,12 @@ fn emit_component_files(
     ctx: &ComponentEmitCtx<'_>,
     files: &mut Vec<JsClientFile>,
 ) -> Result<(), CodegenError> {
-    let comp_decl = emit_component_declaration(ctx.runtime_spec);
+    let comp_decl = emit_component_declaration(ctx.runtime_spec, false);
+    let comp_decl_i18n = ctx
+        .parsed_metas
+        .values()
+        .any(|meta| !meta.i18n.id.is_empty())
+        .then(|| emit_component_declaration(ctx.runtime_spec, true));
     let empty_exports = BTreeSet::new();
     for (&tag, &data) in components {
         if ctx.trivial_empty_hosts.contains(tag) {
@@ -785,6 +866,11 @@ fn emit_component_files(
             .get(tag)
             .filter(|p| !p.unit_ids.is_empty());
         styles::register_style_runtime_imports(style_plan, ctx.style_units, &mut imports);
+        let comp_i18n_scopes = if comp_decl_i18n.is_some() {
+            collect_component_i18n_scopes(ctx.protocol, tag, ctx.known_components, ctx.parsed_metas)
+        } else {
+            Vec::new()
+        };
         let mut comp_js = String::with_capacity(body.len() + owner_lazy_js.len() + 384);
         comp_js.push_str("// Generated by WebUI AOT Client JS backend. Do not edit.\n");
         comp_js
@@ -810,6 +896,11 @@ fn emit_component_files(
             ctx.style_units,
             href_table,
         );
+        if !comp_i18n_scopes.is_empty() {
+            comp_js.push_str("export const i18nScopes=");
+            push_js_string_array(&mut comp_js, &comp_i18n_scopes);
+            comp_js.push_str(";\n");
+        }
 
         comp_js.push_str("let _done;\nexport function register(){if(_done)return;_done=1;");
         comp_js.push_str(&owner_lazy_js);
@@ -834,7 +925,11 @@ fn emit_component_files(
         });
         files.push(JsClientFile {
             path: format!("aot/components/{stem}.client.d.mts"),
-            content: comp_decl.clone(),
+            content: comp_decl_i18n
+                .as_ref()
+                .filter(|_| !comp_i18n_scopes.is_empty())
+                .unwrap_or(&comp_decl)
+                .clone(),
         });
     }
     Ok(())
@@ -939,8 +1034,16 @@ fn emit_entry_file(
     entry_js.push_str(&lh_js);
     mod_state.lazy_scripts.emit_decls(&mut entry_js);
     mod_state.fn_pools.emit_decls(&mut entry_js);
+    let entry_i18n_scopes =
+        collect_i18n_scopes_for_tags(active_entry.iter().copied(), ctx.parsed_metas);
     entry_js.push_str(&inlined_bodies);
-    entry_js.push_str("\nexport {buildId};\nlet _done;\nexport function registerAotClient(){if(_done)return;_done=1;");
+    entry_js.push_str("\nexport {buildId};\n");
+    if !entry_i18n_scopes.is_empty() {
+        entry_js.push_str("export const i18nScopes=");
+        push_js_string_array(&mut entry_js, &entry_i18n_scopes);
+        entry_js.push_str(";\n");
+    }
+    entry_js.push_str("let _done;\nexport function registerAotClient(){if(_done)return;_done=1;");
     if has_lazy {
         entry_js.push_str("_rl();");
     }
@@ -958,7 +1061,7 @@ fn emit_entry_file(
     });
     files.push(JsClientFile {
         path: "aot/entry.client.d.mts".to_owned(),
-        content: emit_entry_declaration().to_owned(),
+        content: emit_entry_declaration(!entry_i18n_scopes.is_empty()).to_owned(),
     });
     Ok(())
 }
@@ -1088,18 +1191,30 @@ fn emit_component_asset_styles_file(
     });
 }
 
-fn emit_component_declaration(runtime_spec: &str) -> String {
-    let mut out = String::with_capacity(420);
+fn emit_component_declaration(runtime_spec: &str, has_i18n: bool) -> String {
+    let mut out = String::with_capacity(if has_i18n { 540 } else { 420 });
     out.push_str(
         "// Generated by WebUI AOT Client JS backend. Do not edit.\n\nimport type {\n  AotComponentSpec,\n  ComponentStyles,\n} from ",
     );
     push_js_string(&mut out, runtime_spec);
     out.push_str(
-        ";\n\n/** Custom element tag name for this compiled component. */\nexport const tag: string;\n\n/** Compiled monomorphic AOT descriptor for this component. */\nexport const template: AotComponentSpec;\n\n/** Stylesheet catalog covering only this component's closure (or `undefined`). */\nexport const componentStyles: ComponentStyles | undefined;\n\n/** Idempotently register this component and its stylesheet closure with the AOT runtime. */\nexport function register(): void;\n",
+        ";\n\n/** Custom element tag name for this compiled component. */\nexport const tag: string;\n\n/** Compiled monomorphic AOT descriptor for this component. */\nexport const template: AotComponentSpec;\n\n/** Stylesheet catalog covering only this component's closure (or `undefined`). */\nexport const componentStyles: ComponentStyles | undefined;\n",
+    );
+    if has_i18n {
+        out.push_str(
+            "\n/** Content-addressed i18n scope IDs required before registering this component. */\nexport const i18nScopes: readonly string[];\n",
+        );
+    }
+    out.push_str(
+        "\n/** Idempotently register this component and its stylesheet closure with the AOT runtime. */\nexport function register(): void;\n",
     );
     out
 }
 
-const fn emit_entry_declaration() -> &'static str {
-    "// Generated by WebUI AOT Client JS backend. Do not edit.\n\n/** Content-addressed build identity of the compiled protocol. */\nexport const buildId: string;\n\n/** Register only the startup/entry-reachable AOT components and their styles. */\nexport function registerAotClient(): void;\n"
+const fn emit_entry_declaration(has_i18n: bool) -> &'static str {
+    if has_i18n {
+        "// Generated by WebUI AOT Client JS backend. Do not edit.\n\n/** Content-addressed build identity of the compiled protocol. */\nexport const buildId: string;\n\n/** Content-addressed i18n scope IDs required before calling `registerAotClient()`. */\nexport const i18nScopes: readonly string[];\n\n/** Register only the startup/entry-reachable AOT components and their styles. */\nexport function registerAotClient(): void;\n"
+    } else {
+        "// Generated by WebUI AOT Client JS backend. Do not edit.\n\n/** Content-addressed build identity of the compiled protocol. */\nexport const buildId: string;\n\n/** Register only the startup/entry-reachable AOT components and their styles. */\nexport function registerAotClient(): void;\n"
+    }
 }

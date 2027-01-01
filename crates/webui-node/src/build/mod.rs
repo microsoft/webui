@@ -45,6 +45,25 @@ pub fn build(options: JsBuildOptions) -> napi::Result<JsBuildResult> {
     js_build_result(result, &emit_cfg, &entry, plugin)
 }
 
+/// Compile a flat JSON message catalog against an `i18n-manifest.json` contract
+/// for one locale, returning serialized `{ server, client }` locale packs.
+#[napi]
+pub fn compile_locale(
+    manifest_json: String,
+    locale: String,
+    catalog_json: String,
+) -> napi::Result<String> {
+    let manifest: webui::I18nManifest = serde_json::from_str(&manifest_json)
+        .map_err(|e| NapiError::from_reason(format!("Invalid i18n manifest JSON: {e}")))?;
+    let catalog: serde_json::Value = serde_json::from_str(&catalog_json)
+        .map_err(|e| NapiError::from_reason(format!("Invalid i18n catalog JSON: {e}")))?;
+    let compiled = webui::compile_locale(&manifest, &locale, &catalog).map_err(|e| {
+        NapiError::from_reason(format!("Locale compilation error: {}", e.chain_message()))
+    })?;
+    serde_json::to_string(&compiled)
+        .map_err(|e| NapiError::from_reason(format!("Failed to serialize compiled locale: {e}")))
+}
+
 /// Compile serialized `protocol.bin` bytes into a self-contained AOT JavaScript
 /// ESM SSR module (`*.ssr.mjs`) and its TypeScript declaration (`*.ssr.d.mts`).
 #[napi]
@@ -62,17 +81,21 @@ pub fn emit_js_ssr(protocol: Buffer, options: Option<JsSsrOptions>) -> napi::Res
             )));
         }
     };
-    let code = webui::emit_js_ssr_from_bytes(
+    emit_ssr_module(
         &protocol,
         &webui::JsSsrOptions {
             default_entry,
             plugin,
         },
     )
-    .map_err(|e| NapiError::from_reason(format!("JS SSR codegen error: {e}")))?;
+}
+
+fn emit_ssr_module(protocol: &[u8], options: &webui::JsSsrOptions) -> napi::Result<JsSsrOutput> {
+    let module = webui::JsSsrModule::from_bytes(protocol, options)
+        .map_err(|e| NapiError::from_reason(format!("JS SSR codegen error: {e}")))?;
     Ok(JsSsrOutput {
-        code,
-        declaration: webui::emit_js_ssr_declaration().to_string(),
+        code: module.code,
+        declaration: module.declaration,
     })
 }
 
@@ -257,18 +280,14 @@ pub(super) fn js_build_result(
 ) -> napi::Result<JsBuildResult> {
     let (js_ssr, js_ssr_declaration) = if emit_cfg.emit_ssr {
         let ssr_plugin = resolve_build_js_ssr_plugin(plugin)?;
-        let code = webui::emit_js_ssr_from_bytes(
+        let module = emit_ssr_module(
             &result.protocol_bytes,
             &webui::JsSsrOptions {
                 default_entry: default_entry.to_string(),
                 plugin: ssr_plugin,
             },
-        )
-        .map_err(|e| NapiError::from_reason(format!("JS SSR codegen error: {e}")))?;
-        (
-            Some(code),
-            Some(webui::emit_js_ssr_declaration().to_string()),
-        )
+        )?;
+        (Some(module.code), Some(module.declaration))
     } else {
         (None, None)
     };
@@ -366,6 +385,13 @@ pub(super) fn js_build_result(
         },
     });
 
+    let i18n_manifest_json = result
+        .i18n_manifest
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| NapiError::from_reason(format!("Failed to serialize i18n manifest: {e}")))?;
+
     Ok(JsBuildResult {
         protocol: Buffer::from(result.protocol_bytes),
         css_files,
@@ -385,6 +411,7 @@ pub(super) fn js_build_result(
         js_client_files,
         warnings,
         protocol_shards,
+        i18n_manifest_json,
         stats: JsBuildStats {
             duration_ms: result.stats.duration.as_secs_f64() * 1000.0,
             fragment_count: result.stats.fragment_count as u32,

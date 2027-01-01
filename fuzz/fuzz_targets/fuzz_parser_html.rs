@@ -14,5 +14,15 @@ fuzz_target!(|data: &[u8]| {
     let _ = parser
         .component_registry_mut()
         .register_component(ComponentRegistration::new("fuzz-card", input, None, true));
+    if input.contains("<fuzz-label") {
+        let _ = parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "fuzz-label",
+                "<template w-inline>{{@size label.length}}</template>",
+                None,
+                false,
+            ));
+    }
     let _ = parser.parse("index.html", input);
 });

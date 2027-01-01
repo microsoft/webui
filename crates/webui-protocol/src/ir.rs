@@ -254,6 +254,8 @@ pub mod web_ui_fragment {
         Component(super::WebUiFragmentComponent),
         ForLoop(Box<super::WebUiFragmentFor>),
         Signal(super::WebUiFragmentSignal),
+        /// Compiler-owned message, never a reactive state root.
+        Message(Box<crate::i18n::MessageUse>),
         IfCond(Box<super::WebUiFragmentIf>),
         Attribute(Box<super::WebUiFragmentAttribute>),
         Plugin(super::WebUiFragmentPlugin),

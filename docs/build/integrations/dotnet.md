@@ -10,6 +10,9 @@ handles and managed result types. It targets .NET 8 and .NET 9 and restores
 matching native runtime packages. Load one `Protocol` for repeated renders,
 then dispose native-backed objects when their work is complete.
 
+The .NET wrapper cannot pass a prepared locale pack. For server-rendered
+`{{@key}}` messages, [choose a supported host](/build/integrations/#localized-server-rendering).
+
 ## Installation
 
 **Check package availability first.** NuGet artifacts are staged by the release

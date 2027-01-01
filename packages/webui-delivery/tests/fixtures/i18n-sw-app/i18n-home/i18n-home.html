@@ -1,0 +1,9 @@
+<template>
+  <section class="home-page">
+    <h2>{{@home.heading}}</h2>
+    <span class="badge">{{@home.version "v2"}}</span>
+    <p class="greeting">{{@home.greeting name=userName}}</p>
+    <p class="unread">{{@home.unread count=unreadCount}}</p>
+    <button class="bump-unread" type="button" title="{{@home.bumpTitle}}" @click="{onBump()}">{{@home.bumpButton}}</button>
+  </section>
+</template>

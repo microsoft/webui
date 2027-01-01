@@ -38,8 +38,8 @@ pub(crate) fn build_app_inner_for_test(
 /// authored open Shadow roots remain Shadow in either mode.
 ///
 /// Returns the compiled WebUI protocol as WUP2 bytes. Templates with
-/// lazy regions also need their template packs; use `buildApp` from the
-/// combined WASM build, which returns both.
+/// lazy regions or localized messages require additional artifacts; use
+/// `buildApp` from the combined WASM build instead.
 #[wasm_bindgen]
 pub fn build_protocol(
     files: JsValue,
@@ -121,6 +121,11 @@ fn build_protocol_inner_with_options(
     options: CompileOptions,
 ) -> Result<Vec<u8>, WasmError> {
     let compiled = compile(files, entry, projection_manifests, options)?;
+    if !compiled.server_messages.messages.is_empty() {
+        return Err(WasmError::InvalidBuild(
+            "localized messages need an i18n manifest: use buildApp() or `webui build`".into(),
+        ));
+    }
     let mut protocol = compiled.protocol;
     if protocol
         .client_fragments
@@ -394,6 +399,7 @@ pub(crate) fn parse_to_protocol_with_dom(
 
 pub(crate) struct CompiledProtocol {
     pub(crate) protocol: WebUIProtocol,
+    pub(crate) server_messages: webui_protocol::i18n::MessageScope,
     pub(crate) template_jsons: HashMap<String, String>,
     pub(crate) warnings: Vec<Diagnostic>,
 }
@@ -570,8 +576,12 @@ fn compile(
         keys.dedup();
         keys
     }
+    let server_messages = protocol
+        .assign_message_slots()
+        .map_err(WasmError::Protocol)?;
     Ok(CompiledProtocol {
         protocol,
+        server_messages,
         template_jsons,
         warnings,
     })

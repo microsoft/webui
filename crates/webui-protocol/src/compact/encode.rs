@@ -19,25 +19,27 @@ use super::varint::{
     write_bytes_with_len, write_f64, write_section, write_u32_slice, write_varint, WupError,
 };
 use super::{
-    CompId, CompactAttrExt, CompactBodyBlock, CompactBoundary, CompactForLoop, CompactOp,
-    CompactProtocol, CompactRoute, CompactVirtualConfig, FragId, ATTR_FLAG_COMPLEX,
-    ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_FLAG_START, ATTR_KIND_COND, ATTR_KIND_EMPTY,
-    ATTR_KIND_MASK, ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE, ATTR_WIRE_HAS_COND,
+    CompId, CompactAttrExt, CompactBodyBlock, CompactBoundary, CompactForLoop, CompactMessage,
+    CompactMessageArg, CompactOp, CompactProtocol, CompactRoute, CompactVirtualConfig, FragId,
+    ATTR_FLAG_COMPLEX, ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_FLAG_START, ATTR_KIND_COND,
+    ATTR_KIND_EMPTY, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE, ATTR_WIRE_HAS_COND,
     ATTR_WIRE_HAS_TEMPLATE, ATTR_WIRE_HAS_VALUE, BOUNDARY_FLAG_DEFERRABLE,
-    BOUNDARY_FLAG_MAY_REPEAT, OP_ATTR, OP_BOUNDARY, OP_BOUNDARY_END, OP_COMPONENT,
-    OP_COMPONENT_STYLE_SRC, OP_FOR, OP_FOR_VIRTUAL, OP_IF, OP_IF_LAZY, OP_OUTLET,
-    OP_OUTLET_STYLE_SRC, OP_PLUGIN, OP_RAW, OP_ROUTE, OP_SIGNAL_BASE, PROTOCOL_V2_MAGIC,
-    PROTOCOL_V2_VERSION, ROUTE_FLAG_EXACT, ROUTE_FLAG_KEEP_ALIVE,
-    ROUTE_FLAG_STREAMING_STYLE_SOURCE, SEC_ASSET_STYLE_PRELOADS, SEC_BODY_BLOCK, SEC_BOUNDARIES,
-    SEC_CLIENT_FRAGS, SEC_COMPONENTS, SEC_HEADER, SEC_HYDRATION_READS, SEC_MODULE_PRELOADS,
-    SEC_NAMED_ROOTS, SEC_ROUTES, SEC_STYLE_CHUNKS, SEC_STYLE_CLOSURES, SEC_TOKENS, SIGNAL_FLAG_RAW,
-    SIGNAL_FLAG_RAW_TEXT_CONTEXT, SLOT_FLAG_CONTAINS_BOUNDARY, SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
-    SLOT_FLAG_HAS_ROUTES, SLOT_FLAG_MISSING, SLOT_FLAG_NAMED,
+    BOUNDARY_FLAG_MAY_REPEAT, MSG_ARG_KIND_NUMBER, MSG_ARG_KIND_PATH, MSG_ARG_KIND_TEXT, OP_ATTR,
+    OP_BOUNDARY, OP_BOUNDARY_END, OP_COMPONENT, OP_COMPONENT_STYLE_SRC, OP_FOR, OP_FOR_VIRTUAL,
+    OP_IF, OP_IF_LAZY, OP_MESSAGE, OP_OUTLET, OP_OUTLET_STYLE_SRC, OP_PLUGIN, OP_RAW, OP_ROUTE,
+    OP_SIGNAL_BASE, PROTOCOL_V2_MAGIC, PROTOCOL_V2_VERSION, ROUTE_FLAG_EXACT,
+    ROUTE_FLAG_KEEP_ALIVE, ROUTE_FLAG_STREAMING_STYLE_SOURCE, SEC_ASSET_STYLE_PRELOADS,
+    SEC_BODY_BLOCK, SEC_BOUNDARIES, SEC_CLIENT_FRAGS, SEC_COMPONENTS, SEC_HEADER,
+    SEC_HYDRATION_READS, SEC_MODULE_PRELOADS, SEC_NAMED_ROOTS, SEC_ROUTES, SEC_STYLE_CHUNKS,
+    SEC_STYLE_CLOSURES, SEC_TOKENS, SIGNAL_FLAG_RAW, SIGNAL_FLAG_RAW_TEXT_CONTEXT,
+    SLOT_FLAG_CONTAINS_BOUNDARY, SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR, SLOT_FLAG_HAS_ROUTES,
+    SLOT_FLAG_MISSING, SLOT_FLAG_NAMED,
 };
 use crate::attrs::attribute_to_camel;
 use crate::enums::{
     CssStrategy, InitialStateStrategy, VirtualAnchor, VirtualContainerKind, VirtualMode,
 };
+use crate::i18n::{MessageArgKind, MessageUse, MessageValue, MAX_MESSAGE_ARGS};
 use crate::ir::{
     web_ui_fragment::Fragment, FragmentList, VirtualRepeatConfig, WebUIProtocol,
     WebUiFragmentAttribute, WebUiFragmentRoute,
@@ -128,6 +130,8 @@ fn lower_protocol(ir: &WebUIProtocol) -> std::result::Result<CompactProtocol, Wu
         slot_flags: Vec::with_capacity(frag_keys.len()),
         for_loops: Vec::new(),
         attr_ext: Vec::new(),
+        messages: Vec::new(),
+        message_args: Vec::new(),
         plugin_blob: Vec::new(),
         virtual_configs: Vec::new(),
         routes: Vec::new(),
@@ -164,6 +168,8 @@ fn lower_protocol(ir: &WebUIProtocol) -> std::result::Result<CompactProtocol, Wu
         ops: lower_ctx.ops.into_boxed_slice(),
         for_loops: lower_ctx.for_loops.into_boxed_slice(),
         attr_ext: lower_ctx.attr_ext.into_boxed_slice(),
+        messages: lower_ctx.messages.into_boxed_slice(),
+        message_args: lower_ctx.message_args.into_boxed_slice(),
         cond_tape,
         cond_offsets,
         plugin_blob: lower_ctx.plugin_blob.into_boxed_slice(),
@@ -304,6 +310,7 @@ fn count_fragment_list_strings(list: &FragmentList, spb: &mut StringPoolBuilder)
         match item.fragment.as_ref() {
             Some(Fragment::Raw(r)) => spb.count(&r.value),
             Some(Fragment::Signal(s)) => spb.count(&s.value),
+            Some(Fragment::Message(m)) => count_message_strings(m, spb),
             Some(Fragment::Component(c)) => spb.count(&c.fragment_id),
             Some(Fragment::ForLoop(fl)) => {
                 spb.count(&fl.item);
@@ -367,6 +374,8 @@ struct LowerBodyCtx<'a> {
     slot_flags: Vec<u8>,
     for_loops: Vec<CompactForLoop>,
     attr_ext: Vec<CompactAttrExt>,
+    messages: Vec<CompactMessage>,
+    message_args: Vec<CompactMessageArg>,
     plugin_blob: Vec<u8>,
     virtual_configs: Vec<CompactVirtualConfig>,
     routes: Vec<CompactRoute>,
@@ -454,6 +463,7 @@ impl<'a> LowerBodyCtx<'a> {
                     flags,
                 });
             }
+            Fragment::Message(msg) => self.lower_message(msg)?,
             Fragment::Component(c) => {
                 let target = self
                     .frag_slots
@@ -555,6 +565,39 @@ impl<'a> LowerBodyCtx<'a> {
                 self.ops.push(CompactOp::BoundaryEnd(*decl_id));
             }
         }
+        Ok(())
+    }
+
+    fn lower_message(&mut self, msg: &MessageUse) -> std::result::Result<(), WupError> {
+        if msg.key.is_empty() || msg.args.len() > MAX_MESSAGE_ARGS {
+            return Err(WupError::InvalidStructure);
+        }
+        let args_start =
+            u32::try_from(self.message_args.len()).map_err(|_| WupError::VarintOverflow)?;
+        let args_len = u32::try_from(msg.args.len()).map_err(|_| WupError::VarintOverflow)?;
+        for arg in &msg.args {
+            if msg.args.len() > 1 && arg.name.is_empty() {
+                return Err(WupError::InvalidStructure);
+            }
+            let (kind, raw_val) = match &arg.value {
+                MessageValue::Path(v) => (MessageArgKind::Path, v.as_str()),
+                MessageValue::Text(v) => (MessageArgKind::Text, v.as_str()),
+                MessageValue::Number(v) => (MessageArgKind::Number, v.as_str()),
+            };
+            self.message_args.push(CompactMessageArg {
+                name: sid(self.str_ids, &arg.name),
+                kind,
+                value: sid(self.str_ids, raw_val),
+            });
+        }
+        let idx = u32::try_from(self.messages.len()).map_err(|_| WupError::VarintOverflow)?;
+        self.messages.push(CompactMessage {
+            slot: msg.slot,
+            key: sid(self.str_ids, &msg.key),
+            args_start,
+            args_len,
+        });
+        self.ops.push(CompactOp::Message(idx));
         Ok(())
     }
 
@@ -880,6 +923,8 @@ pub(crate) fn lower_sharded_protocol(
         slot_flags: Vec::with_capacity(shell_indexed.len()),
         for_loops: Vec::new(),
         attr_ext: Vec::new(),
+        messages: Vec::new(),
+        message_args: Vec::new(),
         plugin_blob: Vec::new(),
         virtual_configs: Vec::new(),
         routes: Vec::new(),
@@ -942,6 +987,8 @@ pub(crate) fn lower_sharded_protocol(
         ops: shell_ctx.ops.into_boxed_slice(),
         for_loops: shell_ctx.for_loops.into_boxed_slice(),
         attr_ext: shell_ctx.attr_ext.into_boxed_slice(),
+        messages: shell_ctx.messages.into_boxed_slice(),
+        message_args: shell_ctx.message_args.into_boxed_slice(),
         cond_tape: shell_cond_tape,
         cond_offsets: shell_cond_offsets,
         plugin_blob: shell_ctx.plugin_blob.into_boxed_slice(),
@@ -1021,6 +1068,8 @@ pub(crate) fn lower_sharded_protocol(
             slot_flags: Vec::with_capacity(indexed.len()),
             for_loops: Vec::new(),
             attr_ext: Vec::new(),
+            messages: Vec::new(),
+            message_args: Vec::new(),
             plugin_blob: Vec::new(),
             virtual_configs: Vec::new(),
             routes: Vec::new(),
@@ -1044,6 +1093,8 @@ pub(crate) fn lower_sharded_protocol(
             ops: ctx.ops.into_boxed_slice(),
             for_loops: ctx.for_loops.into_boxed_slice(),
             attr_ext: ctx.attr_ext.into_boxed_slice(),
+            messages: ctx.messages.into_boxed_slice(),
+            message_args: ctx.message_args.into_boxed_slice(),
             cond_tape,
             cond_offsets,
             plugin_blob: ctx.plugin_blob.into_boxed_slice(),
@@ -1068,6 +1119,7 @@ fn count_fragment_list_strings_body_only(list: &FragmentList, spb: &mut StringPo
         match item.fragment.as_ref() {
             Some(Fragment::Raw(r)) => spb.count(&r.value),
             Some(Fragment::Signal(s)) => spb.count(&s.value),
+            Some(Fragment::Message(m)) => count_message_strings(m, spb),
             Some(Fragment::ForLoop(fl)) => {
                 spb.count(&fl.item);
                 spb.count(&fl.collection);
@@ -1089,6 +1141,18 @@ fn count_fragment_list_strings_body_only(list: &FragmentList, spb: &mut StringPo
             }
             Some(Fragment::Attribute(attr)) => count_attribute_strings(attr, spb),
             _ => {}
+        }
+    }
+}
+
+fn count_message_strings(msg: &MessageUse, spb: &mut StringPoolBuilder) {
+    spb.count(&msg.key);
+    for arg in &msg.args {
+        spb.count(&arg.name);
+        match &arg.value {
+            MessageValue::Path(v) | MessageValue::Text(v) | MessageValue::Number(v) => {
+                spb.count(v);
+            }
         }
     }
 }
@@ -1358,7 +1422,7 @@ pub(crate) fn encode_body_block(
 
     let mut op_tape = Vec::with_capacity(body.ops.len() * 4);
     for &op in &body.ops {
-        encode_op(op, body, &mut op_tape);
+        encode_op(op, body, &mut op_tape)?;
     }
     write_bytes_with_len(&op_tape, out)?;
 
@@ -1382,7 +1446,11 @@ pub(crate) fn encode_body_block(
     Ok(())
 }
 
-fn encode_op(op: CompactOp, body: &CompactBodyBlock, out: &mut Vec<u8>) {
+fn encode_op(
+    op: CompactOp,
+    body: &CompactBodyBlock,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), WupError> {
     match op {
         CompactOp::Raw(id) => {
             out.push(OP_RAW);
@@ -1495,7 +1563,59 @@ fn encode_op(op: CompactOp, body: &CompactBodyBlock, out: &mut Vec<u8>) {
             out.push(OP_BOUNDARY_END);
             write_varint(decl_id, out);
         }
+        CompactOp::Message(idx) => encode_message_op(idx, body, out)?,
     }
+    Ok(())
+}
+
+fn encode_message_op(
+    idx: u32,
+    body: &CompactBodyBlock,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), WupError> {
+    let msg = body
+        .messages
+        .get(idx as usize)
+        .ok_or(WupError::OutOfBoundsId)?;
+    if msg.key.is_empty() {
+        return Err(WupError::InvalidStructure);
+    }
+    if !body.strings.contains(msg.key) {
+        return Err(WupError::OutOfBoundsId);
+    }
+    let args_len = msg.args_len as usize;
+    if args_len > MAX_MESSAGE_ARGS {
+        return Err(WupError::InvalidStructure);
+    }
+    let args_end = (msg.args_start as usize)
+        .checked_add(args_len)
+        .ok_or(WupError::OutOfBoundsId)?;
+    let args = body
+        .message_args
+        .get(msg.args_start as usize..args_end)
+        .ok_or(WupError::OutOfBoundsId)?;
+
+    out.push(OP_MESSAGE);
+    write_varint(msg.slot, out);
+    write_varint(msg.key.0, out);
+    write_varint(msg.args_len, out);
+    for arg in args {
+        if !body.strings.contains(arg.name) || !body.strings.contains(arg.value) {
+            return Err(WupError::OutOfBoundsId);
+        }
+        if args_len > 1 && arg.name.is_empty() {
+            return Err(WupError::InvalidStructure);
+        }
+        let kind_byte = match arg.kind {
+            MessageArgKind::Path => MSG_ARG_KIND_PATH,
+            MessageArgKind::Text => MSG_ARG_KIND_TEXT,
+            MessageArgKind::Number => MSG_ARG_KIND_NUMBER,
+        };
+        out.push(kind_byte);
+        write_varint(arg.name.0, out);
+        write_varint(arg.value.0, out);
+    }
+    Ok(())
 }
 
 fn encode_virtual_config(vc: &CompactVirtualConfig, out: &mut Vec<u8>) {

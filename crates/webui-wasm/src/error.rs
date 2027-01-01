@@ -25,7 +25,7 @@ pub(crate) enum WasmError {
     LazyPacks(String),
 
     /// A build option, such as the asset base or DOM strategy, was invalid.
-    #[cfg(feature = "all")]
+    #[cfg(feature = "parser")]
     InvalidBuild(String),
 
     /// A component module mapping was invalid, or a component module has no
@@ -67,7 +67,7 @@ impl fmt::Display for WasmError {
             Self::Parse(err) => write!(f, "{err}"),
             #[cfg(feature = "parser")]
             Self::Projection(msg) | Self::LazyPacks(msg) => f.write_str(msg),
-            #[cfg(feature = "all")]
+            #[cfg(feature = "parser")]
             Self::InvalidBuild(msg) => f.write_str(msg),
             #[cfg(feature = "all")]
             Self::ComponentModules(diag) => write!(f, "{diag}"),

@@ -292,11 +292,7 @@ fn visit_section_direct_roots<'a>(
     mut visit: impl FnMut(&'a str),
 ) {
     for (_, parts, _) in &section.text_runs {
-        for part in parts {
-            if let CompiledAttrPart::Dynamic(path) = part {
-                visit(path_root(path));
-            }
-        }
+        visit_part_roots(parts, &mut visit);
     }
     for binding in &section.attr_bindings {
         visit_attr_roots(binding, &mut visit);
@@ -315,18 +311,26 @@ fn visit_section_direct_roots<'a>(
     }
 }
 
+fn visit_part_roots<'a>(parts: &'a [CompiledAttrPart], visit: &mut impl FnMut(&'a str)) {
+    for part in parts {
+        match part {
+            CompiledAttrPart::Dynamic(path) => visit(path_root(path)),
+            CompiledAttrPart::Message(msg) => {
+                for path in msg.paths() {
+                    visit(path_root(path));
+                }
+            }
+            CompiledAttrPart::Static(_) => {}
+        }
+    }
+}
+
 fn visit_attr_roots<'a>(binding: &'a CompiledAttrBinding, visit: &mut impl FnMut(&'a str)) {
     match binding {
         CompiledAttrBinding::Simple { value, .. }
         | CompiledAttrBinding::Complex { value, .. }
         | CompiledAttrBinding::NativeStringProp { value, .. } => visit(path_root(value)),
-        CompiledAttrBinding::Template { parts, .. } => {
-            for part in parts {
-                if let CompiledAttrPart::Dynamic(path) = part {
-                    visit(path_root(path));
-                }
-            }
-        }
+        CompiledAttrBinding::Template { parts, .. } => visit_part_roots(parts, visit),
         CompiledAttrBinding::Boolean { condition, .. }
         | CompiledAttrBinding::NativeBoolProp { condition, .. } => {
             condition_plan::visit_paths(condition, |path| {
@@ -837,6 +841,7 @@ fn build_root_entry(
 fn parts_read_root(parts: &[CompiledAttrPart], root: &str) -> bool {
     parts.iter().any(|part| match part {
         CompiledAttrPart::Dynamic(path) => path_root(path) == root,
+        CompiledAttrPart::Message(msg) => msg.paths().any(|path| path_root(path) == root),
         CompiledAttrPart::Static(_) => false,
     })
 }

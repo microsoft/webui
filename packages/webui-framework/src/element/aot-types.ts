@@ -16,6 +16,8 @@ export type { ComponentStyles };
 /** Static template HTML container registered with the Trusted Types `'webui'` policy. */
 export interface AotHtmlBox {
   readonly h: string;
+  /** Optional cold-parse fragment initializer (e.g. static localized text/attributes). */
+  readonly i?: (fragment: DocumentFragment) => void;
 }
 
 /** Linked lexical scope frame for general `<for>` repeat items. */
@@ -127,6 +129,8 @@ export interface AotLazyRegionMeta {
   readonly p?: readonly string[];
   /** Exclusive Link stylesheet hrefs (or numeric indices into `_rll` `hrefs` table) to preload. */
   readonly s?: readonly (string | number)[];
+  /** Optional i18n scope IDs required by this region (re-prepared on reopen after `collectI18n`). */
+  readonly i?: readonly string[];
 }
 
 /** Root section descriptor (`m` may be `0` when the compiler elided an SSR-only root). */
@@ -227,6 +231,8 @@ export interface AotView {
   an?: Comment;
   rf?: (string | Node)[];
   ls?: AotListener | AotListener[];
+  /** Multi-key batch to retry on the next actual edit, only set after a failed patch. */
+  retryMask?: number;
   up: AotPatchFn;
 }
 

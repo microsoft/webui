@@ -1,0 +1,24 @@
+{
+  "language": "en",
+  "textdirection": "ltr",
+  "ownerName": "Ada",
+  "activeChannel": "Canary",
+  "itemCount": 2,
+  "items": [
+    {
+      "id": "pkg-1",
+      "name": "webui-core",
+      "author": "Ada",
+      "version": "3.7.0"
+    },
+    {
+      "id": "pkg-2",
+      "name": "webui-router",
+      "author": "Lin",
+      "version": "3.7.1"
+    }
+  ],
+  "detailsOpen": false,
+  "retentionDays": 1,
+  "untrustedSample": "<img src=x onerror=alert(1)>"
+}

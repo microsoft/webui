@@ -33,7 +33,8 @@ use std::ptr;
 use std::sync::Arc;
 
 use napi::bindgen_prelude::{
-    Buffer, Either, FromNapiValue, Function, ObjectFinalize, TypeName, ValidateNapiValue,
+    AsyncTask, Buffer, Either, FromNapiValue, Function, ObjectFinalize, Reference, TypeName,
+    ValidateNapiValue,
 };
 use napi::Error as NapiError;
 use napi_derive::napi;
@@ -44,12 +45,15 @@ use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
     with_thread_local_tape, BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode,
     FlushWriter, HandlerError, OwnedJsonTape, PatchedStateObject,
-    PreparedShardRoute as HandlerPreparedShardRoute, Protocol as HandlerProtocol,
-    RenderCapacityHints, RenderOptions, ResponseWriter, SessionOptions, ShardPlanMode, StateSource,
-    StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession, WebUIHandler,
-    MAX_RETAINED_TAPE_BYTES,
+    PreparedLocalePack as HandlerLocalePack, PreparedShardRoute as HandlerPreparedShardRoute,
+    Protocol as HandlerProtocol, RenderCapacityHints, RenderOptions, ResponseWriter,
+    SessionOptions, ShardPlanMode, StateSource, StreamStep as HandlerStreamStep,
+    StreamingSession as HandlerStreamingSession, WebUIHandler, MAX_RETAINED_TAPE_BYTES,
 };
 use webui_protocol::WebUIProtocol;
+
+mod locale;
+pub use locale::{PrepareLocalePackTask, PreparedLocalePack};
 
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
 /// Distinct step tags in [`RenderCapacityHints`] isolating per-step streaming
@@ -581,6 +585,7 @@ pub struct PreparedState {
 impl PreparedState {
     fn from_json_input(state_json: StateJsonInput<'_>) -> napi::Result<Self> {
         let tape = parse_state_tape(state_json)?;
+        webui_handler::aot_runtime::reject_state_pack(tape.root()).map_err(state_tape_error)?;
         let size_hint = i64::try_from(tape.heap_bytes()).unwrap_or(i64::MAX);
         Ok(Self { tape, size_hint })
     }
@@ -736,6 +741,32 @@ impl Protocol {
         Ok(prepared)
     }
 
+    /// Prepare the compiled server pack once, independent of mutable request state.
+    #[napi]
+    pub fn prepare_locale_pack(
+        &self,
+        env: napi::Env,
+        server_json: StateJsonInput<'_>,
+    ) -> napi::Result<PreparedLocalePack> {
+        let pack = self
+            .inner
+            .prepare_locale_pack(server_json.as_utf8_str()?)
+            .map_err(|error| NapiError::from_reason(error.to_string()))?;
+        PreparedLocalePack::new(env, pack)
+    }
+
+    /// Snapshot UTF-8 input now and prepare a large locale on a Node worker.
+    #[napi]
+    pub fn prepare_locale_pack_async(
+        &self,
+        server_json: StateJsonInput<'_>,
+    ) -> AsyncTask<PrepareLocalePackTask> {
+        AsyncTask::new(PrepareLocalePackTask {
+            protocol: Arc::clone(&self.inner),
+            bytes: server_json.as_bytes().to_vec(),
+        })
+    }
+
     /// Render an immutable state snapshot prepared by this process.
     #[napi]
     pub fn render_prepared(
@@ -882,6 +913,21 @@ impl Protocol {
             .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
     }
 
+    /// Select localized lazy resources without adding the locale to projected state.
+    #[napi]
+    pub fn render_partial_with_locale(
+        &self,
+        state_json: StateJsonInput<'_>,
+        entry_id: SmallUtf8Input,
+        request_path: SmallUtf8Input,
+        options: JsRenderExtraOptions,
+    ) -> napi::Result<String> {
+        let opts = build_render_options(entry_id.as_str(), request_path.as_str(), Some(&options));
+        self.inner
+            .render_partial_json_with_options(state_json.as_utf8_str()?, &opts)
+            .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
+    }
+
     /// Return CSS token names in build order.
     #[napi]
     pub fn tokens(&self) -> Vec<String> {
@@ -907,6 +953,10 @@ impl Protocol {
         session_options.body_inject = options.body_inject;
         session_options.inventory = options.inventory;
         session_options.style_inventory = options.style_inventory;
+        session_options.locale_pack = options
+            .locale_pack
+            .as_ref()
+            .map(|locale| locale.pack.clone());
         let inner = HandlerStreamingSession::new(
             Arc::clone(&self.handler),
             Arc::clone(&self.inner),
@@ -915,6 +965,7 @@ impl Protocol {
         .map_err(streaming_error)?;
         Ok(StreamingSession {
             inner,
+            _locale: options.locale_pack,
             capacity_hints: Arc::clone(&self.output_capacity_hints),
             resume_ordinal: 0,
             advance_ordinal: 0,
@@ -1001,11 +1052,15 @@ impl PreparedShardRoute {
         &self,
         state_json: StateJsonInput<'_>,
         style_inventory: SmallUtf8Input,
+        locale_pack: Option<&PreparedLocalePack>,
     ) -> napi::Result<String> {
         let inner = self.inner()?;
         let state_str = state_json.as_utf8_str()?;
+        let mut options = RenderOptions::new(&self.entry, &self.request_path)
+            .with_style_inventory(style_inventory.as_str());
+        options.locale_pack = locale_pack.map(|locale| &locale.pack);
         inner
-            .render_partial_json(state_str, style_inventory.as_str())
+            .render_partial_json_with_options(state_str, &options)
             .map_err(|e| NapiError::from_reason(format!("render_partial failed: {e}")))
     }
 
@@ -1029,6 +1084,7 @@ fn build_render_options<'a>(
 ) -> RenderOptions<'a> {
     let mut opts = RenderOptions::new(entry, request_path);
     if let Some(extra) = extra {
+        opts.locale_pack = extra.locale_pack.as_ref().map(|locale| &locale.pack);
         if let Some(nonce) = extra.nonce.as_deref() {
             opts = opts.with_nonce(nonce);
         }
@@ -1049,7 +1105,7 @@ fn build_render_options<'a>(
 }
 
 /// Optional per-render settings for buffered HTML rendering.
-#[napi(object)]
+#[napi(object, object_to_js = false)]
 #[derive(Default)]
 pub struct JsRenderExtraOptions {
     /// Request URL path when not passed positionally (defaults to `"/"`).
@@ -1064,6 +1120,8 @@ pub struct JsRenderExtraOptions {
     pub inventory: Option<String>,
     /// Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`).
     pub style_inventory: Option<String>,
+    /// Immutable server locale selected for this document.
+    pub locale_pack: Option<Reference<PreparedLocalePack>>,
 }
 
 impl Protocol {
@@ -1088,7 +1146,7 @@ impl Protocol {
 }
 
 /// Optional per-response streaming settings.
-#[napi(object)]
+#[napi(object, object_to_js = false)]
 #[derive(Default)]
 pub struct JsStreamOptions {
     /// CSP nonce applied to generated inline `<script>` tags.
@@ -1101,6 +1159,8 @@ pub struct JsStreamOptions {
     pub inventory: Option<String>,
     /// Client style-resource inventory (`"<buildId>:<hex>"` or raw `"<hex>"`).
     pub style_inventory: Option<String>,
+    /// Immutable server locale selected for the entire response.
+    pub locale_pack: Option<Reference<PreparedLocalePack>>,
 }
 
 /// A progressive HTML response driven one semantic step at a time from Node.
@@ -1126,6 +1186,8 @@ pub struct JsStreamOptions {
 #[napi]
 pub struct StreamingSession {
     inner: HandlerStreamingSession,
+    // Keep the external-memory charge alive after host cache eviction.
+    _locale: Option<Reference<PreparedLocalePack>>,
     capacity_hints: Arc<RenderCapacityHints>,
     resume_ordinal: u16,
     advance_ordinal: u16,

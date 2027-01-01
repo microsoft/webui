@@ -11,6 +11,9 @@ hooks. It renders compiled `protocol.bin` bundles directly into UTF-8 bytes
 without running a JavaScript engine. The package manages native handles; your
 application owns HTTP transport, request routing, and static asset delivery.
 
+The Dart wrapper cannot pass a prepared locale pack. For server-rendered
+`{{@key}}` messages, [choose a supported host](/build/integrations/#localized-server-rendering).
+
 ## Installation
 
 > `package:microsoft_webui` is **not published to pub.dev yet**. Add it from the

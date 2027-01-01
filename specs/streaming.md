@@ -30,6 +30,13 @@ flushes **only** the targeted occurrence and its checkpoint.
 commits the occurrence against the session's retained state without merging a
 new state payload.
 
+The [prepared server locale](i18n.md#server-ownership-and-escaping) is fixed
+when opening a localized response, even when the first use occurs after a
+suspension. Losing the host's cache entry or rebasing state cannot change it.
+Reject `$webui.i18n` in `start`, `resume` and `update` before applying the
+input. The caller can retry the pending step with ordinary arguments and
+request metadata. No state tape is pinned for the sake of translations.
+
 The same session supports both zero-overhead in-order streaming and
 out-of-order Declarative Partial Updates (DPU) within one response:
 

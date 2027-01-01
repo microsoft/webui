@@ -28,6 +28,7 @@ use crate::expr::{
     emit_condition_expr, emit_resolve_expr, is_object_prototype_key, ConditionDirective,
     ConditionSite, KeyPool, LexicalScope,
 };
+use crate::i18n::{emit_input_expr, emit_message_expr};
 use crate::js_str::{html_escape, is_js_ident, push_js_string, push_prop_access};
 use crate::CodegenError;
 
@@ -309,6 +310,12 @@ function _emitBodyStart(ctx) {
     }
 }
 
+fn emit_converted_inputs(out: &mut String, analyzed: &AnalyzedProtocol<'_>, prefix: &str) {
+    if analyzed.flags.has_message_paths {
+        let _ = writeln!(out, "  if (ctx.converted) s = _inputProjection(s, ctx.converted, {prefix}surf, {prefix}reads);");
+    }
+}
+
 fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str(
         r#"function _emitBodyEnd(ctx, s) {
@@ -360,7 +367,11 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
       }
     }
   }
-  const stateJson = _writeSelectedState(s, plan.surf.mode, plan.surf.keys, plan.reads, null, plan.keyPrefixes);
+"#,
+        );
+        emit_converted_inputs(out, analyzed, "plan.");
+        out.push_str(
+            r#"  const stateJson = _writeSelectedState(s, plan.surf.mode, plan.surf.keys, plan.reads, null, plan.keyPrefixes);
   if (ctx.bw !== null && knownStyleInv.length === 0 && plan.styleSpecsStr === null) {
     if (res.length > 0) _bwStr(ctx.bw, res);
     let pre = '<script type="application/json" id="webui-data"';
@@ -443,7 +454,11 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
       }
     }
   }
-  const stateJson = _writeSelectedState(s, sh.surf.mode, sh.surf.keys, sh.reads, null, sh.keyPrefixes);
+"#,
+        );
+        emit_converted_inputs(out, analyzed, "sh.");
+        out.push_str(
+            r#"  const stateJson = _writeSelectedState(s, sh.surf.mode, sh.surf.keys, sh.reads, null, sh.keyPrefixes);
   if (ctx.bw !== null && knownStyleInv.length === 0 && sh.styleSpecsStr === null) {
     if (res.length > 0) _bwStr(ctx.bw, res);
     let pre = '<script type="application/json" id="webui-data"';
@@ -556,7 +571,11 @@ fn emit_body_end_hydration_helper(out: &mut String, analyzed: &AnalyzedProtocol<
     styleInv = _encTrimInv(sb);
   }
   const templatesJson = _buildBootstrapTemplatesJson(reach);
-  const stateJson = _writeSelectedState(s, surf.mode, surf.keys, reads);
+"#,
+        );
+        emit_converted_inputs(out, analyzed, "");
+        out.push_str(
+            r#"  const stateJson = _writeSelectedState(s, surf.mode, surf.keys, reads);
   res += '<script type="application/json" id="webui-data"';
   if (ctx.nonce !== null) res += ' nonce="' + ctx.nonce + '"';
   res += ">" + _writeBootstrapJson({
@@ -895,14 +914,27 @@ fn collect_hoisted_local_roots<'a>(
                 Some(Fragment::Signal(sig)) if structural_signal_value(sig).is_none() => {
                     record_path(&sig.value, &mut counts);
                 }
+                Some(Fragment::Message(msg)) => {
+                    for path in msg.paths() {
+                        record_path(path, &mut counts);
+                    }
+                }
                 Some(Fragment::Attribute(attr)) => {
                     if let Some(cond) = attr.condition_tree.as_ref() {
                         record_cond(cond, &mut counts);
                     } else if !attr.template.is_empty() {
                         if let Some(tlist) = analyzed.protocol.fragments.get(&attr.template) {
                             for tf in &tlist.fragments {
-                                if let Some(Fragment::Signal(sig)) = tf.fragment.as_ref() {
-                                    record_path(&sig.value, &mut counts);
+                                match tf.fragment.as_ref() {
+                                    Some(Fragment::Signal(sig)) => {
+                                        record_path(&sig.value, &mut counts);
+                                    }
+                                    Some(Fragment::Message(msg)) => {
+                                        for path in msg.paths() {
+                                            record_path(path, &mut counts);
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -1099,6 +1131,11 @@ fn emit_fragment_function<'a>(
                             em.emit_signal(sig, &scope);
                             i += 1;
                         }
+                        Some(Fragment::Message(msg)) => {
+                            em.chunks
+                                .push_expr(em.out, emit_message_expr(msg, &scope, em.keys, true));
+                            i += 1;
+                        }
                         Some(Fragment::Attribute(attr)) => {
                             if attr.attr_start {
                                 if let Some(comp_idx) = find_straight_line_component(frags, i) {
@@ -1211,8 +1248,11 @@ fn emit_fragment_function<'a>(
                             i += 1;
                         }
                         Some(Fragment::ForLoop(for_loop)) => {
-                            let collection_expr =
-                                emit_resolve_expr(&for_loop.collection, &scope, em.keys);
+                            let collection_expr = if analyzed.flags.has_message_paths {
+                                emit_input_expr(&for_loop.collection, &scope, em.keys)
+                            } else {
+                                emit_resolve_expr(&for_loop.collection, &scope, em.keys)
+                            };
                             if em.hydration {
                                 em.chunks.push_static("<!--wr-->");
                             }
@@ -1244,7 +1284,11 @@ fn emit_fragment_function<'a>(
                             );
                             em.chunks.indent += 1;
                             push_indent(em.out, em.chunks.indent);
-                            let _ = writeln!(em.out, "const {val_var} = {arr_var}[{idx_var}];");
+                            if analyzed.flags.has_message_paths {
+                                let _ = writeln!(em.out, "const {val_var} = _inputValue(ctx,{arr_var},{idx_var},{arr_var}[{idx_var}]);");
+                            } else {
+                                let _ = writeln!(em.out, "const {val_var} = {arr_var}[{idx_var}];");
+                            }
                             if em.hydration {
                                 em.chunks.push_static("<!--wi-->");
                             }
@@ -1490,7 +1534,11 @@ impl RenderEmitter<'_, '_> {
                             upsert_prop(&mut props, component_prop_name(attr), lit);
                         }
                     } else if !attr.value.is_empty() {
-                        let resolved = emit_resolve_expr(&attr.value, scope, self.keys);
+                        let resolved = if capture && self.analyzed.flags.has_message_paths {
+                            emit_input_expr(&attr.value, scope, self.keys)
+                        } else {
+                            emit_resolve_expr(&attr.value, scope, self.keys)
+                        };
                         if attr.complex {
                             if capture {
                                 let vvar = format!("_v{}", self.next_id());
@@ -1701,7 +1749,11 @@ impl RenderEmitter<'_, '_> {
             return Ok(());
         }
 
-        let resolved = emit_resolve_expr(&attr.value, scope, self.keys);
+        let resolved = if maybe_collect && self.analyzed.flags.has_message_paths {
+            emit_input_expr(&attr.value, scope, self.keys)
+        } else {
+            emit_resolve_expr(&attr.value, scope, self.keys)
+        };
         if attr.complex {
             if maybe_collect {
                 self.chunks.flush(self.out);
@@ -2052,6 +2104,9 @@ fn emit_template_attr_expr(
                 let resolved = emit_resolve_expr(&s.value, scope, keys);
                 parts.push(format!("_rt({resolved})"));
             }
+            Some(Fragment::Message(msg)) => {
+                parts.push(emit_message_expr(msg, scope, keys, false));
+            }
             _ => {}
         }
     }
@@ -2172,6 +2227,16 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
 
     out.push_str("function _renderInternal(state, options, zstr, toBytes) {\n");
     out.push_str("  const s = _parseState(state);\n");
+    out.push_str("  const inj = _resolveInject(s);\n");
+    let (locale_arg, locale_param) = if analyzed.flags.has_messages {
+        (", _requireLocalePack(options)", ", i18n")
+    } else {
+        ("", "")
+    };
+    let _ = writeln!(
+        out,
+        "  return _renderChecked(s, options, zstr, toBytes, inj{locale_arg});\n}}\nfunction _renderChecked(s, options, zstr, toBytes, inj{locale_param}) {{"
+    );
     out.push_str("  const entryId = (options && options.entry) || _DEF_ENTRY;\n");
     out.push_str("  const fn = _FNS[entryId];\n");
     out.push_str("  if (!fn) throw new Error(\"Missing fragment: \" + entryId);\n");
@@ -2187,15 +2252,19 @@ fn emit_public_render(out: &mut String, analyzed: &AnalyzedProtocol<'_>) {
     out.push_str(
         "  const sInvOpt = (options && options.styleInventory) ? options.styleInventory : null;\n",
     );
-    out.push_str("  const inj = _resolveInject(s);\n");
     out.push_str("  const ab = _effBase(inj);\n");
     out.push_str("  const _so = _isObj(s);\n");
     out.push_str("  const meta = _ENTRY_META[entryId];\n");
     out.push_str("  const useBw = toBytes && !(meta && !meta.head && _HAS_CLOSURES && meta.dp !== undefined);\n");
     out.push_str("  const bw = useBw ? _bwNew(_bwHint) : null;\n");
+    let i18n_ctx = if analyzed.flags.has_message_paths {
+        ", i18n, converted: null"
+    } else {
+        locale_param
+    };
     let _ = writeln!(
         out,
-        "  const ctx = {{ out: \"\", bw, entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false }};"
+        "  const ctx = {{ out: \"\", bw, entryId, reqPath, routeBase: \"/\", routeChildren: [], routeChainIdx: 0, nonce, headInject, bodyInject, invOpt, sInvOpt, inj, ab, fastShadow: {fast_shadow_cond}, rc: new Uint8Array(_RC_BYTES), bis: new Uint8Array(_BIS_BYTES), bss: _HYDRATION && !zstr, ssr: [], dsr: new Set(), ca: null, col: false, ri: 0, headEndEmitted: false, bodyStartEmitted: false, bodyEndEmitted: false, casEmitted: false, chainPlan: null, routePlan: null, reach: null, hasLazy: {has_lazy}, activeLazy: null, str: null, zstr, zhead: false, zbody: false{i18n_ctx} }};"
     );
     out.push_str(
         r#"  let html;

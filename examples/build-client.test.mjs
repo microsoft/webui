@@ -2,9 +2,11 @@
 // Licensed under the MIT license.
 
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { on, once } from 'node:events';
 import { createRequire } from 'node:module';
-import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
@@ -438,6 +440,76 @@ test('external watch rebuilds real edits, retains development output and recover
     process.argv = original;
     await context?.dispose();
   }
+});
+
+test('a failed i18n watch refresh preserves the published modules and matching packs',
+  { timeout: 20_000 }, async t => {
+  const app = path.join(workspaceRoot, 'examples/app/i18n');
+  const root = await mkdtemp(path.join(app, '.tmp-client-build-'));
+  let watcher;
+  t.after(async () => {
+    if (watcher?.exitCode === null && watcher.signalCode === null) {
+      const closed = once(watcher, 'close');
+      watcher.kill();
+      await closed;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  const theme = 'node_modules/@microsoft/webui-examples-theme';
+  for (const folder of ['src', 'locales', 'data', theme]) await mkdir(path.join(root, folder), { recursive: true });
+  await copyFile(path.join(app, theme, 'tokens.json'), path.join(root, theme, 'tokens.json'));
+  const template = path.join(root, 'src/demo-label.html');
+  await writeFile(path.join(root, 'src/index.html'), '<demo-label></demo-label>');
+  await writeFile(template, '<if condition="visible"><h1>{{@title}}</h1></if>');
+  await writeFile(path.join(root, 'src/index.ts'), "export { i18nScopes } from '../.webui/aot/entry.client.mjs';");
+  await writeFile(path.join(root, 'data/state.json'), '{}');
+  await writeFile(path.join(root, 'locales/en.json'), '{"title":"Hello","subtitle":"More"}');
+  const spanish = path.join(root, 'locales/es.json');
+  await writeFile(spanish, '{"title":"Hola"}');
+
+  watcher = spawn(process.execPath, [path.join(app, 'build.mjs'), '--watch'], {
+    cwd: root, stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  const { code } = await publishedWatchOutput(root);
+  const selector = path.join(root, '.i18n-server/release.json');
+  const entry = path.join(root, '.webui/aot/entry.client.mjs');
+  const bundle = pathToFileURL(path.join(root, 'dist/index.js')).href;
+  const original = await import(bundle);
+  assert.equal(original.i18nScopes.length, 1);
+
+  async function expectFailedRefresh(file, content) {
+    const previous = await readFile(selector, 'utf8');
+    const previousEntry = await readFile(entry, 'utf8');
+    const diagnostics = on(watcher.stderr, 'data', { signal: t.signal });
+    await writeFile(file, content);
+    let output = '';
+    for await (const [chunk] of diagnostics) {
+      output += chunk;
+      if (output.includes('Cannot rebuild the i18n release:')) break;
+    }
+    assert.equal(await readFile(entry, 'utf8'), previousEntry, 'failed edits must not reach esbuild');
+    assert.equal(await readFile(selector, 'utf8'), previous);
+    const { packIds } = JSON.parse(previous);
+    for (const locale of ['en', 'es']) {
+      assert.equal(hashContent(await readFile(path.join(root, '.i18n-server', locale, 'server.json'))), packIds[locale]);
+    }
+  }
+
+  // Only the second catalog lacks the new key. No new scope is usable until both link.
+  await expectFailedRefresh(template, '<if condition="visible"><h1>{{@title}} {{@subtitle}}</h1></if>');
+  await writeFile(spanish, '{"title":"Hola","subtitle":"Más"}');
+  await publishedWatchOutput(root, code);
+  const { i18nScopes } = await import(`${bundle}?repaired`);
+  assert.equal(i18nScopes.length, 1);
+  assert.notEqual(i18nScopes[0], original.i18nScopes[0]);
+  const { release } = JSON.parse(await readFile(selector, 'utf8'));
+  for (const locale of ['en', 'es']) {
+    const pack = path.join(root, 'dist/i18n', release, locale, `${i18nScopes[0].slice('sha256:'.length)}.json`);
+    const { id, messages } = JSON.parse(await readFile(pack, 'utf8'));
+    assert.equal(id, i18nScopes[0]);
+    assert.ok(messages.includes(locale === 'en' ? 'More' : 'Más'));
+  }
+  await expectFailedRefresh(spanish, '{}');
 });
 
 test('external projection refuses to overwrite an existing non-manifest file', async t => {

@@ -19,10 +19,12 @@ use std::ffi::{c_void, CStr, CString};
 // against the rlib and call the `pub extern "C"` functions.
 use webui_ffi::{
     webui_free, webui_handler_create, webui_handler_create_with_plugin, webui_handler_destroy,
-    webui_handler_render, webui_handler_render_with_options, webui_handler_set_nonce,
-    webui_last_error, webui_protocol_create, webui_protocol_destroy, webui_protocol_render_partial,
-    webui_protocol_tokens, webui_render_bytes, webui_render_free, webui_render_options_t,
-    webui_streaming_session_advance, webui_streaming_session_create,
+    webui_handler_render, webui_handler_render_with_locale, webui_handler_render_with_options,
+    webui_handler_set_nonce, webui_last_error, webui_locale_pack_create, webui_locale_pack_destroy,
+    webui_protocol_create, webui_protocol_destroy, webui_protocol_render_partial,
+    webui_protocol_render_partial_with_locale, webui_protocol_tokens, webui_render_bytes,
+    webui_render_free, webui_render_options_t, webui_streaming_session_advance,
+    webui_streaming_session_create, webui_streaming_session_create_with_locale,
     webui_streaming_session_deferred_count, webui_streaming_session_destroy,
     webui_streaming_session_resume, webui_streaming_session_resume_current,
     webui_streaming_session_start, webui_streaming_session_update, webui_streaming_step_view_t,
@@ -89,6 +91,276 @@ unsafe fn take_rendered_document(result: *mut c_void) -> String {
     // SAFETY: The document was copied and no result borrows remain.
     unsafe { webui_render_free(result) };
     String::from_utf8(document).expect("rendered document is UTF-8")
+}
+
+#[derive(Clone, Copy)]
+struct SharedRenderHandle(*mut c_void);
+impl SharedRenderHandle {
+    fn as_ptr(self) -> *mut c_void {
+        self.0
+    }
+}
+// SAFETY: Only live, read-only handler, protocol and locale handles are shared.
+// All workers join before their owner changes or destroys a handle.
+unsafe impl Send for SharedRenderHandle {}
+
+fn localized_protocol(build_id: &str) -> Vec<u8> {
+    use webui_protocol::i18n::{MessageArg, MessageUse, MessageValue};
+    use webui_protocol::web_ui_fragment::Fragment;
+
+    let message = WebUIFragment {
+        fragment: Some(Fragment::Message(Box::new(MessageUse {
+            key: "greeting".into(),
+            args: vec![MessageArg {
+                name: "name".into(),
+                value: MessageValue::Path("name".into()),
+            }],
+            slot: 0,
+        }))),
+    };
+    let mut ir = WebUIProtocol::new(HashMap::from([(
+        "index.html".into(),
+        FragmentList {
+            fragments: vec![
+                WebUIFragment::raw("<html><head>"),
+                structural_fragment("head_start"),
+                structural_fragment("head_end"),
+                WebUIFragment::raw("</head><body>"),
+                WebUIFragment::boundary(0, "index.html", "greeting", None),
+                WebUIFragment::raw("<p>"),
+                message,
+                WebUIFragment::raw("</p>"),
+                WebUIFragment::boundary_end(0),
+                structural_fragment("body_end"),
+                WebUIFragment::raw("</body></html>"),
+            ],
+            contains_boundary: true,
+        },
+    )]));
+    ir.build_id = build_id.into();
+    ir.to_bytes().unwrap()
+}
+
+#[test]
+fn locale_pack_concurrent_renders_keep_wording_and_request_metadata_separate() {
+    let bytes = localized_protocol("same");
+    // SAFETY: All pointers are live for each call. Scoped workers join before destruction.
+    unsafe {
+        let handler = SharedRenderHandle(webui_handler_create());
+        let protocol = SharedRenderHandle(prepare_protocol(&bytes));
+        let make_pack = |tag, text| {
+            let input =
+                format!(r#"{{"id":"same","locale":"{tag}","messages":[["{text} ",0,"!"]]}}"#);
+            let pack = webui_locale_pack_create(protocol.as_ptr(), input.as_ptr(), input.len());
+            assert!(!pack.is_null(), "{:?}", last_error_string());
+            SharedRenderHandle(pack)
+        };
+        let en = make_pack("en", "Hello");
+        let fr = make_pack("fr", "Bonjour");
+        std::thread::scope(|scope| {
+            for (pack, text) in [(en, "Hello"), (fr, "Bonjour"), (en, "Hello")] {
+                scope.spawn(move || {
+                    let options = webui_render_options_t {
+                        entry_id: c"index.html".as_ptr(),
+                        request_path: c"/".as_ptr(),
+                        nonce: c"request-nonce".as_ptr(),
+                    };
+                    let data = c"{\"name\":\"<&>\",\"$webui\":{\"bodyEnd\":\"<!--end-->\"}}";
+                    let doc = webui_handler_render_with_locale(
+                        handler.as_ptr(),
+                        protocol.as_ptr(),
+                        pack.as_ptr(),
+                        data.as_ptr(),
+                        &options,
+                    );
+                    assert!(!doc.is_null(), "{:?}", last_error_string());
+                    let html = take_rendered_document(doc);
+                    assert!(
+                        html.contains(&format!("<p>{text} &lt;&amp;&gt;!</p>")),
+                        "{html}"
+                    );
+                    assert!(
+                        html.contains("request-nonce") && html.contains("<!--end-->"),
+                        "{html}"
+                    );
+                    let partial = webui_protocol_render_partial_with_locale(
+                        protocol.as_ptr(),
+                        pack.as_ptr(),
+                        data.as_ptr(),
+                        &options,
+                        c"".as_ptr(),
+                    );
+                    assert!(!partial.is_null(), "{:?}", last_error_string());
+                    let json = CStr::from_ptr(partial).to_str().unwrap();
+                    assert!(!json.contains(text) && !json.contains("$webui"));
+                    webui_free(partial);
+                });
+            }
+        });
+        webui_locale_pack_destroy(en.as_ptr());
+        webui_locale_pack_destroy(fr.as_ptr());
+        webui_protocol_destroy(protocol.as_ptr());
+        webui_handler_destroy(handler.as_ptr());
+    }
+}
+
+#[test]
+fn locale_pack_stream_and_result_outlive_their_input_handles() {
+    let bytes = localized_protocol("build");
+    let input = br#"{"id":"build","locale":"en","messages":[["Hi ",0,"!"]]}"#;
+    // SAFETY: The result owns its bytes and the session owns all references after creation.
+    unsafe {
+        let handler = webui_handler_create();
+        let protocol = prepare_protocol(&bytes);
+        let pack = webui_locale_pack_create(protocol, input.as_ptr(), input.len());
+        assert!(!pack.is_null());
+        let options = webui_render_options_t {
+            entry_id: c"index.html".as_ptr(),
+            request_path: c"/".as_ptr(),
+            nonce: std::ptr::null(),
+        };
+        let result = webui_handler_render_with_locale(
+            handler,
+            protocol,
+            pack,
+            c"{\"name\":\"Ada\"}".as_ptr(),
+            &options,
+        );
+        assert!(!result.is_null());
+        let session = webui_streaming_session_create_with_locale(
+            handler,
+            protocol,
+            pack,
+            options.entry_id,
+            options.request_path,
+        );
+        assert!(!session.is_null());
+        webui_locale_pack_destroy(pack);
+        webui_handler_destroy(handler);
+        webui_protocol_destroy(protocol);
+        assert!(take_rendered_document(result).contains("<p>Hi Ada!</p>"));
+        let mut step = empty_step_view();
+        assert!(webui_streaming_session_start(
+            session,
+            c"{}".as_ptr(),
+            &mut step
+        ));
+        assert!(step.has_boundary);
+        let boundary = step.boundary_instance_id;
+        let patch = c"{\"name\":\"Max\",\"$webui\":{\"i18n\":{\"id\":\"stale\"}}}";
+        assert!(!webui_streaming_session_resume(
+            session,
+            boundary,
+            patch.as_ptr(),
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step
+        ));
+        assert!(last_error_string().unwrap().contains("$webui.i18n"));
+        assert!(webui_streaming_session_resume(
+            session,
+            boundary,
+            c"{\"name\":\"Max\"}".as_ptr(),
+            WEBUI_BOUNDARY_MODE_FINAL,
+            &mut step
+        ));
+        assert!(step_bytes(&step).contains("<p>Hi Max!</p>"));
+        assert!(webui_streaming_session_advance(session, &mut step));
+        assert!(step.done);
+        webui_streaming_session_destroy(session);
+    }
+}
+
+#[test]
+fn locale_pack_rejects_invalid_bytes_handles_conflicts_and_build_mismatches() {
+    use std::ptr::{null, null_mut};
+    let input = br#"{"id":"build","locale":"en","messages":[["Hi ",0,"!"]]}"#;
+    // SAFETY: Invalid inputs use the API's checked NULL and size cases. All other
+    // pointers reference live handles or readable arrays of the declared length.
+    unsafe {
+        let handler = webui_handler_create();
+        let protocol = prepare_protocol(&localized_protocol("build"));
+        let other = prepare_protocol(&localized_protocol("other"));
+        assert!(webui_locale_pack_create(null(), input.as_ptr(), input.len()).is_null());
+        assert!(webui_locale_pack_create(protocol, null(), input.len()).is_null());
+        assert!(webui_locale_pack_create(protocol, input.as_ptr(), usize::MAX).is_null());
+        for bytes in [b"".as_slice(), b"\xff", b"{", b"{}", b"null"] {
+            assert!(webui_locale_pack_create(protocol, bytes.as_ptr(), bytes.len()).is_null());
+            assert!(last_error_string().is_some());
+        }
+        assert!(webui_locale_pack_create(other, input.as_ptr(), input.len()).is_null());
+        let pack = webui_locale_pack_create(protocol, input.as_ptr(), input.len());
+        assert!(!pack.is_null());
+        assert!(webui_last_error().is_null());
+        let options = webui_render_options_t {
+            entry_id: c"index.html".as_ptr(),
+            request_path: c"/".as_ptr(),
+            nonce: null(),
+        };
+        for (p, locale) in [(other, pack), (protocol, null_mut())] {
+            assert!(
+                webui_handler_render_with_locale(handler, p, locale, c"{}".as_ptr(), &options)
+                    .is_null()
+            );
+            assert!(last_error_string().is_some());
+            assert!(webui_protocol_render_partial_with_locale(
+                p,
+                locale,
+                c"{}".as_ptr(),
+                &options,
+                c"".as_ptr()
+            )
+            .is_null());
+            assert!(webui_streaming_session_create_with_locale(
+                handler,
+                p,
+                locale,
+                options.entry_id,
+                options.request_path
+            )
+            .is_null());
+        }
+        let duplicate = c"{\"$webui\":{\"i18n\":null}}";
+        assert!(
+            webui_handler_render_with_options(handler, protocol, c"{}".as_ptr(), &options)
+                .is_null()
+        );
+        assert!(last_error_string()
+            .unwrap()
+            .contains("prepared server locale"));
+        assert!(webui_protocol_render_partial(
+            protocol,
+            c"{}".as_ptr(),
+            options.entry_id,
+            options.request_path,
+            c"".as_ptr()
+        )
+        .is_null());
+        assert!(webui_streaming_session_create(
+            handler,
+            protocol,
+            options.entry_id,
+            options.request_path
+        )
+        .is_null());
+        assert!(webui_handler_render_with_locale(
+            handler,
+            protocol,
+            pack,
+            duplicate.as_ptr(),
+            &options
+        )
+        .is_null());
+        assert!(last_error_string().unwrap().contains("$webui.i18n"));
+        assert!(
+            webui_handler_render_with_locale(handler, protocol, pack, c"{}".as_ptr(), null())
+                .is_null()
+        );
+        webui_locale_pack_destroy(null_mut());
+        webui_locale_pack_destroy(pack);
+        webui_protocol_destroy(other);
+        webui_protocol_destroy(protocol);
+        webui_handler_destroy(handler);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2202,28 +2474,12 @@ fn shared_protocol_and_handler_support_concurrent_renders_before_destroy() {
     );
     let proto_bytes = WebUIProtocol::new(fragments).to_bytes().unwrap();
 
-    struct SendPtr<T>(*mut T);
-    impl<T> Copy for SendPtr<T> {}
-    impl<T> Clone for SendPtr<T> {
-        fn clone(&self) -> Self {
-            *self
-        }
-    }
-    impl<T> SendPtr<T> {
-        fn as_ptr(self) -> *mut T {
-            self.0
-        }
-    }
-    // SAFETY: `webui_handler_t` and `webui_protocol_t` are explicitly thread-safe for concurrent
-    // shared renders while alive, and all worker threads join before either handle is destroyed.
-    unsafe impl<T> Send for SendPtr<T> {}
-
     unsafe {
         let handler = webui_handler_create();
         assert!(!handler.is_null());
         let protocol = prepare_protocol(&proto_bytes);
-        let handler_ptr = SendPtr(handler);
-        let protocol_ptr = SendPtr(protocol);
+        let handler_ptr = SharedRenderHandle(handler);
+        let protocol_ptr = SharedRenderHandle(protocol);
 
         let workers: Vec<_> = (0..4)
             .map(|worker| {
@@ -2337,6 +2593,7 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
     let route_idx = lowered.route_idx_by_pos[&(0, 0)];
     let shell = ProtocolShell {
         schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+        message_masks: lowered.message_masks,
         catalog: lowered.catalog,
         entry_id: "index.html".to_string(),
         shell_global_slots: lowered.shell_global_slots,

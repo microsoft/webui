@@ -1,0 +1,9 @@
+<template>
+  <section class="items-page">
+    <h2>{{@items.heading}}</h2>
+    <p class="summary" aria-label="{{@items.summaryLabel}}">{{@items.count count=itemCount}}</p>
+    <p class="filter-note">{{@items.filter count=itemCount query=filterQuery}}</p>
+    <button class="add-item" type="button" @click="{onAdd()}">{{@items.addButton}}</button>
+    <button class="reset-items" type="button" @click="{onReset()}">{{@items.resetButton}}</button>
+  </section>
+</template>

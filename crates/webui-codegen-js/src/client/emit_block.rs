@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use crate::client::emit_leaf::{emit_leaf_row_block, LeafRowSpec};
 use crate::client::expr::{
-    emit_condition_expr, emit_event_arg_expr, emit_parts_expr, emit_path_expr,
+    emit_condition_expr, emit_event_arg_expr, emit_html_box, emit_parts_expr, emit_path_expr,
     emit_path_spec_literal, emit_paths_known_guard_skip, ExprCtx, ExprFlags, HoistedGuard,
     RuntimeImports, ScopeCtx, ScopeLookup,
 };
@@ -212,6 +212,7 @@ fn is_fusible_cond_for_wrapper(
         || !child.events.is_empty()
         || !child.refs.is_empty()
         || !child.virtual_plans.is_empty()
+        || !child.i18n_inits.is_empty()
         || child.repeats.len() != 1
     {
         return None;
@@ -278,6 +279,7 @@ struct CompEmitCtx<'a> {
     ssr_only_html: bool,
     is_lazy: bool,
     root_start_ns: HtmlStartNs,
+    i18n_scope: Option<String>,
     analysis: Vec<BlockAnalysis>,
     external_blocks: &'a HashMap<String, String>,
     imports: &'a mut RuntimeImports,
@@ -541,12 +543,14 @@ pub(crate) fn emit_lazy_fragment(
     let empty_exports = BTreeSet::new();
     let analysis = analyze_blocks(meta, &empty_exports, true, root_start_ns);
     let emit_order = compute_block_emit_order(meta);
+    let i18n_scope = (!meta.i18n.id.is_empty()).then(|| "_ilz".to_owned());
     let mut ctx = CompEmitCtx {
         ci: 0,
         meta,
         ssr_only_html: false,
         is_lazy: true,
         root_start_ns,
+        i18n_scope,
         analysis,
         external_blocks,
         imports,
@@ -569,6 +573,7 @@ pub(crate) fn emit_lazy_fragment(
                     block,
                     bp,
                     cold_key_prop: ctx.analysis[bi].leaf_key_prop.as_deref(),
+                    i18n_scope: ctx.i18n_scope.as_deref(),
                 };
                 emit_leaf_row_block(&mut body, (0, bi), &spec, ctx.imports)?;
             }
@@ -595,6 +600,7 @@ pub(crate) fn emit_lazy_fragment(
         &lazy_scope,
     )?;
 
+    emit_message_scope(out, &mut ctx);
     out.push_str(&body);
     let mut boxes: Vec<String> = Vec::new();
     for (bi, analysis) in ctx.analysis.iter().enumerate() {
@@ -671,12 +677,14 @@ pub(crate) fn emit_component_indexed(
     let analysis = analyze_blocks(spec.meta, spec.exported_blocks, false, HtmlStartNs::Html);
     let emit_order = compute_block_emit_order(spec.meta);
     let root_key_bits = build_root_key_bits(spec.meta);
+    let i18n_scope = (!spec.meta.i18n.id.is_empty()).then(|| format!("_i{}", spec.ci));
     let mut ctx = CompEmitCtx {
         ci: spec.ci,
         meta: spec.meta,
         ssr_only_html: spec.ssr_only_html,
         is_lazy: false,
         root_start_ns: HtmlStartNs::Html,
+        i18n_scope,
         analysis,
         external_blocks: &empty_externals,
         imports,
@@ -703,6 +711,7 @@ pub(crate) fn emit_component_indexed(
                     block,
                     bp,
                     cold_key_prop: ctx.analysis[bi].leaf_key_prop.as_deref(),
+                    i18n_scope: ctx.i18n_scope.as_deref(),
                 };
                 emit_leaf_row_block(&mut body, (ctx.ci, bi), &spec, ctx.imports)?;
             }
@@ -717,6 +726,7 @@ pub(crate) fn emit_component_indexed(
     // Emit root section descriptor `_b{ci}_r`.
     emit_general_block(&mut body, &mut ctx, None, &spec.meta.root, &ScopeCtx::Root)?;
 
+    emit_message_scope(out, &mut ctx);
     out.push_str(&body);
 
     // Emit component descriptor `_c{ci}`.
@@ -1156,6 +1166,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         ExprCtx {
             paths: &self.ctx.meta.paths,
             scope: self.scope,
+            i18n_scope: self.ctx.i18n_scope.as_deref(),
             imports: self.ctx.imports,
             flags,
         }
@@ -1202,24 +1213,43 @@ fn emit_general_block<'b>(
     )
 }
 
+fn emit_message_scope(out: &mut String, ctx: &mut CompEmitCtx<'_>) {
+    if let Some(ref scope_var) = ctx.i18n_scope {
+        ctx.imports.need("_is");
+        let _ = write!(out, "const {scope_var}=_is(");
+        push_js_string(out, &ctx.meta.i18n.id);
+        out.push_str(");\n");
+    }
+}
+
 fn emit_block_html_arg(
     out: &mut String,
-    ci: usize,
-    html_and_ns: (&str, HtmlStartNs),
-    ssr_only_html: bool,
+    ctx: &mut CompEmitCtx<'_>,
+    block: &BlockMeta,
+    html_cfg: (bool, HtmlStartNs),
     reuse_leaf_bi: Option<usize>,
-) {
-    let (html, start_ns) = html_and_ns;
+) -> Result<(), CodegenError> {
+    let (ssr_only_html, start_ns) = html_cfg;
     if let Some(bi) = reuse_leaf_bi {
-        let _ = write!(out, "_lh{ci}_{bi}");
-        return;
+        let _ = write!(out, "_lh{}_{bi}", ctx.ci);
+        return Ok(());
     }
-    if ssr_only_html || html.is_empty() {
+    if ssr_only_html || block.html.is_empty() {
         out.push('0');
-        return;
+        return Ok(());
     }
-    let compacted = compact_client_html_in_ns(html, start_ns);
+    let compacted = compact_client_html_in_ns(&block.html, start_ns);
+    if !block.i18n_inits.is_empty() {
+        return emit_html_box(
+            out,
+            &compacted,
+            &block.i18n_inits,
+            ctx.i18n_scope.as_deref(),
+            ctx.imports,
+        );
+    }
     push_js_html_string(out, &compacted);
+    Ok(())
 }
 
 fn emit_general_block_with_suffix<'b>(
@@ -1254,7 +1284,7 @@ fn emit_general_block_with_suffix<'b>(
         let stb_flags =
             usize::from(html_may_have_custom_elements(&block.html)) | (usize::from(is_root) << 1);
         let _ = write!(out, "const _b{ci}_{suffix}=_stb(");
-        emit_block_html_arg(out, ci, (&block.html, start_ns), false, reuse_leaf_bi);
+        emit_block_html_arg(out, ctx, block, (false, start_ns), reuse_leaf_bi)?;
         if stb_flags != 0 {
             let _ = writeln!(out, ",{stb_flags});");
         } else {
@@ -1296,14 +1326,20 @@ fn emit_general_block_with_suffix<'b>(
     }
 
     // Emit static template HTML object (only for non-`_db` raw-HTML / virtual-<for> blocks).
-    let _ = write!(out, "const _h{ci}_{suffix}={{h:");
+    let _ = write!(out, "const _h{ci}_{suffix}=");
     if ssr_only_html {
-        out.push_str("\"\"");
+        out.push_str("{h:\"\"}");
     } else {
         let compacted = compact_client_html_in_ns(&block.html, start_ns);
-        push_js_html_string(out, &compacted);
+        emit_html_box(
+            out,
+            &compacted,
+            &block.i18n_inits,
+            ctx.i18n_scope.as_deref(),
+            ctx.imports,
+        )?;
     }
-    out.push_str("};\n");
+    out.push_str(";\n");
 
     let wire_count: usize = block
         .events
@@ -1486,7 +1522,7 @@ enum SlotKind {
 
 #[derive(Clone, Copy)]
 enum CondPatchMode<'a> {
-    Toggle,
+    Toggle(&'a str),
     Cascade,
     Unified(&'a [String], Option<&'a str>),
 }
@@ -2183,7 +2219,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         has_patch: bool,
         reuse_leaf_bi: Option<usize>,
     ) -> Result<(), CodegenError> {
-        let (ssr_only_html, start_ns) = html_cfg;
+        let (ssr_only_html, _) = html_cfg;
         let ci = self.ctx.ci;
         let suffix = self.suffix;
         let block = self.block;
@@ -2313,13 +2349,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         }
 
         let _ = write!(out, "const _b{ci}_{suffix}=_db(");
-        emit_block_html_arg(
-            out,
-            ci,
-            (&block.html, start_ns),
-            ssr_only_html,
-            reuse_leaf_bi,
-        );
+        emit_block_html_arg(out, self.ctx, block, html_cfg, reuse_leaf_bi)?;
         if has_patch {
             let _ = write!(out, ",_p{ci}_{suffix},[{flags},{tc}");
         } else {
@@ -3148,13 +3178,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         parts: &[AttrPart],
         flags: &mut ExprFlags,
     ) -> Result<(), CodegenError> {
-        let path_refs: Vec<usize> = parts
-            .iter()
-            .filter_map(|p| match p {
-                AttrPart::Path(idx) => Some(*idx),
-                AttrPart::Static(_) => None,
-            })
-            .collect();
+        let path_refs = collect_parts_path_refs(parts);
         if path_refs.is_empty() {
             let mut ec = self.expr_ctx(flags);
             return emit_parts_expr(out, parts, &mut ec);
@@ -3265,6 +3289,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let mut ec = ExprCtx {
             paths: &self.ctx.meta.paths,
             scope: &sticky_scope,
+            i18n_scope: self.ctx.i18n_scope.as_deref(),
             imports: self.ctx.imports,
             flags: &mut flags,
         };
@@ -3473,6 +3498,14 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
 
         out.push_str(&pre);
         let mut fn_body = String::with_capacity(body.len() + 48);
+        // Only a multi-key root that executes formatters needs recovery.
+        // Keep the interrupted mask for the next edit, not an immediate retry
+        // (which would spin on an invalid selector). No per-row bookkeeping.
+        let retry = self.is_bitmask() && block.deps.len() > 1 && self.ctx.meta.has_message_updates;
+        if retry {
+            fn_body
+                .push_str("  if(v.retryMask){if(k!==void 0)k|=v.retryMask;v.retryMask=0;}try{\n");
+        }
         if flags.uses_tmp {
             fn_body.push_str("  let _a;\n");
         }
@@ -3481,6 +3514,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             fn_body.push_str("  const _sv=_ob(s?.v);\n");
         }
         fn_body.push_str(&body);
+        if retry {
+            fn_body.push_str("  }catch(e){if(k&(k-1))v.retryMask=k;throw e;}\n");
+        }
         const PARAMS: [&str; 6] = ["h", "v", "s", "k", "rk", "fl"];
         let mut param_count = PARAMS.len();
         while param_count > 0
@@ -3662,13 +3698,8 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     continue;
                 }
                 if self.is_empty_body_cond(k_desc) {
-                    body.push_str("      if(v.cd[");
-                    let _ = write!(
-                        body,
-                        "{rt_ci}]?.nodeType===8&&v.cd[{rt_ci}].data===\"wc\"){{"
-                    );
-                    self.emit_patch_cond_stmt(body, k_desc, CondPatchMode::Toggle, flags)?;
-                    body.push_str("}else ");
+                    body.push_str("      ");
+                    self.emit_wc_reconcile_prefix(body, (k_desc, rt_ci), "k", flags)?;
                 } else {
                     body.push_str("      ");
                 }
@@ -3953,13 +3984,10 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let _ = writeln!(body, "  if(!_f&&(_m&{all_mask})){{");
         for &ci_idx in &factored {
             let rt_ci = self.fusion.cond_to_runtime[ci_idx].unwrap_or(ci_idx);
-            let _ = write!(
-                body,
-                "    const _wc{ci_idx}=_k=>{{if(v.cd[{rt_ci}]?.nodeType===8&&v.cd[{rt_ci}].data===\"wc\"){{"
-            );
-            self.emit_patch_cond_stmt(body, ci_idx, CondPatchMode::Toggle, flags)?;
+            let _ = write!(body, "    const _wc{ci_idx}=_k=>{{");
+            self.emit_wc_reconcile_prefix(body, (ci_idx, rt_ci), "_k", flags)?;
             self.ctx.imports.need("_dc");
-            let _ = writeln!(body, "}}else _dc(h,v,{rt_ci},_k,rk,fl);}};");
+            let _ = writeln!(body, "_dc(h,v,{rt_ci},_k,rk,fl);}};");
         }
         for &(_, slot, mask, count) in &slot_masks {
             if count >= 2 {
@@ -4002,12 +4030,10 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                         continue;
                     }
                     if self.is_empty_body_cond(k_desc) {
-                        let _ = write!(
-                            body,
-                            "      if(v.cd[{rt_ci}]?.nodeType===8&&v.cd[{rt_ci}].data===\"wc\"){{"
-                        );
-                        self.emit_patch_cond_stmt(body, k_desc, CondPatchMode::Toggle, flags)?;
-                        body.push_str("}else ");
+                        let mut key_lit = String::with_capacity(root_key.len() + 2);
+                        push_js_string(&mut key_lit, root_key);
+                        body.push_str("      ");
+                        self.emit_wc_reconcile_prefix(body, (k_desc, rt_ci), &key_lit, flags)?;
                     } else {
                         body.push_str("      ");
                     }
@@ -4028,6 +4054,38 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         Ok(())
     }
 
+    fn emit_wc_reconcile_prefix(
+        &mut self,
+        out: &mut String,
+        cond: (usize, usize),
+        dk_expr: &str,
+        flags: &mut ExprFlags,
+    ) -> Result<(), CodegenError> {
+        let (ci_idx, rt_ci) = cond;
+        let mut guard = String::new();
+        let has_guard = !self.block.conds[ci_idx].cond.paths.is_empty()
+            && emit_paths_known_guard_skip(
+                &mut guard,
+                &self.block.conds[ci_idx].cond.paths,
+                &self.ctx.meta.paths,
+                self.ctx.imports,
+                self.hoisted.as_ref().map(ActiveHoist::as_guard),
+            )?;
+        let _ = write!(
+            out,
+            "if(v.cd[{rt_ci}]?.nodeType===8&&v.cd[{rt_ci}].data===\"wc\""
+        );
+        if has_guard {
+            out.push_str("&&(");
+            out.push_str(&guard);
+            out.push(')');
+        }
+        out.push_str("){");
+        self.emit_patch_cond_stmt(out, ci_idx, CondPatchMode::Toggle(dk_expr), flags)?;
+        out.push_str("}else ");
+        Ok(())
+    }
+
     fn is_empty_body_cond(&self, idx: usize) -> bool {
         match &self.block.conds[idx].target {
             BlockRef::Local(cb_idx) => self
@@ -4036,7 +4094,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 .blocks
                 .get(*cb_idx)
                 .is_some_and(|b| b.html.is_empty()),
-            BlockRef::Owner(_) | BlockRef::External(_) => false,
+            // External (including `<if lazy>`) and owner-referenced blocks live outside
+            // `meta.blocks`, so their static HTML may be empty (e.g. text-only).
+            // Reconciling an unmounted `<!--wc-->` marker on inner-key descent allows
+            // empty SSR ranges to activate on subsequent value updates.
+            BlockRef::Owner(_) | BlockRef::External(_) => true,
         }
     }
 
@@ -4090,13 +4152,10 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             body.push_str("  if(!_f){\n");
             for &ci_idx in &factored {
                 let rt_ci = self.fusion.cond_to_runtime[ci_idx].unwrap_or(ci_idx);
-                let _ = write!(
-                    body,
-                    "    const _wc{ci_idx}=()=>{{if(v.cd[{rt_ci}]?.nodeType===8&&v.cd[{rt_ci}].data===\"wc\"){{"
-                );
-                self.emit_patch_cond_stmt(body, ci_idx, CondPatchMode::Toggle, flags)?;
+                let _ = write!(body, "    const _wc{ci_idx}=()=>{{");
+                self.emit_wc_reconcile_prefix(body, (ci_idx, rt_ci), "k", flags)?;
                 self.ctx.imports.need("_dc");
-                let _ = writeln!(body, "}}else _dc(h,v,{rt_ci},k,rk,fl);}};");
+                let _ = writeln!(body, "_dc(h,v,{rt_ci},k,rk,fl);}};");
             }
             body.push_str("    switch(k){\n");
         } else {
@@ -4753,14 +4812,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let c_len = self.block.conds.len();
         if canonical < tx_len {
             let t = &self.block.texts[canonical];
-            let path_refs: Vec<usize> = t
-                .parts
-                .iter()
-                .filter_map(|p| match p {
-                    AttrPart::Path(r) => Some(*r),
-                    AttrPart::Static(_) => None,
-                })
-                .collect();
+            let path_refs = collect_parts_path_refs(&t.parts);
             let guard = self.build_known_guard(&path_refs)?;
             let mut action = String::new();
             self.emit_patch_text_action(&mut action, canonical, flags)?;
@@ -4776,13 +4828,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             let path_refs: Vec<usize> = match &attr.operand {
                 AttrOperand::Path(r) => vec![*r],
                 AttrOperand::Condition(c) => c.paths.clone(),
-                AttrOperand::Parts(parts) => parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        AttrPart::Path(r) => Some(*r),
-                        AttrPart::Static(_) => None,
-                    })
-                    .collect(),
+                AttrOperand::Parts(parts) => collect_parts_path_refs(parts),
             };
             let guard = self.build_known_guard(&path_refs)?;
             let mut action = String::new();
@@ -5339,14 +5385,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         flags: &mut ExprFlags,
     ) -> Result<(), CodegenError> {
         let t: &TextRunMeta = &self.block.texts[idx];
-        let path_refs: Vec<usize> = t
-            .parts
-            .iter()
-            .filter_map(|p| match p {
-                AttrPart::Path(r) => Some(*r),
-                AttrPart::Static(_) => None,
-            })
-            .collect();
+        let path_refs = collect_parts_path_refs(&t.parts);
 
         self.emit_known_if_prefix(out, &path_refs)?;
         self.emit_patch_text_action(out, idx, flags)
@@ -5388,13 +5427,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let path_refs: Vec<usize> = match &attr.operand {
             AttrOperand::Path(r) => vec![*r],
             AttrOperand::Condition(c) => c.paths.clone(),
-            AttrOperand::Parts(parts) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    AttrPart::Path(r) => Some(*r),
-                    AttrPart::Static(_) => None,
-                })
-                .collect(),
+            AttrOperand::Parts(parts) => collect_parts_path_refs(parts),
         };
 
         if !path_refs.is_empty() {
@@ -5547,7 +5580,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                 CodegenError::InvalidProtocol("repeat collection path out of bounds".to_owned())
             })?;
             let full_str = match mode {
-                CondPatchMode::Toggle => "fl",
+                CondPatchMode::Toggle(_) => "fl",
                 CondPatchMode::Cascade => "true",
                 CondPatchMode::Unified(..) => "_f||fl",
             };
@@ -5610,19 +5643,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         } else if multi_bm_desc.is_some() {
             let _ = write!(out, "{{const _wa=v.cd[{rt_ci}]?.up;");
         }
-        self.emit_known_if_prefix(out, &c.cond.paths)?;
+        if !matches!(mode, CondPatchMode::Toggle(_)) {
+            self.emit_known_if_prefix(out, &c.cond.paths)?;
+        }
         let _ = write!(out, "_cond(h,v,{rt_ci},");
         let mut ec = self.expr_ctx(flags);
         emit_condition_expr(out, &c.cond, &mut ec)?;
         out.push(',');
         emit_block_target_expr(out, ci, &c.target, self.ctx.external_blocks);
-        match mode {
-            CondPatchMode::Toggle => out.push_str(",rk,fl);"),
-            CondPatchMode::Cascade => out.push_str(",rk,1);"),
-            CondPatchMode::Unified(desc_keys, sole_group_key) => {
-                self.emit_cond_unified_tail(out, desc_keys, sole_group_key, is_lazy_cond);
-            }
-        }
+        self.emit_cond_tail(out, mode, is_lazy_cond);
         if let Some(desc_keys) = multi_bm_desc {
             self.ctx.imports.need("_dc");
             out.push_str("if(_wa&&!_f){");
@@ -5712,14 +5741,21 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         emit_condition_expr(out, &c.cond, &mut ec)?;
         out.push(',');
         emit_block_target_expr(out, ci, &c.target, self.ctx.external_blocks);
+        self.emit_cond_tail(out, mode, is_lazy_cond);
+        Ok(())
+    }
+
+    fn emit_cond_tail(&self, out: &mut String, mode: CondPatchMode<'_>, is_lazy_cond: bool) {
         match mode {
-            CondPatchMode::Toggle => out.push_str(",rk,fl);"),
+            CondPatchMode::Toggle(dk_expr) if is_lazy_cond => {
+                let _ = write!(out, ",rk,fl,{dk_expr});");
+            }
+            CondPatchMode::Toggle(_) => out.push_str(",rk,fl);"),
             CondPatchMode::Cascade => out.push_str(",rk,1);"),
             CondPatchMode::Unified(desc_keys, sole_group_key) => {
                 self.emit_cond_unified_tail(out, desc_keys, sole_group_key, is_lazy_cond);
             }
         }
-        Ok(())
     }
 
     fn emit_patch_repeat_action(
@@ -5762,30 +5798,29 @@ fn depth0_scope_var(scope: &ScopeCtx) -> Option<&str> {
     }
 }
 
+fn collect_parts_path_refs(parts: &[AttrPart]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for part in parts {
+        match part {
+            AttrPart::Static(_) => {}
+            AttrPart::Path(r) => out.push(*r),
+            AttrPart::Message(mp) => out.extend_from_slice(&mp.path_refs),
+        }
+    }
+    out
+}
+
 fn slot_path_refs(block: &BlockMeta, canonical: usize) -> Vec<usize> {
     let tx_len = block.texts.len();
     let attr_end = tx_len + block.attrs.len();
     let cond_end = attr_end + block.conds.len();
     if canonical < tx_len {
-        block.texts[canonical]
-            .parts
-            .iter()
-            .filter_map(|p| match p {
-                AttrPart::Path(r) => Some(*r),
-                AttrPart::Static(_) => None,
-            })
-            .collect()
+        collect_parts_path_refs(&block.texts[canonical].parts)
     } else if canonical < attr_end {
         match &block.attrs[canonical - tx_len].operand {
             AttrOperand::Path(r) => vec![*r],
             AttrOperand::Condition(c) => c.paths.clone(),
-            AttrOperand::Parts(parts) => parts
-                .iter()
-                .filter_map(|p| match p {
-                    AttrPart::Path(r) => Some(*r),
-                    AttrPart::Static(_) => None,
-                })
-                .collect(),
+            AttrOperand::Parts(parts) => collect_parts_path_refs(parts),
         }
     } else if canonical < cond_end {
         block.conds[canonical - attr_end].cond.paths.clone()
@@ -5838,21 +5873,23 @@ fn slot_requires_single_key(
     key: &str,
 ) -> bool {
     let matches_key = |idx: usize| matches!(paths.get(idx), Some(PathSpec::Single(s)) if s == key);
+    let parts_match = |parts: &[AttrPart]| {
+        parts.iter().any(|p| match p {
+            AttrPart::Static(_) => false,
+            AttrPart::Path(r) => matches_key(*r),
+            AttrPart::Message(mp) => mp.path_refs.iter().any(|&r| matches_key(r)),
+        })
+    };
     let tx_len = block.texts.len();
     let attr_end = tx_len + block.attrs.len();
     let cond_end = attr_end + block.conds.len();
     if canonical < tx_len {
-        block.texts[canonical]
-            .parts
-            .iter()
-            .any(|p| matches!(p, AttrPart::Path(r) if matches_key(*r)))
+        parts_match(&block.texts[canonical].parts)
     } else if canonical < attr_end {
         match &block.attrs[canonical - tx_len].operand {
             AttrOperand::Path(r) => matches_key(*r),
             AttrOperand::Condition(c) => c.paths.iter().any(|&r| matches_key(r)),
-            AttrOperand::Parts(parts) => parts
-                .iter()
-                .any(|p| matches!(p, AttrPart::Path(r) if matches_key(*r))),
+            AttrOperand::Parts(parts) => parts_match(parts),
         }
     } else if canonical < cond_end {
         block.conds[canonical - attr_end]
@@ -6104,4 +6141,506 @@ fn html_contains_link_tag(html: &str) -> bool {
         i += 1;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::parse_meta::parse_component_meta;
+
+    #[test]
+    fn pure_static_localized_block_stays_stb_with_preclone_init() {
+        let json = r#"{
+            "v": 8,
+            "h": "<button>\u200b</button>",
+            "l": [2, 0],
+            "il": [
+                [1, 0, [{"m": {"key": "action.save", "args": []}}]],
+                [1, "title", [{"m": {"key": "action.saveTip", "args": []}}]]
+            ]
+        }"#;
+        let Ok(mut meta) = parse_component_meta("save-btn", json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta.assign_messages(false).is_ok());
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+
+        assert!(
+            out.contains("const _i0=_is("),
+            "expected scope handle _i0: {out}"
+        );
+        assert!(
+            out.contains("i:_f=>_ii(_f,[[1,0,_ix(_i0,0)],[1,\"title\",_ix(_i0,1)]])"),
+            "expected _ii pre-clone init on the static block: {out}"
+        );
+        assert!(
+            out.contains("const _b0_r=_stb({h:") && out.contains("])},2);"),
+            "pure-static localized root should stay _stb: {out}"
+        );
+        assert!(
+            out.contains(",nb:1"),
+            "static-only localized root must preserve nb:1: {out}"
+        );
+    }
+
+    #[test]
+    fn reactive_messages_emit_im_void0_constants_partial_guards_and_preserve_bitmask() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div><span></span></div>",
+            "l": [2, 2, 0],
+            "p": ["count", ["search", "query"]],
+            "tr": ["count", "search"],
+            "tx": [
+                [[2, 0, 0], [{"m": {"key": "results", "args": [
+                    {"name": "count", "value": {"Path": "count"}},
+                    {"name": "kind", "value": {"Text": "files"}},
+                    {"name": "query", "value": {"Path": "search.query"}}
+                ]}}]]
+            ],
+            "a": [
+                ["aria-label", 3, ["Summary: ", {"m": {"key": "results.aria", "args": [
+                    {"name": "", "value": {"Path": "count"}}
+                ]}}]]
+            ],
+            "ag": [[1, 0, 1]],
+            "dp": {
+                "count": [0, 1],
+                "search": [0]
+            }
+        }"#;
+        let Ok(mut meta) = parse_component_meta("search-summary", json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta.assign_messages(false).is_ok());
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+
+        assert!(
+            out.contains("_im(_i0,0,_r(h,\"count\"),void 0,_ro(h,\"search\")?.query)"),
+            "expected _im with direct lexical reads and void 0 for literal slot: {out}"
+        );
+        assert!(
+            out.contains("if(!rk||(_hs(h,s,\"count\")&&_hs(h,s,\"search.query\")))"),
+            "expected complete multi-path partial-state guard on tx: {out}"
+        );
+        assert!(
+            out.contains("_sa(v.t[1],\"aria-label\",\"Summary: \"+_im(_i0,1,_r(h,\"count\")))"),
+            "expected mixed template attr with _im and no redundant _s(): {out}"
+        );
+        assert!(
+            out.contains(",bm:1"),
+            "localized component should preserve bitmask dirty dispatch: {out}"
+        );
+        assert!(out.contains("v.retryMask=k;throw e;"));
+    }
+
+    #[test]
+    fn partial_object_hoisting_works_with_localized_member_args() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div><span></span><span></span></div>",
+            "l": [2, 4, 0, 0],
+            "p": [["user", "name"], ["user", "role"]],
+            "tr": ["user"],
+            "tx": [
+                [[2, 0, 0], [{"m": {"key": "user.greeting", "args": [
+                    {"name": "name", "value": {"Path": "user.name"}}
+                ]}}]],
+                [[3, 0, 0], [1]]
+            ],
+            "dp": {
+                "user": [0, 1]
+            }
+        }"#;
+        let Ok(mut meta) = parse_component_meta("user-badge", json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta.assign_messages(false).is_ok());
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+
+        assert!(
+            out.contains("const _o=_ro(h,\"user\");")
+                && out.contains("if(_u>1||_ho(_o,\"name\"))_pt(v.t[0],_im(_i0,0,_o?.name));"),
+            "expected hoisted _o and _ho guard for localized member arg: {out}"
+        );
+    }
+
+    #[test]
+    fn ssr_only_html_suppresses_root_il_without_client_scope_or_i18n_imports() {
+        let json = r#"{
+            "v": 8,
+            "h": "<h1>\u200b</h1>",
+            "l": [2, 0],
+            "il": [[1, 0, [{"m": {"key": "hero.title", "args": []}}]]]
+        }"#;
+        let Ok(mut meta) = parse_component_meta("hero-banner", json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta.assign_messages(true).is_ok());
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, true, &exports, &mut imports).is_ok());
+
+        assert!(
+            out.contains("const _b0_r=_db(0,0,") && !out.contains("<h1>"),
+            "ssr_only_html root must omit html and i: {out}"
+        );
+        assert!(
+            !out.contains("_is(") && !out.contains("_ii(") && !out.contains("_ix("),
+            "ssr_only_html static-only root must emit zero i18n helpers: {out}"
+        );
+        let mut imp_js = String::new();
+        imports.emit_import(&mut imp_js, "@microsoft/webui-framework/aot-runtime.js");
+        assert!(
+            !imp_js.contains("_is")
+                && !imp_js.contains("_ii")
+                && !imp_js.contains("_ix")
+                && !imp_js.contains("_im")
+                && !imp_js.contains("_il"),
+            "unexpected i18n runtime import: {imp_js}"
+        );
+    }
+
+    #[test]
+    fn ssr_only_root_elides_constant_localized_tx_adjacent_to_raw_preserving_raw_slots() {
+        // `<div>{{{raw}}}{{@after}}</div>`
+        let after_json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["raw"],
+            "tr": ["raw"],
+            "tx": [
+                [[1, 0, 0], [0], 1],
+                [[1, 0, 1], [{"m": {"key": "after", "args": []}}]]
+            ],
+            "dp": {"raw": [0]}
+        }"#;
+        let Ok(mut meta_after) = parse_component_meta("raw-after", after_json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta_after.assign_messages(true).is_ok());
+        assert!(
+            meta_after.i18n.id.is_empty(),
+            "ssr_only_html root with only static tx adjacent to raw must not create a client i18n scope: {:?}",
+            meta_after.i18n
+        );
+        let mut out_after = String::new();
+        let mut imp_after = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(
+            emit_component(&mut out_after, &meta_after, true, &exports, &mut imp_after).is_ok()
+        );
+        assert!(
+            !out_after.contains("_is(")
+                && !out_after.contains("_ix(")
+                && !out_after.contains("_im(")
+                && !out_after.contains("_pt("),
+            "ssr_only_html root must emit no i18n scope/formatter or static _pt for label after raw:\n{out_after}"
+        );
+        assert!(
+            out_after.contains("v.rw=new Array(1);")
+                && out_after.contains("v.t[0]=_rr0[0];v.rw[0]=")
+                && out_after.contains("_raw(v.t[0],v.rw[0],_s(_r(h,\"raw\")),v);")
+                && !out_after.contains("v.t[1]="),
+            "raw slot 0 hydration/patching must be preserved while static slot 1 is elided:\n{out_after}"
+        );
+        let mut imp_js = String::new();
+        imp_after.emit_import(&mut imp_js, "@microsoft/webui-framework/aot-runtime.js");
+        assert!(
+            !imp_js.contains("_is")
+                && !imp_js.contains("_ix")
+                && !imp_js.contains("_im")
+                && !imp_js.contains("_pt"),
+            "unexpected i18n/_pt runtime import: {imp_js}"
+        );
+
+        // Same template on CSR (`ssr_only_html = false`) must keep scope, mount, and static _pt.
+        let Ok(mut meta_csr) = parse_component_meta("raw-after-csr", after_json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta_csr.assign_messages(false).is_ok());
+        assert!(!meta_csr.i18n.id.is_empty());
+        let mut out_csr = String::new();
+        let mut imp_csr = RuntimeImports::default();
+        assert!(emit_component(&mut out_csr, &meta_csr, false, &exports, &mut imp_csr).is_ok());
+        assert!(
+            out_csr.contains("const _i0=_is(")
+                && out_csr.contains("function _m0_r(")
+                && out_csr.contains("_pt(v.t[1],_ix(_i0,0));"),
+            "CSR root must keep i18n scope, mount, and static label patch:\n{out_csr}"
+        );
+
+        // `<div>{{@before}}{{{raw}}}{{@after}}</div>` with surrounding attribute binding:
+        // Only the raw and attribute targets need slots on adoption.
+        let both_json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["raw", "cls"],
+            "tr": ["raw", "cls"],
+            "tx": [
+                [[1, 0, 0], [{"m": {"key": "before", "args": []}}]],
+                [[1, 0, 1], [0], 1],
+                [[1, 0, 2], [{"m": {"key": "after", "args": []}}]]
+            ],
+            "a": [["class", 0, 1]],
+            "ag": [[1, 0, 1]],
+            "dp": {"raw": [1], "cls": [3]}
+        }"#;
+        let Ok(mut meta_both) = parse_component_meta("raw-both", both_json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta_both.assign_messages(true).is_ok());
+        assert!(meta_both.i18n.id.is_empty());
+        let mut out_both = String::new();
+        let mut imp_both = RuntimeImports::default();
+        assert!(emit_component(&mut out_both, &meta_both, true, &exports, &mut imp_both).is_ok());
+        assert!(
+            !out_both.contains("_is(")
+                && !out_both.contains("_ix(")
+                && !out_both.contains("_pt("),
+            "ssr_only_html root must emit no i18n or static _pt for labels before/after raw:\n{out_both}"
+        );
+        assert!(
+            out_both.contains("const v=_vw(rt,s,void 0,2,0,0,_p0_r);")
+                && out_both.contains("v.rw=new Array(1);")
+                && out_both.contains("v.t[0]=_rr0[0];v.rw[0]=")
+                && out_both.contains("v.t[1]=_e[1];")
+                && out_both.contains("_raw(v.t[0],v.rw[0],_s(_r(h,\"raw\")),v);")
+                && out_both.contains("_sa(v.t[1],\"class\",_r(h,\"cls\"));")
+                && !out_both.contains("v.t[2]="),
+            "the raw range and attribute should use compact, correctly remapped targets:\n{out_both}"
+        );
+    }
+
+    #[test]
+    fn ssr_only_root_preserves_mixed_live_and_path_messages_and_inactive_blocks_adjacent_to_raw() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["raw", "count", "user", "show"],
+            "tr": ["raw", "count", "user", "show"],
+            "tx": [
+                [[1, 0, 0], [0], 1],
+                [[1, 0, 1], [{"m": {"key": "after.live", "args": []}}, " ", 1]],
+                [[1, 0, 2], [{"m": {"key": "after.path", "args": [{"name": "u", "value": {"Path": "user"}}]}}]]
+            ],
+            "c": [[[[0], [3]], 0, [1, 0, 3], 4]],
+            "b": [
+                {
+                    "h": "<p></p>",
+                    "l": [2, 0],
+                    "tx": [
+                        [[1, 0, 0], [0], 1],
+                        [[1, 0, 1], [{"m": {"key": "block.static", "args": []}}]]
+                    ],
+                    "dp": {"raw": [0]}
+                }
+            ],
+            "dp": {"raw": [0], "count": [1], "user": [2], "show": [3]}
+        }"#;
+        let Ok(mut meta) = parse_component_meta("raw-live", json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta.assign_messages(true).is_ok());
+        assert_eq!(meta.i18n.messages.len(), 3);
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, true, &exports, &mut imports).is_ok());
+        assert!(
+            out.contains("const _i0=_is(")
+                && out.contains("_ix(_i0,")
+                && out.contains("_im(_i0,")
+                && out.contains("_pt(v.t[1],")
+                && out.contains("_pt(v.t[2],"),
+            "mixed live sentence, path message, and inactive block static label must be preserved:\n{out}"
+        );
+    }
+
+    #[test]
+    fn scope_names_never_collide_between_inlined_components_and_lazy_fragment() {
+        let json = r#"{
+            "v": 8,
+            "h": "<p>\u200b</p>",
+            "l": [2, 0],
+            "il": [[1, 0, [{"m": {"key": "shared.copy", "args": []}}]]]
+        }"#;
+        let Ok(mut meta_a) = parse_component_meta("comp-a", json) else {
+            panic!("expected valid meta");
+        };
+        let Ok(mut meta_b) = parse_component_meta("comp-b", json) else {
+            panic!("expected valid meta");
+        };
+        let Ok(mut meta_lz) = parse_component_meta("lazy-frag", json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta_a.assign_messages(false).is_ok());
+        assert!(meta_b.assign_messages(false).is_ok());
+        assert!(meta_lz.assign_messages(false).is_ok());
+
+        let mut combined = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        let externals = HashMap::new();
+        let mut pools = SharedFnPools::default();
+        assert!(emit_component_indexed(
+            &mut combined,
+            &ComponentEmitSpec {
+                ci: 1,
+                meta: &meta_a,
+                ssr_only_html: false,
+                exported_blocks: &exports,
+            },
+            &mut pools,
+            &mut imports,
+        )
+        .is_ok());
+        assert!(emit_component_indexed(
+            &mut combined,
+            &ComponentEmitSpec {
+                ci: 2,
+                meta: &meta_b,
+                ssr_only_html: false,
+                exported_blocks: &exports,
+            },
+            &mut pools,
+            &mut imports,
+        )
+        .is_ok());
+        assert!(emit_lazy_fragment(
+            &mut combined,
+            (&meta_lz, HtmlStartNs::Html),
+            &externals,
+            &mut pools,
+            &mut imports,
+        )
+        .is_ok());
+
+        assert!(combined.contains("const _i1=_is("), "{combined}");
+        assert!(combined.contains("const _i2=_is("), "{combined}");
+        assert!(combined.contains("const _ilz=_is("), "{combined}");
+        assert!(combined.contains("_ix(_i1,0)"), "{combined}");
+        assert!(combined.contains("_ix(_i2,0)"), "{combined}");
+        assert!(combined.contains("_ix(_ilz,0)"), "{combined}");
+    }
+
+    #[test]
+    fn nonlocalized_component_emits_zero_i18n_helpers() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["title"],
+            "tr": ["title"],
+            "tx": [[[1, 0, 0], [0]]],
+            "dp": {"title": [0]}
+        }"#;
+        let Ok(mut meta) = parse_component_meta("plain-card", json) else {
+            panic!("expected valid meta");
+        };
+        assert!(meta.assign_messages(false).is_ok());
+        assert!(meta.i18n.id.is_empty());
+
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+        let mut imp_js = String::new();
+        imports.emit_import(&mut imp_js, "@microsoft/webui-framework/aot-runtime.js");
+        assert!(
+            !out.contains("_is(")
+                && !out.contains("_ix(")
+                && !out.contains("_im(")
+                && !out.contains("_ii(")
+                && !out.contains("_il(")
+                && !imp_js.contains("_is")
+                && !imp_js.contains("_ix")
+                && !imp_js.contains("_im")
+                && !imp_js.contains("_ii")
+                && !imp_js.contains("_il"),
+            "nonlocalized output must have zero i18n overhead: {imp_js}\n{out}"
+        );
+    }
+
+    #[test]
+    fn lazy_external_cond_descent_reconciles_empty_ssr_wc_marker_and_forwards_dirty_key() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["open", "value"],
+            "tr": ["open", "value"],
+            "c": [
+                [[[0], [0]], "demo-host::lazy:@0", [1, 0, 0], 4]
+            ],
+            "dp": {
+                "open": [0],
+                "value": [-1]
+            }
+        }"#;
+        let Ok(meta) = parse_component_meta("demo-host", json) else {
+            panic!("expected valid meta");
+        };
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+
+        assert!(
+            out.contains(
+                "if(v.cd[0]?.nodeType===8&&v.cd[0].data===\"wc\"&&(!rk||_hs(h,s,\"open\"))){_cond(h,v,0,_t(_r(h,\"open\")),\"demo-host::lazy:@0\",rk,fl,\"value\");}else _dc(h,v,0,\"value\",rk,fl);"
+            ),
+            "expected empty-SSR wc reconciliation with forwarded dirty key for lazy cond descent: {out}"
+        );
+    }
+
+    #[test]
+    fn lazy_external_cond_multi_key_descent_factors_wc_helper_with_key_param() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["open", "a", "b"],
+            "tr": ["open", "a", "b"],
+            "c": [
+                [[[0], [0]], "demo-host::lazy:@0", [1, 0, 0], 4]
+            ],
+            "dp": {
+                "open": [0],
+                "a": [-1],
+                "b": [-1]
+            }
+        }"#;
+        let Ok(meta) = parse_component_meta("demo-host", json) else {
+            panic!("expected valid meta");
+        };
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+
+        assert!(
+            out.contains(
+                "const _wc0=_k=>{if(v.cd[0]?.nodeType===8&&v.cd[0].data===\"wc\"&&(!rk||_hs(h,s,\"open\"))){_cond(h,v,0,_t(_r(h,\"open\")),\"demo-host::lazy:@0\",rk,fl,_k);}else _dc(h,v,0,_k,rk,fl);};"
+            ),
+            "expected factored _wc0 helper forwarding _k for multi-key lazy descent: {out}"
+        );
+        assert!(
+            out.contains("_wc0(\"a\");") && out.contains("_wc0(\"b\");"),
+            "expected both keys to call _wc0: {out}"
+        );
+    }
 }

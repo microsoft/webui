@@ -209,12 +209,14 @@ Bun.serve({
 | `Protocol.fromShell(shellBytes, options?)` | Load an opt-in route-split `shell.<hash>.bin` protocol for on-demand shard loading (`prepareShardRoute`, `loadShard`, `evictShard`, `loadedShards`, `setMaxLoadedShards`, `isSharded`, `buildId`); call `route.free()` / `route.release()` (or `using route = ...`) on each `PreparedShardRoute` to release shard reservations deterministically |
 | `protocol.render(state, options?)` | Render into a UTF-8 `Buffer` for direct HTTP writes |
 | `protocol.prepareState(state)` | Parse an immutable, process-local native state snapshot once |
+| `protocol.prepareLocalePack(server)` | Prepare a [compiled server locale](#localized-messages) for reuse across requests |
+| `protocol.prepareLocalePackAsync(serverJson)` | Snapshot a JSON string or UTF-8 bytes and prepare a large pack off the event loop |
 | `protocol.renderPrepared(state, options?)` | Render a prepared snapshot without serializing or parsing it again |
 | `protocol.renderPreparedWithPatch(state, patch, options?)` | Render a prepared snapshot overlaid with a small per-request top-level JSON patch without re-serializing or re-parsing the base snapshot |
 | `protocol.renderStream(state, onChunk, options?)` | Render buffered-mode HTML with callbacks coalesced around a 16 KiB target before crossing into JavaScript |
 | `protocol.renderStreaming(state, onChunk, options?)` | Render a one-shot [progressive streaming](#progressive-streaming) HTML response synchronously, committing every `<boundary>` inline as `"final"` and invoking `onChunk` with UTF-8 `Buffer` chunks at boundary checkpoints and terminal |
 | `protocol.streamResponse(options?)` | Open a host-driven [progressive streaming session](#progressive-streaming) that returns one `Buffer` per host call |
-| `protocol.renderPartial(state, entry, requestPath, inventory)` | Produce a complete partial-navigation JSON response for the client router |
+| `protocol.renderPartial(state, entry, requestPath, inventory, localePack?)` | Produce partial-navigation JSON. Pass the document's prepared locale for localized builds, including on warm routes |
 | `protocol.tokens()` | Return CSS token names in build order |
 | `inspect(protocol)` | Convert protocol to JSON for debugging |
 | `partialContentType(accept, options?)` | Negotiate partial-navigation `Content-Type` (`application/json` when accepted for buffered partials; `application/x-ndjson` when `{ streaming: true }` and accepted) |
@@ -248,6 +250,7 @@ Compiler and bundler-helper APIs from `@microsoft/webui/build.js` (with chunk he
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `entry` | `string` | `"index.html"` | Fragment ID to start rendering from |
+| `localePack` | `PreparedLocalePack` | - | Prepared translations, required when the build has server messages |
 | `requestPath` | `string` | `"/"` | URL path to match routes against |
 | `nonce` | `string` | - | CSP nonce written onto framework `<script>` and `<style>` elements |
 | `headInject` | `string` | - | Raw HTML injected immediately before `</head>` |
@@ -304,16 +307,119 @@ when consumed, or when an abandoned handle is garbage-collected.
 `stats.durationMs` counts WebUI preparation and finalization, not time spent
 in your client bundler.
 
+## Localized messages
+
+Use `build()` or `prepareBuild().finish()` to get the optional
+`i18nManifest` for [localized templates](/learn/directives/signals#localized-messages).
+Compile the flat catalogs for a release with `compileLocale()` from the
+build entry or [the CLI](/reference/cli/#webui-i18n). Choose fallback
+translations before this step. For example, for `{{@files count}}`:
+
+```js
+import { build, compileLocale } from '@microsoft/webui/build.js';
+import { Protocol } from '@microsoft/webui';
+
+const built = build({ appDir: './src', plugin: 'webui' });
+const packs = compileLocale(built.i18nManifest, 'en', {
+  files: { '=0': 'No files', one: '{count} file', other: '{count} files' },
+});
+const protocol = new Protocol(built.protocol, { plugin: 'webui' });
+const localePack = protocol.prepareLocalePack(packs.server);
+const html = protocol.render({ count: 3 }, { localePack });
+```
+
+`prepareLocalePack` accepts the compiled server object, JSON string or
+UTF-8 `Buffer` / `Uint8Array`. Loading `server.json` as bytes avoids building
+a dictionary in JavaScript. Prepare once per build, release, full locale
+and wording variant; bound the number of resident packs. The handle is
+process-local and its native storage is shared across requests. Neither
+the input bytes nor the JS object need to stay alive.
+
+On a request-time cache miss, prefer
+`await protocol.prepareLocalePackAsync(serverBytes)` for a large catalog.
+This snapshots the string or bytes before returning, then parses and prepares
+the pack on a worker. Share the pending promise for concurrent requests for
+the same variant. Use synchronous preparation for small packs or at startup.
+
+Pass `{ localePack }` to `render`, `renderPrepared`, `renderPreparedWithPatch`,
+`renderStream`, `renderStreaming` or `streamResponse`. For SPA navigation,
+use `protocol.renderPartial(state, entry, requestPath, styleInventory, localePack)`.
+For a pinned shard route, use `route.render(state, { localePack })` or
+`route.renderPartial(state, styleInventory, localePack)`. You can prepare
+the pack from a shell before loading route shards.
+
+Even a one-off render needs a prepared pack if the build has server messages.
+A missing or mismatched handle fails before output. Do not pass
+`$webui.i18n` in state, `prepareState()`, or stream patches. Host-driven
+sessions keep their language across resumes; setting `$webui.bodyEnd` for
+one request does not change it.
+
+For [zero-addon JS SSR](#programmatic-aot-js-ssr-codegen), prepare against
+the generated module instead of using a native handle. A localized module
+accepts the compiled server object or its JSON string:
+
+```js
+import * as page from './dist/protocol.ssr.mjs';
+
+const localePack = page.prepareLocalePack(serverJson);
+const html = page.render({ count: 3 }, { localePack });
+const partial = page.renderPartial({ count: 4 }, 'index.html', '/files', '', { localePack });
+```
+
+Use the same module instance for `renderToBytes`, `renderStreaming` and
+`streamResponse`. Neither a different module instance nor a native `Protocol`
+can use that handle. Use native SSR for templates with `<if lazy>` or
+virtualized repeats.
+
+Publish `packs.client` by scope ID. The product owns the loader: it can
+return a pack synchronously from boot data, or use its own cache, native
+bridge or endpoint. For an entry that exports `i18nScopes`:
+
+```js
+import { configureI18n, prepareI18n } from '@microsoft/webui-framework/i18n.js';
+import { startRuntime } from '@microsoft/webui-framework/runtime.js';
+import { i18nScopes, registerAotClient } from './aot/entry.client.mjs';
+
+const locale = document.documentElement.lang;
+configureI18n({
+  locale,
+  async load(id) {
+    const file = id.slice('sha256:'.length);
+    const response = await fetch(`/release-17/${locale}/client/${file}.json`);
+    if (!response.ok) throw new Error(`Cannot load ${id}: ${response.status}`);
+    return response.json();
+  },
+});
+await prepareI18n(i18nScopes);
+startRuntime({ client: registerAotClient });
+```
+
+Keep the entry's usual styles, static hosts and router options. If only
+deferred modules need translations, configure the loader but omit the
+entry `i18nScopes` import and preparation. Generated route and lazy
+loaders prepare their data before registration. For a standalone
+`componentAssetRoots` module, await `prepareI18n(asset.i18nScopes)` if
+exported before `asset.register()` and mounting the element.
+
+Repeated preparations share work. A failed load or wrong locale or scope
+ID rejects preparation; handle that error before mounting. To release
+unused data, call `collectI18n(liveIds)` with a `Set` containing the union
+needed by the entry, active and retained routes, open lazy regions,
+component assets and pending mounts. It returns the number of released
+packs. Skip collection when you cannot prove that union. Registering code
+does not pin a translation. Keep the release, locale and wording fixed for
+the document; reload to switch languages.
+
 ## Programmatic AOT JS SSR codegen
 
 Custom Node build pipelines can generate the zero-addon ESM SSR module
-(`.ssr.mjs`) and its static TypeScript declaration (`.ssr.d.mts`) directly from
+(`.ssr.mjs`) and its matching TypeScript declaration (`.ssr.d.mts`) directly from
 `@microsoft/webui/build.js`:
 
 ```ts
 import { build, emitJsSsr, assertClientCapabilities } from '@microsoft/webui/build.js';
 
-// Option A: emit directly during build() without re-decoding protocol.bin
+// Option A: emit both files during build()
 const built = build({ appDir: './src', plugin: 'webui', emitJsSsr: true });
 // built.jsSsr, built.jsSsrDeclaration, built.requiredCapabilities
 
@@ -328,8 +434,8 @@ const { code, declaration } = emitJsSsr(built.protocol, {
   `build({ appDir, emitJsSsr: true })` or `prepared.finish({ emitJsSsr: true })`
   to generate `result.jsSsr` (the ESM `.ssr.mjs` source string) and
   `result.jsSsrDeclaration` (the `.ssr.d.mts` TypeScript declaration string)
-  directly from the in-memory compiled protocol without re-decoding
-  `protocol.bin`.
+  together. Builds with server messages declare `prepareLocalePack` and
+  require `localePack` on renders and streams; unlocalized modules omit them.
 - **Standalone emission (`emitJsSsr(protocolBytes, options?)`):** Accepts any
   `Uint8Array` or `Buffer` of compiled `protocol.bin` bytes plus optional
   `{ plugin?: 'webui' | 'none' | null, defaultEntry?: string }` (defaults:
@@ -1084,7 +1190,7 @@ Import this type from `@microsoft/webui/build.js`.
 | `legalComments` | `"inline" \| "none"` | `"inline"` | Preserve legal CSS comments inline, or strip all comments |
 | `minify` | `boolean` | `false` | Minify component `.css` files and inline `<style>` tags during build |
 | `theme` | `string` | - | Design token theme JSON path or npm package name. Missing required CSS tokens fail the build (literal `var()` fallbacks are exempt) |
-| `emitJsSsr` | `boolean` | `false` | Also emit `result.jsSsr` (`.ssr.mjs`) and `result.jsSsrDeclaration` (`.ssr.d.mts`) from the compiled protocol in memory without re-decoding `protocol.bin` |
+| `emitJsSsr` | `boolean` | `false` | Also emit `result.jsSsr` (`.ssr.mjs`) and matching `result.jsSsrDeclaration` (`.ssr.d.mts`) from the compiled protocol in memory |
 | `protocolShards` | `boolean \| ProtocolShardOptions` | `false` | Also emit route-split protocol shards (`result.protocolShards`: `outDir`, `shell`, `shards`, `offlineRoutes`, `routeHints`, `manifestJson`, `report`) alongside monolithic `protocol.bin`. Accepts `{ outDir?, sharedStrategy?, routeGroups?, lazyRegions?, offlineRoutes?, splitLazyOverlays? }` |
 
 Unwrapped components default to generated open Shadow roots. Set `dom: "light"`
