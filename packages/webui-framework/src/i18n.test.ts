@@ -364,7 +364,10 @@ describe('i18n runtime', () => {
       'null-pack': null,
       'array-pack': [],
       'wrong-id': { id: 'other', locale: 'en', messages: [] },
+      'null-proto-id': { id: Object.create(null), locale: 'en', messages: [] },
+      'symbol-id': { id: Symbol('bad'), locale: 'en', messages: [] },
       'wrong-locale': { id: 'wrong-locale', locale: 'fr', messages: [] },
+      'null-proto-locale': { id: 'null-proto-locale', locale: Object.create(null), messages: [] },
       'bad-messages': { id: 'bad-messages', locale: 'en', messages: 'nope' },
       'bad-prog': { id: 'bad-prog', locale: 'en', messages: [123] },
       'even-parts': { id: 'even-parts', locale: 'en', messages: [['a', 0]] },
@@ -398,7 +401,11 @@ describe('i18n runtime', () => {
     });
 
     for (const id of Object.keys(badPacks)) {
-      await assert.rejects(() => prepareI18n([id]), `[WebUI] expected rejection for ${id}`);
+      await assert.rejects(
+        () => prepareI18n([id]),
+        (err: unknown) => err instanceof Error && !(err instanceof TypeError) && err.message.startsWith('[WebUI] '),
+        `[WebUI] expected framework Error (not TypeError) for ${id}`,
+      );
     }
     await assert.rejects(() => prepareI18n(['']), TypeError);
 
@@ -1122,6 +1129,7 @@ describe('i18n runtime', () => {
     type ScopeId = (typeof scopePool)[number];
 
     type Action =
+      | { kind: 'acquire'; id: ScopeId }
       | { kind: 'prepare'; ids: ScopeId[] }
       | { kind: 'collect'; live: ScopeId[] }
       | { kind: 'resolve'; id: ScopeId; valid: boolean }
@@ -1129,6 +1137,7 @@ describe('i18n runtime', () => {
 
     const arbScope = fc.constantFrom<ScopeId>(...scopePool);
     const arbAction: fc.Arbitrary<Action> = fc.oneof(
+      fc.record({ kind: fc.constant('acquire' as const), id: arbScope }),
       fc.record({ kind: fc.constant('prepare' as const), ids: fc.array(arbScope, { minLength: 0, maxLength: 4 }) }),
       fc.record({ kind: fc.constant('collect' as const), live: fc.array(arbScope, { minLength: 0, maxLength: 4 }) }),
       fc.record({ kind: fc.constant('resolve' as const), id: arbScope, valid: fc.boolean() }),
@@ -1147,6 +1156,7 @@ describe('i18n runtime', () => {
 
         const modelLoaded = new Set<ScopeId>();
         const modelPending = new Map<ScopeId, PendingDeferred>();
+        const acquired = new Map<ScopeId, ReturnType<typeof _is>>();
         const trackedPromises: Promise<unknown>[] = [];
         let loadCount = 0;
 
@@ -1168,7 +1178,9 @@ describe('i18n runtime', () => {
         });
 
         for (const action of actions) {
-          if (action.kind === 'prepare') {
+          if (action.kind === 'acquire') {
+            acquired.set(action.id, _is(action.id));
+          } else if (action.kind === 'prepare') {
             const expectedNewLoads = new Set<ScopeId>();
             for (const id of action.ids) {
               if (!modelLoaded.has(id)) {
@@ -1214,14 +1226,23 @@ describe('i18n runtime', () => {
             await new Promise((r) => setTimeout(r, 0));
           }
 
-          // Verify runtime admission state matches the reference model after every step.
-          for (const id of scopePool) {
-            const handle = _is(id);
+          // Verify acquired handles match the model without forcing _is() on unacquired scopes.
+          for (const [id, handle] of acquired) {
             if (modelLoaded.has(id)) {
               assert.equal(_ix(handle, 0), `ok:${id}`);
             } else {
               assert.throws(() => _ix(handle, 0), /Missing i18n pack/);
             }
+          }
+        }
+
+        // Verify all scopes (including those never acquired earlier) match the final model.
+        for (const id of scopePool) {
+          const handle = _is(id);
+          if (modelLoaded.has(id)) {
+            assert.equal(_ix(handle, 0), `ok:${id}`);
+          } else {
+            assert.throws(() => _ix(handle, 0), /Missing i18n pack/);
           }
         }
 
@@ -1233,5 +1254,135 @@ describe('i18n runtime', () => {
       }),
       { numRuns: 60, seed: 0x1818_2026 },
     );
+  });
+
+  test('flat plural =0/-0 slot, Arabic prototype-pollution isolation, and unreferenced scope eviction', async () => {
+    configureI18n({
+      locale: 'ar',
+      load: (id) => ({
+        id,
+        locale: 'ar',
+        messages: [
+          { n: 0, '=0': '', '=1': 'exact-one', one: 'cat-one', other: ['', 0, ' items'] },
+          { n: 0, '=0': ['zero:', 0, ''], other: 'nonzero' },
+          { n: 0, one: 'one-only', other: 'fallback' },
+        ],
+      }),
+    });
+
+    // Prepare without calling _is() first, then evict and verify zero retained pack.
+    await prepareI18n(['unreferenced']);
+    assert.equal(collectI18n(new Set()), 1);
+    assert.equal(collectI18n(new Set()), 0);
+    await prepareI18n(['unreferenced']);
+
+    const proto = Object.prototype as Record<string, unknown>;
+    proto['zero'] = 'polluted-zero';
+    proto['two'] = 'polluted-two';
+    proto['few'] = 'polluted-few';
+    proto['many'] = 'polluted-many';
+    try {
+      await prepareI18n(['p']);
+      const s = _is('p');
+      assert.equal(_im(s, 0, 0), '');
+      assert.equal(_im(s, 0, -0), '');
+      assert.equal(_im(s, 0, 1), 'exact-one');
+      assert.equal(_im(s, 0, 2), '2 items');
+      assert.equal(_im(s, 1, -0), 'zero:0');
+      assert.equal(_im(s, 1, 3), 'nonzero');
+      // Arabic selects zero (0), one (1), two (2), few (3), many (11), other (100).
+      // All omitted categories must fall back to "other", never inherited Object.prototype keys.
+      assert.equal(_im(s, 2, 0), 'fallback');
+      assert.equal(_im(s, 2, 1), 'one-only');
+      assert.equal(_im(s, 2, 2), 'fallback');
+      assert.equal(_im(s, 2, 3), 'fallback');
+      assert.equal(_im(s, 2, 11), 'fallback');
+      assert.equal(_im(s, 2, 100), 'fallback');
+    } finally {
+      delete proto['zero'];
+      delete proto['two'];
+      delete proto['few'];
+      delete proto['many'];
+    }
+  });
+
+  test('production bundle (__WEBUI_DEV__ = false) strips diagnostic prose while keeping compact error codes', async () => {
+    const { createRequire } = await import('node:module');
+    const { dirname, resolve } = await import('node:path');
+    const { fileURLToPath } = await import('node:url');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const repoRoot = resolve(here, '..', '..', '..');
+    const require = createRequire(resolve(repoRoot, 'packages/webui-test-support/package.json'));
+    const { build } = require('esbuild') as {
+      build: (opts: Record<string, unknown>) => Promise<{ outputFiles: Array<{ text: string }> }>;
+    };
+    const result = await build({
+      absWorkingDir: repoRoot,
+      stdin: {
+        contents: `export { configureI18n, prepareI18n, collectI18n } from './i18n.js';\nexport { _is, _ix, _im } from './element/i18n-aot.js';`,
+        resolveDir: here,
+        loader: 'js',
+      },
+      bundle: true,
+      minify: true,
+      format: 'esm',
+      target: 'es2022',
+      write: false,
+      define: { __WEBUI_DEV__: 'false' },
+    });
+    const code = result.outputFiles[0].text;
+    assert.equal(code.includes('expected an odd-length array'), false);
+    assert.equal(code.includes('Missing mandatory "other"'), false);
+    assert.equal(code.includes('Out-of-range i18n slot'), false);
+    assert.equal(code.includes('expected nonnegative safe integer'), false);
+
+    const mod = await import(`data:text/javascript;base64,${Buffer.from(code, 'utf8').toString('base64')}`) as {
+      configureI18n: typeof configureI18n;
+      prepareI18n: typeof prepareI18n;
+      collectI18n: typeof collectI18n;
+      _is: typeof _is;
+      _ix: typeof _ix;
+      _im: typeof _im;
+    };
+    assert.throws(
+      () => mod.configureI18n(null as unknown as { locale: string; load: () => LocalePack }),
+      (err: unknown) => err instanceof TypeError && err.message === '[WebUI] i18n:config',
+    );
+    await assert.rejects(() => mod.prepareI18n(['s']), /\[WebUI\] i18n:config/);
+    assert.throws(
+      () => mod.collectI18n(null as unknown as Set<string>),
+      (err: unknown) => err instanceof TypeError && err.message === '[WebUI] i18n:config',
+    );
+
+    let resolvePending!: (pack: LocalePack) => void;
+    mod.configureI18n({
+      locale: 'en',
+      load: (id) => {
+        if (id === 'good') {
+          return { id, locale: 'en', messages: ['OK', { n: 0, '=0': 'None', one: 'One', other: ['', 0, ' items'] }, ['Hi ', 0, '!']] };
+        }
+        if (id === 'pending') {
+          return new Promise<LocalePack>((resolve) => { resolvePending = resolve; });
+        }
+        return { id: 'wrong', locale: 'en', messages: [] };
+      },
+    });
+    await assert.rejects(() => mod.prepareI18n(['bad']), /\[WebUI\] i18n:pack:bad/);
+    const cancelled = mod.prepareI18n(['pending']);
+    mod.collectI18n(new Set());
+    resolvePending({ id: 'pending', locale: 'en', messages: ['Late'] });
+    await assert.rejects(() => cancelled, /\[WebUI\] i18n:cancelled:pending/);
+
+    await mod.prepareI18n(['good']);
+    const s = mod._is('good');
+    assert.equal(mod._ix(s, 0), 'OK');
+    assert.equal(mod._im(s, 1, 0), 'None');
+    assert.equal(mod._im(s, 1, 3), '3 items');
+    assert.equal(mod._im(s, 2, 'Ada'), 'Hi Ada!');
+    assert.throws(() => mod._ix(s, 9), /\[WebUI\] i18n:slot/);
+    assert.throws(() => mod._im(s, 1, -1), /\[WebUI\] i18n:count/);
+    assert.throws(() => mod._im(s, 2, {}), /\[WebUI\] i18n:arg/);
+    assert.equal(mod.collectI18n(new Set()), 1);
+    assert.throws(() => mod._ix(s, 0), /\[WebUI\] i18n:missing:good/);
   });
 });

@@ -21,7 +21,7 @@ use super::rewrite::{
     is_text_interpolated_raw_tag, is_valid_condition_path, is_valid_for_collection,
     is_valid_state_path, push_attr_escaped, push_handlebars, push_text_escaped, record_path_root,
     serialize_and_verify_condition, split_for_each, split_root, strip_condition_braces,
-    substitute_prop_path, PropBinding, RewrittenCond,
+    substitute_prop_path, text_binding_at, PropBinding, RewrittenCond,
 };
 use super::slots::{check_slotted_no_loop_capture, CallSiteSlots};
 
@@ -1064,25 +1064,13 @@ impl<'a> FragCtx<'a> {
             let start = cursor + rel;
             self.check_budget(0, start - cursor)?;
             self.output.push_str(&text[cursor..start]);
-            let raw = bytes.get(start + 2) == Some(&b'{');
-            let open_len = if raw { 3 } else { 2 };
-            let close_len = open_len;
-            let end_idx = if raw {
-                text[start + open_len..]
-                    .find("}}}")
-                    .map(|r| start + open_len + r)
-            } else {
-                crate::i18n::binding_end(text, start + open_len)
-            }
-            .ok_or_else(|| {
+            let (expr, raw, after) = text_binding_at(text, start).ok_or_else(|| {
                 fragment_call_error(
                     self.input.caller_tag,
                     self.input.callee_tag,
                     "unclosed `{{` in `<template w-inline>`".into(),
                 )
             })?;
-            let expr = text[start + open_len..end_idx].trim();
-            let after = end_idx + close_len;
             let buf = std::mem::take(&mut self.output);
             let mut next = buf;
             self.emit_handlebars_into(expr, raw, None, &mut next)?;

@@ -234,17 +234,15 @@ fn is_html_text_only_scope(scope: Option<&str>) -> bool {
 }
 
 #[inline]
-fn is_disallowed_message_text_scope(scope: Option<&str>) -> bool {
+fn is_disallowed_message_text_scope(scope: &str) -> bool {
     matches!(
         scope,
-        Some(
-            "<script> raw-text content"
-                | "<xmp> raw-text content"
-                | "<iframe> raw-text content"
-                | "<noembed> raw-text content"
-                | "<noframes> raw-text content"
-                | "<plaintext> text content"
-        )
+        "<script> raw-text content"
+            | "<xmp> raw-text content"
+            | "<iframe> raw-text content"
+            | "<noembed> raw-text content"
+            | "<noframes> raw-text content"
+            | "<plaintext> text content"
     )
 }
 
@@ -6790,21 +6788,20 @@ impl HtmlParser {
     fn validate_text_message(
         &self,
         source: &str,
-        (text_offset, content): (usize, &str),
+        location: (usize, &str),
         message: &webui_protocol::i18n::MessageUse,
     ) -> Result<()> {
-        if is_disallowed_message_text_scope(self.boundary_parent_scope) {
-            return Err(self
-                .unsupported_message_text_scope_error(source, (text_offset, content), message)
-                .into());
-        }
-        if self
-            .plugin
-            .as_ref()
-            .is_some_and(|plugin| !plugin.supports_messages())
+        let disallowed_scope = self
+            .boundary_parent_scope
+            .filter(|scope| is_disallowed_message_text_scope(scope));
+        if disallowed_scope.is_some()
+            || self
+                .plugin
+                .as_ref()
+                .is_some_and(|plugin| !plugin.supports_messages())
         {
             return Err(self
-                .unsupported_message_plugin_text_error(source, (text_offset, content), message)
+                .unsupported_message_text_error(source, location, message, disallowed_scope)
                 .into());
         }
         Ok(())
@@ -6837,11 +6834,12 @@ impl HtmlParser {
 
     #[cold]
     #[inline(never)]
-    fn unsupported_message_text_scope_error(
+    fn unsupported_message_text_error(
         &self,
         source: &str,
         (text_offset, content): (usize, &str),
         message: &webui_protocol::i18n::MessageUse,
+        disallowed_scope: Option<&str>,
     ) -> Diagnostic {
         let mut snippet = String::new();
         i18n::format_marker_for_quote(message, None, &mut snippet);
@@ -6849,36 +6847,25 @@ impl HtmlParser {
         let offset = content
             .find(&needle)
             .map_or(text_offset, |rel| text_offset + rel);
-        let scope = self.boundary_parent_scope.unwrap_or("raw-text content");
-        self.authoring_error(
-            codes::UNSUPPORTED_MESSAGE_CONTEXT,
-            format!("localized messages are not allowed inside {scope}"),
-        )
-        .at_offset(source, offset)
-        .snippet(snippet)
-        .help("use localized `{{@key}}` markers only in ordinary HTML text or allowed inert text attributes")
+        let diagnostic = if let Some(scope) = disallowed_scope {
+            self.authoring_error(
+                codes::UNSUPPORTED_MESSAGE_CONTEXT,
+                format!("localized messages are not allowed inside {scope}"),
+            )
+            .help("use localized `{{@key}}` markers only in ordinary HTML text or allowed inert text attributes")
+        } else {
+            self.unsupported_message_plugin_error()
+        };
+        diagnostic.at_offset(source, offset).snippet(snippet)
     }
 
     #[cold]
     #[inline(never)]
-    fn unsupported_message_plugin_text_error(
-        &self,
-        source: &str,
-        (text_offset, content): (usize, &str),
-        message: &webui_protocol::i18n::MessageUse,
-    ) -> Diagnostic {
-        let mut snippet = String::new();
-        i18n::format_marker_for_quote(message, None, &mut snippet);
-        let needle = format!("@{}", message.key);
-        let offset = content
-            .find(&needle)
-            .map_or(text_offset, |rel| text_offset + rel);
+    fn unsupported_message_plugin_error(&self) -> Diagnostic {
         self.authoring_error(
             codes::UNSUPPORTED_MESSAGE_PLUGIN,
             "the selected client plugin does not support localized `{{@key}}` messages",
         )
-        .at_offset(source, offset)
-        .snippet(snippet)
         .help("use the WebUI client plugin (or pure SSR without a legacy client plugin) for `{{@key}}` messages")
     }
 
@@ -7605,14 +7592,10 @@ impl HtmlParser {
         element: &Element<'_>,
         attr: &html::Attr<'_>,
     ) -> Diagnostic {
-        self.authoring_error(
-            codes::UNSUPPORTED_MESSAGE_PLUGIN,
-            "the selected client plugin does not support localized `{{@key}}` messages",
-        )
-        .at_offset(element.source(), element.start + attr.raw_range.start)
-        .element(element.name())
-        .snippet(attr.raw)
-        .help("use the WebUI client plugin (or pure SSR without a legacy client plugin) for `{{@key}}` messages")
+        self.unsupported_message_plugin_error()
+            .at_offset(element.source(), element.start + attr.raw_range.start)
+            .element(element.name())
+            .snippet(attr.raw)
     }
 
     #[cold]
