@@ -640,6 +640,39 @@ test('completed empty Light DOM static host arms dormancy and wakes through SSR 
   await el.$whenRendered();
 });
 
+test('detached streamed static host activated on late definition primes boundary state and wakes on reconnect', async () => {
+  const updates: UpdateRecord[] = [];
+  registerStaticSpec('test-detached-def-static', ['items', 'currency'], updates);
+
+  // Retained root detached while awaiting definition: coordinator upgrades and activates while detached.
+  const el = createHost('test-detached-def-static', true);
+  (el as unknown as MockElement).isConnected = false;
+  el.setAttribute(STREAMED_HOST_ATTR, '');
+  queuePendingParentState(el, 'items', ['FromParent'], false);
+
+  const outcome = activateHost(el, { items: ['StaleSSR'], currency: 'GBP' });
+  assert.equal(outcome, ACTIVATION_STATIC_HOST_OPT_OUT, 'detached activation must not mount while disconnected');
+  assert.equal(el.$h, false);
+  assert.equal(el.$st, 1);
+  assert.equal(el.$ts?.currency, 'GBP', 'boundary state must be primed even while detached');
+  el.removeAttribute(STREAMED_HOST_ATTR);
+
+  // Later reconnect wakes with both untouched boundary root and pending parent prop intact.
+  (el as unknown as MockElement).isConnected = true;
+  el.connectedCallback();
+  assert.equal(el.$h, true);
+  assert.equal(el.$deferredSSR, false);
+  assert.equal(el.$st, 0);
+  assert.deepEqual(el.$ts?.items, ['FromParent']);
+  assert.equal(el.$ts?.currency, 'GBP', 'untouched boundary root must survive detached activation through reconnect');
+
+  const before = updates.length;
+  el.setState({ currency: 'CAD' });
+  assert.equal(updates.length, before + 1);
+  assert.equal(el.$ts?.currency, 'CAD');
+  await el.$whenRendered();
+});
+
 test('fast-check stateful lifecycle oracle: streamed StaticAotHost interleavings preserve boundary seeding, write precedence, and reactivity', () => {
   type Op =
     | { kind: 'connect' }
