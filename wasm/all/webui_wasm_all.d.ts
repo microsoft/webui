@@ -55,7 +55,7 @@ export class Protocol {
      */
     evictShard(shard_id: number): boolean;
     /**
-     * Decode a route-split `WUSHL02` shell envelope (`shell.<64-hex>.bin`).
+     * Decode a route-split shell envelope (`shell.<64-hex>.bin`).
      *
      * Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
      * immediately after `WUP2` decode and before index construction.
@@ -116,6 +116,12 @@ export class Protocol {
      * Return CSS token names in build order.
      */
     tokens(): string[];
+    /**
+     * Prepare the contents of `server.json` once and return a new `Protocol`
+     * view. The original view is unchanged. Both share the decoded protocol,
+     * handler and shard residency. Free each view independently with `free()`.
+     */
+    withLocalePack(server_json: string): Protocol;
 }
 
 /**
@@ -186,7 +192,9 @@ export class StreamingSession {
  * `lazy.webui.js`; relative specifiers start there, at the file map root by
  * default).
  *
- * Returns `{ protocol, lazyPackFiles, lazyScriptsModule?, warnings }`.
+ * Returns `{ protocol, lazyPackFiles, lazyScriptsModule?, i18nManifest?, warnings }`.
+ * `i18nManifest` describes server slots only: the WASM compiler does not emit
+ * the ahead-of-time browser module graph.
  * `protocol` is a `Uint8Array`. Each `lazyPackFiles` item has `fileName`,
  * `content`, `path`, `region`, `owner`, `trigger`, `hash`, `bytes`,
  * `scripts`, `stylesheets`, `sharedPacks`, and `moduleChunks`; publish its
@@ -205,8 +213,8 @@ export function buildApp(files: any, entry: string, options?: any | null): any;
  * authored open Shadow roots remain Shadow in either mode.
  *
  * Returns the compiled WebUI protocol as WUP2 bytes. Templates with
- * lazy regions also need their template packs; use `buildApp` from the
- * combined WASM build, which returns both.
+ * lazy regions or localized messages require additional artifacts; use
+ * `buildApp` from the combined WASM build instead.
  */
 export function build_protocol(files: any, entry: string, projection_manifests?: any | null, dom?: string | null, minify?: boolean | null): Uint8Array;
 
@@ -240,6 +248,7 @@ export interface InitOutput {
     readonly protocol_setMaxLoadedShards: (a: number, b: number) => void;
     readonly protocol_streamResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly protocol_tokens: (a: number, b: number) => void;
+    readonly protocol_withLocalePack: (a: number, b: number, c: number, d: number) => void;
     readonly streamingsession_advance: (a: number, b: number) => void;
     readonly streamingsession_deferredCount: (a: number) => number;
     readonly streamingsession_resume: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;

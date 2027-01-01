@@ -7,8 +7,8 @@
  * authored open Shadow roots remain Shadow in either mode.
  *
  * Returns the compiled WebUI protocol as WUP2 bytes. Templates with
- * lazy regions also need their template packs; use `buildApp` from the
- * combined WASM build, which returns both.
+ * lazy regions or localized messages require additional artifacts; use
+ * `buildApp` from the combined WASM build instead.
  * @param {any} files
  * @param {string} entry
  * @param {any | null} [projection_manifests]

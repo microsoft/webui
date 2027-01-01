@@ -222,7 +222,7 @@ export class Protocol {
         return ret !== 0;
     }
     /**
-     * Decode a route-split `WUSHL02` shell envelope (`shell.<64-hex>.bin`).
+     * Decode a route-split shell envelope (`shell.<64-hex>.bin`).
      *
      * Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
      * immediately after `WUP2` decode and before index construction.
@@ -503,6 +503,30 @@ export class Protocol {
             wasm.__wbindgen_add_to_stack_pointer(16);
         }
     }
+    /**
+     * Prepare the contents of `server.json` once and return a new `Protocol`
+     * view. The original view is unchanged. Both share the decoded protocol,
+     * handler and shard residency. Free each view independently with `free()`.
+     * @param {string} server_json
+     * @returns {Protocol}
+     */
+    withLocalePack(server_json) {
+        try {
+            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16);
+            const ptr0 = passStringToWasm0(server_json, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+            const len0 = WASM_VECTOR_LEN;
+            wasm.protocol_withLocalePack(retptr, this.__wbg_ptr, ptr0, len0);
+            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
+            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
+            var r2 = getDataViewMemory0().getInt32(retptr + 4 * 2, true);
+            if (r2) {
+                throw takeObject(r1);
+            }
+            return Protocol.__wrap(r0);
+        } finally {
+            wasm.__wbindgen_add_to_stack_pointer(16);
+        }
+    }
 }
 if (Symbol.dispose) Protocol.prototype[Symbol.dispose] = Protocol.prototype.free;
 
@@ -688,7 +712,9 @@ if (Symbol.dispose) StreamingSession.prototype[Symbol.dispose] = StreamingSessio
  * `lazy.webui.js`; relative specifiers start there, at the file map root by
  * default).
  *
- * Returns `{ protocol, lazyPackFiles, lazyScriptsModule?, warnings }`.
+ * Returns `{ protocol, lazyPackFiles, lazyScriptsModule?, i18nManifest?, warnings }`.
+ * `i18nManifest` describes server slots only: the WASM compiler does not emit
+ * the ahead-of-time browser module graph.
  * `protocol` is a `Uint8Array`. Each `lazyPackFiles` item has `fileName`,
  * `content`, `path`, `region`, `owner`, `trigger`, `hash`, `bytes`,
  * `scripts`, `stylesheets`, `sharedPacks`, and `moduleChunks`; publish its
@@ -727,8 +753,8 @@ export function buildApp(files, entry, options) {
  * authored open Shadow roots remain Shadow in either mode.
  *
  * Returns the compiled WebUI protocol as WUP2 bytes. Templates with
- * lazy regions also need their template packs; use `buildApp` from the
- * combined WASM build, which returns both.
+ * lazy regions or localized messages require additional artifacts; use
+ * `buildApp` from the combined WASM build instead.
  * @param {any} files
  * @param {string} entry
  * @param {any | null} [projection_manifests]
@@ -764,6 +790,10 @@ function __wbg_get_imports() {
         __wbg_Error_408e67f47ca7b58b: function(arg0, arg1) {
             const ret = Error(getStringFromWasm0(arg0, arg1));
             return addHeapObject(ret);
+        },
+        __wbg_Number_3890faa6d3ff057d: function(arg0) {
+            const ret = Number(getObject(arg0));
+            return ret;
         },
         __wbg_String_8564e559799eccda: function(arg0, arg1) {
             const ret = String(getObject(arg1));

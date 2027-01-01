@@ -25,6 +25,7 @@ export const protocol_renderStream: (a: number, b: number, c: number, d: number,
 export const protocol_setMaxLoadedShards: (a: number, b: number) => void;
 export const protocol_streamResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
 export const protocol_tokens: (a: number, b: number) => void;
+export const protocol_withLocalePack: (a: number, b: number, c: number, d: number) => void;
 export const streamingsession_advance: (a: number, b: number) => void;
 export const streamingsession_deferredCount: (a: number) => number;
 export const streamingsession_resume: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;

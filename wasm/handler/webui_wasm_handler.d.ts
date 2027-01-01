@@ -55,7 +55,7 @@ export class Protocol {
      */
     evictShard(shard_id: number): boolean;
     /**
-     * Decode a route-split `WUSHL02` shell envelope (`shell.<64-hex>.bin`).
+     * Decode a route-split shell envelope (`shell.<64-hex>.bin`).
      *
      * Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
      * immediately after `WUP2` decode and before index construction.
@@ -116,6 +116,12 @@ export class Protocol {
      * Return CSS token names in build order.
      */
     tokens(): string[];
+    /**
+     * Prepare the contents of `server.json` once and return a new `Protocol`
+     * view. The original view is unchanged. Both share the decoded protocol,
+     * handler and shard residency. Free each view independently with `free()`.
+     */
+    withLocalePack(server_json: string): Protocol;
 }
 
 /**
@@ -203,6 +209,7 @@ export interface InitOutput {
     readonly protocol_setMaxLoadedShards: (a: number, b: number) => void;
     readonly protocol_streamResponse: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
     readonly protocol_tokens: (a: number, b: number) => void;
+    readonly protocol_withLocalePack: (a: number, b: number, c: number, d: number) => void;
     readonly streamingsession_advance: (a: number, b: number) => void;
     readonly streamingsession_deferredCount: (a: number) => number;
     readonly streamingsession_resume: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => void;
