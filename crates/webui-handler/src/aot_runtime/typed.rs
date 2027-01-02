@@ -72,10 +72,17 @@ pub trait AotTypedValue: Copy {
     }
 
     /// Equality against a `u64` literal.
+    ///
+    /// Delegates through [`Self::as_opt_state_ref`] by default so custom numeric
+    /// implementations exposing a [`StateRef`] preserve exact `u64` equality
+    /// without overriding this method, while types without one return `Some(false)`.
     #[inline]
     #[must_use]
-    fn eq_u64(self, _rhs: u64) -> Option<bool> {
-        Some(false)
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        Some(
+            self.as_opt_state_ref()
+                .is_some_and(|v| super::eq_u64(v, rhs)),
+        )
     }
 
     /// Equality against a finite `f64` literal.
@@ -2227,5 +2234,118 @@ mod tests {
         assert_eq!(typed_iter(&boxed_vec, "bv").unwrap().unwrap().len(), 2);
         let arc_slice: Arc<[u32]> = Arc::from([4u32, 5, 6, 7]);
         assert_eq!(typed_iter(&arc_slice, "as").unwrap().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn default_eq_u64_delegates_to_exposed_state_ref_for_custom_numeric_types() {
+        #[derive(Clone, Copy)]
+        struct CustomFloat(f64);
+
+        impl AotTypedValue for CustomFloat {
+            fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                self.0.write_escaped(out)
+            }
+            fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                self.0.write_raw(out)
+            }
+            fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+                self,
+                out: &mut W,
+                prefix: &str,
+            ) -> Result<()> {
+                self.0.write_prefixed_attr(out, prefix)
+            }
+            fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                self.0.write_value_attr(out)
+            }
+            fn append_to_string(self, out: &mut String) {
+                self.0.append_to_string(out);
+            }
+            fn is_truthy(self) -> bool {
+                self.0.is_truthy()
+            }
+            fn eq_f64(self, rhs: f64) -> Option<bool> {
+                self.0.eq_f64(rhs)
+            }
+            fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+                Some(StateRef::float(self.0))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct CustomUint(u64);
+
+        impl AotTypedValue for CustomUint {
+            fn write_escaped<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                self.0.write_escaped(out)
+            }
+            fn write_raw<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                self.0.write_raw(out)
+            }
+            fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+                self,
+                out: &mut W,
+                prefix: &str,
+            ) -> Result<()> {
+                self.0.write_prefixed_attr(out, prefix)
+            }
+            fn write_value_attr<W: ResponseWriter + ?Sized>(self, out: &mut W) -> Result<()> {
+                self.0.write_value_attr(out)
+            }
+            fn append_to_string(self, out: &mut String) {
+                self.0.append_to_string(out);
+            }
+            fn is_truthy(self) -> bool {
+                self.0.is_truthy()
+            }
+            fn as_opt_state_ref(&self) -> Option<StateRef<'_>> {
+                Some(StateRef::uint(self.0))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct NoStateRef;
+
+        impl AotTypedValue for NoStateRef {
+            fn write_escaped<W: ResponseWriter + ?Sized>(self, _out: &mut W) -> Result<()> {
+                Ok(())
+            }
+            fn write_raw<W: ResponseWriter + ?Sized>(self, _out: &mut W) -> Result<()> {
+                Ok(())
+            }
+            fn write_prefixed_attr<W: ResponseWriter + ?Sized>(
+                self,
+                _out: &mut W,
+                _prefix: &str,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn write_value_attr<W: ResponseWriter + ?Sized>(self, _out: &mut W) -> Result<()> {
+                Ok(())
+            }
+            fn append_to_string(self, _out: &mut String) {}
+            fn is_truthy(self) -> bool {
+                false
+            }
+        }
+
+        let pow63 = CustomFloat(9_223_372_036_854_775_808.0);
+        assert_eq!(
+            ValueProbe(pow63).webui_eq_u64(9_223_372_036_854_775_808),
+            Some(true)
+        );
+        assert_eq!(
+            ValueProbe(pow63).webui_eq_u64(9_223_372_036_854_775_809),
+            Some(false)
+        );
+
+        let max_u64 = CustomUint(u64::MAX);
+        assert_eq!(ValueProbe(max_u64).webui_eq_u64(u64::MAX), Some(true));
+        assert_eq!(ValueProbe(max_u64).webui_eq_u64(u64::MAX - 1), Some(false));
+
+        assert_eq!(
+            ValueProbe(NoStateRef).webui_eq_u64(9_223_372_036_854_775_808),
+            Some(false)
+        );
     }
 }
