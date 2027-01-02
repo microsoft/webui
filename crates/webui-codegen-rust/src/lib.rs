@@ -1350,4 +1350,60 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn u64_predicate_literals_emit_exact_u64_equality_for_untyped_and_typed_renderers() -> Result<()>
+    {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate(
+                            "count",
+                            ComparisonOperator::Equal,
+                            "18446744073709551615",
+                        ),
+                        "body-eq",
+                    ),
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate(
+                            "count",
+                            ComparisonOperator::LessThanOrEqual,
+                            "18446744073709551615",
+                        ),
+                        "body-le",
+                    ),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "body-eq".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("eq")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "body-le".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("le")],
+                contains_boundary: false,
+            },
+        );
+
+        let proto = WebUIProtocol::new(fragments);
+        let untyped = Codegen::from_protocol(proto.clone()).generate_string()?;
+        assert!(untyped.contains("aot::eq_u64(__l, 18446744073709551615_u64)"));
+        assert!(untyped.contains("aot::cmp_ordered_f64(__l,"));
+
+        let typed = Codegen::from_protocol(proto)
+            .with_state_type("crate::CountState")
+            .generate_string()?;
+        assert!(typed.contains(".webui_eq_u64(18446744073709551615_u64)"));
+        assert!(typed.contains(".webui_cmp_ordered_f64("));
+        Ok(())
+    }
 }

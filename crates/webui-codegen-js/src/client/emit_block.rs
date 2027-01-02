@@ -1743,6 +1743,7 @@ fn find_js_ident_positions(src: &str, ident: &str) -> Vec<usize> {
 fn plan_atoms_eq(a: &PlanAtom, b: &PlanAtom) -> bool {
     match (a, b) {
         (PlanAtom::Int(x), PlanAtom::Int(y)) => x == y,
+        (PlanAtom::Uint(x), PlanAtom::Uint(y)) => x == y,
         (PlanAtom::Float(x), PlanAtom::Float(y)) => x.to_bits() == y.to_bits(),
         (PlanAtom::Str(x), PlanAtom::Str(y)) => x == y,
         (PlanAtom::Bool(x), PlanAtom::Bool(y)) => x == y,
