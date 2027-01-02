@@ -20,7 +20,7 @@ use webui_protocol::byte_scan::find_byte2 as memchr2;
 use webui_state::write_json_str;
 
 mod event_json;
-mod raw_json;
+pub(crate) mod raw_json;
 use crate::hydration_reads::{self, ReadSelection};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -1251,7 +1251,6 @@ struct ProtocolIndex {
 
 struct ComponentAssets<'a> {
     component_styles: BorrowedComponentStyleDelta<'a>,
-    #[cfg(any(feature = "fast-plugins", test))]
     templates: Vec<(&'a str, &'a str)>,
     static_hosts: Vec<&'a str>,
 }
@@ -3827,7 +3826,7 @@ impl<'protocol> QueuedFragment<'protocol> {
     }
 }
 
-type VisitedKey = (FragId, Option<u32>);
+type VisitedKey = (FragId, Option<u32>, bool);
 
 #[inline]
 fn mark_fragment_visited(
@@ -3835,7 +3834,11 @@ fn mark_fragment_visited(
     queued: &QueuedFragment<'_>,
     route_sensitive: bool,
 ) -> bool {
-    let key = (queued.slot, route_sensitive.then_some(queued.route_base));
+    let key = (
+        queued.slot,
+        route_sensitive.then_some(queued.route_base),
+        queued.targets_document,
+    );
     match visited.binary_search(&key) {
         Ok(_) => false,
         Err(pos) => {
@@ -3975,9 +3978,16 @@ struct ComponentWalk<'request, 'protocol> {
     resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainWalkMode {
+    None,
+    Chain,
+    Params,
+}
+
 struct RequestGraphMode {
     collect_components: bool,
-    collect_chain: bool,
+    chain_mode: ChainWalkMode,
     follow_all_lazy: bool,
     propagate_missing_shard: bool,
 }
@@ -3986,6 +3996,7 @@ struct RequestGraphResult {
     components: Vec<String>,
     chain: Vec<RouteChainEntry>,
     document_style_targets: Vec<bool>,
+    params: HashMap<String, String>,
 }
 
 fn collect_inventoryable_components_from_stack<'protocol>(
@@ -4002,7 +4013,7 @@ fn collect_inventoryable_components_from_stack<'protocol>(
         (stack, arena),
         RequestGraphMode {
             collect_components: true,
-            collect_chain: false,
+            chain_mode: ChainWalkMode::None,
             follow_all_lazy: false,
             propagate_missing_shard: false,
         },
@@ -4061,6 +4072,7 @@ fn walk_request_graph<'protocol>(
         components: Vec::new(),
         chain: Vec::new(),
         document_style_targets: Vec::new(),
+        params: HashMap::new(),
     };
 
     while let Some(queued) = stack.pop() {
@@ -4154,7 +4166,7 @@ fn push_fragment_walk_ops<'protocol>(
     for (frag_idx, &op) in ops.iter().enumerate().rev() {
         match op {
             CompactOp::Component { target, comp, .. } => {
-                let uses_shadow = mode.collect_chain
+                let uses_shadow = mode.chain_mode == ChainWalkMode::Chain
                     && protocol
                         .component(comp)
                         .is_some_and(|c| c.uses_shadow_dom());
@@ -4233,15 +4245,25 @@ fn push_fragment_walk_ops<'protocol>(
                     let comp_name = protocol.str(route_frag.target_name);
                     let targets_document =
                         queued.targets_document && !protocol.component_uses_shadow_dom(comp_name);
-                    if mode.collect_chain {
-                        if let Some((_, rm)) = matched_route {
-                            result.chain.push(route_chain_entry_from_compact(
-                                protocol,
-                                route_frag,
-                                rm.params.clone(),
-                            ));
-                            result.document_style_targets.push(targets_document);
+                    match mode.chain_mode {
+                        ChainWalkMode::Chain => {
+                            if let Some((_, rm)) = matched_route {
+                                result.chain.push(route_chain_entry_from_compact(
+                                    protocol,
+                                    route_frag,
+                                    rm.params.clone(),
+                                ));
+                                result.document_style_targets.push(targets_document);
+                            }
                         }
+                        ChainWalkMode::Params => {
+                            if let Some((_, rm)) = matched_route {
+                                for (name, value) in &rm.params {
+                                    result.params.insert(name.clone(), value.clone());
+                                }
+                            }
+                        }
+                        ChainWalkMode::None => {}
                     }
                     let child_route_base = match (matched_route, walk.request_path) {
                         (Some((_, rm)), Some(path)) => arena.intern_owned(
@@ -4371,13 +4393,19 @@ fn walk_matched_route_children<'protocol>(
         let child_targets_document =
             targets_document && !ctx.protocol.component_uses_shadow_dom(comp_name);
 
-        if mode.collect_chain {
-            result.chain.push(route_chain_entry_from_compact(
-                ctx.protocol,
-                matched,
-                rm.params,
-            ));
-            result.document_style_targets.push(child_targets_document);
+        match mode.chain_mode {
+            ChainWalkMode::Chain => {
+                result.chain.push(route_chain_entry_from_compact(
+                    ctx.protocol,
+                    matched,
+                    rm.params,
+                ));
+                result.document_style_targets.push(child_targets_document);
+            }
+            ChainWalkMode::Params => {
+                result.params.extend(rm.params);
+            }
+            ChainWalkMode::None => {}
         }
 
         if mode.collect_components {
@@ -4452,17 +4480,36 @@ pub fn collect_nested_route_params(
     entry_id: &str,
     request_path: &str,
 ) -> HashMap<String, String> {
-    let plan = collect_route_chain_plan(
-        protocol.protocol(),
-        entry_id,
-        request_path,
-        protocol.route_index(),
-    );
-    let mut all_params = HashMap::new();
-    for entry in plan.entries {
-        all_params.extend(entry.params);
-    }
-    all_params
+    let route_index = protocol.route_index();
+    let protocol = protocol.protocol();
+    let Some(entry_slot) = protocol.named_root(entry_id) else {
+        return HashMap::new();
+    };
+    let mut arena = RouteBaseArena::new();
+    let stack = vec![QueuedFragment::new(
+        entry_slot,
+        None,
+        false,
+        RouteBaseArena::ROOT,
+    )];
+    walk_request_graph(
+        protocol,
+        ComponentWalk {
+            request_path: Some(request_path),
+            active_lazy: None,
+            #[cfg(feature = "shards")]
+            resident: None,
+        },
+        route_index,
+        (stack, &mut arena),
+        RequestGraphMode {
+            collect_components: false,
+            chain_mode: ChainWalkMode::Params,
+            follow_all_lazy: true,
+            propagate_missing_shard: false,
+        },
+    )
+    .map_or_else(|_| HashMap::new(), |res| res.params)
 }
 
 // ── Partial Response ────────────────────────────────────────────────
@@ -4562,7 +4609,7 @@ fn collect_inventory_and_chain<'a>(
         (stack, &mut arena),
         RequestGraphMode {
             collect_components: true,
-            collect_chain: true,
+            chain_mode: ChainWalkMode::Chain,
             follow_all_lazy: false,
             propagate_missing_shard: true,
         },
@@ -4644,7 +4691,6 @@ pub(super) struct PartialResponseBody<'a> {
     build_id: &'a str,
     style_inventory: String,
     component_styles: BorrowedComponentStyleDelta<'a>,
-    #[cfg(any(feature = "fast-plugins", test))]
     templates: Vec<(&'a str, &'a str)>,
     static_hosts: Vec<&'a str>,
     path: &'a str,
@@ -4660,7 +4706,6 @@ impl PartialResponseBody<'_> {
             self.write_build_id(out);
             self.write_style_inventory(out);
             self.write_component_styles(out);
-            #[cfg(any(feature = "fast-plugins", test))]
             self.write_templates(out);
             self.write_static_hosts(out);
             self.write_path(out);
@@ -4674,7 +4719,6 @@ impl PartialResponseBody<'_> {
             self.write_path(out);
             self.write_static_hosts(out);
             self.write_style_inventory(out);
-            #[cfg(any(feature = "fast-plugins", test))]
             self.write_templates(out);
         }
     }
@@ -4701,7 +4745,6 @@ impl PartialResponseBody<'_> {
         out.push(b',');
     }
 
-    #[cfg(any(feature = "fast-plugins", test))]
     fn write_templates(&self, out: &mut Vec<u8>) {
         if !self.templates.is_empty() {
             out.extend_from_slice(br#""templates":{"#);
@@ -4773,7 +4816,6 @@ impl PartialResponseBody<'_> {
             "componentStyles".into(),
             self.component_styles.to_serde_value(),
         );
-        #[cfg(any(feature = "fast-plugins", test))]
         if !self.templates.is_empty() {
             let mut tmpl = Map::with_capacity(self.templates.len());
             for (tag, html) in self.templates {
@@ -4866,7 +4908,6 @@ fn render_partial_indexed_with_state<'a>(
             build_id: protocol.build_id.as_ref(),
             style_inventory: style_inv,
             component_styles: assets.component_styles,
-            #[cfg(any(feature = "fast-plugins", test))]
             templates: assets.templates,
             static_hosts: assets.static_hosts,
             path: request_path,
@@ -5163,7 +5204,6 @@ fn collect_component_assets<'a>(
         index.style_resource_index,
         index.style_chunk_index,
     )?;
-    #[cfg(any(feature = "fast-plugins", test))]
     let mut templates = Vec::new();
     let mut static_hosts = Vec::new();
 
@@ -5181,7 +5221,6 @@ fn collect_component_assets<'a>(
             }
             continue;
         }
-        #[cfg(any(feature = "fast-plugins", test))]
         if !payload.legacy_html.is_empty() {
             templates.push((tag, payload.legacy_html));
         }
@@ -5189,7 +5228,6 @@ fn collect_component_assets<'a>(
 
     Ok(ComponentAssets {
         component_styles,
-        #[cfg(any(feature = "fast-plugins", test))]
         templates,
         static_hosts,
     })
@@ -5424,7 +5462,7 @@ fn collect_route_chain_plan_inner(
         (stack, &mut arena),
         RequestGraphMode {
             collect_components: false,
-            collect_chain: true,
+            chain_mode: ChainWalkMode::Chain,
             follow_all_lazy: true,
             propagate_missing_shard: false,
         },
@@ -8742,5 +8780,83 @@ mod tests {
             html.contains("remote-widget.css"),
             "expected component asset stylesheet preload metadata in rendered HTML: {html}"
         );
+    }
+
+    #[cfg(feature = "compiler-ir")]
+    #[test]
+    fn collect_route_chain_plan_visits_shared_route_fragment_under_shadow_and_light() {
+        use webui_protocol::{ComponentData, FragmentList, WebUIFragment};
+
+        // Shared route-bearing fragment `shared-host` appears first inside a
+        // Shadow component (`shadow-shell`) and second inside a Light component
+        // (`light-shell`). Both visits must be recorded so the Light-DOM CSS
+        // tree still installs its stylesheet in the document head.
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::component("shadow-shell"),
+                    WebUIFragment::component("light-shell"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "shadow-shell".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("shared-host")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "light-shell".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("shared-host")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "shared-host".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::route("/docs/:id", "doc-page")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "doc-page".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<p>doc</p>")],
+                contains_boundary: false,
+            },
+        );
+
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.components.insert(
+            "shadow-shell".to_string(),
+            ComponentData {
+                uses_shadow_dom: true,
+                ..Default::default()
+            },
+        );
+        ir.components
+            .insert("light-shell".to_string(), ComponentData::default());
+        ir.components
+            .insert("shared-host".to_string(), ComponentData::default());
+        ir.components
+            .insert("doc-page".to_string(), ComponentData::default());
+
+        let protocol = Protocol::new(ir);
+        let plan = collect_route_chain_plan(
+            protocol.protocol(),
+            "index.html",
+            "/docs/42",
+            protocol.route_index(),
+        );
+        assert_eq!(plan.entries.len(), 2);
+        assert_eq!(plan.document_style_targets, vec![false, true]);
+
+        let params = collect_nested_route_params(&protocol, "index.html", "/docs/42");
+        assert_eq!(params.get("id").map(String::as_str), Some("42"));
     }
 }

@@ -654,6 +654,15 @@ pub(crate) fn has_narrow_roots<'a>(
         })
 }
 
+/// Explicit limit parameters for bounded event-root selection.
+#[derive(Clone, Copy)]
+pub(crate) struct RootLimit {
+    /// Maximum number of additional event-read roots permitted beyond `whole`.
+    pub(crate) max_new: usize,
+    /// Total root cap reported if `max_new` is exceeded.
+    pub(crate) total: usize,
+}
+
 pub(crate) fn select<'a, 'b>(
     protocol: &'a CompactProtocol,
     tags: impl Iterator<Item = &'b str> + Clone,
@@ -668,7 +677,7 @@ pub(crate) fn select_checked<'a, 'b>(
     tags: impl Iterator<Item = &'b str> + Clone,
     whole: KeyView<'_>,
     allow_lazy_updates: bool,
-    root_limit: Option<(usize, usize)>,
+    root_limit: Option<RootLimit>,
 ) -> Result<Option<ReadSelection<'a>>> {
     if !has_narrow_roots(protocol, tags.clone(), whole) {
         return Ok(None);
@@ -707,7 +716,7 @@ fn select_plan_roots<'a>(
     plans: Vec<&'a CompactReadPlan>,
     active_lazy: Option<HashSet<&'a str>>,
     whole: KeyView<'_>,
-    root_limit: Option<(usize, usize)>,
+    root_limit: Option<RootLimit>,
 ) -> Result<Option<ReadSelection<'a>>> {
     let hr = &protocol.hydration_reads;
     let mut roots: Vec<(&str, Vec<Selector<'_>>)> = Vec::new();
@@ -724,9 +733,9 @@ fn select_plan_roots<'a>(
             {
                 if let Err(pos) = roots.binary_search_by(|(k, _)| k.cmp(&key)) {
                     roots.insert(pos, (key, Vec::new()));
-                    if let Some((max_new, total_limit)) = root_limit {
-                        if roots.len() > max_new {
-                            return Err(crate::streaming::state_key_limit_error(total_limit));
+                    if let Some(limit) = root_limit {
+                        if roots.len() > limit.max_new {
+                            return Err(crate::streaming::state_key_limit_error(limit.total));
                         }
                     }
                 }

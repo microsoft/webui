@@ -1932,4 +1932,44 @@ mod tests {
         let conflict_ir = WebUIProtocol::new(conflict_frags);
         assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &owners, 1).is_err());
     }
+
+    #[test]
+    fn validate_boundaries_rejects_non_adjacent_duplicates_and_accepts_distinct_pairs() {
+        let info = |declaration_id: u32, owner_slot: u32, name: &str| ShardBoundaryInfo {
+            declaration_id,
+            record_slot: owner_slot,
+            owner_slot,
+            name: name.to_string(),
+            may_emit_link: false,
+            hydration_class: ShardBoundaryClass::StaticScriptless as i32,
+        };
+
+        // Singleton boundary is accepted.
+        validate_boundaries(&[info(1, 0, "alpha")], 3).expect("singleton");
+
+        // Distinct owner with same name and same owner with distinct name are accepted.
+        validate_boundaries(
+            &[
+                info(1, 0, "alpha"),
+                info(2, 1, "alpha"),
+                info(3, 0, "beta"),
+                info(4, 2, "beta"),
+            ],
+            3,
+        )
+        .expect("distinct pairs");
+
+        // Non-adjacent duplicate (owner_slot, name) separated by distinct entries is rejected.
+        let err = validate_boundaries(
+            &[
+                info(1, 1, "dup"),
+                info(2, 0, "mid"),
+                info(3, 2, "dup"),
+                info(4, 1, "dup"),
+            ],
+            3,
+        )
+        .expect_err("non-adjacent duplicate boundary name must fail");
+        assert!(err.to_string().contains("duplicate boundary name"));
+    }
 }

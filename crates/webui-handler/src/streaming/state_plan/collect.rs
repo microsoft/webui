@@ -842,7 +842,10 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 self.visited_hydration_roots.iter().copied(),
                 crate::KeyView::Borrowed(&whole),
                 true,
-                Some((limit.saturating_sub(keys.len()), limit)),
+                Some(crate::hydration_reads::RootLimit {
+                    max_new: limit.saturating_sub(keys.len()),
+                    total: limit,
+                }),
             )? {
                 events = reads.into_frozen()?;
             }

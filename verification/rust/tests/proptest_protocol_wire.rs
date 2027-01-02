@@ -350,6 +350,71 @@ proptest! {
         let reencoded = decoded.to_bytes().expect("re-encode");
         prop_assert_eq!(bytes, reencoded);
     }
+
+    #[test]
+    fn boundary_owner_name_uniqueness_enforced_in_any_order(
+        specs in prop::collection::vec(
+            (0u8..3, prop_oneof![Just("a"), Just("b"), Just("c"), Just("d")]),
+            1..12,
+        ),
+    ) {
+        use std::collections::HashSet;
+        use webui_protocol::web_ui_fragment::Fragment;
+        use webui_protocol::WebUiFragmentBoundary;
+
+        let owners = ["f0", "f1", "f2"];
+        let mut fragments: HashMap<String, FragmentList> = owners
+            .iter()
+            .map(|&name| {
+                (
+                    name.to_string(),
+                    FragmentList {
+                        contains_boundary: false,
+                        fragments: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        let mut unique = HashSet::new();
+        let mut has_dup = false;
+        for (idx, &(owner_idx, name)) in specs.iter().enumerate() {
+            let owner = owners[usize::from(owner_idx)];
+            if !unique.insert((owner_idx, name)) {
+                has_dup = true;
+            }
+            let id = u32::try_from(idx + 1).unwrap_or(1);
+            let list = fragments.get_mut(owner).expect("owner slot");
+            list.contains_boundary = true;
+            list.fragments.push(WebUIFragment {
+                fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                    declaration_id: id,
+                    owner_fragment_id: owner.to_string(),
+                    name: name.to_string(),
+                    key: None,
+                    may_repeat: false,
+                    fallback_fragment_id: String::new(),
+                    deferrable: true,
+                }))),
+            });
+            list.fragments.push(WebUIFragment::raw("x"));
+            list.fragments.push(WebUIFragment {
+                fragment: Some(Fragment::BoundaryEnd(id)),
+            });
+        }
+        let ir = WebUIProtocol::new(fragments);
+        let compact = CompactProtocol::from_ir(&ir).expect("lower");
+        let bytes = compact.to_bytes().expect("encode");
+        let decoded = CompactProtocol::from_bytes(&bytes);
+        if has_dup {
+            prop_assert!(decoded.is_err(), "duplicate (owner, name) must be rejected");
+        } else {
+            prop_assert!(
+                decoded.is_ok(),
+                "distinct (owner, name) pairs must decode: {:?}",
+                decoded
+            );
+        }
+    }
 }
 
 #[test]

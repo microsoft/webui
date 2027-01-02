@@ -235,7 +235,11 @@ impl WebUIHandler {
             context.css_strategy_mask,
             &context.rendered_components,
             new_template_tags.iter().copied(),
-            (&mut css_hrefs, &mut style_specs, &mut deferred_css_modules),
+            crate::ComponentCssAssetSinks {
+                link_hrefs: &mut css_hrefs,
+                module_specs: &mut style_specs,
+                deferred_modules: &mut deferred_css_modules,
+            },
         );
 
         let empty_payloads: [WebUiTemplatePayload<'_>; 0] = [];
@@ -271,7 +275,11 @@ impl WebUIHandler {
                 context.resident_shards,
                 &context.rendered_components,
                 &component_styles,
-                (&mut css_hrefs, &mut style_specs, &mut deferred_css_modules),
+                crate::ComponentCssAssetSinks {
+                    link_hrefs: &mut css_hrefs,
+                    module_specs: &mut style_specs,
+                    deferred_modules: &mut deferred_css_modules,
+                },
             );
         }
         for resource in component_styles.resource_names() {
@@ -421,25 +429,15 @@ impl WebUIHandler {
         }
         if template_payloads.is_none() {
             if let Some(plugin) = context.plugin.as_ref() {
-                #[cfg(feature = "fast-plugins")]
-                {
-                    let mut writer = crate::template_assets::TemplateAssetWriter {
-                        base: context.state_inject.effective_asset_base(context.protocol),
-                        writer: context.writer,
-                    };
-                    plugin.emit_templates_slice(
-                        context.protocol,
-                        &new_template_tags,
-                        context.nonce,
-                        &mut writer,
-                    )?;
-                }
-                #[cfg(not(feature = "fast-plugins"))]
+                let mut writer = crate::template_assets::TemplateAssetWriter {
+                    base: context.state_inject.effective_asset_base(context.protocol),
+                    writer: context.writer,
+                };
                 plugin.emit_templates_slice(
                     context.protocol,
                     &new_template_tags,
                     context.nonce,
-                    context.writer,
+                    &mut writer,
                 )?;
             }
         }

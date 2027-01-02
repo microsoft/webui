@@ -8,7 +8,7 @@ const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(super) enum RawJsonError {
+pub(crate) enum RawJsonError {
     InvalidValue,
     InvalidUnicode,
     RecursionLimit,
@@ -26,7 +26,7 @@ impl fmt::Display for RawJsonError {
 
 impl std::error::Error for RawJsonError {}
 
-pub(super) type RawJsonResult<T> = std::result::Result<T, RawJsonError>;
+pub(crate) type RawJsonResult<T> = std::result::Result<T, RawJsonError>;
 
 pub(super) fn validate_json(json: &str) -> RawJsonResult<()> {
     let bytes = json.as_bytes();
@@ -36,8 +36,19 @@ pub(super) fn validate_json(json: &str) -> RawJsonResult<()> {
 
 // Validate every member, including discarded values, as we find its bounds.
 // Do not ask serde to walk a second time just to borrow the original spelling.
-pub(super) fn visit_object<'a>(
+pub(crate) fn visit_object<'a>(
     json: &'a str,
+    visit: impl FnMut(Cow<'a, str>, &'a str),
+) -> RawJsonResult<()> {
+    visit_object_with_key_limit(json, usize::MAX, visit)
+}
+
+/// Visit direct object members while skipping string unescaping for keys whose
+/// raw JSON token exceeds `max_encoded_key` bytes. Discarded sibling values are
+/// skipped in-place with zero heap allocation.
+pub(crate) fn visit_object_with_key_limit<'a>(
+    json: &'a str,
+    max_encoded_key: usize,
     mut visit: impl FnMut(Cow<'a, str>, &'a str),
 ) -> RawJsonResult<()> {
     let bytes = json.as_bytes();
@@ -51,21 +62,58 @@ pub(super) fn visit_object<'a>(
     }
     loop {
         let (after_key, start) = scan_object_key_colon(json, i)?;
-        let name = &json[i + 1..after_key - 1];
-        let key = if name.contains('\\') {
-            Cow::Owned(
-                webui_state::unescape_json_string(&json[i..after_key])
-                    .map_err(|_| RawJsonError::InvalidValue)?,
-            )
-        } else {
-            Cow::Borrowed(name)
-        };
         let end = scan_value(json, start, 1)?;
-        visit(key, &json[start..end]);
+        if after_key - i <= max_encoded_key {
+            let name = &json[i + 1..after_key - 1];
+            let key = if name.contains('\\') {
+                Cow::Owned(
+                    webui_state::unescape_json_string(&json[i..after_key])
+                        .map_err(|_| RawJsonError::InvalidValue)?,
+                )
+            } else {
+                Cow::Borrowed(name)
+            };
+            visit(key, &json[start..end]);
+        }
         i = skip_ws(bytes, end);
         match bytes.get(i) {
             Some(b',') => i = skip_ws(bytes, i + 1),
             Some(b'}') => return finish(bytes, i + 1),
+            _ => return Err(invalid_value()),
+        }
+    }
+}
+
+/// Visit direct elements of a JSON array, returning the total element count.
+/// Unselected elements are skipped in-place with zero heap allocation.
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+pub(crate) fn visit_array<'a>(
+    json: &'a str,
+    mut visit: impl FnMut(usize, &'a str),
+) -> RawJsonResult<usize> {
+    let bytes = json.as_bytes();
+    let mut i = skip_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'[') {
+        return Err(invalid_value());
+    }
+    i = skip_ws(bytes, i + 1);
+    if bytes.get(i) == Some(&b']') {
+        finish(bytes, i + 1)?;
+        return Ok(0);
+    }
+    let mut index = 0usize;
+    loop {
+        let start = i;
+        let end = scan_value(json, start, 1)?;
+        visit(index, &json[start..end]);
+        index += 1;
+        i = skip_ws(bytes, end);
+        match bytes.get(i) {
+            Some(b',') => i = skip_ws(bytes, i + 1),
+            Some(b']') => {
+                finish(bytes, i + 1)?;
+                return Ok(index);
+            }
             _ => return Err(invalid_value()),
         }
     }

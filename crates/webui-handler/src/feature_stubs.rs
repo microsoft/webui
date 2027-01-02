@@ -341,13 +341,19 @@ pub(crate) mod hydration_reads {
         Ok(None)
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) struct RootLimit {
+        pub(crate) max_new: usize,
+        pub(crate) total: usize,
+    }
+
     #[inline]
     pub(crate) fn select_checked<'a, 'b>(
         _protocol: &'a CompactProtocol,
         _tags: impl IntoIterator<Item = &'b str>,
         _whole: KeyView<'_>,
         _streaming: bool,
-        _root_limit: Option<(usize, usize)>,
+        _root_limit: Option<RootLimit>,
     ) -> Result<Option<ReadSelection<'a>>> {
         Ok(None)
     }

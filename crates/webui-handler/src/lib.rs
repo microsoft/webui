@@ -46,7 +46,6 @@ pub(crate) mod small_sort {
     };
 }
 pub(crate) mod streaming;
-#[cfg(feature = "fast-plugins")]
 mod template_assets;
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
 pub(crate) mod virtual_ssr;
@@ -1888,6 +1887,14 @@ pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
     }
 }
 
+/// Named output sinks for collecting component CSS link hrefs, module style
+/// specifiers, and unrendered CSS module importmap payloads.
+pub(crate) struct ComponentCssAssetSinks<'a, 'protocol> {
+    pub(crate) link_hrefs: &'a mut Vec<&'protocol str>,
+    pub(crate) module_specs: &'a mut Vec<&'protocol str>,
+    pub(crate) deferred_modules: &'a mut Vec<(&'protocol str, &'protocol str)>,
+}
+
 /// Collect Link stylesheet hrefs, Module style specifiers, and unrendered CSS
 /// module payloads for `tags` in a single pass, shared by buffered `#webui-data`
 /// and streaming range checkpoints.
@@ -1896,11 +1903,7 @@ pub(crate) fn collect_component_css_assets<'protocol, 'a>(
     css_strategy_mask: u8,
     rendered_components: &HashSet<String>,
     tags: impl Iterator<Item = &'a str>,
-    outputs: (
-        &mut Vec<&'protocol str>,
-        &mut Vec<&'protocol str>,
-        &mut Vec<(&'protocol str, &'protocol str)>,
-    ),
+    sinks: ComponentCssAssetSinks<'_, 'protocol>,
 ) {
     let has_link =
         route_handler::css_strategy_mask_has(css_strategy_mask, webui_protocol::CssStrategy::Link);
@@ -1911,7 +1914,6 @@ pub(crate) fn collect_component_css_assets<'protocol, 'a>(
     if !has_link && !has_module {
         return;
     }
-    let (css_hrefs, style_specs, deferred_modules) = outputs;
     for name in tags {
         let Some(component) = protocol.component_by_tag(name) else {
             continue;
@@ -1920,15 +1922,17 @@ pub(crate) fn collect_component_css_assets<'protocol, 'a>(
             webui_protocol::CssStrategy::Style => {}
             webui_protocol::CssStrategy::Link => {
                 if !component.css_href.is_empty() {
-                    css_hrefs.push(protocol.str(component.css_href));
+                    sinks.link_hrefs.push(protocol.str(component.css_href));
                 }
             }
             webui_protocol::CssStrategy::Module => {
                 if !component.css.is_empty() {
                     let tag = protocol.str(component.tag);
-                    style_specs.push(tag);
+                    sinks.module_specs.push(tag);
                     if !rendered_components.contains(tag) {
-                        deferred_modules.push((tag, protocol.str(component.css)));
+                        sinks
+                            .deferred_modules
+                            .push((tag, protocol.str(component.css)));
                     }
                 }
             }
@@ -1943,13 +1947,8 @@ pub(crate) fn collect_style_only_inlined_assets<'protocol>(
     #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
     rendered_components: &HashSet<String>,
     component_styles: &crate::route_handler::BorrowedComponentStyleDelta<'_>,
-    outputs: (
-        &mut Vec<&'protocol str>,
-        &mut Vec<&'protocol str>,
-        &mut Vec<(&'protocol str, &'protocol str)>,
-    ),
+    sinks: ComponentCssAssetSinks<'_, 'protocol>,
 ) {
-    let (css_hrefs, style_specs, deferred_modules) = outputs;
     for resource in component_styles.resource_names() {
         let Some(component) = protocol.component_by_tag(resource) else {
             continue;
@@ -1968,20 +1967,20 @@ pub(crate) fn collect_style_only_inlined_assets<'protocol>(
         match protocol.component_css_strategy(component) {
             webui_protocol::CssStrategy::Link => {
                 let href = protocol.str(component.css_href);
-                if !href.is_empty() && !css_hrefs.contains(&href) {
-                    css_hrefs.push(href);
+                if !href.is_empty() && !sinks.link_hrefs.contains(&href) {
+                    sinks.link_hrefs.push(href);
                 }
             }
             webui_protocol::CssStrategy::Module => {
                 let css = protocol.str(component.css);
                 if !css.is_empty() {
-                    if !style_specs.contains(&tag) {
-                        style_specs.push(tag);
+                    if !sinks.module_specs.contains(&tag) {
+                        sinks.module_specs.push(tag);
                     }
                     if !rendered_components.contains(tag)
-                        && !deferred_modules.iter().any(|(n, _)| *n == tag)
+                        && !sinks.deferred_modules.iter().any(|(n, _)| *n == tag)
                     {
-                        deferred_modules.push((tag, css));
+                        sinks.deferred_modules.push((tag, css));
                     }
                 }
             }
@@ -5139,7 +5138,11 @@ impl WebUIHandler {
                     context.css_strategy_mask,
                     &context.rendered_components,
                     reachable.iter().map(String::as_str),
-                    (&mut css_hrefs, &mut style_specs, &mut deferred_modules),
+                    ComponentCssAssetSinks {
+                        link_hrefs: &mut css_hrefs,
+                        module_specs: &mut style_specs,
+                        deferred_modules: &mut deferred_modules,
+                    },
                 );
                 // Emit CSS module importmaps for reachable-but-unrendered
                 // components so the framework can adopt them when an `<if>`
@@ -5157,28 +5160,13 @@ impl WebUIHandler {
                     .and_then(|p| p.collect_template_payloads(context.protocol, &reachable));
 
                 if template_payloads.is_none() {
-                    // Non-JS templates (FAST plugins) - emit separately
+                    // Non-WebUI templates (e.g. FAST or custom plugins) - emit separately
                     if let Some(ref p) = context.plugin {
-                        #[cfg(feature = "fast-plugins")]
-                        {
-                            let mut writer = template_assets::TemplateAssetWriter {
-                                base: context.state_inject.effective_asset_base(context.protocol),
-                                writer: context.writer,
-                            };
-                            p.emit_templates(
-                                context.protocol,
-                                &reachable,
-                                context.nonce,
-                                &mut writer,
-                            )?;
-                        }
-                        #[cfg(not(feature = "fast-plugins"))]
-                        p.emit_templates(
-                            context.protocol,
-                            &reachable,
-                            context.nonce,
-                            context.writer,
-                        )?;
+                        let mut writer = template_assets::TemplateAssetWriter {
+                            base: context.state_inject.effective_asset_base(context.protocol),
+                            writer: context.writer,
+                        };
+                        p.emit_templates(context.protocol, &reachable, context.nonce, &mut writer)?;
                     }
                 }
 
@@ -5227,11 +5215,11 @@ impl WebUIHandler {
                         context.resident_shards,
                         &context.rendered_components,
                         &component_styles,
-                        (
-                            &mut css_hrefs,
-                            &mut style_specs,
-                            &mut deferred_inlined_modules,
-                        ),
+                        ComponentCssAssetSinks {
+                            link_hrefs: &mut css_hrefs,
+                            module_specs: &mut style_specs,
+                            deferred_modules: &mut deferred_inlined_modules,
+                        },
                     );
                 }
                 if !context.buffered_inline_style_sources.is_empty() {

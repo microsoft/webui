@@ -3,7 +3,7 @@
 
 // Serialize a validated partial-navigation response directly into one JSON
 // buffer, borrowing whole leaves verbatim and delegating narrow event-argument
-// roots to the shared `hydration_reads::shape` walker over `JsonTape`.
+// roots to the shared raw-span `hydration_reads::shape` walker.
 use super::{
     partial_serialize_error, HandlerError, PartialResponseBody, ReadSelection, SelectedRawState,
 };
@@ -130,10 +130,237 @@ mod tests {
         // Verify verbatim raw leaf spelling and escaped-key lookup via shared tape projector.
         let nested = r#"{"\u0061": { "n": 1e2 }, "drop": [1, 2]}"#;
         assert_eq!(render(nested, &[&["a"]], true)?, br#"{"a":{ "n": 1e2 }}"#);
-        // Whole event root (`path = []`) copies validated raw bytes verbatim
-        // without parsing into a `JsonTape`.
+        // Whole event root (`path = []`) copies validated raw bytes verbatim.
         let whole_raw = r#"{ "a": 1.0, "b": [1e2, -0] }"#;
         assert_eq!(render(whole_raw, &[&[]], true)?, whole_raw.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn projects_indexed_arrays_whole_repeats_and_duplicate_keys_verbatim(
+    ) -> Result<(), HandlerError> {
+        use webui_protocol::HydrationReadRepeat;
+
+        // 1. Indexed array padding + noncanonical whitespace/number spellings.
+        let mut ir = WebUIProtocol::new(HashMap::new());
+        ir.initial_state_strategy = webui_protocol::InitialStateStrategy::Components as i32;
+        ir.components.insert(
+            "x-card".to_string(),
+            webui_protocol::ComponentData {
+                has_client_template: true,
+                hydration_mode: webui_protocol::StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        ir.hydration_reads.insert(
+            "x-card".to_string(),
+            HydrationReadPlan {
+                roots: vec![HydrationReadRoot {
+                    key: "msg".to_string(),
+                    node: 0,
+                    reaches_event: true,
+                }],
+                nodes: vec![HydrationReadNode {
+                    values: vec![
+                        HydrationReadPath {
+                            path: vec![
+                                HydrationReadField {
+                                    key: "1".to_string(),
+                                    array_index: Some(1),
+                                },
+                                HydrationReadField {
+                                    key: "id".to_string(),
+                                    array_index: None,
+                                },
+                            ],
+                            truthy: false,
+                        },
+                        HydrationReadPath {
+                            path: vec![HydrationReadField {
+                                key: "3".to_string(),
+                                array_index: Some(3),
+                            }],
+                            truthy: false,
+                        },
+                    ],
+                    reads_event: true,
+                    ..Default::default()
+                }],
+                has_lazy_edges: false,
+            },
+        );
+        let proto = CompactProtocol::from_ir(&ir).unwrap();
+        let reads = hydration_reads::select(
+            &proto,
+            ["x-card"].into_iter(),
+            KeyView::Borrowed(&[]),
+            false,
+        )?
+        .expect("indexed array selection");
+        let mut out = Vec::new();
+        let raw_arr = r#"[ { "drop": [1,2] } , { "id" : 1e2 , "unused" : "big" } , 99 , -0.0 , { "tail": 1 } ]"#;
+        reads.write_single_event_root_raw("msg", raw_arr, &mut out)?;
+        assert_eq!(out, br#"[null,{"id":1e2},null,-0.0,null]"#);
+
+        // 2. Whole repeat collection preserves noncanonical whitespace/number spellings verbatim.
+        let mut repeat_ir = WebUIProtocol::new(HashMap::new());
+        repeat_ir.initial_state_strategy = webui_protocol::InitialStateStrategy::Components as i32;
+        repeat_ir.components.insert(
+            "x-card".to_string(),
+            webui_protocol::ComponentData {
+                has_client_template: true,
+                hydration_mode: webui_protocol::StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        repeat_ir.hydration_reads.insert(
+            "x-card".to_string(),
+            HydrationReadPlan {
+                roots: vec![HydrationReadRoot {
+                    key: "msg".to_string(),
+                    node: 0,
+                    reaches_event: true,
+                }],
+                nodes: vec![
+                    HydrationReadNode {
+                        repeats: vec![HydrationReadRepeat {
+                            collection: vec![HydrationReadField {
+                                key: "rows".to_string(),
+                                array_index: None,
+                            }],
+                            item: 1,
+                        }],
+                        reads_event: true,
+                        ..Default::default()
+                    },
+                    HydrationReadNode {
+                        reads_event: true,
+                        ..Default::default()
+                    },
+                ],
+                has_lazy_edges: false,
+            },
+        );
+        let repeat_proto = CompactProtocol::from_ir(&repeat_ir).unwrap();
+        let repeat_reads = hydration_reads::select(
+            &repeat_proto,
+            ["x-card"].into_iter(),
+            KeyView::Borrowed(&[]),
+            false,
+        )?
+        .expect("repeat selection");
+        out.clear();
+        let repeat_raw = r#"{ "rows" : [ { "n" : 1.0 } , { "n" : 2e3 } ] , "drop" : [1,2,3] }"#;
+        repeat_reads.write_single_event_root_raw("msg", repeat_raw, &mut out)?;
+        assert_eq!(out, br#"{"rows":[ { "n" : 1.0 } , { "n" : 2e3 } ]}"#);
+
+        // 3. Duplicate-key replacement: last-key-wins and suppresses stale children from earlier occurrence.
+        let dup_proto = protocol_with_event_paths(&[&["a", "x"], &["a", "y"]], false);
+        let dup_reads = hydration_reads::select(
+            &dup_proto,
+            ["x-card"].into_iter(),
+            KeyView::Borrowed(&[]),
+            false,
+        )?
+        .expect("dup key selection");
+        out.clear();
+        let dup_raw = r#"{"a":{"x": 1.0, "y": 2e1}, "drop": 0, "a":{"y": -0.0, "z": 9}}"#;
+        dup_reads.write_single_event_root_raw("msg", dup_raw, &mut out)?;
+        assert_eq!(out, br#"{"a":{"y":-0.0}}"#);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_large_discarded_siblings_and_expands_large_scope_graph() -> Result<(), HandlerError> {
+        use webui_protocol::HydrationReadScope;
+
+        // Large discarded sibling (both object member and oversized discarded key)
+        // must project cleanly without allocating tape nodes for unselected subtrees.
+        let proto = protocol_with_event_paths(&[&["id"]], false);
+        let reads = hydration_reads::select(
+            &proto,
+            ["x-card"].into_iter(),
+            KeyView::Borrowed(&[]),
+            false,
+        )?
+        .expect("narrow id selection");
+        let mut big = String::with_capacity(128 * 1024);
+        big.push_str(r#"{"id": 42e0, ""#);
+        for _ in 0..512 {
+            big.push_str("unused_key_segment_");
+        }
+        big.push_str(r#"": 0, "unused": ["#);
+        for i in 0..2_000 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(r#"{"nested":[1,2,3,"payload"]}"#);
+        }
+        big.push_str("]}");
+        let mut out = Vec::new();
+        reads.write_single_event_root_raw("msg", &big, &mut out)?;
+        assert_eq!(out, br#"{"id":42e0}"#);
+
+        // Large scope graph (2,000 chained scopes + cycle back-edge) must expand
+        // in O(N) via hashed visited tracking rather than scanning a Vec.
+        let chain_len = 2_000u32;
+        let mut nodes = Vec::with_capacity(chain_len as usize);
+        for idx in 0..chain_len {
+            let next = if idx + 1 < chain_len { idx + 1 } else { 0 };
+            let values = if idx + 1 == chain_len {
+                vec![HydrationReadPath {
+                    path: vec![HydrationReadField {
+                        key: "leaf".to_string(),
+                        array_index: None,
+                    }],
+                    truthy: false,
+                }]
+            } else {
+                Vec::new()
+            };
+            nodes.push(HydrationReadNode {
+                values,
+                scopes: vec![HydrationReadScope {
+                    node: next,
+                    lazy_fragment: String::new(),
+                }],
+                reads_event: idx + 1 == chain_len,
+                ..Default::default()
+            });
+        }
+        let mut ir = WebUIProtocol::new(HashMap::new());
+        ir.initial_state_strategy = webui_protocol::InitialStateStrategy::Components as i32;
+        ir.components.insert(
+            "x-card".to_string(),
+            webui_protocol::ComponentData {
+                has_client_template: true,
+                hydration_mode: webui_protocol::StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        ir.hydration_reads.insert(
+            "x-card".to_string(),
+            HydrationReadPlan {
+                roots: vec![HydrationReadRoot {
+                    key: "msg".to_string(),
+                    node: 0,
+                    reaches_event: true,
+                }],
+                nodes,
+                has_lazy_edges: false,
+            },
+        );
+        let scope_proto = CompactProtocol::from_ir(&ir).unwrap();
+        let scope_reads = hydration_reads::select(
+            &scope_proto,
+            ["x-card"].into_iter(),
+            KeyView::Borrowed(&[]),
+            false,
+        )?
+        .expect("large scope selection");
+        out.clear();
+        scope_reads.write_single_event_root_raw("msg", r#"{"leaf": 7e1, "drop": 9}"#, &mut out)?;
+        assert_eq!(out, br#"{"leaf":7e1}"#);
         Ok(())
     }
 }
