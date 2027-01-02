@@ -282,6 +282,8 @@ struct CompEmitCtx<'a> {
     i18n_scope: Option<String>,
     analysis: Vec<BlockAnalysis>,
     external_blocks: &'a HashMap<String, String>,
+    owner_blocks: Option<&'a [BlockMeta]>,
+    empty_global_externals: &'a HashSet<String>,
     imports: &'a mut RuntimeImports,
     pools: &'a mut SharedFnPools,
     /// Tracks which local blocks `0..meta.blocks.len()` have already been emitted
@@ -529,17 +531,26 @@ fn compute_block_emit_order(meta: &ComponentMeta) -> Vec<usize> {
     order
 }
 
+/// Inputs for emitting one standalone lazy `<if lazy>` body descriptor.
+pub(crate) struct LazyFragmentEmitSpec<'a> {
+    pub(crate) meta: &'a ComponentMeta,
+    pub(crate) root_start_ns: HtmlStartNs,
+    pub(crate) external_blocks: &'a HashMap<String, String>,
+    pub(crate) owner_blocks: Option<&'a [BlockMeta]>,
+    pub(crate) empty_global_externals: &'a HashSet<String>,
+}
+
 /// Emit a standalone lazy `<if lazy>` body descriptor (`const _b0_r = ...;`
 /// and optional `const _lbs = [...];`) compiled from a `ClientFragmentData.template_json`.
 /// Returns `true` when `_lbs` was emitted (non-empty child HTML boxes).
 pub(crate) fn emit_lazy_fragment(
     out: &mut String,
-    meta_and_ns: (&ComponentMeta, HtmlStartNs),
-    external_blocks: &HashMap<String, String>,
+    spec: &LazyFragmentEmitSpec<'_>,
     pools: &mut SharedFnPools,
     imports: &mut RuntimeImports,
 ) -> Result<bool, CodegenError> {
-    let (meta, root_start_ns) = meta_and_ns;
+    let meta = spec.meta;
+    let root_start_ns = spec.root_start_ns;
     let empty_exports = BTreeSet::new();
     let analysis = analyze_blocks(meta, &empty_exports, true, root_start_ns);
     let emit_order = compute_block_emit_order(meta);
@@ -552,7 +563,9 @@ pub(crate) fn emit_lazy_fragment(
         root_start_ns,
         i18n_scope,
         analysis,
-        external_blocks,
+        external_blocks: spec.external_blocks,
+        owner_blocks: spec.owner_blocks,
+        empty_global_externals: spec.empty_global_externals,
         imports,
         pools,
         emitted_blocks: vec![false; meta.blocks.len()],
@@ -634,10 +647,12 @@ pub(crate) struct ComponentEmitSpec<'a> {
     pub(crate) meta: &'a ComponentMeta,
     pub(crate) ssr_only_html: bool,
     pub(crate) exported_blocks: &'a BTreeSet<usize>,
+    pub(crate) empty_global_externals: &'a HashSet<String>,
 }
 
 /// Emit all helper functions, block descriptors, and the top-level component
 /// descriptor `const _c0 = { ... };` for a standalone component module.
+#[cfg(test)]
 pub(crate) fn emit_component(
     out: &mut String,
     meta: &ComponentMeta,
@@ -645,6 +660,7 @@ pub(crate) fn emit_component(
     exported_blocks: &BTreeSet<usize>,
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
+    let empty_global_externals = HashSet::new();
     let mut pools = SharedFnPools::default();
     pools.add_ref_blocks(meta);
     let mut body = String::with_capacity(2048);
@@ -655,6 +671,7 @@ pub(crate) fn emit_component(
             meta,
             ssr_only_html,
             exported_blocks,
+            empty_global_externals: &empty_global_externals,
         },
         &mut pools,
         imports,
@@ -687,6 +704,8 @@ pub(crate) fn emit_component_indexed(
         i18n_scope,
         analysis,
         external_blocks: &empty_externals,
+        owner_blocks: None,
+        empty_global_externals: spec.empty_global_externals,
         imports,
         pools,
         emitted_blocks: vec![false; spec.meta.blocks.len()],
@@ -1295,7 +1314,7 @@ fn emit_general_block_with_suffix<'b>(
 
     let needed = collect_needed_elements(block);
     let (attr_slots, unique_attr_targets) = build_attr_slots(block);
-    let wire_needs_elements = block.has_inner_bindings() && !needed.is_empty();
+    let wire_needs_elements = block.has_dom_bindings() && !needed.is_empty();
     let use_data_block = !block.has_raw_text();
     let fusion = plan_section_fusion(block, ctx.meta, &ctx.analysis);
 
@@ -1351,7 +1370,7 @@ fn emit_general_block_with_suffix<'b>(
     let shared_work = wire_count + unique_attr_targets.len();
     let share_wire = !ssr_only_html && (wire_count >= 2 || shared_work >= 3);
 
-    if block.has_inner_bindings() {
+    if block.has_dom_bindings() {
         let _ = write!(out, "const _l{ci}_{suffix}=[");
         for (i, &shape) in block.layout.iter().enumerate() {
             if i > 0 {
@@ -1459,8 +1478,10 @@ fn collect_needed_elements(block: &BlockMeta) -> Vec<usize> {
     }
     for eg in &block.events {
         for b in &eg.bindings {
-            if b.target > 0 {
-                set.insert(b.target);
+            if let Ok(idx) = usize::try_from(b.target) {
+                if idx > 0 {
+                    set.insert(idx);
+                }
             }
         }
     }
@@ -2150,6 +2171,75 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         Ok(buf)
     }
 
+    fn empty_global_cond_indices(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        for &orig_ci in &self.fusion.active_conds {
+            let is_empty_global = match &self.block.conds[orig_ci].target {
+                BlockRef::Local(bi) => self
+                    .ctx
+                    .meta
+                    .blocks
+                    .get(*bi)
+                    .is_some_and(BlockMeta::is_empty_global_event_block),
+                BlockRef::Owner(bi) => self
+                    .ctx
+                    .owner_blocks
+                    .and_then(|bs| bs.get(*bi))
+                    .is_some_and(BlockMeta::is_empty_global_event_block),
+                BlockRef::External(id) => self.ctx.empty_global_externals.contains(id.as_str()),
+            };
+            if is_empty_global {
+                out.push(orig_ci);
+            }
+        }
+        out
+    }
+
+    fn emit_empty_global_cond_primes(
+        &mut self,
+        out: &mut String,
+        cond_indices: &[usize],
+        flags: &mut ExprFlags,
+    ) -> Result<(), CodegenError> {
+        if cond_indices.is_empty() {
+            return Ok(());
+        }
+        let ci = self.ctx.ci;
+        self.ctx.imports.need("_ah");
+        self.ctx.imports.need("_cond");
+        out.push_str("_ah(()=>{");
+        for &orig_ci in cond_indices {
+            let rt_ci = self.fusion.cond_to_runtime[orig_ci].unwrap_or(orig_ci);
+            let c = &self.block.conds[orig_ci];
+            if !c.cond.paths.is_empty() {
+                self.ctx.imports.need("_hs");
+                out.push_str("if(");
+                for (pi, &pr) in c.cond.paths.iter().enumerate() {
+                    let p = self.ctx.meta.paths.get(pr).ok_or_else(|| {
+                        CodegenError::InvalidProtocol("cond path ref out of bounds".to_owned())
+                    })?;
+                    if pi > 0 {
+                        out.push_str("&&");
+                    }
+                    out.push_str("_hs(h,s,");
+                    emit_path_spec_literal(out, p);
+                    out.push(')');
+                }
+                out.push(')');
+            }
+            out.push_str("if(");
+            {
+                let mut ec = self.expr_ctx(flags);
+                emit_condition_expr(out, &c.cond, &mut ec)?;
+            }
+            let _ = write!(out, ")_cond(h,v,{rt_ci},true,");
+            emit_block_target_expr(out, ci, &c.target, self.ctx.external_blocks);
+            out.push_str(",true);");
+        }
+        out.push_str("});");
+        Ok(())
+    }
+
     fn encode_prime_literal(&mut self) -> Result<String, CodegenError> {
         let prime_indices: Vec<usize> = self
             .block
@@ -2158,23 +2248,25 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             .enumerate()
             .filter_map(|(idx, a)| (a.kind == 1 || a.kind == 6).then_some(idx))
             .collect();
-        if prime_indices.is_empty() {
+        let empty_global_conds = self.empty_global_cond_indices();
+        if prime_indices.is_empty() && empty_global_conds.is_empty() {
             return Ok("0".to_owned());
         }
         let tx_len = self.block.texts.len();
-        let all_simple_host_prop = prime_indices.iter().all(|&idx| {
-            let a = &self.block.attrs[idx];
-            if a.kind != 1 {
-                return false;
-            }
-            let AttrOperand::Path(r) = a.operand else {
-                return false;
-            };
-            matches!(
-                self.ctx.meta.paths.get(r),
-                Some(PathSpec::Single(root)) if self.scope.has_scope_var(root) == ScopeLookup::Host
-            )
-        });
+        let all_simple_host_prop = empty_global_conds.is_empty()
+            && prime_indices.iter().all(|&idx| {
+                let a = &self.block.attrs[idx];
+                if a.kind != 1 {
+                    return false;
+                }
+                let AttrOperand::Path(r) = a.operand else {
+                    return false;
+                };
+                matches!(
+                    self.ctx.meta.paths.get(r),
+                    Some(PathSpec::Single(root)) if self.scope.has_scope_var(root) == ScopeLookup::Host
+                )
+            });
         if all_simple_host_prop {
             self.ctx.imports.need("_pr");
             let mut buf = String::with_capacity(prime_indices.len() * 24 + 6);
@@ -2201,13 +2293,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             return Ok(buf);
         }
         let mut flags = ExprFlags::default();
-        let mut body = String::with_capacity(prime_indices.len() * 64);
+        let mut body =
+            String::with_capacity(prime_indices.len() * 64 + empty_global_conds.len() * 64);
         for &idx in &prime_indices {
             let slot = tx_len + self.attr_slots[idx];
             let _ = write!(body, "if(v.t[{slot}]){{");
             self.emit_patch_attr_stmt(&mut body, idx, false, &mut flags)?;
             body.push('}');
         }
+        self.emit_empty_global_cond_primes(&mut body, &empty_global_conds, &mut flags)?;
         let prefix = if flags.uses_tmp { "let _a;" } else { "" };
         Ok(format!("(h,v,s)=>{{{prefix}{body}}}"))
     }
@@ -2228,14 +2322,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         let tx_len = block.texts.len();
         let tc = tx_len + self.unique_attr_targets.len();
         let has_ce = html_may_have_custom_elements(&block.html);
-        let has_prime = block.attrs.iter().any(|a| a.kind == 1 || a.kind == 6);
+        let has_prime = block.attrs.iter().any(|a| a.kind == 1 || a.kind == 6)
+            || !self.empty_global_cond_indices().is_empty();
         let flags: usize = usize::from(has_ce)
             | (usize::from(self.is_root) << 1)
             | (usize::from(!ssr_only_html && self.wire_needs_elements) << 2)
             | (usize::from(has_prime && self.ctx.is_lazy) << 3);
 
         let mut layout_js = String::from("0");
-        if block.has_inner_bindings() {
+        if block.has_dom_bindings() {
             layout_js.clear();
             layout_js.push('[');
             for (i, &shape) in block.layout.iter().enumerate() {
@@ -2620,7 +2715,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             "  const v=_vw(_r,s,pr,{tc},{c_len},{r_len},_p{ci}_{suffix});"
         );
 
-        if block.has_inner_bindings() {
+        if block.has_dom_bindings() {
             if let (Some(ref lt), Some(ref cl)) = (&tree, &closure) {
                 self.emit_unrolled_walk(&mut mount_body, lt, cl);
             } else if !needed.is_empty() {
@@ -3101,6 +3196,12 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         } else if !self.share_wire {
             self.emit_wire_events_and_refs(&mut pre_hydrate, &mut body, false, "rt");
         }
+        let empty_global_conds = self.empty_global_cond_indices();
+        if !empty_global_conds.is_empty() {
+            body.push_str("  ");
+            self.emit_empty_global_cond_primes(&mut body, &empty_global_conds, &mut flags)?;
+            body.push('\n');
+        }
 
         out.push_str(&pre_hydrate);
         out.push_str(&head);
@@ -3352,7 +3453,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             .map(|eg| eg.bindings.len())
             .sum::<usize>()
             + self.root_events.len();
-        if total_listeners >= MIN_EVENT_TABLE_LEN && (!unrolled || self.block.events.is_empty()) {
+        if total_listeners >= MIN_EVENT_TABLE_LEN && (!unrolled || !self.block.has_dom_events()) {
             let ci = self.ctx.ci;
             let suffix = self.suffix;
             self.ctx.imports.need("_evs");
@@ -3409,16 +3510,23 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
                     target,
                 } in &eg.bindings
                 {
-                    let el = el_ref(*target, unrolled, root_var, "_e");
+                    let (el, ev_flags) = match *target {
+                        -2 => ("void 0".to_owned(), eg.flags | 4),
+                        -3 => ("void 0".to_owned(), eg.flags | 8),
+                        t => (
+                            el_ref(usize::try_from(t).unwrap_or(0), unrolled, root_var, "_e"),
+                            eg.flags,
+                        ),
+                    };
                     let disp = self.ctx.intern_event_dispatcher(args, self.scope);
                     let _ = write!(out, "  _ev(h,v,{el},");
                     push_js_string(out, &eg.name);
                     out.push(',');
                     push_js_string(out, handler);
                     if total_listeners > 1 {
-                        let _ = writeln!(out, ",{disp},{},s,{ls_idx});", eg.flags);
+                        let _ = writeln!(out, ",{disp},{ev_flags},s,{ls_idx});");
                     } else {
-                        let _ = writeln!(out, ",{disp},{},s);", eg.flags);
+                        let _ = writeln!(out, ",{disp},{ev_flags},s);");
                     }
                     ls_idx += 1;
                 }
@@ -6495,6 +6603,7 @@ mod tests {
         let mut imports = RuntimeImports::default();
         let exports = BTreeSet::new();
         let externals = HashMap::new();
+        let empty_global_externals = HashSet::new();
         let mut pools = SharedFnPools::default();
         assert!(emit_component_indexed(
             &mut combined,
@@ -6503,6 +6612,7 @@ mod tests {
                 meta: &meta_a,
                 ssr_only_html: false,
                 exported_blocks: &exports,
+                empty_global_externals: &empty_global_externals,
             },
             &mut pools,
             &mut imports,
@@ -6515,6 +6625,7 @@ mod tests {
                 meta: &meta_b,
                 ssr_only_html: false,
                 exported_blocks: &exports,
+                empty_global_externals: &empty_global_externals,
             },
             &mut pools,
             &mut imports,
@@ -6522,8 +6633,13 @@ mod tests {
         .is_ok());
         assert!(emit_lazy_fragment(
             &mut combined,
-            (&meta_lz, HtmlStartNs::Html),
-            &externals,
+            &LazyFragmentEmitSpec {
+                meta: &meta_lz,
+                root_start_ns: HtmlStartNs::Html,
+                external_blocks: &externals,
+                owner_blocks: None,
+                empty_global_externals: &empty_global_externals,
+            },
             &mut pools,
             &mut imports,
         )
@@ -6641,6 +6757,176 @@ mod tests {
         assert!(
             out.contains("_wc0(\"a\");") && out.contains("_wc0(\"b\");"),
             "expected both keys to call _wc0: {out}"
+        );
+    }
+
+    #[test]
+    fn emits_global_events_with_negative_targets_and_skips_dom_layout_when_global_only() {
+        let json = r#"{
+            "v": 8,
+            "h": "<p>static</p>",
+            "l": [2, 0],
+            "p": ["open", "track"],
+            "tr": ["open", "track"],
+            "c": [
+                [[[0], [0]], 0, [0, 1, 0]],
+                [[[0], [1]], 1, [0, 1, 1]]
+            ],
+            "eg": [
+                ["resize", [["onResize", [["e"]], -3, 1]], 2]
+            ],
+            "dp": {
+                "open": [0],
+                "track": [1]
+            },
+            "b": [
+                {
+                    "h": "<div class=\"menu\">m</div>",
+                    "l": [2, 0],
+                    "eg": [
+                        ["keydown", [["onKey", [["e"]], -2, 1]], 1]
+                    ]
+                },
+                {
+                    "h": "",
+                    "l": [0],
+                    "eg": [
+                        ["blur", [["onBlur", [], -3]]]
+                    ]
+                }
+            ]
+        }"#;
+        let Ok(meta) = parse_component_meta("global-panel", json) else {
+            panic!("expected valid global event metadata");
+        };
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+
+        // Root & conditional `_db` wire specs carry -3 (window) and -2 (document).
+        assert!(
+            out.contains("[-3,\"resize\",\"onResize\",1,2]"),
+            "expected root window:resize.passive in _evs table: {out}"
+        );
+        assert!(
+            out.contains("[-2,\"keydown\",\"onKey\",1,1]"),
+            "expected <if> document:keydown.capture in _evs table: {out}"
+        );
+        assert!(
+            out.contains("[-3,\"blur\",\"onBlur\",0,0]"),
+            "expected empty <if> window:blur in _evs table: {out}"
+        );
+        // Conditional blocks with ONLY global events skip SSR layout (`0` in slot 2 of `_db` def)
+        // and omit `needsEls` (flags bit 2 = 0).
+        assert!(
+            out.contains(
+                "_db(\"<div class=menu>m</div>\",0,[0,0,0,0,0,0,0,[-2,\"keydown\",\"onKey\",1,1]])"
+            ),
+            "global-only <if> block must elide layout and element walk: {out}"
+        );
+        // Empty global-event <if> emits `_ah` prime on SSR hydration.
+        assert!(
+            out.contains("_ah(()=>{"),
+            "expected _ah hydration prime for empty global-event <if>: {out}"
+        );
+        let mut imp = String::new();
+        imports.emit_import(&mut imp, "r");
+        assert!(imp.contains("_ah"), "expected _ah import: {imp}");
+        assert!(
+            !out.contains(",nb:1"),
+            "component with global events must not emit nb:1: {out}"
+        );
+    }
+
+    #[test]
+    fn emits_global_event_inside_raw_html_block() {
+        let json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["raw"],
+            "tr": ["raw"],
+            "tx": [[[1, 0, 0], [0], 1]],
+            "eg": [
+                ["resize", [["onResize", [["e"]], -3, 1]], 2]
+            ],
+            "dp": { "raw": [0] }
+        }"#;
+        let Ok(meta) = parse_component_meta("raw-global", json) else {
+            panic!("expected valid raw + global event metadata");
+        };
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+
+        // Single global event in raw-HTML block encodes window flag bit (8) | passive (2) = 10.
+        assert!(
+            out.contains("_ev(h,v,void 0,\"resize\",\"onResize\",1,10,s);"),
+            "expected inline _ev global window passive flags (10): {out}"
+        );
+    }
+
+    #[test]
+    fn primes_text_only_and_lazy_external_empty_global_event_conds_on_ssr() {
+        let json = r#"{
+            "v": 8,
+            "h": "",
+            "l": [1],
+            "p": ["textOpen", "status", "lazyOpen"],
+            "tr": ["textOpen", "status", "lazyOpen"],
+            "c": [
+                [[[0], [0]], 0, [0, 0, 0]],
+                [[[0], [2]], "host::lazy:@0", [0, 0, 1], 4]
+            ],
+            "dp": {
+                "textOpen": [0],
+                "status": [-1],
+                "lazyOpen": [1]
+            },
+            "b": [
+                {
+                    "h": "",
+                    "l": [1],
+                    "tx": [[[0, 0, 0], [1]]],
+                    "eg": [
+                        ["focus", [["onFocus", [], -3]]]
+                    ],
+                    "dp": { "status": [0] }
+                }
+            ]
+        }"#;
+        let Ok(meta) = parse_component_meta("host", json) else {
+            panic!("expected valid meta");
+        };
+        let mut empty_global_externals = HashSet::new();
+        empty_global_externals.insert("host::lazy:@0".to_owned());
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        let mut pools = SharedFnPools::default();
+        assert!(emit_component_indexed(
+            &mut out,
+            &ComponentEmitSpec {
+                ci: 0,
+                meta: &meta,
+                ssr_only_html: false,
+                exported_blocks: &exports,
+                empty_global_externals: &empty_global_externals,
+            },
+            &mut pools,
+            &mut imports,
+        )
+        .is_ok());
+
+        assert!(
+            out.contains("_cond(h,v,0,true,_b0_0,true);"),
+            "text-only global-event <if> must be primed in _ah: {out}"
+        );
+        assert!(
+            out.contains("_cond(h,v,1,true,\"host::lazy:@0\",true);"),
+            "empty lazy global-event <if> must be primed in _ah: {out}"
         );
     }
 }

@@ -44,6 +44,7 @@ let itemClicks = 0;
 let rowClicks = 0;
 let branchClicks = 0;
 let lazyClicks = 0;
+let globalEventsFired = 0;
 let i18nConfigured = false;
 
 export class LeakItem extends WebUIElement {
@@ -99,10 +100,22 @@ export class LeakVirtualIf extends WebUIElement {
   }
 }
 
+export class LeakGlobal extends WebUIElement {
+  @observable label = '';
+  @observable open = false;
+  payload?: LeakPayload;
+
+  onWinResize(): void { globalEventsFired += 1; }
+  onDocVis(): void { globalEventsFired += 1; }
+  onDocKey(_e: Event): void { globalEventsFired += 1; }
+  onWinBlur(): void { globalEventsFired += 1; }
+}
+
 LeakItem.define('leak-item');
 LeakHost.define('leak-host');
 LeakLazy.define('leak-lazy');
 LeakVirtualIf.define('leak-virtual-if');
+LeakGlobal.define('leak-global');
 
 const LAZY_REGION_ID = 'leak-lazy::lazy:@0';
 const buckets = new Map<string, WeakRef<object>[]>();
@@ -225,6 +238,18 @@ export interface LeakHarness {
     keepOk: boolean;
     tracked: number;
   }>;
+  runGlobalListenersLeakScenario(count: number): {
+    mounted: number;
+    tracked: number;
+    firedWhileMounted: number;
+    firedAfterSyncDisconnect: number;
+  };
+  runGlobalIfToggleLeakScenario(cycles: number): {
+    cycles: number;
+    tracked: number;
+    firedForClosedIf: number;
+    firedForRoot: number;
+  };
 }
 
 declare global {
@@ -880,6 +905,88 @@ window.__leakHarness = {
       evicted,
       keepOk: _ix(keepScope, 0) === `Static-${keepId}`,
       tracked: buckets.get(bucket)?.length ?? 0,
+    };
+  },
+
+  runGlobalListenersLeakScenario(count: number) {
+    const bucket = 'global-listeners-disconnect';
+    buckets.delete(bucket);
+    globalEventsFired = 0;
+    const mount = getMount();
+    mount.replaceChildren();
+
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < count; i++) {
+      const el = document.createElement('leak-global') as LeakGlobal;
+      el.label = `g-${i}`;
+      el.open = true;
+      el.payload = makePayload(i);
+      frag.appendChild(el);
+    }
+    mount.appendChild(frag);
+
+    for (let i = 0; i < mount.children.length; i++) {
+      const el = mount.children[i] as LeakGlobal;
+      flush(el);
+      track(bucket, el);
+      if (el.payload) track(bucket, el.payload);
+      const panel = el.shadowRoot?.querySelector('.global-panel');
+      if (panel) track(bucket, panel);
+    }
+
+    // Dispatch once while mounted -> every host receives resize + keydown.
+    window.dispatchEvent(new Event('resize'));
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    const firedWhileMounted = globalEventsFired;
+
+    // Disconnect all hosts and IMMEDIATELY dispatch global events BEFORE drainDestroy runs.
+    mount.replaceChildren();
+    window.dispatchEvent(new Event('resize'));
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    const firedAfterSyncDisconnect = globalEventsFired;
+
+    return {
+      mounted: count,
+      tracked: buckets.get(bucket)?.length ?? 0,
+      firedWhileMounted,
+      firedAfterSyncDisconnect,
+    };
+  },
+
+  runGlobalIfToggleLeakScenario(cycles: number) {
+    const bucket = 'global-if-toggle';
+    buckets.delete(bucket);
+    const mount = getMount();
+    mount.replaceChildren();
+
+    const el = document.createElement('leak-global') as LeakGlobal;
+    mount.appendChild(el);
+    flush(el);
+
+    for (let i = 0; i < cycles; i++) {
+      el.label = `cycle-${i}`;
+      el.open = true;
+      flush(el);
+      const panel = el.shadowRoot?.querySelector('.global-panel');
+      if (panel) track(bucket, panel);
+      el.open = false;
+      flush(el);
+    }
+
+    // Verify closed `<if>` listeners no longer fire, while root `@window:resize` still fires once.
+    globalEventsFired = 0;
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    window.dispatchEvent(new Event('blur'));
+    const firedForClosedIf = globalEventsFired;
+    window.dispatchEvent(new Event('resize'));
+    const firedForRoot = globalEventsFired;
+
+    mount.replaceChildren();
+    return {
+      cycles,
+      tracked: buckets.get(bucket)?.length ?? 0,
+      firedForClosedIf,
+      firedForRoot,
     };
   },
 };

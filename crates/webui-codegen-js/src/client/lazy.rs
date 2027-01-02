@@ -66,6 +66,7 @@ pub(crate) struct LazyPlan {
     pub(crate) has_orphan_lazy: bool,
     pub(crate) owner_exported_blocks: HashMap<String, BTreeSet<usize>>,
     pub(crate) owner_lazy: HashMap<String, Vec<OwnerLazyEntry>>,
+    pub(crate) empty_global_externals: HashSet<String>,
 }
 
 /// Adjust a module specifier emitted relative to `aot/` so it resolves identically
@@ -426,6 +427,7 @@ pub(crate) fn plan_lazy_files(
             has_orphan_lazy: false,
             owner_exported_blocks,
             owner_lazy,
+            empty_global_externals: HashSet::new(),
         });
     }
 
@@ -443,6 +445,7 @@ pub(crate) fn plan_lazy_files(
             has_orphan_lazy: false,
             owner_exported_blocks,
             owner_lazy,
+            empty_global_externals: HashSet::new(),
         });
     }
 
@@ -558,6 +561,12 @@ pub(crate) fn plan_lazy_files(
         }
     }
 
+    let empty_global_externals: HashSet<String> = regions
+        .iter()
+        .filter(|r| r.meta.root.is_empty_global_event_block())
+        .map(|r| r.region_id.clone())
+        .collect();
+
     Ok(LazyPlan {
         regions,
         slug_by_id,
@@ -565,6 +574,7 @@ pub(crate) fn plan_lazy_files(
         has_orphan_lazy,
         owner_exported_blocks,
         owner_lazy,
+        empty_global_externals,
     })
 }
 
@@ -824,10 +834,19 @@ fn emit_one_lazy_region(
     }
     mod_state.imports.need("_rlz");
     let mut body = String::with_capacity(1024);
+    let owner_blocks = ctx
+        .parsed_metas
+        .get(r.owner_tag.as_str())
+        .map(|m| m.blocks.as_slice());
     let has_lbs = emit_block::emit_lazy_fragment(
         &mut body,
-        (&r.meta, root_ns),
-        &external_blocks,
+        &emit_block::LazyFragmentEmitSpec {
+            meta: &r.meta,
+            root_start_ns: root_ns,
+            external_blocks: &external_blocks,
+            owner_blocks,
+            empty_global_externals: &plan.empty_global_externals,
+        },
         &mut mod_state.fn_pools,
         &mut mod_state.imports,
     )?;

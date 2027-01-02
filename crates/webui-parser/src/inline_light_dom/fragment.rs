@@ -160,6 +160,7 @@ impl FragmentPlan {
                     Some(exp) => (exp.html, exp.host_offsets, exp.style_sites),
                     None => (raw_body, Vec::new(), Vec::new()),
                 };
+            validate_no_inline_global_events(&tag, &body_html, authored_ref)?;
             let slots = scan_slots(&tag, &body_html, authored_ref)?;
             let free_roots = collect_fragment_free_roots(&body_html, &condition_parser)
                 .ok_or_else(|| {
@@ -1000,6 +1001,50 @@ fn topological_fragment_order(
         .into());
     }
     Ok(order)
+}
+
+fn validate_no_inline_global_events(
+    tag: &str,
+    body_html: &str,
+    authored_source: Option<&str>,
+) -> Result<()> {
+    if !body_html.contains("@window:") && !body_html.contains("@document:") {
+        return Ok(());
+    }
+    let mut ranges = Vec::with_capacity(4);
+    ranges.push(0..body_html.len());
+    while let Some(range) = ranges.pop() {
+        for event in Walker::new_range(body_html, range.start, range.end) {
+            let Event::Element(el) = event else {
+                continue;
+            };
+            for attr in el.attrs() {
+                if crate::lazy::is_global_event_attr(attr.name) {
+                    let mut diag = Diagnostic::error(format!(
+                        "global event listener `{}` is not supported inside `<template w-inline>` fragment <{tag}>",
+                        attr.name
+                    ))
+                    .code(codes::INVALID_GLOBAL_EVENT)
+                    .component(tag)
+                    .element(el.name())
+                    .snippet(attr.raw)
+                    .help(
+                        "place `@window:*` or `@document:*` on a scripted component's root `<template>` or `<if>` block instead of inside `<template w-inline>`",
+                    );
+                    if let Some(source) = authored_source {
+                        if let Some(offset) = source.find(attr.raw) {
+                            diag = diag.at_offset(source, offset);
+                        }
+                    }
+                    return Err(diag.into());
+                }
+            }
+            if !is_raw_skip(el.name()) && !el.inner().is_empty() {
+                ranges.push(el.inner());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_raw_skip(name: &str) -> bool {

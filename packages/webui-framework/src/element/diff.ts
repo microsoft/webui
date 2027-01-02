@@ -323,11 +323,11 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       if (Array.isArray(listeners)) {
         for (let i = 0; i < listeners.length; i++) {
           const l = listeners[i];
-          if (l) l.t.removeEventListener(l.e, l, l.c);
+          if (l) l.t?.removeEventListener(l.e, l, l.c);
         }
         listeners.length = 0;
       } else {
-        listeners.t.removeEventListener(listeners.e, listeners, listeners.c);
+        listeners.t?.removeEventListener(listeners.e, listeners, listeners.c);
       }
       view.ls = undefined;
     }
@@ -346,8 +346,7 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       rep.rs.length = 0;
       clearKeys(rep);
       rep.c = rep.a = null;
-      rep.s = undefined;
-      rep.vs = undefined;
+      rep.s = rep.vs = undefined;
       if (rep.f === 1) rep.vst = undefined;
     }
     if (remove === true) removeNodes(view.n);
@@ -1817,9 +1816,6 @@ function _by(
     }
     assignAttrEls(v, ae, e, rt, tc);
     wireBlock(h, v, s, rt, e, w, f);
-    if (pr && ((f & 8) || !h.$mp)) {
-      (typeof pr === 'function' ? pr : (pr[0] as PrimeFn))(h, v, s, pr as readonly unknown[]);
-    }
     if (conds || reps) {
       const st: Node[] = [];
       if (conds) {
@@ -1874,6 +1870,9 @@ function _by(
         }
       }
       _rm(st);
+    }
+    if (pr && ((f & 8) || !h.$mp)) {
+      (typeof pr === 'function' ? pr : (pr[0] as PrimeFn))(h, v, s, pr as readonly unknown[]);
     }
   } else {
     wireBlock(h, v, s, rt, null, w, f);

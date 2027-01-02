@@ -405,8 +405,10 @@ this.settingsDialog.showModal();
   `lazyload` (`{ region, url, recovered }`) events; reset and re-enable the condition
   to retry transient failures.
 - Closing a region does not unload JavaScript.
-- `<if>` accepts only `condition` and `lazy`. `id` and other attributes fail
-  the build. Rebuild the protocol and generated client modules together.
+- `<if>` accepts `condition`, optional `lazy`, and optional `@window:*` /
+  `@document:*` global event listeners. `id`, local `@event`, and other
+  attributes fail the build. Rebuild the protocol and generated client modules
+  together.
 - Do not combine this protocol-backed feature with `--emit-component-assets`.
 
 #### Lazy boundaries (Do's and Don'ts)
@@ -627,6 +629,13 @@ updates through the live binding.
 <button @click="{selectItem(item.id, 'details', $event)}">Select</button>
 <div @focus.capture="{onFocusCapture(e)}" @wheel.passive="{onWheel()}">Track</div>
 <div @focusin="{onFocusIn(e)}" @focusout="{onFocusOut(e)}">Bubbling focus</div>
+
+<!-- Global window/document listeners (root <template> or conditional <if>) -->
+<template @window:resize.passive="{onResize(e)}" @document:visibilitychange="{onVis()}">
+  <if condition="menuOpen" @document:keydown.capture="{onEscape(e)}" @document:click="{onOutsideClick(e)}">
+    <div class="menu">...</div>
+  </if>
+</template>
 ```
 
 Handler arguments can be `e` (or `$event`), dotted component or repeat-scope
@@ -638,9 +647,27 @@ Event names accept optional `.capture` and `.passive` listener modifiers (which
 can be combined as `@scroll.capture.passive="{onScroll(e)}"`; unknown or
 duplicate modifiers fail the build with `invalid-event-modifier`). Because `.`
 is reserved for modifiers, name custom events with hyphens (`cart-updated`) or
-colons (`cart:updated`) rather than dots. Prefer
-`@focusin` / `@focusout` when bubbling focus events suffice, or `@focus.capture`
-/ `@blur.capture` when capturing non-bubbling events on an ancestor or host.
+colons (`cart:updated`) rather than dots. Only the exact `window:` and
+`document:` prefixes target global objects (`host.ownerDocument.defaultView`
+and `host.ownerDocument`), so custom colon-namespaced events like
+`@cart:updated` remain ordinary local events.
+
+Global `@window:<event>` and `@document:<event>` listeners work on root
+`<template>` wrappers, `<if>` blocks (attaching when the condition opens and
+removing when it closes), and elements inside scripted components, with safe
+iframe/cross-document adoption and null `defaultView` handling. They detach
+synchronously inside `disconnectedCallback()` (suppressing events before
+deferred teardown) and re-attach without duplicates on same-turn reconnect.
+Empty global event names (`@window:`, `@document:`), `<for @window:*>`,
+entry-page `<if @window:*>`, and `@window:*` / `@document:*` inside or passed
+to `<template w-inline>` fail the build with `invalid-global-event`. Note that
+components deferred behind `w-hydrate="interaction"` or
+`installIslandDelegation()` do not attach `@window:*` / `@document:*` listeners
+until the island activates; use eager hydration or an explicit `wake()` when a
+component must respond to global window or document events prior to local
+interaction. Prefer `@focusin` / `@focusout` when bubbling focus events suffice,
+or `@focus.capture` / `@blur.capture` when capturing non-bubbling events on an
+ancestor or host.
 
 Each `@event` attaches directly to the element it is written on rather than
 delegating to a global or per-block root listener. Listeners use a shared

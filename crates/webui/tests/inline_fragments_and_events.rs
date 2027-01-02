@@ -2431,3 +2431,204 @@ fn inline_fragment_const_false_dce_indeterminate_and_dynamic_type_value() {
         "SSR must render dynamic type and :value default attribute: {html}"
     );
 }
+
+#[test]
+fn global_events_build_ssr_aot_codegen_and_unsupported_context_diagnostics() {
+    fn assert_code<T: std::fmt::Debug>(
+        result: std::result::Result<T, webui::WebUIError>,
+        expected: &str,
+    ) {
+        let err = result.expect_err("expected build failure");
+        let webui::WebUIError::Parse {
+            source: webui_parser::ParserError::Template(diag),
+            ..
+        } = err
+        else {
+            panic!("expected template diagnostic `{expected}`, got: {err}");
+        };
+        assert_eq!(diag.error_code(), Some(expected), "{diag}");
+    }
+
+    // 1. Full build with Light root `<template @window:* @document:*>`, `<if @document:*>`,
+    //    empty `<if @window:*>`, custom `@cart:updated`, and AOT JS module verification.
+    let app = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><ge-panel></ge-panel></body></html>",
+        ),
+        (
+            "ge-panel/ge-panel.html",
+            concat!(
+                "<template @window:resize.passive=\"{onResize(e)}\" @document:visibilitychange=\"{onVis()}\">",
+                "<button @cart:updated=\"{onCart(e)}\">Cart</button>",
+                "<if condition=\"open\" @document:keydown.capture=\"{onKey(e)}\" @document:click=\"{onOutside(e)}\">",
+                "<div class=\"menu\">Menu</div>",
+                "</if>",
+                "<if condition=\"track\" @window:blur=\"{onBlur()}\"></if>",
+                "<if condition=\"lazyTrack\" lazy @window:focus=\"{onFocus()}\"></if>",
+                "<if condition=\"textTrack\" @window:scroll=\"{onScroll()}\">{{status}}</if>",
+                "</template>",
+            ),
+        ),
+        (
+            "ge-panel/ge-panel.ts",
+            concat!(
+                "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                "export class GePanel extends WebUIElement {\n",
+                "  @observable open = false;\n",
+                "  @observable track = false;\n",
+                "  @observable lazyTrack = false;\n",
+                "  @observable textTrack = false;\n",
+                "  @observable status = '';\n",
+                "  onResize(_e: Event) {}\n",
+                "  onVis() {}\n",
+                "  onCart(_e: Event) {}\n",
+                "  onKey(_e: Event) {}\n",
+                "  onOutside(_e: Event) {}\n",
+                "  onBlur() {}\n",
+                "  onFocus() {}\n",
+                "  onScroll() {}\n",
+                "}\n",
+                "GePanel.define('ge-panel');\n",
+            ),
+        ),
+    ]);
+    let built = build(light_options(app.path())).expect("global events app must build");
+
+    // SSR HTML must never leak @window:* / @document:* / @cart:* attributes.
+    let ssr_html = render_rust_ssr(
+        &built.protocol_bytes,
+        &json!({ "open": true, "track": true, "lazyTrack": true, "textTrack": true, "status": "" }),
+    );
+    let body = strip_webui_data(&ssr_html);
+    assert!(!body.contains("@window:"), "SSR leaked @window: {body}");
+    assert!(!body.contains("@document:"), "SSR leaked @document: {body}");
+    assert!(!body.contains("@cart:"), "SSR leaked @cart: {body}");
+    assert!(body.contains("<div class=\"menu\">Menu</div>"), "{body}");
+
+    // Generated AOT client JS encodes -3 (window) and -2 (document) in `_evs` tables.
+    let client_js: String = built
+        .js_client_output
+        .as_ref()
+        .expect("AOT JS client output")
+        .files
+        .iter()
+        .map(|f| f.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        client_js.contains("-3,\"resize\",\"onResize\""),
+        "expected -3 window:resize in AOT client JS: {client_js}"
+    );
+    assert!(
+        client_js.contains("-2,\"visibilitychange\",\"onVis\""),
+        "expected -2 document:visibilitychange in AOT client JS: {client_js}"
+    );
+    assert!(
+        client_js.contains("-2,\"keydown\",\"onKey\""),
+        "expected -2 <if> document:keydown in AOT client JS: {client_js}"
+    );
+    assert!(
+        client_js.contains("1,\"cart:updated\",\"onCart\""),
+        "expected untouched local @cart:updated on target 1: {client_js}"
+    );
+    assert!(
+        client_js.contains("_ah(()=>{"),
+        "expected _ah hydration prime for empty <if @window:blur>: {client_js}"
+    );
+    assert!(
+        client_js.contains("\"ge-panel::lazy:@0\",true"),
+        "expected _ah prime for empty lazy <if @window:focus>: {client_js}"
+    );
+    assert!(
+        client_js.contains("_hs(h,s,\"textTrack\")"),
+        "expected _ah prime for text-only <if @window:scroll>: {client_js}"
+    );
+
+    // 2. Reject `@window:*` / `@document:*` inside `<template w-inline>` body (on element & on `<if>`),
+    //    even if the inline fragment is never invoked by any caller.
+    let w_inline_el = create_app(&[
+        ("index.html", "<p>ok</p>"),
+        (
+            "bad-frag/bad-frag.html",
+            r#"<template w-inline><div @window:resize="{onResize()}">x</div></template>"#,
+        ),
+    ]);
+    assert_code(
+        build(light_options(w_inline_el.path())),
+        webui_parser::codes::INVALID_GLOBAL_EVENT,
+    );
+
+    let w_inline_if = create_app(&[
+        ("index.html", "<p>ok</p>"),
+        (
+            "bad-if-frag/bad-if-frag.html",
+            r#"<template w-inline><if condition="open" @document:keydown="{onKey(e)}"><span>x</span></if></template>"#,
+        ),
+    ]);
+    assert_code(
+        build(light_options(w_inline_if.path())),
+        webui_parser::codes::INVALID_GLOBAL_EVENT,
+    );
+
+    // 3. Reject `@window:*` / `@document:*` passed on a `<template w-inline>` callsite.
+    let w_inline_call = create_app(&[
+        ("index.html", "<ge-caller></ge-caller>"),
+        (
+            "ge-caller/ge-caller.html",
+            r#"<ok-frag @window:resize="{onResize()}"></ok-frag>"#,
+        ),
+        (
+            "ge-caller/ge-caller.ts",
+            "export class GeCaller extends WebUIElement { onResize() {} }\nGeCaller.define('ge-caller');\n",
+        ),
+        (
+            "ok-frag/ok-frag.html",
+            "<template w-inline><button>ok</button></template>",
+        ),
+    ]);
+    assert_code(
+        build(light_options(w_inline_call.path())),
+        webui_parser::codes::INVALID_GLOBAL_EVENT,
+    );
+
+    // 4. Reject `@window:*` / `@document:*` on `<template w-inline>` wrapper itself.
+    let w_inline_root = create_app(&[
+        ("index.html", "<p>ok</p>"),
+        (
+            "root-frag/root-frag.html",
+            r#"<template w-inline @window:resize="{onResize()}"><span>x</span></template>"#,
+        ),
+    ]);
+    assert_code(
+        build(light_options(w_inline_root.path())),
+        webui_parser::codes::INVALID_INLINE_FRAGMENT,
+    );
+
+    // 5. Reject `<if @window:*>` directly on an entry page (`index.html`).
+    let page_if = create_app(&[(
+        "index.html",
+        r#"<!doctype html><html><body><if condition="open" @window:resize="{onResize()}">x</if></body></html>"#,
+    )]);
+    assert_code(
+        build(light_options(page_if.path())),
+        webui_parser::codes::INVALID_GLOBAL_EVENT,
+    );
+
+    // 6. Reject `<for @window:*>` directly on `<for>`.
+    let for_global = create_app(&[
+        ("index.html", "<gf-host></gf-host>"),
+        (
+            "gf-host/gf-host.html",
+            r#"<for each="item in items" @document:keydown="{onKey(e)}"><div>{{item}}</div></for>"#,
+        ),
+        (
+            "gf-host/gf-host.ts",
+            "export class GfHost extends WebUIElement { onKey() {} }\nGfHost.define('gf-host');\n",
+        ),
+    ]);
+    assert_code(
+        build(light_options(for_global.path())),
+        webui_parser::codes::INVALID_GLOBAL_EVENT,
+    );
+}

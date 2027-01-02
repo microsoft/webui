@@ -303,6 +303,11 @@ pub trait ParserPlugin {
         false
     }
 
+    /// Whether the client compiler supports `@window:*` and `@document:*` global event listeners.
+    fn supports_global_events(&self) -> bool {
+        false
+    }
+
     /// Optional static SSR markup before and after an outlet's route output.
     fn outlet_markers(&self) -> Option<(&'static str, &'static str)> {
         None

@@ -801,6 +801,53 @@ When you want even fewer startup or per-row listeners:
   until they activate, keeping offscreen or unused listener counts at zero
   during startup.
 
+### Global Event Listeners (`@window:*` and `@document:*`)
+
+Bind global browser listeners declaratively in templates with `@window:<event>`
+and `@document:<event>` (plus optional `.capture` and `.passive` modifiers):
+
+```html
+<template
+  @window:resize.passive="{onResize(e)}"
+  @document:visibilitychange="{onVisibilityChange()}"
+>
+  <button @click="{toggleMenu()}">Menu</button>
+
+  <!-- Attached only while menuOpen is true; removed automatically on close -->
+  <if
+    condition="menuOpen"
+    @document:keydown.capture="{onMenuKeydown(e)}"
+    @document:click="{onOutsideClick(e)}"
+  >
+    <div class="menu">...</div>
+  </if>
+</template>
+```
+
+- **Exact prefix disambiguation:** only the exact `window:` and `document:`
+  prefixes resolve to global targets (`host.ownerDocument.defaultView` and
+  `host.ownerDocument`). Custom colon-namespaced events such as `@cart:updated`
+  remain ordinary element or root-host listeners.
+- **Conditional and iframe-safe lifecycle:** global listeners on `<if>` attach
+  when the branch mounts and detach when it closes. All global listeners detach
+  synchronously in `disconnectedCallback()` (before coalesced teardown, so
+  detached hosts never receive global events or stay strongly retained by
+  `window` / `document`), re-attach without duplicates on same-turn reconnect,
+  migrate cleanly across `<iframe>` / `adoptNode()` document moves, and skip
+  window attachment safely when `ownerDocument.defaultView` is `null`.
+- **Supported placements:** valid on scripted component root `<template>`
+  wrappers, `<if>` blocks (including `<if lazy>` and `<if>` inside `<for>`),
+  and inner elements. Placing `@window:*` or `@document:*` on `<for>`, on an
+  entry page `<if>`, or inside / passed to a `<template w-inline>` fragment
+  fails the build with `invalid-global-event`.
+- **Deferred hydration (`w-hydrate="interaction"` / island delegation):**
+  global listeners attach when the component hydrates. While an island is
+  deferred behind `w-hydrate="interaction"` or `installIslandDelegation()`,
+  events fired directly on `window` or `document` (such as `resize` or
+  `visibilitychange`) will not wake the island before a local interaction. Use
+  eager hydration or call `wake()` explicitly for components that must observe
+  global events immediately on page load.
+
 ### Custom Events and Parent-Child Communication
 
 Components communicate upward by emitting custom events with `this.$emit()`:

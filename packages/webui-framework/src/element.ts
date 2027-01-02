@@ -800,6 +800,7 @@ export class AotElement extends HTMLElement implements AotHost {
   declare $pr: Set<string> | undefined;
   declare $ds: Record<string, unknown> | undefined;
   declare $x: boolean | undefined;
+  declare $g: ((this: AotHost) => void) | undefined;
   declare private $dp: number | string | string[] | null | undefined;
   declare [RENDER_PENDING]?: number;
   declare private $dq: number | undefined;
@@ -876,6 +877,7 @@ export class AotElement extends HTMLElement implements AotHost {
   }
 
   connectedCallback(): void {
+    this.$g?.();
     const dq = this.$dq;
     if (dq) {
       this.$dq = 0;
@@ -935,7 +937,8 @@ export class AotElement extends HTMLElement implements AotHost {
 
   disconnectedCallback(): void {
     renderWork?.c(this);
-    if (this.isConnected) return void (this.$h && (this.$dq = (this.$dq ?? 0) | 2));
+    if (this.isConnected) return void (this.$h && (this.$dq! |= 2));
+    this.$g?.();
     aotVirtualEngine?.onDisconnect?.(this);
     if (
       (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
@@ -945,7 +948,7 @@ export class AotElement extends HTMLElement implements AotHost {
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) detachBarrier(this);
     const guarded = styleGuarded.has(this);
     if (this.$r || guarded) {
-      if (!((this.$dq ?? 0) & 1)) { this.$dq = (this.$dq ?? 0) | 1; pendingDestroy.push(this); }
+      if (!(this.$dq! & 1)) { this.$dq! |= 1; pendingDestroy.push(this); }
       const urgent = guarded || observingRender || pendingDestroy.length - destroyCursor > PENDING_DESTROY_LIMIT;
       const prev = destroyQueued;
       if (!prev || (urgent && prev !== 3)) {

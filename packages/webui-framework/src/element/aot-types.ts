@@ -47,9 +47,11 @@ export interface AotRawState {
 /** Direct removable DOM event listener (zero per-binding closures). */
 export interface AotListener extends EventListenerObject {
   readonly o: AotHost;
-  readonly t: EventTarget;
+  t: EventTarget | null;
   readonly e: string;
   readonly c: boolean;
+  /** Packed global-target flags (`0` = local DOM, bit 1 = passive, bit 2 = document, bit 3 = window). */
+  readonly g: number;
   readonly m: (...args: unknown[]) => unknown;
   readonly d: 0 | 1 | string | boolean | number | null | readonly unknown[] | ((h: AotHost, m: (...args: unknown[]) => unknown, ev: Event, s?: AotScope) => void);
   readonly s: AotScope | undefined;
@@ -278,6 +280,8 @@ export interface AotHost extends HTMLElement {
   $mp?: number;
   /** Relaxed partial-state flag during active render pass. */
   $x?: boolean;
+  /** Lazy global-event lifecycle sync hook set only on hosts with `@window:*`/`@document:*` listeners. */
+  $g?: (this: AotHost) => void;
   /** `hasAuthoredMember` */
   $a(key: string): boolean;
   /** `hasStateRoot` */
