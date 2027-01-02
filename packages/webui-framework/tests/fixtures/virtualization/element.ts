@@ -31,22 +31,35 @@ TestVirtualFixed.define('test-virtual-fixed');
 
 export class TestVirtualMeasured extends WebUIElement {
   @observable measuredItems: Array<{ id: string; idx: number; size: string; label: string }> = [];
+  @observable compactRows: Array<{ id: string; idx: number; size: string; label: string }> = [];
 
   growIndex(index: number, nextSize: string): void {
     const copy = this.measuredItems.slice();
     copy[index] = { ...copy[index], size: nextSize };
     this.measuredItems = copy;
   }
+
+  setCompactSize(index: number, nextSize: string): void {
+    const copy = this.compactRows.slice();
+    copy[index] = { ...copy[index], size: nextSize };
+    this.compactRows = copy;
+  }
 }
 TestVirtualMeasured.define('test-virtual-measured');
 
 export class TestVirtualChat extends WebUIElement {
   @observable chatMessages: Array<{ id: string; idx: number; text: string }> = [];
+  @observable shortChatMessages: Array<{ id: string; idx: number; text: string }> = [];
   private nextId = 1000;
 
   appendMessage(text: string): void {
     const idx = this.chatMessages.length;
     this.chatMessages = [...this.chatMessages, { id: `m-${this.nextId++}`, idx, text }];
+  }
+
+  appendShortMessage(text: string): void {
+    const idx = this.shortChatMessages.length;
+    this.shortChatMessages = [...this.shortChatMessages, { id: `sm-${this.nextId++}`, idx, text }];
   }
 
   prependOlder(count: number): void {
@@ -68,8 +81,14 @@ export class TestVirtualSparse extends WebUIElement {
   @observable sparseTotal = 10_000_000;
   @observable sparseStart = 0;
   @observable sparseRows: Array<{ id: string; idx: number; label: string }> = [];
+  @observable measuredSparseTotal = 0;
+  @observable measuredSparseStart = 0;
+  @observable measuredSparseRows: Array<{ id: string; idx: number; label: string }> = [];
+  @observable measuredMode = 'short';
   rangeCalls: VirtualRangeDetail[] = [];
+  measuredRangeCalls: VirtualRangeDetail[] = [];
   deferRange = false;
+  asyncMeasuredSlice = false;
 
   loadSlice(start: number, count: number): void {
     const slice = new Array<{ id: string; idx: number; label: string }>(count);
@@ -81,6 +100,16 @@ export class TestVirtualSparse extends WebUIElement {
     this.sparseRows = slice;
   }
 
+  loadMeasuredSlice(start: number, count: number): void {
+    const slice = new Array<{ id: string; idx: number; label: string }>(count);
+    for (let i = 0; i < count; i++) {
+      const idx = start + i;
+      slice[i] = { id: `ms-${idx}`, idx, label: `Row ${idx + 1}` };
+    }
+    this.measuredSparseStart = start;
+    this.measuredSparseRows = slice;
+  }
+
   onRange(e: CustomEvent<VirtualRangeDetail>): void {
     const d = e.detail;
     this.rangeCalls.push(d);
@@ -88,6 +117,18 @@ export class TestVirtualSparse extends WebUIElement {
     const start = Math.max(0, d.overscanStart);
     const end = Math.min(this.sparseTotal, Math.max(d.overscanEnd, start + 30));
     this.loadSlice(start, end - start);
+  }
+
+  onMeasuredRange(e: CustomEvent<VirtualRangeDetail>): void {
+    const d = e.detail;
+    this.measuredRangeCalls.push(d);
+    if (!this.asyncMeasuredSlice) return;
+    const start = Math.max(0, d.overscanStart - 5);
+    const end = Math.min(this.measuredSparseTotal, Math.max(d.overscanEnd + 5, start + 40));
+    if (start === this.measuredSparseStart && this.measuredSparseRows.length === end - start) return;
+    setTimeout(() => {
+      this.loadMeasuredSlice(start, end - start);
+    }, 10);
   }
 }
 TestVirtualSparse.define('test-virtual-sparse');

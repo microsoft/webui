@@ -13,3 +13,16 @@
 .card[data-size="xl"] { height: 180px; }
 .card[data-size="none"] { display: none; }
 .card[data-size="wrap"] { height: auto; line-height: 20px; word-break: break-word; }
+.vp-compact {
+  height: 320px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.crow {
+  height: 26px;
+  box-sizing: border-box;
+}
+.crow[data-size="match"] { height: 32px; }
+.crow[data-size="tall"] { height: 48px; }
+.crow[data-size="tiny"] { height: 10px; }
+.crow[data-size="xl"] { height: 180px; }

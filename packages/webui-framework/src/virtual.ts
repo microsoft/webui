@@ -418,7 +418,7 @@ interface Measured {
   sp: boolean; est: number;
   b: Float64Array | null; n: number; hi: number;
   ix: number[]; dl: number[]; sd: number;
-  doc: Document | null; obs: Set<Element>;
+  doc: Document | null; obs: Set<Element>; um: boolean;
 }
 
 function getDocObs(doc: Document): DocObs | null {
@@ -431,6 +431,7 @@ function getDocObs(doc: Document): DocObs | null {
       for (let i = 0; i < list.length; i++) {
         const en = list[i], info = e.get(en.target);
         if (!info || !en.target.isConnected) continue;
+        info.m.um = false;
         const bbs = en.borderBoxSize;
         const h = bbs?.length ? bbs[0].blockSize : (en.contentRect ? en.contentRect.height : -1);
         if (h < 0 || !Number.isFinite(h)) continue;
@@ -453,7 +454,7 @@ function getDocObs(doc: Document): DocObs | null {
 }
 
 function mkMeasured(est: number, sp: boolean): Measured {
-  return { sp, est, b: sp ? null : new Float64Array(1), n: 0, hi: 0, ix: [], dl: [], sd: 0, doc: null, obs: new Set() };
+  return { sp, est, b: sp ? null : new Float64Array(1), n: 0, hi: 0, ix: [], dl: [], sd: 0, doc: null, obs: new Set(), um: false };
 }
 
 function bitPt(b: Float64Array, n: number, i: number): number {
@@ -590,17 +591,19 @@ function mObs(m: Measured, doc: Document, rows: Iterable<Row>, cb: (d: number) =
     nx.add(r.n);
     const prev = sh.e.get(r.n);
     sh.e.set(r.n, { m, i: r.i, cb, ai });
-    if (!prev) sh.ro.observe(r.n, { box: 'border-box' });
-    else if (prev.i !== r.i || prev.m !== m) { sh.ro.unobserve(r.n); sh.ro.observe(r.n, { box: 'border-box' }); }
+    if (!prev) { sh.ro.observe(r.n, { box: 'border-box' }); m.um = true; }
+    else if (prev.i !== r.i || prev.m !== m) { sh.ro.unobserve(r.n); sh.ro.observe(r.n, { box: 'border-box' }); m.um = true; }
   }
   for (const old of m.obs) if (!nx.has(old) && sh.e.delete(old)) sh.ro.unobserve(old);
   m.obs = nx;
+  if (!nx.size) m.um = false;
 }
 
 function mUnobs(m: Measured): void {
   const sh = m.doc ? docObservers.get(m.doc) : undefined;
   if (sh) for (const el of m.obs) if (sh.e.delete(el)) sh.ro.unobserve(el);
   m.obs.clear();
+  m.um = false;
 }
 
 // ── State Records & Helpers ─────────────────────────────────────────
@@ -621,7 +624,7 @@ interface VState extends EventListenerObject {
   st?: Row | null; me?: Measured | null; rl: Rail;
   ws: number; we: number; lw?: GridWin | null;
   tt: number; ds: number; it: readonly unknown[];
-  ak?: AotKey; ai: number; ao: number; pi: boolean; pg?: boolean;
+  ak?: AotKey; ai: number; ao: number; pi: boolean; pg?: boolean; pf: number;
   oy: number; ox: number; lt: number; lx: number; ts: number; vl: number;
   lk: string; rf: number; su?: boolean; di?: boolean;
   so?: ResizeObserver | null; io?: IntersectionObserver | null; mo?: MutationObserver | null;
@@ -696,6 +699,18 @@ function actRail(s: VState, tot = totPx(s)): Rail | null { return tot > SAFE_NAT
 function logTopOf(s: VState, phys = relTop(s)): number { const rl = actRail(s); return rl ? rl.o + phys : phys; }
 function maxP(s: VState, tot = totPx(s)): number { return max(0, min(tot, SAFE_NATIVE_EXTENT_PX) - s.vh); }
 
+function domMax(s: VState): number {
+  const r = s.sr;
+  if (!r) return 0;
+  const de = isWin(r) ? s.d.documentElement : null;
+  return max(0, (de ? de.scrollHeight : (r as HTMLElement).scrollHeight) - (de ? (de.clientHeight || s.vh) : (s.rh || s.vh)) - s.oy);
+}
+
+function clrPg(s: VState): void {
+  if (s.pf) { cAF(s.pf); s.pf = 0; }
+  s.pg = false;
+}
+
 function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?: number): boolean {
   const r = s.sr;
   if (!r) return false;
@@ -705,9 +720,10 @@ function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?
   const smooth = (beh === 'smooth' && canTo)
     || (beh === 'auto' && s.d.defaultView?.getComputedStyle?.(isWin(r) ? s.d.documentElement : r)?.scrollBehavior === 'smooth');
   if (!smooth) {
+    clrPg(s);
     s.pg = true; s.lt = val;
     if (left !== undefined) s.lx = s.rt ? -left : left;
-    queueMicrotask(() => { s.pg = false; });
+    s.pf = rAF(() => { s.pf = 0; s.pg = false; });
   }
   if (canTo) r.scrollTo(lx !== undefined ? { top, left: lx, behavior: beh } : { top, behavior: beh });
   else if (!isWin(r)) { r.scrollTop = top; if (lx !== undefined) r.scrollLeft = lx; }
@@ -717,8 +733,16 @@ function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?
 function shiftScroll(s: VState, d: number, rec?: boolean): void {
   if (!d) return;
   const c = relTop(s);
-  let t = c > 0 || s.p.an === ANCHOR_END ? max(0, c + d) : c;
+  let base = c, dm = -1;
+  // When rows shrink near the end, the browser has already clamped scrollTop
+  // to domMax; apply d against pre-clamp s.lt so we do not double-subtract.
+  if (!rec && d < 0 && c < s.lt) {
+    dm = domMax(s);
+    if (c >= dm - 1.5) base = s.lt;
+  }
+  let t = base > 0 || s.p.an === ANCHOR_END ? max(0, base + d) : base;
   if (rec) { reconcileVp(s, true, true, t); t = s.lt; }
+  if (dm >= 0 && t >= dm - 0.5) return;
   if (t !== c) writeTop(s, t);
 }
 
@@ -1062,7 +1086,7 @@ function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLEle
     gs: [], rm: new Map(), gw: new Map(), le: new Map(),
     me: plan.m === MODE_MEASURED ? mkMeasured(1, sp) : null,
     rl: { o: 0, lp: 0, ik: 0, td: false, rb: false },
-    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, ao: 0, pi: plan.an === ANCHOR_END,
+    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, ao: 0, pi: plan.an === ANCHOR_END, pf: 0,
     oy: 0, ox: 0, lt: 0, lx: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0, sb: 0, si: -1,
     handleEvent: onEv,
   };
@@ -1172,7 +1196,7 @@ function attach(s: VState): void {
 }
 
 function detach(s: VState): void {
-  cancelJump(s); cAF(s.rf); s.rf = 0;
+  cancelJump(s); clrPg(s); cAF(s.rf); s.rf = 0;
   if (s.me) mUnobs(s.me);
   if (s.sr) {
     bindEv(s, s.sr, false); s.rl.td = false; s.sr = null;
@@ -1187,7 +1211,13 @@ function detach(s: VState): void {
 
 function schedScroll(s: VState): void {
   if (s.di || s.su) return;
-  if (s.pg) { s.pg = false; return; }
+  if (s.pg || s.me?.um) {
+    const pg = s.pg;
+    clrPg(s);
+    const cur = relTop(s);
+    if ((pg && abs(cur - s.lt) <= 1.5 && (!s.gr || abs(relLeft(s) - s.lx) <= 1.5))
+      || (cur < s.lt && cur >= domMax(s) - 1.5)) return;
+  }
   if (s.io && !s.vi) { s.pd = true; return; }
   if (s.rf) return;
   s.rf = rAF((now) => {
@@ -1375,9 +1405,10 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
   if (s.st && s.st.i !== sIdx) { removeEntry(s.h, s.rep, s.st.e); s.st = null; }
   if (sIdx >= 0 && !s.st) s.st = mount(sIdx, itemAt(s, sIdx));
 
+  let pd = 0;
   if (s.me && s.sp) {
-    const pd = mPrune(s.me, next, s.ai);
-    if (pd) { if (!s.pi) shiftScroll(s, pd); totP = totPx(s); }
+    pd = mPrune(s.me, next, s.ai);
+    if (pd) totP = totPx(s);
   }
 
   _mv(s.el, s.ss, s.rep.a ? s.rep.a.nextSibling : s.el.firstChild);
@@ -1406,13 +1437,37 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
 
   s.gs.length = gu;
   _mv(s.el, s.es, cur!.nextSibling);
+  const prevLog = rl ? rl.o + rl.lp : s.lt;
+  if (pd) {
+    const prevRl = rl;
+    rl = actRail(s, totP);
+    if (rl && (s.pi || prevLog > 0 || s.p.an === ANCHOR_END)) {
+      railJump(rl, s.pi ? max(0, totP - s.vh) : max(0, prevLog + pd), s.vh, totP);
+      rl.rb = rl.rb || rl.lp !== s.lt;
+    } else if (prevRl && !rl) {
+      prevRl.o = 0; prevRl.rb = false;
+    }
+  }
   applySpacers(s, offOf(s, fi), offOf(s, pe < 0 ? fi : pe), totP, rl);
+  // Apply sparse prune scroll adjustment only after rows and spacers reflect
+  // totP so reading/writing scrollTop cannot clamp against a collapsed DOM.
+  if (pd && !rl) {
+    if (s.pi) toBottom(s);
+    else {
+      const t = prevLog > 0 || s.p.an === ANCHOR_END ? max(0, prevLog + pd) : prevLog;
+      if (t !== s.lt) writeTop(s, t);
+    }
+  }
   s.rm = next; s.ws = rs; s.we = re;
   syncRs(s);
 
   if (s.me) {
     mObs(s.me, s.d, s.rm.values(), (da) => {
       if (s.di || s.su) return;
+      if (s.pi) {
+        const cur = relTop(s);
+        if (cur < domMax(s) - 2 && cur < s.lt - 2) s.pi = false;
+      }
       if (!s.pi && !s.sc) shiftScroll(s, da);
       reconcileVp(s, true);
       if (s.pi) toBottom(s);
@@ -1525,6 +1580,15 @@ function waitRend(h: AotHost): Promise<void> {
   return Promise.resolve();
 }
 
+function waitMeas(s: VState): Promise<void> {
+  return new Promise((res) => {
+    rAF(() => {
+      if (s.di || !s.me?.um) res();
+      else rAF(() => res());
+    });
+  });
+}
+
 async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions = {}): Promise<boolean> {
   if (s.di || s.tt <= 0) return false;
   const jid = ++s.sj, dead = (): boolean => !!s.di || s.sj !== jid;
@@ -1557,9 +1621,15 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
   await waitRend(s.h);
   if (dead()) return false;
   if (s.me) {
-    const ref = offOf(s, ci);
-    if (abs(ref - tOff) > 1 || !s.rm.has(ci)) {
-      const nt = totPx(s), nl = alignTop(ref, szOf(s, ci), vh, align, logTopOf(s), maxS(nt)), nrl = actRail(s, nt);
+    for (let pass = 0; pass < 4; pass++) {
+      if (s.me.um) {
+        await waitMeas(s);
+        if (dead()) return false;
+        if (s.me.um) continue;
+      }
+      const nt = totPx(s), cur = logTopOf(s), nl = alignTop(offOf(s, ci), szOf(s, ci), vh, align, cur, maxS(nt));
+      if (abs(nl - cur) <= 1 && s.rm.has(ci)) break;
+      const nrl = actRail(s, nt);
       writeTop(s, nrl ? railJump(nrl, nl, vh, nt) : nl);
       reconcileVp(s, true);
       await waitRend(s.h);
