@@ -2439,14 +2439,14 @@ test.describe('virtualization E2E', () => {
       const afterAppendGap = gapOf();
       const afterAppendLastVisible = vis(51);
 
-      // Non-scrolling keydown at the bottom must expire independently of scroll delivery so a
-      // later existing-row shrink (with forced layout before RO) preserves the end pin.
+      // Non-scrolling keydown at the bottom must expire after the K.INPUT_MS (200ms) input-recency
+      // window independently of scroll delivery so a later row shrink preserves the end pin.
       const rowToShrink = vp.querySelector('.smsg[data-idx="46"]') as HTMLElement | null;
       if (rowToShrink) {
         rowToShrink.style.height = '180px';
         await waitSettled();
         vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
-        await new Promise((r) => setTimeout(r, 250));
+        await new Promise((r) => setTimeout(r, 250)); // > K.INPUT_MS (200ms)
         rowToShrink.style.height = '26px';
         void vp.offsetHeight;
         void vp.scrollTop;
@@ -2954,22 +2954,35 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
 
       // 21. Repeated superseded jumps while $whenRendered() is pending reuse the single in-flight
-      // render wait instead of accumulating new $whenRendered() completions.
-      let releaseReuse!: () => void;
+      // render wait (no accumulation), and once that reused wait settles the winning jump opens a
+      // fresh observation for its own pending descendant work before resolving and focusing.
+      let releaseReuse1!: () => void;
+      let releaseReuse2!: () => void;
       let reuseRenderCalls = 0;
       host.$whenRendered = ((cb?: () => void) => {
         reuseRenderCalls++;
         if (reuseRenderCalls === 1) {
-          return new Promise<void>((resolve) => { releaseReuse = () => { cb?.(); resolve(); }; });
+          return new Promise<void>((resolve) => { releaseReuse1 = () => { cb?.(); resolve(); }; });
+        }
+        if (reuseRenderCalls === 2) {
+          return new Promise<void>((resolve) => { releaseReuse2 = () => { cb?.(); resolve(); }; });
         }
         return cb ? origWr2(cb) : origWr2();
       }) as typeof host.$whenRendered;
       const rj1 = host.$scrollToIndex(10, { align: 'start', behavior: 'instant', target: 1 });
       const rj2 = host.$scrollToIndex(20, { align: 'start', behavior: 'instant', target: 1 });
-      const rj3 = host.$scrollToIndex(30, { align: 'start', behavior: 'instant', target: 1 });
+      let rj3Settled = false;
+      const rj3 = host.$scrollToIndex(30, { align: 'start', behavior: 'instant', focus: true, target: 1 })
+        .then((v) => { rj3Settled = true; return v; });
       const reuseCallsWhilePending = reuseRenderCalls;
-      releaseReuse();
+      releaseReuse1();
+      await Promise.resolve();
+      await Promise.resolve();
+      const reuseFreshOpened = reuseRenderCalls >= 2;
+      const rj3WaitedForFresh = !rj3Settled;
+      releaseReuse2();
       const [rj1Ok, rj2Ok, rj3Ok] = await Promise.all([rj1, rj2, rj3]);
+      const rj3Focused = host.shadowRoot!.activeElement === liveVp.querySelector('.crow[data-idx="30"]');
       host.$whenRendered = origWr2;
 
       // 22. Outer scroll root with overflow-anchor: none: resizing a preceding banner while a jump
@@ -3053,9 +3066,12 @@ test.describe('virtualization E2E', () => {
         growJumpGap,
         growJumpFocused,
         reuseCallsWhilePending,
+        reuseFreshOpened,
+        rj3WaitedForFresh,
         rj1Ok,
         rj2Ok,
         rj3Ok,
+        rj3Focused,
         bannerJumpOk,
         bannerJumpFocused,
       };
@@ -3108,9 +3124,12 @@ test.describe('virtualization E2E', () => {
     expect(res.growJumpGap).toBeLessThanOrEqual(1);
     expect(res.growJumpFocused).toBe(true);
     expect(res.reuseCallsWhilePending).toBe(1);
+    expect(res.reuseFreshOpened).toBe(true);
+    expect(res.rj3WaitedForFresh).toBe(true);
     expect(res.rj1Ok).toBe(false);
     expect(res.rj2Ok).toBe(false);
     expect(res.rj3Ok).toBe(true);
+    expect(res.rj3Focused).toBe(true);
     expect(res.bannerJumpOk).toBe(true);
     expect(res.bannerJumpFocused).toBe(true);
 

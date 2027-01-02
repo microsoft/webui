@@ -72,6 +72,8 @@ const enum K {
   ANCHOR_END = 1,
   CK_LIST = 1,
   CK_TBODY = 2,
+  // User-input recency window (ms) that suppresses bottom-clamp detection on the immediate scroll frame.
+  INPUT_MS = 200,
 }
 
 export const VIRTUAL_BASE_CSS =
@@ -1012,7 +1014,7 @@ function schedScroll(s: VState, ev?: boolean): void {
     chkOwn(s, cur);
     if (s.sv > 0 && (cur > 0 || s.el.clientHeight > 0)) s.sv = 0;
     if (s.gr) s.lx = relLeft(s);
-    const dt = max(1, now - s.ts), ui = nowMs() - s.ui < 200;
+    const dt = max(1, now - s.ts), ui = nowMs() - s.ui < K.INPUT_MS;
     s.ui = 0;
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
     s.pv = cur === 0 && s.lt > 0 ? s.lt : 0;
@@ -1251,7 +1253,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
     rl = actRail(s, totP);
     if (s.pi || prevLog > 0 || s.p.an === K.ANCHOR_END) {
       pt = s.pi ? max(0, totP - s.vh) : max(0, prevLog + pd);
-      if (rl) { railJump(s, pt, totP, had && !s.pi); rl.rb = rl.rb || rl.lp !== s.lt; }
+      if (rl) { railJump(s, pt, totP, had && !s.pi); rl.rb ||= rl.lp !== s.lt; }
     }
     if (had && !rl) { s.rl.o = 0; s.rl.rb = false; }
   }
@@ -1347,7 +1349,7 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
       tgt = max(0, top + layH(s.el) - befH);
     }
     const rNow = actRail(s, nExt);
-    const nearEnd = !past && (ext !== nExt || !!me) && top + s.vh >= min(ext, nExt);
+    const nearEnd = !past && (ext !== nExt || me) && top + s.vh >= min(ext, nExt);
     if ((rNow || tgt !== top || nearEnd) && outer.scrollTop !== s.oy + tgt) writeTop(s, tgt);
     if (rNow) reconcileVp(s, true, true, tgt, full);
   } else if (!s.pi && shift) {
@@ -1398,15 +1400,15 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
       : off + sz > cur + vh ? (sz > vh ? off : end) : cur;
     return cl(n, max(0, tot - vh));
   };
-  const wait = (raf?: boolean): Promise<void> => new Promise((res) => {
+  const wait = (raf?: boolean): Promise<boolean> => new Promise((res) => {
     let id = 0;
-    const done = (): void => { if (s.rw !== done) return; s.rw = null; cAF(id); res(); };
+    const re = !raf && !!s.rp, done = (): void => { if (s.rw !== done) return; s.rw = null; cAF(id); res(re); };
     s.rw = done;
     if (raf) { id = rAF(done); return; }
     const fn = (s.h as unknown as { $whenRendered?: (cb?: () => void) => Promise<void> }).$whenRendered;
     if (typeof fn === 'function') {
       try {
-        if (!s.rp) {
+        if (!re) {
           const p = s.rp = fn.call(s.h, NOOP);
           const fin = (): void => { if (s.rp === p) { s.rp = null; s.rw?.(); } };
           void p.then(fin, fin);
@@ -1454,7 +1456,7 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
       if (emitRange(s, ci, hi, ci, hi)) return false;
       if (!hasItem(s, ci) && (!await new Promise<boolean>((res) => { s.sw = { i: ci, r: res }; }) || s.sj !== jid)) return false;
     }
-    await wait();
+    while (await wait()) if (!ok()) return false;
     if (!ok()) return false;
     if (s.me) {
       let idle = 0;
