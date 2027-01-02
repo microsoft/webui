@@ -884,7 +884,7 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
             shell.entry_id
         )));
     }
-    validate_boundaries(&shell.boundaries, shell.directory.len())?;
+    validate_boundaries(&shell.boundaries, shell.directory.len(), &shell.catalog)?;
     validate_shard_record_counts(&shell.directory, &shell.shards)?;
 
     let expected_shell_records = shell
@@ -1116,22 +1116,75 @@ fn validate_edge_words(
     Ok(())
 }
 
-fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Result<()> {
-    let mut seen_ids = HashSet::with_capacity(boundaries.len());
+fn validate_boundaries(
+    boundaries: &[ShardBoundaryInfo],
+    dir_len: usize,
+    catalog: &CompactProtocol,
+) -> Result<()> {
+    let mut seen_ids = HashSet::with_capacity(boundaries.len().max(catalog.boundaries.len()));
+    for cat_boundary in &catalog.boundaries {
+        if !seen_ids.insert(cat_boundary.declaration_id) {
+            return Err(shard_validation_error(format!(
+                "duplicate catalog boundary declaration_id {}",
+                cat_boundary.declaration_id
+            )));
+        }
+    }
+    seen_ids.clear();
+
     let mut seen_owner_names = HashSet::with_capacity(boundaries.len());
-    for info in boundaries {
+    for (idx, info) in boundaries.iter().enumerate() {
         if !seen_ids.insert(info.declaration_id) {
             return Err(shard_validation_error(format!(
                 "duplicate boundary declaration_id {}",
                 info.declaration_id
             )));
         }
+        let owner_idx = usize::try_from(info.owner_slot).unwrap_or(usize::MAX);
         if usize::try_from(info.record_slot).unwrap_or(usize::MAX) >= dir_len
-            || usize::try_from(info.owner_slot).unwrap_or(usize::MAX) >= dir_len
+            || owner_idx >= dir_len
         {
             return Err(shard_validation_error(format!(
                 "boundary declaration {} slot out of range",
                 info.declaration_id
+            )));
+        }
+        let Some(&(owner_name_id, _)) = catalog.named_roots.get(owner_idx) else {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} owner_slot {} must reference a named root (named_roots={})",
+                info.declaration_id,
+                info.owner_slot,
+                catalog.named_roots.len()
+            )));
+        };
+        let cat_boundary = catalog
+            .boundaries
+            .get(idx)
+            .filter(|b| b.declaration_id == info.declaration_id)
+            .or_else(|| {
+                catalog
+                    .boundaries
+                    .iter()
+                    .find(|b| b.declaration_id == info.declaration_id)
+            })
+            .ok_or_else(|| {
+                shard_validation_error(format!(
+                    "boundary declaration {} is missing from shell catalog boundaries",
+                    info.declaration_id
+                ))
+            })?;
+        if cat_boundary.owner_frag.0 != info.owner_slot
+            || catalog.str(cat_boundary.owner_name) != catalog.str(owner_name_id)
+            || catalog.str(cat_boundary.name) != info.name
+        {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} summary (owner_slot={}, name=`{}`) mismatches catalog boundary (owner_frag={}, owner_name=`{}`, name=`{}`)",
+                info.declaration_id,
+                info.owner_slot,
+                info.name,
+                cat_boundary.owner_frag.0,
+                catalog.str(cat_boundary.owner_name),
+                catalog.str(cat_boundary.name)
             )));
         }
         if info.name.trim().is_empty() || !seen_owner_names.insert((info.owner_slot, &info.name)) {
@@ -2415,5 +2468,135 @@ mod tests {
         let mut valid_meta = Vec::new();
         encode_shell_meta(&shell, &mut valid_meta).expect("encode valid meta");
         assert!(decode_protocol_shell(&wrap_shell(&non_dense_catalog, &valid_meta)).is_err());
+    }
+
+    #[test]
+    fn decode_protocol_shell_rejects_unnamed_or_mismatched_boundary_owner() {
+        use crate::{ConditionExpr, WebUIFragmentBoundary};
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: true,
+                fragments: vec![
+                    WebUIFragment::if_cond(ConditionExpr::identifier("ok"), "if-0"),
+                    WebUIFragment {
+                        fragment: Some(crate::web_ui_fragment::Fragment::Boundary(Box::new(
+                            WebUIFragmentBoundary {
+                                declaration_id: 0,
+                                owner_fragment_id: "index.html".to_string(),
+                                name: "feed".to_string(),
+                                key: None,
+                                may_repeat: false,
+                                deferrable: false,
+                                fallback_fragment_id: String::new(),
+                            },
+                        ))),
+                    },
+                    WebUIFragment::raw("<p>hi</p>"),
+                    WebUIFragment {
+                        fragment: Some(crate::web_ui_fragment::Fragment::BoundaryEnd(0)),
+                    },
+                ],
+            },
+        );
+        fragments.insert(
+            "other-root".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw("<p>other</p>")],
+            },
+        );
+        fragments.insert(
+            "if-0".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw("<span>branch</span>")],
+            },
+        );
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.build_id =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+
+        // Two named roots (`index.html`=0, `other-root`=1) followed by unnamed `if-0`=2.
+        let sorted_ids = vec![
+            "index.html".to_string(),
+            "other-root".to_string(),
+            "if-0".to_string(),
+        ];
+        let owners = vec![0u32, 0, 0];
+        let lowered = lower_sharded_ir(&ir, &sorted_ids, &owners, 0).expect("lower");
+        let base_shell = ProtocolShell {
+            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+            catalog: lowered.catalog,
+            entry_id: "index.html".to_string(),
+            shell_global_slots: lowered.shell_global_slots,
+            directory: vec![
+                ShardFragmentInfo {
+                    fragment_id: "index.html".to_string(),
+                    owner_shard: 0,
+                    local_slot: 0,
+                    edge_words: vec![0, ShardEdgeKind::If as u32, 2],
+                    flags: SHARD_FLAG_CONTAINS_BOUNDARY,
+                    fragment_count: 4,
+                },
+                ShardFragmentInfo {
+                    fragment_id: "other-root".to_string(),
+                    owner_shard: 0,
+                    local_slot: 1,
+                    edge_words: Vec::new(),
+                    flags: 0,
+                    fragment_count: 1,
+                },
+                ShardFragmentInfo {
+                    fragment_id: String::new(),
+                    owner_shard: 0,
+                    local_slot: 2,
+                    edge_words: Vec::new(),
+                    flags: 0,
+                    fragment_count: 1,
+                },
+            ],
+            shards: Vec::new(),
+            boundaries: vec![ShardBoundaryInfo {
+                declaration_id: 0,
+                record_slot: 0,
+                owner_slot: 0,
+                name: "feed".to_string(),
+                may_emit_link: false,
+                hydration_class: ShardBoundaryClass::StaticScriptless as i32,
+            }],
+            has_virtual_repeats: false,
+            misplaced_streaming_root_openings: false,
+            message_masks: lowered.message_masks,
+        };
+        let valid_bytes = encode_protocol_shell_deterministic(&base_shell).expect("valid shell");
+        assert!(decode_protocol_shell(&valid_bytes).is_ok());
+
+        // 1. Boundary summary pointing `owner_slot` to unnamed slot 2 must be rejected.
+        let mut unnamed_owner = base_shell.clone();
+        unnamed_owner.boundaries[0].owner_slot = 2;
+        let bytes = encode_shell_v2(&unnamed_owner).expect("encode unnamed owner");
+        let err = decode_protocol_shell(&bytes)
+            .expect_err("unnamed boundary owner_slot must fail")
+            .to_string();
+        assert!(
+            err.contains("named root"),
+            "expected named-root rejection error, got: {err}"
+        );
+
+        // 2. Boundary summary pointing `owner_slot` to wrong named root (`other-root`=1)
+        //    mismatching `catalog.boundaries[0].owner_frag=0` must be rejected.
+        let mut mismatched_owner = base_shell;
+        mismatched_owner.boundaries[0].owner_slot = 1;
+        let bytes = encode_shell_v2(&mismatched_owner).expect("encode mismatched owner");
+        let err = decode_protocol_shell(&bytes)
+            .expect_err("mismatched boundary owner_slot must fail")
+            .to_string();
+        assert!(
+            err.contains("mismatches catalog boundary"),
+            "expected catalog mismatch error, got: {err}"
+        );
     }
 }
