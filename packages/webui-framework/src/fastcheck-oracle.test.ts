@@ -1109,4 +1109,274 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       else Object.defineProperty(globalThis, 'Element', { configurable: true, value: prevEl });
     }
   });
+
+  test('stateful fast-check global-listener lifecycle model preserves exact registration and zero detached delivery across <if>, <for>, virtual/sticky, lazy, failed mounts, and adoption', async () => {
+    interface TargetEntry {
+      type: string;
+      listener: EventListenerObject;
+      capture: boolean;
+    }
+    class ModelTarget {
+      readonly regs: TargetEntry[] = [];
+      addEventListener(type: string, listener: EventListenerObject, opts?: boolean | AddEventListenerOptions): void {
+        const capture = typeof opts === 'boolean' ? opts : !!opts?.capture;
+        if (!this.regs.some(r => r.type === type && r.listener === listener && r.capture === capture)) {
+          this.regs.push({ type, listener, capture });
+        }
+      }
+      removeEventListener(type: string, listener: EventListenerObject, opts?: boolean | AddEventListenerOptions): void {
+        const capture = typeof opts === 'boolean' ? opts : !!opts?.capture;
+        const idx = this.regs.findIndex(r => r.type === type && r.listener === listener && r.capture === capture);
+        if (idx >= 0) this.regs.splice(idx, 1);
+      }
+      dispatch(type: string): void {
+        const ev = { type } as Event;
+        for (const r of [...this.regs]) if (r.type === type) r.listener.handleEvent(ev);
+      }
+    }
+    class ModelDoc extends ModelTarget {
+      defaultView: ModelTarget | null;
+      readyState = 'complete';
+      constructor(win: ModelTarget | null) { super(); this.defaultView = win; }
+      getElementById(): null { return null; }
+      createDocumentFragment(): unknown { return { nodeType: 11, firstChild: null, ownerDocument: this }; }
+    }
+
+    type GlobalOp =
+      | { kind: 'connect' }
+      | { kind: 'disconnect' }
+      | { kind: 'drain' }
+      | { kind: 'destroy' }
+      | { kind: 'toggleCond' }
+      | { kind: 'setRows'; count: number }
+      | { kind: 'toggleSticky' }
+      | { kind: 'completeLazy' }
+      | { kind: 'failMount' }
+      | { kind: 'adopt'; target: 0 | 1 | 2 };
+
+    const arbGlobalOp: fc.Arbitrary<GlobalOp> = fc.oneof(
+      fc.constant({ kind: 'connect' as const }),
+      fc.constant({ kind: 'disconnect' as const }),
+      fc.constant({ kind: 'drain' as const }),
+      fc.constant({ kind: 'destroy' as const }),
+      fc.constant({ kind: 'toggleCond' as const }),
+      fc.record({ kind: fc.constant('setRows' as const), count: fc.integer({ min: 0, max: 3 }) }),
+      fc.constant({ kind: 'toggleSticky' as const }),
+      fc.constant({ kind: 'completeLazy' as const }),
+      fc.constant({ kind: 'failMount' as const }),
+      fc.record({ kind: fc.constant('adopt' as const), target: fc.constantFrom(0 as const, 1 as const, 2 as const) }),
+    );
+
+    const { _evs, _vw } = await import('./element/dom.js');
+    const { _db, disposeView } = await import('./element/diff.js');
+    const { AotElement } = await import('./element.js');
+    const { aotVirtualEngine, setAotVirtualEngine } = await import('./virtual-contract.js');
+    const prevVirtualEngine = aotVirtualEngine;
+    const noopPatch = (): void => {};
+
+    setAotVirtualEngine({
+      hydrate: () => false,
+      sync: () => false,
+      scrollToIndex: async () => false,
+      scrollToKey: async () => false,
+      dispose(h, rep) {
+        if (rep.f === 1) {
+          if (rep.vst) { disposeView(h, rep.vst, false); rep.vst = undefined; }
+          for (const child of rep.rs) if (child) disposeView(h, child, false);
+        }
+      },
+    });
+    try {
+      await fc.assert(
+        fc.asyncProperty(fc.array(arbGlobalOp, { minLength: 1, maxLength: 35 }), async ops => {
+          const winA = new ModelTarget();
+          const docA = new ModelDoc(winA);
+          const winB = new ModelTarget();
+          const docB = new ModelDoc(winB);
+          const inertDoc = new ModelDoc(null);
+          const docs = [docA, docB, inertDoc] as const;
+          const wins = [winA, winB] as const;
+
+          let delivered = 0;
+          let currentDocIdx: 0 | 1 | 2 = 0;
+          let connected = false;
+          let rootView: AotView | null = null;
+          const getRoot = (): AotView | null => rootView;
+          let condView: AotView | undefined;
+          let lazyView: AotView | undefined;
+          let stickyView: AotView | undefined;
+          let rowViews: AotView[] = [];
+
+          const host = Object.create(AotElement.prototype) as InstanceType<typeof AotElement> & {
+            onWin(): void;
+            onDoc(): void;
+          };
+          const setConn = (v: boolean): void => {
+            (host as unknown as { isConnected: boolean }).isConnected = v;
+          };
+          Object.defineProperty(host, 'ownerDocument', {
+            configurable: true,
+            get: () => docs[currentDocIdx],
+          });
+          setConn(false);
+          host.onWin = () => { delivered++; };
+          host.onDoc = () => { delivered++; };
+
+          const mountRoot = (): void => {
+            const rv = _vw(null, void 0, void 0, 0, 2, 1, noopPatch);
+            _evs(host, rv, void 0, host, null, [-3, 'resize', 'onWin', 0, 2]);
+            rv.rp[0] = {
+              f: 1,
+              b: { h: { h: '' }, m: () => rv, y: () => rv, p: noopPatch },
+              iv: 'x',
+              k: 0,
+              c: null,
+              a: null,
+              o: rv,
+              col: 'xs',
+              rs: rowViews,
+              ks: [],
+              nk: [],
+              vh: {},
+            };
+            rootView = rv;
+            (host as unknown as { $r: AotView | null; $h: boolean }).$r = rv;
+            (host as unknown as { $h: boolean }).$h = true;
+          };
+
+          const clearChildRefs = (): void => {
+            rootView = null;
+            condView = undefined;
+            lazyView = undefined;
+            stickyView = undefined;
+            rowViews = [];
+          };
+
+          for (const op of ops) {
+            const rv = getRoot();
+            switch (op.kind) {
+              case 'connect':
+                if (!connected) {
+                  connected = true;
+                  setConn(true);
+                  if (!rv) mountRoot();
+                  else host.connectedCallback();
+                }
+                break;
+              case 'disconnect':
+                if (connected) {
+                  connected = false;
+                  setConn(false);
+                  host.disconnectedCallback();
+                }
+                break;
+              case 'drain':
+                await Promise.resolve();
+                await Promise.resolve();
+                if (!(host as unknown as { $r: AotView | null }).$r) clearChildRefs();
+                break;
+              case 'destroy':
+                connected = false;
+                setConn(false);
+                host.$destroy();
+                clearChildRefs();
+                break;
+              case 'toggleCond':
+                if (connected && rv) {
+                  if (condView) {
+                    disposeView(host, condView, false);
+                    rv.cd[0] = undefined;
+                    condView = undefined;
+                  } else {
+                    condView = _vw(null, void 0, rv, 0, 0, 0, noopPatch);
+                    _evs(host, condView, void 0, host, null, [-2, 'keydown', 'onDoc', 0, 1]);
+                    rv.cd[0] = condView;
+                  }
+                }
+                break;
+              case 'setRows':
+                if (connected && rv && rv.rp[0]?.f === 1) {
+                  while (rowViews.length > op.count) {
+                    disposeView(host, rowViews.pop()!, false);
+                  }
+                  while (rowViews.length < op.count) {
+                    const row = _vw(null, void 0, rv, 0, 0, 0, noopPatch);
+                    _evs(host, row, void 0, host, null, [-3, 'resize', 'onWin', 0, 0]);
+                    rowViews.push(row);
+                  }
+                }
+                break;
+              case 'toggleSticky':
+                if (connected && rv && rv.rp[0]?.f === 1) {
+                  if (stickyView) {
+                    disposeView(host, stickyView, false);
+                    stickyView = undefined;
+                  } else {
+                    stickyView = _vw(null, void 0, rv, 0, 0, 0, noopPatch);
+                    _evs(host, stickyView, void 0, host, null, [-2, 'keydown', 'onDoc', 0, 0]);
+                  }
+                  rv.rp[0].vst = stickyView;
+                }
+                break;
+              case 'completeLazy':
+                if (connected && rv && !lazyView) {
+                  const lzSpec = _db(0, 0, [0, 0, 0, 0, 0, 0, 0, [-2, 'keydown', 'onDoc', 0, 0]]);
+                  lazyView = lzSpec.y(host, host as unknown as Node, void 0);
+                  rv.cd[1] = lazyView;
+                }
+                break;
+              case 'failMount':
+                if (connected) {
+                  const boomSpec = _db(0, 0, [0, 0, 0, 0, 0, 0, 0, [-3, 'resize', 'onWin', 0, 0, -2, 'keydown', 'onDoc', 0, 0]]);
+                  boomSpec.p = () => { throw new Error('model-mount-fail'); };
+                  try { boomSpec.m(host, void 0, void 0, null); } catch { /* expected */ }
+                }
+                break;
+              case 'adopt':
+                currentDocIdx = op.target;
+                if (connected && rv) {
+                  host.disconnectedCallback();
+                  host.connectedCallback();
+                }
+                break;
+            }
+
+            // Expected live binding counts.
+            const liveRoot = getRoot();
+            const liveWin: number = connected && liveRoot ? 1 + rowViews.length : 0;
+            const liveDoc: number = connected && liveRoot
+              ? (condView ? 1 : 0) + (lazyView ? 1 : 0) + (stickyView ? 1 : 0)
+              : 0;
+            const curDoc: ModelDoc = docs[currentDocIdx];
+            const curWin: ModelTarget | null = curDoc.defaultView;
+
+            // Invariant 1: exact registration counts on current targets and 0 on all stale targets.
+            for (const d of docs) {
+              assert.equal(d.regs.length, d === curDoc ? liveDoc : 0, `unexpected doc registrations on op ${op.kind}`);
+            }
+            for (const w of wins) {
+              assert.equal(w.regs.length, w === curWin ? liveWin : 0, `unexpected win registrations on op ${op.kind}`);
+            }
+
+            // Invariant 2: dispatching on all windows/documents yields 0 while disconnected/disposed
+            // and exact live counts while connected.
+            delivered = 0;
+            for (const w of wins) w.dispatch('resize');
+            for (const d of docs) d.dispatch('keydown');
+            const expectedDeliveries = (curWin ? liveWin : 0) + liveDoc;
+            assert.equal(delivered, expectedDeliveries, `delivery mismatch on op ${op.kind}`);
+          }
+
+          // Clean teardown leaves zero registrations anywhere.
+          host.$destroy();
+          for (const d of docs) assert.equal(d.regs.length, 0);
+          for (const w of wins) assert.equal(w.regs.length, 0);
+          assert.equal(host.$g, undefined);
+        }),
+        { numRuns: 150, seed: 0x910b_a1e5 },
+      );
+    } finally {
+      setAotVirtualEngine(prevVirtualEngine as NonNullable<typeof prevVirtualEngine>);
+    }
+  });
 });

@@ -544,6 +544,9 @@ fn emit_typed_predicate(pred: &Predicate, scope: &TypedScope, as_result: bool) -
             PredicateOperand::Integer(n) => {
                 format!("(aot::typed::ValueProbe({left}).webui_eq_i64({n}_i64)){neg}")
             }
+            PredicateOperand::Uint(n) => {
+                format!("(aot::typed::ValueProbe({left}).webui_eq_u64({n}_u64)){neg}")
+            }
             PredicateOperand::Float(f) => {
                 format!("(aot::typed::ValueProbe({left}).webui_eq_f64({f:?}_f64)){neg}")
             }
@@ -572,6 +575,10 @@ fn emit_typed_predicate(pred: &Predicate, scope: &TypedScope, as_result: bool) -
     match PredicateOperand::classify(&pred.right) {
         PredicateOperand::Integer(n) => {
             format!("aot::typed::ValueProbe({left}).webui_cmp_ordered_i64({n}_i64, {op_tok})")
+        }
+        PredicateOperand::Uint(n) => {
+            let rf = n as f64;
+            format!("aot::typed::ValueProbe({left}).webui_cmp_ordered_f64({rf:?}_f64, {op_tok})")
         }
         PredicateOperand::Float(f) if f.is_finite() => {
             format!("aot::typed::ValueProbe({left}).webui_cmp_ordered_f64({f:?}_f64, {op_tok})")

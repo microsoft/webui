@@ -77,6 +77,7 @@ pub(crate) struct StaticI18nInit {
 #[derive(Debug, Clone)]
 pub(crate) enum PlanAtom {
     Int(i64),
+    Uint(u64),
     Float(f64),
     Str(String),
     Bool(bool),
@@ -188,12 +189,13 @@ pub(crate) enum EventArg {
     Null,
 }
 
-/// Compiled event binding on one target element.
+/// Compiled event binding on one target element (or global sentinel:
+/// `-2` = `host.ownerDocument`, `-3` = `host.ownerDocument.defaultView`).
 #[derive(Debug, Clone)]
 pub(crate) struct EventBindingMeta {
     pub(crate) handler: String,
     pub(crate) args: Vec<EventArg>,
-    pub(crate) target: usize,
+    pub(crate) target: isize,
 }
 
 /// Compiled grouped element event (`eg[i]`).
@@ -253,6 +255,51 @@ impl BlockMeta {
             || !self.repeats.is_empty()
             || !self.events.is_empty()
             || !self.refs.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn has_dom_events(&self) -> bool {
+        self.events
+            .iter()
+            .any(|eg| eg.bindings.iter().any(|b| b.target >= 0))
+    }
+
+    #[must_use]
+    pub(crate) fn has_global_events(&self) -> bool {
+        self.events
+            .iter()
+            .any(|eg| eg.bindings.iter().any(|b| b.target < 0))
+    }
+
+    #[must_use]
+    pub(crate) fn has_dom_bindings(&self) -> bool {
+        !self.texts.is_empty()
+            || !self.attrs.is_empty()
+            || !self.conds.is_empty()
+            || !self.repeats.is_empty()
+            || self.has_dom_events()
+            || !self.refs.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn is_empty_global_event_block(&self) -> bool {
+        is_only_i18n_placeholders(&self.html)
+            && self.conds.is_empty()
+            && self.repeats.is_empty()
+            && self.has_global_events()
+            && self.i18n_inits.iter().all(|init| {
+                matches!(init.target, StaticI18nTarget::ChildNode(_))
+                    && init
+                        .parts
+                        .iter()
+                        .all(|p| !matches!(p, AttrPart::Static(s) if !s.is_empty()))
+            })
+            && self.texts.iter().all(|t| {
+                !t.raw
+                    && t.parts
+                        .iter()
+                        .all(|p| !matches!(p, AttrPart::Static(s) if !s.is_empty()))
+            })
     }
 
     #[must_use]
@@ -676,7 +723,9 @@ fn validate_block_refs(
         }
         for eg in &block.events {
             for b in &eg.bindings {
-                check_el(b.target, "event")?;
+                if let Ok(idx) = usize::try_from(b.target) {
+                    check_el(idx, "event")?;
+                }
             }
         }
         for init in &block.i18n_inits {
@@ -898,6 +947,32 @@ fn as_isize(v: &Value, ctx: &str) -> Result<isize, CodegenError> {
         .map_err(|_| CodegenError::InvalidProtocol(format!("integer overflow in {ctx}")))
 }
 
+fn is_only_i18n_placeholders(mut html: &str) -> bool {
+    while !html.is_empty() {
+        if let Some(rest) = html
+            .strip_prefix("&#x200b;")
+            .or_else(|| html.strip_prefix('\u{200b}'))
+            .or_else(|| html.strip_prefix("<!---->"))
+        {
+            html = rest;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn as_event_target(v: &Value, ctx: &str) -> Result<isize, CodegenError> {
+    let target = as_isize(v, ctx)?;
+    if target >= 0 || target == -2 || target == -3 {
+        Ok(target)
+    } else {
+        Err(CodegenError::InvalidProtocol(format!(
+            "invalid event target {target} in {ctx}"
+        )))
+    }
+}
+
 fn parse_usize_vec(
     tag: &str,
     label: &str,
@@ -1115,6 +1190,8 @@ fn parse_condition(val: &Value, ctx: &str) -> Result<PlannedCond, CodegenError> 
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     plan.push(PlanAtom::Int(i));
+                } else if let Some(u) = n.as_u64() {
+                    plan.push(PlanAtom::Uint(u));
                 } else if let Some(f) = n.as_f64() {
                     plan.push(PlanAtom::Float(f));
                 } else {
@@ -1513,7 +1590,7 @@ fn parse_event_groups(
                 })?
                 .to_owned();
             let args = parse_event_args(&bt[1], "eg.args")?;
-            let target = as_usize(&bt[2], "eg.target")?;
+            let target = as_event_target(&bt[2], "eg.target")?;
             bindings.push(EventBindingMeta {
                 handler,
                 args,
@@ -1818,5 +1895,37 @@ mod tests {
             "tx": [[[1, 0, 0], [{"m": {"key": "unsafe", "args": []}}], 1]]
         }"#;
         assert!(parse_component_meta("bad-raw", raw_msg).is_err());
+    }
+
+    #[test]
+    fn parses_global_event_targets_and_rejects_invalid_negative_targets() {
+        let valid = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "eg": [
+                ["resize", [["onResize", [["e"]], -3, 1]], 2],
+                ["keydown", [["onKey", [["e"]], -2, 1]], 1]
+            ]
+        }"#;
+        let Ok(meta) = parse_component_meta("global-host", valid) else {
+            panic!("expected -2/-3 global event targets to parse");
+        };
+        assert_eq!(meta.root.events.len(), 2);
+        assert_eq!(meta.root.events[0].bindings[0].target, -3);
+        assert_eq!(meta.root.events[0].flags, 2);
+        assert_eq!(meta.root.events[1].bindings[0].target, -2);
+        assert_eq!(meta.root.events[1].flags, 1);
+        assert!(meta.root.has_inner_bindings());
+        assert!(!meta.root.has_dom_bindings());
+
+        for bad_target in [-1, -4, -99] {
+            let invalid = format!(
+                r#"{{"v":8,"h":"<div></div>","eg":[["resize",[["onResize",[],{bad_target}]]]]}}"#
+            );
+            assert!(
+                parse_component_meta("bad-target", &invalid).is_err(),
+                "expected invalid negative target {bad_target} to be rejected"
+            );
+        }
     }
 }

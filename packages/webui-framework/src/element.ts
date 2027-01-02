@@ -772,6 +772,7 @@ export class AotElement extends HTMLElement implements AotHost {
   declare $pr: Set<string> | undefined;
   declare $ds: Record<string, unknown> | undefined;
   declare $x: boolean | undefined;
+  declare $g: ((this: AotHost) => void) | undefined;
   declare private $dp: number | string | string[] | null | undefined;
   declare [RENDER_PENDING]?: number;
   declare private $dq: number;
@@ -863,6 +864,7 @@ export class AotElement extends HTMLElement implements AotHost {
   }
 
   connectedCallback(): void {
+    this.$g?.();
     const dq = this.$dq;
     if (dq) {
       this.$dq = 0;
@@ -1602,6 +1604,7 @@ function finishDisconnect(el: AotElement): void {
     if (el['$h']) el['$dq'] |= 2;
     return;
   }
+  el.$g?.();
   if (
     (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
     && el['$lm']

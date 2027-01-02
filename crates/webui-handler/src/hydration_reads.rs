@@ -676,7 +676,6 @@ pub(crate) fn select_checked<'a, 'b>(
     if !has_narrow_roots(protocol, tags.clone(), whole) {
         return Ok(None);
     }
-    let hr = &protocol.hydration_reads;
     let mut plans = Vec::new();
     let mut owners = HashSet::new();
     let mut active_lazy = (!allow_lazy_updates).then(HashSet::new);
@@ -701,6 +700,19 @@ pub(crate) fn select_checked<'a, 'b>(
         }
     }
 
+    select_plan_roots(protocol, plans, active_lazy, whole, check_root_count)
+}
+
+// Keep the plan walk independent of each caller's tag iterator in WASM.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn select_plan_roots<'a>(
+    protocol: &'a CompactProtocol,
+    plans: Vec<&'a CompactReadPlan>,
+    active_lazy: Option<HashSet<&'a str>>,
+    whole: KeyView<'_>,
+    check_root_count: impl Fn(usize) -> Result<()>,
+) -> Result<Option<ReadSelection<'a>>> {
+    let hr = &protocol.hydration_reads;
     let mut roots: Vec<(&str, Vec<Selector<'_>>)> = Vec::new();
     let mut search = EventSearch::default();
     for &plan in &plans {

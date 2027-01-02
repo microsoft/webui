@@ -14,12 +14,27 @@ use super::{
 use crate::enums::{CssStrategy, StateProjectionMode};
 
 #[inline]
-fn read_str_id(input: &mut &[u8], strings: &StringPool) -> Result<StrId, WupError> {
+pub(super) fn read_str_id(input: &mut &[u8], strings: &StringPool) -> Result<StrId, WupError> {
     let id = StrId(read_varint(input)?);
     if !strings.contains(id) {
         return Err(WupError::OutOfBoundsId);
     }
     Ok(id)
+}
+
+pub(super) fn read_str_ids(
+    input: &mut &[u8],
+    strings: &StringPool,
+    count: usize,
+) -> Result<Box<[StrId]>, WupError> {
+    if count > input.len() || count > (isize::MAX as usize) / size_of::<StrId>() {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        ids.push(read_str_id(input, strings)?);
+    }
+    Ok(ids.into_boxed_slice())
 }
 
 #[inline]
@@ -53,13 +68,10 @@ pub(crate) fn decode_named_roots_sec(
     if n.saturating_mul(2) > input.len() {
         return Err(WupError::UnexpectedEof);
     }
-    let mut names = Vec::with_capacity(n);
-    for _ in 0..n {
-        names.push(read_str_id(input, strings)?);
-    }
+    let names = read_str_ids(input, strings, n)?;
     check_sorted_unique(&names, strings)?;
     let mut out = Vec::with_capacity(n);
-    for name in names {
+    for &name in &names {
         let slot = read_varint(input)?;
         if (slot as usize) >= slot_count {
             return Err(WupError::OutOfBoundsId);
@@ -74,14 +86,7 @@ pub(crate) fn decode_str_list_sec(
     strings: &StringPool,
 ) -> Result<Box<[StrId]>, WupError> {
     let n = read_varint(input)? as usize;
-    if n > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        out.push(read_str_id(input, strings)?);
-    }
-    Ok(out.into_boxed_slice())
+    read_str_ids(input, strings, n)
 }
 
 pub(crate) type ComponentsPair = (Box<[CompactComponent]>, Box<[StrId]>);
@@ -97,99 +102,95 @@ pub(crate) fn decode_components_sec(
 ) -> Result<ComponentsPair, WupError> {
     let n = read_varint(input)? as usize;
     let mask = read_u8(input)?;
-    if (mask & !0x1f) != 0 || n.saturating_mul(2) > input.len() {
+    if (mask & !0x1f) != 0 {
         return Err(WupError::InvalidFlag);
     }
-    let mut tags = Vec::with_capacity(n);
-    for _ in 0..n {
-        tags.push(read_str_id(input, strings)?);
-    }
-    check_sorted_unique(&tags, strings)?;
-
-    let mut flags = Vec::with_capacity(n);
-    for _ in 0..n {
-        let f = read_varint(input)?;
-        if f > u32::from(u16::MAX) || (f & !0x3fff) != 0 {
-            return Err(WupError::InvalidFlag);
-        }
-        if (f & 0b11) == 3 || ((f >> 5) & 0b111) > 4 {
-            return Err(WupError::InvalidFlag);
-        }
-        flags.push(u16::try_from(f).unwrap_or(0));
-    }
-
-    let templates = read_opt_str_column(input, strings, n, (mask & (1 << 0)) != 0)?;
-    let css = read_opt_str_column(input, strings, n, (mask & (1 << 1)) != 0)?;
-    let css_href = read_opt_str_column(input, strings, n, (mask & (1 << 2)) != 0)?;
-
-    let mut keys = Vec::new();
-    let hyd_spans = read_key_spans(input, strings, n, (mask & (1 << 3)) != 0, &mut keys)?;
-    let nav_spans = read_key_spans(input, strings, n, (mask & (1 << 4)) != 0, &mut keys)?;
-
-    let mut comps = Vec::with_capacity(n);
-    for i in 0..n {
-        comps.push(CompactComponent {
-            tag: tags[i],
-            template: templates[i],
-            css: css[i],
-            css_href: css_href[i],
-            flags: flags[i],
-            hydration_keys_start: hyd_spans[i].0,
-            hydration_keys_len: hyd_spans[i].1,
-            navigation_keys_start: nav_spans[i].0,
-            navigation_keys_len: nav_spans[i].1,
-        });
-    }
-    Ok((comps.into_boxed_slice(), keys.into_boxed_slice()))
-}
-
-fn read_opt_str_column(
-    input: &mut &[u8],
-    strings: &StringPool,
-    n: usize,
-    present: bool,
-) -> Result<Vec<StrId>, WupError> {
-    if !present {
-        return Ok(vec![StrId::EMPTY; n]);
-    }
-    if n > input.len() {
+    // Each component needs a tag, flags and one ID or length per present column.
+    let columns = 2 + mask.count_ones() as usize;
+    if n > input.len() / columns || n > (isize::MAX as usize) / size_of::<CompactComponent>() {
         return Err(WupError::UnexpectedEof);
     }
-    let mut col = Vec::with_capacity(n);
-    for _ in 0..n {
-        col.push(read_str_id(input, strings)?);
+    let tags = read_str_ids(input, strings, n)?;
+    check_sorted_unique(&tags, strings)?;
+
+    // Fill the final rows column by column instead of allocating parallel arrays.
+    let mut comps = Vec::with_capacity(n);
+    for &tag in &tags {
+        let f = read_varint(input)?;
+        if (f & !0x3fff) != 0 || (f & 0b11) == 3 || ((f >> 5) & 0b111) > 4 {
+            return Err(WupError::InvalidFlag);
+        }
+        comps.push(CompactComponent {
+            tag,
+            template: StrId::EMPTY,
+            css: StrId::EMPTY,
+            css_href: StrId::EMPTY,
+            flags: u16::try_from(f).map_err(|_| WupError::InvalidFlag)?,
+            hydration_keys_start: 0,
+            hydration_keys_len: 0,
+            navigation_keys_start: 0,
+            navigation_keys_len: 0,
+        });
     }
-    Ok(col)
+    if mask & (1 << 0) != 0 {
+        for comp in &mut comps {
+            comp.template = read_str_id(input, strings)?;
+        }
+    }
+    if mask & (1 << 1) != 0 {
+        for comp in &mut comps {
+            comp.css = read_str_id(input, strings)?;
+        }
+    }
+    if mask & (1 << 2) != 0 {
+        for comp in &mut comps {
+            comp.css_href = read_str_id(input, strings)?;
+        }
+    }
+    let mut keys = Vec::new();
+    if mask & (1 << 3) != 0 {
+        read_key_spans(input, strings, &mut comps, false, &mut keys)?;
+    }
+    if mask & (1 << 4) != 0 {
+        read_key_spans(input, strings, &mut comps, true, &mut keys)?;
+    }
+    Ok((comps.into_boxed_slice(), keys.into_boxed_slice()))
 }
 
 fn read_key_spans(
     input: &mut &[u8],
     strings: &StringPool,
-    n: usize,
-    present: bool,
+    comps: &mut [CompactComponent],
+    navigation: bool,
     pool: &mut Vec<StrId>,
-) -> Result<Vec<(u32, u32)>, WupError> {
-    if !present {
-        return Ok(vec![(0, 0); n]);
+) -> Result<(), WupError> {
+    let mut cursor = u32::try_from(pool.len()).map_err(|_| WupError::VarintOverflow)?;
+    for comp in comps {
+        let (start, len) = read_span(input, &mut cursor)?;
+        if navigation {
+            comp.navigation_keys_start = start;
+            comp.navigation_keys_len = len;
+        } else {
+            comp.hydration_keys_start = start;
+            comp.hydration_keys_len = len;
+        }
     }
-    let lens = read_u32_vec(input, n)?;
-    let total: usize = lens
-        .iter()
-        .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))
-        .ok_or(WupError::VarintOverflow)?;
-    if total > input.len() {
+    let total = cursor as usize - pool.len();
+    if total > input.len() || cursor as usize > (isize::MAX as usize) / size_of::<StrId>() {
         return Err(WupError::UnexpectedEof);
     }
-    pool.reserve(total);
-    let mut spans = Vec::with_capacity(n);
-    for len in lens {
-        let start = u32::try_from(pool.len()).map_err(|_| WupError::VarintOverflow)?;
-        for _ in 0..len {
-            pool.push(read_str_id(input, strings)?);
-        }
-        spans.push((start, len));
+    pool.reserve_exact(total);
+    for _ in 0..total {
+        pool.push(read_str_id(input, strings)?);
     }
-    Ok(spans)
+    Ok(())
+}
+
+fn read_span(input: &mut &[u8], cursor: &mut u32) -> Result<(u32, u32), WupError> {
+    let start = *cursor;
+    let len = read_varint(input)?;
+    *cursor = start.checked_add(len).ok_or(WupError::VarintOverflow)?;
+    Ok((start, len))
 }
 
 pub(crate) fn decode_routes_sec(
@@ -202,6 +203,7 @@ pub(crate) fn decode_routes_sec(
         return Err(WupError::UnexpectedEof);
     }
     let mut routes = Vec::with_capacity(n);
+    let mut total_tags = 0;
     for _ in 0..n {
         let path = read_str_id(input, strings)?;
         let target_frag = read_opt_frag(input, slot_count)?;
@@ -215,8 +217,8 @@ pub(crate) fn decode_routes_sec(
             return Err(WupError::InvalidFlag);
         }
         let children_len = read_varint(input)?;
-        let cache_tags_len = read_varint(input)?;
-        let invalidates_len = read_varint(input)?;
+        let (cache_tags_start, cache_tags_len) = read_span(input, &mut total_tags)?;
+        let (invalidates_start, invalidates_len) = read_span(input, &mut total_tags)?;
         routes.push(CompactRoute {
             path,
             target_frag,
@@ -228,9 +230,9 @@ pub(crate) fn decode_routes_sec(
             flags,
             children_start: 0,
             children_len,
-            cache_tags_start: 0,
+            cache_tags_start,
             cache_tags_len,
-            invalidates_start: 0,
+            invalidates_start,
             invalidates_len,
         });
     }
@@ -258,31 +260,11 @@ pub(crate) fn decode_routes_sec(
         r.children_start = start;
     }
 
-    let mut route_tags = Vec::new();
-    for r in &mut routes {
-        let cs = u32::try_from(route_tags.len()).map_err(|_| WupError::VarintOverflow)?;
-        if (r.cache_tags_len as usize) > input.len() {
-            return Err(WupError::UnexpectedEof);
-        }
-        for _ in 0..r.cache_tags_len {
-            route_tags.push(read_str_id(input, strings)?);
-        }
-        r.cache_tags_start = cs;
-
-        let is = u32::try_from(route_tags.len()).map_err(|_| WupError::VarintOverflow)?;
-        if (r.invalidates_len as usize) > input.len() {
-            return Err(WupError::UnexpectedEof);
-        }
-        for _ in 0..r.invalidates_len {
-            route_tags.push(read_str_id(input, strings)?);
-        }
-        r.invalidates_start = is;
-    }
-
+    let route_tags = read_str_ids(input, strings, total_tags as usize)?;
     Ok((
         routes.into_boxed_slice(),
         route_children.into_boxed_slice(),
-        route_tags.into_boxed_slice(),
+        route_tags,
     ))
 }
 
@@ -338,56 +320,33 @@ pub(crate) fn decode_style_closures_sec(
     if has_chunks > 1 || n.saturating_mul(2) > input.len() {
         return Err(WupError::InvalidFlag);
     }
-    let mut roots = Vec::with_capacity(n);
-    for _ in 0..n {
-        roots.push(read_str_id(input, strings)?);
-    }
+    let roots = read_str_ids(input, strings, n)?;
     check_sorted_unique(&roots, strings)?;
 
-    let tag_lens = read_u32_vec(input, n)?;
-    let total_tags: usize = tag_lens
-        .iter()
-        .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))
-        .ok_or(WupError::VarintOverflow)?;
-    if total_tags > input.len() {
-        return Err(WupError::UnexpectedEof);
+    if n > (isize::MAX as usize) / size_of::<CompactStyleClosure>() {
+        return Err(WupError::VarintOverflow);
     }
-    let mut tags = Vec::with_capacity(total_tags);
-    for _ in 0..total_tags {
-        tags.push(read_str_id(input, strings)?);
-    }
-
-    let (chunk_lens, chunks) = if has_chunks == 1 {
-        let cl = read_u32_vec(input, n)?;
-        let total_c: usize = cl
-            .iter()
-            .try_fold(0usize, |acc, &l| acc.checked_add(l as usize))
-            .ok_or(WupError::VarintOverflow)?;
-        let ch = read_u32_vec(input, total_c)?;
-        (cl, ch)
-    } else {
-        (vec![0u32; n], Vec::new())
-    };
-
     let mut closures = Vec::with_capacity(n);
-    let mut t_cur = 0u32;
-    let mut c_cur = 0u32;
-    for i in 0..n {
+    let mut total_tags = 0;
+    for &root in &roots {
+        let (tags_start, tags_len) = read_span(input, &mut total_tags)?;
         closures.push(CompactStyleClosure {
-            root: roots[i],
-            tags_start: t_cur,
-            tags_len: tag_lens[i],
-            chunks_start: c_cur,
-            chunks_len: chunk_lens[i],
+            root,
+            tags_start,
+            tags_len,
+            chunks_start: 0,
+            chunks_len: 0,
         });
-        t_cur += tag_lens[i];
-        c_cur += chunk_lens[i];
     }
-    Ok((
-        closures.into_boxed_slice(),
-        tags.into_boxed_slice(),
-        chunks.into_boxed_slice(),
-    ))
+    let tags = read_str_ids(input, strings, total_tags as usize)?;
+    let mut total_chunks = 0;
+    if has_chunks == 1 {
+        for closure in &mut closures {
+            (closure.chunks_start, closure.chunks_len) = read_span(input, &mut total_chunks)?;
+        }
+    }
+    let chunks = read_u32_vec(input, total_chunks as usize)?;
+    Ok((closures.into_boxed_slice(), tags, chunks.into_boxed_slice()))
 }
 
 pub(crate) fn decode_style_chunks_sec(
@@ -399,7 +358,7 @@ pub(crate) fn decode_style_chunks_sec(
         return Err(WupError::UnexpectedEof);
     }
     let mut chunks = Vec::with_capacity(n);
-    let mut total_tags = 0usize;
+    let mut total_tags = 0;
     for _ in 0..n {
         let name = read_str_id(input, strings)?;
         let css = read_str_id(input, strings)?;
@@ -412,11 +371,7 @@ pub(crate) fn decode_style_chunks_sec(
             3 => Some(CssStrategy::Module),
             _ => return Err(WupError::InvalidFlag),
         };
-        let tags_len = read_varint(input)?;
-        let tags_start = u32::try_from(total_tags).map_err(|_| WupError::VarintOverflow)?;
-        total_tags = total_tags
-            .checked_add(tags_len as usize)
-            .ok_or(WupError::VarintOverflow)?;
+        let (tags_start, tags_len) = read_span(input, &mut total_tags)?;
         chunks.push(CompactStyleChunk {
             name,
             css,
@@ -426,14 +381,8 @@ pub(crate) fn decode_style_chunks_sec(
             tags_len,
         });
     }
-    if total_tags > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut tags = Vec::with_capacity(total_tags);
-    for _ in 0..total_tags {
-        tags.push(read_str_id(input, strings)?);
-    }
-    Ok((chunks.into_boxed_slice(), tags.into_boxed_slice()))
+    let tags = read_str_ids(input, strings, total_tags as usize)?;
+    Ok((chunks.into_boxed_slice(), tags))
 }
 
 pub(crate) fn decode_client_frags_sec(
@@ -446,7 +395,7 @@ pub(crate) fn decode_client_frags_sec(
     }
     let mut ids = Vec::with_capacity(n);
     let mut frags = Vec::with_capacity(n);
-    let mut total_deps = 0usize;
+    let mut total_deps = 0;
     for _ in 0..n {
         let id = read_str_id(input, strings)?;
         ids.push(id);
@@ -463,11 +412,7 @@ pub(crate) fn decode_client_frags_sec(
             3 => Some(StateProjectionMode::All),
             _ => return Err(WupError::InvalidFlag),
         };
-        let deps_len = read_varint(input)?;
-        let deps_start = u32::try_from(total_deps).map_err(|_| WupError::VarintOverflow)?;
-        total_deps = total_deps
-            .checked_add(deps_len as usize)
-            .ok_or(WupError::VarintOverflow)?;
+        let (deps_start, deps_len) = read_span(input, &mut total_deps)?;
         let state_keys_start = read_varint(input)?;
         let state_keys_len = read_varint(input)?;
         frags.push(CompactClientFragment {
@@ -483,22 +428,8 @@ pub(crate) fn decode_client_frags_sec(
     }
     check_sorted_unique(&ids, strings)?;
 
-    if total_deps > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut deps = Vec::with_capacity(total_deps);
-    for _ in 0..total_deps {
-        deps.push(read_str_id(input, strings)?);
-    }
-
-    let sk_len = read_varint(input)? as usize;
-    if sk_len > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut state_keys = Vec::with_capacity(sk_len);
-    for _ in 0..sk_len {
-        state_keys.push(read_str_id(input, strings)?);
-    }
+    let deps = read_str_ids(input, strings, total_deps as usize)?;
+    let state_keys = decode_str_list_sec(input, strings)?;
     for f in &frags {
         let end = (f.state_keys_start as usize)
             .checked_add(f.state_keys_len as usize)
@@ -507,11 +438,7 @@ pub(crate) fn decode_client_frags_sec(
             return Err(WupError::OutOfBoundsId);
         }
     }
-    Ok((
-        frags.into_boxed_slice(),
-        deps.into_boxed_slice(),
-        state_keys.into_boxed_slice(),
-    ))
+    Ok((frags.into_boxed_slice(), deps, state_keys))
 }
 
 pub(crate) fn decode_hydration_reads_sec(
@@ -752,26 +679,16 @@ pub(crate) fn decode_asset_preloads_sec(
         return Err(WupError::UnexpectedEof);
     }
     let mut preloads = Vec::with_capacity(n);
-    let mut total_hrefs = 0usize;
+    let mut total_hrefs = 0;
     for _ in 0..n {
         let root = read_str_id(input, strings)?;
-        let hrefs_len = read_varint(input)?;
-        let hrefs_start = u32::try_from(total_hrefs).map_err(|_| WupError::VarintOverflow)?;
-        total_hrefs = total_hrefs
-            .checked_add(hrefs_len as usize)
-            .ok_or(WupError::VarintOverflow)?;
+        let (hrefs_start, hrefs_len) = read_span(input, &mut total_hrefs)?;
         preloads.push(CompactAssetStylePreload {
             root,
             hrefs_start,
             hrefs_len,
         });
     }
-    if total_hrefs > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut hrefs = Vec::with_capacity(total_hrefs);
-    for _ in 0..total_hrefs {
-        hrefs.push(read_str_id(input, strings)?);
-    }
-    Ok((preloads.into_boxed_slice(), hrefs.into_boxed_slice()))
+    let hrefs = read_str_ids(input, strings, total_hrefs as usize)?;
+    Ok((preloads.into_boxed_slice(), hrefs))
 }

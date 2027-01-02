@@ -566,7 +566,13 @@ closures, tracks listeners in an exact-capacity array per template block, and
 removes every owned listener deterministically (including matching capture
 phase) on block teardown or component disconnect. Root host listeners on either
 an open Shadow root or a top-level Light DOM `<template>` wrapper provide an
-opt-in single-listener path across large repeated lists.
+opt-in single-listener path across large repeated lists. Global `@window:*`
+and `@document:*` listeners on a component root `<template>`, `<if>` block, or
+inner element resolve against the host's owning `Document` and `defaultView`
+for iframe/cross-realm safety, detach synchronously on disconnect (before
+coalesced teardown), re-attach or migrate on reconnect and cross-document
+adoption without duplicates, and incur zero runtime overhead on components that
+do not declare them.
 
 One browser render scheduler owns the queue of ready component updates and
 drains their synchronous consequences in the same microtask, or on demand

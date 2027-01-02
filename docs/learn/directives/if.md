@@ -8,8 +8,12 @@ description: "Render a region with if conditions, comparisons, and logical opera
 Use `<if condition="...">` to include a region when its condition is truthy.
 The directive does not create an extra DOM element.
 
-Its attributes are `condition` and optional `lazy`, whose value is an optional
-prefetch trigger. Unsupported attributes, including `id`, are build errors.
+Its attributes are `condition`, optional `lazy` (with an optional prefetch
+trigger), and optional component-scoped `@window:<event>` / `@document:<event>`
+global event listeners (with optional `.capture` and `.passive` modifiers; see
+[Global Event Listeners](../interactivity#global-event-listeners-window-and-document)).
+Unsupported attributes, including `id` and local `@event` bindings, are build
+errors.
 
 ## Basic Usage
 

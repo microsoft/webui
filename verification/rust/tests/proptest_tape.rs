@@ -71,6 +71,35 @@ fn arb_root_object() -> impl Strategy<Value = Value> {
 
 proptest! {
     #[test]
+    fn integer_bytes_and_text_match_decimal_display(u in any::<u64>(), i in any::<i64>()) {
+        let mut text = [0; 48];
+        let unsigned = u.to_string();
+        let signed = i.to_string();
+        let mut u_buf = [0; 20];
+        let mut i_buf = [0; 21];
+        prop_assert_eq!(webui_state::format_u64_bytes(u, &mut u_buf), unsigned.as_bytes());
+        prop_assert_eq!(webui_state::format_i64_bytes(i, &mut i_buf), signed.as_bytes());
+        prop_assert_eq!(u.as_state_ref().format_plain_scalar(&mut text), Some(unsigned.as_str()));
+        prop_assert_eq!(i.as_state_ref().format_plain_scalar(&mut text), Some(signed.as_str()));
+    }
+
+    #[test]
+    fn escaped_json_strings_match_standalone_tape_and_serde(text in arb_string()) {
+        let quoted = serde_json::to_string(&text)?;
+        let raw = format!(r#""\n{}\/\u0041\ud83d\ude42""#, &quoted[1..quoted.len() - 1]);
+        let expected = serde_json::from_str::<String>(&raw)?;
+        prop_assert_eq!(webui_state::unescape_json_string(&raw)?, expected.as_str());
+        let object = format!(r#"{{{raw}:{raw},"next":1}}"#);
+        let mut buf = JsonTapeBuf::new();
+        let tape = buf.parse(&object)?;
+        prop_assert_eq!(tape.root().get(&expected).and_then(|s| s.as_str()), Some(expected.as_str()));
+        let mut canonical = Vec::new();
+        prop_assert!(tape.root().write_tape_canonical_json(&mut canonical)?);
+        let value = serde_json::from_str::<Value>(&object)?;
+        prop_assert_eq!(canonical, serde_json::to_vec(&value)?);
+    }
+
+    #[test]
     fn json_tape_matches_serde_value_semantics(root in arb_root_object()) {
         let raw = match serde_json::to_string(&root) {
             Ok(s) => s,

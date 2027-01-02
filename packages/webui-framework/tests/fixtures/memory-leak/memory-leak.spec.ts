@@ -339,7 +339,55 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
     ).toBe(0);
   });
 
-  test('12. mountedCallback() $signal window listeners and returned cleanup closures retain zero hosts, signals, or payloads', async ({ page }) => {
+  test('12. global @window:* and @document:* root and conditional <if> listeners retain zero hosts, subtrees, or CDP listeners', async ({ page }) => {
+    await cdp.send('Performance.enable');
+    const getListeners = async (): Promise<number> => {
+      await cdp.send('HeapProfiler.collectGarbage');
+      await page.evaluate(() => (window as unknown as { gc?: () => void }).gc?.());
+      await cdp.send('HeapProfiler.collectGarbage');
+      const { metrics } = await cdp.send('Performance.getMetrics');
+      return metrics.find(m => m.name === 'JSEventListeners')?.value ?? 0;
+    };
+
+    const beforeListeners = await getListeners();
+
+    const disconnected = await page.evaluate(() =>
+      window.__leakHarness.runGlobalListenersLeakScenario(500),
+    );
+    expect(disconnected.mounted).toBe(500);
+    expect(disconnected.tracked).toBe(1_500);
+    expect(disconnected.firedWhileMounted).toBe(1_000);
+    // Synchronous disconnect must suppress all global events BEFORE drainDestroy microtask!
+    expect(disconnected.firedAfterSyncDisconnect).toBe(1_000);
+
+    const disconnectGc = await waitForCollection(page, cdp, 'global-listeners-disconnect');
+    expect(
+      disconnectGc.alive,
+      `global @window:*/@document:* disconnect retained ${disconnectGc.alive}/${disconnectGc.total} WeakRefs`,
+    ).toBe(0);
+
+    const toggled = await page.evaluate(() =>
+      window.__leakHarness.runGlobalIfToggleLeakScenario(500),
+    );
+    expect(toggled.cycles).toBe(500);
+    expect(toggled.tracked).toBe(500);
+    expect(toggled.firedForClosedIf).toBe(0);
+    expect(toggled.firedForRoot).toBe(1);
+
+    const toggleGc = await waitForCollection(page, cdp, 'global-if-toggle');
+    expect(
+      toggleGc.alive,
+      `global <if> listener toggle retained ${toggleGc.alive}/${toggleGc.total} WeakRefs`,
+    ).toBe(0);
+
+    const afterListeners = await getListeners();
+    expect(
+      afterListeners - beforeListeners,
+      `CDP JSEventListeners grew after global listener churn (${beforeListeners} -> ${afterListeners})`,
+    ).toBeLessThanOrEqual(4);
+  });
+
+  test('13. mountedCallback() $signal window listeners and returned cleanup closures retain zero hosts, signals, or payloads', async ({ page }) => {
     const res = await page.evaluate(() =>
       window.__leakHarness.runSignalAndCleanupScenario(500),
     );

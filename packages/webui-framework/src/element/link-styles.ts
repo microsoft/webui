@@ -239,13 +239,7 @@ export function preloadComponentAssetStyles(
     if (headHrefs.includes(href)) continue;
 
     const link = createStylesheetPreload(href, undefined, priority);
-    const preload: SpeculativeStylesheetPreload = {
-      c: false,
-      l: link,
-      t: performanceNow(),
-      r: undefined as unknown as Promise<LinkStyleFailure | undefined>,
-      s: false,
-    };
+    const preload: SpeculativeStylesheetPreload = { c: false, l: link, t: performanceNow(), r: READY as never, s: false };
     preload.r = awaitPreloadLink(link, r => {
       preload.s = true;
       return (preload.f = r ? { href, r } : undefined);
@@ -330,9 +324,7 @@ export function installComponentLinkStyles(
   });
   share = !(flags & COMPONENT_LINKS_NO_SHARE) && (share || !!(flags & COMPONENT_LINKS_EAGER));
 
-  const releasePreloads = (): void => {
-    for (const preload of preloads) releaseStylesheetPreload(preload.l);
-  };
+  const releasePreloads = (): void => { preloads.forEach(p => releaseStylesheetPreload(p.l)); };
 
   // Memory-cached links expose their native sheets on insertion. Settle them
   // before the template is wired: nothing paints in between, so no guard or
@@ -569,10 +561,8 @@ export function cancelTemplateLinkStyleMount(
   root: ShadowRoot | null,
   host?: HTMLElement,
 ): boolean {
-  if (host) {
-    const set = activeComponentGuards.get(host);
-    if (set) { activeComponentGuards.delete(host); for (const fn of set) fn(); }
-  }
+  const set = host && activeComponentGuards.get(host);
+  if (set) { activeComponentGuards.delete(host); set.forEach(fn => fn()); }
   const cancel = root && activeStyleMounts.get(root);
   return !!cancel && (cancel(true), true);
 }
@@ -885,11 +875,8 @@ function constructReadableSheet(link: HTMLLinkElement, media?: string): CSSStyle
   try { rules = link.sheet!.cssRules; } catch { return; }
   const rewritten = new Array<string>(rules.length);
   for (let i = 0; i < rules.length; i++) {
-    const rule = rules[i];
-    if (rule.type === CSS_IMPORT_RULE) return;
-    const cssText = rewriteCssUrls(rule.cssText, link.href);
-    if (cssText === undefined) return;
-    rewritten[i] = cssText;
+    const r = rules[i];
+    if (r.type === CSS_IMPORT_RULE || (rewritten[i] = rewriteCssUrls(r.cssText, link.href)!) === undefined) return;
   }
   try {
     const sheet = new CSSStyleSheet(media ? { baseURL: link.href, media } : { baseURL: link.href });

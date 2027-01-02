@@ -1,0 +1,20 @@
+{
+  "open": false,
+  "trackBlur": true,
+  "trackText": true,
+  "statusText": "",
+  "resizeCount": 0,
+  "visCount": 0,
+  "blurCount": 0,
+  "focusCount": 0,
+  "cartCount": 0,
+  "escapeCount": 0,
+  "outsideCount": 0,
+  "lastRowKey": "",
+  "winLog": "",
+  "docLog": "",
+  "items": [
+    { "id": "a", "label": "Alpha", "open": false },
+    { "id": "b", "label": "Beta", "open": false }
+  ]
+}

@@ -46,10 +46,18 @@ impl Trigger {
     }
 }
 
+/// Return whether `name` uses one of the exact global event listener prefixes
+/// (`@window:` or `@document:`). Custom colon-namespaced events like
+/// `@cart:updated` return `false`.
+#[inline]
+pub(crate) fn is_global_event_attr(name: &str) -> bool {
+    name.starts_with("@window:") || name.starts_with("@document:")
+}
+
 pub(crate) fn if_attribute_error(tag: &crate::html_parser::Tag<'_>) -> Option<crate::Diagnostic> {
-    let invalid = tag
-        .attrs()
-        .find(|attr| !matches!(attr.name, "condition" | "lazy"))?;
+    let invalid = tag.attrs().find(|attr| {
+        !matches!(attr.name, "condition" | "lazy") && !is_global_event_attr(attr.name)
+    })?;
     Some(invalid_if_attribute(invalid.name))
 }
 
@@ -58,8 +66,10 @@ pub(crate) fn if_attribute_error(tag: &crate::html_parser::Tag<'_>) -> Option<cr
 fn invalid_if_attribute(name: &str) -> crate::Diagnostic {
     let help = if name == "id" {
         "remove id: the framework loads a lazy region when its condition becomes true"
+    } else if name.starts_with('@') {
+        "<if> is a compile-time directive, not a DOM element; bind local @event listeners on an element inside <if>, or use @window:<event> / @document:<event> on <if> for conditional global listeners"
     } else {
-        "use condition and an optional lazy, lazy=\"idle\", lazy=\"eager\", or lazy=\"demand\""
+        "use condition and an optional lazy, lazy=\"idle\", lazy=\"eager\", or lazy=\"demand\" (plus optional @window:<event> / @document:<event> global listeners)"
     };
     crate::Diagnostic::error(format!("unsupported attribute '{name}' on <if>"))
         .code(crate::codes::INVALID_IF_ATTRIBUTE)

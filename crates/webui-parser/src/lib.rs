@@ -5569,6 +5569,12 @@ impl HtmlParser {
         depth: usize,
         ops: &mut Vec<ParseOp<'a>>,
     ) -> Result<()> {
+        if let Some(attr) = element
+            .attrs()
+            .find(|attr| lazy::is_global_event_attr(attr.name))
+        {
+            return Err(self.for_global_event_error(element, attr.name));
+        }
         let each = element
             .attr("each")
             .ok_or_else(|| self.for_each_missing_error(element))?;
@@ -5806,6 +5812,12 @@ impl HtmlParser {
                 .at_offset(element.source(), element.start)
                 .into());
         }
+        if element
+            .attrs()
+            .any(|attr| lazy::is_global_event_attr(attr.name))
+        {
+            self.validate_if_global_events(element)?;
+        }
         let condition_str = element
             .attr("condition")
             .ok_or_else(|| self.if_condition_missing_error(element))?;
@@ -5856,6 +5868,76 @@ impl HtmlParser {
             lazy,
         });
         self.push_scoped_parse(ops, element.inner(), depth + 1);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn for_global_event_error(&self, element: &Element<'_>, attr_name: &str) -> ParserError {
+        self.authoring_error_at(
+            codes::INVALID_GLOBAL_EVENT,
+            format!("global event listener `{attr_name}` is not supported on <for>"),
+            element,
+        )
+        .element("for")
+        .help(
+            "attach `@window:*` or `@document:*` on the component root `<template>` or an `<if>` block instead (for example `<if condition=\"item.open\" @document:keydown=\"{onKey(e)}\">`)",
+        )
+        .into()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn validate_if_global_events(&self, element: &Element<'_>) -> Result<()> {
+        let is_page_template = self.body_depth > 0
+            || self.route_depth > 0
+            || !self.current_fragment_id.contains('-')
+            || ((self.plugin.is_some() || !self.component_registry.is_empty())
+                && !self.component_registry.contains(&self.current_fragment_id));
+        if is_page_template {
+            return Err(self
+                .authoring_error_at(
+                    codes::INVALID_GLOBAL_EVENT,
+                    "global `@window:*` / `@document:*` listener on `<if>` requires a component",
+                    element,
+                )
+                .element("if")
+                .help(
+                    "move the conditional global listener into an interactive custom-element component with a paired `.ts`/`.js` class",
+                )
+                .into());
+        }
+        if self
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| !plugin.supports_global_events())
+        {
+            return Err(self
+                .authoring_error_at(
+                    codes::INVALID_GLOBAL_EVENT,
+                    "the selected client plugin does not support `@window:*` / `@document:*` global listeners",
+                    element,
+                )
+                .element("if")
+                .help("use the WebUI client plugin (`--plugin webui`), or remove the global listener")
+                .into());
+        }
+        for attr in element.attrs() {
+            if lazy::is_global_event_attr(attr.name) {
+                plugin::webui::validate_global_event_attr(
+                    &self.current_fragment_id,
+                    "if",
+                    attr.name,
+                    attr.value,
+                )
+                .map_err(|err| match err {
+                    ParserError::Template(diag) => (*diag)
+                        .at_offset(element.source(), element.start + attr.raw_range.start)
+                        .into(),
+                    other => other,
+                })?;
+            }
+        }
         Ok(())
     }
 
