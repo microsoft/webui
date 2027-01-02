@@ -4796,6 +4796,23 @@ impl HtmlParser {
                             continue;
                         }
 
+                        if !self.markup_namespace.is_html_context()
+                            && remaining.starts_with("<![CDATA[")
+                        {
+                            if !self.current_inlined_style_sites.is_empty() {
+                                self.record_inlined_style_sites_in_span(
+                                    index,
+                                    index,
+                                    fragments.len(),
+                                );
+                            }
+                            let close =
+                                webui_protocol::html_scan::find_cdata_end(remaining.as_bytes(), 9);
+                            self.add_raw_fragment(&remaining[..close]);
+                            index += close;
+                            continue;
+                        }
+
                         if remaining.starts_with("<!") {
                             if !self.current_inlined_style_sites.is_empty() {
                                 self.record_inlined_style_sites_in_span(
@@ -5240,7 +5257,8 @@ impl HtmlParser {
             return Ok(());
         }
 
-        if self.track_open_elements && !element.is_void() && !is_template {
+        let is_html_void = self.markup_namespace.is_html_context() && element.is_void();
+        if self.track_open_elements && !is_html_void && !is_template {
             let inner_html = &element.source()[element.inner()];
             if virtual_repeat::has_direct_virtual_for(inner_html)
                 && !element
@@ -5281,7 +5299,7 @@ impl HtmlParser {
                 self.current_fragment_id
             )));
         }
-        if !element.is_void() {
+        if !is_html_void {
             if element.close_end() > element.content_end() {
                 ops.push(ParseOp::EmitClose(element.name()));
             }

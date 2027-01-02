@@ -209,6 +209,12 @@ impl<'a> Iterator for Walker<'a> {
                 return Some(Event::Comment(start..start + close));
             }
 
+            if !self.namespace.is_html_context() && remaining.starts_with("<![CDATA[") {
+                let close = webui_protocol::html_scan::find_cdata_end(remaining.as_bytes(), 9);
+                self.cursor += close;
+                return Some(Event::Declaration(start..start + close));
+            }
+
             if remaining.starts_with("<!") {
                 let close = find_declaration_close(remaining).unwrap_or(remaining.len());
                 self.cursor += close;
@@ -487,6 +493,16 @@ pub(crate) fn find_matching_end_in_namespace(
 
         if input[index..].starts_with("<!--") {
             index += find_comment_close(&input[index..]).unwrap_or(input.len() - index);
+            continue;
+        }
+
+        if !namespaces.is_html_context() && input[index..].starts_with("<![CDATA[") {
+            index = webui_protocol::html_scan::find_cdata_end(bytes, index + 9);
+            continue;
+        }
+
+        if input[index..].starts_with("<!") {
+            index += find_declaration_close(&input[index..]).unwrap_or(input.len() - index);
             continue;
         }
 
@@ -840,6 +856,16 @@ mod tests {
         assert_eq!(
             find_matching_end_in_html(nested_foreign_tpl, "svg", 5),
             Some((nested_foreign_tpl.len() - 6, nested_foreign_tpl.len()))
+        );
+        let svg_cdata = "<svg><![CDATA[<foreignObject><template>]]><circle /></svg>";
+        assert_eq!(
+            find_matching_end_in_html(svg_cdata, "svg", 5),
+            Some((svg_cdata.len() - 6, svg_cdata.len()))
+        );
+        let html_decl = "<div><!bogus <template>><span>ok</span></div>";
+        assert_eq!(
+            find_matching_end_in_html(html_decl, "div", 5),
+            Some((html_decl.len() - 6, html_decl.len()))
         );
 
         let mut walker = Walker::new("<plaintext>a</plaintext><b>after</b>");

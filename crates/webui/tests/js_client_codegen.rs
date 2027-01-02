@@ -4313,4 +4313,104 @@ fn inert_template_review_regressions_rawtext_xmp_plaintext_style_mathml_and_slot
         shown_body.contains("<header><p>Heading</p></header><main><textarea><template></textarea></main>"),
         "slot discovery and named-slot distribution must see elements after <textarea><template></textarea>: {shown_body}"
     );
+
+    // 10. Pass-5 regressions:
+    //     - Foreign `<svg><![CDATA[<foreignObject><template>]]><circle /></svg>` must skip CDATA atomically;
+    //     - Foreign `<svg><input><template><rect /></template></input><circle /></svg>` must preserve
+    //       paired subtree markup in SSR and element numbering in client templates;
+    //     - `<math><annotation-xml encoding="{{enc}}"><svg><foreignObject><template><span>Static</span></template><div class="{{cls}}" w-ref="{after}"></div></foreignObject></svg></annotation-xml></math>`
+    //       must preserve the guaranteed direct-child SVG transition so `<div ...>` stays at ordinal 6;
+    //     - `<template w-inline><plaintext>literal</plaintext></template>` must expand cleanly.
+    let p5_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><svg-cdata></svg-cdata><svg-input></svg-input><math-dyn-svg></math-dyn-svg><plain-inline-host></plain-inline-host></body></html>"#,
+        ),
+        (
+            "svg-cdata/svg-cdata.html",
+            r#"<template><svg><![CDATA[<foreignObject><template>]]><circle class="{{ccls}}" /></svg></template>"#,
+        ),
+        ("svg-cdata/svg-cdata.ts", "export class SvgCdata {}"),
+        (
+            "svg-input/svg-input.html",
+            r#"<template><svg><input><template><rect class="{{rcls}}" /></template></input><circle class="{{ccls}}" /></svg></template>"#,
+        ),
+        ("svg-input/svg-input.ts", "export class SvgInput {}"),
+        (
+            "math-dyn-svg/math-dyn-svg.html",
+            r#"<template><math><annotation-xml encoding="{{enc}}"><svg><foreignObject><template><span>Static</span></template><div class="{{cls}}" w-ref="{after}"></div></foreignObject></svg></annotation-xml></math></template>"#,
+        ),
+        ("math-dyn-svg/math-dyn-svg.ts", "export class MathDynSvg {}"),
+        (
+            "plain-inline/plain-inline.html",
+            r#"<template w-inline><plaintext>literal</plaintext></template>"#,
+        ),
+        (
+            "plain-inline-host/plain-inline-host.html",
+            r#"<template><div><plain-inline></plain-inline></div></template>"#,
+        ),
+        (
+            "plain-inline-host/plain-inline-host.ts",
+            "export class PlainInlineHost {}",
+        ),
+    ]);
+    let p5_built = build(BuildOptions {
+        app_dir: p5_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("foreign CDATA, foreign <svg><input>, dynamic annotation-xml SVG transition, and HTML plaintext w-inline fragment must build cleanly");
+
+    let svg_cdata_json = p5_built
+        .component_template_json("svg-cdata")
+        .expect("svg-cdata");
+    assert!(
+        svg_cdata_json.contains(r#""ag":[[2,0,1]]"#),
+        "svg=1, circle=2 after opaque CDATA: {svg_cdata_json}"
+    );
+    let svg_input_json = p5_built
+        .component_template_json("svg-input")
+        .expect("svg-input");
+    assert!(
+        svg_input_json.contains(r#""ag":[[4,0,1],[5,1,1]]"#),
+        "foreign <svg><input> must keep paired subtree: svg=1, input=2, template=3, rect=4, circle=5: {svg_input_json}"
+    );
+    let math_dyn_json = p5_built
+        .component_template_json("math-dyn-svg")
+        .expect("math-dyn-svg");
+    assert!(
+        math_dyn_json.contains(r#""ag":[[2,0,1],[6,1,1]]"#)
+            && math_dyn_json.contains(r#""rf":[["after",6]]"#),
+        "dynamic <annotation-xml> direct <svg> must preserve HTML <template> inertness: math=1, annotation-xml=2, svg=3, foreignObject=4, template=5, div=6: {math_dyn_json}"
+    );
+    let p5_protocol = webui::Protocol::from_bytes(&p5_built.protocol_bytes).expect("p5 protocol");
+    let p5_handler = webui::WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut p5_out = BufWriter::default();
+    p5_handler
+        .render(
+            &p5_protocol,
+            &serde_json::json!({ "ccls": "ok", "rcls": "r", "enc": "text/html", "cls": "d" }),
+            &webui::RenderOptions::new("index.html", "/"),
+            &mut p5_out,
+        )
+        .expect("render p5");
+    let p5_body = p5_out.0.split("<script").next().unwrap_or(&p5_out.0);
+    assert!(
+        p5_body.contains("<svg><![CDATA[<foreignObject><template>]]><circle class=\"ok\"/></svg>"),
+        "SSR must preserve foreign CDATA and trailing circle: {p5_body}"
+    );
+    assert!(
+        p5_body.contains("<svg><input><template><rect class=\"r\"/></template></input><circle class=\"ok\"/></svg>"),
+        "SSR must retain paired foreign <svg><input> subtree: {p5_body}"
+    );
+    assert!(
+        p5_body.contains(
+            "<plain-inline-host><div><plaintext>literal</plaintext></div></plain-inline-host>"
+        ),
+        "SSR must expand HTML <plaintext> inside <template w-inline>: {p5_body}"
+    );
 }

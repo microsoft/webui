@@ -430,7 +430,9 @@ pub(super) fn is_opaque_raw_text_tag(name: &str) -> bool {
 }
 
 pub(super) fn is_text_interpolated_raw_tag(name: &str) -> bool {
-    name.eq_ignore_ascii_case("textarea") || name.eq_ignore_ascii_case("title")
+    name.eq_ignore_ascii_case("textarea")
+        || name.eq_ignore_ascii_case("title")
+        || name.eq_ignore_ascii_case("plaintext")
 }
 
 // ── Iterative template rewriter ─────────────────────────────────────────
@@ -553,7 +555,9 @@ impl<'a> RewriteCtx<'a> {
             }
             let inner = el.inner();
             if !inner.is_empty() {
-                if is_html && el.name().eq_ignore_ascii_case("textarea") {
+                if is_html && is_opaque_raw_text_tag(el.name()) {
+                    self.output.push_str(&self.body.html[inner]);
+                } else if is_html && is_text_interpolated_raw_tag(el.name()) {
                     self.rewrite_text(&self.body.html[inner])?;
                 } else {
                     let child_ns =

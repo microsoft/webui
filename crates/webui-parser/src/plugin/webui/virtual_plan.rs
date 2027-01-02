@@ -169,15 +169,8 @@ pub(super) fn finalize_virtual_plans(
                 let is_inert_html_template =
                     ns.is_html_context() && element.tag_name.eq_ignore_ascii_case("template");
                 if !is_inert_html_template {
-                    let child_ns = ns.child_for_element(
-                        &element.tag_name,
-                        element
-                            .attrs
-                            .iter()
-                            .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
-                    );
                     for child in element.children.iter().rev() {
-                        stack.push(WalkStep::Enter(child, child_ns));
+                        stack.push(WalkStep::Enter(child, element.child_namespace));
                     }
                 }
             }

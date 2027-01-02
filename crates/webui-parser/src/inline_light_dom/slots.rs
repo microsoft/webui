@@ -656,10 +656,7 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8
 }
 
 fn is_raw_text_tag(name: &str) -> bool {
-    name.eq_ignore_ascii_case("script")
-        || name.eq_ignore_ascii_case("style")
-        || name.eq_ignore_ascii_case("textarea")
-        || name.eq_ignore_ascii_case("title")
+    crate::html_parser::is_raw_text_element(name)
 }
 
 #[cold]

@@ -2808,6 +2808,23 @@ fn compile_section<'a>(
                 }
             }
 
+            if !namespaces.is_html_context() && remaining.starts_with("<![CDATA[") {
+                let close = webui_protocol::html_scan::find_cdata_end(remaining.as_bytes(), 9);
+                meta.html.push_str(&remaining[..close]);
+                i += close;
+                last_markup_end = i;
+                continue;
+            }
+
+            if remaining.starts_with("<!") {
+                if let Some(close) = crate::html_parser::find_declaration_close(remaining) {
+                    meta.html.push_str(&remaining[..close]);
+                    i += close;
+                    last_markup_end = i;
+                    continue;
+                }
+            }
+
             let tag = parse_tag(remaining);
             let opening_tag = tag.as_ref().filter(|tag| !tag.closing);
             let opening_name = opening_tag.map(|tag| tag.name);
@@ -3698,6 +3715,7 @@ struct FragmentElement {
     attrs: Vec<FragmentAttr>,
     children: Vec<FragmentNode>,
     self_closing: bool,
+    child_namespace: MarkupNamespace,
 }
 
 #[derive(Clone)]
@@ -3714,8 +3732,13 @@ fn finalize_template_section(
 ) -> Result<Vec<(usize, InheritedVirtualContext)>> {
     let raw_html = std::mem::take(&mut meta.html);
     let text_marker_offsets = std::mem::take(&mut meta.text_marker_offsets);
-    let mut nodes =
-        parse_fragment_nodes_in_namespace(&raw_html, &text_marker_offsets, meta.initial_namespace);
+    let mut nodes = parse_fragment_nodes_in_namespace(
+        &raw_html,
+        &text_marker_offsets,
+        meta.initial_namespace,
+        &meta.attr_bindings,
+        &meta.static_i18n_attrs,
+    );
     insert_implied_table_containers(&mut nodes);
     let cond_contexts = finalize_virtual_plans(
         component,
@@ -3752,14 +3775,13 @@ fn finalize_template_section(
             let is_inert_html_template =
                 ns.is_html_context() && element.tag_name.eq_ignore_ascii_case("template");
             if !is_inert_html_template {
-                let child_ns = ns.child_for_element(
-                    &element.tag_name,
+                pending.extend(
                     element
-                        .attrs
+                        .children
                         .iter()
-                        .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
+                        .rev()
+                        .map(|child| (child, element.child_namespace)),
                 );
-                pending.extend(element.children.iter().rev().map(|child| (child, child_ns)));
             }
         }
     }
@@ -4218,13 +4240,7 @@ fn serialize_fragment_element(
         } else {
             (condition_slots, repeat_slots, event_targets, event_cursor)
         };
-    let child_namespace = parent_text_mode.namespace.child_for_element(
-        &element.tag_name,
-        element
-            .attrs
-            .iter()
-            .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
-    );
+    let child_namespace = element.child_namespace;
     let is_shadow_template = is_inert_template
         && element
             .attrs
@@ -4498,6 +4514,7 @@ fn flush_table_run(run: &mut Vec<FragmentNode>, out: &mut Vec<FragmentNode>, par
         attrs: Vec::new(),
         children: std::mem::take(run),
         self_closing: false,
+        child_namespace: MarkupNamespace::Html,
     }));
 }
 
@@ -4515,13 +4532,81 @@ fn is_table_run_trivia(node: &FragmentNode, include_structural_markers: bool) ->
 
 #[cfg(test)]
 fn parse_fragment_nodes(input: &str, text_marker_offsets: &[usize]) -> Vec<FragmentNode> {
-    parse_fragment_nodes_in_namespace(input, text_marker_offsets, MarkupNamespace::Html)
+    parse_fragment_nodes_in_namespace(input, text_marker_offsets, MarkupNamespace::Html, &[], &[])
+}
+
+fn binding_attr_name(binding: &CompiledAttrBinding) -> &str {
+    match binding {
+        CompiledAttrBinding::Simple { name, .. }
+        | CompiledAttrBinding::Complex { name, .. }
+        | CompiledAttrBinding::Boolean { name, .. }
+        | CompiledAttrBinding::Template { name, .. } => name.as_str(),
+        CompiledAttrBinding::NativeStringProp { name, .. }
+        | CompiledAttrBinding::NativeBoolProp { name, .. } => name,
+    }
+}
+
+fn element_has_dynamic_encoding_attr(
+    element: &FragmentElement,
+    attr_bindings: &[CompiledAttrBinding],
+    static_i18n_attrs: &[(String, Vec<CompiledAttrPart>)],
+) -> bool {
+    for attr in &element.attrs {
+        if let Some((start, count)) = parse_attr_group_marker(&attr.name) {
+            if let Some(slice) = start
+                .checked_add(count)
+                .and_then(|end| attr_bindings.get(start..end))
+            {
+                if slice
+                    .iter()
+                    .any(|binding| binding_attr_name(binding).eq_ignore_ascii_case("encoding"))
+                {
+                    return true;
+                }
+            }
+        } else if let Some((start, count)) = parse_static_i18n_attr_marker(&attr.name) {
+            if let Some(slice) = start
+                .checked_add(count)
+                .and_then(|end| static_i18n_attrs.get(start..end))
+            {
+                if slice
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("encoding"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn fragment_child_namespace(
+    parent: MarkupNamespace,
+    element: &FragmentElement,
+    attr_bindings: &[CompiledAttrBinding],
+    static_i18n_attrs: &[(String, Vec<CompiledAttrPart>)],
+) -> MarkupNamespace {
+    child_namespace_for_tag(parent, &element.tag_name, || {
+        if element_has_dynamic_encoding_attr(element, attr_bindings, static_i18n_attrs) {
+            AnnotationEncoding::Dynamic
+        } else {
+            classify_annotation_encoding(
+                element
+                    .attrs
+                    .iter()
+                    .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
+            )
+        }
+    })
 }
 
 fn parse_fragment_nodes_in_namespace(
     input: &str,
     text_marker_offsets: &[usize],
     initial_namespace: MarkupNamespace,
+    attr_bindings: &[CompiledAttrBinding],
+    static_i18n_attrs: &[(String, Vec<CompiledAttrPart>)],
 ) -> Vec<FragmentNode> {
     let mut roots = Vec::new();
     let mut stack: Vec<FragmentElement> = Vec::new();
@@ -4556,6 +4641,30 @@ fn parse_fragment_nodes_in_namespace(
             }
         }
 
+        let current_namespace = namespaces.last().copied().unwrap_or(initial_namespace);
+        if !current_namespace.is_html_context() && remaining.starts_with("<![CDATA[") {
+            let close = webui_protocol::html_scan::find_cdata_end(remaining.as_bytes(), 9);
+            push_fragment_node(
+                &mut roots,
+                &mut stack,
+                FragmentNode::Text(remaining[..close].to_string()),
+            );
+            index += close;
+            continue;
+        }
+
+        if remaining.starts_with("<!") {
+            if let Some(close) = crate::html_parser::find_declaration_close(remaining) {
+                push_fragment_node(
+                    &mut roots,
+                    &mut stack,
+                    FragmentNode::Text(remaining[..close].to_string()),
+                );
+                index += close;
+                continue;
+            }
+        }
+
         if remaining.starts_with("</") {
             if let Some(close) = find_tag_close(remaining) {
                 if let Some(element) = stack.pop() {
@@ -4568,8 +4677,16 @@ fn parse_fragment_nodes_in_namespace(
         }
 
         if remaining.starts_with('<') {
-            if let Some((mut element, consumed)) = parse_fragment_start_tag(remaining) {
-                let current_namespace = namespaces.last().copied().unwrap_or(initial_namespace);
+            if let Some((mut element, consumed)) =
+                parse_fragment_start_tag(remaining, current_namespace.is_html_context())
+            {
+                let child_namespace = fragment_child_namespace(
+                    current_namespace,
+                    &element,
+                    attr_bindings,
+                    static_i18n_attrs,
+                );
+                element.child_namespace = child_namespace;
                 if current_namespace.is_html_context()
                     && element.tag_name.eq_ignore_ascii_case("noscript")
                 {
@@ -4635,15 +4752,6 @@ fn parse_fragment_nodes_in_namespace(
                     index += rel_close_end;
                     continue;
                 } else {
-                    let child_namespace =
-                        child_namespace_for_tag(current_namespace, &element.tag_name, || {
-                            classify_annotation_encoding(
-                                element
-                                    .attrs
-                                    .iter()
-                                    .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
-                            )
-                        });
                     stack.push(element);
                     namespaces.push(child_namespace);
                 }
@@ -4747,7 +4855,10 @@ fn push_fragment_node(
     }
 }
 
-fn parse_fragment_start_tag(input: &str) -> Option<(FragmentElement, usize)> {
+fn parse_fragment_start_tag(
+    input: &str,
+    is_html_context: bool,
+) -> Option<(FragmentElement, usize)> {
     if !input.starts_with('<') || input.starts_with("</") || input.starts_with("<!--") {
         return None;
     }
@@ -4836,7 +4947,8 @@ fn parse_fragment_start_tag(input: &str) -> Option<(FragmentElement, usize)> {
             tag_name: tag_name.to_string(),
             attrs,
             children: Vec::new(),
-            self_closing: self_closing || is_void_element(tag_name),
+            self_closing: self_closing || (is_html_context && is_void_element(tag_name)),
+            child_namespace: MarkupNamespace::Html,
         },
         end + 1,
     ))
