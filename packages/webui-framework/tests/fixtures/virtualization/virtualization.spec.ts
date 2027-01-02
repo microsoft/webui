@@ -2240,7 +2240,28 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const afterForcedLayoutShrink = inspect(vp, 50);
 
-      return { shortBottom, tinyBottom, afterShrink, afterForcedLayoutShrink };
+      // 5. Deliberate upward scroll (1460 -> 1360) followed in a later callback of the same frame
+      // by shrinking row 35 (180px -> 32px) must preserve the 1360 reading position (settling at 1212),
+      // not mistake the deliberate scroll for a bottom clamp at 1312.
+      host.setCompactSize(35, 'xl');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      await new Promise<void>((resolve) => {
+        vp.addEventListener('scroll', () => {
+          requestAnimationFrame(() => {
+            host.setCompactSize(35, 'match');
+            resolve();
+          });
+        }, { once: true });
+        vp.scrollTop = 1360;
+      });
+      await host.$whenRendered();
+      await waitSettled();
+      const deliberateUpThenShrinkTop = Math.round(vp.scrollTop);
+
+      return { shortBottom, tinyBottom, afterShrink, afterForcedLayoutShrink, deliberateUpThenShrinkTop };
     });
 
     expect(res.shortBottom.gap).toBeLessThanOrEqual(1);
@@ -2251,6 +2272,7 @@ test.describe('virtualization E2E', () => {
     expect(res.afterShrink.lastVisible).toBe(true);
     expect(res.afterForcedLayoutShrink.gap).toBeLessThanOrEqual(1);
     expect(res.afterForcedLayoutShrink.lastVisible).toBe(true);
+    expect(Math.abs(res.deliberateUpThenShrinkTop - 1212)).toBeLessThanOrEqual(2);
   });
 
   test('$scrollToIndex aligns to end after measurement settles for both shorter and taller rows in sparse and resident modes', async ({ page }) => {

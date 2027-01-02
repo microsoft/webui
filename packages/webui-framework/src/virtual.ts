@@ -628,7 +628,7 @@ interface VState extends EventListenerObject {
   ws: number; we: number; lw?: GridWin | null;
   tt: number; ds: number; it: readonly unknown[];
   ak?: AotKey; ai: number; ao: number; pi: boolean; pg?: boolean; pf: number;
-  cl: number; cf: number;
+  cl: number; cf: number; cx: FrameRequestCallback;
   oy: number; ox: number; lt: number; lx: number; ts: number; vl: number;
   lk: string; rf: number; su?: boolean; di?: boolean;
   so?: ResizeObserver | null; io?: IntersectionObserver | null; mo?: MutationObserver | null;
@@ -1103,6 +1103,7 @@ function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLEle
     me: plan.m === MODE_MEASURED ? mkMeasured(1, sp) : null,
     rl: { o: 0, lp: 0, ik: 0, td: false, rb: false },
     ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, ao: 0, pi: plan.an === ANCHOR_END, pf: 0, cl: 0, cf: 0,
+    cx: () => { s.cf = 0; s.cl = 0; },
     oy: 0, ox: 0, lt: 0, lx: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0, sb: 0, si: -1,
     handleEvent: onEv,
   };
@@ -1250,9 +1251,9 @@ function schedScroll(s: VState, ev?: boolean): void {
     const dt = max(1, now - s.ts);
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
     s.pv = cur === 0 && s.lt > 0 ? s.lt : 0;
-    if (s.me && cur < s.lt) {
+    if (s.me && cur < s.lt && cur >= domMax(s) - 1.5) {
       s.cl = max(s.cl, s.lt);
-      if (!s.cf) s.cf = rAF(() => { s.cf = 0; s.cl = 0; });
+      if (!s.cf) s.cf = rAF(s.cx);
     }
     s.lt = cur; s.ts = now;
     if (s.p.an === ANCHOR_END) s.pi = (maxP(s) - cur) <= 2;
@@ -1682,10 +1683,9 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
     if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
     if (s.me) {
       let settled = false, idle = 0;
-      const vis = !!(s.el.clientWidth || s.el.clientHeight);
       for (let pass = 0; pass < 128; pass++) {
         let ch = false, da = 0;
-        if (vis) {
+        if (s.el.clientWidth || s.el.clientHeight) {
           for (const row of s.rm.values()) {
             if (!row.n?.isConnected) continue;
             const d = mSet(s.me, row.i, boxH(row.n));
