@@ -230,35 +230,41 @@ impl<'a> Iterator for Walker<'a> {
 
                     let content_start = start + tag.close + 1;
                     let is_html = self.namespace.is_html_context();
-                    let (content_end, close_end) =
-                        if tag.self_closing || (is_html && is_void_element(tag.name)) {
-                            (content_start, content_start)
-                        } else if is_html && is_raw_text_element(tag.name) {
-                            if tag.name.eq_ignore_ascii_case("plaintext") {
-                                (self.end, self.end)
-                            } else if let Some((close_start, close_end)) =
-                                find_raw_text_tag_bounds(remaining, tag.name, tag.close + 1)
-                            {
-                                (start + close_start, start + close_end)
-                            } else {
-                                (self.end, self.end)
-                            }
+                    let (content_end, close_end) = if tag.self_closing
+                        || (is_html && is_void_element(tag.name))
+                    {
+                        (content_start, content_start)
+                    } else if is_html && is_raw_text_element(tag.name) {
+                        if tag.name.eq_ignore_ascii_case("plaintext") {
+                            (self.end, self.end)
+                        } else if let Some((close_start, close_end)) =
+                            find_raw_text_tag_bounds(remaining, tag.name, tag.close + 1)
+                        {
+                            (start + close_start, start + close_end)
                         } else {
-                            let child_ns = self.namespace.child_for_element(
-                                tag.name,
-                                tag.attrs().map(|attr| (attr.name, attr.value)),
-                            );
-                            if let Some((close_start, close_end)) = find_matching_end_in_namespace(
-                                remaining,
-                                tag.name,
-                                tag.close + 1,
-                                child_ns,
-                            ) {
-                                (start + close_start, start + close_end)
+                            (self.end, self.end)
+                        }
+                    } else {
+                        let child_ns =
+                            if matches!(tag.name, "if" | "for" | "outlet" | "boundary" | "route") {
+                                self.namespace
                             } else {
-                                (self.end, self.end)
-                            }
-                        };
+                                self.namespace.child_for_element(
+                                    tag.name,
+                                    tag.attrs().map(|attr| (attr.name, attr.value)),
+                                )
+                            };
+                        if let Some((close_start, close_end)) = find_matching_end_in_namespace(
+                            remaining,
+                            tag.name,
+                            tag.close + 1,
+                            child_ns,
+                        ) {
+                            (start + close_start, start + close_end)
+                        } else {
+                            (self.end, self.end)
+                        }
+                    };
 
                     self.cursor = close_end.max(content_start);
                     return Some(Event::Element(Element {
@@ -572,11 +578,35 @@ pub(crate) fn find_matching_end_in_namespace(
             continue;
         }
 
-        namespaces.enter_tag(&tag);
+        if !matches!(tag.name, "if" | "for" | "outlet" | "boundary" | "route") {
+            namespaces.enter_tag(&tag);
+        }
         index = tag_end;
     }
 
     None
+}
+
+/// Return the end byte after a named element in `namespace`, accepting
+/// self-closing and paired forms.
+#[inline]
+pub(crate) fn find_element_end_in_namespace(
+    input: &str,
+    tag_name: &str,
+    namespace: crate::plugin::webui::MarkupNamespace,
+) -> Option<usize> {
+    let tag = parse_tag(input)?;
+    if tag.closing || tag.name != tag_name {
+        return None;
+    }
+
+    let content_start = tag.close + 1;
+    if tag.self_closing {
+        return Some(content_start);
+    }
+
+    find_matching_end_in_namespace(input, tag_name, content_start, namespace)
+        .map(|(_, close_end)| close_end)
 }
 
 /// Return the end byte after a named element, accepting self-closing and paired forms.

@@ -71,9 +71,9 @@ use crate::component_policy::{parse_component_render_policy, ComponentRenderPoli
 use crate::component_registry::Component;
 use crate::diagnostic::{codes, Diagnostic};
 use crate::html_parser::{
-    find_comment_close, find_declaration_close, find_element_end, find_matching_end,
-    find_matching_end_in_html, find_tag_close, is_void_element, leading_content, parse_tag,
-    style_element_bounds,
+    find_comment_close, find_declaration_close, find_element_end_in_namespace,
+    find_matching_end_in_html, find_matching_end_in_namespace, find_tag_close, is_void_element,
+    leading_content, parse_tag, style_element_bounds,
 };
 use crate::{ConditionParser, Result};
 use std::borrow::Cow;
@@ -2843,10 +2843,11 @@ fn compile_section<'a>(
                         .slice(i..len)
                         .locate_error(error.component(component).into()));
                 }
-                let parsed_if = match parse_if_block(component, source.slice(i..len)) {
-                    Ok(v) => v,
-                    Err(diag) => return Err(crate::ParserError::Template(diag)),
-                };
+                let parsed_if =
+                    match parse_if_block(component, source.slice(i..len), namespaces.current()) {
+                        Ok(v) => v,
+                        Err(diag) => return Err(crate::ParserError::Template(diag)),
+                    };
                 if let Some((cond, body, consumed)) = parsed_if {
                     strip_pending_formatting(
                         input,
@@ -2906,8 +2907,9 @@ fn compile_section<'a>(
                     ));
                 }
                 let tag_source = source.slice(i..len);
-                if let Some(repeat) = parse_for_block(component, tag_source.clone())
-                    .map_err(|error| tag_source.locate_error(error))?
+                if let Some(repeat) =
+                    parse_for_block(component, tag_source.clone(), namespaces.current())
+                        .map_err(|error| tag_source.locate_error(error))?
                 {
                     strip_pending_formatting(
                         input,
@@ -2991,7 +2993,9 @@ fn compile_section<'a>(
             // Normalize the complete outlet element so a paired closing tag
             // cannot be mistaken for an ancestor close during finalization.
             if remaining.starts_with("<outlet") {
-                if let Some(consumed) = find_element_end(remaining, "outlet") {
+                if let Some(consumed) =
+                    find_element_end_in_namespace(remaining, "outlet", namespaces.current())
+                {
                     strip_pending_formatting(
                         input,
                         last_markup_end,
@@ -5076,6 +5080,7 @@ fn parse_light_root_template_wrapper(html: &str) -> Option<Range<usize>> {
 fn parse_if_block<'a>(
     component: &str,
     source: TemplateSource<'a>,
+    namespace: MarkupNamespace,
 ) -> std::result::Result<Option<(ConditionExpr, TemplateSource<'a>, usize)>, Box<Diagnostic>> {
     let input = source.html();
     let Some(tag) = parse_tag(input) else {
@@ -5086,7 +5091,9 @@ fn parse_if_block<'a>(
     };
     let condition = compile_condition_expr_diag(component, Some("if"), "condition", raw_cond)?;
     let body_start = tag.close + 1;
-    let Some((body_end, close_end)) = find_matching_end(input, tag.name, body_start) else {
+    let Some((body_end, close_end)) =
+        find_matching_end_in_namespace(input, tag.name, body_start, namespace)
+    else {
         return Ok(None);
     };
     Ok(Some((
@@ -5204,6 +5211,7 @@ fn invalid_compiled_binding_error(
 fn parse_for_block<'a>(
     component: &str,
     source: TemplateSource<'a>,
+    namespace: MarkupNamespace,
 ) -> Result<Option<ParsedForBlock<'a>>> {
     let input = source.html();
     let Some(tag) = parse_tag(input) else {
@@ -5231,7 +5239,9 @@ fn parse_for_block<'a>(
     let (body_end, close_end) = if is_reference {
         (tag.close + 1, tag.close + 1)
     } else {
-        let Some(bounds) = find_matching_end(input, tag.name, tag.close + 1) else {
+        let Some(bounds) =
+            find_matching_end_in_namespace(input, tag.name, tag.close + 1, namespace)
+        else {
             return Ok(None);
         };
         bounds
@@ -5303,12 +5313,12 @@ fn parse_for_block<'a>(
         let plan = CompiledVirtualPlan::from_parsed(0, &attrs, &analysis, range_handler);
         (Some(analysis.key_path), Some(plan))
     } else if let Some(fk) = for_key {
-        reject_duplicate_for_and_child_key(component, body.html())?;
+        reject_duplicate_for_and_child_key_in_namespace(component, body.html(), namespace)?;
         body.repeat_keys.clear();
         body.sticky_offsets.clear();
         (Some(fk), None)
     } else {
-        let repeat_key = first_child_repeat_key(component, item_var, body.html())?;
+        let repeat_key = first_child_repeat_key(component, item_var, body.html(), namespace)?;
         body.repeat_keys = repeat_key
             .as_ref()
             .map(|key| body.range.start + key.attr_range.start)
@@ -5331,13 +5341,19 @@ fn parse_for_block<'a>(
     }))
 }
 
-fn skip_repeat_key_trivia<'a>(mut input: &'a str, offset: &mut usize) -> Option<&'a str> {
+fn skip_repeat_key_trivia<'a>(
+    mut input: &'a str,
+    offset: &mut usize,
+    is_html: bool,
+) -> Option<&'a str> {
     loop {
         let trimmed = input.trim_start();
         *offset += input.len().saturating_sub(trimmed.len());
         input = trimmed;
         let consumed = if input.starts_with("<!--") {
             input.find("-->")? + 3
+        } else if !is_html && input.starts_with("<![CDATA[") {
+            webui_protocol::html_scan::find_cdata_end(input.as_bytes(), 9)
         } else if input.starts_with("<!") {
             find_tag_close(input)? + 1
         } else {
@@ -5352,11 +5368,14 @@ fn first_child_repeat_key(
     component: &str,
     item_var: &str,
     body: &str,
+    namespace: MarkupNamespace,
 ) -> Result<Option<ParsedRepeatKey>> {
     let mut remaining = body;
     let mut offset = 0usize;
     loop {
-        let Some(trimmed) = skip_repeat_key_trivia(remaining, &mut offset) else {
+        let Some(trimmed) =
+            skip_repeat_key_trivia(remaining, &mut offset, namespace.is_html_context())
+        else {
             return Ok(None);
         };
         remaining = trimmed;
@@ -5381,7 +5400,9 @@ fn first_child_repeat_key(
         }
         if tag.name == "if" {
             let body_start = tag.close + 1;
-            let Some((body_end, _)) = find_matching_end(remaining, tag.name, body_start) else {
+            let Some((body_end, _)) =
+                find_matching_end_in_namespace(remaining, tag.name, body_start, namespace)
+            else {
                 return Ok(None);
             };
             offset += body_start;
@@ -5406,11 +5427,23 @@ fn first_child_repeat_key(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) -> Result<()> {
-    let mut stack = vec![body];
-    while let Some(mut remaining) = stack.pop() {
+    reject_duplicate_for_and_child_key_in_namespace(component, body, MarkupNamespace::Html)
+}
+
+pub(crate) fn reject_duplicate_for_and_child_key_in_namespace(
+    component: &str,
+    body: &str,
+    initial_namespace: MarkupNamespace,
+) -> Result<()> {
+    let mut stack = vec![(body, initial_namespace)];
+    while let Some((mut remaining, frame_ns)) = stack.pop() {
+        let mut namespaces = ForeignNamespaceStack::new(frame_ns);
         let mut offset = 0usize;
-        while let Some(trimmed) = skip_repeat_key_trivia(remaining, &mut offset) {
+        while let Some(trimmed) =
+            skip_repeat_key_trivia(remaining, &mut offset, namespaces.is_html_context())
+        {
             let Some(tag) = parse_tag(trimmed) else {
                 let search_from = usize::from(trimmed.starts_with('<'));
                 let Some(rel) = trimmed[search_from..].find('<') else {
@@ -5421,13 +5454,16 @@ pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) ->
             };
             let after_tag = tag.close + 1;
             if tag.closing {
+                namespaces.exit_tag(tag.name);
                 remaining = &trimmed[after_tag..];
                 continue;
             }
             if tag.name == "for" {
                 if tag.self_closing {
                     remaining = &trimmed[after_tag..];
-                } else if let Some((_, close_end)) = find_matching_end(trimmed, "for", after_tag) {
+                } else if let Some((_, close_end)) =
+                    find_matching_end_in_namespace(trimmed, "for", after_tag, namespaces.current())
+                {
                     remaining = &trimmed[close_end..];
                 } else {
                     break;
@@ -5437,7 +5473,10 @@ pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) ->
             if tag.attrs().any(|attr| attr.name == "key") {
                 return Err(duplicate_repeat_key(component).into());
             }
-            if !tag.self_closing && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+            if !tag.self_closing
+                && namespaces.is_html_context()
+                && webui_protocol::html_scan::is_raw_text_element(tag.name)
+            {
                 let end = webui_protocol::html_scan::find_raw_text_close(
                     trimmed.as_bytes(),
                     after_tag,
@@ -5447,13 +5486,17 @@ pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) ->
                 continue;
             }
             if tag.name == "if" && !tag.self_closing {
-                if let Some((body_end, close_end)) = find_matching_end(trimmed, "if", after_tag) {
-                    stack.push(&trimmed[after_tag..body_end]);
+                let cur_ns = namespaces.current();
+                if let Some((body_end, close_end)) =
+                    find_matching_end_in_namespace(trimmed, "if", after_tag, cur_ns)
+                {
+                    stack.push((&trimmed[after_tag..body_end], cur_ns));
                     remaining = &trimmed[close_end..];
                     continue;
                 }
                 break;
             }
+            namespaces.enter_tag(&tag);
             remaining = &trimmed[after_tag..];
         }
     }
@@ -7876,7 +7919,7 @@ mod tests {
     #[test]
     fn test_parse_if_block_ignores_close_marker_inside_attr_value() {
         let input = r#"<if condition="count > 0"><div data-note="</if>">yes</div></if>"#;
-        let (_, body, consumed) = parse_if_block("test-comp", input.into())
+        let (_, body, consumed) = parse_if_block("test-comp", input.into(), MarkupNamespace::Html)
             .expect("if block should compile")
             .expect("if block should parse");
 
@@ -8172,7 +8215,7 @@ mod tests {
     fn test_parse_for_block_ignores_open_marker_inside_attr_value() {
         let input =
             r#"<for each="item in items"><div data-note="<for fake>">{{item.name}}</div></for>"#;
-        let parsed = parse_for_block("my-comp", input.into())
+        let parsed = parse_for_block("my-comp", input.into(), MarkupNamespace::Html)
             .expect("for block should be valid")
             .expect("for block should parse");
 

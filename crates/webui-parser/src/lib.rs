@@ -4895,10 +4895,17 @@ impl HtmlParser {
                                         .into());
                                 }
                             } else if let Some((close_start, close_end)) = {
-                                let child_ns = self.markup_namespace.child_for_element(
+                                let child_ns = if matches!(
                                     tag.name,
-                                    tag.attrs().map(|attr| (attr.name, attr.value)),
-                                );
+                                    "if" | "for" | "outlet" | "boundary" | "route"
+                                ) {
+                                    self.markup_namespace
+                                } else {
+                                    self.markup_namespace.child_for_element(
+                                        tag.name,
+                                        tag.attrs().map(|attr| (attr.name, attr.value)),
+                                    )
+                                };
                                 html::find_matching_end_in_namespace(
                                     remaining,
                                     tag.name,
@@ -5753,9 +5760,10 @@ impl HtmlParser {
             )))
         } else {
             if for_key.is_some() {
-                plugin::webui::reject_duplicate_for_and_child_key(
+                plugin::webui::reject_duplicate_for_and_child_key_in_namespace(
                     &self.current_fragment_id,
                     &element.source()[element.inner()],
+                    self.markup_namespace,
                 )
                 .map_err(|error| locate_for_error(error, element))?;
             }

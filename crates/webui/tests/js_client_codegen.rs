@@ -4413,4 +4413,177 @@ fn inert_template_review_regressions_rawtext_xmp_plaintext_style_mathml_and_slot
         ),
         "SSR must expand HTML <plaintext> inside <template w-inline>: {p5_body}"
     );
+
+    // 11. Pass-6 SSR-vs-client directive body-bounds parity:
+    //     Literal `</if>` / `</for>` inside HTML rawtext/RCDATA, nested `<template>`,
+    //     or foreign `<![CDATA[...]]>` must not truncate client `<if>`/`<for>` blocks.
+    let dir_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><if-raw-end></if-raw-end><for-raw-end></for-raw-end><if-tpl-end></if-tpl-end><svg-if-cdata></svg-if-cdata></body></html>"#,
+        ),
+        (
+            "if-raw-end/if-raw-end.html",
+            r#"<template><if condition="show"><textarea>literal </if></textarea><p>Shown</p></if></template>"#,
+        ),
+        ("if-raw-end/if-raw-end.ts", "export class IfRawEnd {}"),
+        (
+            "for-raw-end/for-raw-end.html",
+            r#"<template><for each="item in items" key="{{item.id}}"><textarea>literal </for></textarea><p>{{item.name}}</p></for></template>"#,
+        ),
+        ("for-raw-end/for-raw-end.ts", "export class ForRawEnd {}"),
+        (
+            "if-tpl-end/if-tpl-end.html",
+            r#"<template><if condition="show"><template><textarea>literal </if></textarea></template><p>AfterTpl</p></if></template>"#,
+        ),
+        ("if-tpl-end/if-tpl-end.ts", "export class IfTplEnd {}"),
+        (
+            "svg-if-cdata/svg-if-cdata.html",
+            r#"<template><svg><if condition="show"><![CDATA[</if>]]><circle class="{{ccls}}" /></if></svg></template>"#,
+        ),
+        ("svg-if-cdata/svg-if-cdata.ts", "export class SvgIfCdata {}"),
+    ]);
+    let dir_built = build(BuildOptions {
+        app_dir: dir_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect(
+        "directives containing literal closing tags in rawtext/template/CDATA must build cleanly",
+    );
+
+    let if_raw_json = dir_built
+        .component_template_json("if-raw-end")
+        .expect("if-raw-end");
+    let if_raw_val: serde_json::Value = serde_json::from_str(if_raw_json).expect("if-raw-end json");
+    assert_eq!(
+        if_raw_val["h"], "",
+        "outer section must not leak </textarea><p>Shown</p></if>: {if_raw_json}"
+    );
+    assert_eq!(
+        if_raw_val["b"][0]["h"], "<textarea>literal </if></textarea><p>Shown</p>",
+        "conditional block must contain both textarea and trailing paragraph: {if_raw_json}"
+    );
+
+    let for_raw_json = dir_built
+        .component_template_json("for-raw-end")
+        .expect("for-raw-end");
+    let for_raw_val: serde_json::Value =
+        serde_json::from_str(for_raw_json).expect("for-raw-end json");
+    assert_eq!(
+        for_raw_val["h"], "",
+        "outer section must not leak </textarea><p></p></for>: {for_raw_json}"
+    );
+    assert_eq!(
+        for_raw_val["b"][0]["h"], "<textarea>literal </for></textarea><p></p>",
+        "repeat block must contain both textarea and item paragraph: {for_raw_json}"
+    );
+
+    let if_tpl_json = dir_built
+        .component_template_json("if-tpl-end")
+        .expect("if-tpl-end");
+    let if_tpl_val: serde_json::Value = serde_json::from_str(if_tpl_json).expect("if-tpl-end json");
+    assert_eq!(
+        if_tpl_val["h"], "",
+        "outer section must not leak after nested <template>: {if_tpl_json}"
+    );
+    assert_eq!(
+        if_tpl_val["b"][0]["h"],
+        "<template><textarea>literal </if></textarea></template><p>AfterTpl</p>",
+        "conditional block must keep nested <template> and trailing paragraph: {if_tpl_json}"
+    );
+
+    let svg_cdata_if_json = dir_built
+        .component_template_json("svg-if-cdata")
+        .expect("svg-if-cdata");
+    let svg_cdata_if_val: serde_json::Value =
+        serde_json::from_str(svg_cdata_if_json).expect("svg-if-cdata json");
+    assert_eq!(
+        svg_cdata_if_val["h"], "<svg></svg>",
+        "outer <svg> must not leak trailing <circle> outside <if>: {svg_cdata_if_json}"
+    );
+    assert!(
+        svg_cdata_if_val["b"][0]["h"]
+            .as_str()
+            .is_some_and(|h| h.contains("<![CDATA[</if>]]><circle")),
+        "SVG conditional block must preserve CDATA and circle: {svg_cdata_if_json}"
+    );
+
+    let dir_protocol =
+        webui::Protocol::from_bytes(&dir_built.protocol_bytes).expect("dir protocol");
+    let dir_handler = webui::WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
+    let mut dir_hidden = BufWriter::default();
+    dir_handler
+        .render(
+            &dir_protocol,
+            &serde_json::json!({ "show": false, "items": [], "ccls": "ok" }),
+            &webui::RenderOptions::new("index.html", "/"),
+            &mut dir_hidden,
+        )
+        .expect("render dir hidden");
+    let dir_hidden_body = dir_hidden
+        .0
+        .split("<script")
+        .next()
+        .unwrap_or(&dir_hidden.0);
+    assert!(
+        !dir_hidden_body.contains("Shown")
+            && !dir_hidden_body.contains("AfterTpl")
+            && !dir_hidden_body.contains("<circle"),
+        "SSR must omit all conditional/repeat bodies when falsy/empty: {dir_hidden_body}"
+    );
+    let mut dir_shown = BufWriter::default();
+    dir_handler
+        .render(
+            &dir_protocol,
+            &serde_json::json!({
+                "show": true,
+                "items": [{ "id": 1, "name": "Alpha" }],
+                "ccls": "ok"
+            }),
+            &webui::RenderOptions::new("index.html", "/"),
+            &mut dir_shown,
+        )
+        .expect("render dir shown");
+    let dir_shown_body = dir_shown.0.split("<script").next().unwrap_or(&dir_shown.0);
+    assert!(
+        dir_shown_body.contains("<textarea>literal </if></textarea><p>Shown</p>")
+            && dir_shown_body.contains("<textarea>literal </for></textarea><p>Alpha</p>")
+            && dir_shown_body
+                .contains("<template><textarea>literal </if></textarea></template><p>AfterTpl</p>")
+            && dir_shown_body.contains("<![CDATA[</if>]]><circle class=\"ok\"/>"),
+        "SSR must match client conditional/repeat block bodies: {dir_shown_body}"
+    );
+
+    // Duplicate-key check must also skip rawtext `</if>` inside `<for key=...>`
+    let dup_key_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><dup-key-raw></dup-key-raw></body></html>"#,
+        ),
+        (
+            "dup-key-raw/dup-key-raw.html",
+            r#"<template><for each="item in items" key="{{item.id}}"><if condition="item.ok"><textarea>literal </if></textarea><div key="{{item.id}}">{{item.name}}</div></if></for></template>"#,
+        ),
+        ("dup-key-raw/dup-key-raw.ts", "export class DupKeyRaw {}"),
+    ]);
+    let dup_err = build(BuildOptions {
+        app_dir: dup_key_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err(
+        "duplicate key after <textarea>literal </if></textarea> inside <if> must be rejected",
+    );
+    assert!(
+        dup_err.chain_message().contains("[invalid-for-key]"),
+        "expected [invalid-for-key] diagnostic, got: {}",
+        dup_err.chain_message()
+    );
 }
