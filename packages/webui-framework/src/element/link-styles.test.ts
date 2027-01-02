@@ -1332,6 +1332,80 @@ describe('warm Shadow <link> promotion reconciliation (Threads #5, #9, #10, #11,
       reconcileTemplateLinkStyles(retHost);
       assert.equal(retRoot.adoptedStyleSheets.length, 0, 'retained reconciler must revert old adopted CSS after post-$destroy reconnect');
       assert.equal(retLink.disabled, false);
+
+      // 8. Cold deferred mount: a media-only change during beforeAppend must NOT re-arm a load listener
+      //    (browsers never re-fire load for media-only changes), so content commits immediately.
+      let defLoadFn: EventListener | undefined;
+      let defLoadArms = 0;
+      let defCommitted = false;
+      let defSettled = false;
+      const defAppended: unknown[] = [];
+      const defRoot = {
+        ownerDocument: doc,
+        adoptedStyleSheets: [] as unknown[],
+        prepend() {},
+        appendChild(n: unknown) { defAppended.push(n); return n; },
+        contains: () => true,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        replaceChildren() {},
+      } as unknown as ShadowRoot;
+      const defLink = {
+        ...makeMockLink(defRoot),
+        media: 'not all',
+        sheet: null as unknown,
+        addEventListener(t: string, fn: EventListener) {
+          if (t === 'load') { defLoadArms++; defLoadFn = fn; }
+        },
+      };
+      const defContentNode = { localName: 'span' };
+      const defStaging = {
+        _children: [defContentNode] as unknown[],
+        get firstChild() { return this._children[0] ?? null; },
+        querySelector: () => null,
+        querySelectorAll: () => [defLink],
+      };
+      // Emulate CSP-blocked shadow guard (s.sheet is null -> guard.e = false -> deferContent = true)
+      const origCreate = doc.createElement.bind(doc);
+      (doc as unknown as { createElement: (t: string) => unknown }).createElement = (t: string) =>
+        t === 'style' ? { nonce: '', textContent: '', sheet: null, remove() {} } : origCreate(t);
+      const defHost = {
+        localName: 'warm-rec-el',
+        style: { getPropertyValue: () => '', getPropertyPriority: () => '', setProperty() {}, removeProperty() {} },
+        hasAttribute: () => false,
+        getAttribute: () => null,
+        removeAttribute() {},
+      } as unknown as HTMLElement;
+      try {
+        const deferred = installTemplateLinkStyles(
+          defHost,
+          meta,
+          defRoot,
+          defStaging as unknown as ParentNode,
+          [defLink as unknown as Node],
+          [
+            undefined,
+            () => { defSettled = true; },
+            undefined,
+            undefined,
+            undefined,
+            () => {
+              // Simulate beforeAppend updating only media from 'not all' -> 'all'
+              defLink.media = 'all';
+              defStaging._children.length = 0;
+            },
+            () => { defCommitted = true; },
+          ],
+        );
+        assert.equal(deferred, true, 'CSP-blocked guard must take deferred cold mount path');
+        assert.equal(defLoadArms, 1);
+        defLoadFn?.({ type: 'load' } as Event);
+        assert.equal(defLoadArms, 1, 'media-only change must not re-arm load listener');
+        assert.equal(defCommitted, true, 'deferred mount must commit content on media-only change');
+        assert.equal(defSettled, true, 'deferred mount must settle MOUNT_WORK on media-only change');
+      } finally {
+        (doc as unknown as { createElement: typeof origCreate }).createElement = origCreate;
+      }
     } finally {
       for (const [name, descriptor] of prev) restoreGlobal(name, descriptor);
     }

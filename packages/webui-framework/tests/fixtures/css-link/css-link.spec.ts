@@ -864,6 +864,59 @@ test.describe('css link fixture', () => {
     })).toEqual({ color: 'rgb(0, 0, 255)', ready: true });
   });
 
+  test('commits without hanging when deferred reconciliation changes only a bound media attribute', async ({
+    page,
+  }) => {
+    await page.route('**/css-link/fixture.html', async route => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        headers: {
+          ...response.headers(),
+          'content-security-policy':
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'",
+        },
+      });
+    });
+    let releaseInitial!: () => void;
+    let initialRequested!: () => void;
+    const initialGate = new Promise<void>(resolve => {
+      releaseInitial = resolve;
+    });
+    const initialSeen = new Promise<void>(resolve => {
+      initialRequested = resolve;
+    });
+    await page.route('**/child.css', async route => {
+      if (route.request().resourceType() === 'stylesheet') {
+        initialRequested();
+        await initialGate;
+      }
+      await route.continue();
+    });
+    await openFixture(page);
+
+    await page.evaluate(() => {
+      document.body.appendChild(
+        document.createElement('test-link-dynamic-child'),
+      );
+    });
+    await initialSeen;
+    await page.locator('test-link-dynamic-child').evaluate(child => {
+      (child as HTMLElement & { media?: string }).media = 'all';
+    });
+    releaseInitial();
+
+    await expect.poll(async () => page.locator('test-link-dynamic-child').evaluate(child => {
+      const label = child.shadowRoot?.querySelector('.child-label');
+      const link = child.shadowRoot?.querySelector('link[rel="stylesheet"]');
+      return {
+        hasContent: label !== null,
+        media: link?.getAttribute('media') ?? null,
+        ready: (child as HTMLElement & { $ready?: boolean }).$ready ?? false,
+      };
+    })).toEqual({ hasContent: true, media: 'all', ready: true });
+  });
+
   test('cancels a deferred mount before reconnecting the same element', async ({ page }) => {
     await page.route('**/css-link/fixture.html', async route => {
       const response = await route.fetch();

@@ -449,13 +449,13 @@ export function installTemplateLinkStyles(
   let nativeOnly = targets.some(node => links.includes(node as HTMLLinkElement));
   const linksMatch = (snap?: string[]): boolean => {
     const cur = queryStyleLinks(shadowRoot);
-    return cur.length === links.length && cur.every((l, i) => l === links[i] && (!snap || linkLoadKey(l) === snap[i]));
+    return cur.length === links.length && cur.every((l, i) => l === links[i] && (!snap || `${linkLoadKey(l)}\0${l.media}` === snap[i]));
   };
   const promoteLinks = (sheets: CSSStyleSheet[]): boolean => {
     if (!adoptPreparedSheets(shadowRoot, sheets)) return false;
     deactivatePromotedLinks(links);
     if (cbs?.[4]) {
-      const snap = links.map(linkLoadKey);
+      const snap = links.map(l => `${linkLoadKey(l)}\0${l.media}`);
       cbs[4](() => {
         const adopted = shadowRoot.adoptedStyleSheets;
         if (!shadowRoot.querySelector('style') && sheets.every(s => adopted.includes(s)) && linksMatch(snap)) return false;
@@ -704,22 +704,21 @@ function releaseStylesheetPreload(preload: HTMLLinkElement): void {
 }
 
 function unsupportedLinkReason(
-  descriptor: TemplateStylesheetDescriptor,
+  d: TemplateStylesheetDescriptor,
 ): string | undefined {
-  const { dis, ttl, uns, inl, typ, rp } = descriptor;
-  const badRp = !!rp && !/^(no-referrer(-when-downgrade)?|(strict-)?origin(-when-cross-origin)?|same-origin|unsafe-url)$/.test(rp);
-  const badTyp = !!typ && typ.toLowerCase() !== 'text/css';
+  const badRp = !!d.rp && !/^(no-referrer(-when-downgrade)?|(strict-)?origin(-when-cross-origin)?|same-origin|unsafe-url)$/.test(d.rp);
+  const badTyp = !!d.typ && d.typ.toLowerCase() !== 'text/css';
   if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-    const cause = inl ? 'mixed inline/external'
-      : dis ? 'disabled'
-      : ttl ? 'titled'
-      : uns ? 'unsupported attributes'
-      : badTyp ? `type "${typ}"`
+    const cause = d.inl ? 'mixed inline/external'
+      : d.dis ? 'disabled'
+      : d.ttl ? 'titled'
+      : d.uns ? 'unsupported attributes'
+      : badTyp ? `type "${d.typ}"`
       : badRp ? 'unsupported referrerPolicy'
       : undefined;
     return cause && `${cause} requires native link`;
   }
-  return inl || dis || ttl || uns || badTyp || badRp ? 'native' : undefined;
+  return d.inl || d.dis || d.ttl || d.uns || badTyp || badRp ? 'native' : undefined;
 }
 
 function resolveHref(href: string): string {
@@ -775,7 +774,7 @@ function requiresNativeLoad(link: HTMLLinkElement): boolean {
 }
 
 function linkLoadKey(l: HTMLLinkElement): string {
-  return [+l.disabled, l.rel, l.href, l.media, l.type, l.crossOrigin, l.integrity, l.referrerPolicy].join('\0');
+  return [+l.disabled, l.rel, l.href, l.type, l.crossOrigin, l.integrity, l.referrerPolicy].join('\0');
 }
 
 function queryStyleLinks(root: ParentNode): HTMLLinkElement[] {
