@@ -1619,7 +1619,7 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
   if (s.rh > s.vh && sr && !isWin(sr) && sr.scrollHeight > sr.clientHeight + 2) { refreshVp(s); reconcileVp(s, true); }
   if (s.pi) toBottom(s);
   if (di >= 0) recoverFocus(s, dk!, di);
-  if (s.sw && hasItem(s, s.sw.i)) { const w = s.sw; s.sw = null; reconcileVp(s, true, false, preTop >= 0 ? preTop : undefined); w.r(true); }
+  if (s.sw && hasItem(s, s.sw.i)) { const w = s.sw; s.sw = null; reconcileVp(s, true, false, s.lt); w.r(true); }
 }
 
 // ── Programmatic Scroll, Disposal, SSR Adoption & Engine ────────────
@@ -1671,10 +1671,12 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
     }
     if (s.p.an === ANCHOR_END) s.pi = ci === s.tt - 1;
     reconcileVp(s, true);
+    if (dead()) return false;
     if (s.sp && !hasItem(s, ci)) {
       const hi = min(s.tt, ci + 40);
       emitRange(s, ci, hi, ci, hi);
-      if (!await new Promise<boolean>((res) => { s.sw = { i: ci, r: res }; }) || dead()) return false;
+      if (dead()) return false;
+      if (!hasItem(s, ci) && (!await new Promise<boolean>((res) => { s.sw = { i: ci, r: res }; }) || dead())) return false;
     }
     await waitRend(s);
     if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
@@ -1702,6 +1704,7 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
           writeTop(s, nrl ? railJump(nrl, nl, vh, nt) : nl);
         }
         reconcileVp(s, true);
+        if (dead()) return false;
         if ((pass & 7) === 7) {
           await new Promise<void>((res) => {
             let id = 0;

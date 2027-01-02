@@ -256,6 +256,11 @@ await this.$scrollToIndex(0, { align: 'start', focus: true });
 await this.$scrollToKey(matchId, { target: 1, align: 'start' });
 ```
 
+Both helpers resolve to `true` once the target row is materialized and aligned,
+or `false` (without transferring focus) if the jump is canceled by user input,
+an external scroll override, a superseding jump, host disconnection, or
+unsettled measured alignment.
+
 ## Accessibility and screen-reader browse mode
 
 - Use native list/table markup (`<ul>`/`<li>`, `<table>`/`<tbody>`/`<tr>`) or

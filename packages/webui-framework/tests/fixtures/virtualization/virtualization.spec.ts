@@ -2718,6 +2718,50 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const rafOverrideTop = svp.scrollTop;
 
+      // 15. Nearby unloaded sparse target whose arriving slice excludes previously measured overscan
+      // rows (triggering a prune shift inside syncData) must keep the prune-adjusted s.lt and focus.
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredMode = 'short';
+      sparse.measuredSparseTotal = 100;
+      sparse.loadMeasuredSlice(0, 22);
+      await sparse.$whenRendered();
+      svp.scrollTop = 0;
+      await waitSettled();
+      const pruneSliceJump = sparse.$scrollToIndex(25, { align: 'start', behavior: 'instant', focus: true, target: 1 });
+      await Promise.resolve();
+      sparse.loadMeasuredSlice(20, 40);
+      await sparse.$whenRendered();
+      const pruneSliceOk = await pruneSliceJump;
+      await waitSettled();
+      const pruneSliceFocused = sparse.shadowRoot!.activeElement === svp.querySelector('.msrow[data-idx="25"]');
+
+      // 16. Synchronous @virtual-range handler starting a replacement jump must cancel the first jump
+      // before it installs s.sw and allow the replacement jump to resolve and focus cleanly.
+      sparse.loadMeasuredSlice(0, 20);
+      await sparse.$whenRendered();
+      svp.scrollTop = 0;
+      await waitSettled();
+      let replacementPromise: Promise<boolean> | undefined;
+      const origOnRange = sparse.onMeasuredRange.bind(sparse);
+      let triggeredReplace = false;
+      sparse.onMeasuredRange = (e) => {
+        if (!triggeredReplace && e.detail.start >= 40) {
+          triggeredReplace = true;
+          replacementPromise = sparse.$scrollToIndex(80, { align: 'start', behavior: 'instant', focus: true, target: 1 });
+        }
+        origOnRange(e);
+      };
+      const firstReplacedJump = sparse.$scrollToIndex(50, { align: 'start', behavior: 'instant', focus: true, target: 1 });
+      sparse.onMeasuredRange = origOnRange;
+      sparse.loadMeasuredSlice(70, 30);
+      await sparse.$whenRendered();
+      const [firstReplacedOk, secondReplacementOk] = await Promise.all([
+        firstReplacedJump,
+        replacementPromise ?? Promise.resolve(false),
+      ]);
+      await waitSettled();
+      const replacementFocused = sparse.shadowRoot!.activeElement === svp.querySelector('.msrow[data-idx="80"]');
+
       return {
         okSameKey,
         sameKeyGap,
@@ -2751,6 +2795,11 @@ test.describe('virtualization E2E', () => {
         appRafRan,
         rafOverrideOk,
         rafOverrideTop,
+        pruneSliceOk,
+        pruneSliceFocused,
+        firstReplacedOk,
+        secondReplacementOk,
+        replacementFocused,
       };
     });
 
@@ -2785,6 +2834,11 @@ test.describe('virtualization E2E', () => {
     expect(res.appRafRan).toBe(true);
     expect(res.rafOverrideOk).toBe(false);
     expect(res.rafOverrideTop).toBe(0);
+    expect(res.pruneSliceOk).toBe(true);
+    expect(res.pruneSliceFocused).toBe(true);
+    expect(res.firstReplacedOk).toBe(false);
+    expect(res.secondReplacementOk).toBe(true);
+    expect(res.replacementFocused).toBe(true);
 
     // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
     // must not be self-cancelled by its own bubbling keydown event.
