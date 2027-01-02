@@ -794,6 +794,151 @@ test('createShardedProtocol rejects malformed v2 descriptors and unsafe hrefs', 
       }),
     /Unknown shard ID 99/,
   );
+
+  // Table-driven coverage of path traversal, slashes, numeric bounds, dependsOn ordering, and routeHints.
+  const invalidCases: Array<[string, ProtocolShardManifest, RegExp]> = [
+    [
+      'dotdot traversal in href',
+      { ...manifest, shell: { ...manifest.shell, href: 'protocol-shards/../shell.aaa.bin' } },
+      /Invalid shell href/,
+    ],
+    [
+      'dot segment in href',
+      { ...manifest, shell: { ...manifest.shell, href: 'protocol-shards/./shell.aaa.bin' } },
+      /Invalid shell href/,
+    ],
+    [
+      'leading slash in href',
+      { ...manifest, shell: { ...manifest.shell, href: '/protocol-shards/shell.aaa.bin' } },
+      /Invalid shell href/,
+    ],
+    [
+      'trailing slash in href',
+      { ...manifest, shell: { ...manifest.shell, href: 'protocol-shards/shell.aaa.bin/' } },
+      /Invalid shell href/,
+    ],
+    [
+      'backslash in href',
+      { ...manifest, shell: { ...manifest.shell, href: 'protocol-shards\\shell.aaa.bin' } },
+      /Invalid shell href/,
+    ],
+    [
+      'zero byteLength',
+      { ...manifest, shell: { ...manifest.shell, byteLength: 0 } },
+      /Invalid shell\.byteLength/,
+    ],
+    [
+      'non-integer byteLength',
+      { ...manifest, shell: { ...manifest.shell, byteLength: 1.5 } },
+      /Invalid shell\.byteLength/,
+    ],
+    [
+      'byteLength > u32::MAX',
+      { ...manifest, shell: { ...manifest.shell, byteLength: 0x1_0000_0000 } },
+      /Invalid shell\.byteLength/,
+    ],
+    [
+      'zero recordCount',
+      {
+        ...manifest,
+        shards: [{ ...manifest.shards[0], recordCount: 0 }, manifest.shards[1]],
+      },
+      /Invalid shards\[0\]\.recordCount/,
+    ],
+    [
+      'non-integer recordCount',
+      {
+        ...manifest,
+        shards: [{ ...manifest.shards[0], recordCount: 2.5 }, manifest.shards[1]],
+      },
+      /Invalid shards\[0\]\.recordCount/,
+    ],
+    [
+      'recordCount > u32::MAX',
+      {
+        ...manifest,
+        shards: [{ ...manifest.shards[0], recordCount: 0x1_0000_0000 }, manifest.shards[1]],
+      },
+      /Invalid shards\[0\]\.recordCount/,
+    ],
+    [
+      'self dependency in dependsOn',
+      {
+        ...manifest,
+        shards: [{ ...manifest.shards[0], dependsOn: [1] }, manifest.shards[1]],
+      },
+      /Invalid or non-topological shards\[0\]\.dependsOn/,
+    ],
+    [
+      'forward dependency in dependsOn',
+      {
+        ...manifest,
+        shards: [{ ...manifest.shards[0], dependsOn: [2] }, manifest.shards[1]],
+      },
+      /Invalid or non-topological shards\[0\]\.dependsOn/,
+    ],
+    [
+      'duplicate/unsorted dependsOn',
+      {
+        ...manifest,
+        shards: [
+          manifest.shards[0],
+          { ...manifest.shards[1], dependsOn: [1, 1] },
+        ],
+      },
+      /Invalid or non-topological shards\[1\]\.dependsOn/,
+    ],
+    [
+      'unknown shard ID in routeHints',
+      {
+        ...manifest,
+        routeHints: [{ prefix: '/mail', shardIds: [99] }],
+      },
+      /Unknown shard ID 99/,
+    ],
+  ];
+  for (const [label, badManifest, expected] of invalidCases) {
+    assert.throws(
+      () => createShardedProtocol({ Protocol: MockProtocol, manifest: badManifest, fetchImpl }),
+      expected,
+      `expected manifest rejection for: ${label}`,
+    );
+  }
+});
+
+test('cached shard rejected by Rust loadShard() is deleted from Cache Storage', async () => {
+  const { manifest, fetchImpl, MockProtocol } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+
+  class RejectingLoadShardProtocol extends MockProtocol {
+    static override fromShell(): RejectingLoadShardProtocol {
+      return new RejectingLoadShardProtocol();
+    }
+    override loadShard(id: number): void {
+      throw new Error(`structural validation failed for shard ${id}`);
+    }
+  }
+
+  const manager = createShardedProtocol({
+    Protocol: RejectingLoadShardProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl,
+  });
+
+  // Precache valid bytes (matching mmh3-128) into Cache Storage first.
+  await manager.precacheToDisk({ mode: 'offline-routes' });
+  const cacheName = `webui-shards-${manifest.shell.contentHash.replace(/^mmh3-128:/, '').slice(0, 16)}`;
+  const cache = await cachesImpl.open(cacheName);
+  assert.ok(await cache.match(`/${manifest.shards[0].href}`), 'mail shard should start cached');
+
+  // When loadShard() rejects the cached bytes, the cache entry must be evicted.
+  await assert.rejects(() => manager.ensureRoute('/mail'), /structural validation failed/);
+  assert.equal(
+    await cache.match(`/${manifest.shards[0].href}`),
+    undefined,
+    'rejected cached shard entry must be deleted from Cache Storage',
+  );
 });
 
 test('corrupted same-length Cache Storage entries are evicted and refetched for shell and shards', async () => {
@@ -1120,7 +1265,7 @@ test('stateful generation/lease/cap interleaving preserves ownership and restore
         const [wake] = pendingFetches.splice(idx, 1);
         wake();
       }
-      await Promise.resolve();
+      await new Promise<void>((r) => setImmediate(r));
     }
 
     // Drain all remaining fetches in randomized order until every operation settles.
@@ -1156,4 +1301,166 @@ test('stateful generation/lease/cap interleaving preserves ownership and restore
     assert.equal(created.every((p) => p.freed), true, `trial ${trial}: leaked protocol handle`);
     assert.equal(doubleFreeCount, 0, `trial ${trial}: double-free during final release`);
   }
+});
+
+test('overlapping cross-generation cap boost restores maxShards on generation B while generation A is retiring', async () => {
+  const shellBytes = new Uint8Array([0, 87, 85, 83, 72, 76, 48, 49, 1, 2, 3]);
+  const s1Bytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 10, 20]);
+  const s2Bytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 30, 40]);
+  const s3Bytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 50, 60]);
+  const manifest: ProtocolShardManifest = {
+    schema: 'webui.protocol-shards/v2',
+    buildId: 'sha256:cap-boost-overlap',
+    entry: 'index.html',
+    shell: {
+      href: 'protocol-shards/shell.aaa.bin',
+      contentHash: computeShardHash(shellBytes),
+      byteLength: shellBytes.byteLength,
+    },
+    shards: [
+      {
+        id: 1,
+        name: 'mail',
+        href: 'protocol-shards/shard.mail.111.bin',
+        contentHash: computeShardHash(s1Bytes),
+        byteLength: s1Bytes.byteLength,
+        dependsOn: [],
+        recordCount: 1,
+      },
+      {
+        id: 2,
+        name: 'overlay-a',
+        href: 'protocol-shards/shard.overlaya.222.bin',
+        contentHash: computeShardHash(s2Bytes),
+        byteLength: s2Bytes.byteLength,
+        dependsOn: [],
+        recordCount: 1,
+      },
+      {
+        id: 3,
+        name: 'overlay-b',
+        href: 'protocol-shards/shard.overlayb.333.bin',
+        contentHash: computeShardHash(s3Bytes),
+        byteLength: s3Bytes.byteLength,
+        dependsOn: [],
+        recordCount: 1,
+      },
+    ],
+  };
+  const payloadByPath = new Map<string, Uint8Array>([
+    [`/${manifest.shell.href}`, shellBytes],
+    [`/${manifest.shards[0].href}`, s1Bytes],
+    [`/${manifest.shards[1].href}`, s2Bytes],
+    [`/${manifest.shards[2].href}`, s3Bytes],
+  ]);
+
+  let gateFirstShard3 = true;
+  let releaseGenAShard3!: () => void;
+  let signalGenAShard3Started!: () => void;
+  const genAShard3Started = new Promise<void>((r) => {
+    signalGenAShard3Started = r;
+  });
+
+  const instances: BoostProto[] = [];
+  class BoostProto implements ShardedWasmProtocol {
+    readonly loaded = new Set<number>();
+    freed = false;
+    cap: number | undefined;
+    constructor() {
+      instances.push(this);
+    }
+    static fromShell(): BoostProto {
+      return new BoostProto();
+    }
+    buildId(): string {
+      return manifest.buildId;
+    }
+    loadShard(id: number): void {
+      this.loaded.add(id);
+    }
+    evictShard(id: number): boolean {
+      return this.loaded.delete(id);
+    }
+    loadedShards(): Uint32Array {
+      return new Uint32Array([...this.loaded]);
+    }
+    setMaxLoadedShards(cap?: number): void {
+      this.cap = cap;
+    }
+    prepareShardRoute(): PreparedShardRouteHandle {
+      const req = [1];
+      let missing = req.filter((id) => !this.loaded.has(id));
+      const self = this;
+      return {
+        requiredShardIds: () => new Uint32Array(req),
+        missingShardIds: () => new Uint32Array(missing),
+        isReady: () => missing.length === 0,
+        refresh: () => {
+          missing = req.filter((id) => !self.loaded.has(id));
+          return missing.length === 0;
+        },
+        render: () => {
+          if (!self.loaded.has(2)) {
+            throw Object.assign(new Error('m2'), { code: 'WEBUI_MISSING_SHARD', shardId: 2 });
+          }
+          if (!self.loaded.has(3)) {
+            throw Object.assign(new Error('m3'), { code: 'WEBUI_MISSING_SHARD', shardId: 3 });
+          }
+          return 'ok-boosted';
+        },
+        free() {},
+      };
+    }
+    free(): void {
+      this.freed = true;
+    }
+  }
+
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (gateFirstShard3 && url.includes('overlayb')) {
+      gateFirstShard3 = false;
+      signalGenAShard3Started();
+      await new Promise<void>((r) => {
+        releaseGenAShard3 = r;
+      });
+    }
+    const bytes = payloadByPath.get(url);
+    if (!bytes) return new Response(null, { status: 404 });
+    return new Response(bytes.slice(0));
+  };
+
+  const manager = createShardedProtocol({
+    Protocol: BoostProto,
+    manifest,
+    fetchImpl,
+    cachesImpl: makeMemoryCaches(),
+    maxShards: 2,
+  });
+
+  // 1. Start boosted render on gen A and wait until gen A has raised cap to 3 and paused on shard 3.
+  const genARender = manager.renderBuffered('/mail', '{}');
+  await genAShard3Started;
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].cap, 3, 'gen A should be actively boosted to 3');
+
+  // 2. Retire gen A while gen A is still mid-boost awaiting shard 3.
+  const retiringGenA = manager.release();
+
+  // 3. Run a boosted render to completion on gen B — gen B MUST restore its cap back to 2!
+  const genBResult = await manager.renderBuffered('/mail', '{}');
+  assert.equal(genBResult, 'ok-boosted');
+  assert.equal(instances.length, 2);
+  assert.equal(instances[1].cap, 2, 'gen B must restore maxShards=2 independently of retiring gen A');
+
+  // 4. Unblock gen A's shard 3 fetch; gen A settles and frees while gen B stays live with cap=2.
+  releaseGenAShard3();
+  await assert.rejects(() => genARender, /Protocol released/);
+  await retiringGenA;
+  assert.equal(instances[0].freed, true);
+  assert.equal(instances[1].freed, false);
+  assert.equal(instances[1].cap, 2);
+
+  await manager.release();
+  assert.equal(instances[1].freed, true);
 });
