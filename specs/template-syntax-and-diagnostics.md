@@ -45,6 +45,21 @@ release linker and loading contract.
   `<plaintext>`) and all of their descendants — including extracted `<if>`,
   `<for>`, and shared named `<for id>` bodies — formatting whitespace is
   preserved identically in both SSR and compiled client `h`.
+- Nested HTML-namespace `<template>` elements inside WebUI components remain
+  inert static markup (their descendants live in `HTMLTemplateElement.content`
+  rather than live DOM and are unnumbered in `l`). HTML `<template>` must use a
+  paired `</template>` closing tag — self-closing `<template />` fails with
+  `unclosed-html-tag` because HTML ignores `/` on non-void elements. Dynamic
+  bindings, `w-ref`, and `@event` on the `<template>` element itself are live,
+  while dynamic bindings, directives (`<if>`, `<for>`), `w-ref`, and `@event`
+  *inside* an inert HTML `<template>` fail the build with
+  `inert-template-binding` (virtualized `<for>` continues to report
+  `invalid-virtual-host-container`). A `<template>` inside a dynamically
+  encoded MathML `<annotation-xml encoding="{{...}}">` (outside a direct
+  `<svg>` child) also fails with `inert-template-binding` because its HTML vs.
+  MathML namespace is runtime-dependent. Foreign-namespace `<template>`
+  elements (inside `<svg>` / `<math>`) keep ordinary live child numbering and
+  honor self-closing `<template />` per HTML5 §13.2.6.5.
 - Formatting indentation surrounding bindings inside a single text run is
   preserved verbatim in both SSR fragments and client `tx` static parts; state
   values are never trimmed.
@@ -77,7 +92,7 @@ release linker and loading contract.
      caller `class`/`style`/attribute/`@event`/`w-ref`/`key` passthrough while
      emitting zero standalone client component modules.
 
-## Stable diagnostic code inventory (104 codes)
+## Stable diagnostic code inventory (105 codes)
 
 Build-time authoring errors return `ParserError::Template(Box<Diagnostic>)`
 (and non-fatal warnings such as `unthemed-token` emit `Diagnostic::warning`)
@@ -107,10 +122,10 @@ actionable `help:`, and one of these stable machine-readable codes (defined in
   `conflicting-native-property`, `scriptless-client-property`,
   `native-control-attribute`, `invalid-component-render-policy`,
   `missing-render-reservation`, `invalid-render-reservation`.
-- **HTML structure & safety (8):** `unclosed-html-tag`, `malformed-html-tag`,
+- **HTML structure & safety (9):** `unclosed-html-tag`, `malformed-html-tag`,
   `unexpected-closing-tag`, `unterminated-html-comment`,
   `unterminated-html-declaration`, `excessive-nesting`, `recursive-template`,
-  `dynamic-annotation-xml-noscript`.
+  `dynamic-annotation-xml-noscript`, `inert-template-binding`.
 - **DOM mode, Light CSS & tokens (12):** `light-dom-slot`,
   `invalid-shadow-root-mode`, `invalid-shadow-root-option`,
   `reserved-light-dom-marker`, `light-scope-collision`,

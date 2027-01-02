@@ -13,6 +13,7 @@ use std::ops::Range;
 
 use crate::diagnostic::{codes, Diagnostic};
 use crate::html_parser::{Element, Event, Walker};
+use crate::plugin::webui::MarkupNamespace;
 use crate::{HtmlParser, ParserError, Result};
 
 /// Summary of static `<slot>` declarations inside one Light DOM template.
@@ -52,7 +53,7 @@ pub(crate) fn scan_slots(
     }
 
     enum Op {
-        Range(Range<usize>),
+        Range(Range<usize>, MarkupNamespace),
         ExitLoop,
         ExitSlot,
     }
@@ -61,7 +62,7 @@ pub(crate) fn scan_slots(
     let mut loop_depth = 0usize;
     let mut slot_depth = 0usize;
     let mut slot_ordinal = 0usize;
-    let mut ops = vec![Op::Range(0..body_html.len())];
+    let mut ops = vec![Op::Range(0..body_html.len(), MarkupNamespace::Html)];
 
     while let Some(op) = ops.pop() {
         match op {
@@ -71,19 +72,19 @@ pub(crate) fn scan_slots(
             Op::ExitSlot => {
                 slot_depth = slot_depth.saturating_sub(1);
             }
-            Op::Range(range) => {
-                for event in Walker::new_range(body_html, range.start, range.end) {
+            Op::Range(range, ns) => {
+                for event in Walker::new_range_in_namespace(body_html, range.start, range.end, ns) {
                     let Event::Element(el) = event else {
                         continue;
                     };
                     let tail = el.close_end()..range.end;
                     if !tail.is_empty() {
-                        ops.push(Op::Range(tail));
+                        ops.push(Op::Range(tail, ns));
                     }
                     if el.name() == "for" {
                         if !el.self_closing() {
                             ops.push(Op::ExitLoop);
-                            ops.push(Op::Range(el.inner()));
+                            ops.push(Op::Range(el.inner(), ns));
                             loop_depth += 1;
                         }
                         break;
@@ -116,16 +117,22 @@ pub(crate) fn scan_slots(
                             let inner = el.inner();
                             if !inner.is_empty() {
                                 ops.push(Op::ExitSlot);
-                                ops.push(Op::Range(inner));
+                                ops.push(Op::Range(inner, ns));
                                 slot_depth += 1;
                             }
                         }
                         break;
                     }
-                    if !el.self_closing() && !el.is_void() && !is_raw_text_tag(el.name()) {
+                    if !el.self_closing()
+                        && !(ns.is_html_context() && (el.is_void() || is_raw_text_tag(el.name())))
+                    {
                         let inner = el.inner();
                         if !inner.is_empty() {
-                            ops.push(Op::Range(inner));
+                            let child_ns = ns.child_for_element(
+                                el.name(),
+                                el.attrs().map(|a| (a.name, a.value)),
+                            );
+                            ops.push(Op::Range(inner, child_ns));
                         }
                     }
                     break;
@@ -234,7 +241,7 @@ fn validate_and_record_slot(
 /// relative byte offsets inside each slot bucket.
 pub(crate) fn distribute_call_site_children(
     diag: SlotDiagContext<'_>,
-    inner_html: &str,
+    (inner_html, initial_ns): (&str, MarkupNamespace),
     inner_styles: &[(usize, String)],
     catalog: &SlotCatalog,
     require_all_slotted: bool,
@@ -251,7 +258,7 @@ pub(crate) fn distribute_call_site_children(
     let mut style_cursor = 0usize;
     let mut pos = 0usize;
 
-    for event in Walker::new_range(inner_html, 0, inner_html.len()) {
+    for event in Walker::new_range_in_namespace(inner_html, 0, inner_html.len(), initial_ns) {
         match event {
             Event::Comment(r) => {
                 collect_styles_in_range(
@@ -541,16 +548,16 @@ fn resolve_slot_diagnostic_site<'a>(
         return (body_html, body_offset);
     };
     let mut stack = Vec::with_capacity(8);
-    stack.push(0..authored.len());
+    stack.push((0..authored.len(), MarkupNamespace::Html));
     let mut seen = 0usize;
-    while let Some(range) = stack.pop() {
-        for event in Walker::new_range(authored, range.start, range.end) {
+    while let Some((range, ns)) = stack.pop() {
+        for event in Walker::new_range_in_namespace(authored, range.start, range.end, ns) {
             let Event::Element(el) = event else {
                 continue;
             };
             let tail = el.close_end()..range.end;
             if !tail.is_empty() {
-                stack.push(tail);
+                stack.push((tail, ns));
             }
             if el.name().eq_ignore_ascii_case("slot") {
                 if seen == slot_ordinal {
@@ -559,10 +566,14 @@ fn resolve_slot_diagnostic_site<'a>(
                 seen += 1;
                 break;
             }
-            if !el.self_closing() && !el.is_void() && !is_raw_text_tag(el.name()) {
+            if !el.self_closing()
+                && !(ns.is_html_context() && (el.is_void() || is_raw_text_tag(el.name())))
+            {
                 let inner = el.inner();
                 if !inner.is_empty() {
-                    stack.push(inner);
+                    let child_ns =
+                        ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+                    stack.push((inner, child_ns));
                 }
             }
             break;
@@ -586,16 +597,16 @@ pub(crate) fn resolve_call_site_diagnostic_site<'a>(
         return (caller_source, fallback_offset);
     };
     let mut stack = Vec::with_capacity(8);
-    stack.push(0..authored.len());
+    stack.push((0..authored.len(), MarkupNamespace::Html));
     let mut seen = 0usize;
-    while let Some(range) = stack.pop() {
-        for event in Walker::new_range(authored, range.start, range.end) {
+    while let Some((range, ns)) = stack.pop() {
+        for event in Walker::new_range_in_namespace(authored, range.start, range.end, ns) {
             let Event::Element(el) = event else {
                 continue;
             };
             let tail = el.close_end()..range.end;
             if !tail.is_empty() {
-                stack.push(tail);
+                stack.push((tail, ns));
             }
             if el.name().eq_ignore_ascii_case(callee_tag) {
                 if seen == call_ordinal {
@@ -603,10 +614,14 @@ pub(crate) fn resolve_call_site_diagnostic_site<'a>(
                 }
                 seen += 1;
             }
-            if !el.self_closing() && !el.is_void() && !is_raw_text_tag(el.name()) {
+            if !el.self_closing()
+                && !(ns.is_html_context() && (el.is_void() || is_raw_text_tag(el.name())))
+            {
                 let inner = el.inner();
                 if !inner.is_empty() {
-                    stack.push(inner);
+                    let child_ns =
+                        ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+                    stack.push((inner, child_ns));
                 }
             }
             break;
@@ -641,10 +656,7 @@ pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8
 }
 
 fn is_raw_text_tag(name: &str) -> bool {
-    name.eq_ignore_ascii_case("script")
-        || name.eq_ignore_ascii_case("style")
-        || name.eq_ignore_ascii_case("textarea")
-        || name.eq_ignore_ascii_case("title")
+    crate::html_parser::is_raw_text_element(name)
 }
 
 #[cold]

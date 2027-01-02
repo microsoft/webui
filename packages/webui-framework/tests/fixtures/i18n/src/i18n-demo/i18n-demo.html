@@ -9,7 +9,7 @@
     <p class="special-msg">{{@special.echo specialValue}}</p>
     <div class="around">{{@empty}}<if condition="showDetails"><b>{{@row.prefix}}</b></if>{{@attr.title}}</div>
     <div class="mixed">{{@row.prefix}}: {{selectedName}}</div>
-    <div class="inert"><template><i title="{{@echo selectedName}}">{{@echo selectedName}}</i></template><p>Keep</p></div>
+    <div class="inert"><template><i title="Static">Static</i></template><p>Keep</p></div>
     <div class="fixed"><for each="row in fixedRows"><span>{{row.name}}<b>{{@echo count}}</b></span></for></div>
     <div class="empty-note"><if condition="showNote" lazy>{{@echo note}}</if></div>
     <button class="edit-note" type="button" @click="{editNote()}">Edit note</button>

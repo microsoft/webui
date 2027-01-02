@@ -6,5 +6,7 @@
   "lastKey": "",
   "inputValue": "",
   "cellValue": "cell",
-  "afterLabel": "after"
+  "afterLabel": "after",
+  "tplKind": "initial",
+  "svgRectClass": "rect-a"
 }

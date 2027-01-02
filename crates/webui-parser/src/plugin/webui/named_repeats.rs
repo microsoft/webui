@@ -221,9 +221,9 @@ impl<'a> CompileBlocks<'a> {
         });
         let has_cross_whitespace = self.named.iter().any(|named| {
             let def_ws_mask = if named.def_preserve_whitespace {
-                0b10_10_10_10_10u16
+                0b10_10_10_10_10_10u16
             } else {
-                0b01_01_01_01_01u16
+                0b01_01_01_01_01_01u16
             };
             (named.used_contexts & !def_ws_mask) != 0
         });
@@ -394,7 +394,6 @@ impl<'a> CompileBlocks<'a> {
             self,
             SectionCompileContext {
                 initial_namespace: namespace,
-                in_inert_template: false,
                 preserve_whitespace,
             },
             &mut block,

@@ -71,8 +71,9 @@ use crate::component_policy::{parse_component_render_policy, ComponentRenderPoli
 use crate::component_registry::Component;
 use crate::diagnostic::{codes, Diagnostic};
 use crate::html_parser::{
-    find_comment_close, find_declaration_close, find_element_end, find_matching_end,
-    find_tag_close, is_void_element, leading_content, parse_tag, style_element_bounds,
+    find_comment_close, find_declaration_close, find_element_end_in_namespace,
+    find_matching_end_in_html, find_matching_end_in_namespace, find_tag_close, is_void_element,
+    leading_content, parse_tag, style_element_bounds,
 };
 use crate::{ConditionParser, Result};
 use std::borrow::Cow;
@@ -214,9 +215,11 @@ impl WebUIParserPlugin {
                 Err(err) => {
                     // Cold path: if inlining expanded `template_html`, re-compile
                     // against the original authored source so diagnostics keep
-                    // exact authored lines, columns, and snippets.
+                    // exact authored lines, columns, and snippets. Keep the
+                    // processed error if the authored source triggers a
+                    // different code (e.g., an unexpanded `<template slot>`).
                     if c.template_html != c.root_event_source {
-                        generate_compiled_template_with_root_source(
+                        if let Err(authored_err) = generate_compiled_template_with_root_source(
                             &c.root_event_source,
                             &c.root_event_source,
                             TemplatePayloadOptions {
@@ -225,7 +228,18 @@ impl WebUIParserPlugin {
                                 emit_static_host: !is_authored,
                                 compile_hydration_reads: has_authored_components,
                             },
-                        )?;
+                        ) {
+                            let same_code = match (&err, &authored_err) {
+                                (
+                                    crate::ParserError::Template(a),
+                                    crate::ParserError::Template(b),
+                                ) => a.error_code() == b.error_code(),
+                                _ => false,
+                            };
+                            if same_code {
+                                return Err(authored_err);
+                            }
+                        }
                     }
                     return Err(err);
                 }
@@ -546,7 +560,7 @@ const MIN_TEXT_MARKER_LEN: usize =
     TEXT_MARKER_PREFIX.len() + MIN_TEXT_MARKER_DIGITS + TEXT_MARKER_SUFFIX.len();
 const TEXT_MARKER_INDEX_RADIX: usize = 10;
 
-const MARKUP_NAMESPACE_COUNT: usize = 5;
+const MARKUP_NAMESPACE_COUNT: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MarkupNamespace {
@@ -555,11 +569,15 @@ pub(crate) enum MarkupNamespace {
     Svg,
     MathMl,
     MathMlTextIntegration,
-    /// Inside MathML `<annotation-xml>` whose `encoding` attribute is dynamic
-    /// (`{{...}}`). At runtime it may resolve to an HTML integration point or
-    /// stay MathML, so any nested `<noscript>` has no single static client
-    /// topology and is rejected at build time.
+    /// Direct child context of a MathML `<annotation-xml>` whose `encoding`
+    /// attribute is dynamic (`{{...}}`). A direct `<svg>` child always enters
+    /// SVG for either encoding per HTML5 §13.2.6.5, whereas `<noscript>` and
+    /// `<template>` have no single static client topology and fail at build time.
     MathMlDynamicAnnotationXml,
+    /// Non-direct descendant inside a dynamically-encoded `<annotation-xml>`
+    /// (e.g., `<annotation-xml encoding="{{enc}}"><span>...`), where even
+    /// nested `<svg>` depends on whether the runtime encoding is HTML or MathML.
+    MathMlDynamicAnnotationXmlNested,
 }
 
 impl MarkupNamespace {
@@ -569,11 +587,20 @@ impl MarkupNamespace {
         Self::MathMl,
         Self::MathMlTextIntegration,
         Self::MathMlDynamicAnnotationXml,
+        Self::MathMlDynamicAnnotationXmlNested,
     ];
 
     #[inline]
     pub(crate) fn is_html_context(self) -> bool {
         matches!(self, Self::Html | Self::MathMlTextIntegration)
+    }
+
+    #[inline]
+    pub(crate) fn is_dynamic_annotation_xml(self) -> bool {
+        matches!(
+            self,
+            Self::MathMlDynamicAnnotationXml | Self::MathMlDynamicAnnotationXmlNested
+        )
     }
 
     #[inline]
@@ -584,6 +611,7 @@ impl MarkupNamespace {
             Self::MathMl => 2,
             Self::MathMlTextIntegration => 3,
             Self::MathMlDynamicAnnotationXml => 4,
+            Self::MathMlDynamicAnnotationXmlNested => 5,
         }
     }
 
@@ -809,6 +837,19 @@ fn child_namespace_for_tag(
             }
         }
         MarkupNamespace::MathMlDynamicAnnotationXml => {
+            if tag_name.eq_ignore_ascii_case("svg") {
+                MarkupNamespace::Svg
+            } else if tag_name.eq_ignore_ascii_case("math") {
+                MarkupNamespace::MathMl
+            } else if tag_name.eq_ignore_ascii_case("annotation-xml")
+                && encoding_attr() == AnnotationEncoding::Html
+            {
+                MarkupNamespace::Html
+            } else {
+                MarkupNamespace::MathMlDynamicAnnotationXmlNested
+            }
+        }
+        MarkupNamespace::MathMlDynamicAnnotationXmlNested => {
             if tag_name.eq_ignore_ascii_case("math") {
                 MarkupNamespace::MathMl
             } else if tag_name.eq_ignore_ascii_case("annotation-xml")
@@ -816,19 +857,19 @@ fn child_namespace_for_tag(
             {
                 MarkupNamespace::Html
             } else {
-                MarkupNamespace::MathMlDynamicAnnotationXml
+                MarkupNamespace::MathMlDynamicAnnotationXmlNested
             }
         }
     }
 }
 
-struct ForeignNamespaceStack<'a> {
+pub(crate) struct ForeignNamespaceStack<'a> {
     initial: MarkupNamespace,
     frames: Vec<(&'a str, MarkupNamespace)>,
 }
 
 impl<'a> ForeignNamespaceStack<'a> {
-    fn new(initial: MarkupNamespace) -> Self {
+    pub(crate) fn new(initial: MarkupNamespace) -> Self {
         Self {
             initial,
             frames: Vec::new(),
@@ -836,18 +877,18 @@ impl<'a> ForeignNamespaceStack<'a> {
     }
 
     #[inline]
-    fn current(&self) -> MarkupNamespace {
+    pub(crate) fn current(&self) -> MarkupNamespace {
         self.frames
             .last()
             .map_or(self.initial, |&(_, namespace)| namespace)
     }
 
     #[inline]
-    fn is_html_context(&self) -> bool {
+    pub(crate) fn is_html_context(&self) -> bool {
         self.current().is_html_context()
     }
 
-    fn enter_tag(&mut self, tag: &crate::html_parser::Tag<'a>) {
+    pub(crate) fn enter_tag(&mut self, tag: &crate::html_parser::Tag<'a>) {
         let current = self.current();
         if tag.self_closing || (current.is_html_context() && is_void_element(tag.name)) {
             return;
@@ -864,7 +905,7 @@ impl<'a> ForeignNamespaceStack<'a> {
         self.frames.push((tag.name, next));
     }
 
-    fn exit_tag(&mut self, tag_name: &str) {
+    pub(crate) fn exit_tag(&mut self, tag_name: &str) {
         if let Some(pos) = self
             .frames
             .iter()
@@ -935,10 +976,77 @@ impl<'a> PreserveWhitespaceStack<'a> {
     }
 }
 
+struct InertTemplateStack<'a> {
+    /// `(tag_name, is_html_inert_template)` — stays empty (zero allocation)
+    /// until an HTML-namespace `<template>` opens; tracks nested elements while
+    /// active so closing a foreign `<svg><template>` or enclosing `</svg>` never
+    /// mis-decrements an outer HTML `<template>` depth.
+    frames: Vec<(&'a str, bool)>,
+    inert_depth: usize,
+}
+
+impl Default for InertTemplateStack<'_> {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            frames: Vec::new(),
+            inert_depth: 0,
+        }
+    }
+}
+
+impl<'a> InertTemplateStack<'a> {
+    #[inline]
+    fn active(&self) -> bool {
+        self.inert_depth > 0
+    }
+
+    #[inline]
+    fn enter_tag(&mut self, tag: &crate::html_parser::Tag<'a>, is_html_context: bool) {
+        if tag.self_closing || (is_html_context && is_void_element(tag.name)) {
+            return;
+        }
+        if is_html_context && tag.name.eq_ignore_ascii_case("template") {
+            self.frames.push((tag.name, true));
+            self.inert_depth += 1;
+        } else if !self.frames.is_empty() {
+            self.frames.push((tag.name, false));
+        }
+    }
+
+    #[inline]
+    fn exit_tag(&mut self, tag_name: &str) {
+        if self.frames.is_empty() {
+            return;
+        }
+        // Per WHATWG HTML5 §13.2.6.4.18 ("in template" mode), a non-`template`
+        // end tag cannot close an ancestor outside an open HTML `<template>`.
+        let is_template_close = tag_name.eq_ignore_ascii_case("template");
+        let mut pos = None;
+        for idx in (0..self.frames.len()).rev() {
+            let (open, is_inert_tpl) = self.frames[idx];
+            if open.eq_ignore_ascii_case(tag_name) {
+                pos = Some(idx);
+                break;
+            }
+            if !is_template_close && is_inert_tpl {
+                break;
+            }
+        }
+        if let Some(pos) = pos {
+            for &(_, is_inert_tpl) in &self.frames[pos..] {
+                if is_inert_tpl {
+                    self.inert_depth -= 1;
+                }
+            }
+            self.frames.truncate(pos);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct SectionCompileContext {
     initial_namespace: MarkupNamespace,
-    in_inert_template: bool,
     preserve_whitespace: bool,
 }
 
@@ -965,10 +1073,22 @@ fn contains_initial_lf_tag(html: &str) -> bool {
 }
 
 /// Returns true when a named `<for>` body can compile differently across HTML
-/// and foreign (SVG/MathML) namespaces (`<noscript>` fallback stripping or
-/// HTML-only initial-LF handling on `<pre>`/`<textarea>`/`<listing>`).
+/// and foreign (SVG/MathML) namespaces (`<noscript>` fallback stripping,
+/// HTML-only initial-LF handling on `<pre>`/`<textarea>`/`<listing>`,
+/// `<template>` inert vs. foreign live-child semantics, or HTML-only rawtext /
+/// RCDATA parsing on `<xmp>`, `<title>`, `<script>`, `<iframe>`, `<noembed>`,
+/// `<noframes>`, and `<plaintext>`).
 pub(crate) fn is_namespace_sensitive_markup(html: &str) -> bool {
-    contains_noscript_tag(html) || contains_initial_lf_tag(html)
+    contains_noscript_tag(html)
+        || contains_initial_lf_tag(html)
+        || contains_opening_tag_ascii(html, b"template")
+        || contains_opening_tag_ascii(html, b"xmp")
+        || contains_opening_tag_ascii(html, b"title")
+        || contains_opening_tag_ascii(html, b"script")
+        || contains_opening_tag_ascii(html, b"iframe")
+        || contains_opening_tag_ascii(html, b"noembed")
+        || contains_opening_tag_ascii(html, b"noframes")
+        || contains_opening_tag_ascii(html, b"plaintext")
 }
 
 fn contains_opening_tag_ascii(html: &str, needle: &[u8]) -> bool {
@@ -1052,8 +1172,6 @@ struct TemplateSectionMeta {
     /// True when this section (or a nested conditional/repeat block) contains
     /// a live form control or a binding on a form-control property.
     has_form_controls: bool,
-    /// Indices into `conditionals` authored inside an inert `<template>`.
-    inert_conditionals: Vec<usize>,
     /// Minimal DOM topology for build-time fast-row blueprint generation.
     blueprint_dom: Option<Box<blueprint_plan::BlueprintDom>>,
 }
@@ -1131,7 +1249,6 @@ struct CompiledRepeat {
     named_id: Option<usize>,
     callsite_namespace: MarkupNamespace,
     callsite_preserve_whitespace: bool,
-    inert: bool,
 }
 
 /// Borrowed authoring text; skipping a structural key never shifts source offsets.
@@ -2627,7 +2744,9 @@ fn compile_section<'a>(
     let mut last_markup_end = 0;
     let mut namespaces = ForeignNamespaceStack::new(context.initial_namespace);
     let mut preserve_ws = PreserveWhitespaceStack::new(context.preserve_whitespace);
-    let mut template_depth = 0usize;
+    let mut inert_templates = InertTemplateStack::default();
+    // Active HTML rawtext/RCDATA element `(tag_name, close_start, close_end)`.
+    let mut text_only_close: Option<(&str, usize, usize)> = None;
 
     while i < len {
         if !input.is_char_boundary(i) {
@@ -2636,14 +2755,29 @@ fn compile_section<'a>(
             continue;
         }
 
-        let is_inert = context.in_inert_template || template_depth > 0;
+        if let Some((raw_tag, close_start, close_end)) = text_only_close {
+            if i >= close_start {
+                meta.html.push_str(&input[close_start..close_end]);
+                inert_templates.exit_tag(raw_tag);
+                namespaces.exit_tag(raw_tag);
+                preserve_ws.exit_tag(raw_tag);
+                text_only_close = None;
+                i = close_end;
+                last_markup_end = i;
+                continue;
+            }
+        }
+
+        let is_inert = inert_templates.active();
+        let allow_i18n = text_only_close.is_none_or(|(raw_tag, _, _)| is_rcdata_tag(raw_tag));
         if let Some(next) = compile_text_binding_at(
             component,
-            input,
+            &source,
             i,
             TextBindingMode {
-                allow_i18n: true,
-                emit: !is_inert,
+                allow_i18n,
+                inert: is_inert,
+                element: text_only_close.map(|(raw_tag, _, _)| raw_tag),
             },
             meta,
         )? {
@@ -2653,6 +2787,11 @@ fn compile_section<'a>(
 
         // <if condition="...">...</if> → marker + conditional
         if bytes[i] == b'<' {
+            if text_only_close.is_some() {
+                meta.html.push('<');
+                i += 1;
+                continue;
+            }
             let remaining = &input[i..];
             if remaining.starts_with("<!--") {
                 if let Some(close) = remaining.find("-->") {
@@ -2669,19 +2808,46 @@ fn compile_section<'a>(
                 }
             }
 
+            if !namespaces.is_html_context() && remaining.starts_with("<![CDATA[") {
+                let close = webui_protocol::html_scan::find_cdata_end(remaining.as_bytes(), 9);
+                meta.html.push_str(&remaining[..close]);
+                i += close;
+                last_markup_end = i;
+                continue;
+            }
+
+            if remaining.starts_with("<!") {
+                if let Some(close) = crate::html_parser::find_declaration_close(remaining) {
+                    meta.html.push_str(&remaining[..close]);
+                    i += close;
+                    last_markup_end = i;
+                    continue;
+                }
+            }
+
             let tag = parse_tag(remaining);
             let opening_tag = tag.as_ref().filter(|tag| !tag.closing);
             let opening_name = opening_tag.map(|tag| tag.name);
             if opening_name == Some("if") {
+                if is_inert {
+                    return Err(inert_template_directive_error(
+                        component,
+                        &source,
+                        i,
+                        opening_tag,
+                        remaining,
+                    ));
+                }
                 if let Some(error) = opening_tag.and_then(crate::lazy::if_attribute_error) {
                     return Err(source
                         .slice(i..len)
                         .locate_error(error.component(component).into()));
                 }
-                let parsed_if = match parse_if_block(component, source.slice(i..len)) {
-                    Ok(v) => v,
-                    Err(diag) => return Err(crate::ParserError::Template(diag)),
-                };
+                let parsed_if =
+                    match parse_if_block(component, source.slice(i..len), namespaces.current()) {
+                        Ok(v) => v,
+                        Err(diag) => return Err(crate::ParserError::Template(diag)),
+                    };
                 if let Some((cond, body, consumed)) = parsed_if {
                     strip_pending_formatting(
                         input,
@@ -2712,7 +2878,6 @@ fn compile_section<'a>(
                         blocks,
                         SectionCompileContext {
                             initial_namespace: namespaces.current(),
-                            in_inert_template: is_inert,
                             preserve_whitespace: preserve_ws.active(),
                         },
                         &mut block,
@@ -2721,9 +2886,6 @@ fn compile_section<'a>(
                     let idx = meta.conditionals.len();
                     if let Some(trigger) = trigger {
                         meta.lazy_conditions.push((idx, trigger));
-                    }
-                    if is_inert {
-                        meta.inert_conditionals.push(idx);
                     }
                     meta.conditionals.push((cond, block_index));
                     meta.html.push_str(&format!("<!--c:{idx}-->"));
@@ -2735,9 +2897,19 @@ fn compile_section<'a>(
 
             // <for each="item in collection">...</for> → marker + repeat
             if opening_name == Some("for") {
+                if is_inert {
+                    return Err(inert_template_for_error(
+                        component,
+                        &source,
+                        i,
+                        opening_tag,
+                        remaining,
+                    ));
+                }
                 let tag_source = source.slice(i..len);
-                if let Some(repeat) = parse_for_block(component, tag_source.clone())
-                    .map_err(|error| tag_source.locate_error(error))?
+                if let Some(repeat) =
+                    parse_for_block(component, tag_source.clone(), namespaces.current())
+                        .map_err(|error| tag_source.locate_error(error))?
                 {
                     strip_pending_formatting(
                         input,
@@ -2750,27 +2922,16 @@ fn compile_section<'a>(
                     let callsite_preserve_whitespace = preserve_ws.active();
                     let callsite_context = SectionCompileContext {
                         initial_namespace: callsite_namespace,
-                        in_inert_template: is_inert,
                         preserve_whitespace: callsite_preserve_whitespace,
                     };
                     let site = blocks.repeat_site(component, &repeat, callsite_context)?;
                     if site.compile_body {
-                        // Named repeat bodies may be shared across inert and live callsites;
-                        // compile them as live and let live-edge propagation exclude inert-only uses.
-                        let body_inert = if site.named_id.is_some() {
-                            false
-                        } else {
-                            is_inert
-                        };
                         let mut block = TemplateSectionMeta::default();
                         compile_section(
                             component,
                             repeat.body,
                             blocks,
-                            SectionCompileContext {
-                                in_inert_template: body_inert,
-                                ..callsite_context
-                            },
+                            callsite_context,
                             &mut block,
                         )?;
                         blocks.blocks[site.block_index] = block;
@@ -2784,7 +2945,6 @@ fn compile_section<'a>(
                         named_id: site.named_id,
                         callsite_namespace,
                         callsite_preserve_whitespace,
-                        inert: is_inert,
                     });
                     if let Some(mut vplan) = repeat.virtual_plan {
                         vplan.repeat_index = idx;
@@ -2798,6 +2958,18 @@ fn compile_section<'a>(
             }
 
             if let Some((open_end, close_start, close_end)) = find_style_element_bounds(input, i) {
+                if is_inert {
+                    parse_regular_tag(
+                        component,
+                        &input[i..open_end],
+                        meta,
+                        RegularTagSite {
+                            source: &source,
+                            abs_start: source.range.start + i,
+                            is_inert: true,
+                        },
+                    )?;
+                }
                 strip_pending_formatting(
                     input,
                     last_markup_end,
@@ -2806,7 +2978,12 @@ fn compile_section<'a>(
                     &mut meta.html,
                 );
                 meta.html.push_str(&input[i..open_end]);
-                compile_style_content(component, &input[open_end..close_start], !is_inert, meta)?;
+                compile_style_content(
+                    component,
+                    &source.slice(open_end..close_start),
+                    is_inert,
+                    meta,
+                )?;
                 meta.html.push_str(&input[close_start..close_end]);
                 i = close_end;
                 last_markup_end = i;
@@ -2816,7 +2993,9 @@ fn compile_section<'a>(
             // Normalize the complete outlet element so a paired closing tag
             // cannot be mistaken for an ancestor close during finalization.
             if remaining.starts_with("<outlet") {
-                if let Some(consumed) = find_element_end(remaining, "outlet") {
+                if let Some(consumed) =
+                    find_element_end_in_namespace(remaining, "outlet", namespaces.current())
+                {
                     strip_pending_formatting(
                         input,
                         last_markup_end,
@@ -2846,7 +3025,7 @@ fn compile_section<'a>(
                         preserve_ws.active(),
                         &mut meta.html,
                     );
-                    exit_template_depth(end_tag.name, &mut template_depth);
+                    inert_templates.exit_tag(end_tag.name);
                     namespaces.exit_tag(end_tag.name);
                     preserve_ws.exit_tag(end_tag.name);
                     meta.html.push_str(&remaining[..=end_tag.close]);
@@ -2856,7 +3035,7 @@ fn compile_section<'a>(
                 }
             }
 
-            validate_noscript_namespace(component, &source, i, opening_tag, &namespaces)?;
+            validate_opening_tag_namespace(component, &source, i, opening_tag, &namespaces)?;
             let tag_abs_start = source.range.start + i;
             let binding_start = meta.attr_bindings.len();
             if let Some((tag_html, consumed)) = parse_regular_tag(
@@ -2876,18 +3055,22 @@ fn compile_section<'a>(
                     preserve_ws.active(),
                     &mut meta.html,
                 );
+                let is_html_ctx = namespaces.is_html_context();
                 record_live_form_control(
                     meta,
                     opening_tag,
-                    !is_inert && namespaces.is_html_context(),
+                    !is_inert && is_html_ctx,
                     !is_inert,
                     binding_start,
                 );
                 if let Some(tag) = opening_tag {
-                    if !tag.self_closing && tag.name.eq_ignore_ascii_case("template") {
-                        template_depth += 1;
-                    }
+                    inert_templates.enter_tag(tag, is_html_ctx);
                     preserve_ws.enter_tag(tag);
+                    if !tag.self_closing && is_html_ctx && crate::is_html_text_only_tag(tag.name) {
+                        let (rel_start, rel_end) =
+                            raw_text_element_bounds(remaining, consumed, tag.name);
+                        text_only_close = Some((tag.name, i + rel_start, i + rel_end));
+                    }
                 }
                 meta.html.push_str(&tag_html);
                 let end = advance_compiled_tag(
@@ -2904,16 +3087,24 @@ fn compile_section<'a>(
         }
 
         // @event attributes → replace with a per-element event-count marker
-        if bytes[i] == b'@' && is_inside_tag(input, i) {
+        if text_only_close.is_none() && bytes[i] == b'@' && is_inside_tag(input, i) {
             if let Some((kind, event_name, handler, args, flags, consumed)) =
                 parse_event_attr(component, input, i)?
             {
-                if !is_inert {
-                    meta.events.push((event_name, handler, args, flags));
-                    meta.pending_event_targets.push(kind.sentinel());
-                    if kind == EventTargetKind::Local {
-                        meta.html.push_str("data-ev=\"1\"");
-                    }
+                if is_inert {
+                    return Err(inert_template_binding_error_at(InertBindingSite {
+                        source: &source,
+                        abs_offset: source.range.start + i,
+                        component,
+                        element: None,
+                        snippet: &input[i..i + consumed],
+                        kind: "event binding",
+                    }));
+                }
+                meta.events.push((event_name, handler, args, flags));
+                meta.pending_event_targets.push(kind.sentinel());
+                if kind == EventTargetKind::Local {
+                    meta.html.push_str("data-ev=\"1\"");
                 }
                 i += consumed;
                 continue;
@@ -2993,24 +3184,12 @@ fn record_live_form_control(
     }
 }
 
-#[inline]
-fn exit_template_depth(tag_name: &str, template_depth: &mut usize) {
-    if *template_depth > 0 && tag_name.eq_ignore_ascii_case("template") {
-        *template_depth -= 1;
-    }
-}
-
 fn visit_live_child_blocks(section: &TemplateSectionMeta, mut visit: impl FnMut(usize)) {
-    let inert_conds = &section.inert_conditionals;
-    for (pos, &(_, idx)) in section.conditionals.iter().enumerate() {
-        if inert_conds.is_empty() || inert_conds.binary_search(&pos).is_err() {
-            visit(idx);
-        }
+    for &(_, idx) in &section.conditionals {
+        visit(idx);
     }
     for repeat in &section.repeats {
-        if !repeat.inert {
-            visit(repeat.block_index);
-        }
+        visit(repeat.block_index);
     }
 }
 
@@ -3075,21 +3254,114 @@ fn propagate_form_controls(root: &mut TemplateSectionMeta, blocks: &mut [Templat
 }
 
 #[inline]
-fn validate_noscript_namespace(
+fn is_rcdata_tag(tag_name: &str) -> bool {
+    match tag_name.len() {
+        5 => tag_name.eq_ignore_ascii_case("title"),
+        8 => tag_name.eq_ignore_ascii_case("textarea"),
+        _ => false,
+    }
+}
+
+/// Return `(close_start, close_end)` relative to `remaining` for an HTML
+/// rawtext/RCDATA element whose opening tag ends at `content_offset`.
+///
+/// Per HTML5 §13.2.5.7, `<plaintext>` consumes the remainder of the input
+/// through EOF without any closing tag.
+#[inline]
+fn raw_text_element_bounds(
+    remaining: &str,
+    content_offset: usize,
+    tag_name: &str,
+) -> (usize, usize) {
+    webui_protocol::html_scan::find_raw_text_close_bounds(
+        remaining.as_bytes(),
+        content_offset,
+        tag_name,
+    )
+    .unwrap_or((remaining.len(), remaining.len()))
+}
+
+#[inline]
+fn validate_opening_tag_namespace(
     component: &str,
     source: &TemplateSource<'_>,
     offset: usize,
     opening_tag: Option<&crate::html_parser::Tag<'_>>,
     namespaces: &ForeignNamespaceStack<'_>,
 ) -> Result<()> {
-    if namespaces.current() == MarkupNamespace::MathMlDynamicAnnotationXml {
-        if let Some(tag) = opening_tag.filter(|tag| tag.name.eq_ignore_ascii_case("noscript")) {
+    let Some(tag) = opening_tag else {
+        return Ok(());
+    };
+    if tag.self_closing && namespaces.is_html_context() && tag.name.eq_ignore_ascii_case("template")
+    {
+        return Err(self_closing_html_template_error(
+            component,
+            source,
+            offset,
+            tag,
+            &source.html()[offset..],
+        ));
+    }
+    if namespaces.current().is_dynamic_annotation_xml() {
+        if tag.name.eq_ignore_ascii_case("noscript") {
             return Err(dynamic_annotation_xml_noscript(
+                component, tag.name, source, offset,
+            ));
+        }
+        if tag.name.eq_ignore_ascii_case("template") {
+            return Err(dynamic_annotation_xml_template(
                 component, tag.name, source, offset,
             ));
         }
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn self_closing_html_template_error(
+    component: &str,
+    source: &TemplateSource<'_>,
+    offset: usize,
+    tag: &crate::html_parser::Tag<'_>,
+    remaining: &str,
+) -> crate::ParserError {
+    source
+        .slice(offset..source.html().len())
+        .locate_error(
+            Diagnostic::error("<template> cannot be self-closing in HTML")
+                .code(codes::UNCLOSED_HTML_TAG)
+                .component(component)
+                .element(tag.name)
+                .snippet(&remaining[..=tag.close])
+                .help("use a paired <template></template> tag; HTML ignores `/` on non-void elements, so <template /> opens an unclosed inert template that swallows following markup")
+                .into(),
+        )
+}
+
+#[cold]
+#[inline(never)]
+fn dynamic_annotation_xml_template(
+    component: &str,
+    tag_name: &str,
+    source: &TemplateSource<'_>,
+    offset: usize,
+) -> crate::ParserError {
+    source
+        .slice(offset..source.html().len())
+        .locate_error(
+            Diagnostic::error(
+                "<template> cannot appear inside <annotation-xml> with a dynamic encoding binding",
+            )
+            .code(codes::INERT_TEMPLATE_BINDING)
+            .component(component)
+            .element(tag_name)
+            .snippet(format!("<{tag_name}>"))
+            .help(
+                "use a static encoding attribute on <annotation-xml> (for example separate <if> branches for encoding=\"text/html\" and non-HTML encodings), or move <template> outside the dynamically encoded <annotation-xml>",
+            )
+            .into(),
+        )
 }
 
 #[cold]
@@ -3149,19 +3421,104 @@ fn advance_compiled_tag<'a>(
     consumed
 }
 
+struct InertBindingSite<'a> {
+    source: &'a TemplateSource<'a>,
+    abs_offset: usize,
+    component: &'a str,
+    element: Option<&'a str>,
+    snippet: &'a str,
+    kind: &'a str,
+}
+
+#[cold]
+#[inline(never)]
+fn inert_template_binding_error_at(site: InertBindingSite<'_>) -> crate::ParserError {
+    let mut diag = Diagnostic::error(format!(
+        "{} is not supported inside an inert <template>",
+        site.kind
+    ))
+    .code(codes::INERT_TEMPLATE_BINDING)
+    .component(site.component)
+    .snippet(site.snippet)
+    .at_offset(site.source.source, site.abs_offset)
+    .help(
+        "nested HTML <template> descendants live in HTMLTemplateElement.content rather than live DOM, so client hydration and reactive updates cannot bind them; remove the nested <template>, use <if>/<for> for dynamic UI, use <template shadowrootmode=\"open\"> at the component root for Shadow DOM or <template w-inline> for a compile-time fragment, or keep nested <template> content static",
+    );
+    if let Some(tag) = site.element {
+        diag = diag.element(tag);
+    }
+    diag.into()
+}
+
+#[cold]
+#[inline(never)]
+fn inert_template_directive_error(
+    component: &str,
+    source: &TemplateSource<'_>,
+    offset: usize,
+    opening_tag: Option<&crate::html_parser::Tag<'_>>,
+    remaining: &str,
+) -> crate::ParserError {
+    let snippet = opening_tag.map_or("<if>", |tag| &remaining[..=tag.close]);
+    inert_template_binding_error_at(InertBindingSite {
+        source,
+        abs_offset: source.range.start + offset,
+        component,
+        element: Some("if"),
+        snippet,
+        kind: "<if> directive",
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn inert_template_for_error(
+    component: &str,
+    source: &TemplateSource<'_>,
+    offset: usize,
+    opening_tag: Option<&crate::html_parser::Tag<'_>>,
+    remaining: &str,
+) -> crate::ParserError {
+    if let Some(tag) = opening_tag {
+        match crate::virtual_repeat::parse_virtual_for_attrs(component, tag) {
+            Ok(Some(_)) => {
+                return source.slice(offset..source.html().len()).locate_error(
+                    crate::virtual_repeat::invalid_host_container_error(component, "template")
+                        .into(),
+                );
+            }
+            Err(err) => {
+                return source.slice(offset..source.html().len()).locate_error(err);
+            }
+            Ok(None) => {}
+        }
+    }
+    let snippet = opening_tag.map_or("<for>", |tag| &remaining[..=tag.close]);
+    inert_template_binding_error_at(InertBindingSite {
+        source,
+        abs_offset: source.range.start + offset,
+        component,
+        element: Some("for"),
+        snippet,
+        kind: "<for> directive",
+    })
+}
+
 #[derive(Clone, Copy)]
-struct TextBindingMode {
+struct TextBindingMode<'a> {
     allow_i18n: bool,
-    emit: bool,
+    inert: bool,
+    element: Option<&'a str>,
 }
 
 fn compile_text_binding_at(
     component: &str,
-    input: &str,
+    source: &TemplateSource<'_>,
     index: usize,
-    mode: TextBindingMode,
+    mode: TextBindingMode<'_>,
     meta: &mut TemplateSectionMeta,
 ) -> Result<Option<usize>> {
+    let input = source.html();
     let bytes = input.as_bytes();
 
     if index + 4 < bytes.len()
@@ -3170,6 +3527,20 @@ fn compile_text_binding_at(
         && bytes[index + 2] == b'{'
     {
         if let Some(end) = find_brace_end(input, index + 3, 3) {
+            if mode.inert {
+                return Err(inert_template_binding_error_at(InertBindingSite {
+                    source,
+                    abs_offset: source.range.start + index,
+                    component,
+                    element: mode.element,
+                    snippet: &input[index..end + 3],
+                    kind: if mode.element == Some("style") {
+                        "dynamic style binding"
+                    } else {
+                        "raw HTML binding"
+                    },
+                }));
+            }
             let expr = input[index + 3..end].trim();
             if expr.starts_with('@') {
                 return Err(disallowed_i18n_raw_error(component, None, None, expr).into());
@@ -3179,32 +3550,47 @@ fn compile_text_binding_at(
                     invalid_compiled_binding_error(component, None, None, expr, true).into(),
                 );
             }
-            if mode.emit {
-                let idx = meta.text_bindings.len();
-                meta.text_bindings.push(TextBinding::Path {
-                    path: expr.to_string(),
-                    raw: true,
-                });
-                emit_text_marker(meta, idx);
-            }
+            let idx = meta.text_bindings.len();
+            meta.text_bindings.push(TextBinding::Path {
+                path: expr.to_string(),
+                raw: true,
+            });
+            emit_text_marker(meta, idx);
             return Ok(Some(end + 3));
         }
     }
 
     if index + 3 < bytes.len() && bytes[index] == b'{' && bytes[index + 1] == b'{' {
         if let Some(end) = crate::i18n::binding_end(input, index + 2) {
+            if mode.inert {
+                return Err(inert_template_binding_error_at(InertBindingSite {
+                    source,
+                    abs_offset: source.range.start + index,
+                    component,
+                    element: mode.element,
+                    snippet: &input[index..end + 2],
+                    kind: if mode.element == Some("style") {
+                        "dynamic style binding"
+                    } else {
+                        "dynamic text binding"
+                    },
+                }));
+            }
             let expr = input[index + 2..end].trim();
             if expr.starts_with('@') {
                 if !mode.allow_i18n {
-                    return Err(disallowed_i18n_style_error(component, expr).into());
+                    return Err(disallowed_i18n_raw_text_error(
+                        component,
+                        mode.element.unwrap_or("style"),
+                        expr,
+                    )
+                    .into());
                 }
                 let msg = crate::i18n::parse_marker(expr)
                     .map_err(|err| enrich_i18n_error(err, component, None))?;
-                if mode.emit {
-                    let idx = meta.text_bindings.len();
-                    meta.text_bindings.push(TextBinding::Message(msg));
-                    emit_text_marker(meta, idx);
-                }
+                let idx = meta.text_bindings.len();
+                meta.text_bindings.push(TextBinding::Message(msg));
+                emit_text_marker(meta, idx);
                 return Ok(Some(end + 2));
             }
             if !crate::is_valid_binding_path(expr) {
@@ -3212,14 +3598,12 @@ fn compile_text_binding_at(
                     invalid_compiled_binding_error(component, None, None, expr, false).into(),
                 );
             }
-            if mode.emit {
-                let idx = meta.text_bindings.len();
-                meta.text_bindings.push(TextBinding::Path {
-                    path: expr.to_string(),
-                    raw: false,
-                });
-                emit_text_marker(meta, idx);
-            }
+            let idx = meta.text_bindings.len();
+            meta.text_bindings.push(TextBinding::Path {
+                path: expr.to_string(),
+                raw: false,
+            });
+            emit_text_marker(meta, idx);
             return Ok(Some(end + 2));
         }
     }
@@ -3236,10 +3620,11 @@ fn emit_text_marker(meta: &mut TemplateSectionMeta, index: usize) {
 
 fn compile_style_content(
     component: &str,
-    input: &str,
-    emit: bool,
+    source: &TemplateSource<'_>,
+    is_inert: bool,
     meta: &mut TemplateSectionMeta,
 ) -> Result<()> {
+    let input = source.html();
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut index = 0usize;
@@ -3249,7 +3634,23 @@ fn compile_style_content(
             if let Some(close) = input[index + 2..].find("*/") {
                 let end = index + 2 + close + 2;
                 let comment = &input[index..end];
-                if compile_css_signal_comment(comment, emit, meta) {
+                if let Some(signal) = comment_policy::parse_css_signal_comment(comment) {
+                    if is_inert {
+                        return Err(inert_template_binding_error_at(InertBindingSite {
+                            source,
+                            abs_offset: source.range.start + index,
+                            component,
+                            element: Some("style"),
+                            snippet: comment,
+                            kind: "dynamic style binding",
+                        }));
+                    }
+                    let idx = meta.text_bindings.len();
+                    meta.text_bindings.push(TextBinding::Path {
+                        path: signal.path,
+                        raw: false,
+                    });
+                    emit_text_marker(meta, idx);
                     index = end;
                     continue;
                 }
@@ -3273,11 +3674,12 @@ fn compile_style_content(
 
         if let Some(next) = compile_text_binding_at(
             component,
-            input,
+            source,
             index,
             TextBindingMode {
                 allow_i18n: false,
-                emit,
+                inert: is_inert,
+                element: Some("style"),
             },
             meta,
         )? {
@@ -3292,22 +3694,6 @@ fn compile_style_content(
         index += ch.len_utf8();
     }
     Ok(())
-}
-
-fn compile_css_signal_comment(comment: &str, emit: bool, meta: &mut TemplateSectionMeta) -> bool {
-    if let Some(signal) = comment_policy::parse_css_signal_comment(comment) {
-        if emit {
-            let idx = meta.text_bindings.len();
-            meta.text_bindings.push(TextBinding::Path {
-                path: signal.path,
-                raw: false,
-            });
-            emit_text_marker(meta, idx);
-        }
-        return true;
-    }
-
-    false
 }
 
 fn find_style_element_bounds(input: &str, index: usize) -> Option<(usize, usize, usize)> {
@@ -3333,6 +3719,7 @@ struct FragmentElement {
     attrs: Vec<FragmentAttr>,
     children: Vec<FragmentNode>,
     self_closing: bool,
+    child_namespace: MarkupNamespace,
 }
 
 #[derive(Clone)]
@@ -3349,20 +3736,29 @@ fn finalize_template_section(
 ) -> Result<Vec<(usize, InheritedVirtualContext)>> {
     let raw_html = std::mem::take(&mut meta.html);
     let text_marker_offsets = std::mem::take(&mut meta.text_marker_offsets);
-    let mut nodes =
-        parse_fragment_nodes_in_namespace(&raw_html, &text_marker_offsets, meta.initial_namespace);
+    let mut nodes = parse_fragment_nodes_in_namespace(
+        &raw_html,
+        &text_marker_offsets,
+        meta.initial_namespace,
+        &meta.attr_bindings,
+        &meta.static_i18n_attrs,
+    );
     insert_implied_table_containers(&mut nodes);
     let cond_contexts = finalize_virtual_plans(
         component,
-        &nodes,
+        (&nodes, meta.initial_namespace),
         &mut meta.virtual_plans,
         inherited_virtual,
         capture_cond_contexts,
     )?;
     if raw_html.contains("w-ref") {
-        let mut pending: Vec<&FragmentNode> = nodes.iter().rev().collect();
+        let mut pending: Vec<(&FragmentNode, MarkupNamespace)> = nodes
+            .iter()
+            .rev()
+            .map(|node| (node, meta.initial_namespace))
+            .collect();
         let mut index = 0usize;
-        while let Some(node) = pending.pop() {
+        while let Some((node, ns)) = pending.pop() {
             let FragmentNode::Element(element) = node else {
                 continue;
             };
@@ -3380,8 +3776,16 @@ fn finalize_template_section(
                     }
                 }
             }
-            if !element.tag_name.eq_ignore_ascii_case("template") {
-                pending.extend(element.children.iter().rev());
+            let is_inert_html_template =
+                ns.is_html_context() && element.tag_name.eq_ignore_ascii_case("template");
+            if !is_inert_html_template {
+                pending.extend(
+                    element
+                        .children
+                        .iter()
+                        .rev()
+                        .map(|child| (child, element.child_namespace)),
+                );
             }
         }
     }
@@ -3792,12 +4196,12 @@ fn serialize_fragment_element(
     }
 
     out.push('>');
-    // `<template>` content is parked in `HTMLTemplateElement.content`, so the
-    // browser never walks it as light DOM and neither runtime numbers it.
-    // Counting it here would shift every index after the template.  The markup
-    // is still emitted verbatim; bindings inside remain unreachable, exactly as
-    // they were before indices replaced node paths.
-    let is_inert_template = element.tag_name.eq_ignore_ascii_case("template");
+    // HTML-namespace `<template>` content is parked in `HTMLTemplateElement.content`,
+    // so the browser never walks it as light DOM and neither runtime numbers it.
+    // Foreign-namespace `<template>` (e.g. inside `<svg>`/`<math>`) is an ordinary
+    // foreign element whose children remain live DOM `childNodes` per HTML5 §13.2.6.5.
+    let is_inert_template = parent_text_mode.namespace.is_html_context()
+        && element.tag_name.eq_ignore_ascii_case("template");
     let mut interior = *element_cursor;
     let counter = if is_inert_template {
         &mut interior
@@ -3828,13 +4232,19 @@ fn serialize_fragment_element(
     } else {
         attr_groups
     };
-    let child_namespace = parent_text_mode.namespace.child_for_element(
-        &element.tag_name,
-        element
-            .attrs
-            .iter()
-            .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
-    );
+    let mut inert_event_cursor = 0usize;
+    let (child_cond_slots, child_repeat_slots, child_event_targets, child_event_cursor) =
+        if is_inert_template {
+            (
+                &mut [][..],
+                &mut [][..],
+                &mut [][..],
+                &mut inert_event_cursor,
+            )
+        } else {
+            (condition_slots, repeat_slots, event_targets, event_cursor)
+        };
+    let child_namespace = element.child_namespace;
     let is_shadow_template = is_inert_template
         && element
             .attrs
@@ -3857,16 +4267,22 @@ fn serialize_fragment_element(
         child_text_runs,
         child_i18n_inits,
         child_attr_groups,
-        condition_slots,
-        repeat_slots,
-        event_targets,
-        event_cursor,
+        child_cond_slots,
+        child_repeat_slots,
+        child_event_targets,
+        child_event_cursor,
         counter,
         layout,
     );
-    out.push_str("</");
-    out.push_str(&element.tag_name);
-    out.push('>');
+    // HTML5 `<plaintext>` consumes the remainder of the document without a
+    // closing tag; any authored `</plaintext>` bytes are already in `children`.
+    if !(parent_text_mode.namespace.is_html_context()
+        && element.tag_name.eq_ignore_ascii_case("plaintext"))
+    {
+        out.push_str("</");
+        out.push_str(&element.tag_name);
+        out.push('>');
+    }
 }
 
 struct CollectedTextRun {
@@ -4102,6 +4518,7 @@ fn flush_table_run(run: &mut Vec<FragmentNode>, out: &mut Vec<FragmentNode>, par
         attrs: Vec::new(),
         children: std::mem::take(run),
         self_closing: false,
+        child_namespace: MarkupNamespace::Html,
     }));
 }
 
@@ -4119,13 +4536,81 @@ fn is_table_run_trivia(node: &FragmentNode, include_structural_markers: bool) ->
 
 #[cfg(test)]
 fn parse_fragment_nodes(input: &str, text_marker_offsets: &[usize]) -> Vec<FragmentNode> {
-    parse_fragment_nodes_in_namespace(input, text_marker_offsets, MarkupNamespace::Html)
+    parse_fragment_nodes_in_namespace(input, text_marker_offsets, MarkupNamespace::Html, &[], &[])
+}
+
+fn binding_attr_name(binding: &CompiledAttrBinding) -> &str {
+    match binding {
+        CompiledAttrBinding::Simple { name, .. }
+        | CompiledAttrBinding::Complex { name, .. }
+        | CompiledAttrBinding::Boolean { name, .. }
+        | CompiledAttrBinding::Template { name, .. } => name.as_str(),
+        CompiledAttrBinding::NativeStringProp { name, .. }
+        | CompiledAttrBinding::NativeBoolProp { name, .. } => name,
+    }
+}
+
+fn element_has_dynamic_encoding_attr(
+    element: &FragmentElement,
+    attr_bindings: &[CompiledAttrBinding],
+    static_i18n_attrs: &[(String, Vec<CompiledAttrPart>)],
+) -> bool {
+    for attr in &element.attrs {
+        if let Some((start, count)) = parse_attr_group_marker(&attr.name) {
+            if let Some(slice) = start
+                .checked_add(count)
+                .and_then(|end| attr_bindings.get(start..end))
+            {
+                if slice
+                    .iter()
+                    .any(|binding| binding_attr_name(binding).eq_ignore_ascii_case("encoding"))
+                {
+                    return true;
+                }
+            }
+        } else if let Some((start, count)) = parse_static_i18n_attr_marker(&attr.name) {
+            if let Some(slice) = start
+                .checked_add(count)
+                .and_then(|end| static_i18n_attrs.get(start..end))
+            {
+                if slice
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("encoding"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn fragment_child_namespace(
+    parent: MarkupNamespace,
+    element: &FragmentElement,
+    attr_bindings: &[CompiledAttrBinding],
+    static_i18n_attrs: &[(String, Vec<CompiledAttrPart>)],
+) -> MarkupNamespace {
+    child_namespace_for_tag(parent, &element.tag_name, || {
+        if element_has_dynamic_encoding_attr(element, attr_bindings, static_i18n_attrs) {
+            AnnotationEncoding::Dynamic
+        } else {
+            classify_annotation_encoding(
+                element
+                    .attrs
+                    .iter()
+                    .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
+            )
+        }
+    })
 }
 
 fn parse_fragment_nodes_in_namespace(
     input: &str,
     text_marker_offsets: &[usize],
     initial_namespace: MarkupNamespace,
+    attr_bindings: &[CompiledAttrBinding],
+    static_i18n_attrs: &[(String, Vec<CompiledAttrPart>)],
 ) -> Vec<FragmentNode> {
     let mut roots = Vec::new();
     let mut stack: Vec<FragmentElement> = Vec::new();
@@ -4160,6 +4645,30 @@ fn parse_fragment_nodes_in_namespace(
             }
         }
 
+        let current_namespace = namespaces.last().copied().unwrap_or(initial_namespace);
+        if !current_namespace.is_html_context() && remaining.starts_with("<![CDATA[") {
+            let close = webui_protocol::html_scan::find_cdata_end(remaining.as_bytes(), 9);
+            push_fragment_node(
+                &mut roots,
+                &mut stack,
+                FragmentNode::Text(remaining[..close].to_string()),
+            );
+            index += close;
+            continue;
+        }
+
+        if remaining.starts_with("<!") {
+            if let Some(close) = crate::html_parser::find_declaration_close(remaining) {
+                push_fragment_node(
+                    &mut roots,
+                    &mut stack,
+                    FragmentNode::Text(remaining[..close].to_string()),
+                );
+                index += close;
+                continue;
+            }
+        }
+
         if remaining.starts_with("</") {
             if let Some(close) = find_tag_close(remaining) {
                 if let Some(element) = stack.pop() {
@@ -4172,8 +4681,16 @@ fn parse_fragment_nodes_in_namespace(
         }
 
         if remaining.starts_with('<') {
-            if let Some((mut element, consumed)) = parse_fragment_start_tag(remaining) {
-                let current_namespace = namespaces.last().copied().unwrap_or(initial_namespace);
+            if let Some((mut element, consumed)) =
+                parse_fragment_start_tag(remaining, current_namespace.is_html_context())
+            {
+                let child_namespace = fragment_child_namespace(
+                    current_namespace,
+                    &element,
+                    attr_bindings,
+                    static_i18n_attrs,
+                );
+                element.child_namespace = child_namespace;
                 if current_namespace.is_html_context()
                     && element.tag_name.eq_ignore_ascii_case("noscript")
                 {
@@ -4222,16 +4739,23 @@ fn parse_fragment_nodes_in_namespace(
                     push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
                     index = len;
                     continue;
+                } else if current_namespace.is_html_context()
+                    && crate::is_html_text_only_tag(&element.tag_name)
+                {
+                    let (rel_close_start, rel_close_end) =
+                        raw_text_element_bounds(remaining, consumed, &element.tag_name);
+                    let content_start = index + consumed;
+                    let close_start = index + rel_close_start;
+                    push_style_raw_text_nodes(
+                        &mut element.children,
+                        &input[content_start..close_start],
+                        content_start,
+                        text_marker_offsets,
+                    );
+                    push_fragment_node(&mut roots, &mut stack, FragmentNode::Element(element));
+                    index += rel_close_end;
+                    continue;
                 } else {
-                    let child_namespace =
-                        child_namespace_for_tag(current_namespace, &element.tag_name, || {
-                            classify_annotation_encoding(
-                                element
-                                    .attrs
-                                    .iter()
-                                    .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
-                            )
-                        });
                     stack.push(element);
                     namespaces.push(child_namespace);
                 }
@@ -4335,7 +4859,10 @@ fn push_fragment_node(
     }
 }
 
-fn parse_fragment_start_tag(input: &str) -> Option<(FragmentElement, usize)> {
+fn parse_fragment_start_tag(
+    input: &str,
+    is_html_context: bool,
+) -> Option<(FragmentElement, usize)> {
     if !input.starts_with('<') || input.starts_with("</") || input.starts_with("<!--") {
         return None;
     }
@@ -4424,7 +4951,8 @@ fn parse_fragment_start_tag(input: &str) -> Option<(FragmentElement, usize)> {
             tag_name: tag_name.to_string(),
             attrs,
             children: Vec::new(),
-            self_closing: self_closing || is_void_element(tag_name),
+            self_closing: self_closing || (is_html_context && is_void_element(tag_name)),
+            child_namespace: MarkupNamespace::Html,
         },
         end + 1,
     ))
@@ -4509,7 +5037,7 @@ fn parse_shadow_template_wrapper(html: &str) -> Option<ShadowTemplateWrapper<'_>
         return None;
     }
     let inner_start = tag.close + 1;
-    let (inner_end, close_end) = find_matching_end(html, tag.name, inner_start)?;
+    let (inner_end, close_end) = find_matching_end_in_html(html, tag.name, inner_start)?;
     (close_end == html.len()).then_some(ShadowTemplateWrapper {
         body: offset + inner_start..offset + inner_end,
         delegates_focus,
@@ -4539,7 +5067,7 @@ fn parse_light_root_template_wrapper(html: &str) -> Option<Range<usize>> {
         }
     }
     let inner_start = tag.close + 1;
-    let (inner_end, close_end) = find_matching_end(trimmed, tag.name, inner_start)?;
+    let (inner_end, close_end) = find_matching_end_in_html(trimmed, tag.name, inner_start)?;
     let (tail_after_comments, _) = leading_content(&trimmed[close_end..]);
     tail_after_comments
         .is_empty()
@@ -4552,6 +5080,7 @@ fn parse_light_root_template_wrapper(html: &str) -> Option<Range<usize>> {
 fn parse_if_block<'a>(
     component: &str,
     source: TemplateSource<'a>,
+    namespace: MarkupNamespace,
 ) -> std::result::Result<Option<(ConditionExpr, TemplateSource<'a>, usize)>, Box<Diagnostic>> {
     let input = source.html();
     let Some(tag) = parse_tag(input) else {
@@ -4562,7 +5091,9 @@ fn parse_if_block<'a>(
     };
     let condition = compile_condition_expr_diag(component, Some("if"), "condition", raw_cond)?;
     let body_start = tag.close + 1;
-    let Some((body_end, close_end)) = find_matching_end(input, tag.name, body_start) else {
+    let Some((body_end, close_end)) =
+        find_matching_end_in_namespace(input, tag.name, body_start, namespace)
+    else {
         return Ok(None);
     };
     Ok(Some((
@@ -4680,6 +5211,7 @@ fn invalid_compiled_binding_error(
 fn parse_for_block<'a>(
     component: &str,
     source: TemplateSource<'a>,
+    namespace: MarkupNamespace,
 ) -> Result<Option<ParsedForBlock<'a>>> {
     let input = source.html();
     let Some(tag) = parse_tag(input) else {
@@ -4707,7 +5239,9 @@ fn parse_for_block<'a>(
     let (body_end, close_end) = if is_reference {
         (tag.close + 1, tag.close + 1)
     } else {
-        let Some(bounds) = find_matching_end(input, tag.name, tag.close + 1) else {
+        let Some(bounds) =
+            find_matching_end_in_namespace(input, tag.name, tag.close + 1, namespace)
+        else {
             return Ok(None);
         };
         bounds
@@ -4779,12 +5313,12 @@ fn parse_for_block<'a>(
         let plan = CompiledVirtualPlan::from_parsed(0, &attrs, &analysis, range_handler);
         (Some(analysis.key_path), Some(plan))
     } else if let Some(fk) = for_key {
-        reject_duplicate_for_and_child_key(component, body.html())?;
+        reject_duplicate_for_and_child_key_in_namespace(component, body.html(), namespace)?;
         body.repeat_keys.clear();
         body.sticky_offsets.clear();
         (Some(fk), None)
     } else {
-        let repeat_key = first_child_repeat_key(component, item_var, body.html())?;
+        let repeat_key = first_child_repeat_key(component, item_var, body.html(), namespace)?;
         body.repeat_keys = repeat_key
             .as_ref()
             .map(|key| body.range.start + key.attr_range.start)
@@ -4807,13 +5341,19 @@ fn parse_for_block<'a>(
     }))
 }
 
-fn skip_repeat_key_trivia<'a>(mut input: &'a str, offset: &mut usize) -> Option<&'a str> {
+fn skip_repeat_key_trivia<'a>(
+    mut input: &'a str,
+    offset: &mut usize,
+    is_html: bool,
+) -> Option<&'a str> {
     loop {
         let trimmed = input.trim_start();
         *offset += input.len().saturating_sub(trimmed.len());
         input = trimmed;
         let consumed = if input.starts_with("<!--") {
             input.find("-->")? + 3
+        } else if !is_html && input.starts_with("<![CDATA[") {
+            webui_protocol::html_scan::find_cdata_end(input.as_bytes(), 9)
         } else if input.starts_with("<!") {
             find_tag_close(input)? + 1
         } else {
@@ -4828,11 +5368,14 @@ fn first_child_repeat_key(
     component: &str,
     item_var: &str,
     body: &str,
+    namespace: MarkupNamespace,
 ) -> Result<Option<ParsedRepeatKey>> {
     let mut remaining = body;
     let mut offset = 0usize;
     loop {
-        let Some(trimmed) = skip_repeat_key_trivia(remaining, &mut offset) else {
+        let Some(trimmed) =
+            skip_repeat_key_trivia(remaining, &mut offset, namespace.is_html_context())
+        else {
             return Ok(None);
         };
         remaining = trimmed;
@@ -4857,7 +5400,9 @@ fn first_child_repeat_key(
         }
         if tag.name == "if" {
             let body_start = tag.close + 1;
-            let Some((body_end, _)) = find_matching_end(remaining, tag.name, body_start) else {
+            let Some((body_end, _)) =
+                find_matching_end_in_namespace(remaining, tag.name, body_start, namespace)
+            else {
                 return Ok(None);
             };
             offset += body_start;
@@ -4882,11 +5427,23 @@ fn first_child_repeat_key(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) -> Result<()> {
-    let mut stack = vec![body];
-    while let Some(mut remaining) = stack.pop() {
+    reject_duplicate_for_and_child_key_in_namespace(component, body, MarkupNamespace::Html)
+}
+
+pub(crate) fn reject_duplicate_for_and_child_key_in_namespace(
+    component: &str,
+    body: &str,
+    initial_namespace: MarkupNamespace,
+) -> Result<()> {
+    let mut stack = vec![(body, initial_namespace)];
+    while let Some((mut remaining, frame_ns)) = stack.pop() {
+        let mut namespaces = ForeignNamespaceStack::new(frame_ns);
         let mut offset = 0usize;
-        while let Some(trimmed) = skip_repeat_key_trivia(remaining, &mut offset) {
+        while let Some(trimmed) =
+            skip_repeat_key_trivia(remaining, &mut offset, namespaces.is_html_context())
+        {
             let Some(tag) = parse_tag(trimmed) else {
                 let search_from = usize::from(trimmed.starts_with('<'));
                 let Some(rel) = trimmed[search_from..].find('<') else {
@@ -4897,13 +5454,16 @@ pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) ->
             };
             let after_tag = tag.close + 1;
             if tag.closing {
+                namespaces.exit_tag(tag.name);
                 remaining = &trimmed[after_tag..];
                 continue;
             }
             if tag.name == "for" {
                 if tag.self_closing {
                     remaining = &trimmed[after_tag..];
-                } else if let Some((_, close_end)) = find_matching_end(trimmed, "for", after_tag) {
+                } else if let Some((_, close_end)) =
+                    find_matching_end_in_namespace(trimmed, "for", after_tag, namespaces.current())
+                {
                     remaining = &trimmed[close_end..];
                 } else {
                     break;
@@ -4913,7 +5473,10 @@ pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) ->
             if tag.attrs().any(|attr| attr.name == "key") {
                 return Err(duplicate_repeat_key(component).into());
             }
-            if !tag.self_closing && webui_protocol::html_scan::is_raw_text_element(tag.name) {
+            if !tag.self_closing
+                && namespaces.is_html_context()
+                && webui_protocol::html_scan::is_raw_text_element(tag.name)
+            {
                 let end = webui_protocol::html_scan::find_raw_text_close(
                     trimmed.as_bytes(),
                     after_tag,
@@ -4923,13 +5486,17 @@ pub(crate) fn reject_duplicate_for_and_child_key(component: &str, body: &str) ->
                 continue;
             }
             if tag.name == "if" && !tag.self_closing {
-                if let Some((body_end, close_end)) = find_matching_end(trimmed, "if", after_tag) {
-                    stack.push(&trimmed[after_tag..body_end]);
+                let cur_ns = namespaces.current();
+                if let Some((body_end, close_end)) =
+                    find_matching_end_in_namespace(trimmed, "if", after_tag, cur_ns)
+                {
+                    stack.push((&trimmed[after_tag..body_end], cur_ns));
                     remaining = &trimmed[close_end..];
                     continue;
                 }
                 break;
             }
+            namespaces.enter_tag(&tag);
             remaining = &trimmed[after_tag..];
         }
     }
@@ -5429,6 +5996,16 @@ fn parse_regular_tag(
         }
 
         if let Some(raw_event_name) = name.strip_prefix('@') {
+            if is_inert {
+                return Err(inert_template_binding_error_at(InertBindingSite {
+                    source,
+                    abs_offset: tag_abs_start + attr_start + 1,
+                    component,
+                    element: Some(tag_name),
+                    snippet: raw_attr,
+                    kind: "event binding",
+                }));
+            }
             let (kind, base_name, flags) =
                 parse_event_target_and_flags(component, Some(tag_name), raw_event_name)?;
             let Some(raw_value) = value else {
@@ -5477,6 +6054,16 @@ fn parse_regular_tag(
         }
 
         if name == "w-ref" {
+            if is_inert {
+                return Err(inert_template_binding_error_at(InertBindingSite {
+                    source,
+                    abs_offset: tag_abs_start + attr_start + 1,
+                    component,
+                    element: Some(tag_name),
+                    snippet: raw_attr,
+                    kind: "w-ref binding",
+                }));
+            }
             // Validate: w-ref must use {braces} to bind to a component property.
             // Keep the source until finalization records its element ordinal.
             if let Some(val) = value {
@@ -5499,6 +6086,16 @@ fn parse_regular_tag(
 
         if let Some(bool_name) = name.strip_prefix('?') {
             if let Some(raw_value) = value.and_then(extract_single_handlebars) {
+                if is_inert {
+                    return Err(inert_template_binding_error_at(InertBindingSite {
+                        source,
+                        abs_offset: tag_abs_start + attr_start + 1,
+                        component,
+                        element: Some(tag_name),
+                        snippet: raw_attr,
+                        kind: "boolean attribute binding",
+                    }));
+                }
                 let attr_index = meta.attr_bindings.len();
                 let condition =
                     compile_condition_expr(component, Some(tag_name), name, &raw_value)?;
@@ -5518,6 +6115,16 @@ fn parse_regular_tag(
 
         if let Some(prop) = name.strip_prefix(':') {
             if let Some(raw_value) = value.and_then(extract_single_handlebars) {
+                if is_inert {
+                    return Err(inert_template_binding_error_at(InertBindingSite {
+                        source,
+                        abs_offset: tag_abs_start + attr_start + 1,
+                        component,
+                        element: Some(tag_name),
+                        snippet: raw_attr,
+                        kind: "property binding",
+                    }));
+                }
                 if is_custom {
                     if !crate::is_valid_binding_path(&raw_value) {
                         return Err(invalid_compiled_binding_error(
@@ -5583,6 +6190,16 @@ fn parse_regular_tag(
         }
 
         if let Some(raw_value) = value {
+            if is_inert && has_attr_binding(raw_value) {
+                return Err(inert_template_binding_error_at(InertBindingSite {
+                    source,
+                    abs_offset: tag_abs_start + attr_start + 1,
+                    component,
+                    element: Some(tag_name),
+                    snippet: raw_attr,
+                    kind: "dynamic attribute binding",
+                }));
+            }
             if let Some(parts) = parse_attr_parts(component, tag_name, name, raw_value)? {
                 if parts_have_reactive(&parts) {
                     let attr_index = meta.attr_bindings.len();
@@ -5680,6 +6297,26 @@ fn parse_regular_tag(
     }
 
     Ok(Some((out, end + 1)))
+}
+
+#[inline]
+fn has_attr_binding(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 2 < len {
+        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            if bytes[i + 2] == b'{' {
+                if find_brace_end(value, i + 3, 3).is_some() {
+                    return true;
+                }
+            } else if crate::i18n::binding_end(value, i + 2).is_some() {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_skipped_host_attr(name: &str) -> bool {
@@ -5967,13 +6604,15 @@ fn disallowed_i18n_raw_error(
 
 #[cold]
 #[inline(never)]
-fn disallowed_i18n_style_error(component: &str, expr: &str) -> Diagnostic {
-    Diagnostic::error("localized message markers cannot be used inside <style>")
-        .code(codes::UNSUPPORTED_MESSAGE_CONTEXT)
-        .component(component)
-        .element("style")
-        .snippet(format!("{{{{{expr}}}}}"))
-        .help("localized markers are only allowed in text and inert text attributes")
+fn disallowed_i18n_raw_text_error(component: &str, element: &str, expr: &str) -> Diagnostic {
+    Diagnostic::error(format!(
+        "localized message markers cannot be used inside <{element}>"
+    ))
+    .code(codes::UNSUPPORTED_MESSAGE_CONTEXT)
+    .component(component)
+    .element(element)
+    .snippet(format!("{{{{{expr}}}}}"))
+    .help("localized markers are only allowed in text and inert text attributes")
 }
 
 #[cold]
@@ -7280,7 +7919,7 @@ mod tests {
     #[test]
     fn test_parse_if_block_ignores_close_marker_inside_attr_value() {
         let input = r#"<if condition="count > 0"><div data-note="</if>">yes</div></if>"#;
-        let (_, body, consumed) = parse_if_block("test-comp", input.into())
+        let (_, body, consumed) = parse_if_block("test-comp", input.into(), MarkupNamespace::Html)
             .expect("if block should compile")
             .expect("if block should parse");
 
@@ -7576,7 +8215,7 @@ mod tests {
     fn test_parse_for_block_ignores_open_marker_inside_attr_value() {
         let input =
             r#"<for each="item in items"><div data-note="<for fake>">{{item.name}}</div></for>"#;
-        let parsed = parse_for_block("my-comp", input.into())
+        let parsed = parse_for_block("my-comp", input.into(), MarkupNamespace::Html)
             .expect("for block should be valid")
             .expect("for block should parse");
 
@@ -8708,9 +9347,7 @@ mod tests {
             r#"<ul><li value="{{idx}}">{{label}}</li></ul><progress value="{{pct}}"></progress>"#,
             r#"<my-card :config="{{cfg}}" :title="{{title}}"></my-card>"#,
             r#"<div><template><input type="text"></template></div>"#,
-            r#"<div><template><if condition="show"><input type="text"></if></template></div>"#,
-            r#"<div><template><for each="item in items"><input type="text"></for></template></div>"#,
-            r#"<div><template><for id="row" each="item in items"><input type="text"></for><for id="row" each="item in others" /></template></div>"#,
+            r#"<div><template><select><option>A</option></select><textarea>Static</textarea></template></div>"#,
             r#"<div><noscript><input type="text"></noscript><span>ok</span></div>"#,
             r#"<svg><input /></svg>"#,
         ] {
@@ -8805,11 +9442,21 @@ mod tests {
     fn test_form_control_flag_propagates_for_shared_named_repeat_used_live() {
         let result = generate_compiled_template(
             "shared-named",
-            r#"<div><template><for id="row" each="item in items"><input type="text" :value="{{item.name}}"></for></template><for id="row" each="item in liveItems" /></div>"#,
+            r#"<div><if condition="showA"><for id="row" each="item in items"><input type="text" :value="{{item.name}}"></for></if><if condition="showB"><for id="row" each="item in liveItems" /></if></div>"#,
         );
         assert!(
             result.contains(r#","fc":1"#),
-            "named repeat used outside inert <template> must propagate fc:1: {result}"
+            "shared named repeat must propagate fc:1: {result}"
+        );
+
+        let err = super::generate_compiled_template(
+            "inert-named",
+            r#"<div><template><for id="row" each="item in items"><input type="text" :value="{{item.name}}"></for></template><for id="row" each="item in liveItems" /></div>"#,
+        )
+        .expect_err("named repeat inside inert <template> must fail explicitly");
+        assert!(
+            matches!(err, crate::ParserError::Template(ref d) if d.error_code() == Some(codes::INERT_TEMPLATE_BINDING)),
+            "expected inert-template-binding, got: {err:?}"
         );
     }
 
@@ -8909,6 +9556,38 @@ mod tests {
             assert!(
                 diag.help_text().is_some(),
                 "diagnostic must include actionable help for `{html}`: {diag}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_inert_template_scope_barriers_and_rcdata_rawtext_isolation() {
+        // Non-template end tags cannot cross an open HTML `<template>` barrier,
+        // and `</template>` inside HTML RCDATA `<textarea>` cannot close an outer `<template>`.
+        for html in [
+            r#"<div><template><div><template></div></template><span class="{{x}}"></span></template></div>"#,
+            r#"<div><template><textarea></template></textarea><span class="{{x}}"></span></template></div>"#,
+            r#"<div><template><script>const s = "</template>";</script><span class="{{x}}"></span></template></div>"#,
+            r#"<div><template><button @window:resize="{onResize()}">Hi</button></template></div>"#,
+        ] {
+            let err = super::generate_compiled_template("barrier-test", html)
+                .expect_err(&format!("expected inert-template-binding for `{html}`"));
+            assert!(
+                matches!(err, crate::ParserError::Template(ref d) if d.error_code() == Some(codes::INERT_TEMPLATE_BINDING)),
+                "unexpected error for `{html}`: {err:?}"
+            );
+        }
+
+        // Unclosed literal `<template>` inside `<script>` or `<textarea>` must not leak inert depth.
+        for html in [
+            r#"<div><script>const s = "<template>";</script><p>{{live}}</p></div>"#,
+            r#"<div><textarea><template>{{note}}</template></textarea><p>{{live}}</p></div>"#,
+        ] {
+            let json = super::generate_compiled_template("rcdata-ok", html)
+                .expect(&format!("expected `{html}` to compile cleanly"));
+            assert!(
+                json.contains(r#""live""#),
+                "expected live binding after rawtext/RCDATA `<template>` for `{html}`: {json}"
             );
         }
     }

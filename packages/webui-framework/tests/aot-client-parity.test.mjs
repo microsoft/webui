@@ -3136,4 +3136,294 @@ test("Checkpoint 2 Chromium runtime parity: _ce complementary pairs, _pc table-d
   }
 });
 
+test("Inert <template> Chromium DOM parity: SSR hydration, CSR mount, <template> host bindings/refs, sibling ordinals, <if>/<for>, and foreign <svg><template>", async () => {
+  const files = {
+    "index.html": `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><inert-demo></inert-demo><svg-tpl-demo></svg-tpl-demo><script type="module" src="/app.js"></script></body></html>`,
+    "inert-demo/inert-demo.html": `<template shadowrootmode="open">
+      <div class="shell">
+        <template id="{{tplId}}" data-kind="{{tplKind}}" ?data-active="{{tplActive}}" w-ref={tpl}>
+          <div class="row"><span>Static A</span><template><b>Nested Static</b></template><i>Static B</i></div>
+        </template>
+        <template id="second-static"><p>Second Static</p></template>
+        <section class="{{sibClass}}" w-ref={sib}>
+          <p class="sib-text">{{sibText}}</p>
+          <div class="sib-raw">{{{sibRaw}}}</div>
+          <button class="sib-btn" @click={onClick()}>Hit</button>
+          <if condition="showExtra">
+            <div class="extra"><template><em>Extra Static</em></template><span class="extra-val">{{extraText}}</span></div>
+          </if>
+          <ul class="items">
+            <for each="item in items" key="{{item.id}}">
+              <li class="{{item.cls}}"><template><small>Row Static</small></template><strong class="item-label">{{item.label}}</strong></li>
+            </for>
+          </ul>
+        </section>
+      </div>
+    </template>`,
+    "inert-demo/inert-demo.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class InertDemo extends WebUIElement {
+        tpl?: HTMLTemplateElement;
+        sib?: HTMLElement;
+        clicks = 0;
+        @observable tplId = "tpl-0";
+        @observable tplKind = "card";
+        @observable tplActive = false;
+        @observable sibClass = "s0";
+        @observable sibText = "init";
+        @observable sibRaw = "<u>r0</u>";
+        @observable showExtra = false;
+        @observable extraText = "e0";
+        @observable items: Array<{ id: string; cls: string; label: string }> = [];
+        onClick(): void {
+          this.clicks++;
+        }
+        protected override hydratedCallback(): void {
+          if (!((window as Record<string, unknown>).__INERT_SSR__)) {
+            (window as Record<string, unknown>).__INERT_SSR__ = this;
+          }
+        }
+      }
+      InertDemo.define("inert-demo");
+    `,
+    "svg-tpl-demo/svg-tpl-demo.html": `<template>
+      <svg class="scene"><template class="svg-tpl"><rect class="{{rectCls}}" /></template><circle class="{{circleCls}}" /></svg>
+      <template id="html-tpl"><svg><template><path /></template></svg></template>
+      <div class="{{afterCls}}">{{afterText}}</div>
+    </template>`,
+    "svg-tpl-demo/svg-tpl-demo.ts": `
+      import { WebUIElement, observable } from "@microsoft/webui-framework";
+      export class SvgTplDemo extends WebUIElement {
+        @observable rectCls = "r0";
+        @observable circleCls = "c0";
+        @observable afterCls = "a0";
+        @observable afterText = "t0";
+        protected override hydratedCallback(): void {
+          if (!((window as Record<string, unknown>).__SVG_TPL_SSR__)) {
+            (window as Record<string, unknown>).__SVG_TPL_SSR__ = this;
+          }
+        }
+      }
+      SvgTplDemo.define("svg-tpl-demo");
+    `,
+  };
+  const initialState = {
+    tplId: "tpl-ssr",
+    tplKind: "row",
+    tplActive: true,
+    sibClass: "sib-ssr",
+    sibText: "SSR Text",
+    sibRaw: "<em>SSR Raw</em>",
+    showExtra: true,
+    extraText: "SSR Extra",
+    items: [
+      { id: "1", cls: "li-1", label: "One" },
+      { id: "2", cls: "li-2", label: "Two" },
+    ],
+    rectCls: "rect-ssr",
+    circleCls: "circle-ssr",
+    afterCls: "after-ssr",
+    afterText: "After SSR",
+  };
+  const dual = await compileAotApp({
+    files,
+    componentImports: ["inert-demo/inert-demo.ts", "svg-tpl-demo/svg-tpl-demo.ts"],
+    initialState,
+    dom: "light",
+    css: "style",
+    keepClientTemplates: true,
+  });
+
+  const server = await startFixtureServer(new Map([
+    ["/index.html", { type: "text/html; charset=utf-8", body: dual.ssrHtml }],
+    ["/app.js", { type: "text/javascript; charset=utf-8", body: dual.aotJs }],
+  ]));
+  const chromium = loadChromium();
+  const browser = await chromium.launch({ args: CHROMIUM_BENCH_ARGS, headless: true });
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  try {
+    await page.goto(`${server.url}/index.html`, { waitUntil: "load" });
+    await page.waitForFunction(() => Boolean(window.__INERT_SSR__ && window.__SVG_TPL_SSR__));
+
+    const res = await page.evaluate(async () => {
+      const snapInert = (h) => {
+        const sr = h.shadowRoot;
+        const tpl = sr.querySelector("template");
+        const nestedTpl = tpl.content.querySelector("template");
+        const sec = sr.querySelector("section");
+        return {
+          tplRefOk: h.tpl === tpl,
+          sibRefOk: h.sib === sec,
+          tplId: tpl.id,
+          tplKind: tpl.getAttribute("data-kind"),
+          tplActive: tpl.hasAttribute("data-active"),
+          tplLightChildCount: tpl.childNodes.length,
+          tplStaticSpan: tpl.content.querySelector("span")?.textContent ?? null,
+          nestedStaticB: nestedTpl?.content.querySelector("b")?.textContent ?? null,
+          secondStaticP: sr.querySelector("#second-static")?.content.querySelector("p")?.textContent ?? null,
+          sibClass: sec.getAttribute("class"),
+          sibText: sr.querySelector(".sib-text").textContent,
+          sibRawHtml: sr.querySelector(".sib-raw").firstElementChild?.outerHTML ?? null,
+          extraVal: sr.querySelector(".extra-val")?.textContent ?? null,
+          extraTplText: sr.querySelector(".extra template")?.content.querySelector("em")?.textContent ?? null,
+          items: Array.from(sr.querySelectorAll(".items li")).map((li) => ({
+            cls: li.getAttribute("class"),
+            label: li.querySelector(".item-label")?.textContent ?? null,
+            tplSmall: li.querySelector("template")?.content.querySelector("small")?.textContent ?? null,
+          })),
+          clicks: h.clicks,
+        };
+      };
+      const snapSvg = (h) => ({
+        rectCls: h.querySelector("svg.scene rect")?.getAttribute("class") ?? null,
+        circleCls: h.querySelector("svg.scene circle")?.getAttribute("class") ?? null,
+        htmlTplInnerPath: Boolean(
+          h.querySelector("#html-tpl")?.content.querySelector("svg template path"),
+        ),
+        htmlTplLightChildren: h.querySelector("#html-tpl")?.childNodes.length ?? -1,
+        afterCls: h.querySelector("div")?.getAttribute("class") ?? null,
+        afterText: h.querySelector("div")?.textContent ?? null,
+      });
+
+      const ssrHost = window.__INERT_SSR__;
+      const ssrSvg = window.__SVG_TPL_SSR__;
+      const ssrInitial = snapInert(ssrHost);
+      const ssrSvgInitial = snapSvg(ssrSvg);
+
+      // Click + reactive updates on SSR-hydrated instances
+      ssrHost.shadowRoot.querySelector(".sib-btn").click();
+      ssrHost.tplId = "tpl-live";
+      ssrHost.tplKind = "grid";
+      ssrHost.tplActive = false;
+      ssrHost.sibClass = "sib-live";
+      ssrHost.sibText = "Live Text";
+      ssrHost.sibRaw = "<b>Live Raw</b>";
+      ssrHost.showExtra = false;
+      ssrHost.items = [
+        { id: "2", cls: "li-2-upd", label: "Two+" },
+        { id: "3", cls: "li-3", label: "Three" },
+      ];
+      ssrSvg.rectCls = "rect-live";
+      ssrSvg.circleCls = "circle-live";
+      ssrSvg.afterCls = "after-live";
+      ssrSvg.afterText = "After Live";
+      await Promise.all([ssrHost.$whenRendered(), ssrSvg.$whenRendered()]);
+      const ssrUpdated = snapInert(ssrHost);
+      const ssrSvgUpdated = snapSvg(ssrSvg);
+
+      // Fresh CSR client-mounted instances with the exact same updated state
+      const csrHost = document.createElement("inert-demo");
+      csrHost.tplId = "tpl-live";
+      csrHost.tplKind = "grid";
+      csrHost.tplActive = false;
+      csrHost.sibClass = "sib-live";
+      csrHost.sibText = "Live Text";
+      csrHost.sibRaw = "<b>Live Raw</b>";
+      csrHost.showExtra = false;
+      csrHost.items = [
+        { id: "2", cls: "li-2-upd", label: "Two+" },
+        { id: "3", cls: "li-3", label: "Three" },
+      ];
+      const csrSvg = document.createElement("svg-tpl-demo");
+      csrSvg.rectCls = "rect-live";
+      csrSvg.circleCls = "circle-live";
+      csrSvg.afterCls = "after-live";
+      csrSvg.afterText = "After Live";
+      document.body.append(csrHost, csrSvg);
+      await Promise.all([csrHost.$whenRendered(), csrSvg.$whenRendered()]);
+      csrHost.shadowRoot.querySelector(".sib-btn").click();
+      const csrMounted = snapInert(csrHost);
+      const csrSvgMounted = snapSvg(csrSvg);
+
+      // Re-open <if> on CSR instance to confirm <template> inside <if> mounts cleanly
+      csrHost.showExtra = true;
+      csrHost.extraText = "CSR Extra";
+      await csrHost.$whenRendered();
+      const csrWithExtra = snapInert(csrHost);
+
+      return {
+        ssrInitial,
+        ssrUpdated,
+        csrMounted,
+        csrWithExtra,
+        ssrSvgInitial,
+        ssrSvgUpdated,
+        csrSvgMounted,
+      };
+    });
+
+    assert.deepEqual(res.ssrInitial, {
+      tplRefOk: true,
+      sibRefOk: true,
+      tplId: "tpl-ssr",
+      tplKind: "row",
+      tplActive: true,
+      tplLightChildCount: 0,
+      tplStaticSpan: "Static A",
+      nestedStaticB: "Nested Static",
+      secondStaticP: "Second Static",
+      sibClass: "sib-ssr",
+      sibText: "SSR Text",
+      sibRawHtml: "<em>SSR Raw</em>",
+      extraVal: "SSR Extra",
+      extraTplText: "Extra Static",
+      items: [
+        { cls: "li-1", label: "One", tplSmall: "Row Static" },
+        { cls: "li-2", label: "Two", tplSmall: "Row Static" },
+      ],
+      clicks: 0,
+    });
+    assert.deepEqual(res.ssrUpdated, {
+      tplRefOk: true,
+      sibRefOk: true,
+      tplId: "tpl-live",
+      tplKind: "grid",
+      tplActive: false,
+      tplLightChildCount: 0,
+      tplStaticSpan: "Static A",
+      nestedStaticB: "Nested Static",
+      secondStaticP: "Second Static",
+      sibClass: "sib-live",
+      sibText: "Live Text",
+      sibRawHtml: "<b>Live Raw</b>",
+      extraVal: null,
+      extraTplText: null,
+      items: [
+        { cls: "li-2-upd", label: "Two+", tplSmall: "Row Static" },
+        { cls: "li-3", label: "Three", tplSmall: "Row Static" },
+      ],
+      clicks: 1,
+    });
+    assert.deepEqual(res.csrMounted, res.ssrUpdated, "CSR mount must match SSR hydrated state 1:1");
+    assert.equal(res.csrWithExtra.extraVal, "CSR Extra");
+    assert.equal(res.csrWithExtra.extraTplText, "Extra Static");
+
+    assert.deepEqual(res.ssrSvgInitial, {
+      rectCls: "rect-ssr",
+      circleCls: "circle-ssr",
+      htmlTplInnerPath: true,
+      htmlTplLightChildren: 0,
+      afterCls: "after-ssr",
+      afterText: "After SSR",
+    });
+    assert.deepEqual(res.ssrSvgUpdated, {
+      rectCls: "rect-live",
+      circleCls: "circle-live",
+      htmlTplInnerPath: true,
+      htmlTplLightChildren: 0,
+      afterCls: "after-live",
+      afterText: "After Live",
+    });
+    assert.deepEqual(res.csrSvgMounted, res.ssrSvgUpdated, "Foreign <svg><template> CSR mount must match SSR 1:1");
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+    await server.close();
+    await dual.cleanup();
+  }
+});
+
 

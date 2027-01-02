@@ -234,7 +234,6 @@ fn is_section_eligible(meta: &TemplateSectionMeta) -> bool {
         && meta.events.is_empty()
         && meta.refs.is_empty()
         && !meta.has_form_controls
-        && meta.inert_conditionals.is_empty()
         && (!meta.text_runs.is_empty() || !meta.attr_bindings.is_empty())
 }
 

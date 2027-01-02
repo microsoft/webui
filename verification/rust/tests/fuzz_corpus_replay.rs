@@ -19,6 +19,7 @@ use webui::{emit_js_client, JsClientOptions};
 use webui_codegen_js::client::compact_client_html;
 use webui_css::{minify_css, CssMinifyOptions};
 use webui_handler::{BoundaryMode, Protocol, SessionOptions, StreamingSession, WebUIHandler};
+use webui_parser::plugin::webui::WebUIParserPlugin;
 use webui_parser::{ComponentRegistration, HtmlParser};
 use webui_protocol::{html_scan, ComponentData, WebUIProtocol};
 use webui_state::{JsonTapeBuf, StateSource};
@@ -65,6 +66,19 @@ fn replay_fuzz_parser_html_corpus() {
                         ));
             }
             let _ = parser.parse("index.html", input);
+
+            // Also replay every HTML seed through the WebUI parser plugin so
+            // inert-template, namespace, and rawtext compilation are exercised.
+            let mut plugin_parser = HtmlParser::with_plugin(Box::new(WebUIParserPlugin::new()));
+            let _ = plugin_parser
+                .component_registry_mut()
+                .register_component(ComponentRegistration::new("fuzz-card", input, None, true));
+            if plugin_parser
+                .parse("index.html", "<fuzz-card></fuzz-card>")
+                .is_ok()
+            {
+                let _ = plugin_parser.take_plugin_artifacts();
+            }
         }
     }
 }

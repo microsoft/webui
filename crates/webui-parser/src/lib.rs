@@ -211,6 +211,36 @@ fn boundary_parent_scope(name: &str) -> Option<&'static str> {
 }
 
 #[inline]
+pub(crate) fn is_html_text_only_tag(tag_name: &str) -> bool {
+    match tag_name.len() {
+        3 => tag_name.eq_ignore_ascii_case("xmp"),
+        5 => tag_name.eq_ignore_ascii_case("title"),
+        6 => tag_name.eq_ignore_ascii_case("script") || tag_name.eq_ignore_ascii_case("iframe"),
+        7 => tag_name.eq_ignore_ascii_case("noembed"),
+        8 => tag_name.eq_ignore_ascii_case("textarea") || tag_name.eq_ignore_ascii_case("noframes"),
+        9 => tag_name.eq_ignore_ascii_case("plaintext"),
+        _ => false,
+    }
+}
+
+fn find_boundary_tag_offset(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = text[i..].find("<boundary") {
+        let pos = i + rel;
+        let end = pos + "<boundary".len();
+        if bytes
+            .get(end)
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/' || b == b'>')
+        {
+            return Some(pos);
+        }
+        i = end;
+    }
+    None
+}
+
+#[inline]
 fn is_html_text_only_scope(scope: Option<&str>) -> bool {
     // Explicit allowlist of the raw-text/RCDATA scopes returned by
     // `boundary_parent_scope`, so a new scope value must be deliberately
@@ -2143,7 +2173,8 @@ pub(crate) fn is_root_directive_template_wrapper(html: &str) -> bool {
     if !has_directive {
         return false;
     }
-    let Some((_, close_end)) = html::find_matching_end(trimmed, tag.name, tag.close + 1) else {
+    let Some((_, close_end)) = html::find_matching_end_in_html(trimmed, tag.name, tag.close + 1)
+    else {
         return false;
     };
     html::leading_content(&trimmed[close_end..]).0.is_empty()
@@ -4765,6 +4796,23 @@ impl HtmlParser {
                             continue;
                         }
 
+                        if !self.markup_namespace.is_html_context()
+                            && remaining.starts_with("<![CDATA[")
+                        {
+                            if !self.current_inlined_style_sites.is_empty() {
+                                self.record_inlined_style_sites_in_span(
+                                    index,
+                                    index,
+                                    fragments.len(),
+                                );
+                            }
+                            let close =
+                                webui_protocol::html_scan::find_cdata_end(remaining.as_bytes(), 9);
+                            self.add_raw_fragment(&remaining[..close]);
+                            index += close;
+                            continue;
+                        }
+
                         if remaining.starts_with("<!") {
                             if !self.current_inlined_style_sites.is_empty() {
                                 self.record_inlined_style_sites_in_span(
@@ -4816,13 +4864,55 @@ impl HtmlParser {
                             }
 
                             let content_start = index + tag.close + 1;
+                            let is_html_ns = self.markup_namespace.is_html_context();
                             let (content_end, close_end) = if tag.self_closing
-                                || html::is_void_element(tag.name)
+                                || (is_html_ns && html::is_void_element(tag.name))
                             {
                                 (content_start, content_start)
-                            } else if let Some((close_start, close_end)) =
-                                html::find_matching_end(remaining, tag.name, tag.close + 1)
-                            {
+                            } else if is_html_ns && tag.name.eq_ignore_ascii_case("plaintext") {
+                                (end, end)
+                            } else if is_html_ns && is_html_text_only_tag(tag.name) {
+                                if let Some((close_start, close_end)) =
+                                    html::find_raw_text_tag_bounds(
+                                        remaining,
+                                        tag.name,
+                                        tag.close + 1,
+                                    )
+                                {
+                                    (index + close_start, index + close_end)
+                                } else {
+                                    return Err(self
+                                        .html_error(
+                                            codes::UNCLOSED_HTML_TAG,
+                                            format!("unclosed <{}> tag", tag.name),
+                                            source,
+                                            index,
+                                        )
+                                        .help(format!(
+                                            "add the matching </{}> closing tag, or make the element self-closing",
+                                            tag.name
+                                        ))
+                                        .into());
+                                }
+                            } else if let Some((close_start, close_end)) = {
+                                let child_ns = if matches!(
+                                    tag.name,
+                                    "if" | "for" | "outlet" | "boundary" | "route"
+                                ) {
+                                    self.markup_namespace
+                                } else {
+                                    self.markup_namespace.child_for_element(
+                                        tag.name,
+                                        tag.attrs().map(|attr| (attr.name, attr.value)),
+                                    )
+                                };
+                                html::find_matching_end_in_namespace(
+                                    remaining,
+                                    tag.name,
+                                    tag.close + 1,
+                                    child_ns,
+                                )
+                            } {
                                 (index + close_start, index + close_end)
                             } else {
                                 return Err(self
@@ -5160,6 +5250,11 @@ impl HtmlParser {
             return Err(self.self_closing_textarea_value_error(element).into());
         }
 
+        let is_template = element.name().eq_ignore_ascii_case("template");
+        if element.self_closing() && is_template && self.markup_namespace.is_html_context() {
+            return Err(self.self_closing_html_template_error(element).into());
+        }
+
         if let Some(control) = native_control_warnings::classify_native_control(element.name()) {
             self.enter_native_control(element, control, ops);
         }
@@ -5169,8 +5264,8 @@ impl HtmlParser {
             return Ok(());
         }
 
-        let is_template = element.name().eq_ignore_ascii_case("template");
-        if self.track_open_elements && !element.is_void() && !is_template {
+        let is_html_void = self.markup_namespace.is_html_context() && element.is_void();
+        if self.track_open_elements && !is_html_void && !is_template {
             let inner_html = &element.source()[element.inner()];
             if virtual_repeat::has_direct_virtual_for(inner_html)
                 && !element
@@ -5211,7 +5306,7 @@ impl HtmlParser {
                 self.current_fragment_id
             )));
         }
-        if !element.is_void() {
+        if !is_html_void {
             if element.close_end() > element.content_end() {
                 ops.push(ParseOp::EmitClose(element.name()));
             }
@@ -5260,6 +5355,7 @@ impl HtmlParser {
                 ops.push(ParseOp::RestorePreserveWhitespace(false));
                 self.preserve_whitespace = true;
             }
+            let parent_is_html = self.markup_namespace.is_html_context();
             let next_namespace = self.markup_namespace.child_for_element(
                 element.name(),
                 element.attrs().map(|attr| (attr.name, attr.value)),
@@ -5282,6 +5378,30 @@ impl HtmlParser {
                 // leading newline in the bound value.
                 self.add_raw_fragment("\n");
                 self.add_fragment(WebUIFragment::signal(&textarea_signal, false), fragments);
+            } else if parent_is_html && is_html_text_only_tag(element.name()) {
+                let inner = element.inner();
+                if let Some(boundary_rel) =
+                    find_boundary_tag_offset(&element.source()[inner.clone()])
+                {
+                    let scope = self
+                        .boundary_parent_scope
+                        .unwrap_or("<textarea> text content");
+                    return Err(self
+                        .authoring_error(
+                            codes::BOUNDARY_CROSSES_SCOPE,
+                            format!("<boundary> cannot appear inside {scope}"),
+                        )
+                        .at_offset(element.source(), inner.start + boundary_rel)
+                        .element("boundary")
+                        .help("move the <boundary> outside this raw, inert, or component-host content scope")
+                        .into());
+                }
+                self.process_text(
+                    element.source(),
+                    inner.start,
+                    &element.source()[inner],
+                    fragments,
+                )?;
             } else {
                 self.push_scoped_parse(ops, element.inner(), depth + 1);
             }
@@ -5640,9 +5760,10 @@ impl HtmlParser {
             )))
         } else {
             if for_key.is_some() {
-                plugin::webui::reject_duplicate_for_and_child_key(
+                plugin::webui::reject_duplicate_for_and_child_key_in_namespace(
                     &self.current_fragment_id,
                     &element.source()[element.inner()],
+                    self.markup_namespace,
                 )
                 .map_err(|error| locate_for_error(error, element))?;
             }
@@ -7578,6 +7699,19 @@ impl HtmlParser {
         .help("write <textarea :value=\"{{expr}}\"></textarea> so SSR can emit its initial text content")
     }
 
+    #[cold]
+    #[inline(never)]
+    fn self_closing_html_template_error(&self, element: &Element<'_>) -> Diagnostic {
+        self.authoring_error_at(
+            codes::UNCLOSED_HTML_TAG,
+            "<template> cannot be self-closing in HTML",
+            element,
+        )
+        .element(element.name())
+        .snippet(element.opening())
+        .help("use a paired <template></template> tag; HTML ignores `/` on non-void elements, so <template /> opens an unclosed inert template that swallows following markup")
+    }
+
     fn parse_attribute_template(
         &mut self,
         element: &Element<'_>,
@@ -8960,7 +9094,9 @@ impl HtmlParser {
             return html.to_string();
         };
         let inner_start = tag.close + 1;
-        if let Some((inner_end, _)) = html::find_matching_end(trimmed, tag.name, inner_start) {
+        if let Some((inner_end, _)) =
+            html::find_matching_end_in_html(trimmed, tag.name, inner_start)
+        {
             return html[offset + inner_start..offset + inner_end].to_string();
         }
         let inner_end = html.rfind("</template>").unwrap_or(html.len());
@@ -9091,6 +9227,7 @@ impl HtmlParser {
         style_ranges: &mut Vec<(usize, usize)>,
     ) -> Result<()> {
         let mut index = 0usize;
+        let mut namespaces = webui_protocol::html_scan::ForeignNamespaceStack::new();
         while index < html.len() {
             let remaining = &html[index..];
             if remaining.starts_with("<!--") {
@@ -9116,7 +9253,23 @@ impl HtmlParser {
                 }
 
                 if let Some(tag) = html::parse_tag(remaining) {
-                    index += tag.close + 1;
+                    let tag_end = index + tag.close + 1;
+                    if tag.closing {
+                        namespaces.exit_tag(tag.name);
+                        index = tag_end;
+                        continue;
+                    }
+                    let is_html = namespaces.is_html_context();
+                    if !tag.self_closing && is_html && is_html_text_only_tag(tag.name) {
+                        index = webui_protocol::html_scan::find_raw_text_close(
+                            html.as_bytes(),
+                            tag_end,
+                            tag.name,
+                        );
+                        continue;
+                    }
+                    namespaces.enter_tag(tag.name, tag.raw_attrs(), tag.self_closing);
+                    index = tag_end;
                     continue;
                 }
             }

@@ -17,6 +17,7 @@ use std::ops::Range;
 use crate::component_registry::ComponentRegistry;
 use crate::diagnostic::{codes, Diagnostic};
 use crate::html_parser::{Element, Event, Walker};
+use crate::plugin::webui::MarkupNamespace;
 use crate::{
     analyze_component_dom_with_diagnostic_source, css_light, ConditionParser, DomStrategy,
     InlineFragmentMode, ParserError, Result,
@@ -228,7 +229,7 @@ impl FragmentPlan {
 }
 
 enum FrameOp {
-    Range(Range<usize>),
+    Range(Range<usize>, MarkupNamespace),
     Close(Range<usize>),
 }
 
@@ -236,6 +237,7 @@ struct PendingCallSite<'a> {
     callee_tag: String,
     frag: &'a CompiledInlineFragment,
     attrs: PartitionedCallerAttrs,
+    callsite_ns: MarkupNamespace,
     expanded_slots: CallSiteSlots,
     pending_buckets: Vec<(Option<String>, String)>,
     active_bucket: Option<Option<String>>,
@@ -287,7 +289,7 @@ impl<'a> ExpandCallerCtx<'a> {
         let mut frames = Vec::with_capacity(4);
         frames.push(ExpandFrame {
             source: Cow::Borrowed(source),
-            ops: vec![FrameOp::Range(0..source.len())],
+            ops: vec![FrameOp::Range(0..source.len(), MarkupNamespace::Html)],
             out: String::with_capacity(source.len().min(MAX_CALLER_FRAGMENT_EXPANSION_BYTES)),
             style_sites: Vec::new(),
             pending_call: None,
@@ -299,8 +301,10 @@ impl<'a> ExpandCallerCtx<'a> {
             let Some(op) = frame.ops.pop() else {
                 let finished = frames.pop().unwrap_or_else(|| unreachable!());
                 if let Some(parent) = frames.last_mut() {
-                    if let Some(next_bucket) = self.complete_bucket_frame(finished, parent)? {
-                        self.push_bucket_frame(&mut frames, next_bucket)?;
+                    if let Some((next_bucket, bucket_ns)) =
+                        self.complete_bucket_frame(finished, parent)?
+                    {
+                        self.push_bucket_frame(&mut frames, next_bucket, bucket_ns)?;
                     }
                     continue;
                 }
@@ -336,9 +340,11 @@ impl<'a> ExpandCallerCtx<'a> {
                     frame.out.push('>');
                     frame.last_was_fragment = false;
                 }
-                FrameOp::Range(range) => {
-                    if let Some(bucket_html) = self.step_frame_range(range, frame)? {
-                        self.push_bucket_frame(&mut frames, bucket_html)?;
+                FrameOp::Range(range, ns) => {
+                    if let Some((bucket_html, bucket_ns)) =
+                        self.step_frame_range(range, ns, frame)?
+                    {
+                        self.push_bucket_frame(&mut frames, bucket_html, bucket_ns)?;
                     }
                 }
             }
@@ -350,6 +356,7 @@ impl<'a> ExpandCallerCtx<'a> {
         &self,
         frames: &mut Vec<ExpandFrame<'a>>,
         bucket_html: String,
+        ns: MarkupNamespace,
     ) -> Result<()> {
         if frames.len() >= MAX_FRAGMENT_NESTING_DEPTH {
             return Err(invalid_fragment_usage_error(
@@ -360,7 +367,7 @@ impl<'a> ExpandCallerCtx<'a> {
         let len = bucket_html.len();
         frames.push(ExpandFrame {
             source: Cow::Owned(bucket_html),
-            ops: vec![FrameOp::Range(0..len)],
+            ops: vec![FrameOp::Range(0..len, ns)],
             out: String::with_capacity(len.min(MAX_CALLER_FRAGMENT_EXPANSION_BYTES)),
             style_sites: Vec::new(),
             pending_call: None,
@@ -374,7 +381,7 @@ impl<'a> ExpandCallerCtx<'a> {
         &mut self,
         finished: ExpandFrame<'a>,
         parent: &mut ExpandFrame<'a>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, MarkupNamespace)>> {
         let Some(pending) = parent.pending_call.as_mut() else {
             return Ok(None);
         };
@@ -400,7 +407,7 @@ impl<'a> ExpandCallerCtx<'a> {
         }
         if let Some((next_key, next_html)) = pending.pending_buckets.pop() {
             pending.active_bucket = Some(next_key);
-            return Ok(Some(next_html));
+            return Ok(Some((next_html, pending.callsite_ns)));
         }
         if let Some(completed) = parent.pending_call.take() {
             self.finish_call_site(completed, parent)?;
@@ -411,8 +418,9 @@ impl<'a> ExpandCallerCtx<'a> {
     fn step_frame_range(
         &mut self,
         range: Range<usize>,
+        ns: MarkupNamespace,
         frame: &mut ExpandFrame<'a>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, MarkupNamespace)>> {
         let mut cursor = range.start;
         while cursor < range.end {
             enum StepAction {
@@ -435,12 +443,15 @@ impl<'a> ExpandCallerCtx<'a> {
                     self_closing: bool,
                     is_void: bool,
                     raw_skip: bool,
+                    child_ns: MarkupNamespace,
                 },
             }
 
             let action = {
                 let source = frame.source.as_ref();
-                let Some(event) = Walker::new_range(source, cursor, range.end).next() else {
+                let Some(event) =
+                    Walker::new_range_in_namespace(source, cursor, range.end, ns).next()
+                else {
                     break;
                 };
                 match event {
@@ -460,6 +471,7 @@ impl<'a> ExpandCallerCtx<'a> {
                                 .fragments
                                 .get(el.name())
                                 .is_some_and(|f| f.mode == InlineFragmentMode::Host);
+                        let is_html = ns.is_html_context();
                         if !is_self_root {
                             if let Some(frag) = self.plan.fragments.get(el.name()) {
                                 let attrs = partition_caller_attrs(
@@ -481,6 +493,10 @@ impl<'a> ExpandCallerCtx<'a> {
                                 let opening_end = el.start + el.opening().len();
                                 let name_start = el.start + 1;
                                 let name_end = name_start + el.name().len();
+                                let child_ns = ns.child_for_element(
+                                    el.name(),
+                                    el.attrs().map(|a| (a.name, a.value)),
+                                );
                                 StepAction::RegularEl {
                                     opening: el.start..opening_end,
                                     name_range: name_start..name_end,
@@ -488,14 +504,19 @@ impl<'a> ExpandCallerCtx<'a> {
                                     content_end: el.content_end(),
                                     inner: el.inner(),
                                     self_closing: el.self_closing(),
-                                    is_void: el.is_void(),
-                                    raw_skip: is_raw_skip(el.name()),
+                                    is_void: is_html && el.is_void(),
+                                    raw_skip: is_html && is_raw_skip(el.name()),
+                                    child_ns,
                                 }
                             }
                         } else {
                             let opening_end = el.start + el.opening().len();
                             let name_start = el.start + 1;
                             let name_end = name_start + el.name().len();
+                            let child_ns = ns.child_for_element(
+                                el.name(),
+                                el.attrs().map(|a| (a.name, a.value)),
+                            );
                             StepAction::RegularEl {
                                 opening: el.start..opening_end,
                                 name_range: name_start..name_end,
@@ -503,8 +524,9 @@ impl<'a> ExpandCallerCtx<'a> {
                                 content_end: el.content_end(),
                                 inner: el.inner(),
                                 self_closing: el.self_closing(),
-                                is_void: el.is_void(),
-                                raw_skip: is_raw_skip(el.name()),
+                                is_void: is_html && el.is_void(),
+                                raw_skip: is_html && is_raw_skip(el.name()),
+                                child_ns,
                             }
                         }
                     }
@@ -548,14 +570,14 @@ impl<'a> ExpandCallerCtx<'a> {
                 } => {
                     let tail = el_close_end..range.end;
                     if !tail.is_empty() {
-                        frame.ops.push(FrameOp::Range(tail));
+                        frame.ops.push(FrameOp::Range(tail, ns));
                     }
                     let Some(frag) = self.plan.fragments.get(callee_tag.as_str()) else {
                         return Ok(None);
                     };
                     return self.begin_call_site(
                         (callee_tag, frag, attrs),
-                        (el_start, el_inner, el_self_closing),
+                        (el_start, el_inner, el_self_closing, ns),
                         frame,
                     );
                 }
@@ -568,10 +590,11 @@ impl<'a> ExpandCallerCtx<'a> {
                     self_closing,
                     is_void,
                     raw_skip,
+                    child_ns,
                 } => {
                     let tail = close_end..range.end;
                     if !tail.is_empty() {
-                        frame.ops.push(FrameOp::Range(tail));
+                        frame.ops.push(FrameOp::Range(tail, ns));
                     }
                     self.push_frame_bytes(&mut frame.out, &frame.source[opening])?;
                     frame.last_was_fragment = false;
@@ -580,7 +603,7 @@ impl<'a> ExpandCallerCtx<'a> {
                             frame.ops.push(FrameOp::Close(name_range));
                         }
                         if !inner.is_empty() && !raw_skip {
-                            frame.ops.push(FrameOp::Range(inner));
+                            frame.ops.push(FrameOp::Range(inner, child_ns));
                         } else if !inner.is_empty() {
                             self.push_frame_bytes(&mut frame.out, &frame.source[inner])?;
                         }
@@ -595,9 +618,14 @@ impl<'a> ExpandCallerCtx<'a> {
     fn begin_call_site(
         &mut self,
         (callee_tag, frag, attrs): (String, &'a CompiledInlineFragment, PartitionedCallerAttrs),
-        (call_site_offset, inner_range, self_closing): (usize, Range<usize>, bool),
+        (call_site_offset, inner_range, self_closing, callsite_ns): (
+            usize,
+            Range<usize>,
+            bool,
+            MarkupNamespace,
+        ),
         frame: &mut ExpandFrame<'a>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, MarkupNamespace)>> {
         self.did_expand = true;
         let ordinal = {
             let entry = self
@@ -635,7 +663,7 @@ impl<'a> ExpandCallerCtx<'a> {
                     caller_source: diag_source,
                     call_site_offset: diag_offset,
                 },
-                &frame.source[inner_range],
+                (&frame.source[inner_range], callsite_ns),
                 &[],
                 &frag.slots,
                 true,
@@ -666,6 +694,7 @@ impl<'a> ExpandCallerCtx<'a> {
             callee_tag,
             frag,
             attrs,
+            callsite_ns,
             expanded_slots,
             pending_buckets,
             active_bucket: None,
@@ -673,7 +702,7 @@ impl<'a> ExpandCallerCtx<'a> {
         if let Some((next_key, next_html)) = pending.pending_buckets.pop() {
             pending.active_bucket = Some(next_key);
             frame.pending_call = Some(pending);
-            return Ok(Some(next_html));
+            return Ok(Some((next_html, callsite_ns)));
         }
         self.finish_call_site(pending, frame)?;
         Ok(None)
@@ -804,20 +833,23 @@ impl<'a> ExpandCallerCtx<'a> {
 
 fn validate_inline_style_blocks(tag: &str, body_html: &str) -> Result<()> {
     let mut stack = Vec::with_capacity(8);
-    stack.push(0..body_html.len());
-    while let Some(range) = stack.pop() {
-        for event in Walker::new_range(body_html, range.start, range.end) {
+    stack.push((0..body_html.len(), MarkupNamespace::Html));
+    while let Some((range, ns)) = stack.pop() {
+        for event in Walker::new_range_in_namespace(body_html, range.start, range.end, ns) {
             let Event::Element(el) = event else {
                 continue;
             };
-            if el.name().eq_ignore_ascii_case("style") {
+            let is_html = ns.is_html_context();
+            if is_html && el.name().eq_ignore_ascii_case("style") {
                 if !el.self_closing() {
                     css_light::validate_global_css(tag, &body_html[el.inner()])?;
                 }
-            } else if !el.self_closing() && !el.is_void() && !is_raw_skip(el.name()) {
+            } else if !el.self_closing() && !(is_html && (el.is_void() || is_raw_skip(el.name()))) {
                 let inner = el.inner();
                 if !inner.is_empty() {
-                    stack.push(inner);
+                    let child_ns =
+                        ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+                    stack.push((inner, child_ns));
                 }
             }
         }
@@ -844,9 +876,9 @@ fn collect_host_mode_offsets(
     }
     let mut offsets = Vec::new();
     let mut stack = Vec::with_capacity(8);
-    stack.push(0..source.len());
-    while let Some(range) = stack.pop() {
-        for event in Walker::new_range(source, range.start, range.end) {
+    stack.push((0..source.len(), MarkupNamespace::Html));
+    while let Some((range, ns)) = stack.pop() {
+        for event in Walker::new_range_in_namespace(source, range.start, range.end, ns) {
             let Event::Element(el) = event else {
                 continue;
             };
@@ -856,10 +888,14 @@ fn collect_host_mode_offsets(
             {
                 offsets.push(el.start);
             }
-            if !el.self_closing() && !el.is_void() && !is_raw_skip(el.name()) {
+            if !el.self_closing()
+                && !(ns.is_html_context() && (el.is_void() || is_raw_skip(el.name())))
+            {
                 let inner = el.inner();
                 if !inner.is_empty() {
-                    stack.push(inner);
+                    let child_ns =
+                        ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+                    stack.push((inner, child_ns));
                 }
             }
         }
@@ -872,10 +908,10 @@ fn analyze_attr_target(tag: &str, body_html: &str) -> Result<(FragmentAttrTarget
     let mut explicit: Vec<usize> = Vec::new();
     let mut top_elements: Vec<(usize, bool)> = Vec::new();
     let mut has_top_text = false;
-    let mut stack = vec![(0..body_html.len(), true)];
+    let mut stack = vec![(0..body_html.len(), true, MarkupNamespace::Html)];
 
-    while let Some((range, top_level)) = stack.pop() {
-        for event in Walker::new_range(body_html, range.start, range.end) {
+    while let Some((range, top_level, ns)) = stack.pop() {
+        for event in Walker::new_range_in_namespace(body_html, range.start, range.end, ns) {
             match event {
                 Event::Text(t) if top_level && !t.trim().is_empty() => {
                     has_top_text = true;
@@ -897,10 +933,16 @@ fn analyze_attr_target(tag: &str, body_html: &str) -> Result<(FragmentAttrTarget
                         }
                         explicit.push(el.start);
                     }
-                    if !el.self_closing() && !el.is_void() && !is_raw_skip(el.name()) {
+                    if !el.self_closing()
+                        && !(ns.is_html_context() && (el.is_void() || is_raw_skip(el.name())))
+                    {
                         let inner = el.inner();
                         if !inner.is_empty() {
-                            stack.push((inner, false));
+                            let child_ns = ns.child_for_element(
+                                el.name(),
+                                el.attrs().map(|a| (a.name, a.value)),
+                            );
+                            stack.push((inner, false, child_ns));
                         }
                     }
                 }
@@ -939,9 +981,9 @@ fn topological_fragment_order(
     for (tag, (body, _, mode)) in raw_bodies {
         let mut deps = Vec::new();
         let mut stack = Vec::with_capacity(8);
-        stack.push(0..body.len());
-        while let Some(range) = stack.pop() {
-            for event in Walker::new_range(body, range.start, range.end) {
+        stack.push((0..body.len(), MarkupNamespace::Html));
+        while let Some((range, ns)) = stack.pop() {
+            for event in Walker::new_range_in_namespace(body, range.start, range.end, ns) {
                 let Event::Element(el) = event else {
                     continue;
                 };
@@ -954,10 +996,14 @@ fn topological_fragment_order(
                         }
                     }
                 }
-                if !el.self_closing() && !el.is_void() && !is_raw_skip(el.name()) {
+                if !el.self_closing()
+                    && !(ns.is_html_context() && (el.is_void() || is_raw_skip(el.name())))
+                {
                     let inner = el.inner();
                     if !inner.is_empty() {
-                        stack.push(inner);
+                        let child_ns =
+                            ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+                        stack.push((inner, child_ns));
                     }
                 }
             }
@@ -1012,9 +1058,9 @@ fn validate_no_inline_global_events(
         return Ok(());
     }
     let mut ranges = Vec::with_capacity(4);
-    ranges.push(0..body_html.len());
-    while let Some(range) = ranges.pop() {
-        for event in Walker::new_range(body_html, range.start, range.end) {
+    ranges.push((0..body_html.len(), MarkupNamespace::Html));
+    while let Some((range, ns)) = ranges.pop() {
+        for event in Walker::new_range_in_namespace(body_html, range.start, range.end, ns) {
             let Event::Element(el) = event else {
                 continue;
             };
@@ -1039,8 +1085,13 @@ fn validate_no_inline_global_events(
                     return Err(diag.into());
                 }
             }
-            if !is_raw_skip(el.name()) && !el.inner().is_empty() {
-                ranges.push(el.inner());
+            if !el.self_closing()
+                && !(ns.is_html_context() && (el.is_void() || is_raw_skip(el.name())))
+                && !el.inner().is_empty()
+            {
+                let child_ns =
+                    ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+                ranges.push((el.inner(), child_ns));
             }
         }
     }

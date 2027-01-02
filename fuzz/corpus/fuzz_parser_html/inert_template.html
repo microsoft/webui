@@ -1,0 +1,12 @@
+<template shadowrootmode="open">
+  <div class="wrap">
+    <template id="{{tplId}}" data-kind="{{kind}}" w-ref="{tpl}">
+      <span>Static</span>
+      <textarea></template><if condition="show">literal</if><!--c:0--></textarea>
+      <template><b>Nested</b></template>
+    </template>
+    <svg><template /><template><rect class="{{rcls}}" /></template><circle class="{{ccls}}" /></svg>
+    <math><mtext><textarea><!--note--></textarea><mglyph><template><mi>{{val}}</mi></template></mglyph></mtext></math>
+    <p class="{{after}}">{{text}}</p>
+  </div>
+</template>

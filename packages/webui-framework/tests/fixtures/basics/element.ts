@@ -43,6 +43,8 @@ TestBasics.define('test-basics');
 export class TestParserQuirks extends WebUIElement {
   @observable cellValue = 'cell';
   @observable afterLabel = 'after';
+  @observable tplKind = 'initial';
+  @observable svgRectClass = 'rect-a';
 
   bump(): void {
     this.afterLabel = 'bumped';
