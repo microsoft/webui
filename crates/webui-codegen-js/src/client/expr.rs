@@ -614,6 +614,9 @@ fn emit_plan_literal(out: &mut String, atom: &PlanAtom) {
         PlanAtom::Int(n) => {
             let _ = write!(out, "{n}");
         }
+        PlanAtom::Uint(u) => {
+            let _ = write!(out, "{u}");
+        }
         PlanAtom::Float(f) => {
             let _ = write!(out, "{f}");
         }

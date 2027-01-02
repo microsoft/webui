@@ -34,6 +34,7 @@ export interface ComponentStyleRuntime {
   ps?: typeof import('./link-styles.js').prepareComponentStyleLinks;
   hl?: typeof import('./link-styles.js').templateMayContainLinkStyles;
   il?: typeof import('./link-styles.js').installAotTemplateLinkStyles;
+  rl?: typeof import('./link-styles.js').reconcileTemplateLinkStyles;
   cm?: typeof import('./link-styles.js').cancelTemplateLinkStyleMount;
   og?: typeof import('./link-styles.js').setLinkGuardHook;
   cb?: (nodes: ArrayLike<Node>) => void;
@@ -121,8 +122,7 @@ export function requireAotStyleRuntime(
       const def = b?.strategy, ids = b?.closures?.[tag];
       if (!def || !ids) continue;
       for (const id of ids) {
-        let k = styleCatalogBridge?.[5](id, ownerDocument);
-        if (!k) for (const x of bags) if ((k = x?.resources?.[id]?.kind)) break;
+        const k = styleCatalogBridge?.[5](id, ownerDocument) ?? bags.find(x => x?.resources?.[id])?.resources?.[id]?.kind;
         const i = 'l_sm'.indexOf((k || def)[0]) || (sd ? 1 : 0);
         if (i >= 0 && (i > 2 || sd || hasHtml) && !(installedStyleCaps & (1 << i))) {
           failMissingStyle(tag, i);

@@ -2191,6 +2191,15 @@ fn parity_serialized_large_integers_buffered_and_streaming() {
   <input type="text" value="{{id}}" />
   <if condition="id == 9007199254740993"><span class="exact">matched-993</span></if>
   <if condition="id == 9007199254740992"><span class="wrong">matched-992</span></if>
+  <if condition="maxU64 == 18446744073709551615"><span class="u64-exact">matched-u64-max</span></if>
+  <if condition="maxU64 == 18446744073709551616.0"><span class="u64-wrong">wrong-u64-pow64</span></if>
+  <if condition="maxU64 != 18446744073709551614"><span class="u64-ne">matched-u64-ne</span></if>
+  <if condition="aboveI64 == 9223372036854775809"><span class="above-i64">matched-above-i64</span></if>
+  <if condition="pow63 == 9223372036854775809"><span class="pow63-wrong">wrong-pow63-collision</span></if>
+  <if condition="pow63 == 9223372036854775808.0"><span class="pow63-float">matched-pow63-float</span></if>
+  <if condition="minI64 == -9223372036854775808"><span class="min-i64">matched-min-i64</span></if>
+  <if condition="maxU64 <= 18446744073709551615"><span class="u64-le">matched-u64-le</span></if>
+  <if condition="maxU64 < 18446744073709551615"><span class="u64-lt-wrong">wrong-u64-lt</span></if>
   <boundary name="b0"><int-card></int-card></boundary>
   <boundary name="b1"><int-card></int-card></boundary>
 </body></html>"#,
@@ -2225,6 +2234,8 @@ customElements.define("int-card", IntCard);"#,
     let initial_json = concat!(
         r#"{"id":9007199254740993,"#,
         r#""maxU64":18446744073709551615,"#,
+        r#""aboveI64":9223372036854775809,"#,
+        r#""pow63":9223372036854775808,"#,
         r#""minI64":-9223372036854775808,"#,
         r#""nested":{"arr":[9007199254740992,9007199254740993],"id":9007199254740993}}"#
     );
@@ -2242,6 +2253,15 @@ customElements.define("int-card", IntCard);"#,
     assert!(rust_html.contains("18446744073709551615"));
     assert!(rust_html.contains("matched-993"));
     assert!(!rust_html.contains("matched-992"));
+    assert!(rust_html.contains("matched-u64-max"));
+    assert!(!rust_html.contains("wrong-u64-pow64"));
+    assert!(rust_html.contains("matched-u64-ne"));
+    assert!(rust_html.contains("matched-above-i64"));
+    assert!(!rust_html.contains("wrong-pow63-collision"));
+    assert!(rust_html.contains("matched-pow63-float"));
+    assert!(rust_html.contains("matched-min-i64"));
+    assert!(rust_html.contains("matched-u64-le"));
+    assert!(!rust_html.contains("wrong-u64-lt"));
     let rust_partial = fx
         .protocol
         .render_partial_json(initial_json, "index.html", "/", "")

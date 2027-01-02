@@ -455,6 +455,10 @@ impl ParserPlugin for WebUIParserPlugin {
         true
     }
 
+    fn supports_global_events(&self) -> bool {
+        true
+    }
+
     fn outlet_markers(&self) -> Option<(&'static str, &'static str)> {
         Some(("<!--wo-->", "<!--/wo-->"))
     }
@@ -1105,10 +1109,13 @@ struct TemplateSectionMeta {
     repeat_slots: Vec<SlotLocator>,
     /// Additive compile-time virtualization plans (empty for ordinary templates).
     virtual_plans: Vec<CompiledVirtualPlan>,
-    /// Body-level events: `(event_name, handler_method, argument_specs)`.
+    /// Body-level events: `(event_name, handler_method, argument_specs, flags)`.
     events: Vec<EventBinding>,
-    /// Client event target element indices aligned to `events`.
-    event_targets: Vec<usize>,
+    /// Pre-finalization event targets aligned to `events` (`None` = local element
+    /// resolved from `data-ev`, `Some(-2)` = `document`, `Some(-3)` = `window`).
+    pending_event_targets: Vec<Option<isize>>,
+    /// Client event target indices aligned to `events` (`>= 0` element, `-2` document, `-3` window).
+    event_targets: Vec<isize>,
     refs: Vec<(String, usize)>,
     child_uses: Vec<ChildElementUse>,
     ssr_layout: SsrLayout,
@@ -1138,6 +1145,41 @@ impl TemplateSectionMeta {
     fn is_lazy_condition(&self, position: usize) -> bool {
         self.lazy_trigger(position).is_some()
     }
+
+    fn is_empty_global_event_block(&self) -> bool {
+        is_only_i18n_placeholders(&self.html)
+            && self.conditionals.is_empty()
+            && self.repeats.is_empty()
+            && self.event_targets.iter().any(|&t| t < 0)
+            && self.i18n_inits.iter().all(|init| {
+                matches!(init.target, StaticI18nTarget::Text(_))
+                    && init
+                        .parts
+                        .iter()
+                        .all(|p| !matches!(p, CompiledAttrPart::Static(s) if !s.is_empty()))
+            })
+            && self.text_runs.iter().all(|(_, parts, raw)| {
+                !*raw
+                    && parts
+                        .iter()
+                        .all(|p| !matches!(p, CompiledAttrPart::Static(s) if !s.is_empty()))
+            })
+    }
+}
+
+fn is_only_i18n_placeholders(mut html: &str) -> bool {
+    while !html.is_empty() {
+        if let Some(rest) = html
+            .strip_prefix("&#x200b;")
+            .or_else(|| html.strip_prefix('\u{200b}'))
+            .or_else(|| html.strip_prefix("<!---->"))
+        {
+            html = rest;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone)]
@@ -1270,11 +1312,40 @@ struct LazyDefinition {
 const EVENT_FLAG_CAPTURE: u8 = 1;
 const EVENT_FLAG_PASSIVE: u8 = 2;
 
+/// Target sentinel for `@document:<event>` (`host.ownerDocument`).
+const EVENT_TARGET_DOCUMENT: isize = -2;
+/// Target sentinel for `@window:<event>` (`host.ownerDocument.defaultView`).
+const EVENT_TARGET_WINDOW: isize = -3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EventTargetKind {
+    Local,
+    Document,
+    Window,
+}
+
+impl EventTargetKind {
+    #[inline]
+    fn sentinel(self) -> Option<isize> {
+        match self {
+            Self::Local => None,
+            Self::Document => Some(EVENT_TARGET_DOCUMENT),
+            Self::Window => Some(EVENT_TARGET_WINDOW),
+        }
+    }
+}
+
+#[derive(Default)]
+struct RootEvents {
+    host: Vec<EventBinding>,
+    global: Vec<(EventBinding, isize)>,
+}
+
 type EventBinding = (String, String, Vec<EventArg>, u8);
 
-/// Result of parsing one `@event` attribute: the event binding
-/// (`event_name`, `handler_name`, `args`, `flags`) plus the number of bytes consumed.
-type ParsedEventAttr = (String, String, Vec<EventArg>, u8, usize);
+/// Result of parsing one `@event` attribute: the target kind, event binding
+/// (`event_name`, `handler_name`, `args`, `flags`), plus the number of bytes consumed.
+type ParsedEventAttr = (EventTargetKind, String, String, Vec<EventArg>, u8, usize);
 
 #[derive(Clone, Debug, PartialEq)]
 enum EventArg {
@@ -1522,9 +1593,10 @@ fn generate_compiled_template_with_root_source(
     let mut root_events = if shadow_wrapper.is_some() || light_wrapper.is_some() {
         extract_root_events(tag_name, trimmed)?
     } else {
-        Vec::new()
+        RootEvents::default()
     };
-    if root_events.is_empty()
+    if root_events.host.is_empty()
+        && root_events.global.is_empty()
         && raw_root != trimmed
         && (parse_shadow_template_wrapper(raw_root).is_some()
             || parse_light_root_template_wrapper(raw_root).is_some())
@@ -1843,7 +1915,7 @@ struct EventGroup<'a> {
     bindings: Vec<usize>,
 }
 
-fn emit_js_event_groups(events: &[EventBinding], targets: &[usize], out: &mut String) {
+fn emit_js_event_groups(events: &[EventBinding], targets: &[isize], out: &mut String) {
     let groups = collect_event_groups(events, targets);
     out.push_str(",\"eg\":[");
     for (group_index, group) in groups.iter().enumerate() {
@@ -1879,12 +1951,12 @@ fn emit_js_event_groups(events: &[EventBinding], targets: &[usize], out: &mut St
     out.push(']');
 }
 
-fn collect_event_groups<'a>(events: &'a [EventBinding], targets: &[usize]) -> Vec<EventGroup<'a>> {
+fn collect_event_groups<'a>(events: &'a [EventBinding], targets: &[isize]) -> Vec<EventGroup<'a>> {
     let mut groups: Vec<EventGroup<'a>> = Vec::with_capacity(events.len());
     let mut group_indices =
         std::collections::HashMap::<(&'a str, u8), usize>::with_capacity(events.len());
     let mut last_group_for_target_event =
-        std::collections::HashMap::<(usize, &'a str), usize>::with_capacity(events.len());
+        std::collections::HashMap::<(isize, &'a str), usize>::with_capacity(events.len());
 
     for (index, (event, _, _, flags)) in events.iter().enumerate() {
         let key = (event.as_str(), *flags);
@@ -2495,18 +2567,30 @@ fn compile_to_metadata(
     input: TemplateSource<'_>,
     root_events: Vec<EventBinding>,
 ) -> Result<TemplateMeta> {
-    compile_to_metadata_with_dom(component, input, root_events, false)
+    compile_to_metadata_with_dom(
+        component,
+        input,
+        RootEvents {
+            host: root_events,
+            global: Vec::new(),
+        },
+        false,
+    )
 }
 
 fn compile_to_metadata_with_dom(
     component: &str,
     input: TemplateSource<'_>,
-    root_events: Vec<EventBinding>,
+    root_events: RootEvents,
     is_shadow_root: bool,
 ) -> Result<TemplateMeta> {
     let mut blocks = CompileBlocks::default();
     let source = input.source;
     let mut root = TemplateSectionMeta::default();
+    for (binding, target) in root_events.global {
+        root.events.push(binding);
+        root.pending_event_targets.push(Some(target));
+    }
     compile_section(
         component,
         input,
@@ -2563,7 +2647,7 @@ fn compile_to_metadata_with_dom(
         root,
         has_named_repeats: blocks.has_named_repeats(),
         blocks: blocks.blocks,
-        root_events,
+        root_events: root_events.host,
         lazy: blocks.lazy,
     })
 }
@@ -2709,6 +2793,10 @@ fn compile_section<'a>(
                         });
                     }
                     let mut block = TemplateSectionMeta::default();
+                    if let Some(if_tag) = opening_tag {
+                        extract_if_global_events(component, if_tag, is_inert, &mut block)
+                            .map_err(|err| source.slice(i..len).locate_error(err))?;
+                    }
                     compile_section(
                         component,
                         body,
@@ -2916,7 +3004,7 @@ fn compile_section<'a>(
 
         // @event attributes → replace with a per-element event-count marker
         if text_only_close.is_none() && bytes[i] == b'@' && is_inside_tag(input, i) {
-            if let Some((event_name, handler, args, flags, consumed)) =
+            if let Some((kind, event_name, handler, args, flags, consumed)) =
                 parse_event_attr(component, input, i)?
             {
                 if is_inert {
@@ -2930,7 +3018,10 @@ fn compile_section<'a>(
                     }));
                 }
                 meta.events.push((event_name, handler, args, flags));
-                meta.html.push_str("data-ev=\"1\"");
+                meta.pending_event_targets.push(kind.sentinel());
+                if kind == EventTargetKind::Local {
+                    meta.html.push_str("data-ev=\"1\"");
+                }
                 i += consumed;
                 continue;
             }
@@ -3669,7 +3760,8 @@ fn finalize_template_section(
     let mut attr_groups = Vec::new();
     let mut condition_slots = vec![None; meta.conditionals.len()];
     let mut repeat_slots = vec![None; meta.repeats.len()];
-    let mut event_targets = vec![None; meta.events.len()];
+    let mut event_targets = std::mem::take(&mut meta.pending_event_targets);
+    event_targets.resize(meta.events.len(), None);
     let mut event_cursor = 0usize;
 
     let mut element_cursor = 0usize;
@@ -3695,7 +3787,7 @@ fn finalize_template_section(
         &mut element_cursor,
         &mut ssr_layout,
     );
-    debug_assert_eq!(event_cursor, meta.events.len());
+    debug_assert!(event_targets.iter().all(Option::is_some));
 
     meta.html = finalized_html;
     meta.text_runs = text_runs;
@@ -3749,7 +3841,7 @@ fn process_fragment_children(
     attr_groups: &mut Vec<(usize, usize, usize)>,
     condition_slots: &mut [Option<SlotLocator>],
     repeat_slots: &mut [Option<SlotLocator>],
-    event_targets: &mut [Option<usize>],
+    event_targets: &mut [Option<isize>],
     event_cursor: &mut usize,
     element_cursor: &mut usize,
     ssr_layout: &mut SsrLayout,
@@ -4008,7 +4100,7 @@ fn serialize_fragment_element(
     attr_groups: &mut Vec<(usize, usize, usize)>,
     condition_slots: &mut [Option<SlotLocator>],
     repeat_slots: &mut [Option<SlotLocator>],
-    event_targets: &mut [Option<usize>],
+    event_targets: &mut [Option<isize>],
     event_cursor: &mut usize,
     element_cursor: &mut usize,
     ssr_layout: &mut SsrLayout,
@@ -4039,10 +4131,15 @@ fn serialize_fragment_element(
 
         if attr.name == "data-ev" {
             if let Some(count) = attr.value.as_deref().and_then(parse_event_marker_count) {
-                for slot in event_targets.iter_mut().skip(*event_cursor).take(count) {
-                    *slot = Some(element_index);
+                let target = isize::try_from(element_index).unwrap_or(0);
+                let mut assigned = 0usize;
+                while assigned < count && *event_cursor < event_targets.len() {
+                    if event_targets[*event_cursor].is_none() {
+                        event_targets[*event_cursor] = Some(target);
+                        assigned += 1;
+                    }
+                    *event_cursor += 1;
                 }
-                *event_cursor += count;
             }
             continue;
         }
@@ -5042,6 +5139,9 @@ fn parse_for_block<'a>(
             "each" if each.is_none() => each = Some(attr.value),
             "id" => has_id = true,
             "template" => return Err(crate::unsupported_for_template(component)),
+            other if crate::lazy::is_global_event_attr(other) => {
+                return Err(invalid_for_global_event(component, other).into());
+            }
             _ => {}
         }
     }
@@ -5382,6 +5482,139 @@ fn invalid_event_modifier(
     diag
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_global_event_name(
+    component: &str,
+    element: Option<&str>,
+    raw_attr: &str,
+    target_name: &str,
+) -> Diagnostic {
+    let example = if target_name == "window" {
+        "@window:resize=\"{onResize(e)}\""
+    } else {
+        "@document:keydown=\"{onKeydown(e)}\""
+    };
+    let mut diag = Diagnostic::error(format!(
+        "missing event name after `{target_name}:` in @{raw_attr}"
+    ))
+    .code(codes::INVALID_GLOBAL_EVENT)
+    .component(component)
+    .snippet(format!("@{raw_attr}"))
+    .help(format!(
+        "specify a DOM event name after `{target_name}:` (for example `{example}`)"
+    ));
+    if let Some(tag) = element {
+        diag = diag.element(tag);
+    }
+    diag
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_for_global_event(component: &str, attr_name: &str) -> Diagnostic {
+    Diagnostic::error(format!(
+        "global event listener `{attr_name}` is not supported on <for>"
+    ))
+    .code(codes::INVALID_GLOBAL_EVENT)
+    .component(component)
+    .element("for")
+    .snippet(attr_name)
+    .help(
+        "attach `@window:*` or `@document:*` on the component root `<template>` or an `<if>` block instead (for example `<if condition=\"item.open\" @document:keydown=\"{onKey(e)}\">`)",
+    )
+}
+
+fn parse_event_target_and_flags<'a>(
+    component: &str,
+    element: Option<&str>,
+    raw_name: &'a str,
+) -> Result<(EventTargetKind, &'a str, u8)> {
+    let (base, flags) = parse_event_name_and_flags(component, element, raw_name)?;
+    if let Some(event) = base.strip_prefix("window:") {
+        if event.is_empty() {
+            return Err(invalid_global_event_name(component, element, raw_name, "window").into());
+        }
+        return Ok((EventTargetKind::Window, event, flags));
+    }
+    if let Some(event) = base.strip_prefix("document:") {
+        if event.is_empty() {
+            return Err(invalid_global_event_name(component, element, raw_name, "document").into());
+        }
+        return Ok((EventTargetKind::Document, event, flags));
+    }
+    Ok((EventTargetKind::Local, base, flags))
+}
+
+/// Validate a `@window:*` or `@document:*` attribute name, modifiers, and handler.
+#[cold]
+#[inline(never)]
+pub(crate) fn validate_global_event_attr(
+    component: &str,
+    element: &str,
+    attr_name: &str,
+    raw_value: Option<&str>,
+) -> Result<()> {
+    let raw_event_name = attr_name.strip_prefix('@').unwrap_or(attr_name);
+    let _ = parse_event_target_and_flags(component, Some(element), raw_event_name)?;
+    let Some(val) = raw_value else {
+        return Err(invalid_event_handler(component, Some(element), raw_event_name, "").into());
+    };
+    match parse_event_handler(val) {
+        EventHandler::Valid(_, _) => Ok(()),
+        EventHandler::Empty => {
+            Err(invalid_event_handler(component, Some(element), raw_event_name, val).into())
+        }
+        EventHandler::Invalid(raw) => {
+            Err(invalid_event_handler(component, Some(element), raw_event_name, &raw).into())
+        }
+    }
+}
+
+fn extract_if_global_events(
+    component: &str,
+    tag: &crate::html_parser::Tag<'_>,
+    is_inert: bool,
+    block: &mut TemplateSectionMeta,
+) -> Result<()> {
+    for attr in tag.attrs() {
+        if !crate::lazy::is_global_event_attr(attr.name) {
+            continue;
+        }
+        let raw_event_name = attr.name.strip_prefix('@').unwrap_or(attr.name);
+        let (kind, event_name, flags) =
+            parse_event_target_and_flags(component, Some("if"), raw_event_name)?;
+        let Some(raw_value) = attr.value else {
+            return Err(invalid_event_handler(component, Some("if"), raw_event_name, "").into());
+        };
+        match parse_event_handler(raw_value) {
+            EventHandler::Valid(handler_name, args) => {
+                if !is_inert {
+                    block
+                        .events
+                        .push((event_name.to_string(), handler_name, args, flags));
+                    block.pending_event_targets.push(kind.sentinel());
+                }
+            }
+            EventHandler::Empty => {
+                return Err(invalid_event_handler(
+                    component,
+                    Some("if"),
+                    raw_event_name,
+                    raw_value,
+                )
+                .into());
+            }
+            EventHandler::Invalid(raw) => {
+                return Err(
+                    invalid_event_handler(component, Some("if"), raw_event_name, &raw).into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parse_event_name_and_flags<'a>(
     component: &str,
     element: Option<&str>,
@@ -5463,7 +5696,7 @@ fn parse_event_attr(component: &str, input: &str, pos: usize) -> Result<Option<P
         return Ok(None);
     };
 
-    let (base_name, flags) = parse_event_name_and_flags(component, None, raw_event_name)?;
+    let (kind, base_name, flags) = parse_event_target_and_flags(component, None, raw_event_name)?;
     let inner = raw_value
         .trim()
         .strip_prefix('{')
@@ -5473,17 +5706,28 @@ fn parse_event_attr(component: &str, input: &str, pos: usize) -> Result<Option<P
 
     // Extract method name and argument specs from "handler(...)".
     if inner.is_empty() {
+        if kind != EventTargetKind::Local {
+            return Err(invalid_event_handler(component, None, raw_event_name, raw_value).into());
+        }
         return Ok(None);
     }
     match parse_event_handler(inner) {
         EventHandler::Valid(handler_name, args) => Ok(Some((
+            kind,
             base_name.to_string(),
             handler_name,
             args,
             flags,
             total_consumed,
         ))),
-        EventHandler::Empty => Ok(None),
+        EventHandler::Empty => {
+            if kind != EventTargetKind::Local {
+                return Err(
+                    invalid_event_handler(component, None, raw_event_name, raw_value).into(),
+                );
+            }
+            Ok(None)
+        }
         EventHandler::Invalid(_raw) => {
             Err(invalid_event_handler(component, None, raw_event_name, inner).into())
         }
@@ -5544,6 +5788,7 @@ fn parse_regular_tag(
     let binding_start = meta.attr_bindings.len();
     let static_i18n_start = meta.static_i18n_attrs.len();
     let event_start = meta.events.len();
+    let mut local_event_count = 0usize;
     let mut binding_count = 0usize;
     let mut static_i18n_count = 0usize;
     let is_custom = tag_name.contains('-');
@@ -5641,15 +5886,28 @@ fn parse_regular_tag(
                     kind: "event binding",
                 }));
             }
-            let (base_name, flags) =
-                parse_event_name_and_flags(component, Some(tag_name), raw_event_name)?;
+            let (kind, base_name, flags) =
+                parse_event_target_and_flags(component, Some(tag_name), raw_event_name)?;
             let Some(raw_value) = value else {
+                if kind != EventTargetKind::Local {
+                    return Err(invalid_event_handler(
+                        component,
+                        Some(tag_name),
+                        raw_event_name,
+                        "",
+                    )
+                    .into());
+                }
                 continue;
             };
             match parse_event_handler(raw_value) {
                 EventHandler::Valid(handler_name, args) => {
                     meta.events
                         .push((base_name.to_string(), handler_name, args, flags));
+                    meta.pending_event_targets.push(kind.sentinel());
+                    if kind == EventTargetKind::Local {
+                        local_event_count += 1;
+                    }
                 }
                 EventHandler::Invalid(raw) => {
                     return Err(invalid_event_handler(
@@ -5660,7 +5918,17 @@ fn parse_regular_tag(
                     )
                     .into());
                 }
-                EventHandler::Empty => {}
+                EventHandler::Empty => {
+                    if kind != EventTargetKind::Local {
+                        return Err(invalid_event_handler(
+                            component,
+                            Some(tag_name),
+                            raw_event_name,
+                            raw_value,
+                        )
+                        .into());
+                    }
+                }
             }
             continue;
         }
@@ -5873,6 +6141,7 @@ fn parse_regular_tag(
         meta.attr_bindings.truncate(binding_start);
         meta.static_i18n_attrs.truncate(static_i18n_start);
         meta.events.truncate(event_start);
+        meta.pending_event_targets.truncate(event_start);
     } else {
         if let Some(child) = child_use {
             meta.child_uses.push(child);
@@ -5894,10 +6163,9 @@ fn parse_regular_tag(
             let _ = write!(out, " data-w-il-{static_i18n_start}-{static_i18n_count}");
         }
 
-        let event_count = meta.events.len().saturating_sub(event_start);
-        if event_count > 0 {
+        if local_event_count > 0 {
             out.push_str(" data-ev=\"");
-            let _ = write!(out, "{}", event_count);
+            let _ = write!(out, "{}", local_event_count);
             out.push('"');
         }
     }
@@ -6332,29 +6600,39 @@ fn parse_attr_parts(
 
 /// Extract `@event` bindings from the opening `<template>` tag.
 ///
-/// These become "root events" (`re` array) attached to the host element
-/// rather than to an element inside the shadow DOM.
-fn extract_root_events(component: &str, html: &str) -> Result<Vec<EventBinding>> {
+/// Local host events become "root events" (`re` array, target `-1`), while
+/// `@document:*` (`-2`) and `@window:*` (`-3`) become global root events
+/// emitted into the root section's `eg` table.
+fn extract_root_events(component: &str, html: &str) -> Result<RootEvents> {
     let (html, _) = leading_content(html);
     let Some(root) = parse_tag(html) else {
-        return Ok(Vec::new());
+        return Ok(RootEvents::default());
     };
     if root.closing || !root.name.eq_ignore_ascii_case("template") {
-        return Ok(Vec::new());
+        return Ok(RootEvents::default());
     }
-    let mut events = Vec::new();
+    let mut events = RootEvents::default();
     for attr in root.attrs() {
         let Some(raw_event_name) = attr.name.strip_prefix('@') else {
             continue;
         };
-        let (base_name, flags) =
-            parse_event_name_and_flags(component, Some("template"), raw_event_name)?;
+        let (kind, base_name, flags) =
+            parse_event_target_and_flags(component, Some("template"), raw_event_name)?;
         let Some(raw_value) = attr.value else {
+            if kind != EventTargetKind::Local {
+                return Err(
+                    invalid_event_handler(component, Some("template"), raw_event_name, "").into(),
+                );
+            }
             continue;
         };
         match parse_event_handler(raw_value) {
             EventHandler::Valid(handler_name, args) => {
-                events.push((base_name.to_string(), handler_name, args, flags));
+                let binding = (base_name.to_string(), handler_name, args, flags);
+                match kind.sentinel() {
+                    Some(target) => events.global.push((binding, target)),
+                    None => events.host.push(binding),
+                }
             }
             EventHandler::Invalid(raw) => {
                 return Err(invalid_event_handler(
@@ -6365,7 +6643,17 @@ fn extract_root_events(component: &str, html: &str) -> Result<Vec<EventBinding>>
                 )
                 .into());
             }
-            EventHandler::Empty => {}
+            EventHandler::Empty => {
+                if kind != EventTargetKind::Local {
+                    return Err(invalid_event_handler(
+                        component,
+                        Some("template"),
+                        raw_event_name,
+                        raw_value,
+                    )
+                    .into());
+                }
+            }
         }
     }
     Ok(events)
@@ -9158,6 +9446,7 @@ mod tests {
             r#"<div><template><div><template></div></template><span class="{{x}}"></span></template></div>"#,
             r#"<div><template><textarea></template></textarea><span class="{{x}}"></span></template></div>"#,
             r#"<div><template><script>const s = "</template>";</script><span class="{{x}}"></span></template></div>"#,
+            r#"<div><template><button @window:resize="{onResize()}">Hi</button></template></div>"#,
         ] {
             let err = super::generate_compiled_template("barrier-test", html)
                 .expect_err(&format!("expected inert-template-binding for `{html}`"));
@@ -9177,6 +9466,240 @@ mod tests {
             assert!(
                 json.contains(r#""live""#),
                 "expected live binding after rawtext/RCDATA `<template>` for `{html}`: {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_global_events_root_template_if_and_inner_elements() {
+        let html = r#"<template @click="{onHost(e)}" @window:resize.passive="{onResize(e)}" @document:visibilitychange="{onVis()}"><button @cart:updated="{onCart(e)}" @window:scroll.capture.passive="{onScroll()}">ok</button><if condition="open" @document:keydown.capture="{onKey(e)}" @document:click="{onOutside(e)}"><div class="menu">menu</div></if><if condition="track" @window:blur="{onBlur()}"></if></template>"#;
+        let payload = super::generate_compiled_template_with_root_source(
+            html,
+            html,
+            super::TemplatePayloadOptions {
+                owner: "global-demo",
+                shadow_dom: false,
+                emit_static_host: false,
+                compile_hydration_reads: true,
+            },
+        )
+        .expect("valid global events template");
+
+        let json = &payload.template_json;
+        // Local host @click stays in `re`; global root listeners go into root `eg` with -3 / -2.
+        assert!(
+            json.contains(r#""re":[["click","onHost",[["e"]]]]"#),
+            "expected local root @click in re: {json}"
+        );
+        assert!(
+            json.contains(r#"["resize",[["onResize",[["e"]],-3,1]],2]"#),
+            "expected window:resize.passive (-3, flags=2) in root eg: {json}"
+        );
+        assert!(
+            json.contains(r#"["visibilitychange",[["onVis",[],-2]]]"#),
+            "expected document:visibilitychange (-2) in root eg: {json}"
+        );
+        assert!(
+            json.contains(r#"["scroll",[["onScroll",[],-3]],3]"#),
+            "expected window:scroll.capture.passive (-3, flags=3) in root eg: {json}"
+        );
+        // Custom colon-namespaced event `@cart:updated` remains a local element event on button (target 1).
+        assert!(
+            json.contains(r#"["cart:updated",[["onCart",[["e"]],1,1]]]"#),
+            "custom colon-namespaced @cart:updated must stay untouched on target 1: {json}"
+        );
+        // Conditional `<if>` blocks hold their own scoped global listeners in `b[0].eg` and `b[1].eg`.
+        assert!(
+            json.contains(
+                r#""eg":[["keydown",[["onKey",[["e"]],-2,1]],1],["click",[["onOutside",[["e"]],-2,1]]]]"#
+            ),
+            "expected <if> block document listeners in b[0].eg: {json}"
+        );
+        assert!(
+            json.contains(r#""h":"","l":[1],"eg":[["blur",[["onBlur",[],-3]]]]"#),
+            "expected empty <if> block window:blur in b[1].eg: {json}"
+        );
+
+        // Hydration read plan keeps `track` for the empty SSR `<if>` with global event.
+        let plan = payload.hydration_reads.expect("hydration read plan");
+        assert!(
+            plan.roots
+                .iter()
+                .any(|r| r.key == "track" && r.reaches_event),
+            "empty global-event <if> condition root must reach hydration event read: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn test_global_event_prefixes_do_not_collide_with_similar_names() {
+        let html = r#"<template shadowrootmode="open" @windows:open="{onWins(e)}" @documents:sync="{onDocs(e)}"><div @my:window:resize="{onCustom(e)}" @cart:updated.capture="{onCart(e)}"></div></template>"#;
+        let payload = super::generate_compiled_template_with_root_source(
+            html,
+            html,
+            super::TemplatePayloadOptions {
+                owner: "custom-colon",
+                shadow_dom: true,
+                emit_static_host: false,
+                compile_hydration_reads: false,
+            },
+        )
+        .expect("custom colon namespaced events");
+
+        let json = &payload.template_json;
+        assert!(
+            json.contains(
+                r#""re":[["windows:open","onWins",[["e"]]],["documents:sync","onDocs",[["e"]]]]"#
+            ),
+            "similar prefixes must stay in re: {json}"
+        );
+        assert!(
+            json.contains(
+                r#""eg":[["my:window:resize",[["onCustom",[["e"]],1,1]]],["cart:updated",[["onCart",[["e"]],1,1]],1]]"#
+            ),
+            "custom colon-namespaced events must stay local target 1: {json}"
+        );
+    }
+
+    #[test]
+    fn test_global_event_lazy_if_preserves_targets() {
+        let html = r#"<if condition="open" lazy @window:resize.passive="{onResize(e)}"><div>lazy</div></if>"#;
+        let payload = super::generate_compiled_template_with_root_source(
+            html,
+            html,
+            super::TemplatePayloadOptions {
+                owner: "lazy-global",
+                shadow_dom: false,
+                emit_static_host: false,
+                compile_hydration_reads: false,
+            },
+        )
+        .expect("lazy <if> with global event");
+
+        assert_eq!(payload.lazy_templates.len(), 1);
+        let lazy_json = &payload.lazy_templates[0].template_json;
+        assert!(
+            lazy_json.contains(r#""eg":[["resize",[["onResize",[["e"]],-3,1]],2]]"#),
+            "lazy <if> must preserve -3 target and passive flag: {lazy_json}"
+        );
+    }
+
+    #[test]
+    fn test_localized_only_global_if_retains_condition_hydration_read() {
+        let html = r#"<if condition="open" @window:resize="{onResize()}">{{@label}}</if>"#;
+        let payload = super::generate_compiled_template_with_root_source(
+            html,
+            html,
+            super::TemplatePayloadOptions {
+                owner: "i18n-global",
+                shadow_dom: false,
+                emit_static_host: false,
+                compile_hydration_reads: true,
+            },
+        )
+        .expect("localized-only <if> with global event");
+
+        let plan = payload.hydration_reads.expect("hydration read plan");
+        assert!(
+            plan.roots
+                .iter()
+                .any(|r| r.key == "open" && r.reaches_event),
+            "localized-only global-event <if> condition root must reach hydration read: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn test_global_event_diagnostics() {
+        let cases: &[(&str, bool, &str)] = &[
+            (
+                r#"<template @window:="{onResize()}"><div></div></template>"#,
+                false,
+                codes::INVALID_GLOBAL_EVENT,
+            ),
+            (
+                r#"<template @window:.capture="{onResize()}"><div></div></template>"#,
+                false,
+                codes::INVALID_GLOBAL_EVENT,
+            ),
+            (
+                r#"<template @document:="{onKey()}"><div></div></template>"#,
+                false,
+                codes::INVALID_GLOBAL_EVENT,
+            ),
+            (
+                r#"<if condition="open" @document:.passive="{onKey()}"><div></div></if>"#,
+                false,
+                codes::INVALID_GLOBAL_EVENT,
+            ),
+            (
+                r#"<if condition="open" @window:resize.once="{onResize()}"><div></div></if>"#,
+                false,
+                codes::INVALID_EVENT_MODIFIER,
+            ),
+            (
+                r#"<if condition="open" @document:click.capture.capture="{onClick()}"><div></div></if>"#,
+                false,
+                codes::INVALID_EVENT_MODIFIER,
+            ),
+            (
+                r#"<if condition="open" @window:resize="onResize"><div></div></if>"#,
+                false,
+                codes::INVALID_EVENT_HANDLER,
+            ),
+            (
+                r#"<if condition="open" @document:keydown="{}"><div></div></if>"#,
+                false,
+                codes::INVALID_EVENT_HANDLER,
+            ),
+            (
+                r#"<if condition="open" @window:resize><div></div></if>"#,
+                false,
+                codes::INVALID_EVENT_HANDLER,
+            ),
+            (
+                r#"<if condition="open" @click="{onClick()}"><div></div></if>"#,
+                false,
+                codes::INVALID_IF_ATTRIBUTE,
+            ),
+            (
+                r#"<for each="x in xs" @window:resize="{onResize()}"><div>{{x}}</div></for>"#,
+                false,
+                codes::INVALID_GLOBAL_EVENT,
+            ),
+            (
+                r#"<template @window:resize="{onResize()}"><div></div></template>"#,
+                true,
+                codes::SCRIPTLESS_EVENT_HANDLER,
+            ),
+        ];
+
+        for &(html, emit_static_host, expected_code) in cases {
+            let Err(err) = super::generate_compiled_template_with_root_source(
+                html,
+                html,
+                super::TemplatePayloadOptions {
+                    owner: "bad-global",
+                    shadow_dom: false,
+                    emit_static_host,
+                    compile_hydration_reads: false,
+                },
+            ) else {
+                panic!("expected `{html}` to fail with `{expected_code}`");
+            };
+            let crate::ParserError::Template(diag) = err else {
+                panic!("expected template diagnostic for `{html}`, got: {err:?}");
+            };
+            assert_eq!(
+                diag.error_code(),
+                Some(expected_code),
+                "unexpected code for `{html}`: {diag}"
+            );
+            assert!(
+                !diag.to_string().contains('\x1b'),
+                "diagnostic must stay plain: {diag}"
+            );
+            assert!(
+                diag.help_text().is_some(),
+                "diagnostic must include help for `{html}`: {diag}"
             );
         }
     }

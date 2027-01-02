@@ -58,6 +58,8 @@ export {
 export { _glz, _rll, _rls, _rlz } from './element/lazy-aot.js';
 export { _ii, _il, _im, _ip, _is, _ix, type I18nScope } from './element/i18n-aot.js';
 export {
+  afterHydrateRoot as _ah,
+  disposeView as _dv,
   _ce,
   _cond,
   _db,

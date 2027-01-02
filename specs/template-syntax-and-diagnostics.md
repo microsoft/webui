@@ -16,9 +16,9 @@ produces compatible artifacts and actionable errors.
 | Boolean attribute | `?disabled="cond"` | Evaluates a compiled `ConditionExpr`; emits a valueless HTML attribute when true and omits when false. |
 | Complex component prop | `:prop="{{path}}"` | Forwards structured state values (objects/arrays/primitives) to child component scope without HTML serialization; unresolved forwarded props shadow outer state as absent rather than `""`. |
 | Native live property | `:value="{{path}}"` / `:checked="cond"` / `:selected="cond"` / `:indeterminate="cond"` | On supported native form controls (`<input>` with omitted, non-file, or dynamic `type` — rejecting static `type="file"` at build time and guarding `el.type !== 'file'` at runtime — plus `<textarea>`, `<select>`, `<option>`), writes the live DOM property in the browser and emits the HTML default during SSR (leading LF + escaped content inside empty `<textarea :value>`). |
-| Event binding | `@click="{handler(arg)}"`, `.capture`, `.passive` | Compiled into grouped `[name, bindings, flags?]` tuples (`1` = capture, `2` = passive, `3` = both). Root-level host events on `<template shadowrootmode="open" @event>` or unwrapped Light `<template @event>` emit into `re`. |
+| Event binding | `@click="{handler(arg)}"`, `@window:<event>`, `@document:<event>`, `.capture`, `.passive` | Compiled into grouped `[name, bindings, flags?]` tuples (`1` = capture, `2` = passive, `3` = both). Root-level host events on `<template shadowrootmode="open" @event>` or unwrapped Light `<template @event>` emit into `re`. Exact `window:` and `document:` prefixes (leaving custom colon-namespaced events like `@cart:updated` untouched) compile into AOT `_evs` target sentinels `-3` (`host.ownerDocument.defaultView`) and `-2` (`host.ownerDocument`) on root `<template>`, `<if>`, and inner elements; they detach synchronously on disconnect, re-attach or migrate on reconnect/adoption without duplicates, and fail closed (`invalid-global-event`) on empty event names, `<for>`, entry-page `<if>`, and `<template w-inline>`. |
 | Ref binding | `w-ref="{name}"` | Stripped from SSR HTML and compiled static client HTML; compiled directly into AOT client slot/ref resolution (and protocol IR `rf`). Unbraced `w-ref="name"` is rejected with `invalid-w-ref`. |
-| Conditional | `<if condition="expr" [lazy[="intent\|idle\|eager\|demand"]]>...</if>` | Compile-time directive; not emitted as a browser element. Lazy bodies compile into `client_fragments` and bundler-split AOT ES modules (`aot/lazy/<slug>.client.mjs`). |
+| Conditional | `<if condition="expr" [lazy[="intent\|idle\|eager\|demand"]] [@window:*\|@document:*]>...</if>` | Compile-time directive; not emitted as a browser element. Lazy bodies compile into `client_fragments` and bundler-split AOT ES modules (`aot/lazy/<slug>.client.mjs`). Optional `@window:*` / `@document:*` attributes bind global listeners scoped to the `<if>` block's live view. |
 | Repeat | `<for each="item in collection" [key="{{item.id}}"] [id="name"] [virtual-*]>...</for>` | Compile-time directive; `key` MUST be braced (`{{item}}` or `{{item.field}}`). Named `<for id="name">` allows finite data-driven recursive reuse without expanding at callsites. |
 | Route & Outlet | `<route path="..." component="..." [exact] [query="a,b"] [keep-alive] [pending="..."] [error="..."]>`, `<outlet />` | Nested route tree inside the fragment graph; at most one `<outlet />` per component (`multiple-outlets`). |
 | Streaming boundary | `<boundary name="..." [key="{{...}}"] [defer]>[<fallback>...</fallback>]...</boundary>` | Cannot nest (`nested-boundary`) or execute inside `<for>` (`boundary-in-repeat`). Out-of-order deferral (`defer` / `<fallback>`) is forbidden inside ShadowRoots (`boundary-not-deferrable`) and foreign namespaces (`<svg>`, `<math>`). |
@@ -86,7 +86,7 @@ release linker and loading contract.
      caller `class`/`style`/attribute/`@event`/`w-ref`/`key` passthrough while
      emitting zero standalone client component modules.
 
-## Stable diagnostic code inventory (104 codes)
+## Stable diagnostic code inventory (105 codes)
 
 Build-time authoring errors return `ParserError::Template(Box<Diagnostic>)`
 (and non-fatal warnings such as `unthemed-token` emit `Diagnostic::warning`)
@@ -109,9 +109,9 @@ actionable `help:`, and one of these stable machine-readable codes (defined in
   `invalid-boolean-condition`.
 - **Localization (5):** `invalid-message-expression`, `unsupported-message-context`,
   `unsupported-message-plugin`, `invalid-i18n-catalog`, `i18n-invalid-manifest`.
-- **Components, events, refs & native properties (14):** `unknown-component`,
+- **Components, events, refs & native properties (15):** `unknown-component`,
   `invalid-event-handler`, `scriptless-event-handler`, `invalid-event-modifier`,
-  `invalid-w-ref`, `invalid-root-template-attribute`,
+  `invalid-global-event`, `invalid-w-ref`, `invalid-root-template-attribute`,
   `unsupported-native-property`, `invalid-native-property`,
   `conflicting-native-property`, `scriptless-client-property`,
   `native-control-attribute`, `invalid-component-render-policy`,

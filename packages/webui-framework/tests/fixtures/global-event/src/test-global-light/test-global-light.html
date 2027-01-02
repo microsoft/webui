@@ -1,0 +1,29 @@
+<template
+  @window:resize.passive="{onWinResize(e)}"
+  @document:visibilitychange="{onDocVis()}"
+>
+  <button class="cart-btn" type="button" @cart:updated="{onCartUpdated(e)}">Cart</button>
+  <button class="toggle-btn" type="button" @click="{toggleMenu()}">Toggle</button>
+  <span class="resize-count">{{resizeCount}}</span>
+  <span class="vis-count">{{visCount}}</span>
+  <span class="blur-count">{{blurCount}}</span>
+  <span class="cart-count">{{cartCount}}</span>
+  <span class="escape-count">{{escapeCount}}</span>
+  <span class="outside-count">{{outsideCount}}</span>
+  <span class="row-key">{{lastRowKey}}</span>
+  <if condition="open" @document:keydown.capture="{onMenuKeydown(e)}" @document:click="{onMenuOutsideClick(e)}">
+    <div class="popover">Popover open</div>
+  </if>
+  <if condition="trackBlur" @window:blur="{onWinBlur()}"></if>
+  <if condition="trackText" @window:focus="{onTextFocus()}">{{statusText}}</if>
+  <div class="rows">
+    <for each="item in items" key="{{item.id}}">
+      <div class="row">
+        <span>{{item.label}}</span>
+        <if condition="item.open" @document:keydown="{onRowKey(item.id, e)}">
+          <span class="row-menu">Menu {{item.id}}</span>
+        </if>
+      </div>
+    </for>
+  </div>
+</template>

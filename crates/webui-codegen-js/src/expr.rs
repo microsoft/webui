@@ -877,7 +877,8 @@ fn emit_predicate_expr(
         }
         literal => {
             const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
-            let mut is_bigint_lit = false;
+            const MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
+            let mut needs_eq_helper = false;
             let right_lit = match literal {
                 PredicateOperand::String(s) => {
                     let mut lit = String::with_capacity(s.len() + 2);
@@ -895,11 +896,24 @@ fn emit_predicate_expr(
                     if (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(&i) {
                         i.to_string()
                     } else {
-                        is_bigint_lit = true;
+                        needs_eq_helper = true;
                         format!("{i}n")
                     }
                 }
+                PredicateOperand::Uint(u) => {
+                    if u <= MAX_SAFE_UINT {
+                        u.to_string()
+                    } else {
+                        needs_eq_helper = true;
+                        format!("{u}n")
+                    }
+                }
                 PredicateOperand::Float(f) if f.is_finite() => {
+                    if f.abs() > MAX_SAFE_INT as f64 {
+                        // State integers in `[i64::MIN, u64::MAX]` outside JS safe range
+                        // decode as `BigInt`, so raw `===` would miss exact float matches.
+                        needs_eq_helper = true;
+                    }
                     let mut s = f.to_string();
                     if s == "-0" {
                         s = "0".to_owned();
@@ -914,7 +928,7 @@ fn emit_predicate_expr(
                 }
             };
             // Fast path for non-tristate `==` against a safe primitive literal!
-            if !tristate && !is_bigint_lit && op == ComparisonOperator::Equal {
+            if !tristate && !needs_eq_helper && op == ComparisonOperator::Equal {
                 return Ok(format!("({left_expr}==={right_lit})"));
             }
             if !tristate && op == ComparisonOperator::NotEqual {

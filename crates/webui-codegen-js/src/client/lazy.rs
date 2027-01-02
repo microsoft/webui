@@ -66,6 +66,8 @@ pub(crate) struct LazyPlan {
     pub(crate) has_orphan_lazy: bool,
     pub(crate) owner_exported_blocks: HashMap<String, BTreeSet<usize>>,
     pub(crate) owner_lazy: HashMap<String, Vec<OwnerLazyEntry>>,
+    pub(crate) empty_global_externals: HashSet<String>,
+    pub(crate) global_externals: HashSet<String>,
 }
 
 /// Adjust a module specifier emitted relative to `aot/` so it resolves identically
@@ -426,6 +428,8 @@ pub(crate) fn plan_lazy_files(
             has_orphan_lazy: false,
             owner_exported_blocks,
             owner_lazy,
+            empty_global_externals: HashSet::new(),
+            global_externals: HashSet::new(),
         });
     }
 
@@ -443,6 +447,8 @@ pub(crate) fn plan_lazy_files(
             has_orphan_lazy: false,
             owner_exported_blocks,
             owner_lazy,
+            empty_global_externals: HashSet::new(),
+            global_externals: HashSet::new(),
         });
     }
 
@@ -558,6 +564,13 @@ pub(crate) fn plan_lazy_files(
         }
     }
 
+    let empty_global_externals: HashSet<String> = regions
+        .iter()
+        .filter(|r| r.meta.root.is_empty_global_event_block())
+        .map(|r| r.region_id.clone())
+        .collect();
+    let global_externals = compute_global_externals(&regions, ctx.parsed_metas);
+
     Ok(LazyPlan {
         regions,
         slug_by_id,
@@ -565,7 +578,38 @@ pub(crate) fn plan_lazy_files(
         has_orphan_lazy,
         owner_exported_blocks,
         owner_lazy,
+        empty_global_externals,
+        global_externals,
     })
+}
+
+fn compute_global_externals(
+    regions: &[PlannedLazyRegion],
+    parsed_metas: &HashMap<&str, parse_meta::ComponentMeta>,
+) -> HashSet<String> {
+    let mut global_externals: HashSet<String> = HashSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for r in regions {
+            if global_externals.contains(&r.region_id) {
+                continue;
+            }
+            let owner_blocks = parsed_metas
+                .get(r.owner_tag.as_str())
+                .map(|m| m.blocks.as_slice());
+            if emit_block::block_tree_has_global_events(
+                &r.meta.root,
+                &r.meta.blocks,
+                owner_blocks,
+                &global_externals,
+            ) {
+                global_externals.insert(r.region_id.clone());
+                changed = true;
+            }
+        }
+    }
+    global_externals
 }
 
 fn compute_lazy_region_i18n_scopes(
@@ -824,10 +868,20 @@ fn emit_one_lazy_region(
     }
     mod_state.imports.need("_rlz");
     let mut body = String::with_capacity(1024);
+    let owner_blocks = ctx
+        .parsed_metas
+        .get(r.owner_tag.as_str())
+        .map(|m| m.blocks.as_slice());
     let has_lbs = emit_block::emit_lazy_fragment(
         &mut body,
-        (&r.meta, root_ns),
-        &external_blocks,
+        &emit_block::LazyFragmentEmitSpec {
+            meta: &r.meta,
+            root_start_ns: root_ns,
+            external_blocks: &external_blocks,
+            owner_blocks,
+            empty_global_externals: &plan.empty_global_externals,
+            global_externals: &plan.global_externals,
+        },
         &mut mod_state.fn_pools,
         &mut mod_state.imports,
     )?;

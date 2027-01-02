@@ -1,0 +1,10 @@
+<template
+  shadowrootmode="open"
+  @window:resize.passive="{onWinResize()}"
+  @document:visibilitychange="{onDocVis()}"
+>
+  <span class="label">{{label}}</span>
+  <if condition="open" @document:keydown.capture="{onDocKey(e)}" @window:blur="{onWinBlur()}">
+    <div class="global-panel">Panel {{label}}</div>
+  </if>
+</template>
