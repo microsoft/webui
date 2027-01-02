@@ -3242,6 +3242,51 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
       } finally {
         if (prevStyleRt) delete (prevStyleRt as { rl?: unknown }).rl;
       }
+      // 7. Re-entrant reconnect inside live $destroy() preserves the reconnected view & resources;
+      //    re-attach followed by immediate remove retires the second connection cleanly before disposal.
+      h.registerSpec('lf-destroy-reconn');
+      const drLog: string[] = [];
+      let drMode: 'reconn' | 'reconn-then-remove' | 'none' = 'reconn';
+      let drGen = 0;
+      class DestroyReconn extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const g = ++drGen;
+          const sig = this.$signal;
+          drLog.push(`mount:${g}:aborted=${sig.aborted}`);
+          return () => drLog.push(`clean:${g}`);
+        }
+        protected override unmountedCallback(): void {
+          drLog.push(`unm:${drGen}`);
+          if (drMode === 'reconn') {
+            drMode = 'none';
+            this.remove();
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+          } else if (drMode === 'reconn-then-remove') {
+            drMode = 'none';
+            this.remove();
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+            this.remove();
+          }
+        }
+      }
+      DestroyReconn.define('lf-destroy-reconn');
+      const dr = h.mkInstance(DestroyReconn, 'lf-destroy-reconn');
+      dr.connectedCallback();
+      drLog.length = 0;
+      dr.$destroy();
+      assert.equal(dr.$hydrated, true, 'reconnected view during live $destroy() must not be disposed');
+      assert.equal(dr.$signal.aborted, false, 'reconnected host must keep a live $signal');
+      assert.deepEqual(drLog, ['clean:1', 'unm:1', 'mount:2:aborted=false']);
+
+      drLog.length = 0;
+      drMode = 'reconn-then-remove';
+      dr.$destroy();
+      assert.equal(dr.$hydrated, false, 'detached re-entry during $destroy() must finish disposing the view');
+      assert.deepEqual(drLog, ['clean:2', 'unm:2', 'mount:3:aborted=false', 'clean:3', 'unm:3']);
+      assert.equal((dr as unknown as { $as?: unknown }).$as, undefined);
+      assert.equal((dr as unknown as { $cl?: unknown }).$cl, undefined);
     } finally {
       virtMod.setAotVirtualEngine(prevVirt as import('./virtual-contract.js').AotVirtualEngine);
       h.cleanup();

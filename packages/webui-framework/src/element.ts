@@ -926,37 +926,16 @@ export class AotElement extends HTMLElement implements AotHost {
 
   disconnectedCallback(): void {
     const lf = this.$lf;
-    if (lf & LifeFlag.Unmounting) return;
-    let err: unknown, threw = false;
-    if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
-      const wasConn = this.isConnected;
-      try { teardownConnection(this, lf & LifeFlag.Mounted); }
-      catch (e) { err = e; threw = true; }
-      if (!wasConn && this.isConnected) { if (threw) throw err; return; }
-    }
-    renderWork?.c(this);
-    aotVirtualEngine?.onDisconnect?.(this);
-    if (this.isConnected) {
-      if (this.$h) this.$dq |= 2;
-    } else {
-      if (
-        (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
-        && this.$lm
-      ) disconnectLazyHydration(this);
-      untrackWaitingHost(this);
-      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) detachBarrier(this);
-      const guarded = styleGuarded.has(this);
-      if (this.$r || guarded) {
-        if (!(this.$dq & 1)) { this.$dq |= 1; pendingDestroy.push(this); }
-        const urgent = guarded || observingRender || pendingDestroy.length - destroyCursor > DestroyLimit.Pending;
-        const prev = destroyQueued;
-        if (!prev || (urgent && prev !== 3)) {
-          destroyQueued = urgent ? 3 : 1;
-          if (prev !== 1) queueMicrotask(drainDestroy);
-        }
+    if (lf) {
+      if (lf & LifeFlag.Unmounting) return;
+      if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
+        const wasConn = this.isConnected;
+        try { teardownConnection(this, lf & LifeFlag.Mounted); }
+        finally { if (wasConn || !this.isConnected) finishDisconnect(this); }
+        return;
       }
     }
-    if (threw) throw err;
+    finishDisconnect(this);
   }
 
   connectedMoveCallback(): void {
@@ -968,40 +947,19 @@ export class AotElement extends HTMLElement implements AotHost {
   }
 
   $destroy(): void {
-    const lf = this.$lf;
-    let err: unknown, threw = false;
-    if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
-      try { teardownConnection(this, lf & LifeFlag.Mounted); }
-      catch (e) { err = e; threw = true; }
-    }
-    this.$dq = 0;
-    const hasGuard = styleGuarded.delete(this);
-    takePreUpgrade(this, 2);
-    destroyRenderWork(this);
-    takePendingParentState(this);
-    if (this.shadowRoot || hasGuard) {
-      if (componentStyleRuntime?.cm?.(this.shadowRoot, this)) {
-        this.$mr = true;
+    if (this.$lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
+      try {
+        for (let lf: number; (lf = this.$lf) & (LifeFlag.Mounted | LifeFlag.HasSignal);) {
+          this.$dq = 8;
+          teardownConnection(this, lf & LifeFlag.Mounted);
+          if (this.isConnected && !this.$dq) return;
+        }
+      } finally {
+        if (!(this.isConnected && !this.$dq)) finishDestroy(this);
       }
+      return;
     }
-    this.$ready = this.$us = this.$deferredSSR = this.$dm = this.$bp = false;
-    this.$dr = this.$dw = undefined;
-    if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
-      && this.$lm
-    ) { disconnectLazyHydration(this); this.$lm = undefined; }
-    untrackWaitingHost(this);
-    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
-      detachBarrier(this);
-      drainDeferred(this, (ch) => { if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch); });
-    }
-    if (this.$r) {
-      disposeView(this, this.$r, false);
-      this.$r = this.$dp = null;
-      this.$wc = undefined;
-      this.$h = false;
-    }
-    if (threw) throw err;
+    finishDestroy(this);
   }
 
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
@@ -1637,6 +1595,61 @@ function mountHost(
   }
 }
 
+function finishDisconnect(el: AotElement): void {
+  renderWork?.c(el);
+  aotVirtualEngine?.onDisconnect?.(el);
+  if (el.isConnected) {
+    if (el['$h']) el['$dq'] |= 2;
+    return;
+  }
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
+    && el['$lm']
+  ) disconnectLazyHydration(el);
+  untrackWaitingHost(el);
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) detachBarrier(el);
+  const guarded = styleGuarded.has(el);
+  if (el['$r'] || guarded) {
+    if (!(el['$dq'] & 1)) { el['$dq'] |= 1; pendingDestroy.push(el); }
+    const urgent = guarded || observingRender || pendingDestroy.length - destroyCursor > DestroyLimit.Pending;
+    const prev = destroyQueued;
+    if (!prev || (urgent && prev !== 3)) {
+      destroyQueued = urgent ? 3 : 1;
+      if (prev !== 1) queueMicrotask(drainDestroy);
+    }
+  }
+}
+
+function finishDestroy(el: AotElement): void {
+  el['$dq'] = 0;
+  const hasGuard = styleGuarded.delete(el);
+  takePreUpgrade(el, 2);
+  destroyRenderWork(el);
+  takePendingParentState(el);
+  if (el.shadowRoot || hasGuard) {
+    if (componentStyleRuntime?.cm?.(el.shadowRoot, el)) {
+      el['$mr'] = true;
+    }
+  }
+  el['$ready'] = el['$us'] = el['$deferredSSR'] = el['$dm'] = el['$bp'] = false;
+  el['$dr'] = el['$dw'] = undefined;
+  if (
+    (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
+    && el['$lm']
+  ) { disconnectLazyHydration(el); el['$lm'] = undefined; }
+  untrackWaitingHost(el);
+  if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+    detachBarrier(el);
+    drainDeferred(el, (ch) => { if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch); });
+  }
+  if (el['$r']) {
+    disposeView(el, el['$r'], false);
+    el['$r'] = el['$dp'] = null;
+    el['$wc'] = undefined;
+    el['$h'] = false;
+  }
+}
+
 function teardownConnection(el: AotElement, mounted: number): void {
   const ac = el['$as'], cl = el['$cl'];
   if (ac) el['$as'] = undefined;
@@ -1644,17 +1657,14 @@ function teardownConnection(el: AotElement, mounted: number): void {
   const lf = el['$lf'], prev = lf & LifeFlag.Unmounting;
   el['$lf'] = (lf & ~(mounted ? LifeFlag.Mounted | LifeFlag.Mounting | LifeFlag.HasSignal : LifeFlag.HasSignal))
     | LifeFlag.Unmounting;
-  const unm = mounted && el['unmountedCallback'] !== baseUnmounted;
-  if (!ac && !cl) {
-    if (unm) { try { el['unmountedCallback'](); } finally { if (!prev) el['$lf'] &= ~LifeFlag.Unmounting; } }
-    else if (!prev) el['$lf'] &= ~LifeFlag.Unmounting;
-    return;
-  }
   try {
-    if (ac) { try { ac.abort(); } finally { cl?.(); } } else cl!();
+    try {
+      if (ac) { try { ac.abort(); } finally { cl?.(); } } else cl?.();
+    } finally {
+      if (mounted && el['unmountedCallback'] !== baseUnmounted) el['unmountedCallback']();
+    }
   } finally {
-    if (unm) { try { el['unmountedCallback'](); } finally { if (!prev) el['$lf'] &= ~LifeFlag.Unmounting; } }
-    else if (!prev) el['$lf'] &= ~LifeFlag.Unmounting;
+    if (!prev) el['$lf'] &= ~LifeFlag.Unmounting;
   }
 }
 

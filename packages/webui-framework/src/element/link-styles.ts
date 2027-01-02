@@ -152,7 +152,6 @@ const templateLinkStyles = new WeakMap<TemplateBlockMeta, TemplateLinkStyleState
 const activeStyleMounts = new WeakMap<ShadowRoot, (discardRoot?: boolean) => void>();
 const activeComponentGuards = new WeakMap<HTMLElement, Set<ComponentGuardCancel>>();
 const linkReconcilers = new WeakMap<HTMLElement, () => boolean>();
-let anyLinkReconciler = false;
 const authorStyleTemplates = new WeakMap<TemplateMeta, boolean>();
 /**
  * Per-Document state for compiler-owned component links, keyed by resolved
@@ -196,12 +195,8 @@ export function prepareTemplateLinkStyles(
 export function prepareRegisteredLinkStyles(
   templates: Record<string, TemplateMeta>,
 ): Promise<void> | undefined {
-  let pending: Promise<void>[] | undefined;
-  for (const meta of Object.values(templates)) {
-    const ready = prepareTemplateLinkStyles(meta);
-    if (ready) (pending ??= []).push(ready);
-  }
-  return pending && Promise.all(pending).then(() => {});
+  const pending = Object.values(templates).map(m => prepareTemplateLinkStyles(m)).filter(Boolean);
+  return pending.length ? Promise.all(pending).then(() => {}) : undefined;
 }
 
 /** Prepare every Link-mode component stylesheet in a registered catalog. */
@@ -284,13 +279,11 @@ export function adoptPromotedComponentLinks(
   hrefs: readonly string[],
   flags = 0,
 ): boolean {
-  if (hrefs.length === 0) return false;
+  if (!hrefs.length) return false;
   const owner = root.ownerDocument;
   const sheets = new Array<CSSStyleSheet>(hrefs.length);
   for (let i = 0; i < hrefs.length; i++) {
-    const sheet = promotedComponentLinkSheet(owner, hrefs[i]);
-    if (!sheet) return false;
-    sheets[i] = sheet;
+    if (!(sheets[i] = promotedComponentLinkSheet(owner, hrefs[i])!)) return false;
   }
   return adoptPreparedSheets(root, sheets, flags);
 }
@@ -329,14 +322,12 @@ export function installComponentLinkStyles(
     if (sp.t < timingStartedAt) timingStartedAt = sp.t;
   }
 
-  const records = links.map(l => componentLinkRecordFor(root.ownerDocument, l.href));
   let share = true;
-  for (const r of records) {
-    if (r.m) continue;
-    r.m = true;
-    if (timingStartedAt < r.t) r.t = timingStartedAt;
-    share = false;
-  }
+  const records = links.map(l => {
+    const r = componentLinkRecordFor(root.ownerDocument, l.href);
+    if (!r.m) { r.m = true; if (timingStartedAt < r.t) r.t = timingStartedAt; share = false; }
+    return r;
+  });
   share = !(flags & COMPONENT_LINKS_NO_SHARE) && (share || !!(flags & COMPONENT_LINKS_EAGER));
 
   const releasePreloads = (): void => {
@@ -405,9 +396,7 @@ export function installComponentLinkStyles(
  */
 export function templateMayContainAuthorStyles(meta: TemplateMeta): boolean {
   let result = authorStyleTemplates.get(meta);
-  if (result !== undefined) return result;
-  result = templateHasMarkup(meta, templateHtmlMayContainStyles);
-  authorStyleTemplates.set(meta, result);
+  if (result === undefined) authorStyleTemplates.set(meta, result = templateHasMarkup(meta, templateHtmlMayContainStyles));
   return result;
 }
 
@@ -418,9 +407,7 @@ export function templateMayContainLinkStyles(meta: TemplateBlockMeta): boolean {
 
 /** Run any retained warm Shadow `<link>` reconciler after a host's lifecycle hooks finish. */
 export function reconcileTemplateLinkStyles(host: HTMLElement): void {
-  if (!anyLinkReconciler) return;
-  const fn = linkReconcilers.get(host);
-  if (fn?.()) linkReconcilers.delete(host);
+  if (linkReconcilers.get(host)?.()) linkReconcilers.delete(host);
 }
 
 /** AOT adapter for `installTemplateLinkStyles` — collects view listener targets and wires render-work hooks. */
@@ -443,7 +430,7 @@ export function installAotTemplateLinkStyles(
       try { host.$b(append); } catch (e) { doneWork(); throw e; }
     }),
     (e) => { renderWork?.x(host, e); },
-    hasHook ? (fn) => { anyLinkReconciler = true; linkReconcilers.set(host, fn); } : undefined,
+    hasHook ? (fn) => { linkReconcilers.set(host, fn); } : undefined,
     () => { if (hs.$r === view && hs.$h) view.up(host, view, void 0, void 0, false, true); },
     onCommit,
   ]);
@@ -462,35 +449,36 @@ export function installTemplateLinkStyles(
   cbs?: DeferredContentCallbacks,
 ): boolean {
   if (!shadowRoot) return false;
-  const links = [...stagingRoot.querySelectorAll<HTMLLinkElement>('link[rel]')].filter(isStylesheetLink);
+  const links = queryStyleLinks(stagingRoot);
   if (!links.length) return false;
+  linkReconcilers.delete(host);
   activeStyleMounts.get(shadowRoot)?.();
   const state = getTemplateLinkStyleState(meta);
   let nativeOnly = targets.some(node => links.includes(node as HTMLLinkElement));
-  const loadKey = (l: HTMLLinkElement): string =>
-    [+l.disabled, l.rel, l.href, l.media, l.type, l.crossOrigin, l.integrity, l.referrerPolicy].join('\0');
+  const linksMatch = (snap?: string[]): boolean => {
+    const cur = queryStyleLinks(shadowRoot);
+    return cur.length === links.length && cur.every((l, i) => l === links[i] && (!snap || linkLoadKey(l) === snap[i]));
+  };
+  const promoteLinks = (sheets: CSSStyleSheet[]): boolean => {
+    if (!adoptPreparedSheets(shadowRoot, sheets)) return false;
+    deactivatePromotedLinks(links);
+    if (cbs?.[4]) {
+      const snap = links.map(linkLoadKey);
+      cbs[4](() => {
+        const adopted = shadowRoot.adoptedStyleSheets;
+        if (!shadowRoot.querySelector('style') && sheets.every(s => adopted.includes(s)) && linksMatch(snap)) return false;
+        shadowRoot.adoptedStyleSheets = adopted.filter(s => !sheets.includes(s));
+        const live = links.filter(l => shadowRoot.contains(l));
+        deactivatePromotedLinks(live, false);
+        installComponentLinkStyles(host, shadowRoot, live, COMPONENT_LINKS_NO_SHARE);
+        return true;
+      });
+    }
+    return true;
+  };
   const sheets = state.sh;
   if (!nativeOnly && sheets && !hasAuthorStyle(shadowRoot, stagingRoot)) {
-    if (sheets.length === links.length && adoptPreparedSheets(shadowRoot, sheets)) {
-      deactivatePromotedLinks(links);
-      if (cbs?.[4]) {
-        const snap = links.map(loadKey);
-        cbs[4](() => {
-          const adopted = shadowRoot.adoptedStyleSheets, live = links.filter(l => l.parentNode === shadowRoot);
-          if (
-            !shadowRoot.querySelector('style')
-            && sheets.every(s => adopted.includes(s))
-            && live.length === links.length
-            && live.every((l, i) => loadKey(l) === snap[i])
-          ) return false;
-          shadowRoot.adoptedStyleSheets = adopted.filter(s => !sheets.includes(s));
-          deactivatePromotedLinks(live, false);
-          installComponentLinkStyles(host, shadowRoot, live, COMPONENT_LINKS_NO_SHARE);
-          return true;
-        });
-      }
-      return false;
-    }
+    if (sheets.length === links.length && promoteLinks(sheets)) return false;
     nativeOnly = true;
   }
 
@@ -521,12 +509,12 @@ export function installTemplateLinkStyles(
     const finish = (): void => {
       if (failure) cbs?.[3]?.(failure);
       if (deferContent && !contentAppended) {
-        const loadKeys = reconcileLinks ? links.map(loadKey) : undefined;
+        const loadKeys = reconcileLinks ? links.map(linkLoadKey) : undefined;
         cbs?.[5]?.();
         if (loadKeys) {
           for (let i = 0; i < links.length; i++) {
             const l = links[i];
-            if (loadKeys[i] === loadKey(l)) continue;
+            if (loadKeys[i] === linkLoadKey(l)) continue;
             listenLink(l, listeners[i], true);
             listeners[i] = undefined;
             if (!requiresNativeLoad(l)) continue;
@@ -546,12 +534,11 @@ export function installTemplateLinkStyles(
   }
 
   function finishStyleMount(): void {
-    const authored = !nativeOnly && hasAuthorStyle(shadowRoot!, stagingRoot, guard?.s);
+    const blocked = nativeOnly || hasAuthorStyle(shadowRoot!, stagingRoot, guard?.s) || (deferContent && !linksMatch());
     done();
-    if (!cancelled && !nativeOnly && !authored && state.d.length === links.length) {
+    if (!cancelled && !blocked && state.d.length === links.length) {
       const sheets = state.sh ?? constructNativeStylesheets(links, state.d, mountStartedAt);
-      if (sheets && adoptPreparedSheets(shadowRoot!, (state.sh = sheets))) deactivatePromotedLinks(links);
-      else nativeOnly = true;
+      if (sheets) promoteLinks(state.sh = sheets);
     }
     cbs?.[1]?.();
   }
@@ -560,7 +547,10 @@ export function installTemplateLinkStyles(
     if (cancelled) return;
     cancelled = true;
     unlistenLinks(links, listeners);
-    if (discardRoot) shadowRoot.replaceChildren();
+    if (discardRoot) {
+      linkReconcilers.delete(host);
+      shadowRoot.replaceChildren();
+    }
     done();
     if (!discardRoot) cbs?.[1]?.();
   };
@@ -580,7 +570,6 @@ export function cancelTemplateLinkStyleMount(
   host?: HTMLElement,
 ): boolean {
   if (host) {
-    if (anyLinkReconciler) linkReconcilers.delete(host);
     const set = activeComponentGuards.get(host);
     if (set) { activeComponentGuards.delete(host); for (const fn of set) fn(); }
   }
@@ -678,9 +667,7 @@ function getTemplateLinkStyleState(
 
 function removeStylesheetPreloads(state: TemplateLinkStyleState): void {
   const preloads = state.p;
-  if (!preloads) return;
-  state.p = undefined;
-  void state.ready.then(() => preloads.forEach(releaseStylesheetPreload));
+  if (preloads) { state.p = undefined; void state.ready.then(() => preloads.forEach(releaseStylesheetPreload)); }
 }
 
 function warmStylesheet(
@@ -704,19 +691,15 @@ function warmStylesheet(
 
 function createStylesheetPreload(
   href: string,
-  descriptor?: TemplateStylesheetDescriptor,
+  d?: TemplateStylesheetDescriptor,
   priority?: RequestPriority,
 ): HTMLLinkElement {
-  const l = createNonced(document, 'link');
-  l.rel = 'preload';
-  l.as = 'style';
-  l.href = href;
+  const l = Object.assign(createNonced(document, 'link'), { rel: 'preload', as: 'style', href });
   if (priority === 'low') l.fetchPriority = priority;
-  if (descriptor) {
-    const { co, int, rp } = descriptor;
-    if (co != null) l.crossOrigin = co;
-    if (int) l.integrity = int;
-    if (rp) l.referrerPolicy = rp;
+  if (d) {
+    if (d.co != null) l.crossOrigin = d.co;
+    if (d.int) l.integrity = d.int;
+    if (d.rp) l.referrerPolicy = d.rp;
   }
   return l;
 }
@@ -766,10 +749,8 @@ function watchLinkList(
 ): number {
   let n = 0;
   for (let i = 0; i < links.length; i++) {
-    if (requiresNativeLoad(links[i]) && !(skipLoaded && links[i].sheet)) {
-      n++;
-      addLinkListener(links[i], i, listeners, onLoad, onError);
-    }
+    const l = links[i];
+    if (requiresNativeLoad(l) && !(skipLoaded && l.sheet)) (n++, addLinkListener(l, i, listeners, onLoad, onError));
   }
   return n;
 }
@@ -801,6 +782,14 @@ function unlistenLinks(links: readonly HTMLLinkElement[], listeners: (EventListe
 function requiresNativeLoad(link: HTMLLinkElement): boolean {
   const type = isStylesheetLink(link) && !link.disabled ? link.type.toLowerCase() : null;
   return type === '' || type === 'text/css';
+}
+
+function linkLoadKey(l: HTMLLinkElement): string {
+  return [+l.disabled, l.rel, l.href, l.media, l.type, l.crossOrigin, l.integrity, l.referrerPolicy].join('\0');
+}
+
+function queryStyleLinks(root: ParentNode): HTMLLinkElement[] {
+  return [...root.querySelectorAll<HTMLLinkElement>('link[rel]')].filter(isStylesheetLink);
 }
 
 function isStylesheetLink(link: HTMLLinkElement): boolean {
@@ -844,8 +833,9 @@ function authorizeLoadedLinks(
 ): void {
   for (let i = 0; i < links.length; i++) {
     const r = records[i], l = links[i];
-    if (!r.a && !r.u && !(r.a = hasUnredirectedNativeTiming(l, t < r.t ? t : r.t))) r.u = true;
-    if (r.a && !r.u && !r.sh && !r.src?.deref()?.sheet && l.sheet) r.src = new WeakRef(l);
+    if (r.u) continue;
+    if (!r.a && !(r.a = hasUnredirectedNativeTiming(l, t < r.t ? t : r.t))) r.u = true;
+    else if (!r.sh && !r.src?.deref()?.sheet && l.sheet) r.src = new WeakRef(l);
   }
 }
 

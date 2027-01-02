@@ -9,6 +9,7 @@ import {
   cancelTemplateLinkStyleMount,
   COMPONENT_LINKS_APPEND,
   COMPONENT_LINKS_EAGER,
+  installAotTemplateLinkStyles,
   installComponentLinkStyles,
   installTemplateLinkStyles,
   prepareComponentStyleLinks,
@@ -16,6 +17,7 @@ import {
   prepareRegisteredLinkStyles,
   prepareTemplateLinkStyles,
   preloadComponentAssetStyles,
+  reconcileTemplateLinkStyles,
   rewriteCssUrls,
   setLinkGuardHook,
   templateMayContainAuthorStyles,
@@ -1170,7 +1172,7 @@ describe('warm Shadow <link> promotion reconciliation (Threads #5, #9, #10, #11,
         referrerPolicy: '',
         sheet: { cssRules: [{ type: 1, cssText: '.x { color: red; }' }] },
         hasAttribute: (n: string) => n === 'href',
-        addEventListener() {},
+        addEventListener(_t: string, _fn: EventListener) {},
         removeEventListener() {},
         dispatchLoad() {},
       };
@@ -1182,32 +1184,43 @@ describe('warm Shadow <link> promotion reconciliation (Threads #5, #9, #10, #11,
       await prepareTemplateLinkStyles(meta);
       const host = { localName: 'warm-rec-el' } as unknown as HTMLElement;
 
-      // 1. Cold mount warms state.sh via native load
+      // 1. Cold mount warms state.sh via native load AND registers reconciler via cbs[4]
       let loadFn: EventListener | undefined;
+      let coldHasStyle = false;
+      let coldReconcile: (() => boolean) | undefined;
+      const coldLinks: ReturnType<typeof makeMockLink>[] = [];
       const coldRoot = {
         ownerDocument: doc,
         adoptedStyleSheets: [] as unknown[],
         prepend() {},
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        replaceChildren() {},
+        contains: (n: Node) => coldLinks.includes(n as never),
+        querySelector: (s: string) => (s === 'style' && coldHasStyle ? ({} as Element) : null),
+        querySelectorAll: (s: string) => (s === 'style' ? (coldHasStyle ? [{}] : []) : coldLinks),
+        replaceChildren() { coldLinks.length = 0; },
       } as unknown as ShadowRoot;
       const coldLink = {
         ...makeMockLink(coldRoot),
         addEventListener(t: string, fn: EventListener) { if (t === 'load') loadFn = fn; },
       };
+      coldLinks.push(coldLink);
       installTemplateLinkStyles(host, meta, coldRoot, {
         firstChild: null,
         querySelector: () => null,
         querySelectorAll: () => [coldLink],
-      } as unknown as ParentNode, []);
+      } as unknown as ParentNode, [], [undefined, undefined, undefined, undefined, (fn) => { coldReconcile = fn; }]);
       loadFn?.({ type: 'load' } as Event);
       assert.equal(coldRoot.adoptedStyleSheets.length, 1, 'cold mount must promote state.sh');
+      assert.ok(coldReconcile, 'cold mount must also register reconciler');
+      assert.equal(coldReconcile!(), false, 'clean cold instance keeps promoted sheet');
+      coldHasStyle = true;
+      assert.equal(coldReconcile!(), true, 'reconnecting cold instance with <style> append reverts promoted sheet');
+      assert.equal(coldRoot.adoptedStyleSheets.length, 0);
+      assert.equal(coldLink.disabled, false);
 
-      // 2. Thread #14: hook-free warm mount (no cbs[4]) adopts synchronously without allocating reconciler
+      // 2. Hook-free warm mount (no cbs[4]) adopts synchronously without allocating reconciler
       const plainRoot = {
         ownerDocument: doc, adoptedStyleSheets: [] as unknown[],
-        prepend() {}, querySelector: () => null, querySelectorAll: () => [],
+        prepend() {}, contains: () => true, querySelector: () => null, querySelectorAll: () => [],
       } as unknown as ShadowRoot;
       const plainLink = makeMockLink(plainRoot);
       assert.equal(
@@ -1220,17 +1233,20 @@ describe('warm Shadow <link> promotion reconciliation (Threads #5, #9, #10, #11,
       assert.equal(plainLink.disabled, true);
 
       // Helper for warm mounts with a reconciler (cbs[4])
-      const warmMount = () => {
+      const warmMount = (nested = false) => {
         let hasStyle = false;
+        const rootLinks: ReturnType<typeof makeMockLink>[] = [];
         const root = {
           ownerDocument: doc,
           adoptedStyleSheets: [] as unknown[],
           prepend() {},
+          contains: (n: Node) => rootLinks.includes(n as never),
           querySelector: (s: string) => (s === 'style' && hasStyle ? ({} as Element) : null),
-          querySelectorAll: () => [],
+          querySelectorAll: (s: string) => (s === 'style' ? (hasStyle ? [{}] : []) : rootLinks),
           setHasStyle(v: boolean) { hasStyle = v; },
         };
-        const link = makeMockLink(root as unknown as ShadowRoot);
+        const link = makeMockLink(nested ? ({ localName: 'div' } as unknown as ShadowRoot) : (root as unknown as ShadowRoot));
+        rootLinks.push(link);
         let reconcile: (() => boolean) | undefined;
         installTemplateLinkStyles(host, meta, root as unknown as ShadowRoot, {
           querySelector: () => null, querySelectorAll: () => [link],
@@ -1238,20 +1254,27 @@ describe('warm Shadow <link> promotion reconciliation (Threads #5, #9, #10, #11,
         assert.equal(root.adoptedStyleSheets.length, 1);
         assert.equal(link.disabled, true);
         assert.ok(reconcile);
-        return { root, link, reconcile: reconcile! };
+        return { root, link, rootLinks, reconcile: reconcile! };
       };
 
-      // 3. Thread #11: reconciler returns false while unchanged (retained), then reconciles on later <style> append
-      const mStyle = warmMount();
-      assert.equal(mStyle.reconcile(), false, 'clean connection keeps promoted sheet and retains reconciler');
-      assert.equal(mStyle.root.adoptedStyleSheets.length, 1);
-      assert.equal(mStyle.link.disabled, true);
-      mStyle.root.setHasStyle(true);
-      assert.equal(mStyle.reconcile(), true, 'later <style> insertion reverts promoted sheet');
-      assert.equal(mStyle.root.adoptedStyleSheets.length, 0);
-      assert.equal(mStyle.link.disabled, false);
+      // 3. Nested template <link> stays promoted (not treated as removed) and re-enables cleanly on fallback
+      const mNested = warmMount(true);
+      assert.equal(mNested.reconcile(), false, 'nested template <link> inside shadow tree must not falsely revert');
+      assert.equal(mNested.root.adoptedStyleSheets.length, 1);
+      mNested.root.setHasStyle(true);
+      assert.equal(mNested.reconcile(), true, 'nested template <link> reverts when <style> is appended');
+      assert.equal(mNested.root.adoptedStyleSheets.length, 0);
+      assert.equal(mNested.link.disabled, false, 'nested template <link> must be re-enabled on fallback');
 
-      // 4. Thread #10: replacing shadowRoot.adoptedStyleSheets re-enables native link while preserving author sheet
+      // 3b. Added or reordered <link rel="stylesheet"> triggers fallback so cascade order stays accurate
+      const mExtra = warmMount();
+      const extraLink = makeMockLink(mExtra.root as unknown as ShadowRoot);
+      mExtra.rootLinks.push(extraLink);
+      assert.equal(mExtra.reconcile(), true, 'extra stylesheet <link> added by hook must revert promoted sheets');
+      assert.equal(mExtra.root.adoptedStyleSheets.length, 0);
+      assert.equal(mExtra.link.disabled, false);
+
+      // 4. Replacing shadowRoot.adoptedStyleSheets re-enables native link while preserving author sheet
       const mAdopted = warmMount();
       const authorSheet = new MockSheet();
       mAdopted.root.adoptedStyleSheets = [authorSheet];
@@ -1259,7 +1282,7 @@ describe('warm Shadow <link> promotion reconciliation (Threads #5, #9, #10, #11,
       assert.deepEqual(mAdopted.root.adoptedStyleSheets, [authorSheet]);
       assert.equal(mAdopted.link.disabled, false);
 
-      // 5. Thread #9a: mutating link.media / link.href reverts promoted sheet and preserves author-set attributes
+      // 5. Mutating link.media / link.href reverts promoted sheet and preserves author-set attributes
       const mMut = warmMount();
       mMut.link.media = 'print';
       mMut.link.href = 'https://example.test/other.css';
@@ -1269,12 +1292,46 @@ describe('warm Shadow <link> promotion reconciliation (Threads #5, #9, #10, #11,
       assert.equal(mMut.link.media, 'print');
       assert.equal(mMut.link.href, 'https://example.test/other.css');
 
-      // 6. Thread #9b: removing template link drops promoted sheet without re-enabling detached link
+      // 6. Removing template link drops promoted sheet without re-enabling detached link
       const mRm = warmMount();
+      mRm.rootLinks.length = 0;
       mRm.link.parentNode = null;
       assert.equal(mRm.reconcile(), true);
       assert.equal(mRm.root.adoptedStyleSheets.length, 0);
       assert.equal(mRm.link.disabled, true, 'detached link must remain untouched');
+
+      // 7. Completed warm mount keeps its reconciler across $destroy() (retained shadow DOM) so
+      //    reconnecting and appending <style> still reverts old adopted CSS cleanly.
+      let retHasStyle = false;
+      const retLinks: ReturnType<typeof makeMockLink>[] = [];
+      const retRoot = {
+        ownerDocument: doc,
+        adoptedStyleSheets: [] as unknown[],
+        prepend() {},
+        contains: (n: Node) => retLinks.includes(n as never),
+        querySelector: (s: string) => (s === 'style' && retHasStyle ? ({} as Element) : null),
+        querySelectorAll: (s: string) => (s === 'style' ? (retHasStyle ? [{}] : []) : retLinks),
+        replaceChildren() { retLinks.length = 0; },
+      } as unknown as ShadowRoot;
+      const retLink = makeMockLink(retRoot);
+      retLinks.push(retLink);
+      const retHost = { localName: 'warm-rec-el', shadowRoot: retRoot, $b: (fn: () => void) => fn() } as unknown as HTMLElement & import('./aot-types.js').AotHost;
+      installAotTemplateLinkStyles(
+        retHost,
+        meta,
+        { querySelector: () => null, querySelectorAll: () => [retLink] } as unknown as Element,
+        { c: retRoot, n: [], t: [], cd: [], rp: [], up() {} },
+        true,
+        () => {},
+      );
+      assert.equal(retRoot.adoptedStyleSheets.length, 1);
+      // $destroy() calls cancelTemplateLinkStyleMount on a completed mount (retained shadow root):
+      assert.equal(cancelTemplateLinkStyleMount(retRoot, retHost), false);
+      // Later reconnect hydrates retained shadow root and mountedCallback() appends <style>:
+      retHasStyle = true;
+      reconcileTemplateLinkStyles(retHost);
+      assert.equal(retRoot.adoptedStyleSheets.length, 0, 'retained reconciler must revert old adopted CSS after post-$destroy reconnect');
+      assert.equal(retLink.disabled, false);
     } finally {
       for (const [name, descriptor] of prev) restoreGlobal(name, descriptor);
     }
