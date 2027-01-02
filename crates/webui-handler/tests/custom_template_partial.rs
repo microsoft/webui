@@ -20,25 +20,29 @@ use webui_protocol::{
 struct CountingAlloc;
 
 static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
 // SAFETY: Delegates all allocation/deallocation directly to `std::alloc::System`
-// while recording requested byte counts in an atomic counter for regression
-// testing.
+// while recording requested byte counts and allocation counts in atomic counters
+// for regression testing.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         // SAFETY: Caller upholds `GlobalAlloc::alloc` layout invariants.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         // SAFETY: Caller upholds `GlobalAlloc::alloc_zeroed` layout invariants.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
         // SAFETY: Caller upholds `GlobalAlloc::realloc` invariants.
         unsafe { System.realloc(ptr, layout, new_size) }
@@ -178,5 +182,293 @@ fn partial_navigation_event_projection_skips_large_discarded_sibling_without_tap
     assert!(
         allocated < 32 * 1024,
         "narrow event projection must skip >256 KiB discarded sibling without materializing tape nodes (allocated {allocated} B)"
+    );
+}
+
+#[test]
+fn partial_navigation_reuses_key_scratch_for_many_short_escaped_sibling_keys() {
+    let _guard = TEST_SERIAL.lock().unwrap();
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::route("/item", "item-card")],
+            contains_boundary: false,
+        },
+    );
+    fragments.insert(
+        "item-card".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("<div>item</div>")],
+            contains_boundary: false,
+        },
+    );
+
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+    ir.components.insert(
+        "item-card".to_string(),
+        ComponentData {
+            has_client_template: true,
+            hydration_mode: StateProjectionMode::None as i32,
+            navigation_mode: Some(StateProjectionMode::None as i32),
+            ..Default::default()
+        },
+    );
+    ir.hydration_reads.insert(
+        "item-card".to_string(),
+        HydrationReadPlan {
+            roots: vec![HydrationReadRoot {
+                key: "msg".to_string(),
+                node: 0,
+                reaches_event: true,
+            }],
+            nodes: vec![HydrationReadNode {
+                values: vec![HydrationReadPath {
+                    path: vec![HydrationReadField {
+                        key: "id".to_string(),
+                        array_index: None,
+                    }],
+                    truthy: false,
+                }],
+                reads_event: true,
+                ..Default::default()
+            }],
+            has_lazy_edges: false,
+        },
+    );
+
+    let bytes = ir.to_bytes().expect("encode WUP2");
+    let protocol = Protocol::from_bytes(&bytes).expect("decode WUP2");
+
+    // 4,000 short escaped discarded sibling keys (`"\u0078"` = "x", well within max_encoded_key).
+    let mut state_json = String::with_capacity(64 * 1024);
+    state_json.push_str(r#"{"msg":{"#);
+    for _ in 0..4_000 {
+        state_json.push_str(r#""\u0078":0,"#);
+    }
+    state_json.push_str(r#""id":99}}"#);
+
+    let warm = protocol
+        .render_partial_json(&state_json, "index.html", "/item", "")
+        .expect("warm render");
+    assert!(warm.contains(r#""msg":{"id":99}"#), "unexpected: {warm}");
+
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    let out = protocol
+        .render_partial_json(&state_json, "index.html", "/item", "")
+        .expect("measured render");
+    let count = ALLOC_COUNT.load(Ordering::SeqCst);
+    let allocated = ALLOC_BYTES.load(Ordering::SeqCst);
+    assert!(out.contains(r#""msg":{"id":99}"#), "unexpected: {out}");
+    assert!(
+        count < 128 && allocated < 32 * 1024,
+        "4,000 short escaped sibling keys must reuse key_scratch instead of allocating per key (count={count}, bytes={allocated})"
+    );
+}
+
+#[test]
+fn partial_navigation_counts_long_escaped_string_length_without_allocating_copy() {
+    let _guard = TEST_SERIAL.lock().unwrap();
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::route("/item", "item-card")],
+            contains_boundary: false,
+        },
+    );
+    fragments.insert(
+        "item-card".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("<div>item</div>")],
+            contains_boundary: false,
+        },
+    );
+
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+    ir.components.insert(
+        "item-card".to_string(),
+        ComponentData {
+            has_client_template: true,
+            hydration_mode: StateProjectionMode::None as i32,
+            navigation_mode: Some(StateProjectionMode::None as i32),
+            ..Default::default()
+        },
+    );
+    ir.hydration_reads.insert(
+        "item-card".to_string(),
+        HydrationReadPlan {
+            roots: vec![HydrationReadRoot {
+                key: "msg".to_string(),
+                node: 0,
+                reaches_event: true,
+            }],
+            nodes: vec![HydrationReadNode {
+                values: vec![HydrationReadPath {
+                    path: vec![HydrationReadField {
+                        key: "length".to_string(),
+                        array_index: None,
+                    }],
+                    truthy: false,
+                }],
+                reads_event: true,
+                ..Default::default()
+            }],
+            has_lazy_edges: false,
+        },
+    );
+
+    let bytes = ir.to_bytes().expect("encode WUP2");
+    let protocol = Protocol::from_bytes(&bytes).expect("decode WUP2");
+
+    // >256 KiB escaped string containing surrogate pairs (24,000 * 12 = 288 KiB encoded -> 96,000 UTF-8 bytes).
+    let mut state_json = String::with_capacity(300 * 1024);
+    state_json.push_str(r#"{"msg":""#);
+    for _ in 0..24_000 {
+        state_json.push_str(r#"\ud83d\ude42"#);
+    }
+    state_json.push_str(r#""}"#);
+    assert!(state_json.len() > 256 * 1024);
+
+    let warm = protocol
+        .render_partial_json(&state_json, "index.html", "/item", "")
+        .expect("warm render");
+    assert!(
+        warm.contains(r#""msg":{"length":96000}"#),
+        "unexpected: {warm}"
+    );
+
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    let out = protocol
+        .render_partial_json(&state_json, "index.html", "/item", "")
+        .expect("measured render");
+    let allocated = ALLOC_BYTES.load(Ordering::SeqCst);
+    assert!(
+        out.contains(r#""msg":{"length":96000}"#),
+        "unexpected: {out}"
+    );
+    assert!(
+        allocated < 32 * 1024,
+        "sole .length read on >256 KiB escaped string must count bytes without allocating an unescaped copy (allocated {allocated} B)"
+    );
+}
+
+#[test]
+fn partial_navigation_deep_nested_object_and_indexed_array_single_pass() {
+    let _guard = TEST_SERIAL.lock().unwrap();
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::route("/deep", "deep-card")],
+            contains_boundary: false,
+        },
+    );
+    fragments.insert(
+        "deep-card".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("<div>deep</div>")],
+            contains_boundary: false,
+        },
+    );
+
+    // 32-level alternating object/indexed-array path (`n.1.n.1...id`) wrapping a
+    // large discarded sibling at the deepest level.
+    let depth = 16usize;
+    let mut path = Vec::with_capacity(depth * 2 + 1);
+    for _ in 0..depth {
+        path.push(HydrationReadField {
+            key: "n".to_string(),
+            array_index: None,
+        });
+        path.push(HydrationReadField {
+            key: "1".to_string(),
+            array_index: Some(1),
+        });
+    }
+    path.push(HydrationReadField {
+        key: "id".to_string(),
+        array_index: None,
+    });
+
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+    ir.components.insert(
+        "deep-card".to_string(),
+        ComponentData {
+            has_client_template: true,
+            hydration_mode: StateProjectionMode::None as i32,
+            navigation_mode: Some(StateProjectionMode::None as i32),
+            ..Default::default()
+        },
+    );
+    ir.hydration_reads.insert(
+        "deep-card".to_string(),
+        HydrationReadPlan {
+            roots: vec![HydrationReadRoot {
+                key: "msg".to_string(),
+                node: 0,
+                reaches_event: true,
+            }],
+            nodes: vec![HydrationReadNode {
+                values: vec![HydrationReadPath {
+                    path,
+                    truthy: false,
+                }],
+                reads_event: true,
+                ..Default::default()
+            }],
+            has_lazy_edges: false,
+        },
+    );
+
+    let bytes = ir.to_bytes().expect("encode WUP2");
+    let protocol = Protocol::from_bytes(&bytes).expect("decode WUP2");
+
+    let mut state_json = String::with_capacity(300 * 1024);
+    state_json.push_str(r#"{"msg":"#);
+    for _ in 0..depth {
+        state_json.push_str(r#"{"n":[0,"#);
+    }
+    state_json.push_str(r#"{"id":7e1,"unused":["#);
+    for i in 0..4_000 {
+        if i > 0 {
+            state_json.push(',');
+        }
+        state_json.push_str(r#"{"k":[1,2,3,"discarded"]}"#);
+    }
+    state_json.push_str("]}");
+    for _ in 0..depth {
+        state_json.push_str(r#",2]}"#);
+    }
+    state_json.push('}');
+
+    let mut expected_msg = String::new();
+    for _ in 0..depth {
+        expected_msg.push_str(r#"{"n":[null,"#);
+    }
+    expected_msg.push_str(r#"{"id":7e1}"#);
+    for _ in 0..depth {
+        expected_msg.push_str(",null]}");
+    }
+
+    let warm = protocol
+        .render_partial_json(&state_json, "index.html", "/deep", "")
+        .expect("warm render");
+    assert!(warm.contains(&expected_msg), "unexpected: {warm}");
+
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    let out = protocol
+        .render_partial_json(&state_json, "index.html", "/deep", "")
+        .expect("measured render");
+    let allocated = ALLOC_BYTES.load(Ordering::SeqCst);
+    assert!(out.contains(&expected_msg), "unexpected: {out}");
+    assert!(
+        allocated < 32 * 1024,
+        "deep 32-level object/array projection must scan in one pass with bounded scratch (allocated {allocated} B)"
     );
 }

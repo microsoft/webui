@@ -3427,32 +3427,36 @@ fn select_raw_state<'de>(
         Vec::with_capacity(state_keys.map_or(0, |keys| keys.len()));
     let mut reserved = None;
     raw_json::visit_object(state_json, |key, raw| {
-        if key == crate::STATE_INJECT_KEY {
+        let key_str = key.as_str();
+        if key_str == crate::STATE_INJECT_KEY {
             reserved = Some(raw);
             return;
         }
         if let Some(keys) = state_keys {
-            if keys.binary_search(&key.as_ref()).is_err()
+            if keys.binary_search(&key_str).is_err()
                 && !selection
                     .events
                     .as_ref()
-                    .is_some_and(|events| events.contains(&key))
+                    .is_some_and(|events| events.contains(key_str))
             {
                 return;
             }
-            if let Some((_, value)) = entries.iter_mut().find(|(name, _)| *name == key) {
+            if let Some((_, value)) = entries
+                .iter_mut()
+                .find(|(name, _)| name.as_ref() == key_str)
+            {
                 *value = raw;
                 return;
             }
         }
-        entries.push((key, raw));
+        entries.push((key.into_cow(), raw));
     })
     .map_err(|error| invalid_state_json(&error.to_string()))?;
     // Check only the discarded metadata span, not the entire response state.
     if let Some(metadata) = reserved {
         let mut has_pack = false;
         raw_json::visit_object(metadata, |key, _| {
-            has_pack |= key == crate::i18n::I18N_MEMBER
+            has_pack |= key.as_str() == crate::i18n::I18N_MEMBER
         })
         .map_err(|error| invalid_state_json(&error.to_string()))?;
         if has_pack {

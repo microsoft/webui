@@ -93,8 +93,13 @@ struct Parser<'a> {
     scratch: &'a mut ParseScratch,
 }
 
-/// Decode a quoted RFC 8259 JSON string literal (including leading and trailing `"`).
-pub fn unescape_json_string(raw_with_quotes: &str) -> Result<String, TapeError> {
+/// Decode a quoted RFC 8259 JSON string literal (including leading and trailing `"`)
+/// into `scratch`, returning a borrowed slice without allocating when the literal
+/// contains no escape sequences and reusing `scratch`'s buffer when it does.
+pub fn unescape_json_string_into<'a>(
+    raw_with_quotes: &'a str,
+    scratch: &'a mut String,
+) -> Result<&'a str, TapeError> {
     let bytes = raw_with_quotes.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'"' {
         return Err(unexpected_token(0, "expected JSON string"));
@@ -103,20 +108,76 @@ pub fn unescape_json_string(raw_with_quotes: &str) -> Result<String, TapeError> 
     let first_stop = scan_plain_string(bytes, content_start);
     match bytes.get(first_stop).copied() {
         Some(b'"') if first_stop + 1 == bytes.len() => {
-            Ok(raw_with_quotes[content_start..first_stop].to_owned())
+            Ok(&raw_with_quotes[content_start..first_stop])
         }
         Some(b'"') => Err(trailing_characters(first_stop + 1)),
         Some(b'\\') => {
-            let mut out = String::with_capacity(raw_with_quotes.len().saturating_sub(2));
-            out.push_str(&raw_with_quotes[content_start..first_stop]);
-            let (end, _) = append_escaped_tail(raw_with_quotes, first_stop, &mut out)?;
+            scratch.clear();
+            scratch.push_str(&raw_with_quotes[content_start..first_stop]);
+            let (end, _) = append_escaped_tail(raw_with_quotes, first_stop, scratch)?;
             if end != bytes.len() {
                 return Err(trailing_characters(end));
             }
-            Ok(out)
+            Ok(scratch.as_str())
         }
         Some(_) => Err(control_char_error(first_stop)),
         None => Err(unexpected_eof(first_stop)),
+    }
+}
+
+/// Decode a quoted RFC 8259 JSON string literal (including leading and trailing `"`).
+pub fn unescape_json_string(raw_with_quotes: &str) -> Result<String, TapeError> {
+    let mut out = String::new();
+    let len = unescape_json_string_into(raw_with_quotes, &mut out)?.len();
+    if out.is_empty() && len != 0 {
+        return Ok(raw_with_quotes[1..1 + len].to_owned());
+    }
+    Ok(out)
+}
+
+/// Compute the decoded UTF-8 byte length of a quoted RFC 8259 JSON string
+/// literal (including leading and trailing `"`) without allocating.
+pub fn decoded_json_string_len(raw_with_quotes: &str) -> Result<usize, TapeError> {
+    let bytes = raw_with_quotes.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' {
+        return Err(unexpected_token(0, "expected JSON string"));
+    }
+    let mut cursor = scan_plain_string(bytes, 1);
+    let mut decoded_len = cursor - 1;
+    match bytes.get(cursor).copied() {
+        Some(b'"') if cursor + 1 == bytes.len() => return Ok(decoded_len),
+        Some(b'"') => return Err(trailing_characters(cursor + 1)),
+        Some(b'\\') => {}
+        Some(_) => return Err(control_char_error(cursor)),
+        None => return Err(unexpected_eof(cursor)),
+    }
+    loop {
+        cursor += 1;
+        let Some(&esc) = bytes.get(cursor) else {
+            return Err(unexpected_eof(cursor));
+        };
+        if esc == b'u' {
+            let (ch, next) = decode_unicode_escape(bytes, cursor)?;
+            decoded_len += ch.len_utf8();
+            cursor = next;
+        } else {
+            match esc {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                    decoded_len += 1;
+                    cursor += 1;
+                }
+                _ => return Err(invalid_escape(cursor)),
+            }
+        }
+        let stop = scan_plain_string(bytes, cursor);
+        decoded_len += stop - cursor;
+        match bytes.get(stop).copied() {
+            Some(b'"') if stop + 1 == bytes.len() => return Ok(decoded_len),
+            Some(b'"') => return Err(trailing_characters(stop + 1)),
+            Some(b'\\') => cursor = stop,
+            Some(_) => return Err(control_char_error(stop)),
+            None => return Err(unexpected_eof(stop)),
+        }
     }
 }
 

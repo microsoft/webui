@@ -346,12 +346,30 @@ mod tests {
     #[test]
     fn unescape_json_string_handles_escapes_and_surrogates() {
         assert_eq!(crate::unescape_json_string(r#""plain""#).unwrap(), "plain");
+        let complex = r#""a\nb\t\"\\\/\u0041\ud83d\ude42""#;
+        let expected = "a\nb\t\"\\/A🙂";
+        assert_eq!(crate::unescape_json_string(complex).unwrap(), expected);
         assert_eq!(
-            crate::unescape_json_string(r#""a\nb\t\"\\\/\u0041\ud83d\ude42""#).unwrap(),
-            "a\nb\t\"\\/A🙂"
+            crate::decoded_json_string_len(complex).unwrap(),
+            expected.len()
         );
+        assert_eq!(crate::decoded_json_string_len(r#""plain""#).unwrap(), 5);
+        assert_eq!(crate::decoded_json_string_len(r#""""#).unwrap(), 0);
+        let mut scratch = String::with_capacity(64);
+        let ptr = scratch.as_ptr();
+        assert_eq!(
+            crate::unescape_json_string_into(r#""plain""#, &mut scratch).unwrap(),
+            "plain"
+        );
+        assert_eq!(
+            crate::unescape_json_string_into(complex, &mut scratch).unwrap(),
+            expected
+        );
+        assert_eq!(scratch.as_ptr(), ptr);
         assert!(crate::unescape_json_string(r#""unterminated"#).is_err());
         assert!(crate::unescape_json_string(r#""\ud800""#).is_err());
+        assert!(crate::decoded_json_string_len(r#""unterminated"#).is_err());
+        assert!(crate::decoded_json_string_len(r#""\ud800""#).is_err());
     }
 
     #[test]

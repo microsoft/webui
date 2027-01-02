@@ -34,22 +34,37 @@ pub(super) fn validate_json(json: &str) -> RawJsonResult<()> {
     finish(bytes, end)
 }
 
+/// Borrowed or scratch-decoded JSON object key handed to `visit_object`
+/// callbacks so discarded escaped keys reuse one scratch buffer without
+/// per-member heap allocations.
+pub(crate) enum RawKey<'a, 'b> {
+    Borrowed(&'a str),
+    Decoded(&'b str),
+}
+
+impl<'a> RawKey<'a, '_> {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Decoded(s) => s,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_cow(self) -> Cow<'a, str> {
+        match self {
+            Self::Borrowed(s) => Cow::Borrowed(s),
+            Self::Decoded(s) => Cow::Owned(s.to_owned()),
+        }
+    }
+}
+
 // Validate every member, including discarded values, as we find its bounds.
 // Do not ask serde to walk a second time just to borrow the original spelling.
 pub(crate) fn visit_object<'a>(
     json: &'a str,
-    visit: impl FnMut(Cow<'a, str>, &'a str),
-) -> RawJsonResult<()> {
-    visit_object_with_key_limit(json, usize::MAX, visit)
-}
-
-/// Visit direct object members while skipping string unescaping for keys whose
-/// raw JSON token exceeds `max_encoded_key` bytes. Discarded sibling values are
-/// skipped in-place with zero heap allocation.
-pub(crate) fn visit_object_with_key_limit<'a>(
-    json: &'a str,
-    max_encoded_key: usize,
-    mut visit: impl FnMut(Cow<'a, str>, &'a str),
+    mut visit: impl FnMut(RawKey<'a, '_>, &'a str),
 ) -> RawJsonResult<()> {
     let bytes = json.as_bytes();
     let mut i = skip_ws(bytes, 0);
@@ -60,21 +75,20 @@ pub(crate) fn visit_object_with_key_limit<'a>(
     if bytes.get(i) == Some(&b'}') {
         return finish(bytes, i + 1);
     }
+    let mut key_scratch = String::new();
     loop {
         let (after_key, start) = scan_object_key_colon(json, i)?;
         let end = scan_value(json, start, 1)?;
-        if after_key - i <= max_encoded_key {
-            let name = &json[i + 1..after_key - 1];
-            let key = if name.contains('\\') {
-                Cow::Owned(
-                    webui_state::unescape_json_string(&json[i..after_key])
-                        .map_err(|_| RawJsonError::InvalidValue)?,
-                )
-            } else {
-                Cow::Borrowed(name)
-            };
-            visit(key, &json[start..end]);
-        }
+        let name = &json[i + 1..after_key - 1];
+        let key = if name.contains('\\') {
+            let decoded =
+                webui_state::unescape_json_string_into(&json[i..after_key], &mut key_scratch)
+                    .map_err(|_| RawJsonError::InvalidValue)?;
+            RawKey::Decoded(decoded)
+        } else {
+            RawKey::Borrowed(name)
+        };
+        visit(key, &json[start..end]);
         i = skip_ws(bytes, end);
         match bytes.get(i) {
             Some(b',') => i = skip_ws(bytes, i + 1),
@@ -84,39 +98,35 @@ pub(crate) fn visit_object_with_key_limit<'a>(
     }
 }
 
-/// Visit direct elements of a JSON array, returning the total element count.
-/// Unselected elements are skipped in-place with zero heap allocation.
 #[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
-pub(crate) fn visit_array<'a>(
-    json: &'a str,
-    mut visit: impl FnMut(usize, &'a str),
-) -> RawJsonResult<usize> {
-    let bytes = json.as_bytes();
-    let mut i = skip_ws(bytes, 0);
-    if bytes.get(i) != Some(&b'[') {
+#[inline]
+pub(crate) fn skip_ws_str(input: &str) -> &str {
+    &input[skip_ws(input.as_bytes(), 0)..]
+}
+
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+#[inline]
+pub(crate) fn take_value<'a>(input: &mut &'a str) -> RawJsonResult<&'a str> {
+    let bytes = input.as_bytes();
+    let start = skip_ws(bytes, 0);
+    let end = scan_value(input, start, 0)?;
+    let span = &input[start..end];
+    *input = &input[end..];
+    Ok(span)
+}
+
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+#[inline]
+pub(crate) fn take_string<'a>(input: &mut &'a str) -> RawJsonResult<&'a str> {
+    let bytes = input.as_bytes();
+    let start = skip_ws(bytes, 0);
+    if bytes.get(start) != Some(&b'"') {
         return Err(invalid_value());
     }
-    i = skip_ws(bytes, i + 1);
-    if bytes.get(i) == Some(&b']') {
-        finish(bytes, i + 1)?;
-        return Ok(0);
-    }
-    let mut index = 0usize;
-    loop {
-        let start = i;
-        let end = scan_value(json, start, 1)?;
-        visit(index, &json[start..end]);
-        index += 1;
-        i = skip_ws(bytes, end);
-        match bytes.get(i) {
-            Some(b',') => i = skip_ws(bytes, i + 1),
-            Some(b']') => {
-                finish(bytes, i + 1)?;
-                return Ok(index);
-            }
-            _ => return Err(invalid_value()),
-        }
-    }
+    let end = scan_string(input, start)?;
+    let span = &input[start..end];
+    *input = &input[end..];
+    Ok(span)
 }
 
 fn finish(bytes: &[u8], end: usize) -> RawJsonResult<()> {
@@ -417,7 +427,7 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let input = r#" { "label" : [ "a,b", {"n":-0.0e+5} ] , "\u0061" : true } "#;
         let mut fields = Vec::new();
-        visit_object(input, |name, value| fields.push((name, value)))?;
+        visit_object(input, |name, value| fields.push((name.into_cow(), value)))?;
         assert!(matches!(fields[0].0, Cow::Borrowed("label")));
         assert_eq!(fields[0].1, r#"[ "a,b", {"n":-0.0e+5} ]"#);
         assert_eq!(fields[1], (Cow::Borrowed("a"), "true"));

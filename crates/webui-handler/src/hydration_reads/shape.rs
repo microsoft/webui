@@ -62,10 +62,10 @@ impl<'a> ReadSelection<'a> {
     /// Project one validated top-level event-read root directly into `out`,
     /// preserving verbatim raw JSON leaf spellings and whole repeat collections.
     ///
-    /// Walks only selected JSON spans via `raw_json` without parsing `raw` into
-    /// a `JsonTape`: whole event roots copy `raw` verbatim in O(scopes) and
-    /// unselected siblings/elements are skipped in-place with O(compiled_paths)
-    /// scratch memory.
+    /// Performs a single O(bytes) cursor pass over `raw` bounded by compiled
+    /// read slots (`O(compiled_paths)` scratch), reusing one key-decoding
+    /// scratch buffer and counting `.length` without allocating for large
+    /// escaped strings.
     ///
     /// Returns `Ok(true)` when `key` was projected as an event-read root, or
     /// `Ok(false)` when `key` is not in this narrow selection.
@@ -88,25 +88,15 @@ impl<'a> ReadSelection<'a> {
         expander
             .todo
             .extend(selectors.iter().copied().map(Read::scope));
-        let compact_lengths = self.can_compact_strings(key);
-        let mut frames: Vec<RawFrame<'a, '_>> = Vec::new();
-        descend_raw(&mut expander, compact_lengths, raw, 0, (&mut frames, out))?;
-        while let Some(frame) = frames.last_mut() {
-            let start = expander.todo.len();
-            if let Some(child_raw) = frame.next(&mut expander.todo, out)? {
-                descend_raw(
-                    &mut expander,
-                    compact_lengths,
-                    child_raw,
-                    start,
-                    (&mut frames, out),
-                )?;
-            } else {
-                frame.close(out);
-                expander.todo.truncate(frame.start);
-                frames.pop();
-            }
+        let (full, _) = expander.expand(0)?;
+        if full {
+            out.extend_from_slice(raw.as_bytes());
+            return Ok(true);
         }
+        let (mut slots, compact_lengths) =
+            build_raw_slots(self.protocol, &expander.todo, self.can_compact_strings(key));
+        scan_raw_slots(raw, &mut slots, compact_lengths)?;
+        emit_raw_slots(&slots, out)?;
         Ok(true)
     }
 
@@ -323,243 +313,321 @@ impl<'a> ScopeExpander<'a, '_> {
     }
 }
 
-struct RawFrame<'a, 's> {
-    start: usize,
-    kind: RawFrameKind<'a, 's>,
+#[derive(Default)]
+struct RawSlot<'a, 's> {
+    fields: Vec<(&'a str, usize)>,
+    indices: Vec<(usize, usize)>,
+    max_encoded_key: usize,
+    whole: bool,
+    remaining: usize,
+    value: RawShape<'s>,
 }
 
-enum RawFrameKind<'a, 's> {
-    Object {
-        entries: Vec<(&'a str, &'s str, usize, usize)>,
-        cursor: usize,
-        first: bool,
-    },
-    Array {
-        entries: Vec<(usize, &'s str, usize, usize)>,
-        cursor: usize,
-        len: usize,
-        index: usize,
-    },
-}
+impl<'a> RawSlot<'a, '_> {
+    #[inline]
+    fn get_field(&self, key: &str) -> Option<usize> {
+        self.fields
+            .binary_search_by(|&(k, _)| k.cmp(key))
+            .ok()
+            .map(|pos| self.fields[pos].1)
+    }
 
-impl<'a, 's> RawFrame<'a, 's> {
-    fn next(&mut self, todo: &mut Vec<Read<'a>>, out: &mut Vec<u8>) -> Result<Option<&'s str>> {
-        match &mut self.kind {
-            RawFrameKind::Object {
-                entries,
-                cursor,
-                first,
-            } => {
-                let Some(&(name, raw, rs, re)) = entries.get(*cursor) else {
-                    return Ok(None);
-                };
-                *cursor += 1;
-                write_field(out, first, name)?;
-                for i in rs..re {
-                    todo.push(todo[i].child());
-                }
-                Ok(Some(raw))
+    #[inline]
+    fn field_or_insert(&mut self, key: &'a str, next: usize) -> usize {
+        match self.fields.binary_search_by(|&(k, _)| k.cmp(key)) {
+            Ok(pos) => self.fields[pos].1,
+            Err(pos) => {
+                self.fields.insert(pos, (key, next));
+                next
             }
-            RawFrameKind::Array {
-                entries,
-                cursor,
-                len,
-                index,
-            } => {
-                while *index < *len {
-                    if *index != 0 {
+        }
+    }
+
+    #[inline]
+    fn get_index(&self, index: usize) -> Option<usize> {
+        self.indices
+            .binary_search_by_key(&index, |&(k, _)| k)
+            .ok()
+            .map(|pos| self.indices[pos].1)
+    }
+
+    #[inline]
+    fn insert_index(&mut self, index: usize, child: usize) {
+        match self.indices.binary_search_by_key(&index, |&(k, _)| k) {
+            Ok(pos) => self.indices[pos].1 = child,
+            Err(pos) => self.indices.insert(pos, (index, child)),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+enum RawShape<'s> {
+    #[default]
+    Missing,
+    Leaf(&'s str),
+    StringLength(usize),
+    Object,
+    Array(usize),
+}
+
+fn build_raw_slots<'a, 's>(
+    protocol: &'a CompactProtocol,
+    reads: &[Read<'a>],
+    mut compact_lengths: bool,
+) -> (Vec<RawSlot<'a, 's>>, bool) {
+    let mut slots = vec![RawSlot::default()];
+    for read in reads {
+        let mut parent = 0usize;
+        let mut prev_key = "";
+        let mut truncated = false;
+        for field in read.path {
+            if slots[parent].whole {
+                if prev_key == "length" {
+                    compact_lengths = false;
+                }
+                truncated = true;
+                break;
+            }
+            let key = protocol.str(field.key);
+            let next = slots.len();
+            slots[parent].max_encoded_key = slots[parent]
+                .max_encoded_key
+                .max(key.len().saturating_mul(6).saturating_add(2));
+            let child = slots[parent].field_or_insert(key, next);
+            if let Some(i) = field.array_index_opt() {
+                slots[parent].insert_index(i as usize, child);
+            }
+            if child == next {
+                slots.push(RawSlot::default());
+            }
+            parent = child;
+            prev_key = key;
+        }
+        if !truncated {
+            if prev_key == "length" && !slots[parent].fields.is_empty() {
+                compact_lengths = false;
+            }
+            slots[parent].whole = true;
+            slots[parent].fields.clear();
+            slots[parent].indices.clear();
+        }
+    }
+    (slots, compact_lengths)
+}
+
+fn scan_raw_slots<'s>(
+    mut input: &'s str,
+    slots: &mut [RawSlot<'_, 's>],
+    compact: bool,
+) -> Result<()> {
+    use crate::route_handler::raw_json;
+
+    let mut stack: Vec<usize> = Vec::new();
+    let mut key_scratch = String::new();
+    let mut selected = Some(0usize);
+    loop {
+        input = raw_json::skip_ws_str(input);
+        if let Some(id) = selected {
+            slots[id].remaining = input.len();
+            let byte = *input.as_bytes().first().ok_or_else(invalid_raw_end)?;
+            match byte {
+                b'{' | b'[' if !slots[id].fields.is_empty() => {
+                    slots[id].value = if byte == b'{' {
+                        RawShape::Object
+                    } else {
+                        RawShape::Array(0)
+                    };
+                    input = &input[1..];
+                    stack.push(id);
+                }
+                _ => {
+                    let value = raw_json::take_value(&mut input)
+                        .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?;
+                    slots[id].value = raw_scalar_shape(value, slots, id, compact)?;
+                }
+            }
+        } else {
+            raw_json::take_value(&mut input)
+                .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?;
+        }
+        match advance_raw_container(&mut input, &mut stack, slots, &mut key_scratch)? {
+            Some(next) => selected = next,
+            None => {
+                if !raw_json::skip_ws_str(input).is_empty() {
+                    return Err(invalid_raw_end());
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn advance_raw_container(
+    input: &mut &str,
+    stack: &mut Vec<usize>,
+    slots: &mut [RawSlot<'_, '_>],
+    key_scratch: &mut String,
+) -> Result<Option<Option<usize>>> {
+    use crate::route_handler::raw_json;
+
+    loop {
+        let Some(&parent) = stack.last() else {
+            return Ok(None);
+        };
+        *input = raw_json::skip_ws_str(input);
+        match input.as_bytes().first().copied() {
+            Some(b'}') if matches!(slots[parent].value, RawShape::Object) => {
+                *input = &input[1..];
+                stack.pop();
+                continue;
+            }
+            Some(b']') if matches!(slots[parent].value, RawShape::Array(_)) => {
+                *input = &input[1..];
+                stack.pop();
+                continue;
+            }
+            Some(b',') => {
+                *input = raw_json::skip_ws_str(&input[1..]);
+            }
+            _ => {}
+        }
+        let next = match &mut slots[parent].value {
+            RawShape::Object => {
+                let key_tok = raw_json::take_string(input)
+                    .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?;
+                *input = raw_json::skip_ws_str(input);
+                if !input.starts_with(':') {
+                    return Err(invalid_raw_end());
+                }
+                *input = &input[1..];
+                if key_tok.len() > slots[parent].max_encoded_key {
+                    None
+                } else {
+                    let key = webui_state::unescape_json_string_into(key_tok, key_scratch)
+                        .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?;
+                    slots[parent].get_field(key)
+                }
+            }
+            RawShape::Array(len) => {
+                let index = *len;
+                *len += 1;
+                slots[parent].get_index(index)
+            }
+            _ => return Err(invalid_raw_end()),
+        };
+        return Ok(Some(next));
+    }
+}
+
+fn raw_scalar_shape<'s>(
+    raw: &'s str,
+    slots: &[RawSlot<'_, '_>],
+    id: usize,
+    compact: bool,
+) -> Result<RawShape<'s>> {
+    let slot = &slots[id];
+    if slot.fields.is_empty() {
+        return Ok(RawShape::Leaf(raw));
+    }
+    if raw.starts_with('"')
+        && slot
+            .get_field("length")
+            .is_some_and(|child| slots[child].fields.is_empty())
+    {
+        if compact && slot.fields.len() == 1 && compact_string_length(raw.len().saturating_sub(2)) {
+            let len = webui_state::decoded_json_string_len(raw)
+                .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?;
+            if compact_string_length(len) {
+                return Ok(RawShape::StringLength(len));
+            }
+        }
+        return Ok(RawShape::Leaf(raw));
+    }
+    Ok(RawShape::Leaf("null"))
+}
+
+enum RawWrite<'a> {
+    Node(usize),
+    Field(&'a str),
+    Close(u8),
+    Nulls(usize),
+}
+
+fn emit_raw_slots(slots: &[RawSlot<'_, '_>], out: &mut Vec<u8>) -> Result<()> {
+    let mut stack = vec![RawWrite::Node(0)];
+    while let Some(write) = stack.pop() {
+        match write {
+            RawWrite::Close(byte) => {
+                if out.last() == Some(&b',') {
+                    out.pop();
+                }
+                out.extend_from_slice(&[byte, b',']);
+            }
+            RawWrite::Field(key) => {
+                write_json_str(out, key);
+                out.push(b':');
+            }
+            RawWrite::Nulls(count) => {
+                for _ in 0..count {
+                    out.extend_from_slice(b"null,");
+                }
+            }
+            RawWrite::Node(id) => {
+                let slot = &slots[id];
+                let present = |child: usize| {
+                    slots[child].remaining != 0 && slots[child].remaining < slot.remaining
+                };
+                match slot.value {
+                    RawShape::Leaf(raw) => {
+                        out.extend_from_slice(raw.as_bytes());
                         out.push(b',');
                     }
-                    let cur = *index;
-                    *index += 1;
-                    if let Some(&(target, elem_raw, rs, re)) = entries.get(*cursor) {
-                        if target == cur {
-                            *cursor += 1;
-                            for i in rs..re {
-                                todo.push(todo[i].child());
-                            }
-                            return Ok(Some(elem_raw));
+                    RawShape::StringLength(len) => {
+                        write_string_length_json(out, len);
+                        out.push(b',');
+                    }
+                    RawShape::Missing => return Err(invalid_raw_end()),
+                    RawShape::Object => {
+                        out.push(b'{');
+                        stack.push(RawWrite::Close(b'}'));
+                        for &(key, child) in slot
+                            .fields
+                            .iter()
+                            .rev()
+                            .filter(|(_, child)| present(*child))
+                        {
+                            stack.push(RawWrite::Node(child));
+                            stack.push(RawWrite::Field(key));
                         }
                     }
-                    out.extend_from_slice(b"null");
+                    RawShape::Array(len) => {
+                        out.push(b'[');
+                        stack.push(RawWrite::Close(b']'));
+                        let mut end = len;
+                        let bound = slot.indices.partition_point(|&(idx, _)| idx < len);
+                        for &(index, child) in slot.indices[..bound]
+                            .iter()
+                            .rev()
+                            .filter(|(_, child)| present(*child))
+                        {
+                            stack.push(RawWrite::Nulls(end - index - 1));
+                            stack.push(RawWrite::Node(child));
+                            end = index;
+                        }
+                        stack.push(RawWrite::Nulls(end));
+                    }
                 }
-                Ok(None)
             }
         }
     }
-
-    fn close(&self, out: &mut Vec<u8>) {
-        match self.kind {
-            RawFrameKind::Object { .. } => out.push(b'}'),
-            RawFrameKind::Array { .. } => out.push(b']'),
-        }
-    }
-}
-
-fn descend_raw<'a, 's>(
-    expander: &mut ScopeExpander<'a, '_>,
-    compact_lengths: bool,
-    raw: &'s str,
-    start: usize,
-    work: (&mut Vec<RawFrame<'a, 's>>, &mut Vec<u8>),
-) -> Result<()> {
-    let (frames, out) = work;
-    let (full, _) = expander.expand(start)?;
-    if full {
-        expander.todo.truncate(start);
-        out.extend_from_slice(raw.as_bytes());
-        return Ok(());
-    }
-    let val = raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'));
-    match val.as_bytes().first().copied() {
-        Some(b'{') => descend_raw_object(expander, val, start, (frames, out)),
-        Some(b'[') => descend_raw_array(expander, val, start, (frames, out)),
-        Some(b'"') => {
-            write_raw_string_projection(expander, compact_lengths, (raw, val), start, out)
-        }
-        _ => {
-            expander.todo.truncate(start);
-            out.extend_from_slice(b"null");
-            Ok(())
-        }
-    }
-}
-
-fn descend_raw_object<'a, 's>(
-    expander: &mut ScopeExpander<'a, '_>,
-    val: &'s str,
-    start: usize,
-    (frames, out): (&mut Vec<RawFrame<'a, 's>>, &mut Vec<u8>),
-) -> Result<()> {
-    let protocol = expander.protocol;
-    crate::small_sort::sort_by_key(&mut expander.todo[start..], |read| read.head(protocol));
-    let end = expander.todo.len();
-    let mut keys: Vec<(&'a str, usize, usize)> = Vec::new();
-    let mut max_encoded_key = 0usize;
-    let mut i = start;
-    while i < end {
-        let head = expander.todo[i].head(protocol);
-        let run_len = expander.todo[i..end].partition_point(|r| r.head(protocol) == head);
-        if let Some(name) = head {
-            max_encoded_key = max_encoded_key.max(name.len().saturating_mul(6).saturating_add(2));
-            keys.push((name, i, i + run_len));
-        }
-        i += run_len;
-    }
-    if keys.is_empty() {
-        expander.todo.truncate(start);
-        out.extend_from_slice(b"{}");
-        return Ok(());
-    }
-    let mut spans: Vec<Option<&'s str>> = vec![None; keys.len()];
-    crate::route_handler::raw_json::visit_object_with_key_limit(val, max_encoded_key, |k, v| {
-        if let Ok(pos) = keys.binary_search_by(|&(name, _, _)| name.cmp(k.as_ref())) {
-            spans[pos] = Some(v);
-        }
-    })
-    .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?;
-    let entries = keys
-        .into_iter()
-        .zip(spans)
-        .filter_map(|((name, rs, re), span)| span.map(|v| (name, v, rs, re)))
-        .collect();
-    out.push(b'{');
-    frames.push(RawFrame {
-        start,
-        kind: RawFrameKind::Object {
-            entries,
-            cursor: 0,
-            first: true,
-        },
-    });
+    out.pop();
     Ok(())
 }
 
-fn descend_raw_array<'a, 's>(
-    expander: &mut ScopeExpander<'a, '_>,
-    val: &'s str,
-    start: usize,
-    (frames, out): (&mut Vec<RawFrame<'a, 's>>, &mut Vec<u8>),
-) -> Result<()> {
-    crate::small_sort::sort_by_key(&mut expander.todo[start..], |read| read.array_slot());
-    let end = expander.todo.len();
-    let mut indices: Vec<(usize, usize, usize)> = Vec::new();
-    let mut i = start;
-    while i < end {
-        let slot = expander.todo[i].array_slot();
-        let run_len = expander.todo[i..end].partition_point(|r| r.array_slot() == slot);
-        if let Some(idx) = expander.todo[i]
-            .path
-            .first()
-            .and_then(|field| field.array_index_opt())
-        {
-            indices.push((idx as usize, i, i + run_len));
-        }
-        i += run_len;
-    }
-    let mut spans: Vec<Option<&'s str>> = vec![None; indices.len()];
-    let len = crate::route_handler::raw_json::visit_array(val, |idx, elem| {
-        if let Ok(pos) = indices.binary_search_by_key(&idx, |&(target, _, _)| target) {
-            spans[pos] = Some(elem);
-        }
-    })
-    .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?;
-    let entries = indices
-        .into_iter()
-        .zip(spans)
-        .filter_map(|((idx, rs, re), span)| span.map(|v| (idx, v, rs, re)))
-        .collect();
-    out.push(b'[');
-    frames.push(RawFrame {
-        start,
-        kind: RawFrameKind::Array {
-            entries,
-            cursor: 0,
-            len,
-            index: 0,
-        },
-    });
-    Ok(())
-}
-
-fn write_raw_string_projection(
-    expander: &mut ScopeExpander<'_, '_>,
-    compact_lengths: bool,
-    spans: (&str, &str),
-    start: usize,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    let (raw, val) = spans;
-    let protocol = expander.protocol;
-    let reads = &expander.todo[start..];
-    if reads.iter().any(|r| r.reads_length(protocol)) {
-        let raw_inner_len = val.len().saturating_sub(2);
-        let compact_len = if compact_lengths
-            && reads.iter().all(|r| r.reads_length(protocol))
-            && compact_string_length(raw_inner_len)
-        {
-            let decoded_len = if val.contains('\\') {
-                webui_state::unescape_json_string(val)
-                    .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?
-                    .len()
-            } else {
-                raw_inner_len
-            };
-            compact_string_length(decoded_len).then_some(decoded_len)
-        } else {
-            None
-        };
-        expander.todo.truncate(start);
-        if let Some(len) = compact_len {
-            write_string_length_json(out, len);
-        } else {
-            out.extend_from_slice(raw.as_bytes());
-        }
-    } else {
-        expander.todo.truncate(start);
-        out.extend_from_slice(b"null");
-    }
-    Ok(())
+#[cold]
+#[inline(never)]
+fn invalid_raw_end() -> HandlerError {
+    crate::route_handler::invalid_state_json("unexpected token in JSON value")
 }
 
 struct Walk<'a, 's, 'o> {
