@@ -161,9 +161,10 @@ pub(crate) fn element_child_namespaces(
     }
     let bytes = html.as_bytes();
     let len = bytes.len();
-    let mut ns_stack: Vec<(&str, HtmlStartNs)> = Vec::with_capacity(8);
+    // Each stack frame is `(tag_name, child_namespace, is_html_inert_template)`.
+    let mut ns_stack: Vec<(&str, HtmlStartNs, bool)> = Vec::with_capacity(8);
     if start_ns != HtmlStartNs::Html {
-        ns_stack.push(("", start_ns));
+        ns_stack.push(("", start_ns, false));
     }
     let mut template_depth = 0usize;
     let mut i = 0usize;
@@ -176,7 +177,7 @@ pub(crate) fn element_child_namespaces(
             i = find_comment_end(bytes, i + 4);
             continue;
         }
-        let cur_ns = ns_stack.last().map_or(HtmlStartNs::Html, |&(_, ns)| ns);
+        let cur_ns = ns_stack.last().map_or(HtmlStartNs::Html, |&(_, ns, _)| ns);
         if i + 9 <= len
             && &bytes[i..i + 9] == b"<![CDATA["
             && matches!(
@@ -194,10 +195,9 @@ pub(crate) fn element_child_namespaces(
         if i + 1 < len && bytes[i + 1] == b'/' {
             let end = find_gt_end(bytes, i + 2);
             let close_name = extract_tag_name(html, i + 2, end);
-            if close_name.eq_ignore_ascii_case("template") && template_depth > 0 {
-                template_depth -= 1;
+            if !close_name.is_empty() {
+                pop_element_ns_frame(&mut ns_stack, close_name, &mut template_depth);
             }
-            pop_namespace(&mut ns_stack, close_name);
             i = end;
             continue;
         }
@@ -213,20 +213,53 @@ pub(crate) fn element_child_namespaces(
         i = next_i;
         let html_void = !own_foreign && is_void_element(tag_name);
         let is_template = tag_name.eq_ignore_ascii_case("template");
-        if !self_closing && !html_void {
+        let is_html_template = !own_foreign && is_template;
+        // HTML5 §13.2.5.40 ignores `/` on non-void HTML `<template />` start tags,
+        // while foreign `<svg><template />` honors self-closing per §13.2.6.5.
+        let effective_self_closing = self_closing && !is_html_template;
+        if !effective_self_closing && !html_void {
             if !own_foreign && is_rawtext_or_rcdata(tag_name) {
                 i = find_rawtext_end(html, i, tag_name);
             } else {
-                if is_template {
+                if is_html_template {
                     template_depth += 1;
                 }
                 if is_template || child_ns != cur_ns || cur_ns != HtmlStartNs::Html {
-                    ns_stack.push((tag_name, child_ns));
+                    ns_stack.push((tag_name, child_ns, is_html_template));
                 }
             }
         }
     }
     (template_depth == 0).then_some(elem_ns)
+}
+
+/// Pop matching namespace frame per WHATWG HTML5 §13.2.6.4.18: non-`template`
+/// end tags never cross an open HTML `<template>` scope barrier.
+fn pop_element_ns_frame(
+    ns_stack: &mut Vec<(&str, HtmlStartNs, bool)>,
+    close_name: &str,
+    template_depth: &mut usize,
+) {
+    let is_template_close = close_name.eq_ignore_ascii_case("template");
+    let mut pos = None;
+    for idx in (0..ns_stack.len()).rev() {
+        let (name, _, is_html_tpl) = ns_stack[idx];
+        if !name.is_empty() && name.eq_ignore_ascii_case(close_name) {
+            pos = Some(idx);
+            break;
+        }
+        if !is_template_close && is_html_tpl {
+            break;
+        }
+    }
+    if let Some(pos) = pos {
+        for &(_, _, is_html_tpl) in &ns_stack[pos..] {
+            if is_html_tpl {
+                *template_depth -= 1;
+            }
+        }
+        ns_stack.truncate(pos);
+    }
 }
 
 fn find_comment_end(bytes: &[u8], mut i: usize) -> usize {
@@ -781,6 +814,56 @@ mod tests {
         assert_eq!(
             element_child_namespaces(r#"<template><svg></svg>"#, HtmlStartNs::Html),
             None
+        );
+        // Foreign `<svg><template>` is an SVG element whose children remain live DOM,
+        // and closing a foreign `</template>` inside an outer HTML `<template>` must
+        // not prematurely close the outer inert HTML `<template>`.
+        assert_eq!(
+            element_child_namespaces(
+                r#"<svg><template><rect/></template><circle/></svg>"#,
+                HtmlStartNs::Html,
+            ),
+            Some(vec![
+                HtmlStartNs::Html,
+                HtmlStartNs::Svg,
+                HtmlStartNs::Svg,
+                HtmlStartNs::Svg,
+                HtmlStartNs::Svg,
+            ])
+        );
+        assert_eq!(
+            element_child_namespaces(
+                r#"<template><svg><template><path/></template></svg></template><div></div>"#,
+                HtmlStartNs::Html,
+            ),
+            Some(vec![
+                HtmlStartNs::Html,
+                HtmlStartNs::Html,
+                HtmlStartNs::Html,
+            ])
+        );
+        // Non-template end tags cannot close ancestors across an open HTML `<template>` barrier,
+        // and HTML `<template />` ignores `/` (leaving an unclosed template) while foreign
+        // `<svg><template />` honors self-closing.
+        assert_eq!(
+            element_child_namespaces(
+                r#"<svg><foreignObject><template><p></p></foreignObject><circle/></svg>"#,
+                HtmlStartNs::Html,
+            ),
+            None
+        );
+        assert_eq!(
+            element_child_namespaces(r#"<template /><div></div>"#, HtmlStartNs::Html),
+            None
+        );
+        assert_eq!(
+            element_child_namespaces(r#"<svg><template /><circle/></svg>"#, HtmlStartNs::Html,),
+            Some(vec![
+                HtmlStartNs::Html,
+                HtmlStartNs::Svg,
+                HtmlStartNs::Svg,
+                HtmlStartNs::Svg,
+            ])
         );
     }
 }

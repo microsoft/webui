@@ -9,7 +9,7 @@ use webui_protocol::{ConditionExpr, VirtualAnchor, VirtualContainerKind, Virtual
 
 use super::{
     condition_plan, emit_js_event_args, emit_js_string, parse_marker_index, reactive_plan,
-    EventArg, FragmentElement, FragmentNode,
+    EventArg, FragmentElement, FragmentNode, MarkupNamespace,
 };
 use crate::virtual_repeat::{
     invalid_host_container_error, is_unsupported_virtual_parent,
@@ -130,7 +130,7 @@ struct AncestorFrame<'a> {
 }
 
 enum WalkStep<'a> {
-    Enter(&'a FragmentNode),
+    Enter(&'a FragmentNode, MarkupNamespace),
     Exit,
 }
 
@@ -139,7 +139,7 @@ enum WalkStep<'a> {
 /// capture inherited DOM contexts for conditional child blocks.
 pub(super) fn finalize_virtual_plans(
     component: &str,
-    nodes: &[FragmentNode],
+    (nodes, initial_namespace): (&[FragmentNode], MarkupNamespace),
     plans: &mut [CompiledVirtualPlan],
     inherited: &InheritedVirtualContext,
     capture_cond_contexts: bool,
@@ -147,7 +147,11 @@ pub(super) fn finalize_virtual_plans(
     if plans.is_empty() && !capture_cond_contexts {
         return Ok(Vec::new());
     }
-    let mut stack: Vec<WalkStep<'_>> = nodes.iter().rev().map(WalkStep::Enter).collect();
+    let mut stack: Vec<WalkStep<'_>> = nodes
+        .iter()
+        .rev()
+        .map(|node| WalkStep::Enter(node, initial_namespace))
+        .collect();
     let mut ancestors: Vec<AncestorFrame<'_>> = Vec::new();
     let mut cond_contexts: Vec<(usize, InheritedVirtualContext)> = Vec::new();
     let mut element_cursor = 0usize;
@@ -157,18 +161,27 @@ pub(super) fn finalize_virtual_plans(
             WalkStep::Exit => {
                 ancestors.pop();
             }
-            WalkStep::Enter(FragmentNode::Element(element)) => {
+            WalkStep::Enter(FragmentNode::Element(element), ns) => {
                 element_cursor += 1;
                 let frame = build_ancestor_frame(element_cursor, element);
                 ancestors.push(frame);
                 stack.push(WalkStep::Exit);
-                if !element.tag_name.eq_ignore_ascii_case("template") {
+                let is_inert_html_template =
+                    ns.is_html_context() && element.tag_name.eq_ignore_ascii_case("template");
+                if !is_inert_html_template {
+                    let child_ns = ns.child_for_element(
+                        &element.tag_name,
+                        element
+                            .attrs
+                            .iter()
+                            .map(|attr| (attr.name.as_str(), attr.value.as_deref())),
+                    );
                     for child in element.children.iter().rev() {
-                        stack.push(WalkStep::Enter(child));
+                        stack.push(WalkStep::Enter(child, child_ns));
                     }
                 }
             }
-            WalkStep::Enter(FragmentNode::Comment(data)) => {
+            WalkStep::Enter(FragmentNode::Comment(data), _) => {
                 if let Some(repeat_idx) = parse_marker_index(data, "r:") {
                     if let Some(plan) = plans.iter_mut().find(|p| p.repeat_index == repeat_idx) {
                         resolve_plan_context(component, plan, &ancestors, inherited)?;
@@ -179,7 +192,7 @@ pub(super) fn finalize_virtual_plans(
                     }
                 }
             }
-            WalkStep::Enter(_) => {}
+            WalkStep::Enter(_, _) => {}
         }
     }
 

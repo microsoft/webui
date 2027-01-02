@@ -339,35 +339,30 @@ fn forwarded_props_and_hydration_reads_track_static_and_dynamic_messages() -> cr
 }
 
 #[test]
-fn inert_template_does_not_leak_static_i18n_inits() -> crate::Result<()> {
-    let html = r#"<div><template><p>{{@inert}}</p></template><span>{{@live}}</span></div>"#;
-    let json = generate_compiled_template("i18n-inert", html)?;
-    assert!(!json.contains("inert"), "{json}");
+fn inert_template_rejects_i18n_and_static_template_preserves_sibling_il_ordinals(
+) -> crate::Result<()> {
+    let static_html = r#"<div><template><p>Static</p></template><span>{{@live}}</span></div>"#;
+    let json = generate_compiled_template("i18n-inert-static", static_html)?;
     assert!(
         json.contains(r#""il":[[3,0,[{"m":{"key":"live","args":[],"slot":0}}]]]"#),
         "{json}"
     );
-    Ok(())
-}
 
-#[test]
-fn inert_template_excludes_dynamic_text_attr_events_and_paths_from_sibling() -> crate::Result<()> {
-    let html = r#"<div><template><i title="{{@greeting user}}" data-x="{{secret}}" @click="{nope(arg)}">{{@greeting user}}</i><b>Static</b></template><p>Keep</p></div>"#;
-    let json = generate_compiled_template("i18n-inert-dyn", html)?;
-    assert!(
-        json.contains(r#""h":"<div><template><i></i><b>Static</b></template><p>Keep</p></div>""#),
-        "{json}"
-    );
-    assert!(!json.contains(r#""tx":"#), "{json}");
-    assert!(!json.contains(r#""a":"#), "{json}");
-    assert!(!json.contains(r#""ag":"#), "{json}");
-    assert!(!json.contains(r#""il":"#), "{json}");
-    assert!(!json.contains(r#""eg":"#), "{json}");
-    assert!(!json.contains(r#""dp":"#), "{json}");
-    assert!(!json.contains(r#""p":"#), "{json}");
-    assert!(!json.contains(r#""tr":"#), "{json}");
-    assert!(!json.contains("greeting"), "{json}");
-    assert!(!json.contains("secret"), "{json}");
+    for html in [
+        r#"<div><template><p>{{@inert}}</p></template><span>{{@live}}</span></div>"#,
+        r#"<div><template><i title="{{@greeting user}}" data-x="{{secret}}" @click="{nope(arg)}">{{@greeting user}}</i><b>Static</b></template><p>Keep</p></div>"#,
+    ] {
+        let Err(crate::ParserError::Template(diag)) =
+            generate_compiled_template("i18n-inert-dyn", html)
+        else {
+            panic!("expected inert-template-binding diagnostic for {html}");
+        };
+        assert_eq!(
+            diag.error_code(),
+            Some(crate::codes::INERT_TEMPLATE_BINDING),
+            "{diag}"
+        );
+    }
     Ok(())
 }
 

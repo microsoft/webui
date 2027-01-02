@@ -381,19 +381,20 @@ fn ssr_and_client_preserve_whitespace_across_all_exempted_tags_and_descendants()
     assert_eq!(triple_meta.root.condition_slots[2].order, 2);
 
     // Closing a nested `<template shadowrootmode="open">` inside an enclosing inert
-    // `<template>` must keep preservation active for following directives/markup.
+    // `<template>` must keep preservation active for following static markup.
     let inert_with_nested_shadow = concat!(
         "<template>\n  <div><template shadowrootmode=\"open\">\n  <b>x</b>\n</template></div>\n",
-        "  <if condition=\"show\">\n<span>A</span>\n<span>B</span>\n</if>\n</template>",
+        "  <span>A</span>\n  <span>B</span>\n</template>",
     );
     let inert_meta = compile_to_metadata(
         "test-whitespace",
         inert_with_nested_shadow.into(),
         Vec::new(),
     )?;
+    assert_eq!(inert_meta.root.html, inert_with_nested_shadow);
     assert_eq!(
-        inert_meta.blocks[0].html,
-        "\n<span>A</span>\n<span>B</span>\n"
+        ssr_raw_text(inert_with_nested_shadow)?,
+        inert_with_nested_shadow
     );
     Ok(())
 }

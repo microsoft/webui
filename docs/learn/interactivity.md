@@ -198,8 +198,11 @@ unwrapped content directly into the component host.
 
 A sole bare top-level `<template>` explicitly selects Light DOM and is unwrapped
 even when the build fallback is Shadow. A template with attributes or
-`w-render`/`w-hydrate` is not a mode selector; nested templates remain ordinary
-inert template content.
+`w-render`/`w-hydrate` is not a mode selector. Nested HTML `<template>` elements
+remain inert static content (`HTMLTemplateElement.content`): bindings and
+`w-ref` on the `<template>` tag itself work normally, while dynamic bindings,
+directives, `w-ref`, or `@event` inside a nested inert `<template>` fail the
+build with `inert-template-binding`.
 
 **Light DOM (`--dom light`):**
 ```html

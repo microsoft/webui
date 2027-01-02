@@ -394,7 +394,6 @@ impl<'a> CompileBlocks<'a> {
             self,
             SectionCompileContext {
                 initial_namespace: namespace,
-                in_inert_template: false,
                 preserve_whitespace,
             },
             &mut block,

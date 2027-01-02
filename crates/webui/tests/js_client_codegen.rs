@@ -3363,3 +3363,497 @@ fn review_regressions_descent_order_ce_barriers_deep_ob_foreign_ns_and_breakeven
         "large 24-route graph must switch to derived _bL() when smaller than static:\n{big_routes_js}"
     );
 }
+
+#[test]
+fn inert_template_rejects_all_dynamic_bindings_and_directives_explicitly() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "attr-class",
+            r#"<div><template><span class="{{cls}}">Hi</span></template></div>"#,
+        ),
+        (
+            "attr-mixed",
+            r#"<div><template><button aria-label="Hi {{label}}">Go</button></template></div>"#,
+        ),
+        (
+            "attr-bool",
+            r#"<div><template><button ?disabled="{{flag}}">Go</button></template></div>"#,
+        ),
+        (
+            "attr-native-prop",
+            r#"<div><template><input :value="{{val}}"></template></div>"#,
+        ),
+        (
+            "attr-complex-prop",
+            r#"<div><template><child-box :cfg="{{cfg}}"></child-box></template></div>"#,
+        ),
+        (
+            "attr-i18n",
+            r#"<div><template><span title="{{@greeting user}}">Hi</span></template></div>"#,
+        ),
+        (
+            "text-escaped",
+            r#"<div><template><p>{{text}}</p></template></div>"#,
+        ),
+        (
+            "text-raw",
+            r#"<div><template><p>{{{html}}}</p></template></div>"#,
+        ),
+        (
+            "text-i18n",
+            r#"<div><template><p>{{@greeting}}</p></template></div>"#,
+        ),
+        (
+            "style-binding",
+            r#"<div><template><style>.x { color: {{accent}}; }</style></template></div>"#,
+        ),
+        (
+            "style-signal-comment",
+            r#"<div><template><style>.x { color: /*{{accent}}*/; }</style></template></div>"#,
+        ),
+        (
+            "event-binding",
+            r#"<div><template><button @click="{onClick()}">Go</button></template></div>"#,
+        ),
+        (
+            "ref-binding",
+            r#"<div><template><div w-ref="{box}">Hi</div></template></div>"#,
+        ),
+        (
+            "if-direct",
+            r#"<div><template><if condition="show"><p>Hi</p></if></template><article>Live</article></div>"#,
+        ),
+        (
+            "if-nested-oob",
+            r#"<div><template><span><if condition="show"><p>Hi</p></if></span></template></div>"#,
+        ),
+        (
+            "if-nested-sibling",
+            r#"<div><template><span><if condition="show"><p>Hi</p></if></span></template><article>Live</article></div>"#,
+        ),
+        (
+            "if-lazy",
+            r#"<div><template><span><if condition="show" lazy><p>Hi</p></if></span></template></div>"#,
+        ),
+        (
+            "for-direct",
+            r#"<div><template><for each="item in items"><li>{{item}}</li></for></template><article>Live</article></div>"#,
+        ),
+        (
+            "for-nested-oob",
+            r#"<div><template><ul><for each="item in items"><li>{{item}}</li></for></ul></template></div>"#,
+        ),
+        (
+            "for-nested-sibling",
+            r#"<div><template><ul><for each="item in items"><li>{{item}}</li></for></ul></template><article>Live</article></div>"#,
+        ),
+        (
+            "nested-template-attr",
+            r#"<div><template><div><template><span class="{{deep}}"></span></template></div></template></div>"#,
+        ),
+        (
+            "shadow-wrapper-nested-inert",
+            r#"<template shadowrootmode="open"><div><template><span class="{{cls}}"></span></template></div></template>"#,
+        ),
+        (
+            "light-wrapper-nested-inert",
+            r#"<template><div><template><span class="{{cls}}"></span></template></div></template>"#,
+        ),
+        (
+            "svg-foreign-object-inert-template",
+            r#"<svg><foreignObject><template><span class="{{cls}}"></span></template></foreignObject></svg>"#,
+        ),
+    ];
+
+    for (name, comp_html) in cases {
+        let app = write_files(&[
+            (
+                "index.html",
+                "<!DOCTYPE html><html><body><inert-host></inert-host></body></html>",
+            ),
+            ("inert-host/inert-host.html", comp_html),
+            (
+                "inert-host/inert-host.ts",
+                "export class InertHost { onClick() {} }",
+            ),
+            (
+                "child-box/child-box.html",
+                "<template><span>child</span></template>",
+            ),
+        ]);
+        let err = build(BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            ..BuildOptions::default()
+        })
+        .expect_err(&format!("case `{name}` must fail explicitly: {comp_html}"));
+        let msg = err.chain_message();
+        assert!(
+            msg.contains("[inert-template-binding]"),
+            "case `{name}` expected [inert-template-binding] diagnostic, got: {msg}"
+        );
+        assert!(
+            msg.contains("help:"),
+            "case `{name}` diagnostic must include actionable help: {msg}"
+        );
+        assert!(
+            !msg.contains("out of bounds"),
+            "case `{name}` must not fail with an internal out-of-bounds codegen error: {msg}"
+        );
+        assert!(
+            !msg.contains('\x1b'),
+            "case `{name}` diagnostic must be plain color-free text: {msg}"
+        );
+    }
+
+    // Virtual `<for>` inside inert `<template>` preserves `invalid-virtual-host-container`.
+    let virtual_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><virt-inert></virt-inert></body></html>",
+        ),
+        (
+            "virt-inert/virt-inert.html",
+            r##"<div id="sc"><template><for each="x in xs" virtual-row-size="40" virtual-scroll-root="#sc"><div key="{{x.id}}">{{x.v}}</div></for></template></div>"##,
+        ),
+        ("virt-inert/virt-inert.ts", "export class VirtInert {}"),
+    ]);
+    let virt_err = build(BuildOptions {
+        app_dir: virtual_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("virtual <for> inside inert <template> must fail");
+    assert!(
+        virt_err
+            .chain_message()
+            .contains("[invalid-virtual-host-container]"),
+        "expected [invalid-virtual-host-container], got: {}",
+        virt_err.chain_message()
+    );
+
+    // Light-DOM leaf containing an inert `<template>` with bindings must stay materialized
+    // so the diagnostic points directly at the leaf component rather than the parent.
+    let leaf_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><outer-shell></outer-shell></body></html>",
+        ),
+        (
+            "outer-shell/outer-shell.html",
+            "<template><inert-leaf></inert-leaf></template>",
+        ),
+        ("outer-shell/outer-shell.ts", "export class OuterShell {}"),
+        (
+            "inert-leaf/inert-leaf.html",
+            r#"<template><div><template><span class="{{cls}}"></span></template></div></template>"#,
+        ),
+    ]);
+    let leaf_err = build(BuildOptions {
+        app_dir: leaf_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("leaf with binding inside inert <template> must fail");
+    let leaf_msg = leaf_err.chain_message();
+    assert!(
+        leaf_msg.contains("[inert-template-binding]") && leaf_msg.contains("inert-leaf"),
+        "expected leaf-attributed [inert-template-binding], got: {leaf_msg}"
+    );
+}
+
+#[test]
+fn inert_template_static_and_host_bindings_preserve_sibling_and_foreign_ordinals() {
+    let app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><inert-ok></inert-ok><svg-tpl></svg-tpl></body></html>",
+        ),
+        (
+            "inert-ok/inert-ok.html",
+            r#"<template shadowrootmode="open">
+  <div class="wrap">
+    <template id="{{tplId}}" data-kind="{{kind}}" ?hidden="{{hide}}" w-ref="{tpl}">
+      <div class="row"><span>Static A</span><template><b>Nested Static</b></template><i>Static B</i></div>
+    </template>
+    <template id="second-static"><p>More static</p></template>
+    <section class="{{sibClass}}" @click="{onSib()}" w-ref="{sib}">
+      <p>{{sibText}}</p>
+      <if condition="show"><em>{{detail}}</em></if>
+      <for each="item in items"><span>{{item}}</span></for>
+    </section>
+  </div>
+</template>"#,
+        ),
+        (
+            "inert-ok/inert-ok.ts",
+            "export class InertOk { onSib() {} }",
+        ),
+        (
+            "svg-tpl/svg-tpl.html",
+            r#"<template>
+  <svg><template><rect class="{{rectCls}}" /></template><circle class="{{circleCls}}" /></svg>
+  <template><svg><template><path /></template></svg></template>
+  <div class="{{afterCls}}">{{afterText}}</div>
+</template>"#,
+        ),
+        ("svg-tpl/svg-tpl.ts", "export class SvgTpl {}"),
+    ]);
+
+    let built = build(BuildOptions {
+        app_dir: app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("static inert <template>, bindings on <template>, and foreign <svg><template> must build cleanly");
+
+    // 1. inert-ok: div=1, tpl1=2, tpl2=3, section=4, p=5 (layout len = 6).
+    let ok_json = built
+        .component_template_json("inert-ok")
+        .expect("inert-ok meta");
+    assert!(
+        ok_json.contains(r#""l":[3,7,1,1,3,1]"#),
+        "expected div=1(3 kids: tpl1,tpl2,section), tpl1=2(0), tpl2=3(0), section=4(1 kid: p), p=5(0): {ok_json}"
+    );
+    assert!(
+        ok_json.contains(r#""ag":[[2,0,3],[4,3,1]]"#),
+        "expected bindings on <template> (2) and sibling <section> (4): {ok_json}"
+    );
+    assert!(
+        ok_json.contains(r#""rf":[["tpl",2],["sib",4]]"#),
+        "expected refs on <template> (2) and sibling <section> (4): {ok_json}"
+    );
+    assert!(
+        ok_json.contains(r#""eg":[["click",[["onSib",[],4]]]]"#),
+        "expected @click on sibling <section> (4): {ok_json}"
+    );
+
+    // 2. svg-tpl:
+    //    svg=1 (children: svg-template=2, circle=4), svg-template=2 (child: rect=3),
+    //    html-template=5 (inert: inner svg+template+path unnumbered), div=6.
+    let svg_json = built
+        .component_template_json("svg-tpl")
+        .expect("svg-tpl meta");
+    assert!(
+        svg_json.contains(r#""l":[7,5,3,1,1,1,1]"#),
+        "expected foreign <svg><template><rect> numbered (svg=1, tpl=2, rect=3, circle=4) and HTML <template><svg><template> unnumbered (tpl=5, div=6): {svg_json}"
+    );
+    assert!(
+        svg_json.contains(r#""ag":[[3,0,1],[4,1,1],[6,2,1]]"#),
+        "expected attr groups on rect=3, circle=4, div=6: {svg_json}"
+    );
+    assert!(
+        built.js_client_output.is_some(),
+        "AOT client output must emit cleanly"
+    );
+}
+
+#[test]
+fn inert_template_adversarial_edge_cases_self_closing_virtual_named_for_siblings_mathml_and_rcdata()
+{
+    // 1. Self-closing HTML `<template />` is rejected with `[unclosed-html-tag]`,
+    //    while foreign `<svg><template /></svg>` stays valid.
+    let self_close_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><bad-tpl></bad-tpl></body></html>",
+        ),
+        (
+            "bad-tpl/bad-tpl.html",
+            r#"<template><div><template /><span class="{{cls}}">{{label}}</span></div></template>"#,
+        ),
+        ("bad-tpl/bad-tpl.ts", "export class BadTpl {}"),
+    ]);
+    let self_close_err = build(BuildOptions {
+        app_dir: self_close_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("self-closing HTML <template /> must fail");
+    assert!(
+        self_close_err
+            .chain_message()
+            .contains("[unclosed-html-tag]"),
+        "expected [unclosed-html-tag], got: {}",
+        self_close_err.chain_message()
+    );
+
+    // 2. `<template>` inside dynamically-encoded MathML `<annotation-xml encoding="{{enc}}">` fails explicitly.
+    let math_dyn_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><math-dyn></math-dyn></body></html>",
+        ),
+        (
+            "math-dyn/math-dyn.html",
+            r#"<template><math><annotation-xml encoding="{{enc}}"><template><span>Hi</span></template><p class="{{after}}">After</p></annotation-xml></math></template>"#,
+        ),
+        ("math-dyn/math-dyn.ts", "export class MathDyn {}"),
+    ]);
+    let math_dyn_err = build(BuildOptions {
+        app_dir: math_dyn_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("<template> inside dynamic <annotation-xml> must fail");
+    assert!(
+        math_dyn_err
+            .chain_message()
+            .contains("[inert-template-binding]"),
+        "expected [inert-template-binding], got: {}",
+        math_dyn_err.chain_message()
+    );
+
+    // 3. Shared named `<for id="row">` with `<template>` binding defined in SVG and called in HTML fails explicitly.
+    let named_bypass_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><named-bypass></named-bypass></body></html>",
+        ),
+        (
+            "named-bypass/named-bypass.html",
+            r#"<template><svg><for id="row" each="item in svgItems"><template><rect class="{{item.cls}}" /></template><circle class="{{item.other}}" /></for></svg><div><for id="row" each="item in htmlItems" /></div></template>"#,
+        ),
+        (
+            "named-bypass/named-bypass.ts",
+            "export class NamedBypass {}",
+        ),
+    ]);
+    let named_bypass_err = build(BuildOptions {
+        app_dir: named_bypass_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("shared named <for> with binding inside <template> called from HTML must fail");
+    assert!(
+        named_bypass_err
+            .chain_message()
+            .contains("[inert-template-binding]"),
+        "expected [inert-template-binding], got: {}",
+        named_bypass_err.chain_message()
+    );
+
+    // 4. `<textarea>` inside inert `<template>` with literal `<template></template>` must keep outer `<template>` inert.
+    let rcdata_escape_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><rc-esc></rc-esc></body></html>",
+        ),
+        (
+            "rc-esc/rc-esc.html",
+            r#"<template><div><template><textarea><template></template></textarea><span class="{{x}}"></span></template></div></template>"#,
+        ),
+        ("rc-esc/rc-esc.ts", "export class RcEsc {}"),
+    ]);
+    let rcdata_escape_err = build(BuildOptions {
+        app_dir: rcdata_escape_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("binding after <textarea><template></template></textarea> inside inert <template> must fail");
+    assert!(
+        rcdata_escape_err
+            .chain_message()
+            .contains("[inert-template-binding]"),
+        "expected [inert-template-binding], got: {}",
+        rcdata_escape_err.chain_message()
+    );
+
+    // 5. Valid edge cases that MUST succeed with exact ordinals:
+    //    - Foreign `<svg><template /></svg>` self-closing
+    //    - Virtual `<for>` after `<svg><template><rect /><circle /></template></svg>` resolves `#sc` = ordinal 5
+    //    - Virtual `<for>` inside `<svg><template><foreignObject><div id="sc">`
+    //    - Shared named `<for id="row">` with static `<template><rect /></template><circle class="{{item.cls}}" />` specialized across HTML vs SVG
+    //    - Non-sole top-level `<template>` sibling holding a pure Light-DOM leaf component (must NOT auto-inline into inert `<template>`)
+    //    - Literal `<template>{{note}}</template>` inside HTML `<textarea>` (RCDATA, NOT an inert `<template>`)
+    let ok_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><virt-after-svg></virt-after-svg><virt-in-svg></virt-in-svg><named-spec></named-spec><sib-host></sib-host><rcdata-live></rcdata-live></body></html>",
+        ),
+        (
+            "virt-after-svg/virt-after-svg.html",
+            r##"<template><svg><template><rect /><circle /></template></svg><div id="sc"><for each="x in xs" virtual-row-size="40" virtual-scroll-root="#sc"><div key="{{x.id}}">{{x.v}}</div></for></div></template>"##,
+        ),
+        (
+            "virt-after-svg/virt-after-svg.ts",
+            "export class VirtAfterSvg {}",
+        ),
+        (
+            "virt-in-svg/virt-in-svg.html",
+            r##"<template><svg><template><foreignObject><div id="sc"><for each="x in xs" virtual-row-size="40" virtual-scroll-root="#sc"><div key="{{x.id}}">{{x.v}}</div></for></div></foreignObject></template></svg></template>"##,
+        ),
+        ("virt-in-svg/virt-in-svg.ts", "export class VirtInSvg {}"),
+        (
+            "named-spec/named-spec.html",
+            r#"<template><div><for id="row" each="item in htmlItems"><template><rect /></template><circle class="{{item.cls}}" /></for></div><svg><template /><for id="row" each="item in svgItems" /></svg></template>"#,
+        ),
+        ("named-spec/named-spec.ts", "export class NamedSpec {}"),
+        (
+            "leaf-badge/leaf-badge.html",
+            r#"<template><span class="{{cls}}">{{text}}</span></template>"#,
+        ),
+        (
+            "sib-host/sib-host.html",
+            r#"<div class="live">Live</div><template><leaf-badge></leaf-badge></template>"#,
+        ),
+        ("sib-host/sib-host.ts", "export class SibHost {}"),
+        (
+            "rcdata-live/rcdata-live.html",
+            r#"<template><textarea><template>{{note}}</template></textarea><p>{{after}}</p></template>"#,
+        ),
+        ("rcdata-live/rcdata-live.ts", "export class RcdataLive {}"),
+    ]);
+
+    let ok_built = build(BuildOptions {
+        app_dir: ok_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("all valid edge cases must build cleanly");
+
+    // `#sc` is ordinal 5 (svg=1, template=2, rect=3, circle=4, div#sc=5).
+    let virt_after_json = ok_built
+        .component_template_json("virt-after-svg")
+        .expect("virt-after-svg meta");
+    assert!(
+        virt_after_json.contains(r#""sr":[5]"#),
+        "expected scroll root ordinal 5 after <svg><template><rect/><circle/></template></svg>: {virt_after_json}"
+    );
+
+    // Shared named `<for id="row">` specialized into 2 distinct blocks: HTML (`ag: [[2,0,1]]`) and SVG (`ag: [[3,0,1]]`).
+    let named_json = ok_built
+        .component_template_json("named-spec")
+        .expect("named-spec meta");
+    assert!(
+        named_json.contains(r#""ag":[[2,0,1]]"#) && named_json.contains(r#""ag":[[3,0,1]]"#),
+        "expected separate HTML (ordinal 2) and SVG (ordinal 3) specialized blocks: {named_json}"
+    );
+
+    // `<textarea><template>{{note}}</template></textarea>` binds `note` on `<textarea>` (ordinal 1) and `after` on `<p>` (ordinal 2).
+    let rc_json = ok_built
+        .component_template_json("rcdata-live")
+        .expect("rcdata-live meta");
+    assert!(
+        rc_json.contains(r#""l":[5,1,1]"#) && rc_json.contains(r#""p":["note","after"]"#),
+        "expected live {{note}} inside <textarea><template>...</template></textarea>: {rc_json}"
+    );
+}

@@ -522,6 +522,7 @@ fn analyze_candidate(
         && dom.inline_fragment_root.is_none()
         && !policy_authored
         && !scan.leaf_disqualified
+        && !contains_opening_template_tag(&effective_body)
         && css_ok
         // Keep components defining CSS custom properties (`--*`) materialized
         // so `token_analysis()` preserves their token-definition ancestry scope.
@@ -529,6 +530,49 @@ fn analyze_candidate(
         && free_roots.is_some();
 
     (effective_body, leaf_ok, free_roots.unwrap_or_default())
+}
+
+fn contains_opening_template_tag(html: &str) -> bool {
+    let mut stack = Vec::with_capacity(8);
+    stack.push(0..html.len());
+    while let Some(range) = stack.pop() {
+        for event in Walker::new_range(html, range.start, range.end) {
+            if let Event::Element(el) = event {
+                let name = el.name();
+                if name.eq_ignore_ascii_case("template") {
+                    return true;
+                }
+                if !el.self_closing() && !el.is_void() && !is_raw_text_scan_skip(name) {
+                    let inner = el.inner();
+                    if !inner.is_empty() {
+                        stack.push(inner);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_sole_root_template_start(source: &str) -> Option<usize> {
+    let (trimmed, offset) = html::leading_content(source.trim_end());
+    let tag = html::parse_tag(trimmed)?;
+    if tag.closing || tag.self_closing || !tag.name.eq_ignore_ascii_case("template") {
+        return None;
+    }
+    let is_root_wrapper = tag
+        .attrs()
+        .any(|a| a.name.eq_ignore_ascii_case("shadowrootmode"))
+        || tag.attrs().all(|a| {
+            a.name.eq_ignore_ascii_case("w-inline")
+                || crate::is_component_root_directive_attr(a.name)
+        });
+    if !is_root_wrapper {
+        return None;
+    }
+    let (_, close_end) = html::find_matching_end(trimmed, tag.name, tag.close + 1)?;
+    let (tail, _) = html::leading_content(&trimmed[close_end..]);
+    tail.is_empty().then_some(offset)
 }
 
 fn extract_effective_body(html: &str, authored_light_root: Option<(usize, usize)>) -> String {
@@ -594,7 +638,9 @@ fn scan_html_graph(
     enum Op {
         Range(Range<usize>),
         ExitBoundary,
+        ExitInertTemplate,
     }
+    let sole_root_template_start = find_sole_root_template_start(source);
     let mut direct_children = Vec::new();
     let mut seen_children = HashSet::new();
     let mut route_targets = Vec::new();
@@ -604,11 +650,15 @@ fn scan_html_graph(
     let mut contains_for = false;
     let mut leaf_disqualified = false;
     let mut in_boundary = false;
+    let mut inert_template_depth = 0usize;
     let mut ops = vec![Op::Range(0..source.len())];
 
     while let Some(op) = ops.pop() {
         match op {
             Op::ExitBoundary => in_boundary = false,
+            Op::ExitInertTemplate => {
+                inert_template_depth = inert_template_depth.saturating_sub(1);
+            }
             Op::Range(range) => {
                 for event in Walker::new_range(source, range.start, range.end) {
                     match event {
@@ -676,7 +726,7 @@ fn scan_html_graph(
                                 if seen_children.insert(name.to_string()) {
                                     direct_children.push(name.to_string());
                                 }
-                                if in_boundary {
+                                if in_boundary || inert_template_depth > 0 {
                                     boundary_children.insert(name.to_string());
                                 }
                                 let props = collect_passed_prop_names(&el);
@@ -688,6 +738,12 @@ fn scan_html_graph(
                             if !el.self_closing() && !el.is_void() {
                                 let inner = el.inner();
                                 if !inner.is_empty() && !is_raw_text_scan_skip(name) {
+                                    let is_inert_tpl = name.eq_ignore_ascii_case("template")
+                                        && sole_root_template_start != Some(el.start);
+                                    if is_inert_tpl {
+                                        ops.push(Op::ExitInertTemplate);
+                                        inert_template_depth += 1;
+                                    }
                                     ops.push(Op::Range(inner));
                                 }
                             }

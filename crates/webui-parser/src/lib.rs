@@ -5160,6 +5160,11 @@ impl HtmlParser {
             return Err(self.self_closing_textarea_value_error(element).into());
         }
 
+        let is_template = element.name().eq_ignore_ascii_case("template");
+        if element.self_closing() && is_template && self.markup_namespace.is_html_context() {
+            return Err(self.self_closing_html_template_error(element).into());
+        }
+
         if let Some(control) = native_control_warnings::classify_native_control(element.name()) {
             self.enter_native_control(element, control, ops);
         }
@@ -5169,7 +5174,6 @@ impl HtmlParser {
             return Ok(());
         }
 
-        let is_template = element.name().eq_ignore_ascii_case("template");
         if self.track_open_elements && !element.is_void() && !is_template {
             let inner_html = &element.source()[element.inner()];
             if virtual_repeat::has_direct_virtual_for(inner_html)
@@ -7494,6 +7498,19 @@ impl HtmlParser {
         .element(element.name())
         .snippet(element.opening())
         .help("write <textarea :value=\"{{expr}}\"></textarea> so SSR can emit its initial text content")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn self_closing_html_template_error(&self, element: &Element<'_>) -> Diagnostic {
+        self.authoring_error_at(
+            codes::UNCLOSED_HTML_TAG,
+            "<template> cannot be self-closing in HTML",
+            element,
+        )
+        .element(element.name())
+        .snippet(element.opening())
+        .help("use a paired <template></template> tag; HTML ignores `/` on non-void elements, so <template /> opens an unclosed inert template that swallows following markup")
     }
 
     fn parse_attribute_template(
