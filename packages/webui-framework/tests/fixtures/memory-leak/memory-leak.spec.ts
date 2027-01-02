@@ -386,4 +386,21 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
       `CDP JSEventListeners grew after global listener churn (${beforeListeners} -> ${afterListeners})`,
     ).toBeLessThanOrEqual(4);
   });
+
+  test('13. mountedCallback() $signal window listeners and returned cleanup closures retain zero hosts, signals, or payloads', async ({ page }) => {
+    const res = await page.evaluate(() =>
+      window.__leakHarness.runSignalAndCleanupScenario(500),
+    );
+    expect(res.mounted).toBe(500);
+    expect(res.pingsWhileMounted).toBe(500);
+    expect(res.pingsAfterDisconnect).toBe(500);
+    expect(res.cleanupsRan).toBe(500);
+    expect(res.tracked).toBe(1_500);
+
+    const gc = await waitForCollection(page, cdp, 'signal-cleanup');
+    expect(
+      gc.alive,
+      `$signal + cleanup return retained ${gc.alive}/${gc.total} WeakRefs`,
+    ).toBe(0);
+  });
 });

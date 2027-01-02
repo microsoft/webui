@@ -316,7 +316,7 @@ export function installRenderCompletionRuntime(): void {
     {
       q: queueRenderTask,
       n: enterRenderTask,
-      l: (previous) => leaveRenderTask(previous as Set<Completion> | undefined),
+      l: leaveRenderTask as (previous: unknown) => void,
       f: finishRenderTask,
       c: cancelRenderTask,
       a: associateRenderTask,
@@ -721,7 +721,7 @@ function createRenderObserver() {
       for (const reference of blocked[0]) {
         const target = reference.deref();
         if (!target) blocked[0].delete(reference);
-        else if (within(target, completion)) addBlocked(completion, reference);
+        else if (within(target, completion)) (completion.b ??= new Set()).add(reference);
       }
     }
   }
@@ -801,7 +801,7 @@ function createRenderObserver() {
   // g=hasPendingCallbacks, i=include, l=leave, m=expectRemoval, n=enter, o=observersByWork,
   // p=pruneObservers, q=queueSchedulerWork, r=release, s=settle, u=restoreRemoval,
   // w=whenRendered, x=fail.
-  const renderObserver = {
+  return {
     q: schedulerHooks[0],
     f: schedulerHooks[2],
     e: enroll, i: include, r: release, s: settle, p: pruneObservers, o: observersByWork,
@@ -809,19 +809,10 @@ function createRenderObserver() {
     n: enterRenderWork, l: leaveRenderWork, x: failRenderWork,
     c: disconnectRenderWork, d: destroyRenderWork,
     m: expectRenderRemoval, u(p: unknown) { removing = p as Set<Node> | undefined; }, w: whenRendered,
-    b: observeBlocked,
+    b(element: Element, state: BlockedTarget): void {
+      promoteSolo();
+      if (active) for (const c of active) (c.b ??= new Set()).add(state);
+      forOpeningAt(element, c => (c.b ??= new Set()).add(state));
+    },
   };
-
-  function addBlocked(completion: Completion, state: BlockedTarget): void {
-    (completion.b ??= new Set()).add(state);
-  }
-
-  function observeBlocked(element: Element, state: BlockedTarget): void {
-    promoteSolo();
-    // A write in a captured render or while enrollment is open can unblock synchronously.
-    if (active) for (const c of active) addBlocked(c, state);
-    forOpeningAt(element, c => addBlocked(c, state));
-  }
-
-  return renderObserver;
 }

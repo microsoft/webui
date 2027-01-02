@@ -262,8 +262,8 @@ rules.
 WebUI's low-level `@observable` model composes cleanly with any
 framework-agnostic external store (plain subscriber stores, signals, atoms, or
 event emitters). Seed the initial value in server state JSON for matching SSR,
-subscribe after hydration, assign store snapshots to `@observable` fields, and
-unsubscribe on disconnect:
+subscribe in `mountedCallback()`, assign store snapshots to `@observable`
+fields, and return the unsubscribe cleanup:
 
 ```typescript
 import { WebUIElement, observable } from '@microsoft/webui-framework';
@@ -271,29 +271,10 @@ import { cartStore } from '../stores/cart.js';
 
 export class CartSummary extends WebUIElement {
   @observable itemCount = 0;
-  private hydrated = false;
-  private unsubscribe?: () => void;
 
-  protected override hydratedCallback(): void {
-    this.hydrated = true;
-    this.connectStore();
-  }
-
-  override connectedCallback(): void {
-    super.connectedCallback();
-    if (this.hydrated) this.connectStore();
-  }
-
-  override disconnectedCallback(): void {
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
-    super.disconnectedCallback();
-  }
-
-  private connectStore(): void {
-    if (this.unsubscribe) return;
+  protected override mountedCallback(): () => void {
     this.itemCount = cartStore.getSnapshot().itemCount;
-    this.unsubscribe = cartStore.subscribe((snapshot) => {
+    return cartStore.subscribe((snapshot) => {
       this.itemCount = snapshot.itemCount;
     });
   }
@@ -302,10 +283,12 @@ export class CartSummary extends WebUIElement {
 CartSummary.define('cart-summary');
 ```
 
-Subscribing after `hydratedCallback()` avoids writing `@observable` state
-before SSR adoption, while re-subscribing in `connectedCallback()` keeps the
-component working if it is disconnected and reconnected (for example, across
-DOM moves or `keep-alive` routes).
+Because `mountedCallback()` runs only after hydration finishes and its returned
+cleanup runs automatically on disconnect (paired symmetrically with reconnect),
+this avoids writing `@observable` state before SSR adoption and cleanly
+re-subscribes across DOM moves or `keep-alive` reconnects without manual
+hydration flags. Use `hydratedCallback()` only for strictly
+one-time-per-instance setup.
 
 ## HTML Escaping
 

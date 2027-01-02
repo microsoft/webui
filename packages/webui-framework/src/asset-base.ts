@@ -27,11 +27,11 @@ const resolvedStyles = new WeakMap<object, readonly [string | undefined, string,
 export function resolveAsset(path: string, owner?: Document, stylesheet?: object): string {
   try {
     owner ??= document;
-    const value = (owner.defaultView ?? globalThis.window)?.__webui?.assetBase ?? (
-      published.has(owner)
-        ? published.get(owner)
-        : (published.set(owner, owner.querySelector?.<HTMLMetaElement>('meta[name="webui-asset-base"]')?.content), published.get(owner))
-    );
+    let value = (owner.defaultView ?? globalThis.window)?.__webui?.assetBase;
+    if (value === undefined) {
+      if (published.has(owner)) value = published.get(owner);
+      else published.set(owner, value = owner.querySelector?.<HTMLMetaElement>('meta[name="webui-asset-base"]')?.content);
+    }
     const baseURI = owner.baseURI;
     if (value !== configured || baseURI !== documentBase) {
       base = value ? new URL(value, baseURI).href : baseURI;

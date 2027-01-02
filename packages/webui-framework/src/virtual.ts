@@ -126,7 +126,6 @@ const savedContainers = new WeakMap<HTMLElement, { s: string[]; ar?: boolean; ac
 const authoredAriaCache = new WeakMap<object, number>();
 const hostStates = new WeakMap<AotHost, Set<VState>>();
 const pendingMounts = new WeakMap<AotRepeat, { it: readonly unknown[]; fl: boolean }>();
-const hookedProtos = new WeakSet<object>();
 const docObservers = new WeakMap<Document, DocObs>();
 
 const rAF: (fn: FrameRequestCallback) => number = G.requestAnimationFrame
@@ -855,16 +854,6 @@ function susHost(h: AotHost): void {
 }
 
 function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLElement, items: readonly unknown[]): VState {
-  const gpo = Object.getPrototypeOf, hp = HTMLElement.prototype;
-  let pr: object | null = gpo(host);
-  while (pr && pr !== hp && !Object.hasOwn(pr, 'connectedCallback')) pr = gpo(pr);
-  if (pr && pr !== hp && !hookedProtos.has(pr)) {
-    hookedProtos.add(pr);
-    const proto = pr as { connectedCallback(): void; disconnectedCallback(): void };
-    const oc = proto.connectedCallback, od = proto.disconnectedCallback;
-    proto.connectedCallback = function (this: AotHost): void { oc.call(this); resHost(this); };
-    proto.disconnectedCallback = function (this: AotHost): void { susHost(this); od.call(this); };
-  }
   const doc = host.ownerDocument, gr = plan.m === K.MODE_GRID, sp = plan.ct !== undefined;
   const s: VState = {
     h: host, d: doc, rep, p: plan, el,
