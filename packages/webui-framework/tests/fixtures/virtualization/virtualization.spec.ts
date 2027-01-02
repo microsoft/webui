@@ -3229,7 +3229,33 @@ test.describe('virtualization E2E', () => {
       tblHost.$whenRendered = origTblWr;
       const aboveOverrideTop = tblScroller.scrollTop;
       const aboveOverrideFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="0"]');
+
+      // 30. Outer scroll root whose max scroll cannot reach the list origin (s.oy > maxScroll):
+      // browser-clamped landing on a short filtered list must keep jump ownership, resolve true,
+      // and focus the target row (both when maxScroll > 0 and when non-scrollable maxScroll === 0).
+      const origTblRows = (tblHost as unknown as { tableRows: unknown[] }).tableRows;
+      (tblHost as unknown as { tableRows: unknown[] }).tableRows = origTblRows.slice(0, 4);
+      tblScroller.scrollTop = 0;
+      await tblHost.$whenRendered();
+      await waitSettled();
+      const tbodyEl = tblRoot.querySelector('tbody') as HTMLElement;
+      const tblOrigin = tbodyEl.getBoundingClientRect().top - tblScroller.getBoundingClientRect().top + tblScroller.scrollTop;
+      const tblMaxScroll = tblScroller.scrollHeight - tblScroller.clientHeight;
+      const unreachableOriginOk = await tblHost.$scrollToIndex(0, { align: 'start', behavior: 'instant', focus: true, target: tblScroller });
+      const unreachableOriginFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="0"]');
+
+      tblBanner.style.height = '80px';
+      (tblHost as unknown as { tableRows: unknown[] }).tableRows = origTblRows.slice(0, 2);
+      tblScroller.scrollTop = 0;
+      await tblHost.$whenRendered();
+      await waitSettled();
+      const unscrollableMaxScroll = tblScroller.scrollHeight - tblScroller.clientHeight;
+      const unscrollableOriginOk = await tblHost.$scrollToIndex(1, { align: 'start', behavior: 'instant', focus: true, target: tblScroller });
+      const unscrollableOriginFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="1"]');
+
+      (tblHost as unknown as { tableRows: unknown[] }).tableRows = origTblRows;
       tblBanner.style.height = '';
+      await tblHost.$whenRendered();
 
       return {
         okSameKey,
@@ -3302,6 +3328,13 @@ test.describe('virtualization E2E', () => {
         aboveOverrideOk,
         aboveOverrideTop,
         aboveOverrideFocused,
+        tblOrigin,
+        tblMaxScroll,
+        unreachableOriginOk,
+        unreachableOriginFocused,
+        unscrollableMaxScroll,
+        unscrollableOriginOk,
+        unscrollableOriginFocused,
       };
     });
 
@@ -3373,6 +3406,13 @@ test.describe('virtualization E2E', () => {
     expect(res.aboveOverrideOk).toBe(false);
     expect(res.aboveOverrideTop).toBe(0);
     expect(res.aboveOverrideFocused).toBe(false);
+    expect(res.tblMaxScroll).toBeGreaterThan(0);
+    expect(res.tblMaxScroll).toBeLessThan(res.tblOrigin - 2);
+    expect(res.unreachableOriginOk).toBe(true);
+    expect(res.unreachableOriginFocused).toBe(true);
+    expect(res.unscrollableMaxScroll).toBe(0);
+    expect(res.unscrollableOriginOk).toBe(true);
+    expect(res.unscrollableOriginFocused).toBe(true);
 
     // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
     // must not be self-cancelled by its own bubbling keydown event.

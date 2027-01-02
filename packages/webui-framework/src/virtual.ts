@@ -579,7 +579,7 @@ function domMax(s: VState, x?: boolean): number {
   const r = s.sr;
   if (!r) return 0;
   const e = scEl(s, r);
-  return max(0, x ? e.scrollWidth - s.vw - s.ox : e.scrollHeight - (isWin(r) ? (e.clientHeight || s.vh) : (s.rh || s.vh)) - s.oy);
+  return max(0, x ? e.scrollWidth - s.vw : e.scrollHeight - (isWin(r) ? (e.clientHeight || s.vh) : (s.rh || s.vh))) - (x ? s.ox : s.oy);
 }
 
 function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?: number): boolean {
@@ -601,13 +601,10 @@ function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?
 function shiftScroll(s: VState, d: number, rec?: boolean): void {
   if (!d) return;
   const c = relTop(s), ref = max(s.lt, s.cl);
-  let base = c, dm = -1;
   // When rows shrink near the end, the browser has already clamped scrollTop
   // to domMax; apply d against pre-clamp s.lt/s.cl so we do not double-subtract.
-  if (!rec && d < 0 && c < ref) {
-    dm = domMax(s);
-    if (c >= dm - 1.5) base = ref;
-  }
+  const dm = !rec && d < 0 && c < ref ? max(0, domMax(s)) : -1;
+  const base = dm >= 0 && c >= dm - 1.5 ? ref : c;
   let t = base > 0 || s.p.an === K.ANCHOR_END ? max(0, base + d) : base;
   if (rec) { reconcileVp(s, true, true, t); t = s.lt; }
   if (dm >= 0 && t >= dm - 0.5) return;
@@ -1413,10 +1410,10 @@ async function scrollIdx(s: VState | undefined, index: number, opts: VirtualScro
     }
     const r = s.sr;
     if (writeTop(s, physTop, rl?.rb ? 'instant' : beh, physLeft) && r) {
-      const dstT = s.oy + physTop, dstL = physLeft !== undefined ? s.ox + physLeft : undefined, d = scEl(s, r);
+      const dstT = s.oy + physTop, dstL = physLeft !== undefined ? s.ox + physLeft : undefined;
       const near = (t: number): boolean =>
-        abs(sPos(r) - cl(dstT, max(0, d.scrollHeight - s.vh))) <= t
-        && (dstL === undefined || abs(abs(sPos(r, true)) - cl(dstL, max(0, d.scrollWidth - s.vw))) <= t);
+        abs(sPos(r) - cl(dstT, domMax(s) + s.oy)) <= t
+        && (dstL === undefined || abs(abs(sPos(r, true)) - cl(dstL, domMax(s, true) + s.ox)) <= t);
       if (!near(1.5) && (!await new Promise<boolean>((resolve) => {
         let raf = 0, ly = sPos(r), lx = abs(sPos(r, true)), idle = 0;
         const fin = (ok: boolean): void => { if (s.sc !== fin) return; s.sc = null; cAF(raf); resolve(ok && near(4)); };
