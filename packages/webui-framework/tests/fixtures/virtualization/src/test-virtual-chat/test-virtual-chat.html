@@ -8,3 +8,8 @@
     <div key="{{msg.id}}" class="smsg" data-idx="{{msg.idx}}">{{msg.text}}</div>
   </for>
 </div>
+<div class="vp-fixed" role="log" aria-live="off">
+  <for each="msg in fixedChatMessages" virtual-row-size="32" virtual-anchor="end">
+    <div key="{{msg.id}}" class="fmsg" data-idx="{{msg.idx}}">{{msg.text}}</div>
+  </for>
+</div>

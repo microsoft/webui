@@ -24,5 +24,5 @@
 }
 .crow[data-size="match"] { height: 32px; }
 .crow[data-size="tall"] { height: 48px; }
-.crow[data-size="tiny"] { height: 10px; }
+.crow[data-size="tiny"] { height: 10px; font-size: 8px; line-height: 10px; overflow: hidden; }
 .crow[data-size="xl"] { height: 180px; }

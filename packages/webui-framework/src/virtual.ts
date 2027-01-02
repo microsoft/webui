@@ -762,7 +762,7 @@ function waitSmooth(s: VState, r: HTMLElement | Window, top: number, left?: numb
     let raf = 0, ly = sPos(r), lx = abs(sPos(r, true)), idle = 0;
     const fin = (ok: boolean): void => {
       if (s.sc !== fin) return;
-      s.sc = null; s.sa = false; cAF(raf); resolve(ok && near(4));
+      s.sc = null; cAF(raf); resolve(ok && near(4));
     };
     const tick = (): void => {
       raf = 0;
@@ -771,15 +771,20 @@ function waitSmooth(s: VState, r: HTMLElement | Window, top: number, left?: numb
       if (abs(y - ly) < 0.5 && abs(x - lx) < 0.5) idle++; else { idle = 0; ly = y; lx = x; }
       if ((near(1.5) && idle >= 2) || idle >= 30) fin(true); else raf = rAF(tick);
     };
-    s.sc = fin; s.sa = false;
-    queueMicrotask(() => { if (s.sc === fin) s.sa = true; });
+    s.sc = fin;
     raf = rAF(tick);
   });
 }
 
 function cancelJump(s: VState): void {
+  s.sj++;
+  s.sa = false;
   s.sc?.(false);
   if (s.sw) { const w = s.sw; s.sw = null; w.r(false); }
+}
+
+function isOwnTop(s: VState, cur: number): boolean {
+  return abs(cur - s.lt) <= 1.5 || (cur < s.lt && cur >= domMax(s) - 1.5);
 }
 
 function snapBox(el: HTMLElement): { s: string[]; ar?: boolean; ac?: boolean } {
@@ -983,7 +988,7 @@ function disposeGrid(el: HTMLElement, gw: Map<number, HTMLElement>, rm: boolean 
 
 function onEv(this: VState, e: Event): void {
   const t = e.type, rl = this.rl;
-  if (t === 'scroll') schedScroll(this);
+  if (t === 'scroll') schedScroll(this, true);
   else if (t === 'scrollend') this.sc?.(true);
   else if (t === 'resize') { refreshVp(this); refreshOrig(this); schedScroll(this); }
   else if (t === 'wheel' || t === 'keydown' || t === 'touchstart') {
@@ -1209,14 +1214,15 @@ function detach(s: VState): void {
   s.so = s.io = s.mo = null;
 }
 
-function schedScroll(s: VState): void {
+function schedScroll(s: VState, ev?: boolean): void {
   if (s.di || s.su) return;
-  if (s.pg || s.me?.um) {
-    const pg = s.pg;
-    clrPg(s);
-    const cur = relTop(s);
-    if ((pg && abs(cur - s.lt) <= 1.5 && (!s.gr || abs(relLeft(s) - s.lx) <= 1.5))
-      || (cur < s.lt && cur >= domMax(s) - 1.5)) return;
+  if (ev) {
+    if (s.pg || s.me?.um) {
+      clrPg(s);
+      const cur = relTop(s);
+      if (cur < s.lt && cur >= domMax(s) - 1.5 && (!s.gr || abs(relLeft(s) - s.lx) <= 1.5)) return;
+    }
+    if (s.sa && !s.sc && !isOwnTop(s, relTop(s))) cancelJump(s);
   }
   if (s.io && !s.vi) { s.pd = true; return; }
   if (s.rf) return;
@@ -1442,8 +1448,18 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
     const prevRl = rl;
     rl = actRail(s, totP);
     if (rl && (s.pi || prevLog > 0 || s.p.an === ANCHOR_END)) {
-      railJump(rl, s.pi ? max(0, totP - s.vh) : max(0, prevLog + pd), s.vh, totP);
-      rl.rb = rl.rb || rl.lp !== s.lt;
+      const tgt = s.pi ? max(0, totP - s.vh) : max(0, min(max(0, totP - s.vh), prevLog + pd));
+      const maxPh = max(1, SAFE_NATIVE_EXTENT_PX - s.vh);
+      const no = clampOrig(rl.o, totP), np = tgt - no;
+      const inBand = prevRl && !s.pi && np >= 0 && np <= maxPh
+        && (rl.td || ((np >= RAIL_LOW || no === 0) && (np <= RAIL_HIGH || no + SAFE_NATIVE_EXTENT_PX >= totP)));
+      if (inBand) {
+        rl.o = no; rl.lp = np;
+        rl.rb = rl.rb || abs(np - s.lt) > 0.5;
+      } else {
+        railJump(rl, tgt, s.vh, totP);
+        rl.rb = rl.rb || abs(rl.lp - s.lt) > 0.5;
+      }
     } else if (prevRl && !rl) {
       prevRl.o = 0; prevRl.rb = false;
     }
@@ -1555,7 +1571,10 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
   } else if (!s.pi && shift) {
     shiftScroll(s, shift, true);
   } else {
-    reconcileVp(s, true, true, outer && top >= 0 ? top : (wa && !s.rf && !s.pd && !s.sa ? s.lt : undefined), full);
+    const phys = s.pi && !actRail(s)
+      ? maxP(s)
+      : (outer && top >= 0 ? top : (wa && !s.rf && !s.pd && !s.sa ? s.lt : undefined));
+    reconcileVp(s, true, true, phys, full);
   }
 
   const sr = s.sr as HTMLElement | null;
@@ -1580,65 +1599,70 @@ function waitRend(h: AotHost): Promise<void> {
   return Promise.resolve();
 }
 
-function waitMeas(s: VState): Promise<void> {
-  return new Promise((res) => {
-    rAF(() => {
-      if (s.di || !s.me?.um) res();
-      else rAF(() => res());
-    });
-  });
-}
-
 async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions = {}): Promise<boolean> {
   if (s.di || s.tt <= 0) return false;
+  cancelJump(s);
   const jid = ++s.sj, dead = (): boolean => !!s.di || s.sj !== jid;
-  cancelJump(s); s.vi = true; s.pd = false; refreshOrig(s);
-  const ci = max(0, min(s.tt - 1, floor(index))), align = opts.align ?? 'nearest', beh = opts.behavior ?? 'auto';
-  const vh = s.vh, tc = s.gr ? tCols(s) : 1;
-  const tOff = s.gr ? floor(ci / tc) * s.rs : offOf(s, ci), rSz = s.gr ? s.rs : szOf(s, ci);
-  const tot = totPx(s), maxS = (t: number): number => max(0, t - vh);
-  const nxt = alignTop(tOff, rSz, vh, align, logTopOf(s), maxS(tot));
-  const rl = actRail(s, tot);
-  const physTop = rl ? railJump(rl, nxt, vh, tot) : nxt;
-  const effBeh: ScrollBehavior = rl?.rb ? 'instant' : beh;
+  s.vi = true; s.pd = false; refreshOrig(s);
+  queueMicrotask(() => { if (!dead()) s.sa = true; });
+  try {
+    const ci = max(0, min(s.tt - 1, floor(index))), align = opts.align ?? 'nearest', beh = opts.behavior ?? 'auto';
+    const vh = s.vh, tc = s.gr ? tCols(s) : 1;
+    const tOff = s.gr ? floor(ci / tc) * s.rs : offOf(s, ci), rSz = s.gr ? s.rs : szOf(s, ci);
+    const tot = totPx(s), maxS = (t: number): number => max(0, t - vh);
+    const nxt = alignTop(tOff, rSz, vh, align, logTopOf(s), maxS(tot));
+    const rl = actRail(s, tot);
+    const physTop = rl ? railJump(rl, nxt, vh, tot) : nxt;
+    const effBeh: ScrollBehavior = rl?.rb ? 'instant' : beh;
 
-  let physLeft: number | undefined;
-  if (s.gr && s.p.cs) {
-    const co = (ci % tc) * s.cs, cl = abs(relLeft(s));
-    if (co < cl || co + s.cs > cl + s.vw) physLeft = max(0, co - floor((s.vw - s.cs) / 2));
-  }
-  const r = s.sr;
-  if (writeTop(s, physTop, effBeh, physLeft) && r) {
-    if (!await waitSmooth(s, r, max(0, s.oy + physTop), physLeft !== undefined ? max(0, s.ox + physLeft) : undefined) || dead()) return false;
-  }
-  if (s.p.an === ANCHOR_END) s.pi = ci === s.tt - 1;
-  reconcileVp(s, true);
-  if (s.sp && !hasItem(s, ci)) {
-    const hi = min(s.tt, ci + 40);
-    emitRange(s, ci, hi, ci, hi);
-    if (!await new Promise<boolean>((res) => { s.sw = { i: ci, r: res }; }) || dead()) return false;
-  }
-  await waitRend(s.h);
-  if (dead()) return false;
-  if (s.me) {
-    for (let pass = 0; pass < 4; pass++) {
-      if (s.me.um) {
-        await waitMeas(s);
-        if (dead()) return false;
-        if (s.me.um) continue;
-      }
-      const nt = totPx(s), cur = logTopOf(s), nl = alignTop(offOf(s, ci), szOf(s, ci), vh, align, cur, maxS(nt));
-      if (abs(nl - cur) <= 1 && s.rm.has(ci)) break;
-      const nrl = actRail(s, nt);
-      writeTop(s, nrl ? railJump(nrl, nl, vh, nt) : nl);
-      reconcileVp(s, true);
-      await waitRend(s.h);
-      if (dead()) return false;
+    let physLeft: number | undefined;
+    if (s.gr && s.p.cs) {
+      const co = (ci % tc) * s.cs, cl = abs(relLeft(s));
+      if (co < cl || co + s.cs > cl + s.vw) physLeft = max(0, co - floor((s.vw - s.cs) / 2));
     }
+    const r = s.sr;
+    if (writeTop(s, physTop, effBeh, physLeft) && r) {
+      if (!await waitSmooth(s, r, max(0, s.oy + physTop), physLeft !== undefined ? max(0, s.ox + physLeft) : undefined) || dead()) return false;
+    }
+    if (s.p.an === ANCHOR_END) s.pi = ci === s.tt - 1;
+    reconcileVp(s, true);
+    if (s.sp && !hasItem(s, ci)) {
+      const hi = min(s.tt, ci + 40);
+      emitRange(s, ci, hi, ci, hi);
+      if (!await new Promise<boolean>((res) => { s.sw = { i: ci, r: res }; }) || dead()) return false;
+    }
+    await waitRend(s.h);
+    if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
+    if (s.me) {
+      let settled = false;
+      const vis = !!(s.el.clientWidth || s.el.clientHeight);
+      for (let pass = 0; pass < 8; pass++) {
+        let ch = false;
+        if (vis) {
+          for (const row of s.rm.values()) {
+            if (row.n?.isConnected && mSet(s.me, row.i, layH(row.n, mSz(s.me, row.i)))) ch = true;
+          }
+          s.me.um = false;
+        }
+        const nt = totPx(s), cur = logTopOf(s), nl = alignTop(offOf(s, ci), szOf(s, ci), vh, align, cur, maxS(nt));
+        const moved = abs(nl - cur) > 1 || !s.rm.has(ci);
+        if (!ch && !moved) { settled = true; break; }
+        if (moved) {
+          const nrl = actRail(s, nt);
+          writeTop(s, nrl ? railJump(nrl, nl, vh, nt) : nl);
+        }
+        reconcileVp(s, true);
+        await waitRend(s.h);
+        if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
+      }
+      if (!settled) return false;
+    }
+    const row = s.rm.get(ci);
+    if (opts.focus && row) focusRow(row.n, s.el);
+    return !!row;
+  } finally {
+    if (s.sj === jid) s.sa = false;
   }
-  const row = s.rm.get(ci);
-  if (opts.focus && row) focusRow(row.n, s.el);
-  return !!row;
 }
 
 function disposeState(s: VState, rm: boolean | 2): void {

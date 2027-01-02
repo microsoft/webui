@@ -50,6 +50,7 @@ TestVirtualMeasured.define('test-virtual-measured');
 export class TestVirtualChat extends WebUIElement {
   @observable chatMessages: Array<{ id: string; idx: number; text: string }> = [];
   @observable shortChatMessages: Array<{ id: string; idx: number; text: string }> = [];
+  @observable fixedChatMessages: Array<{ id: string; idx: number; text: string }> = [];
   private nextId = 1000;
 
   appendMessage(text: string): void {
@@ -60,6 +61,16 @@ export class TestVirtualChat extends WebUIElement {
   appendShortMessage(text: string): void {
     const idx = this.shortChatMessages.length;
     this.shortChatMessages = [...this.shortChatMessages, { id: `sm-${this.nextId++}`, idx, text }];
+  }
+
+  appendFixedBatch(count: number): void {
+    const base = this.fixedChatMessages.length;
+    const added = Array.from({ length: count }, (_, i) => ({
+      id: `fm-${this.nextId++}`,
+      idx: base + i,
+      text: `Fixed ${base + i}`,
+    }));
+    this.fixedChatMessages = [...this.fixedChatMessages, ...added];
   }
 
   prependOlder(count: number): void {

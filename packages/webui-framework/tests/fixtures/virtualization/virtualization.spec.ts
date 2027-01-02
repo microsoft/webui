@@ -2372,4 +2372,207 @@ test.describe('virtualization E2E', () => {
     expect(res.row6Visible).toBe(true);
     expect(Math.abs(res.afterDetachedAppendTop - res.afterOverrideTop)).toBeLessThanOrEqual(1);
   });
+
+  test('bulk-appending more rows than overscan to pinned fixed end-anchored list renders newly appended bottom rows', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-chat') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const host = document.querySelector('test-virtual-chat') as TestVirtualChat;
+      const vp = host.shadowRoot!.querySelector('.vp-fixed') as HTMLElement;
+
+      host.appendFixedBatch(40);
+      await host.$whenRendered();
+      await waitSettled();
+
+      // Append 10 rows at once (> default overscan of 2): all trailing rows must mount visibly.
+      host.appendFixedBatch(10);
+      await host.$whenRendered();
+      await waitSettled();
+
+      const vr = vp.getBoundingClientRect();
+      const vis = Array.from(vp.querySelectorAll('.fmsg'))
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.bottom > vr.top + 0.5 && r.top < vr.bottom - 0.5;
+        })
+        .map((el) => Number(el.getAttribute('data-idx')));
+
+      return {
+        gap: Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100,
+        visCount: vis.length,
+        lastVisible: vis.includes(49),
+      };
+    });
+
+    expect(res.gap).toBeLessThanOrEqual(1);
+    expect(res.visCount).toBeGreaterThanOrEqual(7);
+    expect(res.lastVisible).toBe(true);
+  });
+
+  test('railed sparse measured list preserves bounded rail origin on ordinary prune corrections', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const host = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const vp = host.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+
+      // 500,000 rows * 32px estimate = 16,000,000px (> 8M px rail), with 26px measured rows.
+      host.measuredMode = 'short';
+      host.asyncMeasuredSlice = false;
+      host.measuredSparseTotal = 500_000;
+      host.loadMeasuredSlice(199_980, 80);
+      await host.$whenRendered();
+      await waitSettled();
+
+      // Establish mid-rail origin (2.4M) via jump to index 200,000 (6.4M logical -> 4.0M physical),
+      // then move physical position to 5.2M (logical 7.6M, index 237,500) under wheel scrolling
+      // so origin stays 2.4M inside the [1M, 7M] guard band.
+      await host.$scrollToIndex(200_000, { align: 'start', behavior: 'instant', target: 1 });
+      await waitSettled();
+      host.loadMeasuredSlice(237_480, 120);
+      await host.$whenRendered();
+      vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true }));
+      vp.scrollTop = 5_200_000;
+      await waitSettled();
+      const beforeTop = vp.scrollTop;
+
+      // Scroll forward by 500px (< 2 * vh = 640px) so measured rows exit and prune (pd > 0).
+      // An ordinary prune inside the guard band must keep physical scroll near ~5.2M, not 4M.
+      vp.scrollTop = beforeTop + 500;
+      await waitSettled();
+      const afterTop = vp.scrollTop;
+
+      return { beforeTop, afterTop, delta: Math.abs(afterTop - (beforeTop + 500)) };
+    });
+
+    // Must stay near ~5.2M (not recentered back toward 4,000,000px!).
+    expect(res.beforeTop).toBeGreaterThan(5_000_000);
+    expect(res.afterTop).toBeGreaterThan(5_000_000);
+    expect(res.delta).toBeLessThan(200);
+  });
+
+  test('$scrollToIndex handles same-key row height growth, extreme short rows, and disconnect/input cancellation', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as { $ready?: boolean } | null)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const host = document.querySelector('test-virtual-measured') as TestVirtualMeasured;
+      const vp = host.shadowRoot!.querySelector('.vp-compact') as HTMLElement;
+
+      // 1. Same-key height update on already-mounted last row (26px -> 48px) immediately before $scrollToIndex.
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `sk-${i}`, idx: i, size: 'short', label: `SK ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+
+      host.setCompactSize(50, 'tall');
+      await host.$whenRendered();
+      const okSameKey = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const vr1 = vp.getBoundingClientRect();
+      const r50 = vp.querySelector('.crow[data-idx="50"]')?.getBoundingClientRect();
+      const sameKeyGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+      const sameKeyVisible = !!r50 && r50.top >= vr1.top - 1 && r50.bottom <= vr1.bottom + 1;
+
+      // 2. Extreme short rows (10px vs 32px estimate) converge to aligned bottom in $scrollToIndex.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 100 }, (_, i) => ({ id: `ex-${i}`, idx: i, size: 'tiny', label: `EX ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      const okExtreme = await host.$scrollToIndex(99, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const vr2 = vp.getBoundingClientRect();
+      const r99 = vp.querySelector('.crow[data-idx="99"]')?.getBoundingClientRect();
+      const extremeGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+      const extremeVisible = !!r99 && r99.top >= vr2.top - 1 && r99.bottom <= vr2.bottom + 1;
+
+      // 3. Disconnect + reconnect while a sparse measured jump is awaiting data invalidates the old continuation.
+      const sparse = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const parent = sparse.parentElement!;
+      const nextSib = sparse.nextSibling;
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredSparseTotal = 500;
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      await waitSettled();
+
+      const pendingJump = sparse.$scrollToIndex(450, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await Promise.resolve();
+      sparse.remove();
+      parent.insertBefore(sparse, nextSib);
+      sparse.loadMeasuredSlice(430, 50);
+      await sparse.$whenRendered();
+      const disconnectOk = await pendingJump;
+
+      // 4. User wheel interruption while awaiting sparse jump data cancels without scrolling back or focusing.
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      await waitSettled();
+      const svp = sparse.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      const wheelJump = sparse.$scrollToIndex(460, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await Promise.resolve();
+      svp.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true, cancelable: true }));
+      sparse.loadMeasuredSlice(440, 40);
+      await sparse.$whenRendered();
+      const wheelCancelOk = await wheelJump;
+
+      // 5. Viewport height increase immediately after a programmatic write still reconciles newly exposed rows.
+      const fixed = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+      const fvp = fixed.shadowRoot!.querySelector('.vp') as HTMLElement;
+      fvp.scrollTop = 0;
+      await waitSettled();
+      await fixed.$scrollToIndex(0, { align: 'start', behavior: 'instant' });
+      const beforeResizeCount = fvp.querySelectorAll('.row').length;
+      fvp.style.height = '600px';
+      await waitSettled();
+      const afterResizeCount = fvp.querySelectorAll('.row').length;
+      fvp.style.height = '';
+
+      // 6. Concurrent horizontal scroll on a 2D grid during a bottom-clamped vertical write mounts new columns.
+      const grid = document.querySelector('test-virtual-grid') as HTMLElement & { $scrollToIndex: TestVirtualMeasured['$scrollToIndex'] };
+      const gvp = grid.shadowRoot!.querySelector('.vp') as HTMLElement;
+      await grid.$scrollToIndex(3999, { align: 'end', behavior: 'instant' });
+      gvp.scrollLeft = 1000;
+      await waitSettled();
+      const gridFirstCol = Number(gvp.querySelector('[role="row"] .gcell')?.getAttribute('aria-colindex') ?? 0);
+
+      return {
+        okSameKey,
+        sameKeyGap,
+        sameKeyVisible,
+        okExtreme,
+        extremeGap,
+        extremeVisible,
+        disconnectOk,
+        wheelCancelOk,
+        beforeResizeCount,
+        afterResizeCount,
+        gridFirstCol,
+      };
+    });
+
+    expect(res.okSameKey).toBe(true);
+    expect(res.sameKeyGap).toBeLessThanOrEqual(1);
+    expect(res.sameKeyVisible).toBe(true);
+    expect(res.okExtreme).toBe(true);
+    expect(res.extremeGap).toBeLessThanOrEqual(1);
+    expect(res.extremeVisible).toBe(true);
+    expect(res.disconnectOk).toBe(false);
+    expect(res.wheelCancelOk).toBe(false);
+    expect(res.afterResizeCount).toBeGreaterThan(res.beforeResizeCount);
+    expect(res.gridFirstCol).toBeGreaterThanOrEqual(7);
+  });
 });

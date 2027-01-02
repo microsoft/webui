@@ -16,3 +16,12 @@
   height: 26px;
   box-sizing: border-box;
 }
+.vp-fixed {
+  height: 240px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.fmsg {
+  height: 32px;
+  box-sizing: border-box;
+}

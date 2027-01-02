@@ -28822,5 +28822,6 @@
     { "id": "sm-48", "idx": 48, "text": "Short 48" },
     { "id": "sm-49", "idx": 49, "text": "Short 49" },
     { "id": "sm-50", "idx": 50, "text": "Short 50" }
-  ]
+  ],
+  "fixedChatMessages": []
 }
