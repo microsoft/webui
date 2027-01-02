@@ -3239,6 +3239,25 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
         lr.connectedCallback();
         assert.equal(lrCalls, 2, 'reconciler must rerun on reconnect');
         assert.equal(rlMap.has(lr), false, 'reconciler clears after reverting');
+
+        // Promoted host overriding hydratedCallback (not mountedCallback) still runs rl on insertBefore() move
+        h.registerSpec('lf-lr-hyd-move');
+        lrCalls = 0;
+        shouldRevert = false;
+        class LrHydMove extends h.mod.WebUIElement {
+          protected override hydratedCallback(): void {}
+        }
+        LrHydMove.define('lf-lr-hyd-move');
+        const lhm = h.mkInstance(LrHydMove, 'lf-lr-hyd-move');
+        rlMap.set(lhm, () => { lrCalls++; return shouldRevert; });
+        lhm.connectedCallback();
+        assert.equal(lrCalls, 1);
+        shouldRevert = true;
+        lhm._connected = true;
+        lhm.disconnectedCallback();
+        lhm.connectedCallback();
+        assert.equal(lrCalls, 2, 'insertBefore() move fast path must still run rl when mountedCallback is inherited');
+        assert.equal(rlMap.has(lhm), false, 'reconciler clears after reverting on insertBefore() move');
       } finally {
         if (prevStyleRt) delete (prevStyleRt as { rl?: unknown }).rl;
       }

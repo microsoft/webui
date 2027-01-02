@@ -871,7 +871,9 @@ export class AotElement extends HTMLElement implements AotHost {
       if (dq & 4) this.$sa();
       if ((dq & 3) === 2 && !this.$dp && !(this as unknown as { $pc?: Map<string, unknown> }).$pc) {
         aotVirtualEngine?.onConnect?.(this);
-        if (this.mountedCallback !== baseMounted && !(this.$lf & LifeFlag.Mounted)) notifyHydration(this);
+        this.mountedCallback !== baseMounted && !(this.$lf & LifeFlag.Mounted)
+          ? notifyHydration(this)
+          : componentStyleRuntime?.rl?.(this);
         return;
       }
     }
@@ -1691,12 +1693,7 @@ function runConnectHooks(el: AotElement): void {
 function deliverHydration(this: AotElement): void {
   if (!this.$mp) this.$mp = MountPhase.Mounted;
   if (!this['$ra']()) return;
-  const rl = componentStyleRuntime?.rl;
-  if (rl) {
-    try { runConnectHooks(this); } finally { rl(this); }
-  } else {
-    runConnectHooks(this);
-  }
+  try { runConnectHooks(this); } finally { componentStyleRuntime?.rl?.(this); }
 }
 
 // ── Authored Interactive Base Class (WebUIElement) ──────────────────
