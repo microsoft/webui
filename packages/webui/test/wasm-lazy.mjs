@@ -142,9 +142,12 @@ try {
   const selected = compileLocale(translated.i18nManifest, 'ar', {
     title: 'Files',
     caption: 'Open {name}',
-    files: { '=0': 'Empty', two: 'Pair', few: '{count} few', other: '{count} other' },
+    files: {
+      '=120': 'Ten dozen', '=0': 'Empty', '=12': 'Dozen', '=9': 'Nine',
+      '=9007199254740991': 'Max', two: 'Pair', few: '{count} few', other: '{count} other',
+    },
   });
-  const items = [0, 2, 3, 100].map(n => ({ n, text: '<A&B>' }));
+  const items = [0, 2, 3, 100, 9, 12, 120, Number.MAX_SAFE_INTEGER].map(n => ({ n, text: '<A&B>' }));
   items.push({ n: 1, text: 1e-6 }, { n: 2, text: -1.23456789e20 });
   const state = JSON.stringify({ items, $webui: { bodyEnd: '<!--request-->' } });
   const rawPackState = JSON.stringify({ items, $webui: { i18n: selected.server } });
@@ -188,6 +191,7 @@ try {
     assert.match(html, /<h1>Files<\/h1>/);
     assert.match(html, /title="Open &lt;A&amp;B&gt;">Empty<\/p>/);
     assert.match(html, />Pair<\/p>.*>3 few<\/p>.*>100 other<\/p>/);
+    assert.match(html, />Nine<\/p>.*>Dozen<\/p>.*>Ten dozen<\/p>.*>Max<\/p>/);
     assert.ok(html.includes('title="Open 0.000001"'));
     assert.ok(html.includes('title="Open -123456789000000000000"'));
     assert.match(html, /<!--request-->/);

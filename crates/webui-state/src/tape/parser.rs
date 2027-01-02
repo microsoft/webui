@@ -109,67 +109,62 @@ pub fn unescape_json_string(raw_with_quotes: &str) -> Result<String, TapeError> 
         Some(b'\\') => {
             let mut out = String::with_capacity(raw_with_quotes.len().saturating_sub(2));
             out.push_str(&raw_with_quotes[content_start..first_stop]);
-            let mut cursor = first_stop;
-            loop {
-                cursor += 1;
-                let Some(&esc) = bytes.get(cursor) else {
-                    return Err(unexpected_eof(cursor));
-                };
-                match esc {
-                    b'"' => {
-                        out.push('"');
-                        cursor += 1;
-                    }
-                    b'\\' => {
-                        out.push('\\');
-                        cursor += 1;
-                    }
-                    b'/' => {
-                        out.push('/');
-                        cursor += 1;
-                    }
-                    b'b' => {
-                        out.push('\x08');
-                        cursor += 1;
-                    }
-                    b'f' => {
-                        out.push('\x0c');
-                        cursor += 1;
-                    }
-                    b'n' => {
-                        out.push('\n');
-                        cursor += 1;
-                    }
-                    b'r' => {
-                        out.push('\r');
-                        cursor += 1;
-                    }
-                    b't' => {
-                        out.push('\t');
-                        cursor += 1;
-                    }
-                    b'u' => {
-                        let (ch, next) = decode_unicode_escape(bytes, cursor)?;
-                        out.push(ch);
-                        cursor = next;
-                    }
-                    _ => return Err(invalid_escape(cursor)),
-                }
-                let next_stop = scan_plain_string(bytes, cursor);
-                if next_stop > cursor {
-                    out.push_str(&raw_with_quotes[cursor..next_stop]);
-                }
-                match bytes.get(next_stop).copied() {
-                    Some(b'"') if next_stop + 1 == bytes.len() => return Ok(out),
-                    Some(b'"') => return Err(trailing_characters(next_stop + 1)),
-                    Some(b'\\') => cursor = next_stop,
-                    Some(_) => return Err(control_char_error(next_stop)),
-                    None => return Err(unexpected_eof(next_stop)),
-                }
+            let (end, _) = append_escaped_tail(raw_with_quotes, first_stop, &mut out)?;
+            if end != bytes.len() {
+                return Err(trailing_characters(end));
             }
+            Ok(out)
         }
         Some(_) => Err(control_char_error(first_stop)),
         None => Err(unexpected_eof(first_stop)),
+    }
+}
+
+// Start at the first backslash. Return the offset past the closing quote and
+// whether the tape may reuse the original spelling in canonical JSON.
+fn append_escaped_tail(
+    input: &str,
+    mut cursor: usize,
+    out: &mut String,
+) -> Result<(usize, bool), TapeError> {
+    let bytes = input.as_bytes();
+    let mut canonical = true;
+    loop {
+        cursor += 1;
+        let Some(&esc) = bytes.get(cursor) else {
+            return Err(unexpected_eof(cursor));
+        };
+        if esc == b'u' {
+            canonical = false;
+            let (ch, next) = decode_unicode_escape(bytes, cursor)?;
+            out.push(ch);
+            cursor = next;
+        } else {
+            out.push(match esc {
+                b'"' | b'\\' => char::from(esc),
+                b'/' => {
+                    canonical = false;
+                    '/'
+                }
+                b'b' => '\x08',
+                b'f' => '\x0c',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                _ => return Err(invalid_escape(cursor)),
+            });
+            cursor += 1;
+        }
+        let stop = scan_plain_string(bytes, cursor);
+        if stop > cursor {
+            out.push_str(&input[cursor..stop]);
+        }
+        match bytes.get(stop) {
+            Some(b'"') => return Ok((stop + 1, canonical)),
+            Some(b'\\') => cursor = stop,
+            Some(_) => return Err(control_char_error(stop)),
+            None => return Err(unexpected_eof(stop)),
+        }
     }
 }
 
@@ -896,77 +891,11 @@ impl Parser<'_> {
         self.arena
             .unescaped
             .push_str(&self.input[content_start..first_backslash]);
-        let mut cursor = first_backslash;
-        let mut canonical = true;
-        loop {
-            cursor += 1; // skip '\\'
-            let Some(&esc) = self.bytes.get(cursor) else {
-                return Err(unexpected_eof(cursor));
-            };
-            match esc {
-                b'"' => {
-                    self.arena.unescaped.push('"');
-                    cursor += 1;
-                }
-                b'\\' => {
-                    self.arena.unescaped.push('\\');
-                    cursor += 1;
-                }
-                b'/' => {
-                    // `serde_json` serializes `/` without escaping, so `\/` is non-canonical.
-                    canonical = false;
-                    self.arena.unescaped.push('/');
-                    cursor += 1;
-                }
-                b'b' => {
-                    self.arena.unescaped.push('\x08');
-                    cursor += 1;
-                }
-                b'f' => {
-                    self.arena.unescaped.push('\x0c');
-                    cursor += 1;
-                }
-                b'n' => {
-                    self.arena.unescaped.push('\n');
-                    cursor += 1;
-                }
-                b'r' => {
-                    self.arena.unescaped.push('\r');
-                    cursor += 1;
-                }
-                b't' => {
-                    self.arena.unescaped.push('\t');
-                    cursor += 1;
-                }
-                b'u' => {
-                    // `\uXXXX` escapes (e.g. `\u0041`) are generally normalized by `serde_json`.
-                    canonical = false;
-                    let (ch, next) = decode_unicode_escape(self.bytes, cursor)?;
-                    self.arena.unescaped.push(ch);
-                    cursor = next;
-                }
-                _ => return Err(invalid_escape(cursor)),
-            }
-
-            let next_stop = scan_plain_string(self.bytes, cursor);
-            if next_stop > cursor {
-                self.arena
-                    .unescaped
-                    .push_str(&self.input[cursor..next_stop]);
-            }
-            match self.bytes.get(next_stop).copied() {
-                Some(b'"') => {
-                    self.pos = next_stop + 1;
-                    let len = self.arena.unescaped.len() - out_start;
-                    return Ok((to_u32(out_start), to_u32(len) | KEY_ESCAPED_FLAG, canonical));
-                }
-                Some(b'\\') => {
-                    cursor = next_stop;
-                }
-                Some(_) => return Err(control_char_error(next_stop)),
-                None => return Err(unexpected_eof(next_stop)),
-            }
-        }
+        let (end, canonical) =
+            append_escaped_tail(self.input, first_backslash, &mut self.arena.unescaped)?;
+        self.pos = end;
+        let len = self.arena.unescaped.len() - out_start;
+        Ok((to_u32(out_start), to_u32(len) | KEY_ESCAPED_FLAG, canonical))
     }
 
     fn parse_number(&mut self, start: usize) -> Result<u32, TapeError> {

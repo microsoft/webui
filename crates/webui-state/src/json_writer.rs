@@ -353,4 +353,32 @@ mod tests {
         assert!(crate::unescape_json_string(r#""unterminated"#).is_err());
         assert!(crate::unescape_json_string(r#""\ud800""#).is_err());
     }
+
+    #[test]
+    fn escaped_strings_keep_byte_offsets_and_require_exact_termination() {
+        use crate::{unescape_json_string, JsonTapeBuf, TapeError};
+
+        let mut buf = JsonTapeBuf::new();
+        for (raw, error) in [
+            (r#""\n\q""#, TapeError::InvalidEscape { offset: 4 }),
+            (
+                r#""\t\ud800""#,
+                TapeError::InvalidUnicodeEscape { offset: 4 },
+            ),
+            (
+                "\"\\t\n\"",
+                TapeError::ControlCharacterInString { offset: 3 },
+            ),
+            ("\"\\n\\", TapeError::UnexpectedEof { offset: 4 }),
+            (r#""\/"x"#, TapeError::TrailingCharacters { offset: 4 }),
+        ] {
+            assert_eq!(unescape_json_string(raw), Err(error.clone()));
+            assert_eq!(buf.parse(raw).err(), Some(error));
+        }
+        assert_eq!(
+            unescape_json_string(r#""\n" "#),
+            Err(TapeError::TrailingCharacters { offset: 4 })
+        );
+        assert_eq!(buf.parse(r#""\n" "#).unwrap().root().as_str(), Some("\n"));
+    }
 }

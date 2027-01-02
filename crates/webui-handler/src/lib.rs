@@ -5207,12 +5207,7 @@ impl WebUIHandler {
                         style_roots.push(entry.error_component.as_str());
                     }
                 }
-                style_roots.extend(
-                    reachable
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|id| route_handler::is_style_root(context.protocol, id)),
-                );
+                style_roots.extend(reachable.iter().map(String::as_str));
                 let mut component_styles =
                     crate::route_handler::collect_borrowed_component_style_delta(
                         context.protocol,
