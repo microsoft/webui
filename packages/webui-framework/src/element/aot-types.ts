@@ -278,6 +278,8 @@ export interface AotHost extends HTMLElement {
   $mp?: number;
   /** Relaxed partial-state flag during active render pass. */
   $x?: boolean;
+  /** Lazy global-event lifecycle sync hook set only on hosts with `@window:*`/`@document:*` listeners. */
+  $g?: (this: AotHost) => void;
   /** `hasAuthoredMember` */
   $a(key: string): boolean;
   /** `hasStateRoot` */

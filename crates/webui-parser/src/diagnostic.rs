@@ -284,6 +284,8 @@ pub mod codes {
     pub const UNSUPPORTED_CONDITION_OPERATORS: &str = "unsupported-condition-operators";
     /// An `@event` attribute specifies an unknown, empty, or duplicate listener modifier.
     pub const INVALID_EVENT_MODIFIER: &str = "invalid-event-modifier";
+    /// A `@window:*` or `@document:*` global event listener has an empty event name or is used in an unsupported context.
+    pub const INVALID_GLOBAL_EVENT: &str = "invalid-global-event";
     /// A component's top-level `<template>` mixes root directives (`@event`, `w-*`) with unsupported HTML attributes.
     pub const INVALID_ROOT_TEMPLATE_ATTRIBUTE: &str = "invalid-root-template-attribute";
     /// A `<template w-inline>` declaration is misplaced, carries a value, or combines incompatible attributes.

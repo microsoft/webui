@@ -257,6 +257,27 @@ fn fixture_specs() -> Vec<FixtureSpec<'static>> {
   <if condition="score == targetScore">
     <p id="eq-path">EQUAL</p>
   </if>
+  <if condition="maxU64 == 18446744073709551615">
+    <p id="u64-max">U64_MAX</p>
+  </if>
+  <if condition="maxU64 == 18446744073709551616.0">
+    <p id="u64-pow64-wrong">WRONG_POW64</p>
+  </if>
+  <if condition="maxU64 != 18446744073709551614">
+    <p id="u64-ne">U64_NE</p>
+  </if>
+  <if condition="aboveI64 == 9223372036854775809">
+    <p id="above-i64">ABOVE_I64</p>
+  </if>
+  <if condition="pow63 == 9223372036854775809">
+    <p id="pow63-wrong">WRONG_POW63</p>
+  </if>
+  <if condition="maxU64 <= 18446744073709551615">
+    <p id="u64-le">U64_LE</p>
+  </if>
+  <if condition="maxU64 < 18446744073709551615">
+    <p id="u64-lt-wrong">WRONG_U64_LT</p>
+  </if>
   <if condition="groups.length > 0">
     <p id="len">Groups: {{groups.length}} TitleLen: {{title.length}}</p>
   </if>

@@ -142,6 +142,11 @@ pub(crate) fn partition_caller_attrs(
             continue;
         }
         if name == "w-ref" || name.starts_with('@') {
+            if crate::lazy::is_global_event_attr(name) {
+                return Err(invalid_global_event_in_inline_fragment(
+                    caller_tag, callee_tag, name,
+                ));
+            }
             out.passthrough_raw
                 .push((String::new(), attr.raw.to_string()));
             continue;
@@ -633,6 +638,16 @@ impl<'a> FragCtx<'a> {
         if let Some(diag) = crate::lazy::if_attribute_error(&el.tag) {
             return Err(diag.component(self.input.callee_tag).into());
         }
+        if let Some(attr) = el
+            .attrs()
+            .find(|attr| crate::lazy::is_global_event_attr(attr.name))
+        {
+            return Err(invalid_global_event_in_inline_fragment(
+                self.input.caller_tag,
+                self.input.callee_tag,
+                attr.name,
+            ));
+        }
         if el.has_attr("lazy") {
             return Err(fragment_call_error(
                 self.input.caller_tag,
@@ -976,6 +991,13 @@ impl<'a> FragCtx<'a> {
         }
 
         if name.starts_with('@') {
+            if crate::lazy::is_global_event_attr(name) {
+                return Err(invalid_global_event_in_inline_fragment(
+                    self.input.caller_tag,
+                    self.input.callee_tag,
+                    name,
+                ));
+            }
             if let Some(raw_val) = attr.value {
                 let quote = attr_quote(attr.raw);
                 let rewritten = self.rewrite_event_handler_attr(raw_val, quote)?;
@@ -1462,6 +1484,14 @@ impl<'a> FragCtx<'a> {
         match PredicateOperand::classify(right) {
             PredicateOperand::String(r_str) => Ok(compare_static_strings_cond(lit, op, r_str)),
             PredicateOperand::Integer(n) => Ok(match op {
+                ComparisonOperator::Equal => FragCond::Const(false),
+                ComparisonOperator::NotEqual => FragCond::Const(true),
+                _ => match lit.parse::<f64>() {
+                    Ok(a) if a.is_finite() => FragCond::Const(eval_ordered_f64(a, op, n as f64)),
+                    _ => FragCond::MissingFail,
+                },
+            }),
+            PredicateOperand::Uint(n) => Ok(match op {
                 ComparisonOperator::Equal => FragCond::Const(false),
                 ComparisonOperator::NotEqual => FragCond::Const(true),
                 _ => match lit.parse::<f64>() {
@@ -2054,7 +2084,7 @@ fn canonical_condition_number(value: f64) -> Option<String> {
     let text = normalized.to_string();
     matches!(
         PredicateOperand::classify(&text),
-        PredicateOperand::Integer(_) | PredicateOperand::Float(_)
+        PredicateOperand::Integer(_) | PredicateOperand::Uint(_) | PredicateOperand::Float(_)
     )
     .then_some(text)
 }
@@ -2130,6 +2160,26 @@ fn push_js_event_string_literal(lit: &str, attr_q: char, out: &mut String) -> Re
     }
     out.push(q);
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_global_event_in_inline_fragment(
+    caller_tag: &str,
+    callee_tag: &str,
+    attr_name: &str,
+) -> ParserError {
+    Diagnostic::error(format!(
+        "global event listener `{attr_name}` is not supported in `<template w-inline>` fragment <{callee_tag}>"
+    ))
+    .code(codes::INVALID_GLOBAL_EVENT)
+    .component(caller_tag)
+    .element(callee_tag)
+    .snippet(attr_name)
+    .help(
+        "place `@window:*` or `@document:*` on the owning scripted component's root `<template>` or an `<if>` block instead of inside or on a `<template w-inline>` fragment",
+    )
+    .into()
 }
 
 #[cold]

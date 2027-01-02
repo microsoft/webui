@@ -12,7 +12,23 @@ use std::collections::HashMap;
 
 #[cfg(feature = "compiler-ir")]
 use super::varint::write_varint;
-use super::varint::{read_bytes, read_varint, WupError};
+use super::varint::{read_bytes, read_offsets, read_varint, WupError};
+
+// Never allocate more than four bytes of string data per literal byte on the wire.
+const MAX_POOL_EXPANSION: usize = 4;
+
+// Shorter matches save little after transfer compression and turn a bulk copy
+// into thousands of small copies on cold loads.
+#[cfg(feature = "compiler-ir")]
+const MIN_SHARED_PREFIX: usize = 16;
+#[cfg(feature = "compiler-ir")]
+const MIN_POOL_STRINGS: u32 = 256;
+
+#[cfg(feature = "compiler-ir")]
+struct SharedPrefixes {
+    entries: Vec<(u32, u32)>,
+    bytes: u32,
+}
 
 /// Index into a [`StringPool`]. `StrId(0)` always resolves to `""`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,59 +102,166 @@ impl StringPool {
         self.blob.get(start as usize..end as usize).unwrap_or("")
     }
 
-    /// Encode this pool into `buf`: `[count][blob_len][blob_bytes][lens...]`.
     #[cfg(feature = "compiler-ir")]
     pub(crate) fn encode(&self, buf: &mut Vec<u8>) -> Result<(), WupError> {
         let count = u32::try_from(self.len()).map_err(|_| WupError::VarintOverflow)?;
         let blob_len = u32::try_from(self.blob.len()).map_err(|_| WupError::VarintOverflow)?;
         write_varint(count, buf);
+        if count >= MIN_POOL_STRINGS {
+            let SharedPrefixes {
+                entries: prefixes,
+                bytes: shared,
+            } = self.shared_prefixes()?;
+            // Require at least 10% gross savings before adding a patch table.
+            let literal_len = blob_len - shared;
+            if shared > blob_len / 10
+                && (literal_len as usize).saturating_mul(MAX_POOL_EXPANSION) >= self.blob.len()
+            {
+                write_varint(0, buf);
+                write_varint(blob_len, buf);
+                write_varint(literal_len, buf);
+                let bytes = self.blob.as_bytes();
+                let mut start = 0;
+                for &(i, prefix) in &prefixes {
+                    let end = self.offsets[i as usize] as usize;
+                    buf.extend_from_slice(&bytes[start..end]);
+                    start = end + prefix as usize;
+                }
+                buf.extend_from_slice(&bytes[start..]);
+                self.encode_lengths(buf);
+                write_varint(
+                    u32::try_from(prefixes.len()).map_err(|_| WupError::VarintOverflow)?,
+                    buf,
+                );
+                let mut last = 0;
+                for (i, prefix) in prefixes {
+                    write_varint(i - last, buf);
+                    write_varint(prefix, buf);
+                    last = i;
+                }
+                return Ok(());
+            }
+        }
         write_varint(blob_len, buf);
         buf.extend_from_slice(self.blob.as_bytes());
+        self.encode_lengths(buf);
+        Ok(())
+    }
+
+    #[cfg(feature = "compiler-ir")]
+    fn encode_lengths(&self, buf: &mut Vec<u8>) {
         for pair in self.offsets.windows(2) {
             write_varint(pair[1] - pair[0], buf);
         }
-        Ok(())
+    }
+
+    #[cfg(feature = "compiler-ir")]
+    fn shared_prefixes(&self) -> Result<SharedPrefixes, WupError> {
+        let mut prefixes = Vec::with_capacity(self.len() / 4);
+        let bytes = self.blob.as_bytes();
+        let mut shared = 0u32;
+        for (i, span) in self.offsets.windows(3).enumerate() {
+            let prev = &bytes[span[0] as usize..span[1] as usize];
+            let cur = &bytes[span[1] as usize..span[2] as usize];
+            if prev.len().min(cur.len()) < MIN_SHARED_PREFIX
+                || prev[..MIN_SHARED_PREFIX] != cur[..MIN_SHARED_PREFIX]
+            {
+                continue;
+            }
+            let len = MIN_SHARED_PREFIX
+                + prev[MIN_SHARED_PREFIX..]
+                    .iter()
+                    .zip(&cur[MIN_SHARED_PREFIX..])
+                    .take_while(|(a, b)| a == b)
+                    .count();
+            let prefix = u32::try_from(len).map_err(|_| WupError::VarintOverflow)?;
+            prefixes.push((
+                u32::try_from(i + 1).map_err(|_| WupError::VarintOverflow)?,
+                prefix,
+            ));
+            shared += prefix;
+        }
+        Ok(SharedPrefixes {
+            entries: prefixes,
+            bytes: shared,
+        })
+    }
+
+    fn restore_prefixes(
+        input: &mut &[u8],
+        offsets: &[u32],
+        expanded: usize,
+        mut literals: &[u8],
+    ) -> Result<String, WupError> {
+        let patches = read_varint(input)? as usize;
+        if patches == 0 || patches >= offsets.len() - 1 || patches > input.len() / 2 {
+            return Err(WupError::InvalidStructure);
+        }
+        let mut blob = Vec::with_capacity(expanded);
+        let mut index = 0usize;
+        for _ in 0..patches {
+            let delta = read_varint(input)? as usize;
+            let len = read_varint(input)? as usize;
+            index = index.checked_add(delta).ok_or(WupError::VarintOverflow)?;
+            if delta == 0 || index >= offsets.len() - 1 || len == 0 {
+                return Err(WupError::InvalidStructure);
+            }
+            let start = offsets[index] as usize;
+            let prev = offsets[index - 1] as usize;
+            if len > start - prev || len > offsets[index + 1] as usize - start {
+                return Err(WupError::InvalidStructure);
+            }
+            // Strictly increasing destinations and the two length bounds keep
+            // each copy inside the previous entry and out of the next one.
+            blob.extend_from_slice(read_bytes(&mut literals, start - blob.len())?);
+            blob.extend_from_within(prev..prev + len);
+        }
+        if literals.len() != expanded - blob.len() {
+            return Err(WupError::InvalidStructure);
+        }
+        blob.extend_from_slice(literals);
+        // Prefixes are bytes, not code points. They can end mid-character.
+        String::from_utf8(blob).map_err(|_| WupError::InvalidUtf8)
     }
 
     /// Decode and validate a string pool in a single SIMD UTF-8 pass plus O(1)
     /// per-offset UTF-8 char-boundary checks.
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, WupError> {
         let count = read_varint(input)? as usize;
-        let blob_len = read_varint(input)? as usize;
-        let blob_bytes = read_bytes(input, blob_len)?;
-        let blob_str = std::str::from_utf8(blob_bytes).map_err(|_| WupError::InvalidUtf8)?;
+        let size = read_varint(input)? as usize;
         if count == 0 {
-            if blob_len != 0 {
+            if size != 0 {
                 return Err(WupError::InvalidStructure);
             }
             return Ok(Self::default());
         }
-        // Every non-empty length varint consumes at least 1 byte on the wire.
-        if count > input.len() {
+        let (expanded, literal_len) = if size == 0 {
+            (read_varint(input)? as usize, read_varint(input)? as usize)
+        } else {
+            (size, size)
+        };
+        let literals = read_bytes(input, literal_len)?;
+        if count > expanded {
             return Err(WupError::UnexpectedEof);
         }
-        let mut offsets = Vec::with_capacity(count + 1);
-        offsets.push(0u32);
-        let mut cursor = 0u32;
-        for _ in 0..count {
-            let len = read_varint(input)?;
-            if len == 0 {
-                return Err(WupError::InvalidStructure);
-            }
-            cursor = cursor.checked_add(len).ok_or(WupError::VarintOverflow)?;
-            let pos = cursor as usize;
-            if pos > blob_len || !blob_str.is_char_boundary(pos) {
-                return Err(WupError::InvalidCharBoundary);
-            }
-            offsets.push(cursor);
-        }
-        if (cursor as usize) != blob_len {
+        if expanded > literal_len.saturating_mul(MAX_POOL_EXPANSION)
+            || expanded > isize::MAX as usize
+        {
             return Err(WupError::InvalidStructure);
         }
-        Ok(Self {
-            blob: blob_str.into(),
-            offsets: offsets.into_boxed_slice(),
-        })
+        let (offsets, total) = read_offsets(input, count, false)?;
+        if total != expanded {
+            return Err(WupError::InvalidStructure);
+        }
+        let blob = if size == 0 {
+            Self::restore_prefixes(input, &offsets, expanded, literals)?.into_boxed_str()
+        } else {
+            Box::<str>::from(std::str::from_utf8(literals).map_err(|_| WupError::InvalidUtf8)?)
+        };
+        if offsets.iter().any(|&i| !blob.is_char_boundary(i as usize)) {
+            return Err(WupError::InvalidCharBoundary);
+        }
+        Ok(Self { blob, offsets })
     }
 }
 

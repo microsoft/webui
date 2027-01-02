@@ -726,7 +726,10 @@ fn is_forbidden_leaf_element(el: &Element<'_>) -> bool {
         return true;
     }
     if name == "if" {
-        if el.has_attr("lazy") || crate::lazy::if_attribute_error(&el.tag).is_some() {
+        if el.has_attr("lazy")
+            || crate::lazy::if_attribute_error(&el.tag).is_some()
+            || el.attrs().any(|a| a.name.starts_with('@'))
+        {
             return true;
         }
         return el.attr("condition").is_none();

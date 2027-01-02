@@ -391,6 +391,12 @@ global style inventory bit positions - so a page rendered by the server on first
 load hands off `X-WebUI-Style-Inventory` cleanly to Service Worker partial
 navigations with zero duplicate stylesheet delivery.
 
+When upgrading the compiler or renderer, rebuild `protocol.bin` and publish
+the matching shell, shards, and `shards.json` together. Update the Service
+Worker's WASM handler at the same time. A matching `buildId` identifies the
+application content, not the binary format version. An incompatible renderer
+rejects the artifact rather than interpreting an older layout.
+
 In your Service Worker, import the standalone zero-import helper
 `@microsoft/webui-delivery/sw-shards.js` (0 bytes in main-thread bundles):
 

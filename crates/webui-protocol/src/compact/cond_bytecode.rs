@@ -62,7 +62,16 @@ pub(crate) fn validate_cond_slice(slice: &[u8], strings: &StringPool) -> Result<
     if slice.is_empty() {
         return Err(WupError::InvalidCondition);
     }
-    let mut boundaries = vec![false; slice.len() + 1];
+    // Preserve exact jump validation without allocating a boundary table
+    // for each small condition.
+    let mut short = [false; 64];
+    let mut long;
+    let boundaries = if slice.len() < short.len() {
+        &mut short[..]
+    } else {
+        long = vec![false; slice.len() + 1];
+        &mut long[..]
+    };
     let mut jumps: Vec<usize> = Vec::new();
     let mut cursor = slice;
     let mut expect_value = true;

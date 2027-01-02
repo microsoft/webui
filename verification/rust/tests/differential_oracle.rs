@@ -771,3 +771,136 @@ fn differential_oracle_whitespace_preserving_elements_and_shared_named_repeats()
         }
     }
 }
+
+#[test]
+fn differential_oracle_global_event_conditionals_and_empty_ssr_ranges() {
+    let dir = TempDir::new().expect("tempdir");
+    let app_dir = dir.path().join("app");
+    fs::create_dir_all(app_dir.join("ge-box")).expect("mkdir");
+    fs::write(
+        app_dir.join("index.html"),
+        "<!doctype html><html><body><ge-box></ge-box></body></html>",
+    )
+    .expect("write index");
+    fs::write(
+        app_dir.join("ge-box/ge-box.html"),
+        concat!(
+            "<template @window:resize.passive=\"{onResize(e)}\" @document:visibilitychange=\"{onVis()}\">",
+            "<button @cart:updated=\"{onCart(e)}\">Cart</button>",
+            "<if condition=\"open\" @document:keydown.capture=\"{onKey(e)}\">{{status}}</if>",
+            "<if condition=\"!missing\" @window:blur=\"{onBlur()}\"></if>",
+            "<if condition=\"present || missing\" @window:focus=\"{onFocus()}\">{{hint}}</if>",
+            "</template>",
+        ),
+    )
+    .expect("write ge-box.html");
+    fs::write(
+        app_dir.join("ge-box/ge-box.ts"),
+        concat!(
+            "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+            "export class GeBox extends WebUIElement {\n",
+            "  @observable open = false;\n",
+            "  @observable status = '';\n",
+            "  @observable present = false;\n",
+            "  @observable hint = '';\n",
+            "  onResize(_e: Event) {}\n",
+            "  onVis() {}\n",
+            "  onCart(_e: Event) {}\n",
+            "  onKey(_e: Event) {}\n",
+            "  onBlur() {}\n",
+            "  onFocus() {}\n",
+            "}\n",
+            "GeBox.define('ge-box');\n",
+        ),
+    )
+    .expect("write ge-box.ts");
+
+    let built = build(BuildOptions {
+        app_dir,
+        entry: "index.html".to_owned(),
+        plugin: Some(Plugin::WebUI),
+        css: CssStrategy::Style,
+        dom: DomStrategy::Light,
+        ..BuildOptions::default()
+    })
+    .expect("build global event differential app");
+
+    // Verify compiled client JS emits -3/-2 targets and primes empty/text-only/negated/|| branches.
+    let client_js: String = built
+        .js_client_output
+        .as_ref()
+        .expect("AOT JS output")
+        .files
+        .iter()
+        .map(|f| f.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        client_js.contains("-3,\"resize\",\"onResize\""),
+        "{client_js}"
+    );
+    assert!(
+        client_js.contains("-2,\"keydown\",\"onKey\""),
+        "{client_js}"
+    );
+    assert!(client_js.contains("_ah(()=>{"), "{client_js}");
+    assert!(
+        client_js.contains("!_t(_r(h,\"missing\"))"),
+        "expected unguarded negated missing prime: {client_js}"
+    );
+    assert!(
+        client_js.contains("_t(_r(h,\"present\"))||_t(_r(h,\"missing\"))"),
+        "expected unguarded || prime: {client_js}"
+    );
+
+    let proto_bytes = built.protocol.to_bytes().expect("to_bytes");
+    let protocol = Protocol::from_bytes(&proto_bytes).expect("load protocol");
+    let js_src = emit_js_ssr_from_bytes(
+        &proto_bytes,
+        &JsSsrOptions {
+            plugin: JsSsrPlugin::WebUI,
+            ..JsSsrOptions::default()
+        },
+    )
+    .expect("emit js ssr");
+    let js_path = dir.path().join("ge.ssr.mjs");
+    fs::write(&js_path, &js_src).expect("write js");
+
+    let states = vec![
+        json!({ "open": true, "status": "", "present": true, "hint": "" }),
+        json!({ "open": true, "status": "Ready", "present": false, "hint": "Tip" }),
+        json!({ "open": false, "status": "", "missing": true, "present": false, "hint": "" }),
+        json!({}),
+    ];
+    let raw_states: Vec<String> = states
+        .iter()
+        .map(|v| serde_json::to_string(v).expect("json"))
+        .collect();
+    let nonce = test_nonce();
+    let js_outputs = run_node_batch(&js_path, &raw_states, &nonce, None);
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let mut tape_buf = JsonTapeBuf::new();
+
+    for (idx, (state, raw)) in states.iter().zip(raw_states.iter()).enumerate() {
+        let opts = RenderOptions::new("index.html", "/").with_nonce(&nonce);
+        let mut val_w = StringWriter::default();
+        handler
+            .render(&protocol, state, &opts, &mut val_w)
+            .expect("rust value render");
+        let tape = tape_buf.parse(raw).expect("parse tape");
+        let mut tape_w = StringWriter::default();
+        handler
+            .render(&protocol, &tape, &opts, &mut tape_w)
+            .expect("rust tape render");
+
+        assert_eq!(
+            val_w.0, tape_w.0,
+            "Value vs JsonTape mismatch at state {idx}"
+        );
+        assert_eq!(
+            val_w.0, js_outputs[idx],
+            "Rust vs AOT-JS mismatch at state {idx}"
+        );
+        assert!(!val_w.0.contains("@window:") && !val_w.0.contains("@document:"));
+    }
+}
