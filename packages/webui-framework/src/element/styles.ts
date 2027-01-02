@@ -262,10 +262,10 @@ function installStyles(
   if (
     mounting &&
     host &&
-    (flags & COMPONENT_ROOT_FRESH) !== 0 &&
+    (flags & COMPONENT_ROOT_FRESH) &&
     closure?.length === 1 &&
     isShadow &&
-    target.firstChild === null &&
+    !target.firstChild &&
     host.parentElement?.localName !== 'webui-route' &&
     !targetStates.has(target) &&
     !(mixedEngines && (flags & COMPONENT_LAZY_OWNER))
@@ -279,7 +279,7 @@ function installStyles(
   }
   const singleShadow = mounting && closure?.length === 1 && closure[0] === rootId &&
     isShadow && typeof targetStates.get(target) !== 'object';
-  const claimed = mounting && host && catalog.resources.size !== 0
+  const claimed = mounting && host && catalog.resources.size
     ? claimSsrComponentStyles(host, target, catalog, flags)
     : undefined;
   // An empty own closure can still need SSR Module resources from its CSS tree.
@@ -338,11 +338,11 @@ function installStyles(
   let markers: Map<string, Element> | undefined;
   if (work & 1) {
     markers = lazy ? undefined : directResourceMarkers(target, state, catalog);
-    const isShadowMount = !lazy && host !== undefined && isShadow;
+    const isShadowMount = !lazy && !!host && isShadow;
     const adopted =
       isShadowMount &&
       !domOnly &&
-      markers === undefined &&
+      !markers &&
       ((cMask & 1)
         ? opShadow?.[1](target, catalog, closure, state, flags)
         : opStyle?.[2](target, catalog, closure, state, flags));

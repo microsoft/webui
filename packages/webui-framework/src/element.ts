@@ -956,11 +956,9 @@ export class AotElement extends HTMLElement implements AotHost {
           if (this.isConnected && !this.$dq) return;
         }
       } finally {
-        if (!(this.isConnected && !this.$dq)) finishDestroy(this);
+        if (!this.isConnected || this.$dq) finishDestroy(this);
       }
-      return;
-    }
-    finishDestroy(this);
+    } else finishDestroy(this);
   }
 
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
@@ -1683,14 +1681,16 @@ function runConnectHooks(el: AotElement): void {
   if (el['mountedCallback'] !== baseMounted && !(el['$lf'] & LifeFlag.Mounted) && el['$ce']()) {
     const lf = el['$lf'], disc = lf & LifeFlag.Unmounting;
     el['$lf'] = (lf & ~disc) | LifeFlag.Mounted | LifeFlag.Mounting;
+    let ret: boolean | undefined;
     try {
       const cl = el['mountedCallback']();
       if (typeof cl === 'function') {
         if (el['$lf'] & LifeFlag.Mounting) el['$cl'] = cl;
-        else { el['$lf'] |= LifeFlag.Unmounting; cl(); }
+        else { ret = !disc && el.isConnected; el['$lf'] |= LifeFlag.Unmounting; cl(); }
       }
     } finally {
       el['$lf'] = (el['$lf'] & ~(LifeFlag.Mounting | LifeFlag.Unmounting)) | disc;
+      if (ret && !el.isConnected) finishDisconnect(el);
     }
   }
 }

@@ -3356,6 +3356,47 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
       assert.deepEqual(urLog, ['mount:3:aborted=false']);
       assert.equal(urSignals[2].aborted, false);
       assert.notStrictEqual(urSignals[2], urSignals[1]);
+
+      // 9. Retiring immediate cleanup (after mountedCallback removed & synchronously reconnected)
+      //    calling this.remove() (even before throwing) must still complete finishDisconnect()
+      //    bookkeeping (virtual onDisconnect + queued $destroy).
+      for (const shouldThrow of [false, true]) {
+        const tag = `lf-ret-cl-rm-${shouldThrow}`;
+        h.registerSpec(tag);
+        const log: string[] = [];
+        let gen = 0;
+        virtCalls.length = 0;
+        class RetCleanupRemove extends h.mod.WebUIElement {
+          protected override mountedCallback(): () => void {
+            const g = ++gen;
+            log.push(`mount:${g}`);
+            if (g === 1) {
+              this.remove();
+              (this as unknown as { _connected: boolean })._connected = true;
+              this.connectedCallback();
+              return () => {
+                log.push(`clean:1:sigAborted=${this.$signal.aborted}`);
+                this.remove();
+                if (shouldThrow) throw new Error('retiring cleanup boom');
+              };
+            }
+            return () => log.push(`clean:${g}`);
+          }
+          protected override unmountedCallback(): void {
+            log.push(`unm:${gen}`);
+          }
+        }
+        RetCleanupRemove.define(tag);
+        const inst = h.mkInstance(RetCleanupRemove, tag);
+        if (shouldThrow) assert.throws(() => inst.connectedCallback(), /retiring cleanup boom/);
+        else inst.connectedCallback();
+        assert.deepEqual(log, ['mount:1', 'unm:1', 'mount:2', 'clean:1:sigAborted=true', 'clean:2', 'unm:2']);
+        assert.equal((inst as unknown as { $dq: number }).$dq & 1, 1, 'skipped disconnect bookkeeping must still queue destroy');
+        assert.equal(virtCalls.at(-1), 'onDisconnect', 'virtual onDisconnect must run after retiring cleanup removes host');
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(inst.$hydrated, false, 'deferred $destroy must dispose the detached host');
+      }
     } finally {
       virtMod.setAotVirtualEngine(prevVirt as import('./virtual-contract.js').AotVirtualEngine);
       h.cleanup();

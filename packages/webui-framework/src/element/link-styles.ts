@@ -509,9 +509,7 @@ export function installTemplateLinkStyles(
             if (loadKeys[i] === linkLoadKey(l)) continue;
             listenLink(l, listeners[i], true);
             listeners[i] = undefined;
-            if (!requiresNativeLoad(l)) continue;
-            remaining++;
-            addLinkListener(l, i, listeners, settle, fail);
+            if (requiresNativeLoad(l)) (remaining++, addLinkListener(l, i, listeners, settle, fail));
           }
           if (remaining) return;
         }
