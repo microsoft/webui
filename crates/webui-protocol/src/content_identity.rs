@@ -126,6 +126,8 @@ struct CoalescedFragmentList<'a>(&'a FragmentList);
 
 impl Serialize for CoalescedFragmentList<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::compact::shard_coalesce::DoctypePrefixState;
+
         let has_adjacent_raw = self.0.fragments.windows(2).any(|w| {
             matches!(
                 (&w[0].fragment, &w[1].fragment),
@@ -144,13 +146,26 @@ impl Serialize for CoalescedFragmentList<'_> {
             if let Some(crate::web_ui_fragment::Fragment::Raw(first)) =
                 self.0.fragments[i].fragment.as_ref()
             {
+                let mut leading_doctype =
+                    (i == 0).then(|| DoctypePrefixState::Start.advance(first.value.as_bytes()));
                 let mut j = i + 1;
-                while j < self.0.fragments.len()
-                    && matches!(
-                        self.0.fragments[j].fragment.as_ref(),
-                        Some(crate::web_ui_fragment::Fragment::Raw(_))
-                    )
-                {
+                while j < self.0.fragments.len() {
+                    let Some(crate::web_ui_fragment::Fragment::Raw(next_raw)) =
+                        self.0.fragments[j].fragment.as_ref()
+                    else {
+                        break;
+                    };
+                    if let Some(cur_state) = leading_doctype {
+                        let next_state = cur_state.advance(next_raw.value.as_bytes());
+                        if !matches!(cur_state, DoctypePrefixState::Complete)
+                            && matches!(next_state, DoctypePrefixState::Complete)
+                        {
+                            // Preserve leading `Raw` boundaries when merging would alter
+                            // `doctype_prefix_end` style placement on headless documents.
+                            break;
+                        }
+                        leading_doctype = Some(next_state);
+                    }
                     j += 1;
                 }
                 if j == i + 1 {
@@ -389,5 +404,35 @@ mod tests {
         assert!(compute(&p_split)
             .unwrap()
             .starts_with(&compute_client(&p_unsplit).unwrap()));
+    }
+
+    #[test]
+    fn client_identity_distinguishes_split_leading_doctype_from_combined_raw() {
+        let mut combined = HashMap::new();
+        combined.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<!DOCTYPE html><main>hi</main>")],
+                contains_boundary: false,
+            },
+        );
+        let mut split_doctype = HashMap::new();
+        split_doctype.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<!DOC"),
+                    WebUIFragment::raw("TYPE html><main>hi</main>"),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let p_combined = WebUIProtocol::new(combined);
+        let p_split = WebUIProtocol::new(split_doctype);
+        assert_ne!(
+            compute_client(&p_combined).unwrap(),
+            compute_client(&p_split).unwrap(),
+            "client identity must distinguish split leading doctype from combined Raw (which changes headless style placement)"
+        );
     }
 }

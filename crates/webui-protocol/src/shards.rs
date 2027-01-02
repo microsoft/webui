@@ -244,9 +244,35 @@ pub fn lower_sharded_ir_with_entry(
     shard_count: usize,
     entry_id: Option<&str>,
 ) -> Result<LoweredShardedIr> {
+    lower_sharded_ir_with_overrides(
+        ir,
+        sorted_ids,
+        owner_shard_id,
+        shard_count,
+        (entry_id, None),
+    )
+}
+
+/// Like [`lower_sharded_ir_with_entry`], additionally substituting per-slot
+/// [`crate::FragmentList`] overrides (such as shard-coalesced `Raw` lists)
+/// without cloning `ir`.
+#[cfg(feature = "compiler-ir")]
+pub fn lower_sharded_ir_with_overrides(
+    ir: &crate::WebUIProtocol,
+    sorted_ids: &[String],
+    owner_shard_id: &[u32],
+    shard_count: usize,
+    (entry_id, fragment_overrides): (Option<&str>, Option<&HashMap<String, crate::FragmentList>>),
+) -> Result<LoweredShardedIr> {
     validate_sorted_ids_layout(ir, sorted_ids, entry_id)?;
-    let lowered = lower_sharded_protocol(ir, sorted_ids, owner_shard_id, shard_count, entry_id)
-        .map_err(|e| shard_validation_error(format!("WUSHL02 lower error: {e}")))?;
+    let lowered = lower_sharded_protocol(
+        ir,
+        sorted_ids,
+        owner_shard_id,
+        shard_count,
+        (entry_id, fragment_overrides),
+    )
+    .map_err(|e| shard_validation_error(format!("WUSHL02 lower error: {e}")))?;
     let message_masks = CompactBodyBlock::message_masks_from_bodies(
         std::iter::once(&lowered.catalog.body)
             .chain(lowered.shard_bodies.iter().map(|(_, body)| body)),

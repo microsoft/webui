@@ -60,33 +60,34 @@ fn deduplicate_raw_fragments_once(
 ) -> bool {
     let (slot_keys, pinned) = collect_eligible_keys_and_pinned(ir);
 
-    let mut raw_freq: HashMap<String, usize> = HashMap::new();
-    for key in &slot_keys {
-        let Some(list) = ir.fragments.get(key) else {
-            continue;
-        };
-        if slot_has_shadow_styles(list) {
-            continue;
-        }
-        for (idx, frag) in list.fragments.iter().enumerate() {
-            if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
-                if pinned.count_of(&raw.value) == 0
-                    && is_eligible_raw(&list.fragments, idx, &raw.value)
-                {
-                    *raw_freq.entry(raw.value.clone()).or_insert(0) += 1;
+    let split_map = {
+        let mut raw_freq: HashMap<&str, usize> = HashMap::new();
+        for key in &slot_keys {
+            let Some(list) = ir.fragments.get(key) else {
+                continue;
+            };
+            if slot_has_shadow_styles(list) {
+                continue;
+            }
+            for (idx, frag) in list.fragments.iter().enumerate() {
+                if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
+                    if pinned.count_of(&raw.value) == 0
+                        && is_eligible_raw(&list.fragments, idx, &raw.value)
+                    {
+                        *raw_freq.entry(raw.value.as_str()).or_insert(0) += 1;
+                    }
                 }
             }
         }
-    }
 
-    if raw_freq.is_empty() {
-        return false;
-    }
+        if raw_freq.is_empty() {
+            return false;
+        }
 
-    let mut entries: Vec<(String, usize)> = raw_freq.into_iter().collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-    let split_map = compute_split_map(&entries);
+        let mut entries: Vec<(&str, usize)> = raw_freq.into_iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        compute_split_map(&entries)
+    };
     if split_map.is_empty() {
         return false;
     }
@@ -333,7 +334,7 @@ struct CandidateRun {
     byte_end: usize,
 }
 
-fn compute_split_map(entries: &[(String, usize)]) -> HashMap<String, Vec<String>> {
+fn compute_split_map(entries: &[(&str, usize)]) -> HashMap<String, Vec<String>> {
     let mut intern: HashMap<&str, u32> = HashMap::new();
     let mut tok_counts: Vec<u32> = Vec::new();
     let mut bigram_counts: HashMap<(u32, u32), u32> = HashMap::new();
@@ -464,16 +465,16 @@ fn push_run_if_long(
 
 fn refine_singleton_runs(
     raw_runs: &[CandidateRun],
-    entries: &[(String, usize)],
+    entries: &[(&str, usize)],
     tokenized: &[Option<TokenizedEntry>],
     bigram_counts: &HashMap<(u32, u32), u32>,
 ) -> Vec<CandidateRun> {
     let mut text_counts: HashMap<&str, usize> = HashMap::with_capacity(raw_runs.len());
-    for (s, _) in entries {
-        *text_counts.entry(s.as_str()).or_insert(0) += 1;
+    for &(s, _) in entries {
+        *text_counts.entry(s).or_insert(0) += 1;
     }
     for run in raw_runs {
-        let s = &entries[run.entry_idx].0;
+        let s = entries[run.entry_idx].0;
         if run.byte_start == 0 && run.byte_end == s.len() {
             continue;
         }
@@ -484,7 +485,7 @@ fn refine_singleton_runs(
 
     let mut out = Vec::with_capacity(raw_runs.len());
     for &run in raw_runs {
-        let s = &entries[run.entry_idx].0;
+        let s = entries[run.entry_idx].0;
         if run.byte_start == 0 && run.byte_end == s.len() {
             continue;
         }
@@ -520,13 +521,13 @@ fn refine_singleton_runs(
 }
 
 fn select_and_build_splits(
-    entries: &[(String, usize)],
+    entries: &[(&str, usize)],
     runs: &[CandidateRun],
 ) -> HashMap<String, Vec<String>> {
-    let existing_exact: HashSet<&str> = entries.iter().map(|(s, _)| s.as_str()).collect();
+    let existing_exact: HashSet<&str> = entries.iter().map(|&(s, _)| s).collect();
     let mut by_text: HashMap<&str, Vec<CandidateRun>> = HashMap::new();
     for &run in runs {
-        let s = &entries[run.entry_idx].0;
+        let s = entries[run.entry_idx].0;
         if run.byte_start == 0 && run.byte_end == s.len() {
             continue;
         }
@@ -595,7 +596,7 @@ fn select_and_build_splits(
         if cuts.is_empty() {
             continue;
         }
-        let s = &entries[idx].0;
+        let s = entries[idx].0;
         let mut pieces = Vec::with_capacity(cuts.len() * 2 + 1);
         let mut pos = 0usize;
         for (start, end) in cuts {
@@ -609,7 +610,7 @@ fn select_and_build_splits(
             pieces.push(s[pos..].to_owned());
         }
         if pieces.len() > 1 {
-            split_map.insert(s.clone(), pieces);
+            split_map.insert(s.to_owned(), pieces);
         }
     }
     split_map
@@ -623,10 +624,10 @@ fn overlaps_chosen(cuts: &BTreeMap<usize, usize>, start: usize, end: usize) -> b
         .is_some_and(|(_, &prev_end)| prev_end > start)
 }
 
-fn occurrence_extra_ops(run: &CandidateRun, entries: &[(String, usize)]) -> usize {
-    let (s, freq) = &entries[run.entry_idx];
+fn occurrence_extra_ops(run: &CandidateRun, entries: &[(&str, usize)]) -> usize {
+    let (s, freq) = entries[run.entry_idx];
     let per_ref = usize::from(run.byte_start > 0) + usize::from(run.byte_end < s.len());
-    per_ref.saturating_mul(*freq)
+    per_ref.saturating_mul(freq)
 }
 
 /// Drop occurrences inside high-frequency already-interned `Raw` strings whose
@@ -634,7 +635,7 @@ fn occurrence_extra_ops(run: &CandidateRun, entries: &[(String, usize)]) -> usiz
 fn filter_profitable_occurrences(
     span_len: usize,
     occs: &[CandidateRun],
-    entries: &[(String, usize)],
+    entries: &[(&str, usize)],
 ) -> Vec<CandidateRun> {
     let mut per_entry: HashMap<usize, (usize, usize)> = HashMap::new();
     for run in occs {

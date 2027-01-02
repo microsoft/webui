@@ -19,7 +19,7 @@ use webui_handler::shards::{
 };
 use webui_protocol::shards::{
     encode_protocol_shard_deterministic, encode_protocol_shell_deterministic,
-    lower_sharded_ir_with_entry, measure_shell_section_bytes, sha256_hex, sha256_prefixed,
+    lower_sharded_ir_with_overrides, measure_shell_section_bytes, sha256_hex, sha256_prefixed,
     PROTOCOL_SHARD_SCHEMA_VERSION,
 };
 use webui_protocol::{
@@ -315,8 +315,9 @@ pub fn partition_protocol(
     let depends_on_map = compute_shard_dependencies(shard_count, &owner_shard_id, &eager_adj);
 
     // Re-coalesce adjacent `Raw` ops that are unshared within their owning shard
-    // so shards never pay extra ops for cross-shard-only monolithic splits.
-    let sharded_ir = build_shard_coalesced_ir(
+    // so shards never pay extra ops for cross-shard-only monolithic splits,
+    // without cloning the full `WebUIProtocol`.
+    let coalesced_overrides = build_shard_coalesced_overrides(
         (protocol, entry_id),
         &facts.sorted_ids,
         &owner_shard_id,
@@ -325,12 +326,15 @@ pub fn partition_protocol(
     )?;
 
     // Lower finalized IR once into WUP2 shell catalog+body and per-shard CompactBodyBlocks.
-    let lowered = lower_sharded_ir_with_entry(
-        sharded_ir.as_ref(),
+    let lowered = lower_sharded_ir_with_overrides(
+        protocol,
         &facts.sorted_ids,
         &owner_shard_id,
         shard_count,
-        Some(entry_id),
+        (
+            Some(entry_id),
+            (!coalesced_overrides.is_empty()).then_some(&coalesced_overrides),
+        ),
     )?;
 
     // Remap `ShardEdgeKind::Route` operands to exact root indices in `lowered.catalog.routes`.
@@ -412,9 +416,9 @@ pub fn partition_protocol(
     let named_set = protocol.named_root_ids_with_entry(Some(entry_id));
     let mut directory = Vec::with_capacity(slot_count);
     for (slot, id) in facts.sorted_ids.iter().enumerate() {
-        let frag_list = sharded_ir
-            .fragments
+        let frag_list = coalesced_overrides
             .get(id)
+            .or_else(|| protocol.fragments.get(id))
             .ok_or_else(|| WebUIError::InvalidBuildOptions(format!("missing fragment `{id}`")))?;
         let fragment_id = if named_set.contains(id.as_str()) {
             id.clone()
@@ -907,13 +911,13 @@ fn require_slot(slot_by_id: &HashMap<&str, u32>, id: &str) -> Result<u32, WebUIE
     })
 }
 
-fn build_shard_coalesced_ir<'a>(
-    (protocol, entry_id): (&'a WebUIProtocol, &str),
+fn build_shard_coalesced_overrides(
+    (protocol, entry_id): (&WebUIProtocol, &str),
     sorted_ids: &[String],
     owner_shard_id: &[u32],
     slot_by_id: &HashMap<&str, u32>,
     slot_edges: &mut [Vec<u32>],
-) -> Result<std::borrow::Cow<'a, WebUIProtocol>, WebUIError> {
+) -> Result<HashMap<String, webui_protocol::FragmentList>, WebUIError> {
     let shard_count = owner_shard_id.iter().copied().max().unwrap_or(0) as usize;
     let mut per_shard_slots: Vec<Vec<&str>> = vec![Vec::new(); shard_count + 1];
     for (slot, id) in sorted_ids.iter().enumerate() {
@@ -927,18 +931,12 @@ fn build_shard_coalesced_ir<'a>(
         &per_shard_slots,
         Some(entry_id),
     );
-    if overrides.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed(protocol));
-    }
-
-    let mut cloned = protocol.clone();
-    for (id, list) in overrides {
+    for (id, list) in &overrides {
         if let Some(&slot) = slot_by_id.get(id.as_str()) {
-            slot_edges[slot as usize] = rebuild_slot_edges(&list, slot_by_id)?;
+            slot_edges[slot as usize] = rebuild_slot_edges(list, slot_by_id)?;
         }
-        cloned.fragments.insert(id, list);
     }
-    Ok(std::borrow::Cow::Owned(cloned))
+    Ok(overrides)
 }
 
 fn rebuild_slot_edges(

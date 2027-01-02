@@ -898,13 +898,16 @@ pub(crate) struct LoweredShardedProtocol {
 /// (catalog + shell-owned fragments) and one self-contained [`CompactBodyBlock`]
 /// per non-shell shard, preserving global `FragId`, `CompId`, `Route`, and
 /// `Boundary` indices across all shards.
+///
+/// Optional `fragment_overrides` substitute per-slot [`FragmentList`]s (such as
+/// shard-local `Raw` coalescing overrides) without cloning `ir`.
 #[cfg(feature = "shards")]
 pub(crate) fn lower_sharded_protocol(
     ir: &WebUIProtocol,
     sorted_ids: &[String],
     owner_shard_id: &[u32],
     shard_count: usize,
-    entry_id: Option<&str>,
+    (entry_id, fragment_overrides): (Option<&str>, Option<&HashMap<String, FragmentList>>),
 ) -> std::result::Result<LoweredShardedProtocol, WupError> {
     let mut frag_slots: HashMap<&str, FragId> = HashMap::with_capacity(sorted_ids.len());
     for (i, id) in sorted_ids.iter().enumerate() {
@@ -932,7 +935,10 @@ pub(crate) fn lower_sharded_protocol(
         if named_set.contains(id.as_str()) {
             shell_spb.count(id);
         }
-        let Some(list) = ir.fragments.get(id.as_str()) else {
+        let Some(list) = fragment_overrides
+            .and_then(|map| map.get(id.as_str()))
+            .or_else(|| ir.fragments.get(id.as_str()))
+        else {
             continue;
         };
         if owner_shard_id[slot] == 0 {
@@ -959,13 +965,13 @@ pub(crate) fn lower_sharded_protocol(
             .iter()
             .enumerate()
             .map(|(i, id)| (i, id.as_str())),
-        None,
+        fragment_overrides,
     )?;
 
     // Now lower shell-owned slots referencing the precomputed global routes & boundaries.
     shell_ctx.precomputed_routes = Some(&route_idx_by_pos);
     shell_ctx.precomputed_boundaries = Some(&boundary_idx_by_decl);
-    shell_ctx.lower_indexed_slots(&shell_indexed)?;
+    shell_ctx.lower_indexed_slots_with_overrides(&shell_indexed, fragment_overrides)?;
 
     let catalog = assemble_shell_catalog(
         ir,
@@ -994,7 +1000,10 @@ pub(crate) fn lower_sharded_protocol(
         let mut global_slots: Vec<u32> = Vec::new();
         for (slot, id) in sorted_ids.iter().enumerate() {
             if owner_shard_id[slot] == sid_u32 {
-                if let Some(list) = ir.fragments.get(id.as_str()) {
+                if let Some(list) = fragment_overrides
+                    .and_then(|map| map.get(id.as_str()))
+                    .or_else(|| ir.fragments.get(id.as_str()))
+                {
                     count_fragment_list_strings_body_only(list, &mut spb);
                 }
                 indexed.push((slot, id.as_str()));
@@ -1005,7 +1014,7 @@ pub(crate) fn lower_sharded_protocol(
         let mut ctx = new_lower_body_ctx(ir, (&frag_slots, &comp_ids, &str_ids), indexed.len());
         ctx.precomputed_routes = Some(&route_idx_by_pos);
         ctx.precomputed_boundaries = Some(&boundary_idx_by_decl);
-        ctx.lower_indexed_slots(&indexed)?;
+        ctx.lower_indexed_slots_with_overrides(&indexed, fragment_overrides)?;
         let body = finish_body_block(ctx, strings, prop_name_overrides, indexed.is_empty());
         shard_bodies.push((global_slots, body));
     }

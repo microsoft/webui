@@ -108,9 +108,8 @@ fn coalesce_slot_raw_ops(
     list: &FragmentList,
     pool_counts: &StringPoolBuilder,
 ) -> Option<FragmentList> {
-    let mut merged: Vec<WebUIFragment> = Vec::with_capacity(list.fragments.len());
+    let mut merged: Option<Vec<WebUIFragment>> = None;
     let mut prev_can_merge = false;
-    let mut did_merge = false;
     let mut leading_doctype = DoctypePrefixState::Start;
 
     for (idx, frag) in list.fragments.iter().enumerate() {
@@ -118,42 +117,51 @@ fn coalesce_slot_raw_ops(
             let after_streaming_root = preceded_by_streaming_root(&list.fragments, idx);
             let is_singleton = raw.value.is_empty() || pool_counts.count_of(&raw.value) <= 1;
             if !after_streaming_root && is_singleton && prev_can_merge {
-                let is_leading = merged.len() == 1;
-                if let Some(WebUIFragment {
-                    fragment: Some(Fragment::Raw(prev)),
-                }) = merged.last_mut()
-                {
-                    if is_leading {
-                        let next_state = leading_doctype.advance(raw.value.as_bytes());
-                        let creates_doctype =
-                            !matches!(leading_doctype, DoctypePrefixState::Complete)
-                                && matches!(next_state, DoctypePrefixState::Complete);
-                        if !creates_doctype {
-                            leading_doctype = next_state;
-                            prev.value.push_str(&raw.value);
-                            did_merge = true;
-                            continue;
-                        }
-                    } else {
-                        prev.value.push_str(&raw.value);
-                        did_merge = true;
-                        continue;
+                let is_leading = merged.as_ref().map_or(idx, Vec::len) == 1;
+                let next_state = if is_leading {
+                    Some(leading_doctype.advance(raw.value.as_bytes()))
+                } else {
+                    None
+                };
+                let creates_doctype = next_state.is_some_and(|next| {
+                    !matches!(leading_doctype, DoctypePrefixState::Complete)
+                        && matches!(next, DoctypePrefixState::Complete)
+                });
+                if !creates_doctype {
+                    if let Some(next) = next_state {
+                        leading_doctype = next;
                     }
+                    let out = merged.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(list.fragments.len() - 1);
+                        v.extend_from_slice(&list.fragments[..idx]);
+                        v
+                    });
+                    if let Some(WebUIFragment {
+                        fragment: Some(Fragment::Raw(prev)),
+                    }) = out.last_mut()
+                    {
+                        prev.value.push_str(&raw.value);
+                    }
+                    continue;
                 }
             }
-            if merged.is_empty() {
+            if idx == 0 {
                 leading_doctype = leading_doctype.advance(raw.value.as_bytes());
             }
-            merged.push(frag.clone());
+            if let Some(out) = merged.as_mut() {
+                out.push(frag.clone());
+            }
             prev_can_merge = !after_streaming_root && is_singleton;
         } else {
-            merged.push(frag.clone());
+            if let Some(out) = merged.as_mut() {
+                out.push(frag.clone());
+            }
             prev_can_merge = false;
         }
     }
 
-    did_merge.then_some(FragmentList {
-        fragments: merged,
+    merged.map(|fragments| FragmentList {
+        fragments,
         contains_boundary: list.contains_boundary,
     })
 }
@@ -163,7 +171,7 @@ fn coalesce_slot_raw_ops(
 /// `Raw` chunks. Ordinary HTML enters `Impossible` within 1–2 bytes so later
 /// merges take a constant-time fast path without copying accumulated strings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DoctypePrefixState {
+pub(crate) enum DoctypePrefixState {
     Start,
     LeadingWs,
     MatchingKeyword(u8),
@@ -174,7 +182,7 @@ enum DoctypePrefixState {
 }
 
 impl DoctypePrefixState {
-    fn advance(mut self, bytes: &[u8]) -> Self {
+    pub(crate) fn advance(mut self, bytes: &[u8]) -> Self {
         if bytes.is_empty() || matches!(self, Self::Complete | Self::Impossible) {
             return self;
         }
