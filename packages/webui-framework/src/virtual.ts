@@ -632,6 +632,7 @@ interface VState extends EventListenerObject {
   lk: string; rf: number; su?: boolean; di?: boolean;
   so?: ResizeObserver | null; io?: IntersectionObserver | null; mo?: MutationObserver | null;
   sw?: { i: number; r: (ok: boolean) => void } | null;
+  rw?: (() => void) | null;
   sc?: ((ok: boolean) => void) | null; sa?: boolean;
   sj: number; sv: number; pv: number; sb: number; si: number;
 }
@@ -784,6 +785,7 @@ function cancelJump(s: VState): void {
   s.sa = false;
   s.sc?.(false);
   if (s.sw) { const w = s.sw; s.sw = null; w.r(false); }
+  if (s.rw) { const w = s.rw; s.rw = null; w(); }
 }
 
 function isOwnTop(s: VState, cur: number): boolean {
@@ -1236,6 +1238,7 @@ function schedScroll(s: VState, ev?: boolean): void {
     s.rf = 0;
     if (s.di || s.su) return;
     const cur = relTop(s);
+    if (s.sa && !s.sc && !isOwnTop(s, cur)) cancelJump(s);
     if (s.sv > 0 && (cur > 0 || s.el.clientHeight > 0)) s.sv = 0;
     if (s.gr) s.lx = relLeft(s);
     const dt = max(1, now - s.ts);
@@ -1461,10 +1464,10 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
         && (rl.td || ((np >= RAIL_LOW || no === 0) && (np <= RAIL_HIGH || no + SAFE_NATIVE_EXTENT_PX >= totP)));
       if (inBand) {
         rl.o = no; rl.lp = np;
-        rl.rb = rl.rb || abs(np - s.lt) > 0.5;
+        rl.rb = rl.rb || np !== s.lt;
       } else {
         railJump(rl, tgt, s.vh, totP);
-        rl.rb = rl.rb || abs(rl.lp - s.lt) > 0.5;
+        rl.rb = rl.rb || rl.lp !== s.lt;
       }
     } else if (prevRl && !rl) {
       prevRl.o = 0; prevRl.rb = false;
@@ -1504,10 +1507,27 @@ function layH(el: Element, keep = -1): number {
   return abs(gh - oh) <= 0.5 ? gh : oh ?? gh;
 }
 
+function boxH(el: Element): number {
+  const cs = el.ownerDocument?.defaultView?.getComputedStyle?.(el);
+  if (cs) {
+    if (cs.display === 'none') return 0;
+    const h = parseFloat(cs.height);
+    if (Number.isFinite(h)) {
+      return cs.boxSizing === 'border-box' ? h
+        : h + (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)
+          + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+    }
+  }
+  return layH(el);
+}
+
 function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
   if (s.di) return;
   const wa = !!s.sr;
   if (!wa && s.h.isConnected) attach(s);
+
+  const preTop = wa && s.sa && !s.sc ? relTop(s) : -1;
+  if (preTop >= 0 && !isOwnTop(s, preTop)) cancelJump(s);
 
   const prevIt = s.it, prevTot = s.tt;
   const outer = s.an === s.sr && s.an !== s.el && !s.gr && !s.sp && !s.pi ? s.an : null;
@@ -1559,8 +1579,6 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
     s.rm = rem;
   }
 
-  if (wa && s.sa && !s.sc && !isOwnTop(s, relTop(s))) cancelJump(s);
-
   const past = top > 0 && top >= ext;
   let nExt = outer ? totPx(s) : 0;
   if (outer && (kept || past) && top >= 0 && !actRail(s, nExt)) {
@@ -1581,7 +1599,7 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
   } else {
     const phys = s.pi && !actRail(s)
       ? maxP(s)
-      : (outer && top >= 0 ? top : (wa && !s.rf && !s.pd && !s.sa ? s.lt : undefined));
+      : (outer && top >= 0 ? top : (s.sa && preTop >= 0 ? preTop : (wa && !s.rf && !s.pd && !s.sa ? s.lt : undefined)));
     reconcileVp(s, true, true, phys, full);
   }
 
@@ -1589,7 +1607,7 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
   if (s.rh > s.vh && sr && !isWin(sr) && sr.scrollHeight > sr.clientHeight + 2) { refreshVp(s); reconcileVp(s, true); }
   if (s.pi) toBottom(s);
   if (di >= 0) recoverFocus(s, dk!, di);
-  if (s.sw && hasItem(s, s.sw.i)) { const w = s.sw; s.sw = null; reconcileVp(s, true, false); w.r(true); }
+  if (s.sw && hasItem(s, s.sw.i)) { const w = s.sw; s.sw = null; reconcileVp(s, true, false, preTop >= 0 ? preTop : undefined); w.r(true); }
 }
 
 // ── Programmatic Scroll, Disposal, SSR Adoption & Engine ────────────
@@ -1597,14 +1615,22 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
 function alignTop(off: number, sz: number, vh: number, align: string, cur: number, maxS: number): number {
   const end = off + sz - vh;
   const n = align === 'start' ? off : align === 'end' ? end : align === 'center' ? off - (vh - sz) / 2
-    : off < cur ? off : off + sz > cur + vh ? end : cur;
+    : (off <= cur && off + sz >= cur + vh) ? cur
+    : off < cur ? (sz > vh ? end : off)
+    : off + sz > cur + vh ? (sz > vh ? off : end) : cur;
   return max(0, min(maxS, n));
 }
 
-function waitRend(h: AotHost): Promise<void> {
-  const fn = (h as unknown as { $whenRendered?: (cb?: () => void) => Promise<void> }).$whenRendered;
-  if (typeof fn === 'function') { try { return fn.call(h, NOOP).catch(() => undefined); } catch { /* noop */ } }
-  return Promise.resolve();
+function waitRend(s: VState): Promise<void> {
+  const fn = (s.h as unknown as { $whenRendered?: (cb?: () => void) => Promise<void> }).$whenRendered;
+  if (typeof fn !== 'function') return Promise.resolve();
+  let p: Promise<void>;
+  try { p = fn.call(s.h, NOOP).catch(NOOP); } catch { return Promise.resolve(); }
+  return new Promise((res) => {
+    const done = (): void => { if (s.rw === done) s.rw = null; res(); };
+    s.rw = done;
+    void p.then(done);
+  });
 }
 
 async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions = {}): Promise<boolean> {
@@ -1638,7 +1664,7 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
       emitRange(s, ci, hi, ci, hi);
       if (!await new Promise<boolean>((res) => { s.sw = { i: ci, r: res }; }) || dead()) return false;
     }
-    await waitRend(s.h);
+    await waitRend(s);
     if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
     if (s.me) {
       let settled = false;
@@ -1648,7 +1674,7 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
         if (vis) {
           for (const row of s.rm.values()) {
             if (!row.n?.isConnected) continue;
-            const d = mSet(s.me, row.i, layH(row.n));
+            const d = mSet(s.me, row.i, boxH(row.n));
             if (d) { ch = true; if (row.i < s.ai) da += d; }
           }
           s.me.um = false;
@@ -1662,7 +1688,7 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
           writeTop(s, nrl ? railJump(nrl, nl, vh, nt) : nl);
         }
         reconcileVp(s, true);
-        await waitRend(s.h);
+        await waitRend(s);
         if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
       }
       if (!settled) return false;

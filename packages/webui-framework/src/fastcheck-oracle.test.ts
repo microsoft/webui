@@ -840,6 +840,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       scrollLeft = 0;
       focusCount = 0;
       scrollWriteCount = 0;
+      focusedIds: string[] = [];
       connected = true;
       ownerDocument: VDoc;
 
@@ -892,7 +893,11 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       }
       querySelector(): null { return null; }
       closest(): null { return null; }
-      focus(): void { this.focusCount++; }
+      focus(): void {
+        this.focusCount++;
+        const id = this.attrs.get('data-id');
+        if (id && this.parentNode) this.parentNode.focusedIds.push(id);
+      }
       scrollTo(arg: ScrollToOptions | number): void {
         const top = typeof arg === 'object' ? (arg.top ?? 0) : arg;
         this.scrollWriteCount++;
@@ -1039,7 +1044,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       );
 
       const flushMicrotasks = async (): Promise<void> => {
-        for (let i = 0; i < 6; i++) await Promise.resolve();
+        for (let i = 0; i < 20; i++) await Promise.resolve();
       };
 
       await fc.assert(
@@ -1115,6 +1120,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
 
           interface JumpRec {
             id: number;
+            targetId: string;
             invalidated: boolean;
             settled: boolean;
             result?: boolean;
@@ -1146,12 +1152,13 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
           };
 
           for (const step of steps) {
+            const focusedLenBefore = pane.focusedIds.length;
             switch (step.op) {
               case 'jump': {
                 if (disconnected) break;
                 invalidateAll();
                 const id = nextJumpId++;
-                const rec: JumpRec = { id, invalidated: false, settled: false };
+                const rec: JumpRec = { id, targetId: `r-${step.target}`, invalidated: false, settled: false };
                 jumps.push(rec);
                 if (!renderGateOpen) {
                   renderGateOpen = true;
@@ -1237,6 +1244,20 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
             }
             await flushMicrotasks();
             assert.equal(Number.isFinite(pane.scrollTop) && pane.scrollTop >= 0, true, 'scrollTop must stay finite and non-negative');
+            // Check invalidated generations after every generated step, including while a newer jump is live.
+            const liveTargets = new Set(jumps.filter(j => !j.invalidated).map(j => j.targetId));
+            for (let k = focusedLenBefore; k < pane.focusedIds.length; k++) {
+              assert.equal(
+                liveTargets.has(pane.focusedIds[k]),
+                true,
+                `superseded/invalidated jump focused stale target ${pane.focusedIds[k]}`,
+              );
+            }
+            for (const j of jumps) {
+              if (j.invalidated && j.settled) {
+                assert.equal(j.result, false, `invalidated jump ${j.id} must resolve false`);
+              }
+            }
           }
 
           // Final drain: release any open render gate, deliver final slice, flush rAFs, and dispose.

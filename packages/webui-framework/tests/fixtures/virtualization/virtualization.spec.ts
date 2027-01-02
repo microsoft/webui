@@ -2099,7 +2099,8 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const matchBottom = inspect(vp, 50);
 
-      // 4. Taller rows (48px vs 32px estimate): jump to bottom must not clamp 736px backward.
+      // 4. Taller rows (48px vs 32px estimate): direct jump in virtual-anchor="start" preserves
+      // top-visible reading anchor (~row 41) without the 736px sparse clamp regression.
       vp.scrollTop = 0;
       host.measuredMode = 'tall';
       await host.$whenRendered();
@@ -2593,7 +2594,31 @@ test.describe('virtualization E2E', () => {
       const row10AfterTop = vp.querySelector('.crow[data-idx="10"]')!.getBoundingClientRect().top - vrBeforeNearest.top;
       const nearestDrift = Math.abs(row10AfterTop - row10BeforeTop);
 
-      // 10. Disconnect during pending $whenRendered inside $scrollToIndex settles to false instead of hanging.
+      // 10. Transformed rows (40px height with transform: scaleY(0.99)) keep exact untransformed border-box
+      // alignment (40px, not 39.6px) across $scrollToIndex(50, { align: 'end' }).
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `sc-${i}`, idx: i, size: 'scaled', label: `SC ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      const okScaled = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const scaledGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+
+      // 11. Oversized row (600px in a 320px viewport) settles stably with align: 'nearest' and transfers focus.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 40 }, (_, i) => ({
+        id: `ov-${i}`,
+        idx: i,
+        size: i === 20 ? 'huge' : 'match',
+        label: `OV ${i}`,
+      }));
+      await host.$whenRendered();
+      await waitSettled();
+      const okOversized = await host.$scrollToIndex(20, { align: 'nearest', behavior: 'instant', focus: true, target: 1 });
+      await waitSettled();
+      const oversizedFocused = host.shadowRoot!.activeElement === vp.querySelector('.crow[data-idx="20"]');
+
+      // 12. Disconnect during pending $whenRendered inside $scrollToIndex settles to false instead of hanging.
       const hostParent = host.parentElement!;
       const hostNext = host.nextSibling;
       host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `dc-${i}`, idx: i, size: 'short', label: `DC ${i}` }));
@@ -2604,6 +2629,37 @@ test.describe('virtualization E2E', () => {
         new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 1000)),
       ]);
       hostParent.insertBefore(host, hostNext);
+      await waitSettled();
+
+      // 13. Replacing all keys immediately after an instant fixed-size jump preserves the jumped bottom window.
+      const fixedItemsOrig = fixed.fixedItems;
+      const fixedKeyJump = fixed.$scrollToIndex(499, { align: 'end', behavior: 'instant' });
+      fixed.fixedItems = Array.from({ length: 500 }, (_, i) => ({ id: `rk-${i}`, idx: i, label: `RK ${i}` }));
+      await fixed.$whenRendered();
+      const fixedKeyJumpOk = await fixedKeyJump;
+      await waitSettled();
+      const fixedHasLastAfterReplace = fvp.querySelector('.row[data-idx="499"]') !== null;
+      fixed.fixedItems = fixedItemsOrig;
+
+      // 14. Event/frame/slice ordering: queued scroll rAF sees an earlier app rAF override scrollTop=0
+      // before the sparse slice arrives, cancelling the jump without scrolling back or stealing focus.
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredSparseTotal = 500;
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      await waitSettled();
+      let appRafRan = false;
+      requestAnimationFrame(() => {
+        svp.scrollTop = 0;
+        appRafRan = true;
+      });
+      const rafOverrideJump = sparse.$scrollToIndex(460, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      sparse.loadMeasuredSlice(440, 40);
+      await sparse.$whenRendered();
+      const rafOverrideOk = await rafOverrideJump;
+      await waitSettled();
+      const rafOverrideTop = svp.scrollTop;
 
       return {
         okSameKey,
@@ -2624,6 +2680,15 @@ test.describe('virtualization E2E', () => {
         okNearest,
         nearestDrift,
         discRenderOk,
+        okScaled,
+        scaledGap,
+        okOversized,
+        oversizedFocused,
+        fixedKeyJumpOk,
+        fixedHasLastAfterReplace,
+        appRafRan,
+        rafOverrideOk,
+        rafOverrideTop,
       };
     });
 
@@ -2644,6 +2709,15 @@ test.describe('virtualization E2E', () => {
     expect(res.okNearest).toBe(true);
     expect(res.nearestDrift).toBeLessThanOrEqual(1.5);
     expect(res.discRenderOk).toBe(false);
+    expect(res.okScaled).toBe(true);
+    expect(res.scaledGap).toBeLessThanOrEqual(1);
+    expect(res.okOversized).toBe(true);
+    expect(res.oversizedFocused).toBe(true);
+    expect(res.fixedKeyJumpOk).toBe(true);
+    expect(res.fixedHasLastAfterReplace).toBe(true);
+    expect(res.appRafRan).toBe(true);
+    expect(res.rafOverrideOk).toBe(false);
+    expect(res.rafOverrideTop).toBe(0);
 
     // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
     // must not be self-cancelled by its own bubbling keydown event.

@@ -764,8 +764,10 @@ raw blocks, zero `w-ref`, zero per-row event listeners):
     adjustment.
   - When rows **above** the visual anchor row change size (excluding
     `scrollTop === 0` in `start`-anchored mode), `scrollRoot.scrollTop` is
-    adjusted once by the exact net delta `Σ Δh_above` in the same frame,
-    keeping the anchored row's viewport Y coordinate stable within `<= 1 CSS px`.
+    adjusted once by the exact net delta `Σ Δh_above` in the same frame—accounting
+    for any downward clamp the browser already applied at the bottom so negative
+    deltas are never subtracted twice—keeping the anchored row's viewport Y
+    coordinate stable within `<= 1 CSS px`.
 
 ### Anchor engine (`virtual-anchor="start" | "end"`)
 
@@ -1053,10 +1055,13 @@ For roving focus, listbox, grid, and jump commands (`Arrow*`, `PageUp`,
 - When the target index is not currently materialized:
   1. Scrolls (and rebases the physical scroll rail when active) to bring the
      target into the active window; in sparse mode, dispatches `@virtual-range`
-     and awaits the resulting window update (canceling cleanly if superseded or
-     disconnected).
+     and awaits the resulting window update (canceling cleanly and resolving
+     `false` if superseded, disconnected, or interrupted by user input or an
+     external scroll override).
   2. Materializes the target row and awaits `this.$whenRendered()` (including
-     measured-height convergence when `virtual-estimate-size` is active).
+     bounded measured-height convergence when `virtual-estimate-size` is active;
+     if canceled or if measured alignment does not converge within the bounded
+     refinement passes, resolves `false` without transferring focus).
   3. Only after the target DOM exists and is settled, transfers focus to the
      target row (or its first focusable descendant if the row itself is not
      focusable) when `focus: true`.
