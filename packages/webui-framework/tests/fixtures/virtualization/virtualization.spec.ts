@@ -2439,14 +2439,14 @@ test.describe('virtualization E2E', () => {
       const afterAppendGap = gapOf();
       const afterAppendLastVisible = vis(51);
 
-      // Non-scrolling keydown at the bottom must expire after the K.INPUT_MS (200ms) input-recency
-      // window independently of scroll delivery so a later row shrink preserves the end pin.
+      // Non-scrolling keydowns (Shift, typing 'a') at the bottom must not mark upward scroll input,
+      // so an immediate (0ms) row shrink preserves the end pin and auto-follows the next append.
       const rowToShrink = vp.querySelector('.smsg[data-idx="46"]') as HTMLElement | null;
       if (rowToShrink) {
         rowToShrink.style.height = '180px';
         await waitSettled();
         vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
-        await new Promise((r) => setTimeout(r, 250)); // > K.INPUT_MS (200ms)
+        vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
         rowToShrink.style.height = '26px';
         void vp.offsetHeight;
         void vp.scrollTop;
@@ -3060,6 +3060,118 @@ test.describe('virtualization E2E', () => {
       const gridNestedCellText = gridCell21?.textContent?.trim();
       const gridNestedFocused = gridHost.shadowRoot!.activeElement === gridCell21;
 
+      // 24. Instant grid jump awaiting $whenRendered() must be cancelled by an external scrollLeft
+      // override and must not focus the offscreen target.
+      const gridVp = gridHost.shadowRoot!.querySelector('.vp') as HTMLElement;
+      gridVp.scrollTop = 0;
+      gridVp.scrollLeft = 0;
+      await waitSettled();
+      let releaseGridWr!: () => void;
+      const origGridWr = gridHost.$whenRendered.bind(gridHost);
+      let gridWrIntercepted = false;
+      gridHost.$whenRendered = ((cb?: () => void) => {
+        if (!gridWrIntercepted) {
+          gridWrIntercepted = true;
+          return new Promise<void>((resolve) => { releaseGridWr = () => { cb?.(); resolve(); }; });
+        }
+        return cb ? origGridWr(cb) : origGridWr();
+      }) as typeof gridHost.$whenRendered;
+      const gridHorizJump = gridHost.$scrollToIndex(15, { align: 'start', behavior: 'instant', focus: true, target: gridVp });
+      gridVp.scrollLeft = 0;
+      await waitSettled();
+      releaseGridWr();
+      const gridHorizOverrideOk = await gridHorizJump;
+      gridHost.$whenRendered = origGridWr;
+      const gridHorizFocused = gridHost.shadowRoot!.activeElement === gridVp.querySelector('.gcell[data-idx="15"]');
+
+      // 25. External scrollTop override + measured viewport width resize while a jump awaits
+      // $whenRendered() must cancel the jump inside ResizeObserver and keep the override position.
+      liveVp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `wr-${i}`, idx: i, size: 'short', label: `WR ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      let releaseWidthWr!: () => void;
+      let widthIntercepted = false;
+      host.$whenRendered = ((cb?: () => void) => {
+        if (!widthIntercepted) {
+          widthIntercepted = true;
+          return new Promise<void>((resolve) => { releaseWidthWr = () => { cb?.(); resolve(); }; });
+        }
+        return cb ? origWr2(cb) : origWr2();
+      }) as typeof host.$whenRendered;
+      const widthOverrideJump = host.$scrollToIndex(50, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      liveVp.scrollTop = 0;
+      liveVp.style.width = '240px';
+      await waitSettled();
+      releaseWidthWr();
+      const widthOverrideOk = await widthOverrideJump;
+      host.$whenRendered = origWr2;
+      await waitSettled();
+      const widthOverrideTop = liveVp.scrollTop;
+      liveVp.style.width = '';
+      await waitSettled();
+
+      // 26. Calling $scrollToIndex while a host is disconnected/suspended must return false
+      // without attempting focus on retained rows.
+      const fParent = fixed.parentElement!;
+      const fNext = fixed.nextSibling;
+      fixed.remove();
+      const suspendedJumpOk = await fixed.$scrollToIndex(1, { align: 'start', behavior: 'instant', focus: true });
+      fParent.insertBefore(fixed, fNext);
+      await waitSettled();
+
+      // 27. Leased sparse grid cell at column 0 inside visible columns must remain BEFORE column 1
+      // in DOM order when the slice is replaced with one starting at column 1.
+      gridHost.onFlatSparseRange = () => {};
+      gridHost.flatSparseStart = 0;
+      gridHost.flatSparseTotal = 4000;
+      gridHost.flatSparseCells = mkGridSlice(200);
+      await gridHost.$whenRendered();
+      flatSparseVp.scrollTop = 0;
+      flatSparseVp.scrollLeft = 0;
+      await waitSettled();
+      const cell0 = flatSparseVp.querySelector('.fscell[data-idx="0"]') as HTMLElement;
+      cell0.setAttribute('tabindex', '-1');
+      cell0.focus({ preventScroll: true });
+      await waitSettled();
+      gridHost.flatSparseStart = 1;
+      gridHost.flatSparseCells = Array.from({ length: 199 }, (_, i) => ({
+        id: `fs-${i + 1}`,
+        idx: i + 1,
+        label: `FS ${i + 1}`,
+      }));
+      await gridHost.$whenRendered();
+      await waitSettled();
+      const leasedOrder = Array.from(flatSparseVp.querySelectorAll('.fscell'))
+        .slice(0, 4)
+        .map((el) => Number(el.getAttribute('data-idx')));
+      gridHost.onFlatSparseRange = origFlatSparseRange;
+
+      // 28. Reconnecting a host after its external outer scroll root (window) moved to a different
+      // nonzero offset must restore the saved scroll position (s.sv) instead of discarding it.
+      const winBanner = tblRoot.querySelector('.win-banner') as HTMLElement;
+      tblScroller.style.height = '240px';
+      tblScroller.style.border = '1px solid #ccc';
+      tblScroller.style.overflow = 'auto';
+      winBanner.style.height = '40px';
+      const winList = tblRoot.querySelector('.win-list') as HTMLElement;
+      const winOrigin = winList.getBoundingClientRect().top + window.scrollY;
+      window.scrollTo({ top: winOrigin + 960, behavior: 'instant' });
+      await waitSettled();
+      const tblParent = tblHost.parentElement!;
+      const tblNext = tblHost.nextSibling;
+      const savedOuterBefore = window.scrollY;
+      tblHost.remove();
+      window.scrollTo({ top: winOrigin + 120, behavior: 'instant' });
+      tblParent.insertBefore(tblHost, tblNext);
+      await waitSettled();
+      const restoredOuterAfter = window.scrollY;
+      tblScroller.style.height = '';
+      tblScroller.style.border = '';
+      tblScroller.style.overflow = '';
+      winBanner.style.height = '';
+      window.scrollTo({ top: 0, behavior: 'instant' });
+
       return {
         okSameKey,
         sameKeyGap,
@@ -3120,6 +3232,14 @@ test.describe('virtualization E2E', () => {
         gridNestedJumpOk,
         gridNestedCellText,
         gridNestedFocused,
+        gridHorizOverrideOk,
+        gridHorizFocused,
+        widthOverrideOk,
+        widthOverrideTop,
+        suspendedJumpOk,
+        leasedOrder,
+        savedOuterBefore,
+        restoredOuterAfter,
       };
     });
 
@@ -3181,6 +3301,13 @@ test.describe('virtualization E2E', () => {
     expect(res.gridNestedJumpOk).toBe(true);
     expect(res.gridNestedCellText).toBe('FS 21 UPDATED');
     expect(res.gridNestedFocused).toBe(true);
+    expect(res.gridHorizOverrideOk).toBe(false);
+    expect(res.gridHorizFocused).toBe(false);
+    expect(res.widthOverrideOk).toBe(false);
+    expect(res.widthOverrideTop).toBe(0);
+    expect(res.suspendedJumpOk).toBe(false);
+    expect(res.leasedOrder).toEqual([0, 1, 2, 3]);
+    expect(Math.abs(res.restoredOuterAfter - res.savedOuterBefore)).toBeLessThanOrEqual(2);
 
     // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
     // must not be self-cancelled by its own bubbling keydown event.
