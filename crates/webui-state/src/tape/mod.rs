@@ -10,7 +10,7 @@
 
 mod parser;
 
-pub use parser::unescape_json_string;
+pub use parser::{decoded_json_string_len, unescape_json_string, unescape_json_string_into};
 
 use std::cell::RefCell;
 use std::collections::hash_map::RandomState;

@@ -112,11 +112,11 @@ pub(crate) fn collect_mpa_route_patterns_compact(
 ) -> MpaRoutePatterns {
     let mut allow: Vec<String> = Vec::new();
     let mut exclude: Vec<String> = Vec::new();
-    let mut visited_records: HashSet<FragId> = HashSet::new();
+    let mut visited_records: HashSet<u32> = HashSet::new();
     let mut record_stack: Vec<FragId> = vec![entry_slot];
 
     while let Some(slot) = record_stack.pop() {
-        if !visited_records.insert(slot) {
+        if !visited_records.insert(slot.0) {
             continue;
         }
         for &op in protocol.body.slot_ops(slot.0 as usize) {

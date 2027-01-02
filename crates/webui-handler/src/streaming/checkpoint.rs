@@ -230,31 +230,17 @@ impl WebUIHandler {
             context.css_strategy_mask,
             CssStrategy::Module,
         );
-        if has_link_strategy || has_module_strategy {
-            for &name in &new_template_tags {
-                let Some(component) = context.protocol.component_by_tag(name) else {
-                    continue;
-                };
-                match context.protocol.component_css_strategy(component) {
-                    CssStrategy::Style => {}
-                    CssStrategy::Link => {
-                        if !component.css_href.is_empty() {
-                            css_hrefs.push(context.protocol.str(component.css_href));
-                        }
-                    }
-                    CssStrategy::Module => {
-                        if !component.css.is_empty() {
-                            style_specs.push(name);
-                            // Rendered components already emitted their own import maps.
-                            if !context.rendered_components.contains(name) {
-                                deferred_css_modules
-                                    .push((name, context.protocol.str(component.css)));
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        crate::collect_component_css_assets(
+            context.protocol,
+            context.css_strategy_mask,
+            &context.rendered_components,
+            new_template_tags.iter().copied(),
+            crate::ComponentCssAssetSinks {
+                link_hrefs: &mut css_hrefs,
+                module_specs: &mut style_specs,
+                deferred_modules: &mut deferred_css_modules,
+            },
+        );
 
         let empty_payloads: [WebUiTemplatePayload<'_>; 0] = [];
         let payloads = template_payloads.as_deref().unwrap_or(&empty_payloads);
@@ -289,7 +275,11 @@ impl WebUIHandler {
                 context.resident_shards,
                 &context.rendered_components,
                 &component_styles,
-                (&mut css_hrefs, &mut style_specs, &mut deferred_css_modules),
+                crate::ComponentCssAssetSinks {
+                    link_hrefs: &mut css_hrefs,
+                    module_specs: &mut style_specs,
+                    deferred_modules: &mut deferred_css_modules,
+                },
             );
         }
         for resource in component_styles.resource_names() {
@@ -319,22 +309,18 @@ impl WebUIHandler {
         } else {
             let style_resource_index = context.style_resource_index;
             let progress = &mut *streaming_state(context)?.progress;
-            crate::route_handler::borrowed_style_inventory_into(
+            let extra = if first_checkpoint {
+                progress.client_style_inventory_bits.as_slice()
+            } else {
+                &[]
+            };
+            crate::route_handler::borrowed_style_inventory_merged_into(
                 &component_styles,
                 style_resource_index,
+                extra,
                 &mut progress.style_inventory_bits,
                 &mut progress.style_inventory_hex,
             )?;
-            if first_checkpoint && !progress.client_style_inventory_bits.is_empty() {
-                crate::route_handler::merge_inventory_bytes(
-                    &mut progress.style_inventory_bits,
-                    &progress.client_style_inventory_bits,
-                );
-                crate::route_handler::encode_inventory_into(
-                    &progress.style_inventory_bits,
-                    &mut progress.style_inventory_hex,
-                );
-            }
         }
         let style_inventory = context
             .streaming

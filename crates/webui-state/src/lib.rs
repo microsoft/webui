@@ -31,7 +31,8 @@ pub use source::{
 #[doc(hidden)]
 pub use tape::LINEAR_OBJECT_MAX as TAPE_LINEAR_OBJECT_MAX;
 pub use tape::{
-    unescape_json_string, with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
+    decoded_json_string_len, unescape_json_string, unescape_json_string_into,
+    with_thread_local_tape, JsonTape, JsonTapeBuf, OwnedJsonTape, TapeError,
     MAX_RETAINED_TAPE_BYTES,
 };
 #[doc(hidden)]

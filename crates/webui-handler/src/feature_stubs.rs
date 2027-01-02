@@ -295,8 +295,13 @@ pub(crate) mod hydration_reads {
         pub(crate) fn retain_roots(&mut self, _keep: impl FnMut(&str) -> bool) {}
 
         #[inline]
-        pub(crate) fn paths_for(&self, _key: &str) -> Result<Option<EventPaths<'a>>> {
-            Ok(None)
+        pub(crate) fn write_single_event_root_raw(
+            &self,
+            _key: &str,
+            _raw: &str,
+            _out: &mut Vec<u8>,
+        ) -> Result<bool> {
+            Ok(false)
         }
 
         #[inline]
@@ -336,13 +341,19 @@ pub(crate) mod hydration_reads {
         Ok(None)
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) struct RootLimit {
+        pub(crate) max_new: usize,
+        pub(crate) total: usize,
+    }
+
     #[inline]
     pub(crate) fn select_checked<'a, 'b>(
         _protocol: &'a CompactProtocol,
         _tags: impl IntoIterator<Item = &'b str>,
         _whole: KeyView<'_>,
         _streaming: bool,
-        _check: impl FnMut(usize) -> Result<()>,
+        _root_limit: Option<RootLimit>,
     ) -> Result<Option<ReadSelection<'a>>> {
         Ok(None)
     }

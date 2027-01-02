@@ -604,6 +604,53 @@ impl PersistentRenderState {
             virtual_ssr: crate::virtual_ssr::VirtualSsrState::default(),
         }
     }
+
+    /// Swap all same-typed persistent fields between the session and an active
+    /// render context. Calling this on entry and exit moves state cleanly with
+    /// zero extra allocations and half the generated move/drop code.
+    fn swap_same_typed_fields(&mut self, context: &mut WebUIProcessContext<'_, '_, '_>) {
+        std::mem::swap(&mut self.local_vars, &mut context.local_vars);
+        std::mem::swap(&mut self.component_attrs, &mut context.component_attrs);
+        std::mem::swap(
+            &mut self.rendered_components,
+            &mut context.rendered_components,
+        );
+        std::mem::swap(
+            &mut self.rendered_component_bits,
+            &mut context.rendered_component_bits,
+        );
+        std::mem::swap(
+            &mut self.document_style_resources,
+            &mut context.document_style_resources,
+        );
+        std::mem::swap(
+            &mut self.shadow_style_roots,
+            &mut context.shadow_style_roots,
+        );
+        std::mem::swap(&mut self.head_end_emitted, &mut context.head_end_emitted);
+        std::mem::swap(
+            &mut self.body_start_emitted,
+            &mut context.body_start_emitted,
+        );
+        std::mem::swap(
+            &mut self.component_asset_styles_emitted,
+            &mut context.component_asset_styles_emitted,
+        );
+        std::mem::swap(&mut self.body_end_emitted, &mut context.body_end_emitted);
+        std::mem::swap(&mut self.route_chain_index, &mut context.route_chain_index);
+        std::mem::swap(&mut self.route_chain, &mut context.route_chain);
+        std::mem::swap(
+            &mut self.route_document_style_targets,
+            &mut context.route_document_style_targets,
+        );
+        std::mem::swap(
+            &mut self.reachable_components,
+            &mut context.reachable_components,
+        );
+        std::mem::swap(&mut self.json_scratch, &mut context.json_scratch);
+        std::mem::swap(&mut self.scope_pool, &mut context.scope_pool);
+        std::mem::swap(&mut self.virtual_ssr, &mut context.virtual_ssr);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -853,7 +900,7 @@ impl SessionCore {
             self.vm.validate_defer()?;
             let handler = call.handler;
             let protocol = call.protocol;
-            return self.execute_step(call, false, |vm, context| {
+            return self.execute_step(call, false, &mut |vm, context| {
                 vm.defer_pending(handler, protocol, context)?;
                 let status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
                 if !status.done {
@@ -905,7 +952,7 @@ impl SessionCore {
                 #[cfg(feature = "serde-json")]
                 root_json_value: json_value,
             },
-            |vm, context| {
+            &mut |vm, context| {
                 let mut status = vm.advance(StepGoal::NextBoundary, handler, protocol, context)?;
                 while !status.done {
                     let Some(boundary) = status.boundary.as_ref() else {
@@ -1002,7 +1049,7 @@ impl SessionCore {
                 #[cfg(feature = "serde-json")]
                 root_json_value: json_patch,
             },
-            |_, context| {
+            &mut |_, context| {
                 let sequence = super::streaming_state(context)?.next_record_sequence;
                 handler.emit_streaming_state_update(sequence, target, context)?;
                 increment_streaming_record_sequence("update", super::streaming_state(context)?)
@@ -1023,28 +1070,35 @@ impl SessionCore {
     ) -> Result<StreamStatus> {
         let handler = call.handler;
         let protocol = call.protocol;
-        self.execute_step(call, goal == StepGoal::CommitBoundary, |vm, context| {
-            if let Some((instance_id, mode)) = resume {
-                vm.begin_resume(instance_id, mode, context)?;
-            }
-            let status = vm.advance(goal, handler, protocol, context)?;
-            if !status.done {
-                context.writer.stream_flush()?;
-            }
-            Ok(status)
-        })
+        let mut resume = resume;
+        self.execute_step(
+            call,
+            goal == StepGoal::CommitBoundary,
+            &mut |vm, context| {
+                if let Some((instance_id, mode)) = resume.take() {
+                    vm.begin_resume(instance_id, mode, context)?;
+                }
+                let status = vm.advance(goal, handler, protocol, context)?;
+                if !status.done {
+                    context.writer.stream_flush()?;
+                }
+                Ok(status)
+            },
+        )
     }
 
+    #[inline(never)]
     fn execute_step<'data>(
         &mut self,
         call: SessionCall<'_, 'data>,
         awaiting_advance_on_open: bool,
-        operation: impl for<'state, 'output> FnOnce(
+        operation: &mut dyn for<'state, 'output> FnMut(
             &mut ContinuationVm,
             &mut WebUIProcessContext<'data, 'state, 'output>,
         ) -> Result<StreamStatus>,
     ) -> Result<StreamStatus> {
         let state = std::mem::replace(&mut self.frozen_state, SessionState::empty());
+        let mut status = None;
         let result = {
             let view = state.view();
             self.with_context(
@@ -1054,9 +1108,17 @@ impl SessionCore {
                     #[cfg(feature = "serde-json")]
                     root_json_value: view.as_json_value(),
                 },
-                operation,
+                &mut |vm, context| {
+                    status = Some(operation(vm, context)?);
+                    Ok(())
+                },
             )
         };
+        let result = result.and_then(|()| {
+            status.ok_or_else(|| {
+                HandlerError::Invariant("streaming step did not produce a status".to_string())
+            })
+        });
         match result {
             Ok(status) => {
                 if status.done && !self.render.shadow_style_roots.is_empty() {
@@ -1130,7 +1192,7 @@ impl SessionCore {
             .restore_style_source_scope(deferred.style_source_scope);
         let saved_current_span =
             std::mem::replace(&mut self.streaming.current_span, enclosing_span_instance_id);
-        let target = deferred.target;
+        let mut target = Some(deferred.target);
 
         let commit_result = if can_stream_direct {
             let direct_call = SessionCall {
@@ -1149,7 +1211,12 @@ impl SessionCore {
                     #[cfg(feature = "serde-json")]
                     root_json_value: view.as_json_value(),
                 },
-                |vm, context| {
+                &mut |vm, context| {
+                    let target = target.take().ok_or_else(|| {
+                        HandlerError::Invariant(
+                            "deferred boundary target consumed more than once".to_string(),
+                        )
+                    })?;
                     emit_deferred_direct(
                         vm,
                         context,
@@ -1190,7 +1257,12 @@ impl SessionCore {
                     #[cfg(feature = "serde-json")]
                     root_json_value: view.as_json_value(),
                 },
-                |vm, context| {
+                &mut |vm, context| {
+                    let target = target.take().ok_or_else(|| {
+                        HandlerError::Invariant(
+                            "deferred boundary target consumed more than once".to_string(),
+                        )
+                    })?;
                     vm.begin_deferred_body(target, mode, context)?;
                     let step = vm.advance(StepGoal::CommitBoundary, handler, protocol, context)?;
                     if step.done || step.boundary.is_some() {
@@ -1278,15 +1350,16 @@ impl SessionCore {
         Ok(())
     }
 
-    fn with_context<'data: 'state, 'state, T>(
+    #[inline(never)]
+    fn with_context<'data: 'state, 'state>(
         &mut self,
         call: SessionCall<'_, 'data>,
         step_state: StepState<'state>,
-        operation: impl for<'output> FnOnce(
+        operation: &mut dyn for<'output> FnMut(
             &mut ContinuationVm,
             &mut WebUIProcessContext<'data, 'state, 'output>,
-        ) -> Result<T>,
-    ) -> Result<T> {
+        ) -> Result<()>,
+    ) -> Result<()> {
         let StepState {
             state_ref,
             #[cfg(feature = "serde-json")]
@@ -1305,104 +1378,37 @@ impl SessionCore {
         let render = &mut self.render;
         let mut streaming =
             StreamingRenderState::new(&mut self.streaming, protocol.component_reachability());
-        let plugin = render.plugin.take();
-        let plugin_hooks = plugin.as_ref().map_or(0, |p| p.active_hooks());
-        let mut context = WebUIProcessContext {
+        let mut context = WebUIProcessContext::new(crate::ProcessContextInit {
             prepared_protocol: protocol,
-            protocol: protocol.protocol(),
             body: &protocol.protocol().body,
             #[cfg(feature = "shards")]
             resident_shards: resident,
             component_asset_style_manifest,
-            component_asset_style_links: protocol.component_asset_style_links(),
-            component_asset_style_hrefs: protocol.component_asset_style_hrefs(),
             state: state_ref,
             #[cfg(feature = "serde-json")]
             root_json_value,
-            #[cfg(feature = "serde-json")]
-            materialized_route_state: std::cell::OnceCell::new(),
-            writer,
-            local_vars: std::mem::take(&mut render.local_vars),
-            local_borrowed_vars: super::super::BorrowedScope::default(),
-            loop_vars: Vec::new(),
-            visible_loop_scope: super::super::VisibleLoopScope::EMPTY,
-            component_attrs: std::mem::take(&mut render.component_attrs),
-            component_borrowed_attrs: super::super::BorrowedScope::default(),
-            collecting_component_attrs: false,
-            request_path: options.request_path,
-            route_base: render
-                .route_base
-                .take()
-                .map_or(Cow::Borrowed("/"), Cow::Owned),
-            rendered_components: std::mem::take(&mut render.rendered_components),
-            rendered_component_bits: render.rendered_component_bits,
-            plugin,
-            plugin_hooks,
-            route_children: std::mem::take(&mut render.route_children),
-            entry_id: options.entry_id,
-            nonce: options.nonce.filter(|nonce| !nonce.is_empty()),
-            component_index: protocol.component_index(),
-            style_resource_index: protocol.style_resource_index(),
-            style_resources_requiring_escape: protocol.style_resources_requiring_escape(),
-            inline_style_source_ineligible: protocol.inline_style_source_ineligible(),
-            prepared_shadow_styles: protocol.prepared_shadow_styles(),
-            style_chunk_index: protocol.style_chunk_index(),
-            css_strategy_mask: protocol.css_strategy_mask(),
-            head_inject: options.head_inject.filter(|html| !html.is_empty()),
-            body_inject: options.body_inject.filter(|html| !html.is_empty()),
-            mpa_navigation: options.mpa_navigation,
-            mpa_route_patterns: options
-                .mpa_navigation
-                .and_then(|_| protocol.mpa_route_patterns(options.entry_id)),
-            client_style_inventory: options.style_inventory.filter(|s| !s.is_empty()),
-            has_style_only_inlined: protocol.has_style_only_inlined(),
             state_inject,
-            locale_pack: options.locale_pack,
-            head_end_emitted: render.head_end_emitted,
-            body_start_emitted: render.body_start_emitted,
-            component_asset_styles_emitted: render.component_asset_styles_emitted,
-            body_end_emitted: render.body_end_emitted,
-            route_index: protocol.route_index(),
-            route_chain_index: render.route_chain_index,
-            route_chain: std::mem::take(&mut render.route_chain),
-            route_document_style_targets: std::mem::take(&mut render.route_document_style_targets),
-            reachable_components: std::mem::take(&mut render.reachable_components),
-            streaming: Some(&mut streaming),
-            json_scratch: std::mem::take(&mut render.json_scratch),
-            scope_pool: std::mem::take(&mut render.scope_pool),
-            document_style_resources: std::mem::take(&mut render.document_style_resources),
+            options,
+            plugin: render.plugin.take(),
             buffered_style_source_scope: false,
-            buffered_inline_style_sources: Vec::new(),
-            shadow_style_roots: std::mem::take(&mut render.shadow_style_roots),
-            borrowed_scope_pool: Vec::new(),
-            virtual_ssr: std::mem::take(&mut render.virtual_ssr),
-        };
+            streaming: Some(&mut streaming),
+            writer,
+        });
+        render.swap_same_typed_fields(&mut context);
+        context.route_base = render
+            .route_base
+            .take()
+            .map_or(Cow::Borrowed("/"), Cow::Owned);
+        context.route_children = std::mem::take(&mut render.route_children);
         let result = operation(&mut self.vm, &mut context);
-        render.virtual_ssr = std::mem::take(&mut context.virtual_ssr);
-        render.local_vars = std::mem::take(&mut context.local_vars);
-        render.component_attrs = std::mem::take(&mut context.component_attrs);
+        render.swap_same_typed_fields(&mut context);
+        render.plugin = context.plugin.take();
         render.route_base = match std::mem::replace(&mut context.route_base, Cow::Borrowed("/")) {
             Cow::Owned(base) => Some(base),
             Cow::Borrowed(_) => None,
         };
-        render.rendered_components = std::mem::take(&mut context.rendered_components);
-        render.rendered_component_bits = context.rendered_component_bits;
-        render.plugin = context.plugin.take();
         render.route_children =
             Cow::Owned(std::mem::take(&mut context.route_children).into_owned());
-        render.head_end_emitted = context.head_end_emitted;
-        render.body_start_emitted = context.body_start_emitted;
-        render.component_asset_styles_emitted = context.component_asset_styles_emitted;
-        render.body_end_emitted = context.body_end_emitted;
-        render.route_chain_index = context.route_chain_index;
-        render.route_chain = std::mem::take(&mut context.route_chain);
-        render.route_document_style_targets =
-            std::mem::take(&mut context.route_document_style_targets);
-        render.reachable_components = std::mem::take(&mut context.reachable_components);
-        render.json_scratch = std::mem::take(&mut context.json_scratch);
-        render.scope_pool = std::mem::take(&mut context.scope_pool);
-        render.shadow_style_roots = std::mem::take(&mut context.shadow_style_roots);
-        render.document_style_resources = std::mem::take(&mut context.document_style_resources);
         result
     }
 
@@ -1568,6 +1574,56 @@ struct DirectDeferredArgs<'a> {
     static_scriptless: bool,
 }
 
+struct DeferredCommitMeta<'a> {
+    handler: &'a WebUIHandler,
+    instance_id: BoundaryInstanceId,
+    declaration_id: u32,
+    enclosing_span_instance_id: Option<u32>,
+    enclosing_span_tag: Option<&'a str>,
+    mode: BoundaryMode,
+}
+
+fn finish_deferred_commit(
+    vm: &mut ContinuationVm,
+    context: &mut WebUIProcessContext<'_, '_, '_>,
+    meta: DeferredCommitMeta<'_>,
+    scriptless: bool,
+    light_virtual_css: &str,
+) -> Result<()> {
+    if scriptless {
+        // Trailing newline ensures `tpl.nextSibling` is immediately non-null on
+        // non-DPU browsers when `</template>` closes on an open HTTP stream.
+        context.writer.write("</template>\n")?;
+        let streaming = super::streaming_state(context)?;
+        streaming.inline_style_sources.clear();
+        streaming.active_boundary = None;
+        super::flush_streaming_transport(context)?;
+    } else {
+        let raw_id = meta.instance_id.raw();
+        crate::virtual_ssr::write_virtual_ssr_style_tag(
+            context.writer,
+            context.nonce,
+            false,
+            light_virtual_css,
+        )?;
+        super::write_range_marker(context.writer, "<!--/wb:", raw_id)?;
+        meta.handler.emit_streaming_range_record(
+            super::checkpoint::RangeRecord::Boundary {
+                instance_id: raw_id,
+                declaration_id: meta.declaration_id,
+                enclosing_span_instance_id: meta.enclosing_span_instance_id,
+                enclosing_span_tag: meta.enclosing_span_tag,
+                updatable: meta.mode == BoundaryMode::Updatable,
+                deferred: true,
+            },
+            context,
+        )?;
+        increment_streaming_record_sequence("boundary", super::streaming_state(context)?)?;
+        super::streaming_state(context)?.active_boundary = None;
+    }
+    vm.record_committed_boundary(meta.instance_id, meta.mode)
+}
+
 #[inline(never)]
 fn emit_deferred_direct<'data>(
     vm: &mut ContinuationVm,
@@ -1600,36 +1656,25 @@ fn emit_deferred_direct<'data>(
         ));
     }
 
-    if args.static_scriptless {
-        context.writer.write("</template>\n")?;
-        let streaming = super::streaming_state(context)?;
-        streaming.inline_style_sources.clear();
-        streaming.active_boundary = None;
-        super::flush_streaming_transport(context)?;
+    let light_virtual_css = if args.static_scriptless {
+        String::new()
     } else {
-        let light_virtual_css = context.virtual_ssr.take_light_style_rules();
-        crate::virtual_ssr::write_virtual_ssr_style_tag(
-            context.writer,
-            context.nonce,
-            false,
-            &light_virtual_css,
-        )?;
-        super::write_range_marker(context.writer, "<!--/wb:", raw_id)?;
-        args.handler.emit_streaming_range_record(
-            super::checkpoint::RangeRecord::Boundary {
-                instance_id: raw_id,
-                declaration_id: args.declaration_id,
-                enclosing_span_instance_id: args.enclosing_span_instance_id,
-                enclosing_span_tag: args.enclosing_span_tag,
-                updatable: args.mode == BoundaryMode::Updatable,
-                deferred: true,
-            },
-            context,
-        )?;
-        increment_streaming_record_sequence("boundary", super::streaming_state(context)?)?;
-        super::streaming_state(context)?.active_boundary = None;
-    }
-    vm.record_committed_boundary(args.instance_id, args.mode)
+        context.virtual_ssr.take_light_style_rules()
+    };
+    finish_deferred_commit(
+        vm,
+        context,
+        DeferredCommitMeta {
+            handler: args.handler,
+            instance_id: args.instance_id,
+            declaration_id: args.declaration_id,
+            enclosing_span_instance_id: args.enclosing_span_instance_id,
+            enclosing_span_tag: args.enclosing_span_tag,
+            mode: args.mode,
+        },
+        args.static_scriptless,
+        &light_virtual_css,
+    )
 }
 
 struct DeferredPatchArgs<'a> {
@@ -1673,48 +1718,24 @@ fn emit_deferred_patch(
         args.instance_id.raw(),
         "\">",
     )?;
-    if scriptless {
-        super::preload_hoist::write_body_excluding_ranges(
-            context.writer,
-            args.body,
-            omitted_ranges,
-        )?;
-        // Trailing newline ensures `tpl.nextSibling` is immediately non-null on
-        // non-DPU browsers when `</template>` closes on an open HTTP stream.
-        context.writer.write("</template>\n")?;
-        let streaming = super::streaming_state(context)?;
-        streaming.inline_style_sources.clear();
-        streaming.active_boundary = None;
-        super::flush_streaming_transport(context)?;
-    } else {
+    if !scriptless {
         super::write_range_marker(context.writer, "<!--wb:", args.instance_id.raw())?;
-        super::preload_hoist::write_body_excluding_ranges(
-            context.writer,
-            args.body,
-            omitted_ranges,
-        )?;
-        crate::virtual_ssr::write_virtual_ssr_style_tag(
-            context.writer,
-            context.nonce,
-            false,
-            &light_virtual_css,
-        )?;
-        super::write_range_marker(context.writer, "<!--/wb:", args.instance_id.raw())?;
-        args.handler.emit_streaming_range_record(
-            super::checkpoint::RangeRecord::Boundary {
-                instance_id: args.instance_id.raw(),
-                declaration_id: args.declaration_id,
-                enclosing_span_instance_id: args.enclosing_span_instance_id,
-                enclosing_span_tag: args.enclosing_span_tag,
-                updatable: args.mode == BoundaryMode::Updatable,
-                deferred: true,
-            },
-            context,
-        )?;
-        increment_streaming_record_sequence("boundary", super::streaming_state(context)?)?;
-        super::streaming_state(context)?.active_boundary = None;
     }
-    vm.record_committed_boundary(args.instance_id, args.mode)
+    super::preload_hoist::write_body_excluding_ranges(context.writer, args.body, omitted_ranges)?;
+    finish_deferred_commit(
+        vm,
+        context,
+        DeferredCommitMeta {
+            handler: args.handler,
+            instance_id: args.instance_id,
+            declaration_id: args.declaration_id,
+            enclosing_span_instance_id: args.enclosing_span_instance_id,
+            enclosing_span_tag: args.enclosing_span_tag,
+            mode: args.mode,
+        },
+        scriptless,
+        &light_virtual_css,
+    )
 }
 
 #[cfg(test)]

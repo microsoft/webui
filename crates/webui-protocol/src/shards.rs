@@ -859,7 +859,7 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
 
 fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Result<()> {
     let mut seen_ids = HashSet::with_capacity(boundaries.len());
-    let mut seen_owner_names = HashSet::with_capacity(boundaries.len());
+    let mut seen_owner_names: Vec<(u32, &str)> = Vec::with_capacity(boundaries.len());
     for info in boundaries {
         if !seen_ids.insert(info.declaration_id) {
             return Err(shard_validation_error(format!(
@@ -875,12 +875,13 @@ fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Resu
                 info.declaration_id
             )));
         }
-        if info.name.trim().is_empty() || !seen_owner_names.insert((info.owner_slot, &info.name)) {
+        if info.name.trim().is_empty() {
             return Err(shard_validation_error(format!(
                 "invalid or duplicate boundary name `{}` for owner slot {}",
                 info.name, info.owner_slot
             )));
         }
+        seen_owner_names.push((info.owner_slot, info.name.as_str()));
         match ShardBoundaryClass::try_from(info.hydration_class) {
             Ok(
                 ShardBoundaryClass::StaticScriptless
@@ -893,6 +894,15 @@ fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Resu
                     info.hydration_class, info.declaration_id
                 )));
             }
+        }
+    }
+    if seen_owner_names.len() > 1 {
+        crate::sort_unstable_compact(&mut seen_owner_names);
+        if let Some(pair) = seen_owner_names.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(shard_validation_error(format!(
+                "invalid or duplicate boundary name `{}` for owner slot {}",
+                pair[0].1, pair[0].0
+            )));
         }
     }
     Ok(())
@@ -939,6 +949,16 @@ pub fn validate_protocol_shard_with_view<D: ShardDirectoryView>(
     directory: &D,
     catalog: &CompactProtocol,
 ) -> Result<()> {
+    validate_protocol_shard_dyn(shard, expected_build_id, descriptor, directory, catalog)
+}
+
+fn validate_protocol_shard_dyn(
+    shard: &ProtocolShard,
+    expected_build_id: &str,
+    descriptor: &ProtocolShardDescriptor,
+    directory: &dyn ShardDirectoryView,
+    catalog: &CompactProtocol,
+) -> Result<()> {
     validate_shard_header(shard)?;
     if shard.build_id.as_ref() != expected_build_id {
         return Err(shard_validation_error(format!(
@@ -977,11 +997,11 @@ pub fn validate_protocol_shard_with_view<D: ShardDirectoryView>(
     )
 }
 
-fn validate_body_block_against_directory<D: ShardDirectoryView>(
+fn validate_body_block_against_directory(
     owner_shard: u32,
     global_slots: &[u32],
     body: &CompactBodyBlock,
-    directory: &D,
+    directory: &dyn ShardDirectoryView,
     catalog: &CompactProtocol,
 ) -> Result<()> {
     validate_body_messages_against_masks(owner_shard, body, directory.message_masks())?;
@@ -1911,5 +1931,45 @@ mod tests {
         );
         let conflict_ir = WebUIProtocol::new(conflict_frags);
         assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &owners, 1).is_err());
+    }
+
+    #[test]
+    fn validate_boundaries_rejects_non_adjacent_duplicates_and_accepts_distinct_pairs() {
+        let info = |declaration_id: u32, owner_slot: u32, name: &str| ShardBoundaryInfo {
+            declaration_id,
+            record_slot: owner_slot,
+            owner_slot,
+            name: name.to_string(),
+            may_emit_link: false,
+            hydration_class: ShardBoundaryClass::StaticScriptless as i32,
+        };
+
+        // Singleton boundary is accepted.
+        validate_boundaries(&[info(1, 0, "alpha")], 3).expect("singleton");
+
+        // Distinct owner with same name and same owner with distinct name are accepted.
+        validate_boundaries(
+            &[
+                info(1, 0, "alpha"),
+                info(2, 1, "alpha"),
+                info(3, 0, "beta"),
+                info(4, 2, "beta"),
+            ],
+            3,
+        )
+        .expect("distinct pairs");
+
+        // Non-adjacent duplicate (owner_slot, name) separated by distinct entries is rejected.
+        let err = validate_boundaries(
+            &[
+                info(1, 1, "dup"),
+                info(2, 0, "mid"),
+                info(3, 2, "dup"),
+                info(4, 1, "dup"),
+            ],
+            3,
+        )
+        .expect_err("non-adjacent duplicate boundary name must fail");
+        assert!(err.to_string().contains("duplicate boundary name"));
     }
 }

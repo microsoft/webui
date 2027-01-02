@@ -88,7 +88,13 @@ proptest! {
         let quoted = serde_json::to_string(&text)?;
         let raw = format!(r#""\n{}\/\u0041\ud83d\ude42""#, &quoted[1..quoted.len() - 1]);
         let expected = serde_json::from_str::<String>(&raw)?;
+        let mut scratch = String::new();
         prop_assert_eq!(webui_state::unescape_json_string(&raw)?, expected.as_str());
+        prop_assert_eq!(
+            webui_state::unescape_json_string_into(&raw, &mut scratch)?,
+            expected.as_str()
+        );
+        prop_assert_eq!(webui_state::decoded_json_string_len(&raw)?, expected.len());
         let object = format!(r#"{{{raw}:{raw},"next":1}}"#);
         let mut buf = JsonTapeBuf::new();
         let tape = buf.parse(&object)?;
@@ -97,6 +103,38 @@ proptest! {
         prop_assert!(tape.root().write_tape_canonical_json(&mut canonical)?);
         let value = serde_json::from_str::<Value>(&object)?;
         prop_assert_eq!(canonical, serde_json::to_vec(&value)?);
+    }
+
+    #[test]
+    fn decoded_json_string_len_matches_unescape_and_rejects_malformed(
+        raw in "\\PC{0,120}",
+        inner in prop_oneof![
+            Just(String::new()),
+            Just(r#"\u0000\u007f\u0080\u07ff\u0800\uffff\ud83d\ude42"#.to_string()),
+            Just(r#"\"\\\/\b\f\n\r\t"#.to_string()),
+            Just(r#"\ud800"#.to_string()),
+            Just(r#"\udc00"#.to_string()),
+            Just(r#"\ud83d\u0041"#.to_string()),
+            Just(r#"\u123"#.to_string()),
+            Just(r#"\q"#.to_string()),
+            Just("raw\ncontrol".to_string()),
+            ".{0,40}",
+        ],
+        quote_mode in 0u8..4u8,
+    ) {
+        let mut scratch = String::new();
+        let candidate = match quote_mode {
+            0 => raw,
+            1 => format!(r#""{inner}""#),
+            2 => format!(r#""{inner}"" "#),
+            _ => format!(r#""{inner}"#),
+        };
+        let unescaped = webui_state::unescape_json_string(&candidate);
+        let into = webui_state::unescape_json_string_into(&candidate, &mut scratch)
+            .map(str::to_owned);
+        let counted = webui_state::decoded_json_string_len(&candidate);
+        prop_assert_eq!(&into, &unescaped);
+        prop_assert_eq!(counted, unescaped.map(|s| s.len()));
     }
 
     #[test]

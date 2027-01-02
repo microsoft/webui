@@ -142,7 +142,7 @@ struct KeyCollector<'a, 'req> {
     pending: Vec<WalkItem<'a>>,
     visited_server: Vec<((FragId, usize), VisitedLoopScope<'a>)>,
     visited_client_components: HashSet<&'a str>,
-    visited_client_fragments: HashSet<FragId>,
+    visited_client_fragments: HashSet<u32>,
     visited_hydration_roots: HashSet<&'a str>,
     has_route_host: bool,
     requires_full_state: bool,
@@ -722,7 +722,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
     }
 
     fn visit_client_only_fragment(&mut self, slot: FragId) {
-        if !self.visited_client_fragments.insert(slot) {
+        if !self.visited_client_fragments.insert(slot.0) {
             return;
         }
         #[cfg(feature = "shards")]
@@ -842,13 +842,10 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 self.visited_hydration_roots.iter().copied(),
                 crate::KeyView::Borrowed(&whole),
                 true,
-                |count| {
-                    if count > limit.saturating_sub(keys.len()) {
-                        Err(state_key_limit_error(limit))
-                    } else {
-                        Ok(())
-                    }
-                },
+                Some(crate::hydration_reads::RootLimit {
+                    max_new: limit.saturating_sub(keys.len()),
+                    total: limit,
+                }),
             )? {
                 events = reads.into_frozen()?;
             }
@@ -922,7 +919,7 @@ pub(crate) fn boundary_key_path(raw: &str) -> &str {
 
 #[cold]
 #[inline(never)]
-fn state_key_limit_error(limit: usize) -> HandlerError {
+pub(crate) fn state_key_limit_error(limit: usize) -> HandlerError {
     HandlerError::StreamingBoundary(Box::new(crate::StreamingBoundaryError {
         signal: "state snapshot".to_string(),
         reason: format!(

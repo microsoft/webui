@@ -11,6 +11,13 @@ fuzz_target!(|data: &[u8]| {
     let Ok(input) = std::str::from_utf8(data) else {
         return;
     };
+    let mut scratch = String::new();
+    let unescaped = webui_state::unescape_json_string(input);
+    let into = webui_state::unescape_json_string_into(input, &mut scratch).map(str::to_owned);
+    let counted = webui_state::decoded_json_string_len(input);
+    assert_eq!(into, unescaped);
+    assert_eq!(counted, unescaped.map(|s| s.len()));
+
     let mut buf = JsonTapeBuf::new();
     let tape_res = buf.parse(input);
     let serde_res = serde_json::from_str::<Value>(input);

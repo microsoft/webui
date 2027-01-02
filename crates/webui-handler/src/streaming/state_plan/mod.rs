@@ -20,6 +20,9 @@ mod signature;
 #[cfg(test)]
 mod tests;
 
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+pub(crate) use collect::state_key_limit_error;
+
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -383,13 +383,15 @@ fn verify_streaming_case(boundaries: usize) -> StreamingCase {
         !legacy.output.contains("data-ws"),
         "legacy render must not inject the streaming host marker"
     );
-    // Envelope-local template dedup: the island template is sent once (in the
-    // first boundary that renders it) and reused by every later boundary via
-    // hydration state only — never re-sent as a duplicate template.
-    assert_eq!(
-        occurrences(&streaming.output, "\"bench-island\":{"),
-        1,
-        "the island template must be emitted once and reused, not per boundary"
+    // AOT client modules replace interpreted `"templates"` JSON in both
+    // buffered `#webui-data` and progressive boundary envelopes.
+    assert!(
+        !streaming.output.contains(r#""templates":"#),
+        "streaming output must not emit pre-AOT templates JSON"
+    );
+    assert!(
+        !legacy.output.contains(r#""templates":"#),
+        "buffered output must not emit pre-AOT templates JSON"
     );
 
     for sequence in 0..boundaries {

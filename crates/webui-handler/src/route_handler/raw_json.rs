@@ -3,18 +3,15 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use webui_protocol::byte_scan::{find_byte as memchr, find_byte2 as memchr2};
 
 const MAX_JSON_DEPTH: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(super) enum RawJsonError {
+pub(crate) enum RawJsonError {
     InvalidValue,
     InvalidUnicode,
     RecursionLimit,
-    UnterminatedString,
-    UnexpectedEnd,
 }
 
 impl fmt::Display for RawJsonError {
@@ -23,15 +20,13 @@ impl fmt::Display for RawJsonError {
             Self::InvalidValue => "unexpected token in JSON value",
             Self::InvalidUnicode => "invalid Unicode surrogate pair",
             Self::RecursionLimit => "JSON nesting depth exceeded",
-            Self::UnterminatedString => "unterminated raw JSON string",
-            Self::UnexpectedEnd => "unexpected end of validated event state",
         })
     }
 }
 
 impl std::error::Error for RawJsonError {}
 
-pub(super) type RawJsonResult<T> = std::result::Result<T, RawJsonError>;
+pub(crate) type RawJsonResult<T> = std::result::Result<T, RawJsonError>;
 
 pub(super) fn validate_json(json: &str) -> RawJsonResult<()> {
     let bytes = json.as_bytes();
@@ -39,11 +34,37 @@ pub(super) fn validate_json(json: &str) -> RawJsonResult<()> {
     finish(bytes, end)
 }
 
+/// Borrowed or scratch-decoded JSON object key handed to `visit_object`
+/// callbacks so discarded escaped keys reuse one scratch buffer without
+/// per-member heap allocations.
+pub(crate) enum RawKey<'a, 'b> {
+    Borrowed(&'a str),
+    Decoded(&'b str),
+}
+
+impl<'a> RawKey<'a, '_> {
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Decoded(s) => s,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_cow(self) -> Cow<'a, str> {
+        match self {
+            Self::Borrowed(s) => Cow::Borrowed(s),
+            Self::Decoded(s) => Cow::Owned(s.to_owned()),
+        }
+    }
+}
+
 // Validate every member, including discarded values, as we find its bounds.
 // Do not ask serde to walk a second time just to borrow the original spelling.
-pub(super) fn visit_object<'a>(
+pub(crate) fn visit_object<'a>(
     json: &'a str,
-    mut visit: impl FnMut(Cow<'a, str>, &'a str),
+    mut visit: impl FnMut(RawKey<'a, '_>, &'a str),
 ) -> RawJsonResult<()> {
     let bytes = json.as_bytes();
     let mut i = skip_ws(bytes, 0);
@@ -54,18 +75,19 @@ pub(super) fn visit_object<'a>(
     if bytes.get(i) == Some(&b'}') {
         return finish(bytes, i + 1);
     }
+    let mut key_scratch = String::new();
     loop {
         let (after_key, start) = scan_object_key_colon(json, i)?;
+        let end = scan_value(json, start, 1)?;
         let name = &json[i + 1..after_key - 1];
         let key = if name.contains('\\') {
-            Cow::Owned(
-                webui_state::unescape_json_string(&json[i..after_key])
-                    .map_err(|_| RawJsonError::InvalidValue)?,
-            )
+            let decoded =
+                webui_state::unescape_json_string_into(&json[i..after_key], &mut key_scratch)
+                    .map_err(|_| RawJsonError::InvalidValue)?;
+            RawKey::Decoded(decoded)
         } else {
-            Cow::Borrowed(name)
+            RawKey::Borrowed(name)
         };
-        let end = scan_value(json, start, 1)?;
         visit(key, &json[start..end]);
         i = skip_ws(bytes, end);
         match bytes.get(i) {
@@ -74,6 +96,37 @@ pub(super) fn visit_object<'a>(
             _ => return Err(invalid_value()),
         }
     }
+}
+
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+#[inline]
+pub(crate) fn skip_ws_str(input: &str) -> &str {
+    &input[skip_ws(input.as_bytes(), 0)..]
+}
+
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+#[inline]
+pub(crate) fn take_value<'a>(input: &mut &'a str) -> RawJsonResult<&'a str> {
+    let bytes = input.as_bytes();
+    let start = skip_ws(bytes, 0);
+    let end = scan_value(input, start, 0)?;
+    let span = &input[start..end];
+    *input = &input[end..];
+    Ok(span)
+}
+
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+#[inline]
+pub(crate) fn take_string<'a>(input: &mut &'a str) -> RawJsonResult<&'a str> {
+    let bytes = input.as_bytes();
+    let start = skip_ws(bytes, 0);
+    if bytes.get(start) != Some(&b'"') {
+        return Err(invalid_value());
+    }
+    let end = scan_string(input, start)?;
+    let span = &input[start..end];
+    *input = &input[end..];
+    Ok(span)
 }
 
 fn finish(bytes: &[u8], end: usize) -> RawJsonResult<()> {
@@ -353,128 +406,6 @@ fn unicode_unit(json: &str, start: usize) -> RawJsonResult<u16> {
     Ok((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
 }
 
-// Number of decoded UTF-8 bytes in a validated, quoted string. Plain spans
-// already are UTF-8; adjust the wire length only where an escape occurs.
-pub(super) fn validated_string_len(quoted: &str) -> RawJsonResult<usize> {
-    let raw = unquote(quoted)?;
-    let mut len = raw.len();
-    let mut rest = raw;
-    while let Some(offset) = memchr(b'\\', rest.as_bytes()) {
-        let escaped = &rest[offset + 1..];
-        let (ch, consumed) = decoded_escape(escaped)?;
-        len -= 1 + consumed - ch.len_utf8();
-        rest = &escaped[consumed..];
-    }
-    Ok(len)
-}
-
-fn unquote(quoted: &str) -> RawJsonResult<&str> {
-    quoted
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .ok_or_else(invalid_value)
-}
-
-// The leading backslash has already been consumed.
-fn decoded_escape(escaped: &str) -> RawJsonResult<(char, usize)> {
-    Ok(match escaped.as_bytes().first() {
-        Some(b'u') => {
-            let unit = unicode_unit(escaped, 1)?;
-            if let Some(ch) = char::from_u32(u32::from(unit)) {
-                (ch, 5)
-            } else {
-                let low = unicode_unit(escaped, 7)?;
-                let ch = char::decode_utf16([unit, low])
-                    .next()
-                    .and_then(Result::ok)
-                    .ok_or_else(invalid_unicode)?;
-                (ch, 11)
-            }
-        }
-        Some(b @ (b'"' | b'\\' | b'/')) => (char::from(*b), 1),
-        Some(b'b') => ('\x08', 1),
-        Some(b'f') => ('\x0c', 1),
-        Some(b'n') => ('\n', 1),
-        Some(b'r') => ('\r', 1),
-        Some(b't') => ('\t', 1),
-        _ => return Err(invalid_value()),
-    })
-}
-
-fn string_end(bytes: &[u8], start: usize) -> RawJsonResult<usize> {
-    let mut cursor = start + 1;
-    while let Some(offset) = memchr2(b'"', b'\\', &bytes[cursor..]) {
-        cursor += offset + 1;
-        if bytes[cursor - 1] == b'"' {
-            return Ok(cursor);
-        }
-        cursor += 1;
-    }
-    Err(RawJsonError::UnterminatedString)
-}
-
-// Delimit one value inside an already validated JSON span. The grammar has
-// established matching delimiters, so even a discarded nested object only
-// needs a depth counter, not a fresh serde deserializer or nesting stack.
-pub(super) fn take_validated<'a>(input: &mut &'a str) -> RawJsonResult<&'a str> {
-    let bytes = input.as_bytes();
-    let end = match bytes.first() {
-        Some(b'"') => string_end(bytes, 0)?,
-        Some(b'{' | b'[') => {
-            let mut depth = 1usize;
-            let mut i = 1;
-            while depth != 0 {
-                match bytes.get(i) {
-                    Some(b'"') => {
-                        i = string_end(bytes, i)?;
-                        continue;
-                    }
-                    Some(b'{' | b'[') => depth += 1,
-                    Some(b'}' | b']') => depth -= 1,
-                    Some(_) => {}
-                    None => return Err(invalid_value()),
-                }
-                i += 1;
-            }
-            i
-        }
-        Some(b'-' | b'0'..=b'9' | b'n' | b't' | b'f') => bytes
-            .iter()
-            .position(|b| b.is_ascii_whitespace() || matches!(b, b',' | b']' | b'}'))
-            .unwrap_or(bytes.len()),
-        _ => return Err(invalid_value()),
-    };
-    let (value, rest) = input.split_at(end);
-    *input = rest;
-    Ok(value)
-}
-
-// Unescaped member names borrow the input. Escaped names use one buffer
-// throughout the walk, bounded by the candidate compiled key's encoded size.
-pub(super) fn validated_key<'a>(
-    quoted: &'a str,
-    scratch: &'a mut String,
-) -> RawJsonResult<&'a str> {
-    let raw = unquote(quoted)?;
-    let Some((prefix, mut escaped)) = raw.split_once('\\') else {
-        return Ok(raw);
-    };
-    scratch.clear();
-    scratch.push_str(prefix);
-    loop {
-        let (ch, n) = decoded_escape(escaped)?;
-        scratch.push(ch);
-        let rest = &escaped[n..];
-        if let Some((prefix, tail)) = rest.split_once('\\') {
-            scratch.push_str(prefix);
-            escaped = tail;
-        } else {
-            scratch.push_str(rest);
-            return Ok(scratch);
-        }
-    }
-}
-
 #[cold]
 #[inline(never)]
 fn invalid_value() -> RawJsonError {
@@ -496,7 +427,7 @@ mod tests {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let input = r#" { "label" : [ "a,b", {"n":-0.0e+5} ] , "\u0061" : true } "#;
         let mut fields = Vec::new();
-        visit_object(input, |name, value| fields.push((name, value)))?;
+        visit_object(input, |name, value| fields.push((name.into_cow(), value)))?;
         assert!(matches!(fields[0].0, Cow::Borrowed("label")));
         assert_eq!(fields[0].1, r#"[ "a,b", {"n":-0.0e+5} ]"#);
         assert_eq!(fields[1], (Cow::Borrowed("a"), "true"));
@@ -504,56 +435,6 @@ mod tests {
             let json = format!(r#"{{"key":{}0{}}}"#, "[".repeat(depth), "]".repeat(depth));
             assert_eq!(visit_object(&json, |_, _| {}).is_ok(), depth == 127);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn validated_string_byte_count_matches_serde_for_plain_and_escaped_unicode(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        for quoted in [
-            r#""""#,
-            r#""literal é界🙂""#,
-            r#""\b\f\n\r\t\/\\\"""#,
-            r#""\u0000\u007f\u0080\u07ff\u0800\uffff""#,
-            r#""é\ud800\udc00界\udbff\udfff\/\u00e9𐀀""#,
-            r#""\\uD83D\\uDE42\\\/""#,
-        ] {
-            assert_eq!(
-                validated_string_len(quoted)?,
-                serde_json::from_str::<String>(quoted)?.len(),
-                "{quoted}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn validated_cursor_borrows_nested_values_and_reuses_escaped_key_scratch(
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let encoded = r#""\ud83d\ude42\b\f\n\r\t\/\\\"\u0069é""#;
-        let value = r#"{"nested":[{},{"str":"},{\"[]\\\""}]}"#;
-        let expected: String = serde_json::from_str(encoded)?;
-        let mut scratch = String::new();
-        assert_eq!(validated_key(encoded, &mut scratch).unwrap(), expected);
-        let capacity = scratch.capacity();
-        let input = format!(
-            r#"{{{}"id":7}}"#,
-            format!("{encoded}:{value},").repeat(4096)
-        );
-        validate_json(&input).unwrap();
-        let mut cursor = &input[1..];
-        for _ in 0..4096 {
-            let key = take_validated(&mut cursor).unwrap();
-            assert_eq!(validated_key(key, &mut scratch).unwrap(), expected);
-            assert_eq!(scratch.capacity(), capacity);
-            cursor = &cursor[1..]; // colon
-            let start = cursor.as_ptr();
-            let leaf = take_validated(&mut cursor).unwrap();
-            assert_eq!(leaf, value);
-            assert_eq!(leaf.as_ptr(), start);
-            cursor = &cursor[1..]; // comma
-        }
-        assert_eq!(cursor, r#""id":7}"#);
         Ok(())
     }
 

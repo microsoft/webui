@@ -145,11 +145,135 @@ fn replay_fuzz_css_minify_corpus() {
 
 #[test]
 fn replay_fuzz_json_tape_corpus() {
-    let seeds = corpus_files("fuzz_json_tape");
+    let mut seeds = corpus_files("fuzz_json_tape");
     assert!(!seeds.is_empty(), "expected json_tape fuzz seeds");
+    // Explicit escape-boundary, surrogate-pair, and malformed-string cases.
+    for extra in [
+        r#""""#,
+        r#""\u0000\u007f\u0080\u07ff\u0800\uffff\ud83d\ude42""#,
+        r#""prefix\"\\\/\b\f\n\r\tsuffix""#,
+        r#""\ud800""#,
+        r#""\udc00""#,
+        r#""\ud83d\u0041""#,
+        r#""\u123""#,
+        r#""unterminated"#,
+        r#""\n" "#,
+    ] {
+        seeds.push(extra.as_bytes().to_vec());
+    }
     let mut buf = JsonTapeBuf::new();
+    let mut scratch = String::new();
+    // Protocol exercising raw event-read projection (`prepare_slot_range`,
+    // `ensure_raw_object_fields`, `ensure_raw_array_indices`) on every valid
+    // JSON corpus seed against structured `render_partial` and `write_json_ordered`.
+    let event_proto = {
+        use webui_protocol::{
+            HydrationReadField, HydrationReadNode, HydrationReadPath, HydrationReadPlan,
+            HydrationReadRoot, InitialStateStrategy, StateProjectionMode,
+        };
+        let mut parser = HtmlParser::new();
+        parser
+            .component_registry_mut()
+            .register_component(ComponentRegistration::new(
+                "ev-card",
+                "<div>ev</div>",
+                None,
+                true,
+            ))
+            .expect("register ev-card");
+        parser
+            .parse(
+                "index.html",
+                r#"<!doctype html><html><head></head><body><route path="/p" component="ev-card" exact></route></body></html>"#,
+            )
+            .expect("parse entry");
+        let mut ir = WebUIProtocol::new(parser.into_fragment_records());
+        ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+        ir.components.insert(
+            "ev-card".to_string(),
+            ComponentData {
+                has_client_template: true,
+                uses_shadow_dom: true,
+                hydration_mode: StateProjectionMode::None as i32,
+                navigation_mode: Some(StateProjectionMode::None as i32),
+                ..Default::default()
+            },
+        );
+        ir.hydration_reads.insert(
+            "ev-card".to_string(),
+            HydrationReadPlan {
+                roots: vec![HydrationReadRoot {
+                    key: "msg".to_string(),
+                    node: 0,
+                    reaches_event: true,
+                }],
+                nodes: vec![HydrationReadNode {
+                    values: vec![
+                        HydrationReadPath {
+                            path: vec![
+                                HydrationReadField {
+                                    key: "0".to_string(),
+                                    array_index: None,
+                                },
+                                HydrationReadField {
+                                    key: "a".to_string(),
+                                    array_index: None,
+                                },
+                            ],
+                            truthy: false,
+                        },
+                        HydrationReadPath {
+                            path: vec![
+                                HydrationReadField {
+                                    key: "0".to_string(),
+                                    array_index: Some(0),
+                                },
+                                HydrationReadField {
+                                    key: "a".to_string(),
+                                    array_index: None,
+                                },
+                                HydrationReadField {
+                                    key: "x".to_string(),
+                                    array_index: None,
+                                },
+                            ],
+                            truthy: false,
+                        },
+                        HydrationReadPath {
+                            path: vec![
+                                HydrationReadField {
+                                    key: "b".to_string(),
+                                    array_index: None,
+                                },
+                                HydrationReadField {
+                                    key: "length".to_string(),
+                                    array_index: None,
+                                },
+                            ],
+                            truthy: false,
+                        },
+                    ],
+                    reads_event: true,
+                    ..Default::default()
+                }],
+                has_lazy_edges: false,
+            },
+        );
+        ir.populate_style_closures(&["index.html"]);
+        Protocol::new(ir)
+    };
+    let ssr_handler = WebUIHandler::with_plugin(|| {
+        Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+    });
     for data in seeds {
         if let Ok(input) = std::str::from_utf8(&data) {
+            let unescaped = webui_state::unescape_json_string(input);
+            let into =
+                webui_state::unescape_json_string_into(input, &mut scratch).map(str::to_owned);
+            let counted = webui_state::decoded_json_string_len(input);
+            assert_eq!(into, unescaped);
+            assert_eq!(counted, unescaped.map(|s| s.len()));
+
             let tape_res = buf.parse(input);
             let serde_res = serde_json::from_str::<Value>(input);
             if let (Ok(tape), Ok(val)) = (tape_res, serde_res) {
@@ -160,6 +284,27 @@ fn replay_fuzz_json_tape_corpus() {
                 assert!(tape.as_state_ref().json_equals(val.as_state_ref()));
                 let mut canonical = Vec::new();
                 let _ = tape.root().write_tape_canonical_json(&mut canonical);
+
+                let raw_partial = event_proto
+                    .render_partial_json(input, "index.html", "/p", "")
+                    .expect("raw partial projection on valid json seed");
+                let raw_doc: Value = serde_json::from_str(&raw_partial).expect("raw partial json");
+
+                let mut html = String::new();
+                let mut sink = webui_handler::aot_runtime::StringSink(&mut html);
+                ssr_handler
+                    .render(
+                        &event_proto,
+                        &tape,
+                        &webui_handler::RenderOptions::new("index.html", "/p"),
+                        &mut sink,
+                    )
+                    .expect("ssr walk projection on valid json seed");
+                let marker = r#"id="webui-data">"#;
+                let s = html.find(marker).expect("#webui-data") + marker.len();
+                let e = html[s..].find("</script>").expect("</script>") + s;
+                let ssr_doc: Value = serde_json::from_str(&html[s..e]).expect("ssr bootstrap json");
+                assert_eq!(raw_doc["state"], ssr_doc["state"]);
             }
         }
     }

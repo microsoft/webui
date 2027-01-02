@@ -40,6 +40,8 @@ pub use session::{
     MAX_KEYED_INSTANCES, MAX_SPAN_NESTING,
 };
 pub(crate) use state::StreamingRenderState;
+#[cfg(not(all(feature = "slim-core", not(feature = "full-ssr"))))]
+pub(crate) use state_plan::state_key_limit_error;
 pub(crate) use state_plan::{
     build_route_reachability_bits, ContinuationStatePlan, EntryContinuationPlan,
 };

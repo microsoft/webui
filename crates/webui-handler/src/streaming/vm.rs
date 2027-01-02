@@ -30,15 +30,9 @@ use super::session::{
 use super::state::{increment_streaming_record_sequence, RecordCapture};
 use super::state_plan::boundary_key_path;
 pub(crate) use super::state_plan::ContinuationStatePlan;
-use super::{
-    consume_streaming_component_root, prepare_generated_streaming_root, record_checkpoint_tag,
-    streaming_state,
-};
+use super::{consume_streaming_component_root, record_checkpoint_tag, streaming_state};
 use crate::route_matcher::RouteMatch;
-use crate::{
-    structural_signal_value, write_interaction_marker, HandlerError, Result, WebUIHandler,
-    WebUIProcessContext,
-};
+use crate::{structural_signal_value, HandlerError, Result, WebUIHandler, WebUIProcessContext};
 
 const SPAN_START_PREFIX: &str = "streaming_span_start:";
 const SPAN_END_PREFIX: &str = "streaming_span_end:";
@@ -656,26 +650,15 @@ impl ContinuationVm {
                 }
                 Frame::ComponentEnd(frame) => self.end_component(*frame, protocol, context)?,
                 Frame::IfEnd { slot } => {
-                    let needs_name =
-                        (context.plugin_hooks & crate::plugin::PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0;
                     let mut id_buf = [0u8; 16];
-                    let fragment_id = if needs_name {
-                        crate::plugin_fragment_id(
-                            protocol.protocol(),
-                            #[cfg(feature = "shards")]
-                            context.resident_shards,
-                            FragId(slot),
-                            &mut id_buf,
-                        )
-                    } else {
-                        ""
-                    };
+                    let fragment_id =
+                        crate::control_flow_fragment_id(context, FragId(slot), false, &mut id_buf);
                     if let Some(plugin) = context.plugin.as_mut() {
                         plugin.pop_scope();
                         plugin.on_if_end(fragment_id, context.writer)?;
                     }
                 }
-                Frame::Repeat(frame) => self.step_repeat(frame, protocol, context)?,
+                Frame::Repeat(frame) => self.step_repeat(frame, context)?,
                 Frame::GeneratedComponentStart { tag } => {
                     self.start_generated_component(tag, handler, protocol, context)?;
                 }
@@ -868,7 +851,7 @@ impl ContinuationVm {
                         continue;
                     }
                     self.push(Frame::Fragment(frame))?;
-                    self.begin_repeat(for_loop, handler, protocol, context)?;
+                    self.begin_repeat(for_loop, handler, context)?;
                     return Ok(None);
                 }
                 CompactOp::Route(route_idx) => {
@@ -1130,18 +1113,7 @@ impl ContinuationVm {
             record_checkpoint_tag(context, lazy_name);
         }
         let mut id_buf = [0u8; 16];
-        let frag_name =
-            if (context.plugin_hooks & crate::plugin::PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0 {
-                crate::plugin_fragment_id(
-                    protocol.protocol(),
-                    #[cfg(feature = "shards")]
-                    context.resident_shards,
-                    target,
-                    &mut id_buf,
-                )
-            } else {
-                ""
-            };
+        let frag_name = crate::control_flow_fragment_id(context, target, false, &mut id_buf);
         if let Some(plugin) = context.plugin.as_mut() {
             plugin.on_if_start(frag_name, context.writer)?;
         }
@@ -1169,10 +1141,8 @@ impl ContinuationVm {
         &mut self,
         for_loop: CompactForLoop,
         handler: &WebUIHandler,
-        protocol: &crate::Protocol,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
-        let compact = protocol.protocol();
         let collection = context.body.str(for_loop.collection);
         let item_name = context.body.str(for_loop.item);
         let items = match handler.resolve_value_owned(collection, context) {
@@ -1181,20 +1151,9 @@ impl ContinuationVm {
             None => Vec::new(),
         };
         if context.plugin.is_some() {
-            let needs_name =
-                (context.plugin_hooks & crate::plugin::PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0;
             let mut id_buf = [0u8; 16];
-            let frag_name = if needs_name {
-                crate::plugin_fragment_id(
-                    compact,
-                    #[cfg(feature = "shards")]
-                    context.resident_shards,
-                    for_loop.target,
-                    &mut id_buf,
-                )
-            } else {
-                ""
-            };
+            let frag_name =
+                crate::control_flow_fragment_id(context, for_loop.target, false, &mut id_buf);
             if let Some(plugin) = context.plugin.as_mut() {
                 plugin.on_for_start(frag_name, context.writer)?;
             }
@@ -1223,7 +1182,6 @@ impl ContinuationVm {
     fn step_repeat(
         &mut self,
         mut frame: Box<RepeatFrame>,
-        protocol: &crate::Protocol,
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
         // The frame is only re-pushed after an item opens, so a non-zero index
@@ -1259,20 +1217,9 @@ impl ContinuationVm {
         }
         self.open_repeats = self.open_repeats.saturating_sub(1);
         if context.plugin.is_some() {
-            let needs_name =
-                (context.plugin_hooks & crate::plugin::PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0;
             let mut id_buf = [0u8; 16];
-            let fragment_id = if needs_name {
-                crate::plugin_fragment_id(
-                    protocol.protocol(),
-                    #[cfg(feature = "shards")]
-                    context.resident_shards,
-                    FragId(frame.slot),
-                    &mut id_buf,
-                )
-            } else {
-                ""
-            };
+            let fragment_id =
+                crate::control_flow_fragment_id(context, FragId(frame.slot), false, &mut id_buf);
             if let Some(plugin) = context.plugin.as_mut() {
                 plugin.on_for_end(fragment_id, context.writer)?;
             }
@@ -1681,26 +1628,7 @@ impl ContinuationVm {
         if spanning {
             self.start_span(&tag, context)?;
         }
-        context.writer.write("<")?;
-        context.writer.write(&tag)?;
-        if let Some(plugin) = context.plugin.as_ref() {
-            #[cfg(feature = "serde-json")]
-            crate::plugin::dispatch_route_component_state(
-                plugin.as_ref(),
-                (context.state, context.root_json_value),
-                &context.materialized_route_state,
-                context.writer,
-            )?;
-            #[cfg(not(feature = "serde-json"))]
-            crate::plugin::dispatch_route_component_state(
-                plugin.as_ref(),
-                context.state,
-                context.writer,
-            )?;
-        }
-        write_interaction_marker(&tag, context)?;
-        prepare_generated_streaming_root(&tag, context)?;
-        context.writer.write(">")?;
+        crate::write_generated_component_open(&tag, context)?;
         self.push(Frame::GeneratedComponentEnd { tag, spanning })?;
         self.begin_component(
             (target, comp),
@@ -1720,23 +1648,10 @@ impl ContinuationVm {
         context: &mut WebUIProcessContext<'_, '_, '_>,
     ) -> Result<()> {
         let compact = protocol.protocol();
-        context.writer.write("<webui-route path=\"")?;
-        context.writer.write(compact.str(route.path))?;
-        context.writer.write("\"")?;
         let comp_name = compact.str(route.target_name);
-        if !comp_name.is_empty() {
-            context.writer.write(" component=\"")?;
-            context.writer.write(comp_name)?;
-            context.writer.write("\"")?;
-        }
-        if route.exact() {
-            context.writer.write(" exact")?;
-        }
-        crate::route_renderer::write_route_navigation_attrs(context.writer, compact, route)?;
         let Some(matched) = matched else {
-            return context
-                .writer
-                .write(" style=\"display:none\"></webui-route>");
+            crate::route_renderer::write_route_open_tag(context.writer, compact, route, None)?;
+            return context.writer.write("</webui-route>");
         };
 
         let route_index = context.route_chain_index;
@@ -1744,9 +1659,12 @@ impl ContinuationVm {
             .route_chain_index
             .checked_add(1)
             .ok_or_else(route_chain_limit_error)?;
-        context.writer.write(" data-ri=\"")?;
-        crate::write_usize(context.writer, route_index)?;
-        context.writer.write("\" active>")?;
+        crate::route_renderer::write_route_open_tag(
+            context.writer,
+            compact,
+            route,
+            Some(route_index),
+        )?;
 
         let next_base =
             if matched.preserve_base_on_zero && matched.route_match.consumed_segments == 0 {
@@ -1785,28 +1703,13 @@ impl ContinuationVm {
         if routes.is_empty() {
             return Ok(());
         }
-        let compact = context.protocol;
-        let request_segments = crate::route_matcher::split_request_path(context.request_path);
-        let mut best: Option<(usize, RouteMatch)> = None;
-        for (index, &route_idx) in routes.iter().enumerate() {
-            let Some(route) = compact.routes.get(route_idx as usize) else {
-                continue;
-            };
-            if let Some(route_match) = crate::route_matcher::match_route_indexed_with_segments(
-                context.route_index,
-                compact.str(route.path),
-                &context.route_base,
-                &request_segments,
-                route.exact(),
-            ) {
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, current)| route_match.specificity > current.specificity)
-                {
-                    best = Some((index, route_match));
-                }
-            }
-        }
+        let best = crate::route_handler::select_best_child_route(
+            context.protocol,
+            &routes,
+            context.request_path,
+            &context.route_base,
+            context.route_index,
+        );
         self.outlet_depth = self.outlet_depth.saturating_add(1);
         self.push(Frame::Outlet(Box::new(OutletFrame {
             routes,

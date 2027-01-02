@@ -291,3 +291,91 @@ fn operand_varints_preserve_full_range_and_reject_overflow() {
         );
     }
 }
+
+#[cfg(feature = "compiler-ir")]
+#[test]
+fn boundary_validation_rejects_non_adjacent_duplicate_owner_name_and_accepts_distinct_pairs(
+) -> Result<(), WupError> {
+    use crate::ir::{web_ui_fragment::Fragment, FragmentList, WebUiFragmentBoundary};
+    use crate::WebUIFragment;
+    use std::collections::HashMap;
+
+    let make_boundary = |id: u32, owner: &str, name: &str| {
+        [
+            WebUIFragment {
+                fragment: Some(Fragment::Boundary(Box::new(WebUiFragmentBoundary {
+                    declaration_id: id,
+                    owner_fragment_id: owner.to_string(),
+                    name: name.to_string(),
+                    key: None,
+                    may_repeat: false,
+                    fallback_fragment_id: String::new(),
+                    deferrable: true,
+                }))),
+            },
+            WebUIFragment::raw("body"),
+            WebUIFragment {
+                fragment: Some(Fragment::BoundaryEnd(id)),
+            },
+        ]
+    };
+
+    let encode_specs = |specs: &[(&str, &[(u32, &str, &str)])]| -> Vec<u8> {
+        let mut fragments = HashMap::new();
+        for &(slot, decls) in specs {
+            let mut frags = Vec::new();
+            for &(id, owner, name) in decls {
+                frags.extend(make_boundary(id, owner, name));
+            }
+            fragments.insert(
+                slot.to_string(),
+                FragmentList {
+                    fragments: frags,
+                    contains_boundary: true,
+                },
+            );
+        }
+        let ir = crate::WebUIProtocol::new(fragments);
+        let compact = CompactProtocol::from_ir(&ir).expect("lower IR");
+        compact.to_bytes().expect("encode WUP2")
+    };
+
+    let roundtrip = |specs: &[(&str, &[(u32, &str, &str)])]| -> Result<(), WupError> {
+        let bytes = encode_specs(specs);
+        let (mut proto, _) = decode::decode_protocol_sections(&bytes[12..], false)?;
+        let slot_count = proto.body.slot_count();
+        decode::validate_cross_section_refs_with_bound(&mut proto, slot_count, false)
+    };
+
+    // Singleton boundary is accepted.
+    roundtrip(&[("index.html", &[(1, "index.html", "hero")])])?;
+
+    // Distinct pairs (same owner different name, and different owner same name) are accepted.
+    roundtrip(&[
+        (
+            "index.html",
+            &[(1, "index.html", "hero"), (2, "index.html", "sidebar")],
+        ),
+        ("other.html", &[(3, "other.html", "hero")]),
+    ])?;
+
+    // Non-adjacent duplicate (owner_frag, name) separated by a distinct pair must fail.
+    let dup_bytes = encode_specs(&[(
+        "index.html",
+        &[
+            (1, "index.html", "dup"),
+            (2, "index.html", "middle"),
+            (3, "index.html", "dup"),
+        ],
+    )]);
+    assert_eq!(
+        dup_bytes.as_slice(),
+        include_bytes!("../../../../fuzz/corpus/fuzz_protocol_decode/seed_wup2_dup_boundary.bin")
+    );
+    let (mut proto, _) = decode::decode_protocol_sections(&dup_bytes[12..], false)?;
+    let slot_count = proto.body.slot_count();
+    let err = decode::validate_cross_section_refs_with_bound(&mut proto, slot_count, false)
+        .expect_err("non-adjacent duplicate boundary pair must be rejected");
+    assert_eq!(err, WupError::UnbalancedBoundary);
+    Ok(())
+}
