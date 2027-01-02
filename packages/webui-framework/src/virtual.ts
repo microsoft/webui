@@ -467,7 +467,7 @@ interface VState extends EventListenerObject {
   ws: number; we: number; lw?: GridWin | null;
   tt: number; ds: number; it: readonly unknown[];
   ak?: AotKey; ai: number; pi: boolean; pf: number;
-  cl: number; ui: number;
+  cl: number; ui: number; gd: number;
   oy: number; ox: number; lt: number; lx: number; ts: number; vl: number;
   lk: string; rf: number; su?: boolean; di?: boolean;
   so?: ResizeObserver | null; io?: IntersectionObserver | null; mo?: MutationObserver | null;
@@ -688,11 +688,11 @@ function colAria(s: VState, n: Element | null, c: number): void {
   if (n && !(s.am & 4)) setAttr(n, ARIA_ATTRS[2], String(c + 1));
 }
 
-function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: boolean): [number, number] {
+function reconcileGrid(s: VState, tc: number, w: GridWin, gd: number): [number, number] {
   const { el, rm, gw, le, gs, rs, cs } = s;
-  const isAria = (s.p.fl & K.FLAG_ARIA_GRID) !== 0, self = s.p.sr === 0;
+  const isAria = !!(s.p.fl & K.FLAG_ARIA_GRID), self = s.p.sr === 0, full = !!(gd & 2);
   let byK: Map<AotKey, Row> | null = null;
-  if (dc && rm.size) { byK = new Map(); for (const r of rm.values()) byK.set(r.k, r); rm.clear(); }
+  if (gd && rm.size) { byK = new Map(); for (const r of rm.values()) byK.set(r.k, r); rm.clear(); }
 
   const inW = (idx: number): boolean => {
     const r = floor(idx / tc), c = idx % tc;
@@ -705,7 +705,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     }
   }
 
-  const ensure = (g: number, c: number, par: HTMLElement): Row | null => {
+  const ensure = (g: number, par: HTMLElement): Row | null => {
     if (!hasItem(s, g)) return null;
     const val = itemAt(s, g), k = keyOf(s.rep, val, g);
     let r = byK ? byK.get(k) : rm.get(g);
@@ -746,7 +746,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
   const visit = (r: number, off: readonly number[], par: HTMLElement, fn: (c: number, cell: Row) => void): void => {
     let i = 0;
     for (; i < off.length && off[i] < w.c0; i++) { const x = lc.get(r * tc + off[i]); if (x) fn(off[i], x); }
-    if (r >= w.r0 && r < w.r1) for (let c = w.c0; c < w.c1; c++) { const idx = r * tc + c; if (idx >= s.tt) break; const x = ensure(idx, c, par); if (x) fn(c, x); }
+    if (r >= w.r0 && r < w.r1) for (let c = w.c0; c < w.c1; c++) { const idx = r * tc + c; if (idx >= s.tt) break; const x = ensure(idx, par); if (x) fn(c, x); }
     for (; i < off.length; i++) { const x = lc.get(r * tc + off[i]); if (x) fn(off[i], x); }
   };
 
@@ -877,7 +877,7 @@ function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLEle
     gs: [], rm: new Map(), gw: new Map(), le: new Map(),
     me: plan.m === K.MODE_MEASURED ? { sp, est: 1, b: null, n: 0, hi: 0, ix: [], dl: [], sd: 0, doc: null, obs: new Set() } : null,
     rl: { o: 0, lp: 0, ik: 0, td: false, rb: false },
-    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, pi: plan.an === K.ANCHOR_END, pf: 0, cl: 0, ui: 0,
+    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, pi: plan.an === K.ANCHOR_END, pf: 0, cl: 0, ui: 0, gd: 0,
     oy: 0, ox: 0, lt: 0, lx: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0, sb: 0, si: -1,
     handleEvent: onEv,
   };
@@ -938,8 +938,7 @@ function attach(s: VState): void {
       if (s.di || s.su) return;
       let res = false, inv = false;
       for (const e of list) {
-        const tg = e.target, b = e.borderBoxSize?.[0];
-        const iw = b ? b.inlineSize : e.contentRect.width, ih = b ? b.blockSize : e.contentRect.height;
+        const tg = e.target, b = e.borderBoxSize?.[0], iw = b?.inlineSize ?? e.contentRect.width, ih = b?.blockSize ?? e.contentRect.height;
         if (tg === s.pr) {
           const nr = s.p.ru ? ih / 10 : 0, nc = s.p.cu ? iw / 10 : 0;
           if (nr > 0 && abs(nr - s.rs) > 0.01) { s.rs = nr; inv = true; }
@@ -1129,17 +1128,18 @@ function reconcileVp(s: VState, force: boolean, dc = false, phys?: number, full?
   const rb = !!rl?.rb;
 
   if (s.gr) {
+    const gd = dc ? (s.gd |= full ? 3 : 1) : s.gd;
     const tc = max(1, tCols(s)), tr = ceil(tot / tc);
     const r0 = tr > 0 ? max(0, floor(logTop / s.rs) - ob) : 0, r1 = tr > 0 ? min(tr, ceil((logTop + vh) / s.rs) + oa) : 0;
-    const raw = s.rt ? abs(s.lx) : max(0, s.lx), inl = s.p.sr === 0 ? min(raw, max(0, tc * s.cs - s.vw)) : raw;
+    const raw = abs(s.lx), inl = s.p.sr === 0 ? min(raw, max(0, tc * s.cs - s.vw)) : raw;
     const co = ov !== undefined ? min(8, ov) : K.REST_OV;
     const c0 = max(0, floor(inl / s.cs) - co), c1 = min(tc, ceil((inl + s.vw) / s.cs) + co);
     const gw: GridWin = { r0, r1, c0, c1, tr, tc, is: c0 * s.cs, ie: max(0, (tc - c1) * s.cs) }, prev = s.lw;
-    if (!force && !dc && !rb && !s.le.size && prev && r0 === prev.r0 && r1 === prev.r1 && c0 === prev.c0 && c1 === prev.c1) return;
+    if (!force && !gd && !rb && !s.le.size && prev && r0 === prev.r0 && r1 === prev.r1 && c0 === prev.c0 && c1 === prev.c1) return;
     const ws = r0 * tc, we = min(tot, r1 * tc);
     if (s.sp && emitRange(s, ws, we, ws, we, true)) return;
-    s.lw = gw; s.ws = ws; s.we = we;
-    const [b0, b1] = reconcileGrid(s, tc, gw, dc, full);
+    s.gd = 0; s.lw = gw; s.ws = ws; s.we = we;
+    const [b0, b1] = reconcileGrid(s, tc, gw, gd);
     applySpacers(s, b0, b1, totP, rl);
     syncRs(s);
     return;
@@ -1180,7 +1180,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
   }
   if (sIdx >= 0 && lSet.has(sIdx)) sIdx = -1;
 
-  const reuse = (s.p.fl & K.FLAG_FLAT) !== 0 && !hasSt && !lSet.size && !s.sp && s.we > s.ws && re > rs;
+  const reuse = !!(s.p.fl & K.FLAG_FLAT) && !hasSt && !lSet.size && !s.sp && s.we > s.ws && re > rs;
   const pool: Row[] = [], next = new Map<number, Row>();
   for (const [idx, row] of s.rm) {
     if ((idx >= rs && idx < re && hasItem(s, idx)) || lSet.has(idx)) next.set(idx, row);
@@ -1366,7 +1366,7 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
   if (s.pi) jumpTop(s);
   if (di >= 0) {
     const ti = s.tt === 0 ? -1 : min(di, s.tt - 1);
-    if (ti >= 0 && !s.rm.has(ti) && hasItem(s, ti)) void scrollIdx(s, ti, { align: 'nearest', behavior: 'instant', focus: false });
+    if (ti >= 0 && !s.rm.has(ti) && hasItem(s, ti)) void scrollIdx(s, ti, { behavior: 'instant' });
     const rr = ti >= 0 ? s.rm.get(ti) : undefined;
     focusRow(rr?.n ?? null, s.el);
     const detail: VirtualFocusRecoveredDetail & { targetKey?: AotKey } = { deletedKey: dk!, targetIndex: ti };
@@ -1374,8 +1374,7 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
     if (s.h.dispatchEvent(new CustomEvent<VirtualFocusRecoveredDetail>('virtualfocusrecovered', { detail, bubbles: true, composed: true, cancelable: true })) && s.d.body) {
       let reg = politeRegions.get(s.d);
       if (!reg?.isConnected) {
-        reg = mkEl(s.d, 'div', ['role', 'status', 'aria-live', 'polite', 'aria-atomic', 'true']);
-        reg.style.cssText = 'position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)';
+        reg = mkEl(s.d, 'div', ['role', 'status', 'aria-live', 'polite', 'aria-atomic', 'true', 'style', 'position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)']);
         s.d.body.appendChild(reg);
         politeRegions.set(s.d, reg);
       }
@@ -1516,10 +1515,11 @@ setAotVirtualEngine({
           const raw = n.getAttribute('data-wv-seed');
           if (raw) {
             n.removeAttribute('data-wv-seed');
-            const id = Number(raw), i = isFin(id) ? seeds.findIndex((x) => x?.id === id) : -1;
-            if (i >= 0) {
+            const id = Number(raw);
+            if (isFin(id)) for (let i = 0; i < seeds.length; i++) if (seeds[i]?.id === id) {
               savedSeeds.set(n, seeds.splice(i, 1)[0]);
               if (!seeds.length) delete wu!.virtualSeeds;
+              break;
             }
           }
         }
@@ -1535,7 +1535,7 @@ setAotVirtualEngine({
     loadData(s, items, seed);
     if (s.me) mReset(s);
     rep.vh = s; rep.ve = endM ?? s.es; rep.y = hasCol;
-    const hydRow = (par: HTMLElement, g: number, st: Comment, en: Node | null): Row | null => {
+    const put = (par: HTMLElement, g: number, st: Comment, en: Node | null, isSt?: boolean): void => {
       const known = hasCol && hasItem(s, g);
       if (!known) host.$us = true;
       const val = known ? itemAt(s, g) : undefined;
@@ -1545,18 +1545,13 @@ setAotVirtualEngine({
         const ch = rep.b.y(host, par, { n: rep.iv, v: val, p: rep.s, b: rep.b, k: known, pr: host.$i(rep.col, rep.s) }, st, en);
         ch.p = rep.o; registerHydratedRange(ch, st, en); e = ch;
       }
-      return e ? { i: g, k: keyOf(rep, val, g), e, n: firstEl(rep, e) } : null;
-    };
-    const put = (par: HTMLElement, g: number, st: Comment, en: Node | null): void => {
-      const row = hydRow(par, g, st, en);
-      if (row) s.rm.set(g, row);
+      if (e) { const row: Row = { i: g, k: keyOf(rep, val, g), e, n: firstEl(rep, e) }; if (isSt) s.st = row; else s.rm.set(g, row); }
       stale.push(st);
     };
 
     let fs: Element | null = null, fe: Element | null = null, s0: Comment | null = null, s1: Comment | null = null;
-    const isAria = s.gr && (plan.fl & K.FLAG_ARIA_GRID) !== 0;
-    const tc = s.gr ? max(1, seed?.grid ? seed.grid[2] : tCols(s)) : 1;
-    const c0 = seed?.grid ? seed.grid[0] : 0, c1 = c0 + (seed?.grid ? seed.grid[1] : tc);
+    const isAria = s.gr && !!(plan.fl & K.FLAG_ARIA_GRID), sg = seed?.grid;
+    const tc = s.gr ? max(1, sg ? sg[2] : tCols(s)) : 1, c0 = sg ? sg[0] : 0, c1 = c0 + (sg ? sg[1] : tc);
     const sIdx = seed?.start ?? s.ds, fm: Comment[] = [];
     for (let cur = anc?.nextSibling ?? null; cur && cur !== endM; cur = cur.nextSibling) {
       if (cur.nodeType === 1) {
@@ -1596,7 +1591,7 @@ setAotVirtualEngine({
       s.lw = { r0, r1: min(tr, r0 + rr), c0, c1: min(tc, c1), tr, tc, is: c0 * s.cs, ie: max(0, (tc - c1) * s.cs) };
       applyGridBox(s, s.lw, false, false);
     } else {
-      if (s0 && s1 && seed?.stickyIndex !== undefined) { s.st = hydRow(el, seed.stickyIndex, s0, s1); stale.push(s0, s1); }
+      if (s0 && s1 && seed?.stickyIndex !== undefined) { put(el, seed.stickyIndex, s0, s1, true); stale.push(s1); }
       const im = marker?.items ?? (EMPTY as unknown as Comment[]);
       for (let j = 0; j < im.length; j++) put(el, sIdx + j, im[j], im[j + 1] ?? fe ?? endM);
       s.ws = sIdx; s.we = sIdx + im.length;
@@ -1683,11 +1678,12 @@ setAotVirtualEngine({
 
   scrollToKey(host: AotHost, key: string | number, options?: VirtualScrollToOptions): Promise<boolean> {
     const s = pickState(host, options?.target);
-    if (!s || s.di) return Promise.resolve(false);
     let g = -1;
-    for (const r of s.rm.values()) if (r.k === key) { g = r.i; break; }
-    if (g < 0) g = findKey(s, key);
-    return g >= 0 ? scrollIdx(s, g, options) : Promise.resolve(false);
+    if (s && !s.di) {
+      for (const r of s.rm.values()) if (r.k === key) { g = r.i; break; }
+      if (g < 0) g = findKey(s, key);
+    }
+    return g >= 0 ? scrollIdx(s!, g, options) : Promise.resolve(false);
   },
 
   onConnect: resHost,

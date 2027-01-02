@@ -2589,6 +2589,7 @@ test.describe('virtualization E2E', () => {
     await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as { $ready?: boolean } | null)?.$ready === true);
     await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as { $ready?: boolean } | null)?.$ready === true);
     await page.waitForFunction(() => (document.querySelector('test-virtual-table') as { $ready?: boolean } | null)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-grid') as { $ready?: boolean } | null)?.$ready === true);
 
     const res = await page.evaluate(async () => {
       const waitSettled = async () => {
@@ -3017,6 +3018,48 @@ test.describe('virtualization E2E', () => {
       tblBanner.style.height = '';
       tblScroller.style.overflowAnchor = '';
 
+      // 23. Sparse grid whose data update changes virtual-count and updates a retained cell's payload
+      // while @virtual-range synchronously starts a jump within the loaded window must preserve the
+      // pending keyed rebind and render the updated cell content in the nested jump's window.
+      const gridHost = document.querySelector('test-virtual-grid') as TestVirtualFixed & {
+        flatSparseTotal: number;
+        flatSparseStart: number;
+        flatSparseCells: Array<{ id: string; idx: number; label: string }>;
+        onFlatSparseRange(e: CustomEvent<{ start: number; end: number; overscanStart: number; overscanEnd: number; total: number }>): void;
+      };
+      const flatSparseVp = gridHost.shadowRoot!.querySelector('.flat-sparse-vp') as HTMLElement;
+      const mkGridSlice = (len: number, updated21?: string) => Array.from({ length: len }, (_, i) => ({
+        id: `fs-${i}`,
+        idx: i,
+        label: i === 21 && updated21 ? updated21 : `FS ${i}`,
+      }));
+      const origFlatSparseRange = gridHost.onFlatSparseRange.bind(gridHost);
+      gridHost.onFlatSparseRange = () => {};
+      gridHost.flatSparseStart = 0;
+      gridHost.flatSparseTotal = 4000;
+      gridHost.flatSparseCells = mkGridSlice(200);
+      await gridHost.$whenRendered();
+      flatSparseVp.scrollTop = 0;
+      flatSparseVp.scrollLeft = 0;
+      await waitSettled();
+      let gridNestedPromise: Promise<boolean> | undefined;
+      let gridNestedTriggered = false;
+      gridHost.onFlatSparseRange = (e) => {
+        if (!gridNestedTriggered && e.detail.total === 4001) {
+          gridNestedTriggered = true;
+          gridNestedPromise = gridHost.$scrollToIndex(21, { align: 'start', behavior: 'instant', focus: true, target: flatSparseVp });
+        }
+      };
+      gridHost.flatSparseTotal = 4001;
+      gridHost.flatSparseCells = mkGridSlice(200, 'FS 21 UPDATED');
+      await gridHost.$whenRendered();
+      const gridNestedJumpOk = await (gridNestedPromise ?? Promise.resolve(false));
+      gridHost.onFlatSparseRange = origFlatSparseRange;
+      await waitSettled();
+      const gridCell21 = flatSparseVp.querySelector('.fscell[data-idx="21"]');
+      const gridNestedCellText = gridCell21?.textContent?.trim();
+      const gridNestedFocused = gridHost.shadowRoot!.activeElement === gridCell21;
+
       return {
         okSameKey,
         sameKeyGap,
@@ -3074,6 +3117,9 @@ test.describe('virtualization E2E', () => {
         rj3Focused,
         bannerJumpOk,
         bannerJumpFocused,
+        gridNestedJumpOk,
+        gridNestedCellText,
+        gridNestedFocused,
       };
     });
 
@@ -3132,6 +3178,9 @@ test.describe('virtualization E2E', () => {
     expect(res.rj3Focused).toBe(true);
     expect(res.bannerJumpOk).toBe(true);
     expect(res.bannerJumpFocused).toBe(true);
+    expect(res.gridNestedJumpOk).toBe(true);
+    expect(res.gridNestedCellText).toBe('FS 21 UPDATED');
+    expect(res.gridNestedFocused).toBe(true);
 
     // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
     // must not be self-cancelled by its own bubbling keydown event.
