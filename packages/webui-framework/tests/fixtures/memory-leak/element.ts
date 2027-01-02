@@ -262,6 +262,11 @@ export interface LeakHarness {
     firedForClosedIf: number;
     firedForRoot: number;
   };
+  runVirtualSupersededJumpLeakScenario(hosts: number, jumpsPerHost: number): Promise<{
+    mounted: number;
+    settledFalse: number;
+    tracked: number;
+  }>;
 }
 
 declare global {
@@ -1047,6 +1052,60 @@ window.__leakHarness = {
       tracked: buckets.get(bucket)?.length ?? 0,
       firedForClosedIf,
       firedForRoot,
+    };
+  },
+
+  async runVirtualSupersededJumpLeakScenario(hosts: number, jumpsPerHost: number) {
+    const bucket = 'virtual-jump-waits';
+    buckets.delete(bucket);
+    const mount = getMount();
+    mount.replaceChildren();
+
+    let settledFalse = 0;
+    const allJumps: Promise<void>[] = [];
+    for (let h = 0; h < hosts; h++) {
+      const el = document.createElement('leak-virtual-if') as LeakVirtualIf;
+      el.showVirtual = true;
+      el.virtualRows = Array.from({ length: 80 }, (_, i) => ({
+        id: h * 1000 + i,
+        label: `Row ${i}`,
+        flag: (i & 1) === 0,
+      }));
+      mount.appendChild(el);
+      flush(el);
+      track(bucket, el);
+      for (const row of el.shadowRoot!.querySelectorAll('.vrow-general, .vrow-leaf')) {
+        track(bucket, row);
+      }
+
+      // Queue a real pending observable render on the host so $whenRendered() stays open
+      // inside render-completion while $scrollToIndex is repeatedly superseded.
+      el.virtualRows = Array.from({ length: 80 }, (_, i) => ({
+        id: h * 1000 + i,
+        label: `Row ${i} updated`,
+        flag: (i & 1) === 1,
+      }));
+      for (let j = 0; j < jumpsPerHost; j++) {
+        const cap = makePayload(800_000 + h * 100 + j);
+        track(bucket, cap);
+        const jp = el.$scrollToIndex(10 + (j % 60), { align: 'start', behavior: 'instant' });
+        track(bucket, jp);
+        allJumps.push(jp.then((ok) => {
+          void cap.bytes.byteLength;
+          if (!ok) settledFalse += 1;
+        }));
+      }
+
+      el.remove();
+      el.$destroy();
+    }
+
+    await Promise.all(allJumps);
+    mount.replaceChildren();
+    return {
+      mounted: hosts,
+      settledFalse,
+      tracked: buckets.get(bucket)?.length ?? 0,
     };
   },
 };

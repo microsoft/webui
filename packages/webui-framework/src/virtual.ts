@@ -489,11 +489,7 @@ function sPos(r: HTMLElement | Window, x?: boolean): number {
   return isWin(r) ? (x ? r.scrollX : r.scrollY) : (x ? r.scrollLeft : r.scrollTop);
 }
 function relTop(s: VState): number { return s.sr ? max(0, sPos(s.sr) - s.oy) : 0; }
-function relLeft(s: VState): number {
-  if (!s.sr) return 0;
-  const raw = sPos(s.sr, true);
-  return s.rt ? min(0, raw + s.ox) : max(0, raw - s.ox);
-}
+function relLeft(s: VState): number { return s.sr ? sPos(s.sr, true) + (s.rt ? s.ox : -s.ox) : 0; }
 
 function gcs(s: VState, el: Element): CSSStyleDeclaration | undefined { return s.d.defaultView?.getComputedStyle?.(el); }
 
@@ -632,13 +628,17 @@ function cancelJump(s: VState): void {
 }
 
 function isClamp(s: VState, cur: number, x?: boolean): boolean {
-  return (x ? abs(cur) < abs(s.lx) : cur < max(s.lt, s.cl)) && abs(cur) >= domMax(s, x) - 1.5;
+  const v = x && s.rt ? -cur : cur;
+  return v < (x ? (s.rt ? -s.lx : s.lx) : max(s.lt, s.cl)) && v >= domMax(s, x) - 1.5;
 }
 
-function chkOwn(s: VState, cur?: number, lx?: number): boolean {
-  if (s.sa && !s.sc) {
-    const c = cur ?? relTop(s), x = s.gr ? (lx ?? relLeft(s)) : 0;
-    if ((abs(c - s.lt) > 1.5 && !isClamp(s, c)) || (s.gr && abs(x - s.lx) > 1.5 && !isClamp(s, x, true))) { cancelJump(s); return false; }
+function chkOwn(s: VState): boolean {
+  const r = s.sa && !s.sc ? s.sr : null;
+  if (r) {
+    const c = sPos(r) - s.oy, x = s.gr ? relLeft(s) : 0;
+    if ((abs(c - s.lt) > 1.5 && !isClamp(s, c)) || (s.gr && abs(x - s.lx) > 1.5 && !isClamp(s, x, true))) {
+      cancelJump(s); return false;
+    }
   }
   return true;
 }
@@ -809,7 +809,11 @@ function onEv(this: VState, e: Event): void {
       rl.td = true; rl.ik = 1;
     } else if (t !== 'touchstart') { rl.ik = 0; rl.td = false; }
     const k = t === 'keydown' ? (e as KeyboardEvent).key : '', tg = e.target as HTMLElement | null;
-    if (t !== 'keydown' || (UP_KEYS.includes(`|${k}|`) && !(k === ' ' && (tg?.isContentEditable || tg?.matches?.('input,textarea'))))) {
+    if (
+      t === 'touchstart' || t === 'pointerdown'
+      || (t === 'wheel' && (e as WheelEvent).deltaY < 0)
+      || (t === 'keydown' && UP_KEYS.includes(`|${k}|`) && !(k === ' ' && (tg?.isContentEditable || tg?.matches?.('input,textarea'))))
+    ) {
       s.cl = 0; s.ui = nowMs();
     }
     if (s.sa) cancelJump(s);
@@ -984,10 +988,10 @@ function schedScroll(s: VState, ev?: boolean): void {
   s.rf = rAF((now) => {
     s.rf = 0;
     if (s.di || s.su) return;
-    const cur = relTop(s), lx = s.gr ? relLeft(s) : 0;
-    chkOwn(s, cur, lx);
+    const cur = relTop(s);
+    chkOwn(s);
     if (s.sv > 0 && (cur > 0 || domMax(s) > 0)) s.sv = 0;
-    if (s.gr) s.lx = lx;
+    if (s.gr) s.lx = relLeft(s);
     const dt = max(1, now - s.ts), ui = nowMs() - s.ui < K.INPUT_MS;
     s.ui = 0;
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
@@ -1106,7 +1110,7 @@ function reconcileVp(s: VState, force: boolean, dc = false, phys?: number, full?
     const gd = dc ? (s.gd |= full ? 3 : 1) : s.gd;
     const tc = max(1, tCols(s)), tr = ceil(tot / tc);
     const r0 = tr > 0 ? max(0, floor(logTop / s.rs) - ob) : 0, r1 = tr > 0 ? min(tr, ceil((logTop + vh) / s.rs) + oa) : 0;
-    const raw = abs(s.lx), inl = s.p.sr === 0 ? min(raw, max(0, tc * s.cs - s.vw)) : raw;
+    const raw = max(0, s.rt ? -s.lx : s.lx), inl = s.p.sr === 0 ? min(raw, max(0, tc * s.cs - s.vw)) : raw;
     const co = ov !== undefined ? min(8, ov) : K.REST_OV;
     const c0 = max(0, floor(inl / s.cs) - co), c1 = min(tc, ceil((inl + s.vw) / s.cs) + co);
     const gw: GridWin = { r0, r1, c0, c1, tr, tc, is: c0 * s.cs, ie: max(0, (tc - c1) * s.cs) }, prev = s.lw;
@@ -1260,7 +1264,7 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
 
   const preTop = wa && ((s.sa && !s.sc) || (s.sp && !!s.me?.ix.length)) ? relTop(s) : -1;
   s.cl = preTop >= 0 && s.me && isClamp(s, preTop) ? max(s.lt, s.cl) : 0;
-  if (preTop >= 0) chkOwn(s, preTop);
+  if (preTop >= 0) chkOwn(s);
 
   const prevIt = s.it, prevTot = s.tt;
   const outer = s.an === s.sr && s.an !== s.el && !s.gr && !s.sp && !s.pi ? s.an : null;
@@ -1400,7 +1404,7 @@ async function scrollIdx(s: VState | undefined, index: number, opts: VirtualScro
     const rl = actRail(s, tot), physTop = rl ? railJump(s, nxt, tot) : nxt;
     let physLeft: number | undefined;
     if (s.gr) {
-      const lx = abs(s.lx = relLeft(s));
+      const ux = s.lx = relLeft(s), lx = max(0, s.rt ? -ux : ux);
       if (s.p.cs) {
         const co = (ci % tc) * s.cs;
         if (co < lx || co + s.cs > lx + s.vw) physLeft = cl(co - floor((s.vw - s.cs) / 2), max(0, tc * s.cs - s.vw));

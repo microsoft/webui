@@ -2439,14 +2439,16 @@ test.describe('virtualization E2E', () => {
       const afterAppendGap = gapOf();
       const afterAppendLastVisible = vis(51);
 
-      // Non-scrolling keydowns (Shift, typing 'a') at the bottom must not mark upward scroll input,
-      // so an immediate (0ms) row shrink preserves the end pin and auto-follows the next append.
+      // Non-scrolling keydowns (Shift, typing 'a') and downward wheel (deltaY > 0) at the bottom
+      // must not mark upward scroll input, so an immediate (0ms) forced-layout row shrink preserves
+      // the end pin and auto-follows the next append.
       const rowToShrink = vp.querySelector('.smsg[data-idx="46"]') as HTMLElement | null;
       if (rowToShrink) {
         rowToShrink.style.height = '180px';
         await waitSettled();
         vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
         vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+        vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
         rowToShrink.style.height = '26px';
         void vp.offsetHeight;
         void vp.scrollTop;
@@ -3172,6 +3174,31 @@ test.describe('virtualization E2E', () => {
       winBanner.style.height = '';
       window.scrollTo({ top: 0, behavior: 'instant' });
 
+      // 29. Outer scroll root with content above the list: jumping to index 0 sets s.lt = 0 at
+      // physical position s.oy. Scrolling back above the list (scrollTop = 0) while $whenRendered()
+      // is pending must cancel the jump via unclipped root coordinates rather than focusing row 0.
+      tblBanner.style.height = '400px';
+      tblScroller.scrollTop = 0;
+      await waitSettled();
+      let releaseAbove!: () => void;
+      let aboveIntercepted = false;
+      tblHost.$whenRendered = ((cb?: () => void) => {
+        if (!aboveIntercepted) {
+          aboveIntercepted = true;
+          return new Promise<void>((resolve) => { releaseAbove = () => { cb?.(); resolve(); }; });
+        }
+        return origTblWr(cb);
+      }) as typeof tblHost.$whenRendered;
+      const aboveJump = tblHost.$scrollToIndex(0, { align: 'start', behavior: 'instant', focus: true, target: tblScroller });
+      tblScroller.scrollTop = 0;
+      await waitSettled();
+      releaseAbove();
+      const aboveOverrideOk = await aboveJump;
+      tblHost.$whenRendered = origTblWr;
+      const aboveOverrideTop = tblScroller.scrollTop;
+      const aboveOverrideFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="0"]');
+      tblBanner.style.height = '';
+
       return {
         okSameKey,
         sameKeyGap,
@@ -3240,6 +3267,9 @@ test.describe('virtualization E2E', () => {
         leasedOrder,
         savedOuterBefore,
         restoredOuterAfter,
+        aboveOverrideOk,
+        aboveOverrideTop,
+        aboveOverrideFocused,
       };
     });
 
@@ -3308,6 +3338,9 @@ test.describe('virtualization E2E', () => {
     expect(res.suspendedJumpOk).toBe(false);
     expect(res.leasedOrder).toEqual([0, 1, 2, 3]);
     expect(Math.abs(res.restoredOuterAfter - res.savedOuterBefore)).toBeLessThanOrEqual(2);
+    expect(res.aboveOverrideOk).toBe(false);
+    expect(res.aboveOverrideTop).toBe(0);
+    expect(res.aboveOverrideFocused).toBe(false);
 
     // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
     // must not be self-cancelled by its own bubbling keydown event.
