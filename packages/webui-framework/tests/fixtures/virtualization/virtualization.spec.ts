@@ -1135,7 +1135,10 @@ test.describe('virtualization E2E', () => {
 
   test('virtual-scroll-root="#id" and "window" refresh origin when preceding flow content resizes or toggles without scroll-time layout reads', async ({ page }) => {
     await page.goto('/virtualization/fixture.html');
-    await page.waitForFunction(() => (document.querySelector('test-virtual-table') as any)?.$ready === true);
+    await page.waitForFunction(() =>
+      (document.querySelector('test-virtual-table') as any)?.$ready === true
+      && (document.querySelector('test-virtual-measured') as any)?.$ready === true,
+    );
 
     const res = await page.evaluate(async () => {
       const host = document.querySelector('test-virtual-table') as HTMLElement;
@@ -1192,23 +1195,46 @@ test.describe('virtualization E2E', () => {
       tableBanner.style.height = '';
       await waitFrames();
 
-      // 2. Passive scrolling on outer `#table-scroll` and `window` must perform 0 layout/style reads.
+      // 2. Passive scrolling on outer `#table-scroll`, `window`, and upward passive scrolling on a
+      // measured 1D list (`test-virtual-measured`) must perform 0 layout/style/scrollHeight reads.
+      const measuredHost = document.querySelector('test-virtual-measured') as HTMLElement;
+      const measuredVp = measuredHost.shadowRoot!.querySelector('.vp') as HTMLElement;
+      // Prime measured heights along the upward scroll path before arming readback spies.
+      for (let y = 0; y <= 900; y += 150) {
+        measuredVp.scrollTop = y;
+        await new Promise(r => requestAnimationFrame(r));
+      }
+      await waitFrames();
+
+      const measuredStartTop = measuredVp.scrollTop;
       let rectCalls = 0;
       let styleCalls = 0;
+      let scrollHeightCalls = 0;
       const origRect = Element.prototype.getBoundingClientRect;
       const origStyle = window.getComputedStyle;
+      const shDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight')!;
       Element.prototype.getBoundingClientRect = function (...args) { rectCalls++; return origRect.apply(this, args); };
       window.getComputedStyle = function (...args: Parameters<typeof origStyle>) { styleCalls++; return origStyle.apply(this, args); };
+      Object.defineProperty(Element.prototype, 'scrollHeight', {
+        configurable: true,
+        get() { scrollHeightCalls++; return shDesc.get!.call(this); },
+      });
       try {
         for (let i = 1; i <= 6; i++) {
           scroller.scrollTop = i * 360;
+          await new Promise(r => requestAnimationFrame(r));
+        }
+        for (let i = 5; i >= 0; i--) {
+          measuredVp.scrollTop = i * 150;
           await new Promise(r => requestAnimationFrame(r));
         }
         await waitFrames();
       } finally {
         Element.prototype.getBoundingClientRect = origRect;
         window.getComputedStyle = origStyle;
+        Object.defineProperty(Element.prototype, 'scrollHeight', shDesc);
       }
+      const measuredEndTop = measuredVp.scrollTop;
 
       // 3. `virtual-scroll-root="window"` refreshes origin when above-the-list banner resizes dynamically.
       const originBefore = winList.getBoundingClientRect().top + window.scrollY;
@@ -1236,6 +1262,9 @@ test.describe('virtualization E2E', () => {
         idxAnchoredAfter,
         rectCalls,
         styleCalls,
+        scrollHeightCalls,
+        measuredStartTop,
+        measuredEndTop,
         originDelta: originAfter - originBefore,
         hasRow25: row25 !== null,
         row25Top,
@@ -1250,8 +1279,11 @@ test.describe('virtualization E2E', () => {
     expect(res.idxAfterInsert).toBe(0);
     expect(res.idxAfterRemove).toBeGreaterThanOrEqual(20);
     expect(Math.abs(res.idxAnchoredAfter - res.idxAnchoredBefore)).toBeLessThanOrEqual(4);
+    expect(res.measuredStartTop).toBeGreaterThanOrEqual(800);
+    expect(res.measuredEndTop).toBe(0);
     expect(res.rectCalls).toBe(0);
     expect(res.styleCalls).toBe(0);
+    expect(res.scrollHeightCalls).toBe(0);
 
     expect(res.originDelta).toBeGreaterThanOrEqual(595);
     expect(res.hasRow25).toBe(true);
