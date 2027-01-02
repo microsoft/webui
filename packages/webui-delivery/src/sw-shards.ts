@@ -87,7 +87,16 @@ export interface ShardedProtocolOptions<TProtocol extends ShardedWasmProtocol> {
     | (() => Promise<ShardedProtocolConstructor<TProtocol>>);
   /** Parsed `shards.json` bootstrap manifest for this build. */
   readonly manifest: ProtocolShardManifest;
-  /** Public base URL prefix for relative `shell.href` / `shard.href` (default: `"/"`). */
+  /**
+   * Public base URL prefix for relative `shell.href` / `shard.href` (default: `"/"`).
+   *
+   * **Trust boundary:** `mmh3-128` verifies accidental corruption, truncation,
+   * and cache staleness within a shared trust boundary (same-origin HTTPS or a
+   * trusted first-party CDN over TLS) and is intentionally non-cryptographic.
+   * When configuring a cross-origin or untrusted asset host, authenticate shard
+   * responses independently (for example via a custom `fetchImpl` that checks a
+   * cryptographic digest or signature before returning bytes).
+   */
   readonly assetBase?: string;
   /** Cache Storage bucket name (defaults to `webui-shards-<shellHashPrefix>`). */
   readonly cacheName?: string;

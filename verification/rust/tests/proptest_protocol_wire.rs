@@ -324,8 +324,8 @@ proptest! {
     }
 
     #[test]
-    fn shard_hash_is_deterministic_detects_bit_flips_and_verifies_roundtrip(
-        payload in prop::collection::vec(any::<u8>(), 1..512),
+    fn shard_hash_matches_independent_reference_detects_bit_flips_and_verifies_roundtrip(
+        payload in prop::collection::vec(any::<u8>(), 0..1024),
         flip_pos in any::<proptest::sample::Index>(),
         bit in 0u8..8u8,
     ) {
@@ -334,9 +334,80 @@ proptest! {
         };
         use webui_protocol::ProtocolShardDescriptor;
 
+        // Independent straightforward byte-by-byte reference MurmurHash3_x86_128 (seed 0)
+        // mirroring Austin Appleby's canonical C++ specification directly.
+        fn reference_murmur3_x86_128(data: &[u8]) -> [u8; 16] {
+            const C1: u32 = 0x239b_961b;
+            const C2: u32 = 0xab0e_9789;
+            const C3: u32 = 0x38b3_4ae5;
+            const C4: u32 = 0xa1e3_8b93;
+            let read_le32 = |off: usize| -> u32 {
+                u32::from(data[off])
+                    | (u32::from(data[off + 1]) << 8)
+                    | (u32::from(data[off + 2]) << 16)
+                    | (u32::from(data[off + 3]) << 24)
+            };
+            let fmix = |mut h: u32| -> u32 {
+                h ^= h >> 16;
+                h = h.wrapping_mul(0x85eb_ca6b);
+                h ^= h >> 13;
+                h = h.wrapping_mul(0xc2b2_ae35);
+                h ^ (h >> 16)
+            };
+            let (mut h1, mut h2, mut h3, mut h4) = (0u32, 0u32, 0u32, 0u32);
+            let nblocks = data.len() / 16;
+            for i in 0..nblocks {
+                let o = i * 16;
+                h1 ^= read_le32(o).wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+                h1 = h1.rotate_left(19).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x561c_cd1b);
+                h2 ^= read_le32(o + 4).wrapping_mul(C2).rotate_left(16).wrapping_mul(C3);
+                h2 = h2.rotate_left(17).wrapping_add(h3).wrapping_mul(5).wrapping_add(0x0bca_a747);
+                h3 ^= read_le32(o + 8).wrapping_mul(C3).rotate_left(17).wrapping_mul(C4);
+                h3 = h3.rotate_left(15).wrapping_add(h4).wrapping_mul(5).wrapping_add(0x96cd_1c35);
+                h4 ^= read_le32(o + 12).wrapping_mul(C4).rotate_left(18).wrapping_mul(C1);
+                h4 = h4.rotate_left(13).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x32ac_3b17);
+            }
+            let tail = &data[nblocks * 16..];
+            let (mut k1, mut k2, mut k3, mut k4) = (0u32, 0u32, 0u32, 0u32);
+            for (idx, &byte) in tail.iter().enumerate() {
+                let shift = (idx % 4) * 8;
+                match idx / 4 {
+                    0 => k1 |= u32::from(byte) << shift,
+                    1 => k2 |= u32::from(byte) << shift,
+                    2 => k3 |= u32::from(byte) << shift,
+                    _ => k4 |= u32::from(byte) << shift,
+                }
+            }
+            if tail.len() > 12 {
+                h4 ^= k4.wrapping_mul(C4).rotate_left(18).wrapping_mul(C1);
+            }
+            if tail.len() > 8 {
+                h3 ^= k3.wrapping_mul(C3).rotate_left(17).wrapping_mul(C4);
+            }
+            if tail.len() > 4 {
+                h2 ^= k2.wrapping_mul(C2).rotate_left(16).wrapping_mul(C3);
+            }
+            if !tail.is_empty() {
+                h1 ^= k1.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2);
+            }
+            let len = (data.len() & 0xffff_ffff) as u32;
+            h1 ^= len; h2 ^= len; h3 ^= len; h4 ^= len;
+            h1 = h1.wrapping_add(h2).wrapping_add(h3).wrapping_add(h4);
+            h2 = h2.wrapping_add(h1); h3 = h3.wrapping_add(h1); h4 = h4.wrapping_add(h1);
+            h1 = fmix(h1); h2 = fmix(h2); h3 = fmix(h3); h4 = fmix(h4);
+            h1 = h1.wrapping_add(h2).wrapping_add(h3).wrapping_add(h4);
+            h2 = h2.wrapping_add(h1); h3 = h3.wrapping_add(h1); h4 = h4.wrapping_add(h1);
+            let mut out = [0u8; 16];
+            out[0..4].copy_from_slice(&h1.to_le_bytes());
+            out[4..8].copy_from_slice(&h2.to_le_bytes());
+            out[8..12].copy_from_slice(&h3.to_le_bytes());
+            out[12..16].copy_from_slice(&h4.to_le_bytes());
+            out
+        }
+
         let digest_a = shard_hash_bytes(&payload);
-        let digest_b = shard_hash_bytes(&payload);
-        prop_assert_eq!(digest_a, digest_b);
+        let reference = reference_murmur3_x86_128(&payload);
+        prop_assert_eq!(digest_a, reference);
 
         let prefixed = shard_hash_prefixed(&payload);
         let hex = shard_hash_hex(&payload);
@@ -344,25 +415,27 @@ proptest! {
         prop_assert_eq!(prefixed.as_str(), expected.as_str());
         prop_assert_eq!(hex.len(), 32);
 
-        let desc = ProtocolShardDescriptor {
-            shard_id: 1,
-            name: "route".to_string(),
-            href: format!("protocol-shards/shard.route.{hex}.bin"),
-            content_hash: prefixed,
-            byte_length: u32::try_from(payload.len()).expect("len fits u32"),
-            depends_on: Vec::new(),
-            record_count: 1,
-        };
-        prop_assert!(verify_shard_integrity(&payload, &desc).is_ok());
+        if !payload.is_empty() {
+            let desc = ProtocolShardDescriptor {
+                shard_id: 1,
+                name: "route".to_string(),
+                href: format!("protocol-shards/shard.route.{hex}.bin"),
+                content_hash: prefixed,
+                byte_length: u32::try_from(payload.len()).expect("len fits u32"),
+                depends_on: Vec::new(),
+                record_count: 1,
+            };
+            prop_assert!(verify_shard_integrity(&payload, &desc).is_ok());
 
-        let mut flipped = payload.clone();
-        let idx = flip_pos.index(flipped.len());
-        flipped[idx] ^= 1u8 << bit;
-        prop_assert_ne!(shard_hash_bytes(&flipped), digest_a);
-        prop_assert!(verify_shard_integrity(&flipped, &desc).is_err());
+            let mut flipped = payload.clone();
+            let idx = flip_pos.index(flipped.len());
+            flipped[idx] ^= 1u8 << bit;
+            prop_assert_ne!(shard_hash_bytes(&flipped), digest_a);
+            prop_assert!(verify_shard_integrity(&flipped, &desc).is_err());
 
-        // Truncated payload must also be rejected.
-        prop_assert!(verify_shard_integrity(&payload[..payload.len() - 1], &desc).is_err());
+            // Truncated payload must also be rejected.
+            prop_assert!(verify_shard_integrity(&payload[..payload.len() - 1], &desc).is_err());
+        }
     }
 
     #[test]

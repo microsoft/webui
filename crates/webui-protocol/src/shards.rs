@@ -2064,4 +2064,44 @@ mod tests {
         }]);
         assert!(validate_protocol_shell(&shell).is_err());
     }
+
+    #[test]
+    fn decode_shell_meta_enforces_22_byte_descriptor_guard_and_accepts_minimal_descriptor() {
+        // 1. Forged `shard_len` strictly above `remaining / 22` yet `<= remaining`
+        //    must fail before descriptor parsing with `UnexpectedEof`.
+        let mut forged = Vec::new();
+        write_varint(PROTOCOL_SHARD_SCHEMA_VERSION, &mut forged);
+        forged.push(0); // shell_flags
+        write_bytes_with_len(b"e", &mut forged).expect("entry_id");
+        write_varint(0, &mut forged); // shell_global_slots len = 0
+                                      // Claim 2 descriptors while providing only 25 trailing bytes (2 <= 25, but 2 > 25 / 22 == 1).
+        write_varint(2, &mut forged);
+        forged.extend_from_slice(&[0u8; 25]);
+        let mut cursor = forged.as_slice();
+        assert!(matches!(
+            decode_shell_meta(&mut cursor),
+            Err(WupError::UnexpectedEof)
+        ));
+        // Must have rejected before consuming any of the 25 trailing descriptor bytes.
+        assert_eq!(cursor.len(), 25);
+
+        // 2. Minimum-size valid descriptor (1-char name `"a"`, 1-char href `"b"`, 0 deps)
+        //    encodes in 24 bytes (>= 22-byte lower bound) and decodes cleanly.
+        let (mut shell, _, _, shard_bytes) = sample_shell_and_shard();
+        shell.shards[0].name = "a".to_string();
+        shell.shards[0].href = "b".to_string();
+        shell.shards[0].byte_length = 1;
+        shell.shards[0].record_count = 1;
+        shell.shards[0].depends_on.clear();
+        let _ = shard_bytes;
+        let mut meta_bytes = Vec::new();
+        encode_shell_meta(&shell, &mut meta_bytes).expect("encode minimal meta");
+        let mut meta_cursor = meta_bytes.as_slice();
+        let decoded = decode_shell_meta(&mut meta_cursor).expect("decode minimal meta");
+        assert!(meta_cursor.is_empty());
+        assert_eq!(decoded.shards.len(), 1);
+        assert_eq!(decoded.shards[0].name, "a");
+        assert_eq!(decoded.shards[0].href, "b");
+        assert_eq!(decoded.shards[0].content_hash, shell.shards[0].content_hash);
+    }
 }

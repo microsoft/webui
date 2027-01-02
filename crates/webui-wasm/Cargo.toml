@@ -23,10 +23,12 @@ crate-type = ["cdylib", "rlib"]
 default = ["all"]
 all = ["handler", "parser", "microsoft-webui-handler/packs", "dep:serde"]
 handler = ["handler-lite", "handler-streaming", "handler-partial", "microsoft-webui-handler/streaming-tape"]
-# Ultra-compact pure buffered SSR + WebUI hydration (`Protocol::new`, `render`, `renderStream`, `tokens`),
+# Ultra-compact buffered SSR + WebUI hydration + route-split sharding
+# (`Protocol::new`, `fromShell`, `loadShard`, `evictShard`, `prepareShardRoute`, `render`, `renderStream`, `tokens`),
 # omitting optional virtual-SSR, MPA speculation rules, lazy-region selection, and narrow read plans.
 handler-core = ["dep:microsoft-webui-handler", "microsoft-webui-handler/slim-core"]
-# Minimal full-feature buffered SSR + WebUI hydration handler (`Protocol::new`, `render`, `renderStream`, `tokens`).
+# Minimal full-feature buffered SSR + WebUI hydration + route-split sharding handler
+# (`Protocol::new`, `fromShell`, `loadShard`, `evictShard`, `prepareShardRoute`, `render`, `renderStream`, `tokens`).
 handler-lite = ["handler-core", "microsoft-webui-handler/full-ssr"]
 # Progressive `StreamingSession` exports (`Protocol::streamResponse`).
 handler-streaming = ["handler-lite", "microsoft-webui-handler/streaming-tape"]
