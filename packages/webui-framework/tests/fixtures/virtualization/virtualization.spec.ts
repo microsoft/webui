@@ -2226,7 +2226,21 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const afterShrink = inspect(vp, 50);
 
-      return { shortBottom, tinyBottom, afterShrink };
+      // 4. Existing measured row 35 shrinks (180px -> 32px) with forced synchronous layout before
+      // ResizeObserver delivery: must preserve pre-clamp s.lt and stay at 0px gap.
+      host.setCompactSize(35, 'xl');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      host.setCompactSize(35, 'match');
+      await host.$whenRendered();
+      void vp.offsetHeight;
+      void vp.scrollTop;
+      await waitSettled();
+      const afterForcedLayoutShrink = inspect(vp, 50);
+
+      return { shortBottom, tinyBottom, afterShrink, afterForcedLayoutShrink };
     });
 
     expect(res.shortBottom.gap).toBeLessThanOrEqual(1);
@@ -2235,6 +2249,8 @@ test.describe('virtualization E2E', () => {
     expect(res.tinyBottom.lastVisible).toBe(true);
     expect(res.afterShrink.gap).toBeLessThanOrEqual(1);
     expect(res.afterShrink.lastVisible).toBe(true);
+    expect(res.afterForcedLayoutShrink.gap).toBeLessThanOrEqual(1);
+    expect(res.afterForcedLayoutShrink.lastVisible).toBe(true);
   });
 
   test('$scrollToIndex aligns to end after measurement settles for both shorter and taller rows in sparse and resident modes', async ({ page }) => {
@@ -2618,6 +2634,47 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const oversizedFocused = host.shadowRoot!.activeElement === vp.querySelector('.crow[data-idx="20"]');
 
+      // 11b. 1,000 resident 1px rows with 32px estimate (320px viewport, overscan 6) require >8 passes
+      // to discover all rows; refinement continues while making progress and focuses row 999.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 1000 }, (_, i) => ({ id: `p1-${i}`, idx: i, size: 'px1', label: '' }));
+      await host.$whenRendered();
+      await waitSettled();
+      const okPx1 = await host.$scrollToIndex(999, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await waitSettled();
+      const px1Gap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+      const px1Focused = host.shadowRoot!.activeElement === vp.querySelector('.crow[data-idx="999"]');
+
+      // 11c. Script changes scrollTop while a non-smooth jump awaits $whenRendered() and a row
+      // ResizeObserver fires before the native scroll event: RO must cancel the jump without overwriting s.lt.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `ro-${i}`, idx: i, size: 'match', label: `RO ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      let releaseRender!: () => void;
+      const origWhenRendered = host.$whenRendered.bind(host);
+      let intercepted = false;
+      host.$whenRendered = ((cb?: () => void) => {
+        if (!intercepted) {
+          intercepted = true;
+          return new Promise<void>((res) => {
+            releaseRender = () => { cb?.(); res(); };
+          });
+        }
+        return origWhenRendered(cb as () => void);
+      }) as typeof host.$whenRendered;
+      const roRaceJump = host.$scrollToIndex(50, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await Promise.resolve();
+      const mountedRow = vp.querySelector('.crow') as HTMLElement | null;
+      if (mountedRow) mountedRow.style.height = '60px';
+      vp.scrollTop = 0;
+      await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      releaseRender();
+      host.$whenRendered = origWhenRendered;
+      const roRaceOk = await roRaceJump;
+      await waitSettled();
+      const roRaceTop = vp.scrollTop;
+
       // 12. Disconnect during pending $whenRendered inside $scrollToIndex settles to false instead of hanging.
       const hostParent = host.parentElement!;
       const hostNext = host.nextSibling;
@@ -2684,6 +2741,11 @@ test.describe('virtualization E2E', () => {
         scaledGap,
         okOversized,
         oversizedFocused,
+        okPx1,
+        px1Gap,
+        px1Focused,
+        roRaceOk,
+        roRaceTop,
         fixedKeyJumpOk,
         fixedHasLastAfterReplace,
         appRafRan,
@@ -2713,6 +2775,11 @@ test.describe('virtualization E2E', () => {
     expect(res.scaledGap).toBeLessThanOrEqual(1);
     expect(res.okOversized).toBe(true);
     expect(res.oversizedFocused).toBe(true);
+    expect(res.okPx1).toBe(true);
+    expect(res.px1Gap).toBeLessThanOrEqual(1);
+    expect(res.px1Focused).toBe(true);
+    expect(res.roRaceOk).toBe(false);
+    expect(res.roRaceTop).toBe(0);
     expect(res.fixedKeyJumpOk).toBe(true);
     expect(res.fixedHasLastAfterReplace).toBe(true);
     expect(res.appRafRan).toBe(true);

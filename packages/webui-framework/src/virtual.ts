@@ -628,6 +628,7 @@ interface VState extends EventListenerObject {
   ws: number; we: number; lw?: GridWin | null;
   tt: number; ds: number; it: readonly unknown[];
   ak?: AotKey; ai: number; ao: number; pi: boolean; pg?: boolean; pf: number;
+  cl: number; cf: number;
   oy: number; ox: number; lt: number; lx: number; ts: number; vl: number;
   lk: string; rf: number; su?: boolean; di?: boolean;
   so?: ResizeObserver | null; io?: IntersectionObserver | null; mo?: MutationObserver | null;
@@ -715,6 +716,11 @@ function clrPg(s: VState): void {
   s.pg = false;
 }
 
+function clrCl(s: VState): void {
+  if (s.cf) { cAF(s.cf); s.cf = 0; }
+  s.cl = 0;
+}
+
 function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?: number): boolean {
   const r = s.sr;
   if (!r) return false;
@@ -736,13 +742,13 @@ function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?
 
 function shiftScroll(s: VState, d: number, rec?: boolean): void {
   if (!d) return;
-  const c = relTop(s);
+  const c = relTop(s), ref = max(s.lt, s.cl);
   let base = c, dm = -1;
   // When rows shrink near the end, the browser has already clamped scrollTop
-  // to domMax; apply d against pre-clamp s.lt so we do not double-subtract.
-  if (!rec && d < 0 && c < s.lt) {
+  // to domMax; apply d against pre-clamp s.lt/s.cl so we do not double-subtract.
+  if (!rec && d < 0 && c < ref) {
     dm = domMax(s);
-    if (c >= dm - 1.5) base = s.lt;
+    if (c >= dm - 1.5) base = ref;
   }
   let t = base > 0 || s.p.an === ANCHOR_END ? max(0, base + d) : base;
   if (rec) { reconcileVp(s, true, true, t); t = s.lt; }
@@ -1096,7 +1102,7 @@ function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLEle
     gs: [], rm: new Map(), gw: new Map(), le: new Map(),
     me: plan.m === MODE_MEASURED ? mkMeasured(1, sp) : null,
     rl: { o: 0, lp: 0, ik: 0, td: false, rb: false },
-    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, ao: 0, pi: plan.an === ANCHOR_END, pf: 0,
+    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, ao: 0, pi: plan.an === ANCHOR_END, pf: 0, cl: 0, cf: 0,
     oy: 0, ox: 0, lt: 0, lx: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0, sb: 0, si: -1,
     handleEvent: onEv,
   };
@@ -1209,7 +1215,7 @@ function attach(s: VState): void {
 }
 
 function detach(s: VState): void {
-  cancelJump(s); clrPg(s); cAF(s.rf); s.rf = 0;
+  cancelJump(s); clrPg(s); clrCl(s); cAF(s.rf); s.rf = 0;
   if (s.me) mUnobs(s.me);
   if (s.sr) {
     bindEv(s, s.sr, false); s.rl.td = false; s.sr = null;
@@ -1244,6 +1250,10 @@ function schedScroll(s: VState, ev?: boolean): void {
     const dt = max(1, now - s.ts);
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
     s.pv = cur === 0 && s.lt > 0 ? s.lt : 0;
+    if (s.me && cur < s.lt) {
+      s.cl = max(s.cl, s.lt);
+      if (!s.cf) s.cf = rAF(() => { s.cf = 0; s.cl = 0; });
+    }
     s.lt = cur; s.ts = now;
     if (s.p.an === ANCHOR_END) s.pi = (maxP(s) - cur) <= 2;
     reconcileVp(s, false, false, cur);
@@ -1489,11 +1499,13 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
   if (s.me) {
     mObs(s.me, s.d, s.rm.values(), (da) => {
       if (s.di || s.su) return;
+      if (s.sa && !s.sc && !isOwnTop(s, relTop(s))) cancelJump(s);
       if (s.pi) {
         const cur = relTop(s);
         if (cur < domMax(s) - 2 && cur < s.lt - 2) s.pi = false;
       }
       if (!s.pi && !s.sc) shiftScroll(s, da);
+      clrCl(s);
       reconcileVp(s, true);
       if (s.pi) toBottom(s);
     }, () => s.ai);
@@ -1667,9 +1679,9 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
     await waitRend(s);
     if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
     if (s.me) {
-      let settled = false;
+      let settled = false, idle = 0;
       const vis = !!(s.el.clientWidth || s.el.clientHeight);
-      for (let pass = 0; pass < 8; pass++) {
+      for (let pass = 0; pass < 128; pass++) {
         let ch = false, da = 0;
         if (vis) {
           for (const row of s.rm.values()) {
@@ -1683,11 +1695,22 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
         const nt = totPx(s), cur = logTopOf(s), nl = alignTop(offOf(s, ci), szOf(s, ci), vh, align, cur, maxS(nt));
         const moved = abs(nl - cur) > 1 || !s.rm.has(ci);
         if (!ch && !moved) { settled = true; break; }
+        if (ch) idle = 0;
+        else if (++idle >= 4) break;
         if (moved) {
           const nrl = actRail(s, nt);
           writeTop(s, nrl ? railJump(nrl, nl, vh, nt) : nl);
         }
         reconcileVp(s, true);
+        if ((pass & 7) === 7) {
+          await new Promise<void>((res) => {
+            let id = 0;
+            const done = (): void => { if (s.rw === done) s.rw = null; if (id) { cAF(id); id = 0; } res(); };
+            s.rw = done;
+            id = rAF(done);
+          });
+          if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
+        }
         await waitRend(s);
         if (dead() || (s.sa && !isOwnTop(s, relTop(s)))) return false;
       }
