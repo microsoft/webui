@@ -337,12 +337,23 @@ impl<'a> RawSlot<'a, '_> {
 
     #[inline]
     fn field_or_insert(&mut self, key: &'a str, next: usize) -> usize {
-        match self.fields.binary_search_by(|&(k, _)| k.cmp(key)) {
-            Ok(pos) => self.fields[pos].1,
-            Err(pos) => {
-                self.fields.insert(pos, (key, next));
+        match self.fields.last() {
+            Some(&(last_key, child)) if last_key == key => child,
+            Some(&(last_key, _)) if last_key < key => {
+                self.fields.push((key, next));
                 next
             }
+            None => {
+                self.fields.push((key, next));
+                next
+            }
+            _ => match self.fields.binary_search_by(|&(k, _)| k.cmp(key)) {
+                Ok(pos) => self.fields[pos].1,
+                Err(pos) => {
+                    self.fields.insert(pos, (key, next));
+                    next
+                }
+            },
         }
     }
 
@@ -352,14 +363,6 @@ impl<'a> RawSlot<'a, '_> {
             .binary_search_by_key(&index, |&(k, _)| k)
             .ok()
             .map(|pos| self.indices[pos].1)
-    }
-
-    #[inline]
-    fn insert_index(&mut self, index: usize, child: usize) {
-        match self.indices.binary_search_by_key(&index, |&(k, _)| k) {
-            Ok(pos) => self.indices[pos].1 = child,
-            Err(pos) => self.indices.insert(pos, (index, child)),
-        }
     }
 }
 
@@ -378,9 +381,17 @@ fn build_raw_slots<'a, 's>(
     reads: &mut [Read<'a>],
     mut compact_lengths: bool,
 ) -> (Vec<RawSlot<'a, 's>>, bool) {
-    // Process shorter prefix paths before longer descendants so any whole-field
-    // parent read stops descendant traversal before allocating unused slots.
-    crate::small_sort::sort_by_key(reads, |read| read.path.len());
+    // Sort lexicographically by decoded field keys so both:
+    // 1. every shorter prefix path (whole-parent read) precedes its covered
+    //    descendants before any descendant slots are allocated, and
+    // 2. sibling keys arrive in sorted order, making `field_or_insert` O(1)
+    //    append without quadratic shifts on wide sibling selections.
+    crate::small_sort::sort_by(reads, |a, b| {
+        a.path
+            .iter()
+            .map(|f| protocol.str(f.key))
+            .cmp(b.path.iter().map(|f| protocol.str(f.key)))
+    });
     let mut slots = vec![RawSlot::default()];
     for read in reads.iter() {
         let mut parent = 0usize;
@@ -400,10 +411,10 @@ fn build_raw_slots<'a, 's>(
                 .max_encoded_key
                 .max(key.len().saturating_mul(6).saturating_add(2));
             let child = slots[parent].field_or_insert(key, next);
-            if let Some(i) = field.array_index_opt() {
-                slots[parent].insert_index(i as usize, child);
-            }
             if child == next {
+                if let Some(i) = field.array_index_opt() {
+                    slots[parent].indices.push((i as usize, child));
+                }
                 slots.push(RawSlot::default());
             }
             parent = child;
@@ -411,6 +422,12 @@ fn build_raw_slots<'a, 's>(
         }
         if !truncated {
             slots[parent].whole = true;
+        }
+    }
+    for slot in &mut slots {
+        if slot.indices.len() > 1 && !slot.indices.windows(2).all(|w| w[0].0 < w[1].0) {
+            crate::small_sort::sort_by_key(&mut slot.indices, |&(idx, _)| idx);
+            slot.indices.dedup_by_key(|&mut (idx, _)| idx);
         }
     }
     (slots, compact_lengths)
@@ -1047,5 +1064,107 @@ mod raw_slot_tests {
         );
         assert!(slots[1].whole);
         assert!(slots[1].fields.is_empty());
+    }
+
+    #[test]
+    fn build_raw_slots_handles_wide_mixed_depth_siblings_and_multi_digit_indices() {
+        let mut values = Vec::with_capacity(4_098);
+        for i in 0..2_048 {
+            values.push(HydrationReadPath {
+                path: vec![
+                    HydrationReadField {
+                        key: format!("a{i:04}"),
+                        array_index: None,
+                    },
+                    HydrationReadField {
+                        key: "id".to_string(),
+                        array_index: None,
+                    },
+                ],
+                truthy: false,
+            });
+            values.push(HydrationReadPath {
+                path: vec![HydrationReadField {
+                    key: format!("z{i:04}"),
+                    array_index: None,
+                }],
+                truthy: false,
+            });
+        }
+        for (k, idx) in [("10", 10), ("2", 2)] {
+            values.push(HydrationReadPath {
+                path: vec![
+                    HydrationReadField {
+                        key: "arr".to_string(),
+                        array_index: None,
+                    },
+                    HydrationReadField {
+                        key: k.to_string(),
+                        array_index: Some(idx),
+                    },
+                ],
+                truthy: false,
+            });
+        }
+        let mut ir = WebUIProtocol::new(HashMap::new());
+        ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+        ir.components.insert(
+            "x-card".to_string(),
+            webui_protocol::ComponentData {
+                has_client_template: true,
+                hydration_mode: StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        ir.hydration_reads.insert(
+            "x-card".to_string(),
+            HydrationReadPlan {
+                roots: vec![HydrationReadRoot {
+                    key: "msg".to_string(),
+                    node: 0,
+                    reaches_event: true,
+                }],
+                nodes: vec![HydrationReadNode {
+                    values,
+                    reads_event: true,
+                    ..Default::default()
+                }],
+                has_lazy_edges: false,
+            },
+        );
+        let proto = CompactProtocol::from_ir(&ir).unwrap();
+        let reads = crate::hydration_reads::select(
+            &proto,
+            ["x-card"].into_iter(),
+            KeyView::Borrowed(&[]),
+            false,
+        )
+        .unwrap()
+        .expect("selection");
+        let selectors = reads.get_root("msg").expect("root");
+        let mut expander = ScopeExpander {
+            protocol: &proto,
+            active_lazy: None,
+            verbatim_events: true,
+            todo: Vec::new(),
+            seen: HashSet::new(),
+        };
+        expander
+            .todo
+            .extend(selectors.iter().copied().map(Read::scope));
+        let (full, _) = expander.expand(0).unwrap();
+        assert!(!full);
+        let (slots, _) = build_raw_slots(&proto, &mut expander.todo, true);
+        assert_eq!(slots[0].fields.len(), 4_097);
+        assert!(slots[0].fields.windows(2).all(|w| w[0].0 < w[1].0));
+        let arr_slot = slots[0].get_field("arr").expect("arr slot");
+        assert_eq!(
+            slots[arr_slot]
+                .indices
+                .iter()
+                .map(|&(idx, _)| idx)
+                .collect::<Vec<_>>(),
+            vec![2, 10]
+        );
     }
 }
