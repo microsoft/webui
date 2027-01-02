@@ -130,19 +130,98 @@ fn replay_fuzz_protocol_decode_corpus() {
         .expect("committed seed_wushl02_message_masks.bin must decode as valid WUSHL02 v6 shell");
     assert!(!decoded_seed.directory.is_empty());
 
-    // Malformed WUSHL02 v6 shells: truncated header, allocation-bomb SEC_SHELL_META dir_len,
-    // unknown owner_shard, and truncated packed edge stream.
-    let shell_v6_header = |tail: &[u8]| {
-        let mut data = webui_protocol::shards::PROTOCOL_SHELL_MAGIC.to_vec();
-        data.extend_from_slice(
-            &webui_protocol::compact::PROTOCOL_SHELL_V2_VERSION.to_le_bytes(),
-        );
-        data.extend_from_slice(tail);
-        data
+    // Malformed WUSHL02 v6 shells wrapped in the valid v6 catalog prefix from
+    // `seed_wushl02_message_masks.bin`, replacing only section `0x11` (`SEC_SHELL_META`)
+    // so every crafted payload actually reaches `decode_shell_meta` / `decode_directory_meta` /
+    // `decode_packed_edges` and triggers the expected rejection.
+    let catalog_prefix = {
+        let mut pos = 12usize; // 8-byte magic + 2-byte version + 2-byte flags
+        let mut meta_start = None;
+        while pos < shell_seed.len() {
+            let sec_id = shell_seed[pos];
+            if sec_id == 0x11 {
+                meta_start = Some(pos);
+                break;
+            }
+            pos += 1;
+            let mut sec_len = 0usize;
+            let mut shift = 0u32;
+            loop {
+                let b = shell_seed[pos];
+                pos += 1;
+                sec_len |= usize::from(b & 0x7f) << shift;
+                if (b & 0x80) == 0 {
+                    break;
+                }
+                shift += 7;
+            }
+            pos += sec_len;
+        }
+        let end = meta_start.expect("v6 shell seed must contain SEC_SHELL_META (0x11)");
+        shell_seed[..end].to_vec()
     };
-    seeds.push(shell_v6_header(b"\x00\x00\x10\x08\x00\x00\x00\xff\xff\xff\xff\x0f"));
-    seeds.push(shell_v6_header(b"\x00\x00\x10\x08\x00\x00\x00\x02\x00\x09\x00\x00"));
-    seeds.push(shell_v6_header(b"\x00\x00\x10\x09\x00\x00\x00\x01\x00\x00\x01\x05\xff"));
+    let wrap_shell_meta = |meta_payload: &[u8]| {
+        let mut out = catalog_prefix.clone();
+        out.push(0x11); // SEC_SHELL_META
+        let mut n = meta_payload.len();
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+        out.extend_from_slice(meta_payload);
+        out
+    };
+    // 1. Oversized dir_len allocation bomb (sflags=0, entry_slot=0, shard_len=0, dir_len=u32::MAX)
+    let bad_dir_len = wrap_shell_meta(&[0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x0f]);
+    let err = webui_protocol::shards::decode_protocol_shell(&bad_dir_len)
+        .expect_err("oversized dir_len must fail")
+        .to_string();
+    assert!(
+        err.contains("unexpected end of WUP2 stream"),
+        "expected UnexpectedEof on oversized dir_len, got: {err}"
+    );
+    seeds.push(bad_dir_len);
+
+    // 2. Unknown owner_shard (> shard_len=0)
+    let bad_owner = wrap_shell_meta(&[0x00, 0x00, 0x00, 0x02, 0x00, 0x09, 0x00, 0x00, 1, 1, 0, 0]);
+    let err = webui_protocol::shards::decode_protocol_shell(&bad_owner)
+        .expect_err("unknown owner_shard must fail")
+        .to_string();
+    assert!(
+        err.contains("out-of-bounds"),
+        "expected OutOfBoundsId on unknown owner_shard, got: {err}"
+    );
+    seeds.push(bad_owner);
+
+    // 3. Oversized edge_count allocation bomb
+    let bad_edge_cnt = wrap_shell_meta(&[
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 1, 1, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00,
+    ]);
+    let err = webui_protocol::shards::decode_protocol_shell(&bad_edge_cnt)
+        .expect_err("oversized edge_count must fail")
+        .to_string();
+    assert!(
+        err.contains("unexpected end of WUP2 stream"),
+        "expected UnexpectedEof on oversized edge_count, got: {err}"
+    );
+    seeds.push(bad_edge_cnt);
+
+    // 4. Truncated packed edge stream (1 edge with non-outlet kind missing operand varint)
+    let bad_edge_eof =
+        wrap_shell_meta(&[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 1, 1, 1, 0, 0x00]);
+    let err = webui_protocol::shards::decode_protocol_shell(&bad_edge_eof)
+        .expect_err("truncated packed edge must fail")
+        .to_string();
+    assert!(
+        err.contains("unexpected end of WUP2 stream"),
+        "expected UnexpectedEof on truncated packed edge, got: {err}"
+    );
+    seeds.push(bad_edge_eof);
     for data in seeds {
         if let Ok(compact) = CompactProtocol::from_bytes(&data) {
             let _ = compact.body.message_masks();

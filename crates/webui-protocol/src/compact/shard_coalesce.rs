@@ -13,12 +13,11 @@ use std::collections::{HashMap, HashSet};
 
 use super::encode::{
     count_fragment_list_strings, count_fragment_list_strings_body_only,
-    count_shell_external_route_boundary_strings, encoded_bucket_wire_len,
+    count_shell_external_route_boundary_strings, BucketMeasureIndex,
 };
 use super::encode_tables::collect_catalog_strings;
 use super::raw_dedup::{
-    collect_attr_template_slots, leading_doctype_token_end, preceded_by_streaming_root,
-    slot_has_shadow_styles,
+    collect_attr_template_slots, preceded_by_streaming_root, slot_has_shadow_styles,
 };
 use super::string_pool::StringPoolBuilder;
 use crate::ir::web_ui_fragment::Fragment;
@@ -34,13 +33,15 @@ use crate::WebUIFragment;
 /// `shard_buckets[1..]` are isolated non-shell shards. Every shard's candidate
 /// coalescing is committed only when it strictly shrinks the complete encoded
 /// bucket payload (`SEC_BODY_BLOCK` for non-shell shards, or full catalog +
-/// shell body sections for the shell bucket).
+/// shell body sections including all external routes/boundaries for the shell
+/// bucket).
 pub fn coalesce_unshared_raw_for_shards(
     ir: &WebUIProtocol,
     shard_buckets: &[Vec<&str>],
     entry_id: Option<&str>,
 ) -> HashMap<String, FragmentList> {
     let attr_templates = collect_attr_template_slots(ir);
+    let mut measure_index: Option<BucketMeasureIndex<'_>> = None;
     let mut overrides = HashMap::new();
     for (bucket_idx, shard_slot_ids) in shard_buckets.iter().enumerate() {
         if !shard_slot_ids.is_empty() {
@@ -48,7 +49,7 @@ pub fn coalesce_unshared_raw_for_shards(
                 ir,
                 (bucket_idx == 0, entry_id),
                 shard_slot_ids,
-                &attr_templates,
+                (&attr_templates, &mut measure_index),
                 &mut overrides,
             );
         }
@@ -56,11 +57,11 @@ pub fn coalesce_unshared_raw_for_shards(
     overrides
 }
 
-fn coalesce_shard_bucket(
-    ir: &WebUIProtocol,
-    (is_shell, entry_id): (bool, Option<&str>),
-    shard_slot_ids: &[&str],
-    attr_templates: &HashSet<&str>,
+fn coalesce_shard_bucket<'a>(
+    ir: &'a WebUIProtocol,
+    (is_shell, entry_id): (bool, Option<&'a str>),
+    shard_slot_ids: &[&'a str],
+    (attr_templates, measure_index): (&HashSet<&str>, &mut Option<BucketMeasureIndex<'a>>),
     overrides: &mut HashMap<String, FragmentList>,
 ) {
     let pool_counts = build_shard_pool_counts(ir, is_shell, shard_slot_ids, entry_id);
@@ -85,17 +86,19 @@ fn coalesce_shard_bucket(
         return;
     }
 
+    // Build global index once per coalescing pass and reuse across all buckets.
+    if measure_index.is_none() {
+        *measure_index = BucketMeasureIndex::new(ir, entry_id);
+    }
+    let Some(index) = measure_index.as_ref() else {
+        return;
+    };
+
     // Compare complete encoded wire bytes before and after coalescing for every
-    // pool size (catches both prefix-sharing threshold crossings and StrId
-    // 127 -> 128 varint bumps on signals, attributes, or catalog tables).
-    let before = encoded_bucket_wire_len(ir, is_shell, shard_slot_ids, None, entry_id);
-    let after = encoded_bucket_wire_len(
-        ir,
-        is_shell,
-        shard_slot_ids,
-        Some(&bucket_overrides),
-        entry_id,
-    );
+    // pool size (catches prefix-sharing threshold crossings and StrId 127 -> 128
+    // varint bumps on signals, attributes, catalog tables, and external routes/boundaries).
+    let before = index.encoded_bucket_wire_len(is_shell, shard_slot_ids, None);
+    let after = index.encoded_bucket_wire_len(is_shell, shard_slot_ids, Some(&bucket_overrides));
     if matches!((before, after), (Some(b), Some(a)) if a < b) {
         overrides.extend(bucket_overrides);
     }
@@ -108,6 +111,7 @@ fn coalesce_slot_raw_ops(
     let mut merged: Vec<WebUIFragment> = Vec::with_capacity(list.fragments.len());
     let mut prev_can_merge = false;
     let mut did_merge = false;
+    let mut leading_doctype = DoctypePrefixState::Start;
 
     for (idx, frag) in list.fragments.iter().enumerate() {
         if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
@@ -119,12 +123,26 @@ fn coalesce_slot_raw_ops(
                     fragment: Some(Fragment::Raw(prev)),
                 }) = merged.last_mut()
                 {
-                    if !(is_leading && merge_changes_leading_doctype(&prev.value, &raw.value)) {
+                    if is_leading {
+                        let next_state = leading_doctype.advance(raw.value.as_bytes());
+                        let creates_doctype =
+                            !matches!(leading_doctype, DoctypePrefixState::Complete)
+                                && matches!(next_state, DoctypePrefixState::Complete);
+                        if !creates_doctype {
+                            leading_doctype = next_state;
+                            prev.value.push_str(&raw.value);
+                            did_merge = true;
+                            continue;
+                        }
+                    } else {
                         prev.value.push_str(&raw.value);
                         did_merge = true;
                         continue;
                     }
                 }
+            }
+            if merged.is_empty() {
+                leading_doctype = leading_doctype.advance(raw.value.as_bytes());
             }
             merged.push(frag.clone());
             prev_can_merge = !after_streaming_root && is_singleton;
@@ -140,16 +158,83 @@ fn coalesce_slot_raw_ops(
     })
 }
 
-/// Preserve leading `Raw` boundaries when merging `prev + next` at `fragments[0]`
-/// would alter `doctype_prefix_end` recognition compared to the monolithic IR.
-fn merge_changes_leading_doctype(prev: &str, next: &str) -> bool {
-    if leading_doctype_token_end(prev.as_bytes()).is_some() {
-        return false;
+/// Incremental, zero-allocation leading-`<!DOCTYPE ...>` classifier matching
+/// `raw_dedup::leading_doctype_token_end` in O(1) amortized time across merged
+/// `Raw` chunks. Ordinary HTML enters `Impossible` within 1–2 bytes so later
+/// merges take a constant-time fast path without copying accumulated strings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DoctypePrefixState {
+    Start,
+    LeadingWs,
+    MatchingKeyword(u8),
+    AfterKeyword,
+    ScanningTagEnd { quote: u8 },
+    Complete,
+    Impossible,
+}
+
+impl DoctypePrefixState {
+    fn advance(mut self, bytes: &[u8]) -> Self {
+        if bytes.is_empty() || matches!(self, Self::Complete | Self::Impossible) {
+            return self;
+        }
+        let mut i = 0usize;
+        if matches!(self, Self::Start) {
+            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                i = 3;
+            }
+            self = Self::LeadingWs;
+        }
+        while i < bytes.len() {
+            let b = bytes[i];
+            match self {
+                Self::LeadingWs => {
+                    if !b.is_ascii_whitespace() {
+                        self = if b == b'<' {
+                            Self::MatchingKeyword(1)
+                        } else {
+                            return Self::Impossible;
+                        };
+                    }
+                }
+                Self::MatchingKeyword(matched) => {
+                    let expected = b"<!doctype"[matched as usize];
+                    if !b.eq_ignore_ascii_case(&expected) {
+                        return Self::Impossible;
+                    }
+                    self = if matched + 1 == 9 {
+                        Self::AfterKeyword
+                    } else {
+                        Self::MatchingKeyword(matched + 1)
+                    };
+                }
+                Self::AfterKeyword => {
+                    if b == b'>' {
+                        return Self::Complete;
+                    }
+                    if b.is_ascii_whitespace() {
+                        self = Self::ScanningTagEnd { quote: 0 };
+                    } else {
+                        return Self::Impossible;
+                    }
+                }
+                Self::ScanningTagEnd { quote } => {
+                    if quote != 0 {
+                        if b == quote {
+                            self = Self::ScanningTagEnd { quote: 0 };
+                        }
+                    } else if b == b'"' || b == b'\'' {
+                        self = Self::ScanningTagEnd { quote: b };
+                    } else if b == b'>' {
+                        return Self::Complete;
+                    }
+                }
+                Self::Start | Self::Complete | Self::Impossible => return self,
+            }
+            i += 1;
+        }
+        self
     }
-    let mut combined = String::with_capacity(prev.len() + next.len());
-    combined.push_str(prev);
-    combined.push_str(next);
-    leading_doctype_token_end(combined.as_bytes()).is_some()
 }
 
 fn build_shard_pool_counts(
@@ -187,7 +272,8 @@ fn build_shard_pool_counts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ConditionExpr;
+    use crate::compact::raw_dedup::leading_doctype_token_end;
+    use crate::{ConditionExpr, WebUIFragmentRoute};
 
     #[test]
     fn coalesces_shard_singleton_adjacent_raw_ops() {
@@ -349,7 +435,9 @@ mod tests {
             },
         );
         let proto = WebUIProtocol::new(fragments);
-        let before = encoded_bucket_wire_len(&proto, false, &["shard-a"], None, None)
+        let index = BucketMeasureIndex::new(&proto, None).expect("index");
+        let before = index
+            .encoded_bucket_wire_len(false, &["shard-a"], None)
             .expect("before wire len");
         // Verify the merged candidate actually enlarges the encoded body because
         // `z9_ab` jumps ahead of `z0_hot`, bumping `z0_hot` from StrId(127) to StrId(128).
@@ -358,9 +446,9 @@ mod tests {
             coalesce_slot_raw_ops(&proto.fragments["shard-a"], &pool_counts).expect("candidate");
         let mut forced = HashMap::new();
         forced.insert("shard-a".to_string(), merged);
-        let after_forced =
-            encoded_bucket_wire_len(&proto, false, &["shard-a"], Some(&forced), None)
-                .expect("after forced wire len");
+        let after_forced = index
+            .encoded_bucket_wire_len(false, &["shard-a"], Some(&forced))
+            .expect("after forced wire len");
         assert!(
             after_forced >= before,
             "fixture must trigger a StrId frequency-tier wire regression (before={before}, after={after_forced})"
@@ -371,6 +459,140 @@ mod tests {
         assert!(
             !overrides.contains_key("shard-a"),
             "coalescing must reject merges that enlarge the encoded body via StrId tier shift"
+        );
+    }
+
+    #[test]
+    fn doctype_prefix_state_matches_leading_doctype_token_end_across_all_splits() {
+        let samples = [
+            "<!DOCTYPE html><div>hi</div>",
+            "\u{FEFF}  \n<!doctype HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"a>b\"><div>x</div>",
+            "   \u{FEFF}<!DOCTYPE html>",
+            "<!DOCTYPE>ok",
+            "<!DOCTYPEfoo>ok",
+            "<div class=\"ordinary\"><span>hello</span></div>",
+        ];
+        for sample in samples {
+            let expected = leading_doctype_token_end(sample.as_bytes()).is_some();
+            for (split_idx, _) in sample.char_indices() {
+                let (a, b) = sample.split_at(split_idx);
+                let s = DoctypePrefixState::Start
+                    .advance(a.as_bytes())
+                    .advance(b.as_bytes());
+                assert_eq!(
+                    s == DoctypePrefixState::Complete,
+                    expected,
+                    "mismatch on 2-way split `{a}` + `{b}`"
+                );
+            }
+        }
+        // Multi-chunk split `<!D` + `OC` + `TYPE html>`: first two may merge to `<!DOC`,
+        // third must NOT merge into `fragments[0]`.
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "doc".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::raw("<!D"),
+                    WebUIFragment::raw("OC"),
+                    WebUIFragment::raw("TYPE html><p>hi</p>"),
+                ],
+            },
+        );
+        let proto = WebUIProtocol::new(fragments);
+        let overrides = coalesce_unshared_raw_for_shards(&proto, &[vec!["doc"]], Some("doc"));
+        if let Some(list) = overrides.get("doc") {
+            let Some(Fragment::Raw(first)) = list.fragments[0].fragment.as_ref() else {
+                panic!("expected leading Raw");
+            };
+            assert!(
+                leading_doctype_token_end(first.value.as_bytes()).is_none(),
+                "multi-chunk merge must never create a leading doctype on fragments[0]"
+            );
+        }
+        // Ordinary HTML enters `Impossible` immediately on `<d`.
+        assert_eq!(
+            DoctypePrefixState::Start.advance(b"<div>hello</div>"),
+            DoctypePrefixState::Impossible
+        );
+    }
+
+    #[test]
+    fn rejects_shell_coalescing_when_external_route_metadata_tier_bump_enlarges_shell() {
+        // Fill 1-byte varint tier (1..=127) in the SHELL StringPool with 125 hot signals
+        // (`k000..k124`, count 16 each) + `shell-root` (1 named_root + 15 external route
+        // targets = count 16) = 126 strings at count 16. Give external route path `z0_ext`
+        // count 15 (referenced ONLY in `ext-shard-slot` -> `StrId(127)` = 1-byte varint)
+        // and `z9_ab` count 15 in `shell-root` (`StrId(128)`), plus singleton `Raw("z9_") + Raw("ab")`.
+        // Merging bumps `z9_ab` from 15 to 16, pushing `z0_ext` from `StrId(127)` to `StrId(128)`
+        // across all 15 external routes (+15 bytes in SEC_ROUTES > ~9 bytes saved in shell body)!
+        let mut shell_frags = Vec::new();
+        for i in 0..125 {
+            let s = format!("k{i:03}");
+            for _ in 0..16 {
+                shell_frags.push(WebUIFragment::signal(s.clone(), false));
+            }
+        }
+        for _ in 0..15 {
+            shell_frags.push(WebUIFragment::raw("z9_ab"));
+        }
+        shell_frags.push(WebUIFragment::raw("z9_"));
+        shell_frags.push(WebUIFragment::raw("ab"));
+
+        let mut ext_frags = Vec::new();
+        for _ in 0..15 {
+            ext_frags.push(WebUIFragment {
+                fragment: Some(Fragment::Route(Box::new(WebUIFragmentRoute {
+                    path: "z0_ext".to_string(),
+                    fragment_id: "shell-root".to_string(),
+                    ..Default::default()
+                }))),
+            });
+        }
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "shell-root".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: shell_frags,
+            },
+        );
+        fragments.insert(
+            "ext-shard-slot".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: ext_frags,
+            },
+        );
+        let proto = WebUIProtocol::new(fragments);
+        let index = BucketMeasureIndex::new(&proto, Some("shell-root")).expect("index");
+        let before = index
+            .encoded_bucket_wire_len(true, &["shell-root"], None)
+            .expect("before shell wire len");
+        let pool_counts =
+            build_shard_pool_counts(&proto, true, &["shell-root"], Some("shell-root"));
+        let merged =
+            coalesce_slot_raw_ops(&proto.fragments["shell-root"], &pool_counts).expect("candidate");
+        let mut forced = HashMap::new();
+        forced.insert("shell-root".to_string(), merged);
+        let after_forced = index
+            .encoded_bucket_wire_len(true, &["shell-root"], Some(&forced))
+            .expect("after forced shell wire len");
+        assert!(
+            after_forced >= before,
+            "external route metadata tier shift must enlarge full shell wire (before={before}, after={after_forced})"
+        );
+
+        let overrides = coalesce_unshared_raw_for_shards(
+            &proto,
+            &[vec!["shell-root"], vec!["ext-shard-slot"]],
+            Some("shell-root"),
+        );
+        assert!(
+            !overrides.contains_key("shell-root"),
+            "shell coalescing must reject merges whose external route/boundary StrId bump enlarges the shell"
         );
     }
 }

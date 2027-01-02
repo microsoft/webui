@@ -931,133 +931,42 @@ pub(crate) fn lower_sharded_protocol(
 
     // Lower ALL global routes and boundaries into the shell context first so every
     // shard op references the exact same global `Route` / `Boundary` index.
-    let mut shell_ctx = LowerBodyCtx {
+    let mut shell_ctx = new_lower_body_ctx(
         ir,
-        frag_slots: &frag_slots,
-        comp_ids: &comp_ids,
-        str_ids: &shell_str_ids,
-        conds: CondPoolBuilder::new(),
-        ops: Vec::new(),
-        slot_offsets: Vec::with_capacity(shell_indexed.len() + 1),
-        slot_flags: Vec::with_capacity(shell_indexed.len()),
-        for_loops: Vec::new(),
-        attr_ext: Vec::new(),
-        messages: Vec::new(),
-        message_args: Vec::new(),
-        plugin_blob: Vec::new(),
-        virtual_configs: Vec::new(),
-        routes: Vec::new(),
-        route_children: Vec::new(),
-        route_tags: Vec::new(),
-        boundaries: Vec::new(),
-        precomputed_routes: None,
-        precomputed_boundaries: None,
-    };
-
-    let mut route_idx_by_pos: HashMap<(usize, usize), u32> = HashMap::new();
-    let mut boundary_idx_by_decl: HashMap<u32, u32> = HashMap::new();
-    for (slot, id) in sorted_ids.iter().enumerate() {
-        let Some(list) = ir.fragments.get(id.as_str()) else {
-            continue;
-        };
-        for (op_pos, item) in list.fragments.iter().enumerate() {
-            match item.fragment.as_ref() {
-                Some(Fragment::Route(r)) => {
-                    let idx = shell_ctx.lower_route_tree(r)?;
-                    route_idx_by_pos.insert((slot, op_pos), idx);
-                }
-                Some(Fragment::Boundary(b)) => {
-                    let idx = shell_ctx.lower_boundary_record(b)?;
-                    boundary_idx_by_decl.insert(b.declaration_id, idx);
-                }
-                _ => {}
-            }
-        }
-    }
+        (&frag_slots, &comp_ids, &shell_str_ids),
+        shell_indexed.len(),
+    );
+    let (route_idx_by_pos, boundary_idx_by_decl) = lower_global_routes_and_boundaries(
+        &mut shell_ctx,
+        sorted_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (i, id.as_str())),
+        None,
+    )?;
 
     // Now lower shell-owned slots referencing the precomputed global routes & boundaries.
     shell_ctx.precomputed_routes = Some(&route_idx_by_pos);
     shell_ctx.precomputed_boundaries = Some(&boundary_idx_by_decl);
     shell_ctx.lower_indexed_slots(&shell_indexed)?;
-    let (shell_cond_tape, shell_cond_offsets) = shell_ctx.conds.finish();
 
-    let mut named_roots: Vec<(StrId, FragId)> = sorted_ids
-        .iter()
-        .enumerate()
-        .filter(|(_, k)| named_set.contains(k.as_str()))
-        .map(|(i, k)| {
-            (
-                sid(&shell_str_ids, k),
-                FragId(u32::try_from(i).unwrap_or(0)),
-            )
-        })
-        .collect();
-    named_roots.sort_unstable_by(|a, b| shell_strings.get(a.0).cmp(shell_strings.get(b.0)));
-
-    let shell_body = CompactBodyBlock {
-        strings: shell_strings,
-        prop_name_overrides: shell_prop_overrides,
-        slot_offsets: if shell_indexed.is_empty() {
-            Box::default()
-        } else {
-            shell_ctx.slot_offsets.into_boxed_slice()
-        },
-        slot_flags: shell_ctx.slot_flags.into_boxed_slice(),
-        ops: shell_ctx.ops.into_boxed_slice(),
-        for_loops: shell_ctx.for_loops.into_boxed_slice(),
-        attr_ext: shell_ctx.attr_ext.into_boxed_slice(),
-        messages: shell_ctx.messages.into_boxed_slice(),
-        message_args: shell_ctx.message_args.into_boxed_slice(),
-        cond_tape: shell_cond_tape,
-        cond_offsets: shell_cond_offsets,
-        plugin_blob: shell_ctx.plugin_blob.into_boxed_slice(),
-        virtual_configs: shell_ctx.virtual_configs.into_boxed_slice(),
-    };
-
-    let (components, component_keys) = lower_components(ir, &comp_keys, &shell_str_ids)?;
-    let (style_closures, style_closure_tags, style_closure_chunks) =
-        lower_style_closures(ir, &shell_str_ids)?;
-    let (style_chunks, style_chunk_tags) = lower_style_chunks(ir, &shell_str_ids)?;
-    let (client_fragments, client_frag_deps, client_frag_state_keys) =
-        lower_client_fragments(ir, &shell_str_ids)?;
-    let hydration_reads = lower_hydration_reads(ir, &comp_ids, &shell_str_ids)?;
-    let (asset_style_preloads, asset_style_hrefs) = lower_asset_preloads(ir, &shell_str_ids)?;
-    let tokens: Box<[StrId]> = ir.tokens.iter().map(|t| sid(&shell_str_ids, t)).collect();
-    let module_preloads: Box<[StrId]> = ir
-        .module_preloads
-        .iter()
-        .map(|m| sid(&shell_str_ids, m))
-        .collect();
-
-    let catalog = CompactProtocol {
-        build_id: ir.build_id.as_str().into(),
-        asset_base: ir.asset_base.as_str().into(),
-        css_strategy: CssStrategy::try_from(ir.css_strategy).unwrap_or_default(),
-        initial_state_strategy: InitialStateStrategy::try_from(ir.initial_state_strategy)
-            .unwrap_or_default(),
-        component_render_css: sid(&shell_str_ids, &ir.component_render_css),
-        body: shell_body,
-        named_roots: named_roots.into_boxed_slice(),
-        components,
-        component_keys,
-        routes: shell_ctx.routes.into_boxed_slice(),
-        route_children: shell_ctx.route_children.into_boxed_slice(),
-        route_tags: shell_ctx.route_tags.into_boxed_slice(),
-        boundaries: shell_ctx.boundaries.into_boxed_slice(),
-        tokens,
-        module_preloads,
-        style_closures,
-        style_closure_tags,
-        style_closure_chunks,
-        style_chunks,
-        style_chunk_tags,
-        client_fragments,
-        client_frag_deps,
-        client_frag_state_keys,
-        hydration_reads,
-        asset_style_preloads,
-        asset_style_hrefs,
-    };
+    let catalog = assemble_shell_catalog(
+        ir,
+        shell_ctx,
+        (
+            shell_strings,
+            shell_prop_overrides,
+            shell_indexed.is_empty(),
+        ),
+        (&comp_keys, &comp_ids, &shell_str_ids),
+        (
+            sorted_ids
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (i, id.as_str())),
+            &named_set,
+        ),
+    )?;
 
     // Lower each non-shell shard into its own isolated StringPool + CompactBodyBlock.
     let mut shard_bodies = Vec::with_capacity(shard_count);
@@ -1076,49 +985,11 @@ pub(crate) fn lower_sharded_protocol(
             }
         }
         let (strings, str_ids, prop_name_overrides) = spb.finish()?;
-        let mut ctx = LowerBodyCtx {
-            ir,
-            frag_slots: &frag_slots,
-            comp_ids: &comp_ids,
-            str_ids: &str_ids,
-            conds: CondPoolBuilder::new(),
-            ops: Vec::new(),
-            slot_offsets: Vec::with_capacity(indexed.len() + 1),
-            slot_flags: Vec::with_capacity(indexed.len()),
-            for_loops: Vec::new(),
-            attr_ext: Vec::new(),
-            messages: Vec::new(),
-            message_args: Vec::new(),
-            plugin_blob: Vec::new(),
-            virtual_configs: Vec::new(),
-            routes: Vec::new(),
-            route_children: Vec::new(),
-            route_tags: Vec::new(),
-            boundaries: Vec::new(),
-            precomputed_routes: Some(&route_idx_by_pos),
-            precomputed_boundaries: Some(&boundary_idx_by_decl),
-        };
+        let mut ctx = new_lower_body_ctx(ir, (&frag_slots, &comp_ids, &str_ids), indexed.len());
+        ctx.precomputed_routes = Some(&route_idx_by_pos);
+        ctx.precomputed_boundaries = Some(&boundary_idx_by_decl);
         ctx.lower_indexed_slots(&indexed)?;
-        let (cond_tape, cond_offsets) = ctx.conds.finish();
-        let body = CompactBodyBlock {
-            strings,
-            prop_name_overrides,
-            slot_offsets: if indexed.is_empty() {
-                Box::default()
-            } else {
-                ctx.slot_offsets.into_boxed_slice()
-            },
-            slot_flags: ctx.slot_flags.into_boxed_slice(),
-            ops: ctx.ops.into_boxed_slice(),
-            for_loops: ctx.for_loops.into_boxed_slice(),
-            attr_ext: ctx.attr_ext.into_boxed_slice(),
-            messages: ctx.messages.into_boxed_slice(),
-            message_args: ctx.message_args.into_boxed_slice(),
-            cond_tape,
-            cond_offsets,
-            plugin_blob: ctx.plugin_blob.into_boxed_slice(),
-            virtual_configs: ctx.virtual_configs.into_boxed_slice(),
-        };
+        let body = finish_body_block(ctx, strings, prop_name_overrides, indexed.is_empty());
         shard_bodies.push((global_slots, body));
     }
 
@@ -1130,92 +1001,155 @@ pub(crate) fn lower_sharded_protocol(
     })
 }
 
-/// Measure the exact encoded wire byte length of one shard bucket's payload
-/// (`SEC_BODY_BLOCK` for non-shell shards, or full protocol catalog + shell
-/// body sections for shell bucket `0`), optionally substituting `overrides` for
-/// mutated slots.
-pub(crate) fn encoded_bucket_wire_len(
-    ir: &WebUIProtocol,
-    is_shell: bool,
-    slot_ids: &[&str],
-    overrides: Option<&HashMap<String, FragmentList>>,
-    entry_id: Option<&str>,
-) -> Option<usize> {
-    let mut frag_keys: Vec<&str> = ir.fragments.keys().map(String::as_str).collect();
-    let named_set = ir.named_root_ids_with_entry(entry_id);
-    frag_keys.sort_unstable_by(|a, b| {
-        let a_named = named_set.contains(a);
-        let b_named = named_set.contains(b);
-        b_named.cmp(&a_named).then_with(|| a.cmp(b))
-    });
-    let mut frag_slots: HashMap<&str, FragId> = HashMap::with_capacity(frag_keys.len());
-    for (i, &k) in frag_keys.iter().enumerate() {
-        frag_slots.insert(k, FragId(u32::try_from(i).ok()?));
-    }
-    let mut comp_keys: Vec<&str> = ir.components.keys().map(String::as_str).collect();
-    comp_keys.sort_unstable();
-    let mut comp_ids: HashMap<&str, CompId> = HashMap::with_capacity(comp_keys.len());
-    for (i, &k) in comp_keys.iter().enumerate() {
-        comp_ids.insert(k, CompId(u32::try_from(i).ok()?));
-    }
+type GlobalMetadataMaps = (HashMap<(usize, usize), u32>, HashMap<u32, u32>);
 
-    let (spb, indexed) = collect_bucket_pool_and_slots(
+type LowerCtxTables<'a> = (
+    &'a HashMap<&'a str, FragId>,
+    &'a HashMap<&'a str, CompId>,
+    &'a HashMap<String, StrId>,
+);
+
+fn new_lower_body_ctx<'a>(
+    ir: &'a WebUIProtocol,
+    (frag_slots, comp_ids, str_ids): LowerCtxTables<'a>,
+    slot_cap: usize,
+) -> LowerBodyCtx<'a> {
+    LowerBodyCtx {
         ir,
-        (is_shell, &named_set, &frag_keys, &frag_slots),
-        slot_ids,
-        overrides,
-    );
-    let (strings, str_ids, prop_name_overrides) = spb.finish().ok()?;
-    let tables = BucketTables {
-        frag_slots: &frag_slots,
-        comp_ids: &comp_ids,
-        str_ids: &str_ids,
-    };
-    let (body, routes, route_children, route_tags, boundaries) = lower_bucket_body(
-        ir,
-        &tables,
+        frag_slots,
+        comp_ids,
+        str_ids,
+        conds: CondPoolBuilder::new(),
+        ops: Vec::new(),
+        slot_offsets: Vec::with_capacity(slot_cap + 1),
+        slot_flags: Vec::with_capacity(slot_cap),
+        for_loops: Vec::new(),
+        attr_ext: Vec::new(),
+        messages: Vec::new(),
+        message_args: Vec::new(),
+        plugin_blob: Vec::new(),
+        virtual_configs: Vec::new(),
+        routes: Vec::new(),
+        route_children: Vec::new(),
+        route_tags: Vec::new(),
+        boundaries: Vec::new(),
+        precomputed_routes: None,
+        precomputed_boundaries: None,
+    }
+}
+
+fn finish_body_block(
+    ctx: LowerBodyCtx<'_>,
+    strings: super::string_pool::StringPool,
+    prop_name_overrides: Box<[StrId]>,
+    empty_slots: bool,
+) -> CompactBodyBlock {
+    let (cond_tape, cond_offsets) = ctx.conds.finish();
+    CompactBodyBlock {
         strings,
         prop_name_overrides,
-        &BucketSlots {
-            indexed: &indexed,
-            overrides,
+        slot_offsets: if empty_slots {
+            Box::default()
+        } else {
+            ctx.slot_offsets.into_boxed_slice()
         },
-    )?;
-
-    let mut buf = Vec::new();
-    if !is_shell {
-        encode_body_block(&body, &mut buf).ok()?;
-        return Some(buf.len());
+        slot_flags: ctx.slot_flags.into_boxed_slice(),
+        ops: ctx.ops.into_boxed_slice(),
+        for_loops: ctx.for_loops.into_boxed_slice(),
+        attr_ext: ctx.attr_ext.into_boxed_slice(),
+        messages: ctx.messages.into_boxed_slice(),
+        message_args: ctx.message_args.into_boxed_slice(),
+        cond_tape,
+        cond_offsets,
+        plugin_blob: ctx.plugin_blob.into_boxed_slice(),
+        virtual_configs: ctx.virtual_configs.into_boxed_slice(),
     }
-    let named_roots: Box<[(StrId, FragId)]> = frag_keys
-        .iter()
-        .enumerate()
-        .filter(|(_, k)| named_set.contains(**k))
-        .map(|(i, k)| (sid(&str_ids, k), FragId(u32::try_from(i).unwrap_or(0))))
+}
+
+fn lower_global_routes_and_boundaries<'a>(
+    ctx: &mut LowerBodyCtx<'_>,
+    slots: impl Iterator<Item = (usize, &'a str)>,
+    overrides: Option<&HashMap<String, FragmentList>>,
+) -> std::result::Result<GlobalMetadataMaps, WupError> {
+    let mut route_idx_by_pos: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut boundary_idx_by_decl: HashMap<u32, u32> = HashMap::new();
+    for (slot, id) in slots {
+        let Some(list) = overrides
+            .and_then(|map| map.get(id))
+            .or_else(|| ctx.ir.fragments.get(id))
+        else {
+            continue;
+        };
+        for (op_pos, item) in list.fragments.iter().enumerate() {
+            match item.fragment.as_ref() {
+                Some(Fragment::Route(r)) => {
+                    let idx = ctx.lower_route_tree(r)?;
+                    route_idx_by_pos.insert((slot, op_pos), idx);
+                }
+                Some(Fragment::Boundary(b)) => {
+                    let idx = ctx.lower_boundary_record(b)?;
+                    boundary_idx_by_decl.insert(b.declaration_id, idx);
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((route_idx_by_pos, boundary_idx_by_decl))
+}
+
+type ShellCatalogTables<'a> = (
+    &'a [&'a str],
+    &'a HashMap<&'a str, CompId>,
+    &'a HashMap<String, StrId>,
+);
+
+fn assemble_shell_catalog<'a>(
+    ir: &'a WebUIProtocol,
+    shell_ctx: LowerBodyCtx<'_>,
+    (shell_strings, shell_prop_overrides, empty_slots): (
+        super::string_pool::StringPool,
+        Box<[StrId]>,
+        bool,
+    ),
+    (comp_keys, comp_ids, shell_str_ids): ShellCatalogTables<'a>,
+    (slots, named_set): (impl Iterator<Item = (usize, &'a str)>, &HashSet<&'a str>),
+) -> std::result::Result<CompactProtocol, WupError> {
+    let mut named_roots: Vec<(StrId, FragId)> = slots
+        .filter(|(_, k)| named_set.contains(k))
+        .map(|(i, k)| (sid(shell_str_ids, k), FragId(u32::try_from(i).unwrap_or(0))))
         .collect();
-    let (components, component_keys) = lower_components(ir, &comp_keys, &str_ids).ok()?;
+    named_roots.sort_unstable_by(|a, b| shell_strings.get(a.0).cmp(shell_strings.get(b.0)));
+
+    let routes = shell_ctx.routes.clone().into_boxed_slice();
+    let route_children = shell_ctx.route_children.clone().into_boxed_slice();
+    let route_tags = shell_ctx.route_tags.clone().into_boxed_slice();
+    let boundaries = shell_ctx.boundaries.clone().into_boxed_slice();
+    let shell_body = finish_body_block(shell_ctx, shell_strings, shell_prop_overrides, empty_slots);
+
+    let (components, component_keys) = lower_components(ir, comp_keys, shell_str_ids)?;
     let (style_closures, style_closure_tags, style_closure_chunks) =
-        lower_style_closures(ir, &str_ids).ok()?;
-    let (style_chunks, style_chunk_tags) = lower_style_chunks(ir, &str_ids).ok()?;
+        lower_style_closures(ir, shell_str_ids)?;
+    let (style_chunks, style_chunk_tags) = lower_style_chunks(ir, shell_str_ids)?;
     let (client_fragments, client_frag_deps, client_frag_state_keys) =
-        lower_client_fragments(ir, &str_ids).ok()?;
-    let hydration_reads = lower_hydration_reads(ir, &comp_ids, &str_ids).ok()?;
-    let (asset_style_preloads, asset_style_hrefs) = lower_asset_preloads(ir, &str_ids).ok()?;
-    let tokens: Box<[StrId]> = ir.tokens.iter().map(|t| sid(&str_ids, t)).collect();
+        lower_client_fragments(ir, shell_str_ids)?;
+    let hydration_reads = lower_hydration_reads(ir, comp_ids, shell_str_ids)?;
+    let (asset_style_preloads, asset_style_hrefs) = lower_asset_preloads(ir, shell_str_ids)?;
+    let tokens: Box<[StrId]> = ir.tokens.iter().map(|t| sid(shell_str_ids, t)).collect();
     let module_preloads: Box<[StrId]> = ir
         .module_preloads
         .iter()
-        .map(|m| sid(&str_ids, m))
+        .map(|m| sid(shell_str_ids, m))
         .collect();
-    let catalog = CompactProtocol {
+
+    Ok(CompactProtocol {
         build_id: ir.build_id.as_str().into(),
         asset_base: ir.asset_base.as_str().into(),
         css_strategy: CssStrategy::try_from(ir.css_strategy).unwrap_or_default(),
         initial_state_strategy: InitialStateStrategy::try_from(ir.initial_state_strategy)
             .unwrap_or_default(),
-        component_render_css: sid(&str_ids, &ir.component_render_css),
-        body,
-        named_roots,
+        component_render_css: sid(shell_str_ids, &ir.component_render_css),
+        body: shell_body,
+        named_roots: named_roots.into_boxed_slice(),
         components,
         component_keys,
         routes,
@@ -1235,113 +1169,228 @@ pub(crate) fn encoded_bucket_wire_len(
         hydration_reads,
         asset_style_preloads,
         asset_style_hrefs,
-    };
-    encode_protocol_sections(&catalog, &mut buf).ok()?;
-    Some(buf.len())
+    })
 }
 
-fn collect_bucket_pool_and_slots<'a>(
+/// Precomputed global protocol indices shared across all shard bucket wire-size
+/// comparisons in a single coalescing pass (eliminates repeated `O(N log N)`
+/// sorting across `S` shards and ensures shell measurements include all
+/// external route/boundary metadata).
+pub(crate) struct BucketMeasureIndex<'a> {
     ir: &'a WebUIProtocol,
-    (is_shell, named_set, frag_keys, frag_slots): (
-        bool,
-        &HashSet<&str>,
-        &[&'a str],
-        &HashMap<&str, FragId>,
-    ),
-    slot_ids: &[&'a str],
-    overrides: Option<&HashMap<String, FragmentList>>,
-) -> (StringPoolBuilder, Vec<(usize, &'a str)>) {
-    let mut spb = StringPoolBuilder::default();
-    let mut indexed = Vec::with_capacity(slot_ids.len());
-    if is_shell {
-        let shell_set: HashSet<&str> = slot_ids.iter().copied().collect();
-        collect_catalog_strings(ir, &mut spb);
+    named_set: HashSet<&'a str>,
+    frag_keys: Vec<&'a str>,
+    frag_slots: HashMap<&'a str, FragId>,
+    comp_keys: Vec<&'a str>,
+    comp_ids: HashMap<&'a str, CompId>,
+    slot_route_indices: HashMap<usize, Vec<u32>>,
+    boundary_idx_by_decl: HashMap<u32, u32>,
+}
+
+impl<'a> BucketMeasureIndex<'a> {
+    pub(crate) fn new(ir: &'a WebUIProtocol, entry_id: Option<&'a str>) -> Option<Self> {
+        let named_set = ir.named_root_ids_with_entry(entry_id);
+        let mut frag_keys: Vec<&'a str> = ir.fragments.keys().map(String::as_str).collect();
+        frag_keys.sort_unstable_by(|a, b| {
+            let a_named = named_set.contains(a);
+            let b_named = named_set.contains(b);
+            b_named.cmp(&a_named).then_with(|| a.cmp(b))
+        });
+        let mut frag_slots: HashMap<&'a str, FragId> = HashMap::with_capacity(frag_keys.len());
+        for (i, &k) in frag_keys.iter().enumerate() {
+            frag_slots.insert(k, FragId(u32::try_from(i).ok()?));
+        }
+        let mut comp_keys: Vec<&'a str> = ir.components.keys().map(String::as_str).collect();
+        comp_keys.sort_unstable();
+        let mut comp_ids: HashMap<&'a str, CompId> = HashMap::with_capacity(comp_keys.len());
+        for (i, &k) in comp_keys.iter().enumerate() {
+            comp_ids.insert(k, CompId(u32::try_from(i).ok()?));
+        }
+
+        // Precompute production global route and boundary indices once so non-shell
+        // shard measurements encode exact global operand varints in O(|shard|) time.
+        let mut slot_route_indices: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut boundary_idx_by_decl: HashMap<u32, u32> = HashMap::new();
+        let mut next_route_idx = 0u32;
+        let mut next_boundary_idx = 0u32;
         for (slot, &id) in frag_keys.iter().enumerate() {
-            if named_set.contains(id) {
+            let Some(list) = ir.fragments.get(id) else {
+                continue;
+            };
+            for item in &list.fragments {
+                match item.fragment.as_ref() {
+                    Some(Fragment::Route(r)) => {
+                        slot_route_indices
+                            .entry(slot)
+                            .or_default()
+                            .push(next_route_idx);
+                        next_route_idx = next_route_idx.checked_add(count_route_tree_nodes(r)?)?;
+                    }
+                    Some(Fragment::Boundary(b)) => {
+                        boundary_idx_by_decl.insert(b.declaration_id, next_boundary_idx);
+                        next_boundary_idx = next_boundary_idx.checked_add(1)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Some(Self {
+            ir,
+            named_set,
+            frag_keys,
+            frag_slots,
+            comp_keys,
+            comp_ids,
+            slot_route_indices,
+            boundary_idx_by_decl,
+        })
+    }
+
+    /// Measure the exact encoded wire byte length of one shard bucket's payload
+    /// (`SEC_BODY_BLOCK` for non-shell shards, or full protocol catalog + shell
+    /// body sections including all external routes/boundaries for shell bucket
+    /// `0`), optionally substituting `overrides` for mutated slots.
+    pub(crate) fn encoded_bucket_wire_len(
+        &self,
+        is_shell: bool,
+        slot_ids: &[&'a str],
+        overrides: Option<&HashMap<String, FragmentList>>,
+    ) -> Option<usize> {
+        if is_shell {
+            self.encoded_shell_wire_len(slot_ids, overrides)
+        } else {
+            self.encoded_shard_wire_len(slot_ids, overrides)
+        }
+    }
+
+    fn encoded_shell_wire_len(
+        &self,
+        slot_ids: &[&'a str],
+        overrides: Option<&HashMap<String, FragmentList>>,
+    ) -> Option<usize> {
+        let shell_set: HashSet<&str> = slot_ids.iter().copied().collect();
+        let mut spb = StringPoolBuilder::default();
+        collect_catalog_strings(self.ir, &mut spb);
+        let mut indexed = Vec::with_capacity(slot_ids.len());
+        for (slot, &id) in self.frag_keys.iter().enumerate() {
+            if self.named_set.contains(id) {
                 spb.count(id);
             }
             if shell_set.contains(id) {
                 if let Some(list) = overrides
                     .and_then(|map| map.get(id))
-                    .or_else(|| ir.fragments.get(id))
+                    .or_else(|| self.ir.fragments.get(id))
                 {
                     count_fragment_list_strings(list, &mut spb);
                 }
                 indexed.push((slot, id));
-            } else if let Some(list) = ir.fragments.get(id) {
+            } else if let Some(list) = self.ir.fragments.get(id) {
                 count_shell_external_route_boundary_strings(list, &mut spb);
             }
         }
-    } else {
+        let (strings, str_ids, prop_overrides) = spb.finish().ok()?;
+        let mut ctx = new_lower_body_ctx(
+            self.ir,
+            (&self.frag_slots, &self.comp_ids, &str_ids),
+            indexed.len(),
+        );
+        // Lower ALL global routes & boundaries across every shard via the same
+        // helper as `lower_sharded_protocol` so external operand varint shifts
+        // (e.g. StrId 127 -> 128) are reflected accurately.
+        let (route_idx_by_pos, boundary_idx_by_decl) = lower_global_routes_and_boundaries(
+            &mut ctx,
+            self.frag_keys.iter().copied().enumerate(),
+            overrides,
+        )
+        .ok()?;
+        ctx.precomputed_routes = Some(&route_idx_by_pos);
+        ctx.precomputed_boundaries = Some(&boundary_idx_by_decl);
+        lower_bucket_slots(&mut ctx, self.ir, &indexed, overrides)?;
+
+        let catalog = assemble_shell_catalog(
+            self.ir,
+            ctx,
+            (strings, prop_overrides, indexed.is_empty()),
+            (&self.comp_keys, &self.comp_ids, &str_ids),
+            (self.frag_keys.iter().copied().enumerate(), &self.named_set),
+        )
+        .ok()?;
+        let mut buf = Vec::new();
+        encode_protocol_sections(&catalog, &mut buf).ok()?;
+        Some(buf.len())
+    }
+
+    fn encoded_shard_wire_len(
+        &self,
+        slot_ids: &[&'a str],
+        overrides: Option<&HashMap<String, FragmentList>>,
+    ) -> Option<usize> {
+        let mut spb = StringPoolBuilder::default();
+        let mut indexed = Vec::with_capacity(slot_ids.len());
+        let mut local_routes: HashMap<(usize, usize), u32> = HashMap::new();
         for &id in slot_ids {
-            let Some(&fid) = frag_slots.get(id) else {
+            let Some(&fid) = self.frag_slots.get(id) else {
                 continue;
             };
+            let global_slot = fid.0 as usize;
             if let Some(list) = overrides
                 .and_then(|map| map.get(id))
-                .or_else(|| ir.fragments.get(id))
+                .or_else(|| self.ir.fragments.get(id))
             {
                 count_fragment_list_strings_body_only(list, &mut spb);
+                if let Some(route_ids) = self.slot_route_indices.get(&global_slot) {
+                    let mut route_ord = 0usize;
+                    for (op_pos, item) in list.fragments.iter().enumerate() {
+                        if matches!(item.fragment.as_ref(), Some(Fragment::Route(_))) {
+                            if let Some(&global_idx) = route_ids.get(route_ord) {
+                                local_routes.insert((global_slot, op_pos), global_idx);
+                            }
+                            route_ord += 1;
+                        }
+                    }
+                }
             }
-            indexed.push((fid.0 as usize, id));
+            indexed.push((global_slot, id));
         }
         indexed.sort_unstable_by_key(|&(slot, _)| slot);
+
+        let (strings, str_ids, prop_overrides) = spb.finish().ok()?;
+        let mut ctx = new_lower_body_ctx(
+            self.ir,
+            (&self.frag_slots, &self.comp_ids, &str_ids),
+            indexed.len(),
+        );
+        ctx.precomputed_routes = Some(&local_routes);
+        ctx.precomputed_boundaries = Some(&self.boundary_idx_by_decl);
+        lower_bucket_slots(&mut ctx, self.ir, &indexed, overrides)?;
+
+        let body = finish_body_block(ctx, strings, prop_overrides, indexed.is_empty());
+        let mut buf = Vec::new();
+        encode_body_block(&body, &mut buf).ok()?;
+        Some(buf.len())
     }
-    (spb, indexed)
 }
 
-type LoweredBucketTuple = (
-    CompactBodyBlock,
-    Box<[CompactRoute]>,
-    Box<[u32]>,
-    Box<[StrId]>,
-    Box<[CompactBoundary]>,
-);
-
-struct BucketTables<'a> {
-    frag_slots: &'a HashMap<&'a str, FragId>,
-    comp_ids: &'a HashMap<&'a str, CompId>,
-    str_ids: &'a HashMap<String, StrId>,
+fn count_route_tree_nodes(root: &WebUiFragmentRoute) -> Option<u32> {
+    let mut stack = vec![root];
+    let mut count = 0u32;
+    while let Some(node) = stack.pop() {
+        count = count.checked_add(1)?;
+        stack.extend(node.children.iter());
+    }
+    Some(count)
 }
 
-struct BucketSlots<'a> {
-    indexed: &'a [(usize, &'a str)],
-    overrides: Option<&'a HashMap<String, FragmentList>>,
-}
-
-fn lower_bucket_body(
+fn lower_bucket_slots(
+    ctx: &mut LowerBodyCtx<'_>,
     ir: &WebUIProtocol,
-    tables: &BucketTables<'_>,
-    strings: super::string_pool::StringPool,
-    prop_name_overrides: Box<[StrId]>,
-    slots: &BucketSlots<'_>,
-) -> Option<LoweredBucketTuple> {
-    let mut ctx = LowerBodyCtx {
-        ir,
-        frag_slots: tables.frag_slots,
-        comp_ids: tables.comp_ids,
-        str_ids: tables.str_ids,
-        conds: CondPoolBuilder::new(),
-        ops: Vec::new(),
-        slot_offsets: Vec::with_capacity(slots.indexed.len() + 1),
-        slot_flags: Vec::with_capacity(slots.indexed.len()),
-        for_loops: Vec::new(),
-        attr_ext: Vec::new(),
-        messages: Vec::new(),
-        message_args: Vec::new(),
-        plugin_blob: Vec::new(),
-        virtual_configs: Vec::new(),
-        routes: Vec::new(),
-        route_children: Vec::new(),
-        route_tags: Vec::new(),
-        boundaries: Vec::new(),
-        precomputed_routes: None,
-        precomputed_boundaries: None,
-    };
+    indexed: &[(usize, &str)],
+    overrides: Option<&HashMap<String, FragmentList>>,
+) -> Option<()> {
     ctx.slot_offsets.push(0);
-    for &(global_slot, key) in slots.indexed {
-        let Some(list) = slots
-            .overrides
+    for &(global_slot, key) in indexed {
+        let Some(list) = overrides
             .and_then(|map| map.get(key))
             .or_else(|| ir.fragments.get(key))
         else {
@@ -1349,35 +1398,9 @@ fn lower_bucket_body(
             ctx.slot_offsets.push(u32::try_from(ctx.ops.len()).ok()?);
             continue;
         };
-        lower_single_bucket_slot(&mut ctx, ir, (global_slot, key), list)?;
+        lower_single_bucket_slot(ctx, ir, (global_slot, key), list)?;
     }
-    let (cond_tape, cond_offsets) = ctx.conds.finish();
-    let body = CompactBodyBlock {
-        strings,
-        prop_name_overrides,
-        slot_offsets: if slots.indexed.is_empty() {
-            Box::default()
-        } else {
-            ctx.slot_offsets.into_boxed_slice()
-        },
-        slot_flags: ctx.slot_flags.into_boxed_slice(),
-        ops: ctx.ops.into_boxed_slice(),
-        for_loops: ctx.for_loops.into_boxed_slice(),
-        attr_ext: ctx.attr_ext.into_boxed_slice(),
-        messages: ctx.messages.into_boxed_slice(),
-        message_args: ctx.message_args.into_boxed_slice(),
-        cond_tape,
-        cond_offsets,
-        plugin_blob: ctx.plugin_blob.into_boxed_slice(),
-        virtual_configs: ctx.virtual_configs.into_boxed_slice(),
-    };
-    Some((
-        body,
-        ctx.routes.into_boxed_slice(),
-        ctx.route_children.into_boxed_slice(),
-        ctx.route_tags.into_boxed_slice(),
-        ctx.boundaries.into_boxed_slice(),
-    ))
+    Some(())
 }
 
 fn lower_single_bucket_slot(

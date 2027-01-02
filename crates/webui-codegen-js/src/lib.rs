@@ -743,4 +743,82 @@ mod tests {
             "streaming state init must not eagerly JSON-roundtrip objects"
         );
     }
+
+    #[test]
+    fn emit_streaming_coalesces_adjacent_raw_ops_without_crossing_structural_signals() {
+        let svg = format!(
+            r#"<svg viewBox="0 0 24 24"><path d="M0 0{}Z"></path></svg>"#,
+            "L10 20".repeat(25)
+        );
+        let build_proto = |split_raw: bool| {
+            let make_span = |prefix: &str, suffix: &str| {
+                if split_raw {
+                    vec![
+                        WebUIFragment::raw(prefix),
+                        WebUIFragment::raw(svg.clone()),
+                        WebUIFragment::raw(suffix),
+                    ]
+                } else {
+                    vec![WebUIFragment::raw(format!("{prefix}{svg}{suffix}"))]
+                }
+            };
+            let mut proto = WebUIProtocol::default();
+            let mut root_frags = vec![
+                WebUIFragment::raw("<!doctype html><html><head>"),
+                WebUIFragment::signal("}}}webui:head_end", true),
+            ];
+            root_frags.extend(make_span("</head><body><section>", "</section>"));
+            root_frags.push(WebUIFragment::if_cond(
+                webui_protocol::ConditionExpr::identifier("show"),
+                "inline-if",
+            ));
+            root_frags.push(WebUIFragment {
+                fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
+                    Box::new(webui_protocol::WebUIFragmentBoundary {
+                        declaration_id: 0,
+                        owner_fragment_id: "index.html".to_owned(),
+                        name: "feed".to_owned(),
+                        key: None,
+                        may_repeat: false,
+                        deferrable: true,
+                        fallback_fragment_id: String::new(),
+                    }),
+                )),
+            });
+            root_frags.extend(make_span("<div class=\"feed\">", "</div>"));
+            root_frags.push(WebUIFragment {
+                fragment: Some(webui_protocol::web_ui_fragment::Fragment::BoundaryEnd(0)),
+            });
+            root_frags.push(WebUIFragment::signal("}}}webui:body_end", true));
+            root_frags.push(WebUIFragment::raw("</body></html>"));
+            proto.fragments.insert(
+                "index.html".to_owned(),
+                FragmentList {
+                    fragments: root_frags,
+                    contains_boundary: true,
+                },
+            );
+            // Non-boundary `<if>` target exercises the inline `Step::Slice` emitter.
+            proto.fragments.insert(
+                "inline-if".to_owned(),
+                FragmentList {
+                    fragments: make_span("<aside>", "</aside>"),
+                    contains_boundary: false,
+                },
+            );
+            proto
+        };
+
+        let unsplit_js = emit(&build_proto(false), &JsSsrOptions::default()).expect("unsplit emit");
+        let split_js = emit(&build_proto(true), &JsSsrOptions::default()).expect("split emit");
+        assert_eq!(
+            split_js, unsplit_js,
+            "streaming JS SSR must coalesce adjacent Raw ops in both emit_streaming_slice and Step::Slice to match unsplit output byte-for-byte"
+        );
+        // Structural signal `head_end` remains cleanly separated between head and body Raw writes.
+        assert!(
+            split_js.contains("_strWrite(ctx, \"<!doctype html><html><head>\");"),
+            "adjacent Raw writes must not cross structural signal head_end"
+        );
+    }
 }
