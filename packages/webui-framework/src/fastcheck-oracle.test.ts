@@ -839,7 +839,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       private _scrollTop = 0;
       scrollLeft = 0;
       focusCount = 0;
-      scrollWrites: Array<{ val: number; jumpSeq: number }> = [];
+      scrollWriteCount = 0;
       connected = true;
       ownerDocument: VDoc;
 
@@ -895,7 +895,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       focus(): void { this.focusCount++; }
       scrollTo(arg: ScrollToOptions | number): void {
         const top = typeof arg === 'object' ? (arg.top ?? 0) : arg;
-        this.scrollWrites.push({ val: top, jumpSeq: currentActiveJumpId });
+        this.scrollWriteCount++;
         this.scrollTop = top;
       }
       addEventListener(type: string, fn: EventListenerOrEventListenerObject, opt?: boolean | AddEventListenerOptions): void {
@@ -965,8 +965,6 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       querySelector(): null;
       createElement(tag: string): VNode;
     }
-
-    let currentActiveJumpId = 0;
 
     try {
       const mockWin = {
@@ -1120,16 +1118,11 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
             invalidated: boolean;
             settled: boolean;
             result?: boolean;
-            focusBeforeInvalidate: number;
           }
           const jumps: JumpRec[] = [];
           const invalidateAll = (): void => {
-            const totalFocus = pane.children.reduce((acc, c) => acc + c.focusCount, 0) + pane.focusCount;
             for (const j of jumps) {
-              if (!j.settled && !j.invalidated) {
-                j.invalidated = true;
-                j.focusBeforeInvalidate = totalFocus;
-              }
+              if (!j.settled && !j.invalidated) j.invalidated = true;
             }
           };
 
@@ -1158,8 +1151,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                 if (disconnected) break;
                 invalidateAll();
                 const id = nextJumpId++;
-                currentActiveJumpId = id;
-                const rec: JumpRec = { id, invalidated: false, settled: false, focusBeforeInvalidate: 0 };
+                const rec: JumpRec = { id, invalidated: false, settled: false };
                 jumps.push(rec);
                 if (!renderGateOpen) {
                   renderGateOpen = true;
@@ -1205,14 +1197,14 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
               case 'finishRender': {
                 if (renderGateOpen) {
                   const hasLiveJump = jumps.some(j => !j.settled && !j.invalidated);
-                  const writesBefore = pane.scrollWrites.length;
+                  const writesBefore = pane.scrollWriteCount;
                   const focusBefore = pane.children.reduce((acc, c) => acc + c.focusCount, 0) + pane.focusCount;
                   renderGateOpen = false;
                   finishRenderWork(host as unknown as Element, UPDATE_WORK);
                   await flushMicrotasks();
                   if (!hasLiveJump) {
                     const focusAfter = pane.children.reduce((acc, c) => acc + c.focusCount, 0) + pane.focusCount;
-                    assert.equal(pane.scrollWrites.length, writesBefore, 'stale jump must not write scrollTop on finishRender');
+                    assert.equal(pane.scrollWriteCount, writesBefore, 'stale jump must not write scrollTop on finishRender');
                     assert.equal(focusAfter, focusBefore, 'stale jump must not transfer focus on finishRender');
                   }
                 }
@@ -1248,10 +1240,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
           }
 
           // Final drain: release any open render gate, deliver final slice, flush rAFs, and dispose.
-          if (renderGateOpen) {
-            renderGateOpen = false;
-            finishRenderWork(host as unknown as Element, UPDATE_WORK);
-          }
+          if (renderGateOpen) finishRenderWork(host as unknown as Element, UPDATE_WORK);
           if (!disconnected) {
             host.start = 0;
             host.rows = mkSlice(0, total);
