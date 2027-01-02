@@ -58,6 +58,64 @@ impl<'a> ReadSelection<'a> {
         self.write_json_ordered(scratch, state, whole, crate::serde_json_preserves_order())
     }
 
+    /// Project one validated top-level event-read root directly into `out`,
+    /// preserving verbatim raw JSON leaf spellings and whole repeat collections.
+    ///
+    /// Expands level-0 selectors before parsing `raw` into a `JsonTape` so
+    /// whole event roots (`path = []` or whole repeat collections) copy `raw`
+    /// verbatim with zero tape allocation.
+    ///
+    /// Returns `Ok(true)` when `key` was projected as an event-read root, or
+    /// `Ok(false)` when `key` is not in this narrow selection.
+    pub(crate) fn write_single_event_root_raw(
+        &self,
+        key: &str,
+        raw: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let Some(selectors) = self.get_root(key) else {
+            return Ok(false);
+        };
+        let compact_lengths = self.can_compact_strings(key);
+        let mut pre = Walk {
+            protocol: self.protocol,
+            output: out,
+            active_lazy: self.active_lazy.as_ref(),
+            compact_lengths,
+            verbatim_events: true,
+            todo: Vec::new(),
+            frames: Vec::new(),
+            seen: Vec::new(),
+        };
+        pre.todo.extend(selectors.iter().copied().map(Read::scope));
+        let (full, truthy) = pre.expand(0)?;
+        if full {
+            pre.output.extend_from_slice(raw.as_bytes());
+            return Ok(true);
+        }
+        let Walk {
+            output, todo, seen, ..
+        } = pre;
+        webui_state::with_thread_local_tape(raw, |tape| {
+            let mut walk = Walk {
+                protocol: self.protocol,
+                output,
+                active_lazy: self.active_lazy.as_ref(),
+                compact_lengths,
+                verbatim_events: true,
+                todo,
+                frames: Vec::new(),
+                seen,
+            };
+            walk.descend_expanded(tape.root(), Some(raw), 0, truthy)?;
+            walk.drain_frames()
+        })
+        .unwrap_or_else(|error| {
+            Err(crate::route_handler::invalid_state_json(&error.to_string()))
+        })?;
+        Ok(true)
+    }
+
     fn write_json_ordered(
         &self,
         scratch: &mut Vec<u8>,
@@ -75,6 +133,7 @@ impl<'a> ReadSelection<'a> {
             output: scratch,
             active_lazy: self.active_lazy.as_ref(),
             compact_lengths: false,
+            verbatim_events: false,
             todo: Vec::new(),
             frames: Vec::new(),
             seen: Vec::new(),
@@ -197,6 +256,7 @@ struct Walk<'a, 's, 'o> {
     output: &'o mut Vec<u8>,
     active_lazy: Option<&'o HashSet<&'a str>>,
     compact_lengths: bool,
+    verbatim_events: bool,
     todo: Vec<Read<'a>>,
     frames: Vec<Frame<'s>>,
     seen: Vec<(*const CompactReadPlan, u32)>,
@@ -211,11 +271,18 @@ impl<'a, 's> Walk<'a, 's, '_> {
     ) -> Result<()> {
         self.todo.extend(selectors.iter().copied().map(Read::scope));
         self.descend(source, raw, 0)?;
+        self.drain_frames()
+    }
+
+    fn drain_frames(&mut self) -> Result<()> {
         while let Some(frame) = self.frames.last_mut() {
             let start = self.todo.len();
-            if let Some((child, child_raw)) =
-                frame.next(self.protocol, &mut self.todo, self.output)?
-            {
+            if let Some((child, child_raw)) = frame.next(
+                self.protocol,
+                self.verbatim_events,
+                &mut self.todo,
+                self.output,
+            )? {
                 self.descend(child, child_raw, start)?;
             } else {
                 frame.close(self.output);
@@ -268,7 +335,7 @@ impl<'a, 's> Walk<'a, 's, '_> {
         self.todo.extend(hr.node_values(node).iter().map(|value| {
             Read::new(
                 hr.path_fields(value),
-                if value.truthy {
+                if value.truthy && !self.verbatim_events {
                     Action::Truthy
                 } else {
                     Action::Value
@@ -278,7 +345,11 @@ impl<'a, 's> Walk<'a, 's, '_> {
         self.todo.extend(hr.node_repeats(node).iter().map(|edge| {
             Read::new(
                 hr.repeat_fields(edge),
-                Action::Items(selector.at(edge.item)),
+                if self.verbatim_events {
+                    Action::Value
+                } else {
+                    Action::Items(selector.at(edge.item))
+                },
             )
         }));
         self.todo.extend(
@@ -301,6 +372,16 @@ impl<'a, 's> Walk<'a, 's, '_> {
             write_state_ref_json(self.output, value);
             return Ok(());
         }
+        self.descend_expanded(value, raw, start, truthy)
+    }
+
+    fn descend_expanded(
+        &mut self,
+        value: StateRef<'s>,
+        raw: Option<&'s str>,
+        start: usize,
+        truthy: bool,
+    ) -> Result<()> {
         let protocol = self.protocol;
         let reads = &mut self.todo[start..];
         let kind = match value.kind() {
@@ -476,19 +557,32 @@ impl<'s> Frame<'s> {
     fn next(
         &mut self,
         protocol: &CompactProtocol,
+        verbatim_events: bool,
         todo: &mut Vec<Read<'_>>,
         out: &mut Vec<u8>,
     ) -> Result<Option<(StateRef<'s>, Option<&'s str>)>> {
         match &mut self.kind {
             FrameKind::Object {
                 obj, cursor, first, ..
-            } => next_field(protocol, *obj, (cursor, first), todo, out),
+            } => next_field(
+                protocol,
+                *obj,
+                verbatim_events,
+                (cursor, first),
+                (todo, out),
+            ),
             FrameKind::Array {
                 items,
                 each_end,
                 cursor,
                 index,
-            } => next_item(*items, self.start..*each_end, cursor, index, (todo, out)),
+            } => next_item(
+                *items,
+                verbatim_events,
+                self.start..*each_end,
+                (cursor, index),
+                (todo, out),
+            ),
         }
     }
 
@@ -510,11 +604,12 @@ impl<'s> Frame<'s> {
 fn next_field<'s>(
     protocol: &CompactProtocol,
     obj: StateObjectRef<'s>,
+    verbatim_events: bool,
     state: (&mut usize, &mut bool),
-    todo: &mut Vec<Read<'_>>,
-    out: &mut Vec<u8>,
+    work: (&mut Vec<Read<'_>>, &mut Vec<u8>),
 ) -> Result<Option<(StateRef<'s>, Option<&'s str>)>> {
     let (cursor, first) = state;
+    let (todo, out) = work;
     let end = todo.len();
     while *cursor < end {
         let start = *cursor;
@@ -523,7 +618,12 @@ fn next_field<'s>(
         let Some(head) = head else {
             continue;
         };
-        if let Some(entry) = obj.get_with_raw(head) {
+        let entry = if verbatim_events {
+            obj.get_with_verbatim_raw(head)
+        } else {
+            obj.get_with_raw(head)
+        };
+        if let Some(entry) = entry {
             write_field(out, first, head)?;
             for i in start..*cursor {
                 todo.push(todo[i].child());
@@ -536,13 +636,18 @@ fn next_field<'s>(
 
 fn next_item<'s>(
     items: StateArrayRef<'s>,
+    verbatim_events: bool,
     each: std::ops::Range<usize>,
-    cursor: &mut usize,
-    index: &mut usize,
+    state: (&mut usize, &mut usize),
     (todo, out): (&mut Vec<Read<'_>>, &mut Vec<u8>),
 ) -> Result<Option<(StateRef<'s>, Option<&'s str>)>> {
+    let (cursor, index) = state;
     let end = todo.len();
-    while let Some(entry) = items.get_with_raw(*index) {
+    while let Some(entry) = if verbatim_events {
+        items.get_with_verbatim_raw(*index)
+    } else {
+        items.get_with_raw(*index)
+    } {
         if *index != 0 {
             out.push(b',');
         }

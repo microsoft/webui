@@ -616,7 +616,7 @@ fn handler_error(error: HandlerError) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
 
-#[cfg(feature = "handler-streaming")]
+#[cfg(any(feature = "handler-streaming", feature = "handler-shards"))]
 fn optional_string_property(options: &JsObject, key: &str) -> Result<Option<String>, JsValue> {
     let value = reflect_get(options.as_ref(), &JsValue::from_str(key))
         .map_err(|_| JsValue::from_str(&format!("failed to read '{key}' option")))?;
@@ -677,11 +677,11 @@ impl PreparedShardRoute {
         let mut inventory = None;
         let mut style_inventory = None;
         if let Some(opts) = options {
-            nonce = shard_optional_string_prop(&opts, "nonce")?;
-            head_inject = shard_optional_string_prop(&opts, "headInject")?;
-            body_inject = shard_optional_string_prop(&opts, "bodyInject")?;
-            inventory = shard_optional_string_prop(&opts, "inventory")?;
-            style_inventory = shard_optional_string_prop(&opts, "styleInventory")?;
+            nonce = optional_string_property(&opts, "nonce")?;
+            head_inject = optional_string_property(&opts, "headInject")?;
+            body_inject = optional_string_property(&opts, "bodyInject")?;
+            inventory = optional_string_property(&opts, "inventory")?;
+            style_inventory = optional_string_property(&opts, "styleInventory")?;
         }
         let mut render_options = self.renderer.options(&self.entry, &self.request_path);
         render_options.nonce = nonce.as_deref();
@@ -738,19 +738,6 @@ impl PreparedShardRoute {
             .map(|inner| StreamingSession { inner })
             .map_err(shard_handler_error)
     }
-}
-
-#[cfg(feature = "handler-shards")]
-fn shard_optional_string_prop(options: &JsObject, key: &str) -> Result<Option<String>, JsValue> {
-    let value = reflect_get(options.as_ref(), &JsValue::from_str(key))
-        .map_err(|_| JsValue::from_str(&format!("failed to read '{key}' option")))?;
-    if value.is_undefined() || value.is_null() {
-        return Ok(None);
-    }
-    value
-        .as_string()
-        .map(Some)
-        .ok_or_else(|| JsValue::from_str(&format!("'{key}' must be a string")))
 }
 
 #[cfg(feature = "handler-shards")]

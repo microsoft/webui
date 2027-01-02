@@ -174,36 +174,62 @@ impl Protocol {
     }
 
     fn new_with_style_metadata(
-        mut protocol: CompactProtocol,
+        protocol: CompactProtocol,
         style_metadata_error: Option<String>,
     ) -> Self {
+        Self::build(
+            protocol,
+            style_metadata_error,
+            #[cfg(feature = "shards")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "shards")]
+    pub(crate) fn from_sharded_shell(
+        protocol: CompactProtocol,
+        parts: crate::shards::store::ShardedShellParts,
+    ) -> Self {
+        let style_metadata_error = Self::validate_sharded_shell_style_metadata(
+            &protocol,
+            &parts.directory,
+            &parts.shell_global_slots,
+        );
+        Self::build(protocol, style_metadata_error, Some(parts))
+    }
+
+    fn build(
+        mut protocol: CompactProtocol,
+        style_metadata_error: Option<String>,
+        #[cfg(feature = "shards")] parts: Option<crate::shards::store::ShardedShellParts>,
+    ) -> Self {
         let has_preloads = !protocol.asset_style_preloads.is_empty();
-        let style_scan = scan_protocol_styles(&protocol, has_preloads);
+        #[cfg(feature = "shards")]
+        let shard_dir = parts.as_ref().map(|p| p.directory.as_ref());
+        let style_scan = scan_protocol_styles_with_declared(
+            &protocol,
+            has_preloads,
+            #[cfg(feature = "shards")]
+            shard_dir,
+        );
         let css_strategy_mask = style_scan.css_strategy_mask;
         let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
         let has_style_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Style);
-        let (
-            component_asset_style_hrefs,
-            component_asset_style_links,
-            component_asset_style_manifest,
-        ) = {
-            let (shadow_preloads, light_preloads) =
-                partition_component_asset_style_preloads(&protocol);
-            let hrefs = if has_link_strategy {
-                crate::collect_component_asset_style_hrefs(&protocol, &light_preloads)
-            } else {
-                Vec::new()
-            };
-            let links = crate::serialize_component_asset_style_links(&hrefs);
-            let manifest = if has_link_strategy {
-                Ok(crate::serialize_component_asset_style_manifest(
-                    &protocol,
-                    &shadow_preloads,
-                ))
-            } else {
-                Ok(String::new())
-            };
-            (hrefs, links, manifest)
+        let (shadow_preloads, light_preloads) = partition_component_asset_style_preloads(&protocol);
+        let component_asset_style_hrefs = if has_link_strategy {
+            crate::collect_component_asset_style_hrefs(&protocol, &light_preloads)
+        } else {
+            Vec::new()
+        };
+        let component_asset_style_links =
+            crate::serialize_component_asset_style_links(&component_asset_style_hrefs);
+        let component_asset_style_manifest = if has_link_strategy {
+            Ok(crate::serialize_component_asset_style_manifest(
+                &protocol,
+                &shadow_preloads,
+            ))
+        } else {
+            Ok(String::new())
         };
         let component_index = build_component_index(&protocol);
         let has_style_only_inlined = style_scan.has_style_only_inlined;
@@ -238,7 +264,7 @@ impl Protocol {
                     style_resources_requiring_escape: &style_resources_requiring_escape,
                     inline_style_source_ineligible: &inline_style_source_ineligible,
                     #[cfg(feature = "shards")]
-                    shard_directory: None,
+                    shard_directory: shard_dir,
                 },
             )
         } else {
@@ -262,14 +288,61 @@ impl Protocol {
         let comp_to_shadow_style_slot =
             build_comp_to_shadow_style_slot(&comp_to_component_index, &prepared_shadow_styles);
         let style_chunk_index = protocol.style_chunk_index_owned();
-        let has_virtual_repeats = !protocol.body.virtual_configs.is_empty();
+        #[cfg(feature = "shards")]
+        let (
+            has_virtual_repeats,
+            lazy_index,
+            route_index,
+            route_reachability_bits,
+            boundary_declarations,
+            misplaced_streaming_root_openings,
+            unloaded_directory,
+        ) = if let Some(parts) = parts {
+            (
+                parts.has_virtual_repeats,
+                crate::shards::store::initialized_once_lock(parts.lazy_index),
+                crate::shards::store::initialized_once_lock(parts.route_index),
+                crate::shards::store::initialized_once_lock(parts.route_reach_bits),
+                crate::shards::store::initialized_once_lock(parts.boundary_index),
+                crate::shards::store::initialized_once_lock(
+                    parts.misplaced_streaming_root_openings,
+                ),
+                Some(parts.directory),
+            )
+        } else {
+            (
+                !protocol.body.virtual_configs.is_empty(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                None,
+            )
+        };
+        #[cfg(not(feature = "shards"))]
+        let (
+            has_virtual_repeats,
+            lazy_index,
+            route_index,
+            route_reachability_bits,
+            boundary_declarations,
+            misplaced_streaming_root_openings,
+        ) = (
+            !protocol.body.virtual_configs.is_empty(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+            OnceLock::new(),
+        );
         Self {
             protocol,
             style_metadata_error,
             css_strategy_mask,
             tokens_cache: OnceLock::new(),
             message_masks: OnceLock::new(),
-            lazy_index: OnceLock::new(),
+            lazy_index,
             component_asset_style_manifest,
             component_asset_style_links,
             component_asset_style_hrefs,
@@ -285,143 +358,16 @@ impl Protocol {
             inline_style_source_ineligible,
             prepared_shadow_styles,
             component_reachability: OnceLock::new(),
-            route_index: OnceLock::new(),
-            route_reachability_bits: OnceLock::new(),
-            boundary_declarations: OnceLock::new(),
+            route_index,
+            route_reachability_bits,
+            boundary_declarations,
             continuation_state_plans: OnceLock::new(),
             mpa_route_patterns: OnceLock::new(),
-            misplaced_streaming_root_openings: OnceLock::new(),
+            misplaced_streaming_root_openings,
             #[cfg(feature = "shards")]
             shards: None,
             #[cfg(feature = "shards")]
-            unloaded_directory: None,
-        }
-    }
-
-    #[cfg(feature = "shards")]
-    pub(crate) fn from_sharded_shell(
-        mut protocol: CompactProtocol,
-        parts: crate::shards::store::ShardedShellParts,
-    ) -> Self {
-        let style_metadata_error = Self::validate_sharded_shell_style_metadata(
-            &protocol,
-            &parts.directory,
-            &parts.shell_global_slots,
-        );
-        let style_scan = scan_protocol_styles_with_declared(
-            &protocol,
-            !protocol.asset_style_preloads.is_empty(),
-            |tag| parts.directory.slot(tag).is_some(),
-        );
-        let css_strategy_mask = style_scan.css_strategy_mask;
-        let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
-        let has_style_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Style);
-        let (shadow_preloads, light_preloads) = partition_component_asset_style_preloads(&protocol);
-        let component_asset_style_hrefs = if has_link_strategy {
-            crate::collect_component_asset_style_hrefs(&protocol, &light_preloads)
-        } else {
-            Vec::new()
-        };
-        let component_asset_style_links =
-            crate::serialize_component_asset_style_links(&component_asset_style_hrefs);
-        let component_asset_style_manifest = if has_link_strategy {
-            Ok(crate::serialize_component_asset_style_manifest(
-                &protocol,
-                &shadow_preloads,
-            ))
-        } else {
-            Ok(String::new())
-        };
-        let component_index = build_component_index(&protocol);
-        let comp_to_component_index: Box<[u32]> = protocol
-            .components
-            .iter()
-            .map(|c| {
-                component_index
-                    .get(protocol.str(c.tag))
-                    .copied()
-                    .unwrap_or(u32::MAX)
-            })
-            .collect();
-        let has_style_only_inlined = style_scan.has_style_only_inlined;
-        let style_resource_index =
-            build_style_resource_index_with_inlined(&protocol, has_style_only_inlined);
-        let style_chunk_index = protocol.style_chunk_index_owned();
-        let effective_style_index = if style_resource_index.is_empty() {
-            &component_index
-        } else {
-            &style_resource_index
-        };
-        let style_resources_requiring_escape = style_scan.style_resources_requiring_escape;
-        let inline_style_source_ineligible = if style_scan.ineligible_names.is_empty() {
-            Box::default()
-        } else {
-            let mut ineligible = Vec::new();
-            for name in style_scan.ineligible_names {
-                if let Some(&index) = effective_style_index.get(name) {
-                    set_component(&mut ineligible, index);
-                }
-            }
-            ineligible.into_boxed_slice()
-        };
-        let prepared_shadow_styles = if style_metadata_error.is_none()
-            && (has_link_strategy || has_style_strategy)
-            && protocol.style_chunks.is_empty()
-        {
-            prepare_shadow_styles(
-                &protocol,
-                &ShadowStylePrepContext {
-                    component_index: &component_index,
-                    style_resource_index: effective_style_index,
-                    style_resources_requiring_escape: &style_resources_requiring_escape,
-                    inline_style_source_ineligible: &inline_style_source_ineligible,
-                    shard_directory: Some(&parts.directory),
-                },
-            )
-        } else {
-            Box::default()
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let comp_to_shadow_style_slot =
-            build_comp_to_shadow_style_slot(&comp_to_component_index, &prepared_shadow_styles);
-        protocol.asset_style_preloads = Box::default();
-        protocol.asset_style_hrefs = Box::default();
-        Self {
-            protocol,
-            style_metadata_error,
-            css_strategy_mask,
-            tokens_cache: OnceLock::new(),
-            message_masks: OnceLock::new(),
-            lazy_index: crate::shards::store::initialized_once_lock(parts.lazy_index),
-            component_asset_style_manifest,
-            component_asset_style_links,
-            component_asset_style_hrefs,
-            component_index,
-            comp_to_component_index,
-            #[cfg(not(target_arch = "wasm32"))]
-            comp_to_shadow_style_slot,
-            style_resource_index,
-            style_chunk_index,
-            has_style_only_inlined,
-            has_virtual_repeats: parts.has_virtual_repeats,
-            style_resources_requiring_escape,
-            inline_style_source_ineligible,
-            prepared_shadow_styles,
-            component_reachability: OnceLock::new(),
-            route_index: crate::shards::store::initialized_once_lock(parts.route_index),
-            route_reachability_bits: crate::shards::store::initialized_once_lock(
-                parts.route_reach_bits,
-            ),
-            boundary_declarations: crate::shards::store::initialized_once_lock(
-                parts.boundary_index,
-            ),
-            continuation_state_plans: OnceLock::new(),
-            mpa_route_patterns: OnceLock::new(),
-            misplaced_streaming_root_openings: crate::shards::store::initialized_once_lock(
-                parts.misplaced_streaming_root_openings,
-            ),
-            shards: None,
-            unloaded_directory: Some(parts.directory),
+            unloaded_directory,
         }
     }
 
@@ -715,15 +661,12 @@ impl Protocol {
 
     pub(crate) fn component_reachability(&self) -> &ComponentReachabilityIndex {
         self.component_reachability.get_or_init(|| {
-            #[cfg(feature = "shards")]
-            if let Some(dir) = self.unloaded_directory.as_ref() {
-                return ComponentReachabilityIndex::new_from_directory(
-                    &self.protocol,
-                    dir,
-                    &self.component_index,
-                );
-            }
-            ComponentReachabilityIndex::new(&self.protocol, &self.component_index)
+            ComponentReachabilityIndex::build(
+                &self.protocol,
+                #[cfg(feature = "shards")]
+                self.unloaded_directory.as_deref(),
+                &self.component_index,
+            )
         })
     }
 
@@ -1211,7 +1154,7 @@ impl Protocol {
         if protocol.style_closures.is_empty() {
             return None;
         }
-        validate_body_shadow_style_hooks(protocol, &protocol.body, |local_slot| {
+        validate_body_shadow_style_hooks(protocol, &protocol.body, &|local_slot| {
             let slot_id = u32::try_from(local_slot).unwrap_or(u32::MAX);
             protocol.slot_name(FragId(slot_id))
         })
@@ -1240,7 +1183,7 @@ impl Protocol {
                 ));
             }
         }
-        validate_body_shadow_style_hooks(protocol, &protocol.body, |local_slot| {
+        validate_body_shadow_style_hooks(protocol, &protocol.body, &|local_slot| {
             let global_slot = *shell_global_slots.get(local_slot)?;
             directory.slot_name(FragId(global_slot))
         })
@@ -1308,6 +1251,7 @@ struct ProtocolIndex {
 
 struct ComponentAssets<'a> {
     component_styles: BorrowedComponentStyleDelta<'a>,
+    #[cfg(any(feature = "fast-plugins", test))]
     templates: Vec<(&'a str, &'a str)>,
     static_hosts: Vec<&'a str>,
 }
@@ -2104,38 +2048,12 @@ struct RequestProtocolIndex<'a> {
 
 impl<'a> RequestProtocolIndex<'a> {
     #[inline]
-    fn resolve_slot<'p>(
-        &self,
-        protocol: &'p CompactProtocol,
-        slot: FragId,
-    ) -> Result<Option<(&'p webui_protocol::CompactBodyBlock, usize)>, HandlerError>
-    where
-        'a: 'p,
-    {
-        #[cfg(feature = "shards")]
-        return crate::resolve_slot_body(protocol, self.resident, slot);
-        #[cfg(not(feature = "shards"))]
-        crate::resolve_slot_body(protocol, slot)
-    }
-
-    #[inline]
     fn lookup_slot(&self, protocol: &CompactProtocol, id: &str) -> FragId {
         #[cfg(feature = "shards")]
         if let Some(res) = self.resident {
             return res.directory.slot(id).map_or(FragId::NONE, FragId);
         }
         protocol.named_root(id).unwrap_or(FragId::NONE)
-    }
-
-    #[inline]
-    fn slot_name<'p>(&self, protocol: &'p CompactProtocol, slot: FragId) -> Option<&'p str>
-    where
-        'a: 'p,
-    {
-        #[cfg(feature = "shards")]
-        return crate::resolve_slot_name(protocol, self.resident, slot);
-        #[cfg(not(feature = "shards"))]
-        crate::resolve_slot_name(protocol, slot)
     }
 }
 
@@ -2239,7 +2157,7 @@ pub(crate) fn analyze_boundary_body(
     let mut may_emit_link = false;
     let mut direct_component = false;
     let mut any_interactive = false;
-    let mut visited: HashSet<FragId> = HashSet::new();
+    let mut visited: HashSet<u32> = HashSet::new();
     let mut work: Vec<&[CompactOp]> = vec![direct_body];
     let mut is_direct = true;
 
@@ -2291,7 +2209,7 @@ pub(crate) fn analyze_boundary_body(
                             may_emit_link = true;
                         }
                     }
-                    if visited.insert(target) {
+                    if visited.insert(target.0) {
                         work.push(protocol.body.slot_ops(target.0 as usize));
                     }
                 }
@@ -2300,12 +2218,12 @@ pub(crate) fn analyze_boundary_body(
                     if fl.virtual_config != u32::MAX {
                         any_interactive = true;
                     }
-                    if visited.insert(fl.target) {
+                    if visited.insert(fl.target.0) {
                         work.push(protocol.body.slot_ops(fl.target.0 as usize));
                     }
                 }
                 CompactOp::IfCond { target, .. } => {
-                    if visited.insert(target) {
+                    if visited.insert(target.0) {
                         work.push(protocol.body.slot_ops(target.0 as usize));
                     }
                 }
@@ -2320,14 +2238,14 @@ pub(crate) fn analyze_boundary_body(
                             continue;
                         };
                         for slot in [r.target_frag, r.content_frag] {
-                            if !slot.is_none() && visited.insert(slot) {
+                            if !slot.is_none() && visited.insert(slot.0) {
                                 work.push(protocol.body.slot_ops(slot.0 as usize));
                             }
                         }
                         for name_id in [r.pending_component, r.error_component] {
                             if !name_id.is_empty() {
                                 if let Some(slot) = protocol.named_root(protocol.str(name_id)) {
-                                    if visited.insert(slot) {
+                                    if visited.insert(slot.0) {
                                         work.push(protocol.body.slot_ops(slot.0 as usize));
                                     }
                                 }
@@ -2465,20 +2383,11 @@ fn scan_inline_css_resource<'a>(
     }
 }
 
-fn scan_protocol_styles(
-    protocol: &CompactProtocol,
+fn scan_protocol_styles_with_declared<'a>(
+    protocol: &'a CompactProtocol,
     has_component_asset_preloads: bool,
-) -> ProtocolStyleScan<'_> {
-    scan_protocol_styles_with_declared(protocol, has_component_asset_preloads, |tag| {
-        protocol.named_root(tag).is_some()
-    })
-}
-
-fn scan_protocol_styles_with_declared(
-    protocol: &CompactProtocol,
-    has_component_asset_preloads: bool,
-    has_declared_fragment: impl Fn(&str) -> bool,
-) -> ProtocolStyleScan<'_> {
+    #[cfg(feature = "shards")] shard_dir: Option<&crate::shards::ShardDirectory>,
+) -> ProtocolStyleScan<'a> {
     let mut css_strategy_mask = css_strategy_bit(protocol.css_strategy);
     if has_component_asset_preloads {
         css_strategy_mask |= CSS_STRATEGY_BIT_LINK;
@@ -2490,8 +2399,17 @@ fn scan_protocol_styles_with_declared(
         let tag = protocol.str(component.tag);
         let (resource, strategy) = protocol.component_style_resource(component);
         css_strategy_mask |= css_strategy_bit(strategy);
-        if !has_style_only_inlined && resource.is_some() && !has_declared_fragment(tag) {
-            has_style_only_inlined = true;
+        if !has_style_only_inlined && resource.is_some() {
+            #[cfg(feature = "shards")]
+            let declared = shard_dir.map_or_else(
+                || protocol.named_root(tag).is_some(),
+                |dir| dir.slot(tag).is_some(),
+            );
+            #[cfg(not(feature = "shards"))]
+            let declared = protocol.named_root(tag).is_some();
+            if !declared {
+                has_style_only_inlined = true;
+            }
         }
         if strategy != CssStrategy::Link {
             scan_inline_css_resource(
@@ -2581,7 +2499,7 @@ impl PreparedShadowStyle {
 fn validate_body_shadow_style_hooks<'a>(
     catalog: &CompactProtocol,
     body: &webui_protocol::CompactBodyBlock,
-    resolve_local_name: impl Fn(usize) -> Option<&'a str>,
+    resolve_local_name: &dyn Fn(usize) -> Option<&'a str>,
 ) -> Option<String> {
     for local_slot in 0..body.slot_count() {
         let slot_name = resolve_local_name(local_slot);
@@ -2644,7 +2562,7 @@ pub(crate) fn validate_shard_shadow_style_hooks(
     if catalog.style_closures.is_empty() {
         return None;
     }
-    validate_body_shadow_style_hooks(catalog, body, |local_slot| {
+    validate_body_shadow_style_hooks(catalog, body, &|local_slot| {
         let global_slot = *global_slots.get(local_slot)?;
         directory.slot_name(FragId(global_slot))
     })
@@ -2859,36 +2777,19 @@ impl HydrationRun {
 }
 
 impl ComponentReachabilityIndex {
+    #[cfg(test)]
     fn new(protocol: &CompactProtocol, component_index: &HashMap<String, u32>) -> Self {
-        let mut names: Vec<String> = component_index.keys().cloned().collect();
-        crate::small_sort::sort(&mut names);
-
-        let mut dependencies = Vec::with_capacity(names.len());
-        let mut route_dependent = Vec::with_capacity(names.len());
-        for name in &names {
-            let (direct, has_route) =
-                collect_direct_component_dependencies(protocol, name, component_index);
-            dependencies.push(direct.into_boxed_slice());
-            route_dependent.push(has_route);
-        }
-        propagate_route_dependencies(&dependencies, &mut route_dependent);
-        let (state_keys, hydration_key_ids, hydration_runs) =
-            intern_hydration_projections(protocol, &names);
-
-        Self {
-            names,
-            dependencies,
-            route_dependent,
-            state_keys,
-            hydration_key_ids,
-            hydration_runs,
-        }
+        Self::build(
+            protocol,
+            #[cfg(feature = "shards")]
+            None,
+            component_index,
+        )
     }
 
-    #[cfg(feature = "shards")]
-    fn new_from_directory(
+    fn build(
         protocol: &CompactProtocol,
-        dir: &crate::shards::ShardDirectory,
+        #[cfg(feature = "shards")] shard_dir: Option<&crate::shards::ShardDirectory>,
         component_index: &HashMap<String, u32>,
     ) -> Self {
         let mut names: Vec<String> = component_index.keys().cloned().collect();
@@ -2897,12 +2798,20 @@ impl ComponentReachabilityIndex {
         let mut dependencies = Vec::with_capacity(names.len());
         let mut route_dependent = Vec::with_capacity(names.len());
         for name in &names {
-            let (direct, has_route) = collect_direct_component_dependencies_from_directory(
-                protocol,
-                dir,
-                name,
-                component_index,
-            );
+            #[cfg(feature = "shards")]
+            let (direct, has_route) = if let Some(dir) = shard_dir {
+                collect_direct_component_dependencies_from_directory(
+                    protocol,
+                    dir,
+                    name,
+                    component_index,
+                )
+            } else {
+                collect_direct_component_dependencies(protocol, name, component_index)
+            };
+            #[cfg(not(feature = "shards"))]
+            let (direct, has_route) =
+                collect_direct_component_dependencies(protocol, name, component_index);
             dependencies.push(direct.into_boxed_slice());
             route_dependent.push(has_route);
         }
@@ -3079,7 +2988,7 @@ fn collect_direct_component_dependencies(
                 }
             }
             ComponentDependencyWork::Fragment(slot) => {
-                if !visited_fragments.insert(slot) {
+                if !visited_fragments.insert(slot.0) {
                     continue;
                 }
                 for &op in protocol.body.slot_ops(slot.0 as usize).iter().rev() {
@@ -3383,9 +3292,10 @@ pub(crate) fn encode_inventory_into(inv: &[u8], out: &mut String) {
     }
 }
 
-pub(crate) fn borrowed_style_inventory_into(
+pub(crate) fn borrowed_style_inventory_merged_into(
     styles: &BorrowedComponentStyleDelta<'_>,
     index: &HashMap<String, u32>,
+    extra_bits: &[u8],
     bits_scratch: &mut Vec<u8>,
     hex_scratch: &mut String,
 ) -> Result<(), HandlerError> {
@@ -3395,6 +3305,9 @@ pub(crate) fn borrowed_style_inventory_into(
             HandlerError::Invariant(format!("style resource '{name}' has no inventory index"))
         })?;
         set_component(bits_scratch, *slot);
+    }
+    if !extra_bits.is_empty() {
+        merge_inventory_bytes(bits_scratch, extra_bits);
     }
     encode_inventory_into(bits_scratch, hex_scratch);
     Ok(())
@@ -3406,7 +3319,7 @@ pub(crate) fn borrowed_style_inventory(
 ) -> Result<String, HandlerError> {
     let mut bits = Vec::new();
     let mut hex = String::new();
-    borrowed_style_inventory_into(styles, index, &mut bits, &mut hex)?;
+    borrowed_style_inventory_merged_into(styles, index, &[], &mut bits, &mut hex)?;
     Ok(hex)
 }
 
@@ -3662,7 +3575,7 @@ fn decode_hex_nibble(byte: u8) -> Option<u8> {
 
 #[cold]
 #[inline(never)]
-fn invalid_state_json(message: &str) -> HandlerError {
+pub(crate) fn invalid_state_json(message: &str) -> HandlerError {
     HandlerError::InvalidState(message.to_string())
 }
 
@@ -3712,12 +3625,12 @@ pub(crate) fn collect_reachable_with_lazy<'protocol>(
             resident: None,
         },
         route_index,
-        vec![QueuedFragment {
+        vec![QueuedFragment::new(
             slot,
-            name: Some(entry_id),
-            inventoryable: false,
-            route_base: RouteBaseArena::ROOT,
-        }],
+            Some(entry_id),
+            false,
+            RouteBaseArena::ROOT,
+        )],
         &mut arena,
     )
 }
@@ -3744,12 +3657,12 @@ pub(crate) fn collect_reachable_with_lazy_and_resident<'protocol>(
             resident,
         },
         route_index,
-        vec![QueuedFragment {
+        vec![QueuedFragment::new(
             slot,
-            name: Some(entry_id),
-            inventoryable: false,
-            route_base: RouteBaseArena::ROOT,
-        }],
+            Some(entry_id),
+            false,
+            RouteBaseArena::ROOT,
+        )],
         &mut arena,
     )
 }
@@ -3887,6 +3800,31 @@ struct QueuedFragment<'protocol> {
     name: Option<&'protocol str>,
     inventoryable: bool,
     route_base: u32,
+    targets_document: bool,
+}
+
+impl<'protocol> QueuedFragment<'protocol> {
+    #[inline]
+    const fn new(
+        slot: FragId,
+        name: Option<&'protocol str>,
+        inventoryable: bool,
+        route_base: u32,
+    ) -> Self {
+        Self {
+            slot,
+            name,
+            inventoryable,
+            route_base,
+            targets_document: false,
+        }
+    }
+
+    #[inline]
+    const fn with_document_target(mut self, targets_document: bool) -> Self {
+        self.targets_document = targets_document;
+        self
+    }
 }
 
 type VisitedKey = (FragId, Option<u32>);
@@ -3923,12 +3861,12 @@ pub(crate) fn collect_inventoryable_components<'protocol>(
 ) -> Vec<String> {
     let mut arena = RouteBaseArena::new();
     let slot = protocol.named_root(entry_id).unwrap_or(FragId::NONE);
-    let stack = vec![QueuedFragment {
+    let stack = vec![QueuedFragment::new(
         slot,
-        name: Some(entry_id),
-        inventoryable: root_inventoryable,
-        route_base: RouteBaseArena::ROOT,
-    }];
+        Some(entry_id),
+        root_inventoryable,
+        RouteBaseArena::ROOT,
+    )];
     collect_inventoryable_components_from_stack(
         protocol,
         ComponentWalk {
@@ -3968,12 +3906,12 @@ pub(crate) fn collect_reachable_components_from_roots<'protocol>(
             Some(base) => arena.intern(base),
             None => RouteBaseArena::ROOT,
         };
-        stack.push(QueuedFragment {
-            slot: protocol.named_root(name).unwrap_or(FragId::NONE),
-            name: Some(name),
-            inventoryable: true,
+        stack.push(QueuedFragment::new(
+            protocol.named_root(name).unwrap_or(FragId::NONE),
+            Some(name),
+            true,
             route_base,
-        });
+        ));
     }
     collect_inventoryable_components_from_stack(
         protocol,
@@ -4015,12 +3953,7 @@ pub(crate) fn collect_reachable_components_from_roots_with_resident<'protocol>(
             || protocol.named_root(name).unwrap_or(FragId::NONE),
             |r| r.directory.slot(name).map_or(FragId::NONE, FragId),
         );
-        stack.push(QueuedFragment {
-            slot,
-            name: Some(name),
-            inventoryable: true,
-            route_base,
-        });
+        stack.push(QueuedFragment::new(slot, Some(name), true, route_base));
     }
     collect_inventoryable_components_from_stack(
         protocol,
@@ -4042,44 +3975,117 @@ struct ComponentWalk<'request, 'protocol> {
     resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
 }
 
+struct RequestGraphMode {
+    collect_components: bool,
+    collect_chain: bool,
+    follow_all_lazy: bool,
+    propagate_missing_shard: bool,
+}
+
+struct RequestGraphResult {
+    components: Vec<String>,
+    chain: Vec<RouteChainEntry>,
+    document_style_targets: Vec<bool>,
+}
+
 fn collect_inventoryable_components_from_stack<'protocol>(
     protocol: &'protocol CompactProtocol,
     walk: ComponentWalk<'_, 'protocol>,
     route_index: &CompiledRouteIndex,
-    mut stack: Vec<QueuedFragment<'protocol>>,
+    stack: Vec<QueuedFragment<'protocol>>,
     arena: &mut RouteBaseArena,
 ) -> Vec<String> {
+    walk_request_graph(
+        protocol,
+        walk,
+        route_index,
+        (stack, arena),
+        RequestGraphMode {
+            collect_components: true,
+            collect_chain: false,
+            follow_all_lazy: false,
+            propagate_missing_shard: false,
+        },
+    )
+    .map_or_else(|_| Vec::new(), |res| res.components)
+}
+
+#[inline]
+fn walk_lookup_slot(
+    protocol: &CompactProtocol,
+    walk: &ComponentWalk<'_, '_>,
+    name: &str,
+) -> FragId {
+    #[cfg(feature = "shards")]
+    if let Some(res) = walk.resident {
+        return res.directory.slot(name).map_or(FragId::NONE, FragId);
+    }
+    #[cfg(not(feature = "shards"))]
+    let _ = walk;
+    protocol.named_root(name).unwrap_or(FragId::NONE)
+}
+
+#[inline]
+fn walk_slot_name<'protocol>(
+    protocol: &'protocol CompactProtocol,
+    walk: &ComponentWalk<'_, 'protocol>,
+    slot: FragId,
+) -> Option<&'protocol str> {
+    #[cfg(feature = "shards")]
+    return crate::resolve_slot_name(protocol, walk.resident, slot);
+    #[cfg(not(feature = "shards"))]
+    {
+        let _ = walk;
+        protocol.slot_name(slot)
+    }
+}
+
+/// Shared iterative graph walker driving buffered reachability, streaming
+/// checkpoint expansion, buffered/streaming route-chain planning, and partial
+/// navigation inventory + chain collection in one pass.
+fn walk_request_graph<'protocol>(
+    protocol: &'protocol CompactProtocol,
+    walk: ComponentWalk<'_, 'protocol>,
+    route_index: &CompiledRouteIndex,
+    work: (Vec<QueuedFragment<'protocol>>, &mut RouteBaseArena),
+    mode: RequestGraphMode,
+) -> Result<RequestGraphResult, HandlerError> {
+    let (mut stack, arena) = work;
     let request_path = walk.request_path;
+    let route_sensitive = request_path.is_some();
+    let has_client_fragments = mode.collect_components && !protocol.client_fragments.is_empty();
     let mut visited_fragments = Vec::new();
     let mut visited_client_frags: HashSet<&str> = HashSet::new();
-    let route_sensitive = request_path.is_some();
     let mut seen_components = HashSet::new();
-    let has_client_fragments = !protocol.client_fragments.is_empty();
-    let mut component_ids: Vec<String> = Vec::new();
+    let mut result = RequestGraphResult {
+        components: Vec::new(),
+        chain: Vec::new(),
+        document_style_targets: Vec::new(),
+    };
+
     while let Some(queued) = stack.pop() {
-        #[cfg(feature = "shards")]
-        let name = queued
-            .name
-            .or_else(|| crate::resolve_slot_name(protocol, walk.resident, queued.slot));
-        #[cfg(not(feature = "shards"))]
-        let name = queued.name.or_else(|| protocol.slot_name(queued.slot));
-        if let Some(id) = name.filter(|s| !s.is_empty()) {
-            if (queued.inventoryable
-                || (has_client_fragments && protocol.client_fragment(id).is_some()))
-                && seen_components.insert(id)
-            {
-                component_ids.push(id.to_owned());
-            }
-            if has_client_fragments && visited_client_frags.insert(id) {
-                if let Some(fragment) = protocol.client_fragment(id) {
-                    for &dep_id in protocol.client_fragment_deps(fragment).iter().rev() {
-                        let dep = protocol.str(dep_id);
-                        stack.push(QueuedFragment {
-                            slot: protocol.named_root(dep).unwrap_or(FragId::NONE),
-                            name: Some(dep),
-                            inventoryable: true,
-                            route_base: queued.route_base,
-                        });
+        if mode.collect_components {
+            let name = queued
+                .name
+                .or_else(|| walk_slot_name(protocol, &walk, queued.slot));
+            if let Some(id) = name.filter(|s| !s.is_empty()) {
+                if (queued.inventoryable
+                    || (has_client_fragments && protocol.client_fragment(id).is_some()))
+                    && seen_components.insert(id)
+                {
+                    result.components.push(id.to_owned());
+                }
+                if has_client_fragments && visited_client_frags.insert(id) {
+                    if let Some(fragment) = protocol.client_fragment(id) {
+                        for &dep_id in protocol.client_fragment_deps(fragment).iter().rev() {
+                            let dep = protocol.str(dep_id);
+                            stack.push(QueuedFragment::new(
+                                walk_lookup_slot(protocol, &walk, dep),
+                                Some(dep),
+                                true,
+                                queued.route_base,
+                            ));
+                        }
                     }
                 }
             }
@@ -4091,13 +4097,14 @@ fn collect_inventoryable_components_from_stack<'protocol>(
             continue;
         }
         #[cfg(feature = "shards")]
-        let resolved = crate::resolve_slot_body(protocol, walk.resident, queued.slot)
-            .ok()
-            .flatten();
+        let resolved = crate::resolve_slot_body(protocol, walk.resident, queued.slot);
         #[cfg(not(feature = "shards"))]
-        let resolved = crate::resolve_slot_body(protocol, queued.slot)
-            .ok()
-            .flatten();
+        let resolved = crate::resolve_slot_body(protocol, queued.slot);
+        let resolved = if mode.propagate_missing_shard {
+            resolved?
+        } else {
+            resolved.ok().flatten()
+        };
         let Some((body, local_slot)) = resolved else {
             continue;
         };
@@ -4113,145 +4120,178 @@ fn collect_inventoryable_components_from_stack<'protocol>(
             )
         });
 
-        for (frag_idx, &op) in ops.iter().enumerate().rev() {
-            match op {
-                CompactOp::Component { target, .. } => {
-                    #[cfg(feature = "shards")]
-                    let name = crate::resolve_slot_name(protocol, walk.resident, target);
-                    #[cfg(not(feature = "shards"))]
-                    let name = crate::resolve_slot_name(protocol, target);
-                    stack.push(QueuedFragment {
-                        slot: target,
-                        name,
-                        inventoryable: true,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::ForLoop(fl_idx) => {
-                    let fl = body.for_loops[fl_idx as usize];
-                    stack.push(QueuedFragment {
-                        slot: fl.target,
-                        name: None,
-                        inventoryable: false,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::IfCond { target, lazy, .. }
-                    if !lazy
-                        || walk.active_lazy.is_some_and(|active| {
-                            #[cfg(feature = "shards")]
-                            let n = crate::resolve_slot_name(protocol, walk.resident, target);
-                            #[cfg(not(feature = "shards"))]
-                            let n = crate::resolve_slot_name(protocol, target);
-                            n.is_some_and(|n| active.contains(n))
-                        }) =>
-                {
-                    #[cfg(feature = "shards")]
-                    let name = crate::resolve_slot_name(protocol, walk.resident, target);
-                    #[cfg(not(feature = "shards"))]
-                    let name = crate::resolve_slot_name(protocol, target);
-                    stack.push(QueuedFragment {
-                        slot: target,
-                        name,
-                        inventoryable: false,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::Attribute { operand, flags, .. }
-                    if (flags & ATTR_KIND_MASK) == ATTR_KIND_TEMPLATE =>
-                {
-                    stack.push(QueuedFragment {
-                        slot: FragId(operand),
-                        name: None,
-                        inventoryable: false,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::AttributeExt(idx) => {
-                    let ext = body.attr_ext[idx as usize];
-                    if !ext.template.is_none() {
-                        stack.push(QueuedFragment {
-                            slot: ext.template,
-                            name: None,
-                            inventoryable: false,
-                            route_base: queued.route_base,
-                        });
-                    }
-                }
-                CompactOp::Route(route_idx) => {
-                    let Some(route_frag) = protocol.routes.get(route_idx as usize) else {
-                        continue;
-                    };
-                    let is_selected = matched_route
-                        .as_ref()
-                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
-                    if is_selected && !route_frag.content_frag.is_none() {
-                        #[cfg(feature = "shards")]
-                        let content_name = crate::resolve_slot_name(
-                            protocol,
-                            walk.resident,
-                            route_frag.content_frag,
-                        );
-                        #[cfg(not(feature = "shards"))]
-                        let content_name = protocol.slot_name(route_frag.content_frag);
-                        stack.push(QueuedFragment {
-                            slot: route_frag.content_frag,
-                            name: content_name,
-                            inventoryable: false,
-                            route_base: queued.route_base,
-                        });
-                    }
-                    if is_selected && !route_frag.target_frag.is_none() {
-                        let child_route_base = match (&matched_route, request_path) {
-                            (Some((_, rm)), Some(path)) => arena.intern_owned(
-                                route_matcher::compute_route_base(path, rm.consumed_segments),
-                            ),
-                            _ => queued.route_base,
-                        };
-                        let comp_name = protocol.str(route_frag.target_name);
-                        stack.push(QueuedFragment {
-                            slot: route_frag.target_frag,
-                            name: Some(comp_name),
-                            inventoryable: protocol
-                                .component_by_tag(comp_name)
-                                .is_some_and(has_template_payload),
-                            route_base: child_route_base,
-                        });
+        push_fragment_walk_ops(
+            protocol,
+            &walk,
+            route_index,
+            (body, ops, queued, matched_route.as_ref()),
+            (&mut stack, arena, &mut result, &mode),
+        );
+    }
 
+    Ok(result)
+}
+
+fn push_fragment_walk_ops<'protocol>(
+    protocol: &'protocol CompactProtocol,
+    walk: &ComponentWalk<'_, 'protocol>,
+    route_index: &CompiledRouteIndex,
+    current: (
+        &'protocol webui_protocol::CompactBodyBlock,
+        &'protocol [CompactOp],
+        QueuedFragment<'protocol>,
+        Option<&(usize, route_matcher::RouteMatch)>,
+    ),
+    out: (
+        &mut Vec<QueuedFragment<'protocol>>,
+        &mut RouteBaseArena,
+        &mut RequestGraphResult,
+        &RequestGraphMode,
+    ),
+) {
+    let (body, ops, queued, matched_route) = current;
+    let (stack, arena, result, mode) = out;
+    for (frag_idx, &op) in ops.iter().enumerate().rev() {
+        match op {
+            CompactOp::Component { target, comp, .. } => {
+                let uses_shadow = mode.collect_chain
+                    && protocol
+                        .component(comp)
+                        .is_some_and(|c| c.uses_shadow_dom());
+                let name = mode
+                    .collect_components
+                    .then(|| walk_slot_name(protocol, walk, target))
+                    .flatten();
+                stack.push(
+                    QueuedFragment::new(target, name, true, queued.route_base)
+                        .with_document_target(queued.targets_document && !uses_shadow),
+                );
+            }
+            CompactOp::ForLoop(fl_idx) => {
+                let fl = body.for_loops[fl_idx as usize];
+                stack.push(
+                    QueuedFragment::new(fl.target, None, false, queued.route_base)
+                        .with_document_target(queued.targets_document),
+                );
+            }
+            CompactOp::IfCond { target, lazy, .. } => {
+                let enter = !lazy
+                    || mode.follow_all_lazy
+                    || walk.active_lazy.is_some_and(|active| {
+                        walk_slot_name(protocol, walk, target).is_some_and(|n| active.contains(n))
+                    });
+                if enter {
+                    let name = mode
+                        .collect_components
+                        .then(|| walk_slot_name(protocol, walk, target))
+                        .flatten();
+                    stack.push(
+                        QueuedFragment::new(target, name, false, queued.route_base)
+                            .with_document_target(queued.targets_document),
+                    );
+                }
+            }
+            CompactOp::Attribute { operand, flags, .. }
+                if mode.collect_components && (flags & ATTR_KIND_MASK) == ATTR_KIND_TEMPLATE =>
+            {
+                stack.push(QueuedFragment::new(
+                    FragId(operand),
+                    None,
+                    false,
+                    queued.route_base,
+                ));
+            }
+            CompactOp::AttributeExt(idx) if mode.collect_components => {
+                let ext = body.attr_ext[idx as usize];
+                if !ext.template.is_none() {
+                    stack.push(QueuedFragment::new(
+                        ext.template,
+                        None,
+                        false,
+                        queued.route_base,
+                    ));
+                }
+            }
+            CompactOp::Route(route_idx) => {
+                let Some(route_frag) = protocol.routes.get(route_idx as usize) else {
+                    continue;
+                };
+                let is_selected = matched_route.is_some_and(|(best_idx, _)| *best_idx == frag_idx);
+                if !is_selected {
+                    continue;
+                }
+                if mode.collect_components && !route_frag.content_frag.is_none() {
+                    let content_name = walk_slot_name(protocol, walk, route_frag.content_frag);
+                    stack.push(QueuedFragment::new(
+                        route_frag.content_frag,
+                        content_name,
+                        false,
+                        queued.route_base,
+                    ));
+                }
+                if !route_frag.target_frag.is_none() {
+                    let comp_name = protocol.str(route_frag.target_name);
+                    let targets_document =
+                        queued.targets_document && !protocol.component_uses_shadow_dom(comp_name);
+                    if mode.collect_chain {
+                        if let Some((_, rm)) = matched_route {
+                            result.chain.push(route_chain_entry_from_compact(
+                                protocol,
+                                route_frag,
+                                rm.params.clone(),
+                            ));
+                            result.document_style_targets.push(targets_document);
+                        }
+                    }
+                    let child_route_base = match (matched_route, walk.request_path) {
+                        (Some((_, rm)), Some(path)) => arena.intern_owned(
+                            route_matcher::compute_route_base(path, rm.consumed_segments),
+                        ),
+                        _ => queued.route_base,
+                    };
+                    stack.push(
+                        QueuedFragment::new(
+                            route_frag.target_frag,
+                            Some(comp_name),
+                            mode.collect_components
+                                && protocol
+                                    .component_by_tag(comp_name)
+                                    .is_some_and(has_template_payload),
+                            child_route_base,
+                        )
+                        .with_document_target(targets_document),
+                    );
+                    if mode.collect_components {
                         collect_route_boundary_components(
                             &[route_idx],
                             child_route_base,
                             protocol,
-                            &mut stack,
+                            stack,
                         );
-
-                        let kids = protocol.route_child_indices(route_frag);
-                        if !kids.is_empty() {
-                            if let Some(path) = request_path {
-                                walk_route_children(
-                                    kids,
-                                    child_route_base,
-                                    &mut stack,
-                                    arena,
-                                    &ChildWalkCtx {
-                                        request_path: path,
-                                        protocol,
-                                        route_index,
-                                    },
-                                );
-                            }
+                    }
+                    let kids = protocol.route_child_indices(route_frag);
+                    if !kids.is_empty() {
+                        if let Some(path) = walk.request_path {
+                            walk_matched_route_children(
+                                kids,
+                                (child_route_base, targets_document),
+                                (stack, arena, result, mode),
+                                &ChildWalkCtx {
+                                    request_path: path,
+                                    protocol,
+                                    route_index,
+                                },
+                            );
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
-
-    component_ids
 }
 
-fn select_best_child_route(
+pub(crate) fn select_best_child_route(
     protocol: &CompactProtocol,
     children: &[u32],
     request_path: &str,
@@ -4282,15 +4322,20 @@ fn select_best_child_route(
     best
 }
 
-fn walk_route_children<'protocol>(
+fn walk_matched_route_children<'protocol>(
     children: &'protocol [u32],
-    route_base: u32,
-    stack: &mut Vec<QueuedFragment<'protocol>>,
-    arena: &mut RouteBaseArena,
+    start: (u32, bool),
+    out: (
+        &mut Vec<QueuedFragment<'protocol>>,
+        &mut RouteBaseArena,
+        &mut RequestGraphResult,
+        &RequestGraphMode,
+    ),
     ctx: &ChildWalkCtx<'protocol, '_>,
 ) {
+    let (stack, arena, result, mode) = out;
     let mut current = children;
-    let mut base = route_base;
+    let (mut base, mut targets_document) = start;
 
     loop {
         let matched = select_best_child_route(
@@ -4309,7 +4354,7 @@ fn walk_route_children<'protocol>(
         let Some(matched) = ctx.protocol.routes.get(route_idx as usize) else {
             break;
         };
-        if matched.target_frag.is_none() {
+        if mode.collect_components && matched.target_frag.is_none() {
             break;
         }
 
@@ -4323,28 +4368,43 @@ fn walk_route_children<'protocol>(
         };
 
         let comp_name = ctx.protocol.str(matched.target_name);
-        stack.push(QueuedFragment {
-            slot: matched.target_frag,
-            name: Some(comp_name),
-            inventoryable: ctx
-                .protocol
-                .component_by_tag(comp_name)
-                .is_some_and(has_template_payload),
-            route_base: child_base,
-        });
+        let child_targets_document =
+            targets_document && !ctx.protocol.component_uses_shadow_dom(comp_name);
 
-        for sid in [matched.pending_component, matched.error_component] {
-            if !sid.is_empty() {
-                let cname = ctx.protocol.str(sid);
-                stack.push(QueuedFragment {
-                    slot: ctx.protocol.named_root(cname).unwrap_or(FragId::NONE),
-                    name: Some(cname),
-                    inventoryable: ctx
-                        .protocol
-                        .component_by_tag(cname)
+        if mode.collect_chain {
+            result.chain.push(route_chain_entry_from_compact(
+                ctx.protocol,
+                matched,
+                rm.params,
+            ));
+            result.document_style_targets.push(child_targets_document);
+        }
+
+        if mode.collect_components {
+            stack.push(
+                QueuedFragment::new(
+                    matched.target_frag,
+                    Some(comp_name),
+                    ctx.protocol
+                        .component_by_tag(comp_name)
                         .is_some_and(has_template_payload),
-                    route_base: child_base,
-                });
+                    child_base,
+                )
+                .with_document_target(child_targets_document),
+            );
+
+            for sid in [matched.pending_component, matched.error_component] {
+                if !sid.is_empty() {
+                    let cname = ctx.protocol.str(sid);
+                    stack.push(QueuedFragment::new(
+                        ctx.protocol.named_root(cname).unwrap_or(FragId::NONE),
+                        Some(cname),
+                        ctx.protocol
+                            .component_by_tag(cname)
+                            .is_some_and(has_template_payload),
+                        child_base,
+                    ));
+                }
             }
         }
 
@@ -4354,6 +4414,7 @@ fn walk_route_children<'protocol>(
         }
         current = kids;
         base = child_base;
+        targets_document = child_targets_document;
     }
 }
 
@@ -4373,14 +4434,14 @@ fn collect_route_boundary_components<'protocol>(
                 continue;
             }
             let cname = protocol.str(sid);
-            stack.push(QueuedFragment {
-                slot: protocol.named_root(cname).unwrap_or(FragId::NONE),
-                name: Some(cname),
-                inventoryable: protocol
+            stack.push(QueuedFragment::new(
+                protocol.named_root(cname).unwrap_or(FragId::NONE),
+                Some(cname),
+                protocol
                     .component_by_tag(cname)
                     .is_some_and(has_template_payload),
                 route_base,
-            });
+            ));
         }
         remaining.extend_from_slice(protocol.route_child_indices(route));
     }
@@ -4391,125 +4452,17 @@ pub fn collect_nested_route_params(
     entry_id: &str,
     request_path: &str,
 ) -> HashMap<String, String> {
-    let route_index = protocol.route_index();
-    let protocol = protocol.protocol();
+    let plan = collect_route_chain_plan(
+        protocol.protocol(),
+        entry_id,
+        request_path,
+        protocol.route_index(),
+    );
     let mut all_params = HashMap::new();
-    let Some(entry_slot) = protocol.named_root(entry_id) else {
-        return all_params;
-    };
-    let mut visited_fragments = Vec::new();
-    let mut arena = RouteBaseArena::new();
-    let mut stack = vec![QueuedFragment {
-        slot: entry_slot,
-        name: Some(entry_id),
-        inventoryable: false,
-        route_base: RouteBaseArena::ROOT,
-    }];
-
-    while let Some(queued) = stack.pop() {
-        if queued.slot.is_none() || !mark_fragment_visited(&mut visited_fragments, &queued, true) {
-            continue;
-        }
-
-        let ops = protocol.body.slot_ops(queued.slot.0 as usize);
-        let matched_route = route_renderer::find_best_route_match(
-            protocol,
-            ops,
-            request_path,
-            arena.get(queued.route_base),
-            route_index,
-        );
-
-        for (frag_idx, &op) in ops.iter().enumerate() {
-            match op {
-                CompactOp::Component { target, .. } | CompactOp::IfCond { target, .. } => {
-                    stack.push(QueuedFragment {
-                        slot: target,
-                        name: None,
-                        inventoryable: false,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::ForLoop(fl_idx) => {
-                    let fl = protocol.body.for_loops[fl_idx as usize];
-                    stack.push(QueuedFragment {
-                        slot: fl.target,
-                        name: None,
-                        inventoryable: false,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::Route(route_idx) => {
-                    let Some(route_frag) = protocol.routes.get(route_idx as usize) else {
-                        continue;
-                    };
-                    let is_selected = matched_route
-                        .as_ref()
-                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
-                    if is_selected && !route_frag.target_frag.is_none() {
-                        if let Some((_, ref rm)) = matched_route {
-                            for (name, value) in &rm.params {
-                                all_params.insert(name.clone(), value.clone());
-                            }
-                            let child_route_base =
-                                arena.intern_owned(route_matcher::compute_route_base(
-                                    request_path,
-                                    rm.consumed_segments,
-                                ));
-                            stack.push(QueuedFragment {
-                                slot: route_frag.target_frag,
-                                name: None,
-                                inventoryable: false,
-                                route_base: child_route_base,
-                            });
-                            collect_params_from_children(
-                                protocol.route_child_indices(route_frag),
-                                arena.get(child_route_base),
-                                &mut all_params,
-                                &ChildWalkCtx {
-                                    request_path,
-                                    protocol,
-                                    route_index,
-                                },
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+    for entry in plan.entries {
+        all_params.extend(entry.params);
     }
-
     all_params
-}
-
-fn collect_params_from_children(
-    children: &[u32],
-    route_base: &str,
-    all_params: &mut HashMap<String, String>,
-    ctx: &ChildWalkCtx<'_, '_>,
-) {
-    let mut current = children;
-    let mut base = route_base.to_string();
-
-    while let Some((idx, rm)) = select_best_child_route(
-        ctx.protocol,
-        current,
-        ctx.request_path,
-        &base,
-        ctx.route_index,
-    ) {
-        all_params.extend(rm.params);
-        let matched = &ctx.protocol.routes[current[idx] as usize];
-        let kids = ctx.protocol.route_child_indices(matched);
-        if kids.is_empty() {
-            break;
-        }
-        if rm.consumed_segments > 0 {
-            base = route_matcher::compute_route_base(ctx.request_path, rm.consumed_segments);
-        }
-        current = kids;
-    }
 }
 
 // ── Partial Response ────────────────────────────────────────────────
@@ -4590,260 +4543,31 @@ fn collect_inventory_and_chain<'a>(
     request_path: &str,
     index: &mut RequestProtocolIndex<'a>,
 ) -> Result<(Vec<String>, Vec<RouteChainEntry>), HandlerError> {
-    let mut visited_fragments = Vec::new();
-    let mut seen_components = HashSet::new();
-    let has_client_fragments = !protocol.client_fragments.is_empty();
-    let mut component_ids: Vec<String> = Vec::new();
-    let mut chain = Vec::new();
     let mut arena = RouteBaseArena::new();
-    let mut visited_client_frags: HashSet<&str> = HashSet::new();
-    let mut stack = vec![QueuedFragment {
-        slot: index.lookup_slot(protocol, entry_id),
-        name: Some(entry_id),
-        inventoryable: false,
-        route_base: RouteBaseArena::ROOT,
-    }];
-
-    while let Some(queued) = stack.pop() {
-        let name = queued
-            .name
-            .or_else(|| index.slot_name(protocol, queued.slot));
-        if let Some(id) = name.filter(|s| !s.is_empty()) {
-            if (queued.inventoryable
-                || (has_client_fragments && protocol.client_fragment(id).is_some()))
-                && seen_components.insert(id)
-            {
-                component_ids.push(id.to_owned());
-            }
-            if has_client_fragments && visited_client_frags.insert(id) {
-                if let Some(fragment) = protocol.client_fragment(id) {
-                    for &dep_id in protocol.client_fragment_deps(fragment) {
-                        let dep = protocol.str(dep_id);
-                        stack.push(QueuedFragment {
-                            slot: index.lookup_slot(protocol, dep),
-                            name: Some(dep),
-                            inventoryable: true,
-                            route_base: queued.route_base,
-                        });
-                    }
-                }
-            }
-        }
-
-        if queued.slot.is_none() || !mark_fragment_visited(&mut visited_fragments, &queued, true) {
-            continue;
-        }
-        let Some((body, local_slot)) = index.resolve_slot(protocol, queued.slot)? else {
-            continue;
-        };
-
-        let ops = body.slot_ops(local_slot);
-        let matched_route = route_renderer::find_best_route_match(
-            protocol,
-            ops,
-            request_path,
-            arena.get(queued.route_base),
-            index.route_index,
-        );
-
-        for (frag_idx, &op) in ops.iter().enumerate() {
-            match op {
-                CompactOp::Component { target, .. } => {
-                    stack.push(QueuedFragment {
-                        slot: target,
-                        name: index.slot_name(protocol, target),
-                        inventoryable: true,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::ForLoop(fl_idx) => {
-                    let fl = body.for_loops[fl_idx as usize];
-                    stack.push(QueuedFragment {
-                        slot: fl.target,
-                        name: None,
-                        inventoryable: false,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::IfCond { target, lazy, .. }
-                    if !lazy
-                        || index.active_lazy.is_some_and(|active| {
-                            index
-                                .slot_name(protocol, target)
-                                .is_some_and(|n| active.contains(n))
-                        }) =>
-                {
-                    stack.push(QueuedFragment {
-                        slot: target,
-                        name: index.slot_name(protocol, target),
-                        inventoryable: false,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::Attribute { operand, flags, .. }
-                    if (flags & ATTR_KIND_MASK) == ATTR_KIND_TEMPLATE =>
-                {
-                    stack.push(QueuedFragment {
-                        slot: FragId(operand),
-                        name: None,
-                        inventoryable: false,
-                        route_base: queued.route_base,
-                    });
-                }
-                CompactOp::AttributeExt(idx) => {
-                    let ext = body.attr_ext[idx as usize];
-                    if !ext.template.is_none() {
-                        stack.push(QueuedFragment {
-                            slot: ext.template,
-                            name: None,
-                            inventoryable: false,
-                            route_base: queued.route_base,
-                        });
-                    }
-                }
-                CompactOp::Route(route_idx) => {
-                    let Some(route_frag) = protocol.routes.get(route_idx as usize) else {
-                        continue;
-                    };
-                    let is_selected = matched_route
-                        .as_ref()
-                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
-                    if is_selected && !route_frag.content_frag.is_none() {
-                        stack.push(QueuedFragment {
-                            slot: route_frag.content_frag,
-                            name: index.slot_name(protocol, route_frag.content_frag),
-                            inventoryable: false,
-                            route_base: queued.route_base,
-                        });
-                    }
-                    if is_selected && !route_frag.target_frag.is_none() {
-                        if let Some((_, ref rm)) = matched_route {
-                            chain.push(route_chain_entry_from_compact(
-                                protocol,
-                                route_frag,
-                                rm.params.clone(),
-                            ));
-                            let child_route_base =
-                                arena.intern_owned(route_matcher::compute_route_base(
-                                    request_path,
-                                    rm.consumed_segments,
-                                ));
-                            let comp_name = protocol.str(route_frag.target_name);
-                            stack.push(QueuedFragment {
-                                slot: route_frag.target_frag,
-                                name: Some(comp_name),
-                                inventoryable: protocol
-                                    .component_by_tag(comp_name)
-                                    .is_some_and(has_template_payload),
-                                route_base: child_route_base,
-                            });
-                            collect_route_boundary_components(
-                                &[route_idx],
-                                child_route_base,
-                                protocol,
-                                &mut stack,
-                            );
-                            let kids = protocol.route_child_indices(route_frag);
-                            if !kids.is_empty() {
-                                walk_children_for_inventory_and_chain(
-                                    kids,
-                                    child_route_base,
-                                    ChainWalkSinks {
-                                        stack: &mut stack,
-                                        chain: &mut chain,
-                                        arena: &mut arena,
-                                    },
-                                    &ChildWalkCtx {
-                                        request_path,
-                                        protocol,
-                                        route_index: index.route_index,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    Ok((component_ids, chain))
-}
-
-struct ChainWalkSinks<'walk, 'protocol> {
-    stack: &'walk mut Vec<QueuedFragment<'protocol>>,
-    chain: &'walk mut Vec<RouteChainEntry>,
-    arena: &'walk mut RouteBaseArena,
-}
-
-fn walk_children_for_inventory_and_chain<'protocol>(
-    children: &'protocol [u32],
-    route_base: u32,
-    sinks: ChainWalkSinks<'_, 'protocol>,
-    ctx: &ChildWalkCtx<'protocol, '_>,
-) {
-    let ChainWalkSinks {
-        stack,
-        chain,
-        arena,
-    } = sinks;
-    let mut current = children;
-    let mut base = route_base;
-
-    loop {
-        let matched = select_best_child_route(
-            ctx.protocol,
-            current,
-            ctx.request_path,
-            arena.get(base),
-            ctx.route_index,
-        );
-        let Some((idx, rm)) = matched else {
-            break;
-        };
-        let Some(&route_idx) = current.get(idx) else {
-            break;
-        };
-        let Some(matched) = ctx.protocol.routes.get(route_idx as usize) else {
-            break;
-        };
-        if matched.target_frag.is_none() {
-            break;
-        }
-
-        let child_base = if rm.consumed_segments > 0 {
-            arena.intern_owned(route_matcher::compute_route_base(
-                ctx.request_path,
-                rm.consumed_segments,
-            ))
-        } else {
-            base
-        };
-
-        chain.push(route_chain_entry_from_compact(
-            ctx.protocol,
-            matched,
-            rm.params,
-        ));
-        let comp_name = ctx.protocol.str(matched.target_name);
-        stack.push(QueuedFragment {
-            slot: matched.target_frag,
-            name: Some(comp_name),
-            inventoryable: ctx
-                .protocol
-                .component_by_tag(comp_name)
-                .is_some_and(has_template_payload),
-            route_base: child_base,
-        });
-
-        let kids = ctx.protocol.route_child_indices(matched);
-        if kids.is_empty() {
-            break;
-        }
-        current = kids;
-        base = child_base;
-    }
+    let stack = vec![QueuedFragment::new(
+        index.lookup_slot(protocol, entry_id),
+        Some(entry_id),
+        false,
+        RouteBaseArena::ROOT,
+    )];
+    let res = walk_request_graph(
+        protocol,
+        ComponentWalk {
+            request_path: Some(request_path),
+            active_lazy: index.active_lazy,
+            #[cfg(feature = "shards")]
+            resident: index.resident,
+        },
+        index.route_index,
+        (stack, &mut arena),
+        RequestGraphMode {
+            collect_components: true,
+            collect_chain: true,
+            follow_all_lazy: false,
+            propagate_missing_shard: true,
+        },
+    )?;
+    Ok((res.components, res.chain))
 }
 
 /// Produce state-free partial-navigation metadata for NDJSON chunk 1.
@@ -4920,6 +4644,7 @@ pub(super) struct PartialResponseBody<'a> {
     build_id: &'a str,
     style_inventory: String,
     component_styles: BorrowedComponentStyleDelta<'a>,
+    #[cfg(any(feature = "fast-plugins", test))]
     templates: Vec<(&'a str, &'a str)>,
     static_hosts: Vec<&'a str>,
     path: &'a str,
@@ -4935,6 +4660,7 @@ impl PartialResponseBody<'_> {
             self.write_build_id(out);
             self.write_style_inventory(out);
             self.write_component_styles(out);
+            #[cfg(any(feature = "fast-plugins", test))]
             self.write_templates(out);
             self.write_static_hosts(out);
             self.write_path(out);
@@ -4948,6 +4674,7 @@ impl PartialResponseBody<'_> {
             self.write_path(out);
             self.write_static_hosts(out);
             self.write_style_inventory(out);
+            #[cfg(any(feature = "fast-plugins", test))]
             self.write_templates(out);
         }
     }
@@ -4974,6 +4701,7 @@ impl PartialResponseBody<'_> {
         out.push(b',');
     }
 
+    #[cfg(any(feature = "fast-plugins", test))]
     fn write_templates(&self, out: &mut Vec<u8>) {
         if !self.templates.is_empty() {
             out.extend_from_slice(br#""templates":{"#);
@@ -5045,6 +4773,7 @@ impl PartialResponseBody<'_> {
             "componentStyles".into(),
             self.component_styles.to_serde_value(),
         );
+        #[cfg(any(feature = "fast-plugins", test))]
         if !self.templates.is_empty() {
             let mut tmpl = Map::with_capacity(self.templates.len());
             for (tag, html) in self.templates {
@@ -5137,6 +4866,7 @@ fn render_partial_indexed_with_state<'a>(
             build_id: protocol.build_id.as_ref(),
             style_inventory: style_inv,
             component_styles: assets.component_styles,
+            #[cfg(any(feature = "fast-plugins", test))]
             templates: assets.templates,
             static_hosts: assets.static_hosts,
             path: request_path,
@@ -5433,6 +5163,7 @@ fn collect_component_assets<'a>(
         index.style_resource_index,
         index.style_chunk_index,
     )?;
+    #[cfg(any(feature = "fast-plugins", test))]
     let mut templates = Vec::new();
     let mut static_hosts = Vec::new();
 
@@ -5450,6 +5181,7 @@ fn collect_component_assets<'a>(
             }
             continue;
         }
+        #[cfg(any(feature = "fast-plugins", test))]
         if !payload.legacy_html.is_empty() {
             templates.push((tag, payload.legacy_html));
         }
@@ -5457,6 +5189,7 @@ fn collect_component_assets<'a>(
 
     Ok(ComponentAssets {
         component_styles,
+        #[cfg(any(feature = "fast-plugins", test))]
         templates,
         static_hosts,
     })
@@ -5624,12 +5357,6 @@ pub(crate) fn collect_route_chain(
     collect_route_chain_plan(protocol, entry_id, request_path, route_index).entries
 }
 
-struct RouteChainWork {
-    slot: FragId,
-    route_base: String,
-    targets_document: bool,
-}
-
 pub(crate) fn collect_route_chain_plan(
     protocol: &CompactProtocol,
     entry_id: &str,
@@ -5666,8 +5393,6 @@ fn collect_route_chain_plan_inner(
     route_index: &CompiledRouteIndex,
     #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
 ) -> RouteChainPlan {
-    let mut chain = Vec::new();
-    let mut document_style_targets = Vec::new();
     #[cfg(feature = "shards")]
     let entry_slot = if let Some(res) = resident {
         res.directory.slot(entry_id).map(FragId)
@@ -5678,179 +5403,40 @@ fn collect_route_chain_plan_inner(
     let entry_slot = protocol.named_root(entry_id);
     let Some(entry_slot) = entry_slot else {
         return RouteChainPlan {
-            entries: chain,
-            document_style_targets,
+            entries: Vec::new(),
+            document_style_targets: Vec::new(),
         };
     };
-    let mut visited_fragments: Vec<(FragId, String)> = Vec::new();
-    let mut stack = vec![RouteChainWork {
-        slot: entry_slot,
-        route_base: "/".to_string(),
-        targets_document: !protocol.component_uses_shadow_dom(entry_id),
-    }];
-
-    while let Some(queued) = stack.pop() {
-        if queued.slot.is_none() {
-            continue;
-        }
-        match visited_fragments.binary_search_by(|(slot, base)| {
-            slot.cmp(&queued.slot)
-                .then_with(|| base.as_str().cmp(queued.route_base.as_str()))
-        }) {
-            Ok(_) => continue,
-            Err(pos) => visited_fragments.insert(pos, (queued.slot, queued.route_base.clone())),
-        }
-
-        #[cfg(feature = "shards")]
-        let resolved = crate::resolve_slot_body(protocol, resident, queued.slot)
-            .ok()
-            .flatten();
-        #[cfg(not(feature = "shards"))]
-        let resolved = crate::resolve_slot_body(protocol, queued.slot)
-            .ok()
-            .flatten();
-        let Some((body, local_slot)) = resolved else {
-            continue;
-        };
-        let ops = body.slot_ops(local_slot);
-
-        let matched_route = route_renderer::find_best_route_match(
-            protocol,
-            ops,
-            request_path,
-            &queued.route_base,
-            route_index,
-        );
-
-        for (frag_idx, &op) in ops.iter().enumerate() {
-            match op {
-                CompactOp::Component { target, comp, .. } => {
-                    let uses_shadow = protocol
-                        .component(comp)
-                        .is_some_and(|c| c.uses_shadow_dom());
-                    stack.push(RouteChainWork {
-                        slot: target,
-                        route_base: queued.route_base.clone(),
-                        targets_document: queued.targets_document && !uses_shadow,
-                    });
-                }
-                CompactOp::ForLoop(fl_idx) => {
-                    let fl = body.for_loops[fl_idx as usize];
-                    stack.push(RouteChainWork {
-                        slot: fl.target,
-                        route_base: queued.route_base.clone(),
-                        targets_document: queued.targets_document,
-                    });
-                }
-                CompactOp::IfCond { target, .. } => {
-                    stack.push(RouteChainWork {
-                        slot: target,
-                        route_base: queued.route_base.clone(),
-                        targets_document: queued.targets_document,
-                    });
-                }
-                CompactOp::Route(route_idx) => {
-                    let Some(route_frag) = protocol.routes.get(route_idx as usize) else {
-                        continue;
-                    };
-                    let is_selected = matched_route
-                        .as_ref()
-                        .is_some_and(|(best_idx, _)| *best_idx == frag_idx);
-                    if is_selected && !route_frag.target_frag.is_none() {
-                        if let Some((_, ref rm)) = matched_route {
-                            let comp_name = protocol.str(route_frag.target_name);
-                            let targets_document = queued.targets_document
-                                && !protocol.component_uses_shadow_dom(comp_name);
-                            chain.push(route_chain_entry_from_compact(
-                                protocol,
-                                route_frag,
-                                rm.params.clone(),
-                            ));
-                            document_style_targets.push(targets_document);
-
-                            let child_route_base = route_matcher::compute_route_base(
-                                request_path,
-                                rm.consumed_segments,
-                            );
-
-                            stack.push(RouteChainWork {
-                                slot: route_frag.target_frag,
-                                route_base: child_route_base.clone(),
-                                targets_document,
-                            });
-
-                            let mut output = RouteChainOutput {
-                                entries: &mut chain,
-                                document_style_targets: &mut document_style_targets,
-                            };
-                            collect_chain_from_children(
-                                protocol.route_child_indices(route_frag),
-                                &child_route_base,
-                                targets_document,
-                                &mut output,
-                                &mut ChildWalkCtx {
-                                    request_path,
-                                    protocol,
-                                    route_index,
-                                },
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    RouteChainPlan {
-        entries: chain,
-        document_style_targets,
-    }
-}
-
-struct RouteChainOutput<'a> {
-    entries: &'a mut Vec<RouteChainEntry>,
-    document_style_targets: &'a mut Vec<bool>,
-}
-
-fn collect_chain_from_children(
-    children: &[u32],
-    route_base: &str,
-    targets_document: bool,
-    output: &mut RouteChainOutput<'_>,
-    ctx: &mut ChildWalkCtx<'_, '_>,
-) {
-    let mut pending: Vec<(&[u32], String, bool)> =
-        vec![(children, route_base.to_string(), targets_document)];
-
-    while let Some((current, base, current_targets_document)) = pending.pop() {
-        if let Some((idx, rm)) = select_best_child_route(
-            ctx.protocol,
-            current,
-            ctx.request_path,
-            &base,
-            ctx.route_index,
-        ) {
-            let matched = &ctx.protocol.routes[current[idx] as usize];
-            let comp_name = ctx.protocol.str(matched.target_name);
-            let matched_targets_document =
-                current_targets_document && !ctx.protocol.component_uses_shadow_dom(comp_name);
-            output.entries.push(route_chain_entry_from_compact(
-                ctx.protocol,
-                matched,
-                rm.params,
-            ));
-            output.document_style_targets.push(matched_targets_document);
-            let kids = ctx.protocol.route_child_indices(matched);
-            if !kids.is_empty() {
-                let child_base = if rm.consumed_segments > 0 {
-                    route_matcher::compute_route_base(ctx.request_path, rm.consumed_segments)
-                } else {
-                    base
-                };
-                pending.push((kids, child_base, matched_targets_document));
-            }
-        }
+    let mut arena = RouteBaseArena::new();
+    let stack = vec![
+        QueuedFragment::new(entry_slot, None, false, RouteBaseArena::ROOT)
+            .with_document_target(!protocol.component_uses_shadow_dom(entry_id)),
+    ];
+    match walk_request_graph(
+        protocol,
+        ComponentWalk {
+            request_path: Some(request_path),
+            active_lazy: None,
+            #[cfg(feature = "shards")]
+            resident,
+        },
+        route_index,
+        (stack, &mut arena),
+        RequestGraphMode {
+            collect_components: false,
+            collect_chain: true,
+            follow_all_lazy: true,
+            propagate_missing_shard: false,
+        },
+    ) {
+        Ok(res) => RouteChainPlan {
+            entries: res.chain,
+            document_style_targets: res.document_style_targets,
+        },
+        Err(_) => RouteChainPlan {
+            entries: Vec::new(),
+            document_style_targets: Vec::new(),
+        },
     }
 }
 

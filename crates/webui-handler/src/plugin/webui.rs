@@ -172,44 +172,38 @@ impl HandlerPlugin for WebUIHydrationPlugin {
         Ok(())
     }
 
-    /// Emit legacy non-split WebUI component templates inside a single
-    /// `<script>` tag for fallback paths.
-    ///
-    /// NOTE: When `collect_template_payloads` returns `Some(...)`, `lib.rs`
-    /// emits template metadata in an `application/json` block and this method
-    /// is **not** called. It remains for non-WebUI plugin fallback paths.
+    /// WebUI AOT client modules replace legacy inline `<script>` templates;
+    /// nothing is emitted on the fallback template path.
     fn emit_templates(
         &self,
-        protocol: &CompactProtocol,
-        components: &[String],
-        nonce: Option<&str>,
-        writer: &mut dyn ResponseWriter,
+        _protocol: &CompactProtocol,
+        _components: &[String],
+        _nonce: Option<&str>,
+        _writer: &mut dyn ResponseWriter,
     ) -> Result<()> {
-        webui_emit_templates(
-            protocol,
-            components.iter().map(String::as_str),
-            nonce,
-            writer,
-        )
+        Ok(())
     }
 
     fn emit_templates_slice(
         &self,
-        protocol: &CompactProtocol,
-        tags: &[&str],
-        nonce: Option<&str>,
-        writer: &mut dyn ResponseWriter,
+        _protocol: &CompactProtocol,
+        _tags: &[&str],
+        _nonce: Option<&str>,
+        _writer: &mut dyn ResponseWriter,
     ) -> Result<()> {
-        webui_emit_templates(protocol, tags.iter().copied(), nonce, writer)
+        Ok(())
     }
 
-    /// Collect split WebUI template payloads for SSR bootstrap emission.
+    /// Collect split WebUI static-host metadata for SSR bootstrap emission.
     fn collect_template_payloads<'a>(
         &self,
         protocol: &'a CompactProtocol,
         components: &[String],
     ) -> Option<Vec<super::WebUiTemplatePayload<'a>>> {
-        webui_collect_payloads(protocol, components.iter().map(String::as_str))
+        Some(webui_collect_payloads(
+            protocol,
+            components.iter().map(String::as_str),
+        ))
     }
 
     fn collect_template_payloads_slice<'a>(
@@ -217,51 +211,15 @@ impl HandlerPlugin for WebUIHydrationPlugin {
         protocol: &'a CompactProtocol,
         tags: &[&str],
     ) -> Option<Vec<super::WebUiTemplatePayload<'a>>> {
-        webui_collect_payloads(protocol, tags.iter().copied())
+        Some(webui_collect_payloads(protocol, tags.iter().copied()))
     }
 }
 
-/// Emit non-split WebUI component templates inside a single `<script>` tag.
-fn webui_emit_templates<'b>(
-    protocol: &CompactProtocol,
-    tags: impl Iterator<Item = &'b str>,
-    nonce: Option<&str>,
-    writer: &mut dyn ResponseWriter,
-) -> Result<()> {
-    let mut templates: Vec<&str> = Vec::new();
-
-    for name in tags {
-        if let Some(comp) = protocol.component_by_tag(name) {
-            if !comp.template.is_empty() {
-                templates.push(protocol.str(comp.template));
-            }
-        }
-    }
-
-    if templates.is_empty() {
-        return Ok(());
-    }
-
-    if let Some(nonce) = nonce {
-        writer.write("<script nonce=\"")?;
-        writer.write(nonce)?;
-        writer.write("\">\n")?;
-    } else {
-        writer.write("<script>\n")?;
-    }
-    for tmpl in &templates {
-        writer.write(tmpl)?;
-    }
-    writer.write("</script>\n")?;
-
-    Ok(())
-}
-
-/// Collect split WebUI template payloads for the given component tags.
+/// Collect split WebUI static-host payloads for the given component tags.
 fn webui_collect_payloads<'a, 'b>(
     protocol: &'a CompactProtocol,
     tags: impl Iterator<Item = &'b str>,
-) -> Option<Vec<super::WebUiTemplatePayload<'a>>> {
+) -> Vec<super::WebUiTemplatePayload<'a>> {
     let mut templates: Vec<super::WebUiTemplatePayload<'a>> = Vec::new();
     for name in tags {
         if let Some(comp) = protocol.component_by_tag(name) {
@@ -273,11 +231,7 @@ fn webui_collect_payloads<'a, 'b>(
             }
         }
     }
-    if templates.is_empty() {
-        None
-    } else {
-        Some(templates)
-    }
+    templates
 }
 
 #[cfg(test)]
@@ -418,122 +372,25 @@ mod tests {
         );
     }
 
-    fn iife_template(tag: &str, body: &str) -> String {
-        format!("(function(){{var w=(window.__webui||(window.__webui={{}})).templates||(window.__webui.templates={{}});w['{tag}']={{{body}}}}})();\n")
-    }
-
     #[test]
-    fn test_emit_templates_only_emits_provided_components() {
+    fn test_emit_templates_is_noop_for_aot_webui_plugin() {
         let mut writer = TestWriter::new();
-
         let mut protocol = webui_protocol::WebUIProtocol::new(std::collections::HashMap::new());
         protocol
             .components
             .entry("comp-a".to_string())
             .or_default()
-            .template = iife_template("comp-a", "h:\"a\"");
-        protocol
-            .components
-            .entry("comp-b".to_string())
-            .or_default()
-            .template = iife_template("comp-b", "h:\"b\"");
-        protocol
-            .components
-            .entry("comp-c".to_string())
-            .or_default()
-            .template = iife_template("comp-c", "h:\"c\"");
-
-        let components = vec!["comp-a".to_string()];
-
+            .template = "<legacy></legacy>".to_string();
         let compact = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
         let plugin = WebUIHydrationPlugin::new();
+        let components = vec!["comp-a".to_string()];
         plugin
             .emit_templates(&compact, &components, None, &mut writer)
             .unwrap();
-
-        assert!(
-            writer.output.contains("comp-a"),
-            "rendered component should be emitted: {}",
-            writer.output
-        );
-        assert!(
-            !writer.output.contains("comp-b"),
-            "non-rendered component should NOT be emitted: {}",
-            writer.output
-        );
-        assert!(
-            !writer.output.contains("comp-c"),
-            "non-rendered component should NOT be emitted: {}",
-            writer.output
-        );
-    }
-
-    #[test]
-    fn test_on_render_complete_consolidates_into_single_script() {
-        let mut writer = TestWriter::new();
-
-        let mut protocol = webui_protocol::WebUIProtocol::new(std::collections::HashMap::new());
-        protocol
-            .components
-            .entry("comp-a".to_string())
-            .or_default()
-            .template = iife_template("comp-a", "h:\"a\"");
-        protocol
-            .components
-            .entry("comp-b".to_string())
-            .or_default()
-            .template = iife_template("comp-b", "h:\"b\"");
-
-        let rendered = vec!["comp-a".to_string(), "comp-b".to_string()];
-
-        let compact = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
-        let plugin = WebUIHydrationPlugin::new();
-        plugin
-            .emit_templates(&compact, &rendered, None, &mut writer)
-            .unwrap();
-
-        let script_count = writer.output.matches("<script").count();
-        assert_eq!(
-            script_count, 1,
-            "should emit exactly one <script> tag, got {script_count}: {}",
-            writer.output
-        );
-        assert!(writer.output.contains("comp-a"));
-        assert!(writer.output.contains("comp-b"));
-    }
-
-    #[test]
-    fn test_on_render_complete_skips_empty_template() {
-        let mut writer = TestWriter::new();
-        let mut protocol = webui_protocol::WebUIProtocol::new(std::collections::HashMap::new());
-        protocol
-            .components
-            .entry("comp-a".to_string())
-            .or_default()
-            .template = String::new();
-        let rendered = vec!["comp-a".to_string()];
-        let compact = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
-        let plugin = WebUIHydrationPlugin::new();
-        plugin
-            .emit_templates(&compact, &rendered, None, &mut writer)
-            .unwrap();
-        assert_eq!(writer.output, "", "empty template should not be emitted");
-    }
-
-    #[test]
-    fn test_on_render_complete_unknown_component() {
-        let mut writer = TestWriter::new();
-        let protocol = webui_protocol::WebUIProtocol::new(std::collections::HashMap::new());
-        let compact = webui_protocol::CompactProtocol::from_ir(&protocol).unwrap();
-        let rendered = vec!["nonexistent-comp".to_string()];
-        let plugin = WebUIHydrationPlugin::new();
-        plugin
-            .emit_templates(&compact, &rendered, None, &mut writer)
-            .unwrap();
-        assert_eq!(
-            writer.output, "",
-            "unknown component should not cause error"
-        );
+        assert_eq!(writer.output, "");
+        assert!(plugin
+            .collect_template_payloads(&compact, &components)
+            .is_some());
     }
 
     // ── Integration test (full render cycle with WebUIHandler) ──────────

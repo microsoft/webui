@@ -24,9 +24,9 @@
 //!   full template-root navigation surface but declares no JavaScript-owned
 //!   hydration fields. This is the property-level split exercised by authored
 //!   event/ref components such as the routes example shell.
-//! * `dormant_scriptless_component` — the reachable component retains browser
-//!   template metadata and navigation keys, but its initial hydration key set is
-//!   empty, so the state is never traversed.
+//! * `dormant_scriptless_component` — the reachable component keeps its AOT
+//!   client host flag and navigation keys, while its initial hydration key set
+//!   is empty, so the state is never traversed.
 //! * `missing_component_metadata` — intentionally missing component
 //!   metadata. Runtime safety must preserve full state instead of treating
 //!   missing metadata as a proven-empty surface.
@@ -299,7 +299,7 @@ fn build_routed_protocol() -> WebUIProtocol {
 
 /// Minimal full-HTML protocol that fires a single `body_end` hook, carrying the
 /// supplied authored-component hydration keys used to project the state at
-/// emission time. A compiler-owned component keeps template metadata and
+/// emission time. A compiler-owned component keeps its AOT client host flag and
 /// navigation keys while its initial hydration key set stays empty.
 ///
 /// The raw `body_end` signal resolves to no value (it is a structural hook, not
@@ -516,8 +516,8 @@ fn bootstrap_state_bench(c: &mut Criterion) {
             },
         );
 
-        // DORMANT SCRIPTLESS component: browser template metadata is emitted,
-        // but no initial state keys are projected or serialized.
+        // DORMANT SCRIPTLESS component: static host entry is emitted,
+        // while no initial state keys are projected or serialized.
         group.bench_with_input(
             BenchmarkId::new("dormant_scriptless_component", &label),
             &state,
@@ -678,15 +678,13 @@ fn bootstrap_state_bench(c: &mut Criterion) {
 
 fn partial_state_serialization_bench(c: &mut Criterion) {
     let response = json!({
-        "templates": {},
         "componentStyles": {
             "version": 1,
             "strategy": "link",
             "resources": {},
             "closures": {},
         },
-        "cssHrefs": [],
-        "inventory": "",
+        "styleInventory": "",
         "path": "/",
         "chain": [],
     });

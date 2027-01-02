@@ -669,6 +669,12 @@ impl<'a> TapeSeq<'a> {
     }
 
     #[inline]
+    fn node_raw(self, node_index: u32) -> Option<&'a str> {
+        let (input, arena, _) = self.parts();
+        arena.nodes.get(node_index as usize)?.raw_json(input)
+    }
+
+    #[inline]
     fn node_compact_raw(self, node_index: u32) -> Option<&'a str> {
         match self {
             Self::Borrowed(tape, _) => tape.node_compact_raw(node_index),
@@ -712,6 +718,15 @@ impl<'a> TapeSeq<'a> {
     pub(crate) fn get_with_raw(self, index: usize) -> Option<(StateRef<'a>, Option<&'a str>)> {
         let &child_node = self.children_slice().get(index)?;
         Some((self.node_ref(child_node), self.node_compact_raw(child_node)))
+    }
+
+    #[inline]
+    pub(crate) fn get_with_verbatim_raw(
+        self,
+        index: usize,
+    ) -> Option<(StateRef<'a>, Option<&'a str>)> {
+        let &child_node = self.children_slice().get(index)?;
+        Some((self.node_ref(child_node), self.node_raw(child_node)))
     }
 
     #[inline]
@@ -913,6 +928,15 @@ impl<'a> TapeObj<'a> {
     pub(crate) fn get_with_raw(self, key: &str) -> Option<(StateRef<'a>, Option<&'a str>)> {
         let node = self.find_value_node(key)?;
         Some((self.node_ref(node), self.node_compact_raw(node)))
+    }
+
+    #[inline]
+    pub(crate) fn get_with_verbatim_raw(
+        self,
+        key: &str,
+    ) -> Option<(StateRef<'a>, Option<&'a str>)> {
+        let node = self.find_value_node(key)?;
+        Some((self.node_ref(node), self.node_raw(node)))
     }
 
     #[inline]

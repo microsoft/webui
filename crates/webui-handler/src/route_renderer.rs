@@ -39,6 +39,36 @@ pub(crate) fn write_route_navigation_attrs(
     Ok(())
 }
 
+/// Write the opening `<webui-route ...>` tag for either an active matched route
+/// (`active_index = Some(ri)`) or a hidden sibling placeholder (`active_index = None`).
+pub(crate) fn write_route_open_tag(
+    writer: &mut dyn ResponseWriter,
+    protocol: &CompactProtocol,
+    route: &CompactRoute,
+    active_index: Option<usize>,
+) -> Result<()> {
+    writer.write("<webui-route path=\"")?;
+    writer.write(protocol.str(route.path))?;
+    writer.write("\"")?;
+    let comp_name = protocol.str(route.target_name);
+    if !comp_name.is_empty() {
+        writer.write(" component=\"")?;
+        writer.write(comp_name)?;
+        writer.write("\"")?;
+    }
+    if route.exact() {
+        writer.write(" exact")?;
+    }
+    write_route_navigation_attrs(writer, protocol, route)?;
+    if let Some(ri) = active_index {
+        writer.write(" data-ri=\"")?;
+        crate::write_usize(writer, ri)?;
+        writer.write("\" active>")
+    } else {
+        writer.write(" style=\"display:none\">")
+    }
+}
+
 // Keep hidden siblings in declaration order so client boundary ties match SSR.
 pub(crate) fn write_hidden_routes(
     writer: &mut dyn ResponseWriter,
@@ -52,16 +82,8 @@ pub(crate) fn write_hidden_routes(
         if route.target_name.is_empty() {
             continue;
         }
-        writer.write("<webui-route path=\"")?;
-        writer.write(protocol.str(route.path))?;
-        writer.write("\" component=\"")?;
-        writer.write(protocol.str(route.target_name))?;
-        writer.write("\"")?;
-        if route.exact() {
-            writer.write(" exact")?;
-        }
-        write_route_navigation_attrs(writer, protocol, route)?;
-        writer.write(" style=\"display:none\"></webui-route>")?;
+        write_route_open_tag(writer, protocol, route, None)?;
+        writer.write("</webui-route>")?;
     }
     Ok(())
 }

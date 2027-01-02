@@ -265,6 +265,82 @@ impl From<io::Error> for ProtocolError {
 
 pub type Result<T> = std::result::Result<T, ProtocolError>;
 
+/// Compact unstable sort in ascending `Ord` order.
+///
+/// Uses `slice::sort_unstable` on native targets and an iterative `O(N log N)`
+/// worst-case heapsort on `wasm32` to avoid `core::slice::sort` (`driftsort`)
+/// monomorphization bloat in runtime WASM bundles.
+#[inline]
+pub(crate) fn sort_unstable_compact<T: Ord>(slice: &mut [T]) {
+    #[cfg(not(target_arch = "wasm32"))]
+    slice.sort_unstable();
+
+    #[cfg(target_arch = "wasm32")]
+    heapsort(slice);
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn heapsort<T: Ord>(slice: &mut [T]) {
+    let len = slice.len();
+    if len < 2 {
+        return;
+    }
+    let mut start = len / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(slice, start, len);
+    }
+    let mut end = len;
+    while end > 1 {
+        end -= 1;
+        slice.swap(0, end);
+        sift_down(slice, 0, end);
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn sift_down<T: Ord>(slice: &mut [T], mut root: usize, end: usize) {
+    loop {
+        let left = root * 2 + 1;
+        if left >= end {
+            return;
+        }
+        let right = left + 1;
+        let largest = if right < end && slice[left] < slice[right] {
+            right
+        } else {
+            left
+        };
+        if slice[root] >= slice[largest] {
+            return;
+        }
+        slice.swap(root, largest);
+        root = largest;
+    }
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::heapsort;
+
+    #[test]
+    fn heapsort_handles_descending_and_duplicate_keys() {
+        let mut empty: Vec<(u32, u32)> = Vec::new();
+        heapsort(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![(7u32, "a")];
+        heapsort(&mut single);
+        assert_eq!(single, vec![(7, "a")]);
+
+        let mut keys: Vec<(u32, u32)> = (0..64u32).rev().map(|i| (i / 3, i % 5)).collect();
+        let mut expected = keys.clone();
+        expected.sort_unstable();
+        heapsort(&mut keys);
+        assert_eq!(keys, expected);
+    }
+}
+
 // ── Display implementations ─────────────────────────────────────────────
 
 impl fmt::Display for ComparisonOperator {

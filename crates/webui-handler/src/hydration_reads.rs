@@ -34,11 +34,13 @@ pub(crate) struct OwnedReadField {
 
 /// Read-path view abstraction unifying borrowed compact field slices and owned
 /// frozen field slices.
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
 pub(crate) trait ReadFieldView {
     fn key<'a>(&'a self, protocol: Option<&'a CompactProtocol>) -> &'a str;
     fn array_index(&self) -> Option<u32>;
 }
 
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
 impl ReadFieldView for OwnedReadField {
     #[inline]
     fn key<'a>(&'a self, _protocol: Option<&'a CompactProtocol>) -> &'a str {
@@ -50,6 +52,7 @@ impl ReadFieldView for OwnedReadField {
     }
 }
 
+#[cfg(any(feature = "serde-json", feature = "streaming-tape"))]
 impl ReadFieldView for CompactReadField {
     #[inline]
     fn key<'a>(&'a self, protocol: Option<&'a CompactProtocol>) -> &'a str {
@@ -326,12 +329,6 @@ impl<'a> ReadSelection<'a> {
 
     pub(crate) fn retain_roots(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.roots.retain(|&(key, _)| keep(key));
-    }
-
-    pub(crate) fn paths_for(&self, key: &str) -> Result<Option<EventPaths<'a>>> {
-        self.get_root(key)
-            .map(|selectors| self.prepare_paths(key, selectors))
-            .transpose()
     }
 
     fn prepare_paths(&self, key: &str, selectors: &[Selector<'a>]) -> Result<EventPaths<'a>> {
@@ -663,7 +660,7 @@ pub(crate) fn select<'a, 'b>(
     whole: KeyView<'_>,
     allow_lazy_updates: bool,
 ) -> Result<Option<ReadSelection<'a>>> {
-    select_checked(protocol, tags, whole, allow_lazy_updates, |_| Ok(()))
+    select_checked(protocol, tags, whole, allow_lazy_updates, None)
 }
 
 pub(crate) fn select_checked<'a, 'b>(
@@ -671,7 +668,7 @@ pub(crate) fn select_checked<'a, 'b>(
     tags: impl Iterator<Item = &'b str> + Clone,
     whole: KeyView<'_>,
     allow_lazy_updates: bool,
-    check_root_count: impl Fn(usize) -> Result<()>,
+    root_limit: Option<(usize, usize)>,
 ) -> Result<Option<ReadSelection<'a>>> {
     if !has_narrow_roots(protocol, tags.clone(), whole) {
         return Ok(None);
@@ -693,14 +690,14 @@ pub(crate) fn select_checked<'a, 'b>(
         };
         if let Some(cid) = protocol.component_id(owner) {
             if let Some(plan) = protocol.hydration_read_plan(cid) {
-                if owners.insert(cid) {
+                if owners.insert(cid.0) {
                     plans.push(plan);
                 }
             }
         }
     }
 
-    select_plan_roots(protocol, plans, active_lazy, whole, check_root_count)
+    select_plan_roots(protocol, plans, active_lazy, whole, root_limit)
 }
 
 // Keep the plan walk independent of each caller's tag iterator in WASM.
@@ -710,7 +707,7 @@ fn select_plan_roots<'a>(
     plans: Vec<&'a CompactReadPlan>,
     active_lazy: Option<HashSet<&'a str>>,
     whole: KeyView<'_>,
-    check_root_count: impl Fn(usize) -> Result<()>,
+    root_limit: Option<(usize, usize)>,
 ) -> Result<Option<ReadSelection<'a>>> {
     let hr = &protocol.hydration_reads;
     let mut roots: Vec<(&str, Vec<Selector<'_>>)> = Vec::new();
@@ -727,7 +724,11 @@ fn select_plan_roots<'a>(
             {
                 if let Err(pos) = roots.binary_search_by(|(k, _)| k.cmp(&key)) {
                     roots.insert(pos, (key, Vec::new()));
-                    check_root_count(roots.len())?;
+                    if let Some((max_new, total_limit)) = root_limit {
+                        if roots.len() > max_new {
+                            return Err(crate::streaming::state_key_limit_error(total_limit));
+                        }
+                    }
                 }
             }
         }

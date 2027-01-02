@@ -186,14 +186,17 @@ fn verify_inline_css_output(writer: &BenchWriter, progressive: bool) {
         );
     }
 
-    // The shell flush precedes the first checkpoint. Every following flush
-    // transfers a single record, with source/null pairs only at first use.
+    // Every boundary flush transfers one record (with the shell prepended to
+    // checkpoint 0 in one-shot `render_streaming`), with source/null pairs
+    // only at first use, followed by the terminal flush.
     assert!(
         writer.flushes.first().is_none_or(|&end| end > 0),
-        "the shell must flush nonempty markup"
+        "the first flush must emit nonempty markup"
     );
-    for (checkpoint, offsets) in writer.flushes.windows(2).enumerate() {
-        let chunk = &output[offsets[0]..offsets[1]];
+    let mut chunk_start = 0;
+    for (checkpoint, &chunk_end) in writer.flushes.iter().enumerate() {
+        let chunk = &output[chunk_start..chunk_end];
+        chunk_start = chunk_end;
         let new_resources = if checkpoint == 0 {
             2
         } else {

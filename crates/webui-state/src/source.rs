@@ -1162,6 +1162,17 @@ impl<'a> StateArrayRef<'a> {
         }
     }
 
+    /// Borrow the element at `index` along with its verbatim validated raw JSON span
+    /// when backed by a [`crate::JsonTape`].
+    #[must_use]
+    #[inline]
+    pub fn get_with_verbatim_raw(self, index: usize) -> Option<(StateRef<'a>, Option<&'a str>)> {
+        match self.0 {
+            StateArrayRepr::Tape(seq) => seq.get_with_verbatim_raw(index),
+            _ => self.get(index).map(|v| (v, None)),
+        }
+    }
+
     /// Returns a compact, validated raw JSON span when backed by a [`crate::JsonTape`].
     #[must_use]
     #[inline]
@@ -1285,6 +1296,16 @@ impl<'a> StateObjectRef<'a> {
             StateObjectRepr::Json(map) => {
                 json_object_member(map, key).map(|v| (StateRef::from_json_value(v), None))
             }
+        }
+    }
+
+    /// Look up a member along with its verbatim validated raw JSON value span when backed by a tape.
+    #[must_use]
+    #[inline]
+    pub fn get_with_verbatim_raw(self, key: &str) -> Option<(StateRef<'a>, Option<&'a str>)> {
+        match self.0 {
+            StateObjectRepr::Tape(obj) => obj.get_with_verbatim_raw(key),
+            _ => self.get_with_raw(key),
         }
     }
 

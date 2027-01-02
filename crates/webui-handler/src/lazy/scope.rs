@@ -2,17 +2,14 @@
 // Licensed under the MIT license.
 
 use crate::{
-    format_plain_json_scalar, resolve_borrowed_collection, resolve_state_backed_value,
-    resolve_value_from_sources, BorrowedScope, BorrowedScopeValue, HandlerError, LocalValueSources,
-    LoopBinding, Result, ScalarBuffer, ScopeEntry, ScopeMap, VisibleLoopScope,
+    decode_attribute_op, evaluate_condition_from_sources, render_template_attr_from_sources,
+    resolve_borrowed_collection, resolve_state_backed_value, resolve_value_from_sources,
+    BorrowedScope, BorrowedScopeValue, DecodedAttributeOp, HandlerError, LocalValueSources,
+    LoopBinding, Result, ScopeEntry, ScopeMap, ScopeView, TemplateAttrEnv, VisibleLoopScope,
 };
-use webui_expressions::{evaluate_bytecode_with_state_resolver, ExpressionError};
-use webui_protocol::compact::{
-    ATTR_FLAG_COMPLEX, ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP, ATTR_KIND_COND, ATTR_KIND_MASK,
-    ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE,
-};
-use webui_protocol::{CompactBodyBlock, CompactOp, CompactProtocol, CondId, FragId, StrId};
-use webui_state::{write_state_ref_json, OwnedValue, StateArrayRef, StateKind, StateRef};
+use webui_protocol::compact::{ATTR_FLAG_COMPLEX, ATTR_FLAG_RAW_VALUE, ATTR_FLAG_SKIP};
+use webui_protocol::{CompactBodyBlock, CompactOp, CompactProtocol, CondId, FragId};
+use webui_state::{OwnedValue, StateArrayRef, StateRef};
 
 pub(super) struct Scope<'protocol, 'state> {
     pub(super) owned: ScopeMap,
@@ -48,6 +45,15 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         }
     }
 
+    fn scope_view(&self) -> ScopeView<'_, 'protocol, 'state> {
+        ScopeView {
+            loop_vars: self.loops,
+            visible_loop_scope: self.scope.visible,
+            locals: self.locals(),
+            state: self.state,
+        }
+    }
+
     fn resolve(&self, path: &str) -> Option<StateRef<'_>> {
         resolve_value_from_sources(
             path,
@@ -59,17 +65,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
     }
 
     pub(super) fn condition(&self, body: &CompactBodyBlock, cond: CondId) -> Result<bool> {
-        let Some(tape) = body.cond_slice(cond) else {
-            return Err(HandlerError::Evaluation(
-                "Empty condition expression".to_owned(),
-            ));
-        };
-        match evaluate_bytecode_with_state_resolver(tape, &body.strings, |path| self.resolve(path))
-        {
-            Ok(value) => Ok(value),
-            Err(ExpressionError::MissingValue(_)) => Ok(false),
-            Err(error) => Err(HandlerError::Evaluation(error.to_string())),
-        }
+        evaluate_condition_from_sources(body, cond, self.scope_view())
     }
 
     pub(super) fn collection(&self, path: &str) -> Result<StateArrayRef<'state>> {
@@ -101,27 +97,15 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         target: &mut Scope<'protocol, 'state>,
     ) -> Result<()> {
         let (protocol, body, op) = source;
-        let (raw_name, value_id, template_slot, cond_id, flags) = match op {
-            CompactOp::Attribute {
-                name,
-                operand,
-                flags,
-            } => {
-                let (v, t, c) = match flags & ATTR_KIND_MASK {
-                    ATTR_KIND_VALUE => (StrId(operand), FragId::NONE, CondId::NONE),
-                    ATTR_KIND_TEMPLATE => (StrId::EMPTY, FragId(operand), CondId::NONE),
-                    ATTR_KIND_COND => (StrId::EMPTY, FragId::NONE, CondId(operand)),
-                    _ => (StrId::EMPTY, FragId::NONE, CondId::NONE),
-                };
-                (name, v, t, c, flags)
-            }
-            CompactOp::AttributeExt(idx) => {
-                let Some(&ext) = body.attr_ext.get(idx as usize) else {
-                    return Ok(());
-                };
-                (ext.name, ext.value, ext.template, ext.cond, ext.flags)
-            }
-            _ => return Ok(()),
+        let Some(DecodedAttributeOp {
+            name_id: raw_name,
+            value_id,
+            template_slot,
+            cond_id,
+            flags,
+        }) = decode_attribute_op(body, op)
+        else {
+            return Ok(());
         };
         if (flags & ATTR_FLAG_SKIP) != 0 {
             return Ok(());
@@ -202,59 +186,18 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
         slot: FragId,
     ) -> Result<Option<String>> {
-        #[cfg(feature = "shards")]
-        let resolved = crate::resolve_slot_body(protocol, resident, slot)?;
-        #[cfg(not(feature = "shards"))]
-        let resolved = crate::resolve_slot_body(protocol, slot)?;
-        let Some((tpl_body, local_slot)) = resolved else {
-            #[cfg(feature = "shards")]
-            let name = crate::resolve_slot_name(protocol, resident, slot);
-            #[cfg(not(feature = "shards"))]
-            let name = crate::resolve_slot_name(protocol, slot);
-            return Err(HandlerError::MissingFragment(name.unwrap_or("").to_owned()));
-        };
-        let ops = tpl_body.slot_ops(local_slot);
-        let mut value = String::with_capacity(crate::template_attr_capacity_body(tpl_body, ops));
-        for &op in ops {
-            match op {
-                CompactOp::Raw(id) => value.push_str(tpl_body.str(id)),
-                CompactOp::Signal { value: id, .. } => {
-                    if let Some(resolved) = self.resolve(tpl_body.str(id)) {
-                        match resolved.kind() {
-                            StateKind::Str(text) => value.push_str(text),
-                            _ => {
-                                let mut scratch = ScalarBuffer::new();
-                                if let Some(text) = format_plain_json_scalar(&mut scratch, resolved)
-                                {
-                                    value.push_str(text);
-                                } else {
-                                    let mut buf = Vec::new();
-                                    write_state_ref_json(&mut buf, resolved);
-                                    if let Ok(serialized) = std::str::from_utf8(&buf) {
-                                        value.push_str(serialized);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                CompactOp::Message(msg_idx) => {
-                    // A future streaming boundary can still supply a missing count.
-                    let pack = crate::i18n::require_locale(self.locale_pack, &protocol.build_id)?;
-                    if pack.pending_count(tpl_body, msg_idx, |path| self.resolve(path).is_none())? {
-                        return Ok(None);
-                    }
-                    pack.render_compact(
-                        tpl_body,
-                        msg_idx,
-                        |path| self.resolve(path),
-                        &mut crate::i18n::RawStringSink(&mut value),
-                    )?;
-                }
-                _ => {}
-            }
-        }
-        Ok(Some(value))
+        render_template_attr_from_sources(
+            TemplateAttrEnv {
+                protocol,
+                #[cfg(feature = "shards")]
+                resident,
+                locale_pack: self.locale_pack,
+            },
+            slot,
+            self.scope_view(),
+            None,
+            true,
+        )
     }
 }
 

@@ -33,7 +33,7 @@ pub fn encode_safe(input: &str) -> Cow<'_, str> {
     // bytes per `/` and would otherwise reallocate partway through.
     let extra: usize = bytes[pos..].iter().map(|&b| escaped_extra_len(b)).sum();
     let mut out = String::with_capacity(input.len() + extra);
-    escaped_chunks_from(input, pos, |chunk| out.push_str(chunk));
+    append_escaped_chunks_from(input, pos, EscapeTarget::String(&mut out));
 
     Cow::Owned(out)
 }
@@ -108,16 +108,36 @@ const fn replacement_for_code(code: u8) -> &'static str {
     }
 }
 
-#[inline]
-fn escaped_chunks_from(input: &str, first: usize, mut append: impl FnMut(&str)) {
+enum EscapeTarget<'a> {
+    String(&'a mut String),
+    Bytes(&'a mut Vec<u8>),
+    #[cfg(test)]
+    Callback(&'a mut dyn FnMut(&str)),
+}
+
+impl EscapeTarget<'_> {
+    #[inline]
+    fn push_str(&mut self, chunk: &str) {
+        match self {
+            Self::String(out) => out.push_str(chunk),
+            Self::Bytes(out) => out.extend_from_slice(chunk.as_bytes()),
+            #[cfg(test)]
+            Self::Callback(cb) => cb(chunk),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn append_escaped_chunks_from(input: &str, first: usize, mut target: EscapeTarget<'_>) {
     let bytes = input.as_bytes();
     if first > 0 {
-        append(&input[..first]);
+        target.push_str(&input[..first]);
     }
     // `first` is already known to be an escape byte — emit it directly without re-scanning.
     let first_code = ESCAPE_LUT[usize::from(bytes[first])];
     if first_code != 0 {
-        append(replacement_for_code(first_code));
+        target.push_str(replacement_for_code(first_code));
     }
     let mut start = first + 1;
     let mut i = first + 1;
@@ -129,15 +149,15 @@ fn escaped_chunks_from(input: &str, first: usize, mut append: impl FnMut(&str)) 
         let code = ESCAPE_LUT[usize::from(bytes[index])];
         if code != 0 {
             if start < index {
-                append(&input[start..index]);
+                target.push_str(&input[start..index]);
             }
-            append(replacement_for_code(code));
+            target.push_str(replacement_for_code(code));
             start = index + 1;
         }
         i = index + 1;
     }
     if start < input.len() {
-        append(&input[start..]);
+        target.push_str(&input[start..]);
     }
 }
 
@@ -145,16 +165,14 @@ fn escaped_chunks_from(input: &str, first: usize, mut append: impl FnMut(&str)) 
 #[inline(never)]
 fn append_escaped_to_string_slow(output: &mut String, input: &str, first: usize) {
     output.reserve(input.len() + 8);
-    escaped_chunks_from(input, first, |chunk| output.push_str(chunk));
+    append_escaped_chunks_from(input, first, EscapeTarget::String(output));
 }
 
 #[cold]
 #[inline(never)]
 fn append_escaped_to_bytes_slow(output: &mut Vec<u8>, input: &str, first: usize) {
     output.reserve(input.len() + 8);
-    escaped_chunks_from(input, first, |chunk| {
-        output.extend_from_slice(chunk.as_bytes())
-    });
+    append_escaped_chunks_from(input, first, EscapeTarget::Bytes(output));
 }
 
 /// Append HTML-escaped text directly to a string using [`crate::encode_safe`]'s entity rules.
@@ -379,10 +397,11 @@ mod tests {
         ] {
             let first = find_first_escape(input.as_bytes()).expect("contains escape");
             let mut out = String::new();
-            escaped_chunks_from(input, first, |chunk| {
+            let mut cb = |chunk: &str| {
                 assert!(!chunk.is_empty(), "empty chunk emitted for input {input:?}");
                 out.push_str(chunk);
-            });
+            };
+            append_escaped_chunks_from(input, first, EscapeTarget::Callback(&mut cb));
             assert_eq!(out, expected);
         }
     }

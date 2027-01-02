@@ -696,7 +696,7 @@ pub(crate) fn validate_cross_section_refs_with_bound(
     }
 
     let mut seen_decl_ids: Option<HashSet<u32>> = None;
-    let mut seen_owner_names: Option<HashSet<(u32, u32)>> = None;
+    let mut seen_owner_names: Vec<(u32, u32)> = Vec::new();
 
     for slot in 0..local_slot_count {
         let start = proto.body.slot_offsets[slot] as usize;
@@ -742,12 +742,7 @@ pub(crate) fn validate_cross_section_refs_with_bound(
                     {
                         return Err(WupError::UnbalancedBoundary);
                     }
-                    if !seen_owner_names
-                        .get_or_insert_with(HashSet::new)
-                        .insert((b.owner_frag.0, b.name.0))
-                    {
-                        return Err(WupError::UnbalancedBoundary);
-                    }
+                    seen_owner_names.push((b.owner_frag.0, b.name.0));
                     open = Some((b.declaration_id, op_idx));
                 }
                 CompactOp::BoundaryEnd(decl_id) => {
@@ -772,6 +767,12 @@ pub(crate) fn validate_cross_section_refs_with_bound(
         }
         if has_routes {
             proto.body.slot_flags[slot] |= super::SLOT_FLAG_HAS_ROUTES;
+        }
+    }
+    if seen_owner_names.len() > 1 {
+        crate::sort_unstable_compact(&mut seen_owner_names);
+        if seen_owner_names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(WupError::UnbalancedBoundary);
         }
     }
 
