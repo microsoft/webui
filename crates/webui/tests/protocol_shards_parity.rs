@@ -917,6 +917,8 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
                     r#"<ui-setting-row label="Dark mode" description="Use dark colors"><input type="checkbox" ?checked="{{{{dark}}}}" /></ui-setting-row>"#,
                     r#"<ui-setting-row label="Compact" description="Dense layout"><input type="checkbox" ?checked="{{{{compact}}}}" /></ui-setting-row>"#,
                     r#"<ui-setting-row label="Hints" description="Show tips"><input type="checkbox" ?checked="{{{{hints}}}}" /></ui-setting-row>"#,
+                    r#"<boundary name="feed" defer><fallback><div class="fb">{svg}<ui-skeleton class="sk-fb"></ui-skeleton></div></fallback>"#,
+                    r#"<div class="live-feed">{svg}<ui-skeleton class="sk-live"></ui-skeleton><p>{{{{title}}}}</p></div></boundary>"#,
                     r#"<if condition="showMore"><div class="more">{svg}<ui-skeleton class="sk-a2"></ui-skeleton>{{{{title}}}}</div></if>"#,
                     r#"</section></template>"#,
                 ),
@@ -944,6 +946,18 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
     })
     .expect("build dedup fixture");
 
+    // Verify BuildStats.fragment_count reflects the post-dedup emitted fragment count.
+    let emitted_fragment_count: usize = built
+        .protocol
+        .fragments
+        .values()
+        .map(|list| list.fragments.len())
+        .sum();
+    assert_eq!(
+        built.stats.fragment_count, emitted_fragment_count,
+        "BuildStats.fragment_count must match post-deduplication emitted fragment ops"
+    );
+
     // 1. Verify repeated mid-chunk SVG path & w-inline skeleton body each appear ONCE in monolith StringPool.
     let compact = CompactProtocol::from_bytes(&built.protocol_bytes).expect("decode monolith");
     let count_pool_occurrences = |body: &webui_protocol::CompactBodyBlock, needle: &str| -> usize {
@@ -967,7 +981,7 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
         "repeated <template w-inline=\"host\"> body must be deduplicated to 1 copy in monolithic StringPool"
     );
 
-    // 2. Verify intra-shard deduplication inside `overlays` shard as well!
+    // 2. Verify intra-shard deduplication inside `overlays` shard AND singleton coalescing inside `beta` shard!
     let shards_out = built.protocol_shards.as_ref().expect("shards output");
     let overlays_art = shards_out
         .shards
@@ -986,8 +1000,19 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
         1,
         "3x repeated w-inline body inside overlays shard must deduplicate to 1 copy"
     );
+    let beta_art = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "beta")
+        .expect("beta shard");
+    let beta_shard =
+        webui_protocol::ProtocolShard::from_bytes(&beta_art.bytes).expect("decode beta");
+    assert!(
+        beta_shard.body.ops.len() < built.protocol.fragments["beta-page"].fragments.len(),
+        "singleton split Raw ops inside beta shard should re-coalesce"
+    );
 
-    // 3. Verify WUSHL02 v6 omits synthetic fragment IDs from shell wire bytes and rejects stale v5.
+    // 3. Verify WUSHL02 v6 omits actual unnamed synthetic fragment IDs from shell wire bytes and rejects stale v5.
     let shell_decoded = decode_protocol_shell(&shards_out.shell.bytes).expect("decode v6 shell");
     assert!(
         shell_decoded
@@ -996,14 +1021,32 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
             .any(|info| info.fragment_id.is_empty()),
         "v6 shell directory must omit unnamed synthetic fragment IDs"
     );
+    let named_roots = built.protocol.named_root_ids_with_entry(Some("index.html"));
+    let unnamed_ids: Vec<&str> = built
+        .protocol
+        .fragments
+        .keys()
+        .map(String::as_str)
+        .filter(|id| !named_roots.contains(*id))
+        .collect();
     assert!(
-        !shards_out
-            .shell
-            .bytes
-            .windows(b"::if:".len())
-            .any(|w| w == b"::if:"),
-        "v6 shell wire bytes must not contain synthetic ::if: fragment IDs"
+        !unnamed_ids.is_empty(),
+        "fixture must generate unnamed synthetic fragment IDs (e.g. if-0)"
     );
+    for id in &unnamed_ids {
+        // Length-prefixed or raw synthetic ID bytes must not appear in shell wire bytes.
+        let mut len_prefixed = Vec::with_capacity(id.len() + 1);
+        len_prefixed.push(u8::try_from(id.len()).expect("short synthetic id"));
+        len_prefixed.extend_from_slice(id.as_bytes());
+        assert!(
+            !shards_out
+                .shell
+                .bytes
+                .windows(len_prefixed.len())
+                .any(|w| w == len_prefixed.as_slice()),
+            "v6 shell wire bytes must not serialize unnamed synthetic fragment ID `{id}`"
+        );
+    }
     let mut stale_v5 = shards_out.shell.bytes.clone();
     stale_v5[8..10].copy_from_slice(&5u16.to_le_bytes());
     assert!(
@@ -1011,10 +1054,40 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
         "stale WUSHL02 v5 shell must be rejected"
     );
 
-    // 4. Verify 100% byte-for-byte SSR & partial-nav HTML parity across monolithic and sharded!
-    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    // 4. Construct an unsplit baseline protocol (re-coalescing all adjacent Raw ops) and verify
+    //    100% byte-for-byte parity across unsplit monolith, deduped monolith, and deduped sharded
+    //    for buffered SSR, partial nav, AND progressive streaming with a deferred boundary!
+    let mut unsplit_ir = built.protocol.clone();
+    for list in unsplit_ir.fragments.values_mut() {
+        let mut merged = Vec::with_capacity(list.fragments.len());
+        for frag in list.fragments.drain(..) {
+            if let Some(webui_protocol::web_ui_fragment::Fragment::Raw(ref r)) = frag.fragment {
+                if let Some(webui_protocol::WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Raw(prev)),
+                }) = merged.last_mut()
+                {
+                    prev.value.push_str(&r.value);
+                    continue;
+                }
+            }
+            merged.push(frag);
+        }
+        list.fragments = merged;
+    }
+    unsplit_ir.assign_build_id().expect("unsplit build id");
+    let unsplit_bytes = unsplit_ir.to_bytes().expect("unsplit bytes");
+    let unsplit = Arc::new(Protocol::from_bytes(&unsplit_bytes).expect("unsplit proto"));
     let mono = Arc::new(Protocol::from_bytes(&built.protocol_bytes).expect("mono"));
     let sharded = Arc::new(Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("sharded"));
+    assert_eq!(
+        &unsplit.build_id()[..23],
+        &mono.build_id()[..23],
+        "client build_id prefix must be invariant to Raw deduplication"
+    );
+
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(WebUIHydrationPlugin::new())
+    }));
     let state = json!({
         "title": "Hello Dedup",
         "showOverlay": true,
@@ -1025,6 +1098,8 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
         "hints": true
     });
     let state_json = serde_json::to_string(&state).expect("json");
+    let normalize_build_id = |html: &str, bid: &str| html.replace(bid, "<BUILD_ID>");
+
     for path in ["/alpha", "/beta"] {
         let mut route = sharded
             .prepare_shard_route("index.html", path, ShardPlanMode::Buffered)
@@ -1035,6 +1110,7 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
                 .expect("load shard");
         }
         assert!(route.refresh().expect("refresh"));
+        let unsplit_html = render_doc(&handler, &unsplit, &state, path).expect("unsplit render");
         let mono_html = render_doc(&handler, &mono, &state, path).expect("mono render");
         let mut sharded_out = StringWriter(String::new());
         route
@@ -1048,7 +1124,15 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
         assert!(mono_html.contains(&svg_path));
         assert!(mono_html.contains(skel_body));
         assert_eq!(sharded_out.0, mono_html);
+        assert_eq!(
+            normalize_build_id(&mono_html, mono.build_id()),
+            normalize_build_id(&unsplit_html, unsplit.build_id()),
+            "deduped monolith HTML must match unsplit baseline on {path}"
+        );
 
+        let unsplit_partial = unsplit
+            .render_partial_json(&state_json, "index.html", path, "")
+            .expect("unsplit partial");
         let mono_partial = mono
             .render_partial_json(&state_json, "index.html", path, "")
             .expect("mono partial");
@@ -1056,10 +1140,128 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
             .render_partial_json(&state_json, "")
             .expect("sharded partial");
         assert_eq!(sharded_partial, mono_partial);
+        assert_eq!(
+            normalize_build_id(&mono_partial, mono.build_id()),
+            normalize_build_id(&unsplit_partial, unsplit.build_id()),
+            "deduped monolith partial must match unsplit baseline on {path}"
+        );
     }
 
-    // 5. Verify two-phase `prepare_build() -> finish()` keeps `aot/_shared.client.mjs`
-    //    `buildId` prefix aligned with the deduplicated `protocol.build_id`!
+    // Progressive streaming with deferred `<boundary name="feed" defer>` on `/alpha`:
+    // compare unsplit monolith == deduped monolith == deduped sharded chunk-by-chunk!
+    let stream_route = sharded
+        .prepare_shard_route("index.html", "/alpha", ShardPlanMode::Streaming)
+        .expect("prepare streaming /alpha");
+    assert!(stream_route.is_ready());
+    let mut unsplit_stream = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&unsplit),
+        SessionOptions::new("index.html", "/alpha"),
+    )
+    .expect("unsplit stream");
+    let mut mono_stream = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&mono),
+        SessionOptions::new("index.html", "/alpha"),
+    )
+    .expect("mono stream");
+    let mut sharded_stream = stream_route
+        .stream_response(
+            Arc::clone(&handler),
+            SessionOptions::new("index.html", "/alpha"),
+        )
+        .expect("sharded stream");
+    drop(stream_route);
+
+    let u1 = unsplit_stream.start(&state).expect("u1");
+    let m1 = mono_stream.start(&state).expect("m1");
+    let s1 = sharded_stream.start(&state).expect("s1");
+    assert_eq!(s1.bytes, m1.bytes);
+    assert_eq!(
+        normalize_build_id(
+            std::str::from_utf8(&m1.bytes).expect("utf8"),
+            mono.build_id()
+        ),
+        normalize_build_id(
+            std::str::from_utf8(&u1.bytes).expect("utf8"),
+            unsplit.build_id()
+        ),
+    );
+    let u_bid = u1.boundary.as_ref().expect("u boundary").instance_id;
+    let m_bid = m1.boundary.as_ref().expect("m boundary").instance_id;
+    let s_bid = s1.boundary.as_ref().expect("s boundary").instance_id;
+    assert_eq!(s_bid, m_bid);
+
+    let u2 = unsplit_stream.advance().expect("u defer");
+    let m2 = mono_stream.advance().expect("m defer");
+    let s2 = sharded_stream.advance().expect("s defer");
+    assert_eq!(s2.bytes, m2.bytes);
+    assert_eq!(
+        normalize_build_id(
+            std::str::from_utf8(&m2.bytes).expect("utf8"),
+            mono.build_id()
+        ),
+        normalize_build_id(
+            std::str::from_utf8(&u2.bytes).expect("utf8"),
+            unsplit.build_id()
+        ),
+    );
+
+    let u3 = unsplit_stream
+        .resume(u_bid, &state, webui::BoundaryMode::Final)
+        .expect("u resume");
+    let m3 = mono_stream
+        .resume(m_bid, &state, webui::BoundaryMode::Final)
+        .expect("m resume");
+    let s3 = sharded_stream
+        .resume(s_bid, &state, webui::BoundaryMode::Final)
+        .expect("s resume");
+    assert_eq!(s3.bytes, m3.bytes);
+    assert_eq!(m3.bytes, u3.bytes);
+
+    let u4 = unsplit_stream.advance().expect("u done");
+    let m4 = mono_stream.advance().expect("m done");
+    let s4 = sharded_stream.advance().expect("s done");
+    assert!(u4.done && m4.done && s4.done);
+    assert_eq!(s4.bytes, m4.bytes);
+    assert_eq!(
+        normalize_build_id(
+            std::str::from_utf8(&m4.bytes).expect("utf8"),
+            mono.build_id()
+        ),
+        normalize_build_id(
+            std::str::from_utf8(&u4.bytes).expect("utf8"),
+            unsplit.build_id()
+        ),
+    );
+
+    // 5. Verify MissingShardError emits a non-empty `~f{slot:06}` fallback label when an
+    //    unloaded shard is accessed through an unnamed synthetic slot!
+    let overlays_id = overlays_art.id;
+    assert!(sharded.evict_shard(overlays_id));
+    let mut alpha_only_route = sharded
+        .prepare_shard_route("index.html", "/alpha", ShardPlanMode::Buffered)
+        .expect("prepare alpha without overlays");
+    assert!(alpha_only_route.refresh().expect("alpha ready"));
+    let mut missing_out = StringWriter(String::new());
+    let missing_err = alpha_only_route
+        .render_with(
+            &handler,
+            &state,
+            &RenderOptions::new("index.html", "/alpha"),
+            &mut missing_out,
+        )
+        .expect_err(
+            "rendering with showOverlay=true and overlays evicted must report MissingShard",
+        );
+    assert!(
+        matches!(missing_err, HandlerError::MissingShard(ref e) if !e.fragment_id.is_empty()),
+        "MissingShardError must always have a non-empty fragment_id, got: {missing_err:?}"
+    );
+    drop(alpha_only_route);
+
+    // 6. Verify two-phase `prepare_build() -> finish()` keeps `aot/_shared.client.mjs`
+    //    `buildId` prefix aligned with the post-projection deduplicated `protocol.build_id`!
     let prepared = webui::prepare_build(BuildOptions {
         app_dir: dir.path().to_path_buf(),
         css: CssStrategy::Link,

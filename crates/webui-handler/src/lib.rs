@@ -1133,8 +1133,9 @@ pub(crate) fn resolve_slot_body<'a>(
     Ok(Some((&protocol.body, idx)))
 }
 
-/// Resolve a global [`FragId`] to its fragment name string in O(1) (sharded) or
-/// O(log N) (monolithic named roots).
+/// Resolve a fragment root name to its global [`FragId`], using exact
+/// `SEC_NAMED_ROOTS` lookup when sharded and falling back to monolithic
+/// `~f{slot:06}` synthetic IDs otherwise.
 #[cfg(feature = "shards")]
 #[inline]
 pub(crate) fn resolve_named_root(
@@ -1148,6 +1149,8 @@ pub(crate) fn resolve_named_root(
     protocol.named_root(id)
 }
 
+/// Resolve a global [`FragId`] to its fragment name string in O(1) (sharded) or
+/// O(log N) (monolithic named roots).
 #[inline]
 pub(crate) fn resolve_slot_name<'a>(
     protocol: &'a CompactProtocol,

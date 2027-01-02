@@ -120,7 +120,6 @@ fn derive_prepared_artifacts(
         component_scripts: &raw.component_scripts,
         component_modules: &options.component_modules,
     });
-    raw.protocol.deduplicate_raw_fragments();
     Ok(PreparedArtifacts {
         lazy_pack_files,
         lazy_scripts_module,
@@ -482,6 +481,14 @@ impl PreparedBuild {
             &self.options.component_asset_roots,
         );
         inherit_fragment_state(&mut self.raw);
+        self.raw.protocol.deduplicate_raw_fragments();
+        self.raw.fragment_count = self
+            .raw
+            .protocol
+            .fragments
+            .values()
+            .map(|fragments| fragments.fragments.len())
+            .sum();
         self.raw.protocol.asset_base = self.options.asset_base.take().unwrap_or_default();
         self.raw.protocol.assign_build_id()?;
         let mut js_client_output = if let Some(prepared) = self.js_client_output.take() {

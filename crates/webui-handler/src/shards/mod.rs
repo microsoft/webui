@@ -81,6 +81,18 @@ pub struct GlobalShellFacts {
 #[cfg(feature = "compiler-ir")]
 #[must_use]
 pub fn extract_global_shell_facts(protocol: &webui_protocol::WebUIProtocol) -> GlobalShellFacts {
+    extract_global_shell_facts_with_entry(protocol, None)
+}
+
+/// Like [`extract_global_shell_facts`], additionally keeping an explicit
+/// `entry_id` in the dense leading named-root range even if it has an incoming
+/// fragment edge.
+#[cfg(feature = "compiler-ir")]
+#[must_use]
+pub fn extract_global_shell_facts_with_entry(
+    protocol: &webui_protocol::WebUIProtocol,
+    entry_id: Option<&str>,
+) -> GlobalShellFacts {
     use std::collections::HashMap;
     use webui_protocol::compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR;
     use webui_protocol::shards::{
@@ -95,7 +107,7 @@ pub fn extract_global_shell_facts(protocol: &webui_protocol::WebUIProtocol) -> G
     use crate::route_handler::{analyze_boundary_body, BoundaryHydrationClass};
 
     let compact = CompactProtocol::from_ir(protocol).unwrap_or_default();
-    let named_set = protocol.named_root_ids();
+    let named_set = protocol.named_root_ids_with_entry(entry_id);
     let mut sorted_ids: Vec<String> = protocol.fragments.keys().cloned().collect();
     // Place named roots first (`0..named_count`, sorted alphabetically), followed by
     // unnamed synthetic slots — matching monolithic WUP2 so `ShardDirectory::slot_name`

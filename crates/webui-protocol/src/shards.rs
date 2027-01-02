@@ -219,7 +219,20 @@ pub fn lower_sharded_ir(
     owner_shard_id: &[u32],
     shard_count: usize,
 ) -> Result<LoweredShardedIr> {
-    let lowered = lower_sharded_protocol(ir, sorted_ids, owner_shard_id, shard_count)
+    lower_sharded_ir_with_entry(ir, sorted_ids, owner_shard_id, shard_count, None)
+}
+
+/// Like [`lower_sharded_ir`], additionally ensuring `entry_id` is retained in
+/// `SEC_NAMED_ROOTS` even if it has an incoming fragment edge.
+#[cfg(feature = "compiler-ir")]
+pub fn lower_sharded_ir_with_entry(
+    ir: &crate::WebUIProtocol,
+    sorted_ids: &[String],
+    owner_shard_id: &[u32],
+    shard_count: usize,
+    entry_id: Option<&str>,
+) -> Result<LoweredShardedIr> {
+    let lowered = lower_sharded_protocol(ir, sorted_ids, owner_shard_id, shard_count, entry_id)
         .map_err(|e| shard_validation_error(format!("WUSHL02 lower error: {e}")))?;
     let message_masks = CompactBodyBlock::message_masks_from_bodies(
         std::iter::once(&lowered.catalog.body)
@@ -861,14 +874,17 @@ fn validate_directory(
         if info.owner_shard > max_shard_id {
             return Err(shard_validation_error(format!(
                 "directory slot {idx} (`{}`) references unknown owner_shard {}",
-                info.fragment_id, info.owner_shard
+                slot_label(idx, &info.fragment_id),
+                info.owner_shard
             )));
         }
         let owner_idx = usize::try_from(info.owner_shard).unwrap_or(usize::MAX);
         if info.local_slot != next_local_slot[owner_idx] {
             return Err(shard_validation_error(format!(
                 "directory slot {idx} (`{}`) has local_slot {}, expected dense {}",
-                info.fragment_id, info.local_slot, next_local_slot[owner_idx]
+                slot_label(idx, &info.fragment_id),
+                info.local_slot,
+                next_local_slot[owner_idx]
             )));
         }
         next_local_slot[owner_idx] = next_local_slot[owner_idx]
@@ -878,10 +894,11 @@ fn validate_directory(
         if info.flags & !SHARD_FLAGS_KNOWN_MASK != 0 {
             return Err(shard_validation_error(format!(
                 "directory slot {idx} (`{}`) has unknown flags 0x{:x}",
-                info.fragment_id, info.flags
+                slot_label(idx, &info.fragment_id),
+                info.flags
             )));
         }
-        validate_edge_words(info, dir_len, route_count)?;
+        validate_edge_words(idx, info, dir_len, route_count)?;
     }
 
     if catalog.named_roots.len() > dir_len {
@@ -915,11 +932,16 @@ fn validate_directory(
     Ok(())
 }
 
-fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: usize) -> Result<()> {
+fn validate_edge_words(
+    slot: usize,
+    info: &ShardFragmentInfo,
+    dir_len: usize,
+    route_count: usize,
+) -> Result<()> {
     if !info.edge_words.len().is_multiple_of(3) {
         return Err(shard_validation_error(format!(
             "directory `{}` edge_words length {} is not a multiple of 3",
-            info.fragment_id,
+            slot_label(slot, &info.fragment_id),
             info.edge_words.len()
         )));
     }
@@ -931,14 +953,15 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
         if pos >= info.fragment_count {
             return Err(shard_validation_error(format!(
                 "directory `{}` edge position {pos} >= fragment_count {}",
-                info.fragment_id, info.fragment_count
+                slot_label(slot, &info.fragment_id),
+                info.fragment_count
             )));
         }
         if let Some(prev) = prev_pos {
             if pos < prev {
                 return Err(shard_validation_error(format!(
                     "directory `{}` edge positions are not non-decreasing ({pos} < {prev})",
-                    info.fragment_id
+                    slot_label(slot, &info.fragment_id)
                 )));
             }
         }
@@ -946,14 +969,14 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
         let kind = ShardEdgeKind::try_from(kind_raw).map_err(|_| {
             shard_validation_error(format!(
                 "directory `{}` has unknown edge kind {kind_raw}",
-                info.fragment_id
+                slot_label(slot, &info.fragment_id)
             ))
         })?;
         match kind {
             ShardEdgeKind::Unspecified => {
                 return Err(shard_validation_error(format!(
                     "directory `{}` has SHARD_EDGE_UNSPECIFIED",
-                    info.fragment_id
+                    slot_label(slot, &info.fragment_id)
                 )));
             }
             ShardEdgeKind::Component
@@ -965,7 +988,7 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
                 if usize::try_from(operand).unwrap_or(usize::MAX) >= dir_len {
                     return Err(shard_validation_error(format!(
                         "directory `{}` edge target slot {operand} out of range (dir_len={dir_len})",
-                        info.fragment_id
+                        slot_label(slot, &info.fragment_id)
                     )));
                 }
             }
@@ -973,7 +996,7 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
                 if usize::try_from(operand).unwrap_or(usize::MAX) >= route_count {
                     return Err(shard_validation_error(format!(
                         "directory `{}` route index {operand} out of range (routes={route_count})",
-                        info.fragment_id
+                        slot_label(slot, &info.fragment_id)
                     )));
                 }
             }
@@ -981,7 +1004,7 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
                 if operand != 0 {
                     return Err(shard_validation_error(format!(
                         "directory `{}` outlet edge operand must be 0, got {operand}",
-                        info.fragment_id
+                        slot_label(slot, &info.fragment_id)
                     )));
                 }
             }
@@ -1139,27 +1162,28 @@ fn validate_body_block_against_directory<D: ShardDirectoryView>(
         if info.owner_shard != owner_shard || info.local_slot != expected_local {
             return Err(shard_validation_error(format!(
                 "shard {owner_shard} body global_slot {global_slot} (`{}`) ownership/local_slot mismatch",
-                info.fragment_id
+                slot_label(global_slot as usize, info.fragment_id)
             )));
         }
-        validate_single_compact_slot(&info, body, local_idx, dir_len, catalog)?;
+        validate_single_compact_slot(global_slot, &info, body, (local_idx, dir_len), catalog)?;
     }
     Ok(())
 }
 
 fn validate_single_compact_slot(
+    global_slot: u32,
     info: &BorrowedShardFragmentInfo<'_>,
     body: &CompactBodyBlock,
-    local_slot: usize,
-    dir_len: usize,
+    (local_slot, dir_len): (usize, usize),
     catalog: &CompactProtocol,
 ) -> Result<()> {
+    let slot_idx = global_slot as usize;
     let ops = body.slot_ops(local_slot);
     let expected_count = usize::try_from(info.fragment_count).unwrap_or(usize::MAX);
     if ops.len() != expected_count {
         return Err(shard_validation_error(format!(
             "fragment `{}` body length {} != directory fragment_count {}",
-            info.fragment_id,
+            slot_label(slot_idx, info.fragment_id),
             ops.len(),
             info.fragment_count
         )));
@@ -1170,7 +1194,7 @@ fn validate_single_compact_slot(
     if body_contains_boundary != dir_contains_boundary {
         return Err(shard_validation_error(format!(
             "fragment `{}` contains_boundary mismatch with directory flags",
-            info.fragment_id
+            slot_label(slot_idx, info.fragment_id)
         )));
     }
 
@@ -1178,7 +1202,11 @@ fn validate_single_compact_slot(
     let route_count = catalog.routes.len();
     let boundary_count = catalog.boundaries.len();
     let mut open_boundary: Option<u32> = None;
-    let mut cursor = BodyEdgeCursor { info, offset: 0 };
+    let mut cursor = BodyEdgeCursor {
+        slot: slot_idx,
+        info,
+        offset: 0,
+    };
 
     for (pos, &op) in ops.iter().enumerate() {
         let pos_u32 = u32::try_from(pos)
@@ -1188,7 +1216,8 @@ fn validate_single_compact_slot(
                 if !comp.is_none() && (comp.0 as usize) >= comp_count {
                     return Err(shard_validation_error(format!(
                         "fragment `{}` references out-of-range CompId {}",
-                        info.fragment_id, comp.0
+                        slot_label(slot_idx, info.fragment_id),
+                        comp.0
                     )));
                 }
                 cursor.expect_operand(pos_u32, ShardEdgeKind::Component, target.0, dir_len)?;
@@ -1205,7 +1234,7 @@ fn validate_single_compact_slot(
                 let fl = body.for_loops.get(fl_idx as usize).ok_or_else(|| {
                     shard_validation_error(format!(
                         "fragment `{}` bad for_loop idx",
-                        info.fragment_id
+                        slot_label(slot_idx, info.fragment_id)
                     ))
                 })?;
                 cursor.expect_operand(pos_u32, ShardEdgeKind::For, fl.target.0, dir_len)?;
@@ -1219,7 +1248,7 @@ fn validate_single_compact_slot(
                 let ext = body.attr_ext.get(ext_idx as usize).ok_or_else(|| {
                     shard_validation_error(format!(
                         "fragment `{}` bad attr_ext idx",
-                        info.fragment_id
+                        slot_label(slot_idx, info.fragment_id)
                     ))
                 })?;
                 if !ext.template.is_none() {
@@ -1239,7 +1268,7 @@ fn validate_single_compact_slot(
                 if operand != 0 {
                     return Err(shard_validation_error(format!(
                         "fragment `{}` outlet edge operand must be 0",
-                        info.fragment_id
+                        slot_label(slot_idx, info.fragment_id)
                     )));
                 }
             }
@@ -1247,13 +1276,14 @@ fn validate_single_compact_slot(
                 let b = catalog.boundaries.get(idx as usize).ok_or_else(|| {
                     shard_validation_error(format!(
                         "fragment `{}` boundary idx {idx} >= {boundary_count}",
-                        info.fragment_id
+                        slot_label(slot_idx, info.fragment_id)
                     ))
                 })?;
                 if open_boundary.is_some() {
                     return Err(shard_validation_error(format!(
                         "fragment `{}` has nested/unbalanced boundary {}",
-                        info.fragment_id, b.declaration_id
+                        slot_label(slot_idx, info.fragment_id),
+                        b.declaration_id
                     )));
                 }
                 open_boundary = Some(b.declaration_id);
@@ -1271,14 +1301,14 @@ fn validate_single_compact_slot(
                 _ => {
                     return Err(shard_validation_error(format!(
                         "fragment `{}` has unbalanced boundary_end {decl_id}",
-                        info.fragment_id
+                        slot_label(slot_idx, info.fragment_id)
                     )));
                 }
             },
             CompactOp::Message(msg_idx) if (msg_idx as usize) >= body.messages.len() => {
                 return Err(shard_validation_error(format!(
                     "fragment `{}` bad message idx {msg_idx}",
-                    info.fragment_id
+                    slot_label(slot_idx, info.fragment_id)
                 )));
             }
             _ => {}
@@ -1287,13 +1317,13 @@ fn validate_single_compact_slot(
     if let Some(open_id) = open_boundary {
         return Err(shard_validation_error(format!(
             "fragment `{}` has unterminated boundary {open_id}",
-            info.fragment_id
+            slot_label(slot_idx, info.fragment_id)
         )));
     }
     if cursor.offset != info.edge_words.len() {
         return Err(shard_validation_error(format!(
             "fragment `{}` has trailing unconsumed directory edges ({} != {})",
-            info.fragment_id,
+            slot_label(slot_idx, info.fragment_id),
             cursor.offset,
             info.edge_words.len()
         )));
@@ -1357,6 +1387,7 @@ fn validate_single_compact_message(
 }
 
 struct BodyEdgeCursor<'a> {
+    slot: usize,
     info: &'a BorrowedShardFragmentInfo<'a>,
     offset: usize,
 }
@@ -1372,14 +1403,14 @@ impl BodyEdgeCursor<'_> {
         if (body_operand as usize) >= upper_bound {
             return Err(shard_validation_error(format!(
                 "fragment `{}` edge operand {body_operand} out of range (bound={upper_bound})",
-                self.info.fragment_id
+                slot_label(self.slot, self.info.fragment_id)
             )));
         }
         let dir_operand = self.next_operand(pos, kind)?;
         if dir_operand != body_operand {
             return Err(shard_validation_error(format!(
                 "fragment `{}` edge at pos {pos} target mismatch: directory has {dir_operand}, body has {body_operand}",
-                self.info.fragment_id
+                slot_label(self.slot, self.info.fragment_id)
             )));
         }
         Ok(())
@@ -1389,7 +1420,7 @@ impl BodyEdgeCursor<'_> {
         let Some(slice) = self.info.edge_words.get(self.offset..self.offset + 3) else {
             return Err(shard_validation_error(format!(
                 "fragment `{}` body has edge at pos {pos} missing from shell directory",
-                self.info.fragment_id
+                slot_label(self.slot, self.info.fragment_id)
             )));
         };
         self.offset += 3;
@@ -1397,10 +1428,22 @@ impl BodyEdgeCursor<'_> {
         if slice[0] != pos || slice[1] != kind_u32 {
             return Err(shard_validation_error(format!(
                 "fragment `{}` edge mismatch at pos {pos}: directory has (pos={}, kind={}), body has (pos={pos}, kind={kind_u32})",
-                self.info.fragment_id, slice[0], slice[1]
+                slot_label(self.slot, self.info.fragment_id),
+                slice[0],
+                slice[1]
             )));
         }
         Ok(slice[2])
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn slot_label(slot: usize, id: &str) -> std::borrow::Cow<'_, str> {
+    if id.is_empty() {
+        std::borrow::Cow::Owned(format!("~f{slot:06}"))
+    } else {
+        std::borrow::Cow::Borrowed(id)
     }
 }
 
@@ -1577,6 +1620,23 @@ mod tests {
         assert_eq!(
             encode_directory_meta(&overflow_dir, &mut out),
             Err(WupError::VarintOverflow)
+        );
+
+        // Unnamed slot diagnostics must use `~f{slot:06}` instead of an empty `` label.
+        let bad_unnamed_dir = vec![ShardFragmentInfo {
+            fragment_id: String::new(),
+            owner_shard: 0,
+            local_slot: 0,
+            edge_words: vec![9, ShardEdgeKind::Outlet as u32, 0],
+            flags: 0,
+            fragment_count: 1,
+        }];
+        let err = validate_edge_words(42, &bad_unnamed_dir[0], 1, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("~f000042"),
+            "unnamed slot diagnostic must include ~f{{slot:06}}, got: {err}"
         );
     }
 

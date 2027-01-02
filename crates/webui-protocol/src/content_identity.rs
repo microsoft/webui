@@ -6,7 +6,7 @@ use crate::{
     ClientFragmentData, ComponentAssetStylePreload, ComponentData, ComponentStyleClosure,
     FragmentList, HydrationReadPlan, StyleChunk, WebUIProtocol,
 };
-use serde::{ser::SerializeMap, Serialize, Serializer};
+use serde::{ser::SerializeMap, ser::SerializeSeq, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -119,9 +119,100 @@ struct ClientFragmentMeta<'a> {
     entry: bool,
 }
 
+/// Serialize `FragmentList` with consecutive `Fragment::Raw` entries merged so
+/// `compute_client` stays byte-identical before and after `deduplicate_raw_fragments`
+/// while preserving exact historical hashes for protocols without adjacent `Raw` ops.
+struct CoalescedFragmentList<'a>(&'a FragmentList);
+
+impl Serialize for CoalescedFragmentList<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let has_adjacent_raw = self.0.fragments.windows(2).any(|w| {
+            matches!(
+                (&w[0].fragment, &w[1].fragment),
+                (
+                    Some(crate::web_ui_fragment::Fragment::Raw(_)),
+                    Some(crate::web_ui_fragment::Fragment::Raw(_))
+                )
+            )
+        });
+        if !has_adjacent_raw {
+            return self.0.serialize(serializer);
+        }
+        struct CoalescedSeq<'a>(&'a [crate::WebUIFragment]);
+        impl Serialize for CoalescedSeq<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(None)?;
+                let mut i = 0;
+                while i < self.0.len() {
+                    if let Some(crate::web_ui_fragment::Fragment::Raw(first)) =
+                        self.0[i].fragment.as_ref()
+                    {
+                        let mut j = i + 1;
+                        while j < self.0.len()
+                            && matches!(
+                                self.0[j].fragment.as_ref(),
+                                Some(crate::web_ui_fragment::Fragment::Raw(_))
+                            )
+                        {
+                            j += 1;
+                        }
+                        if j == i + 1 {
+                            seq.serialize_element(&self.0[i])?;
+                        } else {
+                            let mut merged = String::from(first.value.as_str());
+                            for item in &self.0[i + 1..j] {
+                                if let Some(crate::web_ui_fragment::Fragment::Raw(r)) =
+                                    item.fragment.as_ref()
+                                {
+                                    merged.push_str(&r.value);
+                                }
+                            }
+                            let combined = crate::WebUIFragment::raw(merged);
+                            seq.serialize_element(&combined)?;
+                        }
+                        i = j;
+                    } else {
+                        seq.serialize_element(&self.0[i])?;
+                        i += 1;
+                    }
+                }
+                seq.end()
+            }
+        }
+        let mut st = serializer.serialize_struct("FragmentList", 2)?;
+        st.serialize_field("fragments", &CoalescedSeq(&self.0.fragments))?;
+        st.serialize_field("contains_boundary", &self.0.contains_boundary)?;
+        st.end()
+    }
+}
+
+struct SortedCoalescedMap<'a>(Vec<(&'a str, CoalescedFragmentList<'a>)>);
+
+impl<'a> SortedCoalescedMap<'a> {
+    fn new(values: &'a HashMap<String, FragmentList>) -> Self {
+        let mut entries: Vec<_> = values
+            .iter()
+            .map(|(name, value)| (name.as_str(), CoalescedFragmentList(value)))
+            .collect();
+        entries.sort_unstable_by_key(|(name, _)| *name);
+        Self(entries)
+    }
+}
+
+impl Serialize for SortedCoalescedMap<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in &self.0 {
+            map.serialize_entry(name, value)?;
+        }
+        map.end()
+    }
+}
+
 #[derive(Serialize)]
 struct ClientContent<'a> {
-    fragments: SortedMap<'a, FragmentList>,
+    fragments: SortedCoalescedMap<'a>,
     tokens: &'a [String],
     components: Vec<(&'a str, ClientComponent<'a>)>,
     css_strategy: i32,
@@ -166,7 +257,7 @@ impl<'a> ClientContent<'a> {
             .collect();
         client_fragments.sort_unstable_by_key(|(id, _)| *id);
         Self {
-            fragments: SortedMap::new(&protocol.fragments),
+            fragments: SortedCoalescedMap::new(&protocol.fragments),
             tokens: &protocol.tokens,
             components,
             css_strategy: protocol.css_strategy,
@@ -258,5 +349,42 @@ mod tests {
         let mut based = protocol.clone();
         based.asset_base = "/static/".into();
         assert_ne!(compute(&protocol).unwrap(), compute(&based).unwrap());
+    }
+
+    #[test]
+    fn client_identity_is_invariant_to_raw_fragment_splitting() {
+        let mut unsplit = HashMap::new();
+        unsplit.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<div><span>hello</span></div>"),
+                    WebUIFragment::signal("name", false),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let mut split = HashMap::new();
+        split.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::raw("<div>"),
+                    WebUIFragment::raw("<span>hello</span>"),
+                    WebUIFragment::raw("</div>"),
+                    WebUIFragment::signal("name", false),
+                ],
+                contains_boundary: false,
+            },
+        );
+        let p_unsplit = WebUIProtocol::new(unsplit);
+        let p_split = WebUIProtocol::new(split);
+        assert_eq!(
+            compute_client(&p_unsplit).unwrap(),
+            compute_client(&p_split).unwrap()
+        );
+        assert!(compute(&p_split)
+            .unwrap()
+            .starts_with(&compute_client(&p_unsplit).unwrap()));
     }
 }

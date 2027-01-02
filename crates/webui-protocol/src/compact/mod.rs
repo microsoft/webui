@@ -19,7 +19,9 @@ pub(crate) mod encode;
 #[cfg(feature = "compiler-ir")]
 pub(crate) mod encode_tables;
 #[cfg(feature = "compiler-ir")]
-pub mod raw_dedup;
+pub(crate) mod raw_dedup;
+#[cfg(feature = "compiler-ir")]
+pub mod shard_coalesce;
 pub mod shards;
 pub mod string_pool;
 #[cfg(feature = "compiler-ir")]

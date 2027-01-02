@@ -15,11 +15,12 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use webui_handler::shards::{
-    extract_global_shell_facts, plan_route_shards, ShardDirectory, ShardPlanMode,
+    extract_global_shell_facts_with_entry, plan_route_shards, ShardDirectory, ShardPlanMode,
 };
 use webui_protocol::shards::{
-    encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, lower_sharded_ir,
-    measure_shell_section_bytes, sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+    encode_protocol_shard_deterministic, encode_protocol_shell_deterministic,
+    lower_sharded_ir_with_entry, measure_shell_section_bytes, sha256_hex, sha256_prefixed,
+    PROTOCOL_SHARD_SCHEMA_VERSION,
 };
 use webui_protocol::{
     web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
@@ -263,7 +264,7 @@ pub fn partition_protocol(
     options: &ProtocolShardOptions,
 ) -> Result<ProtocolShardsOutput, WebUIError> {
     let out_dir = normalize_and_validate_options(protocol, entry_id, options)?;
-    let facts = extract_global_shell_facts(protocol);
+    let facts = extract_global_shell_facts_with_entry(protocol, Some(entry_id));
     let slot_count = facts.sorted_ids.len();
 
     let mut slot_by_id: HashMap<&str, u32> = HashMap::with_capacity(slot_count);
@@ -324,11 +325,12 @@ pub fn partition_protocol(
     )?;
 
     // Lower finalized IR once into WUP2 shell catalog+body and per-shard CompactBodyBlocks.
-    let lowered = lower_sharded_ir(
+    let lowered = lower_sharded_ir_with_entry(
         sharded_ir.as_ref(),
         &facts.sorted_ids,
         &owner_shard_id,
         shard_count,
+        Some(entry_id),
     )?;
 
     // Remap `ShardEdgeKind::Route` operands to exact root indices in `lowered.catalog.routes`.
@@ -407,7 +409,7 @@ pub fn partition_protocol(
     }
 
     // Build global directory (named roots keep authored IDs; synthetic slots stay empty).
-    let named_set = protocol.named_root_ids();
+    let named_set = protocol.named_root_ids_with_entry(Some(entry_id));
     let mut directory = Vec::with_capacity(slot_count);
     for (slot, id) in facts.sorted_ids.iter().enumerate() {
         let frag_list = sharded_ir
@@ -920,7 +922,7 @@ fn build_shard_coalesced_ir<'a>(
         }
     }
 
-    let overrides = webui_protocol::compact::raw_dedup::coalesce_unshared_raw_for_shards(
+    let overrides = webui_protocol::compact::shard_coalesce::coalesce_unshared_raw_for_shards(
         protocol,
         &per_shard_slots,
     );
@@ -1725,6 +1727,47 @@ mod tests {
                 .any(|h| h.prefix == "/mail/compose" && !h.shard_ids.is_empty()),
             "expected `/mail/compose` hint, got: {:?}",
             shards_out.route_hints
+        );
+    }
+
+    #[test]
+    fn partition_protocol_retains_explicit_entry_with_incoming_edge() {
+        use webui_protocol::{ConditionExpr, FragmentList, WebUIFragment, WebUIProtocol};
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "outer".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::if_cond(
+                    ConditionExpr::identifier("show"),
+                    "inner-entry",
+                )],
+            },
+        );
+        fragments.insert(
+            "inner-entry".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw("<main>entry</main>")],
+            },
+        );
+        let mut proto = WebUIProtocol::new(fragments);
+        proto.assign_build_id().expect("assign build id");
+        let mono_len = proto.to_bytes().expect("mono").len();
+
+        let out = partition_protocol(
+            &proto,
+            "inner-entry",
+            mono_len,
+            &ProtocolShardOptions::default(),
+        )
+        .expect("partition entry with incoming if-edge");
+        let decoded = decode_protocol_shell(&out.shell.bytes).expect("decode v6 shell");
+        assert_eq!(decoded.entry_id, "inner-entry");
+        assert!(
+            decoded.catalog.named_root_exact("inner-entry").is_some(),
+            "explicit entry_id must be present in shell named_roots"
         );
     }
 }

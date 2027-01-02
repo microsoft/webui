@@ -22,7 +22,7 @@ const MAX_POOL_EXPANSION: usize = 4;
 #[cfg(feature = "compiler-ir")]
 const MIN_SHARED_PREFIX: usize = 16;
 #[cfg(feature = "compiler-ir")]
-const MIN_POOL_STRINGS: u32 = 256;
+pub(crate) const MIN_POOL_STRINGS: u32 = 256;
 
 #[cfg(feature = "compiler-ir")]
 struct SharedPrefixes {

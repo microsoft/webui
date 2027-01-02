@@ -887,6 +887,7 @@ pub(crate) fn lower_sharded_protocol(
     sorted_ids: &[String],
     owner_shard_id: &[u32],
     shard_count: usize,
+    entry_id: Option<&str>,
 ) -> std::result::Result<LoweredShardedProtocol, WupError> {
     let mut frag_slots: HashMap<&str, FragId> = HashMap::with_capacity(sorted_ids.len());
     for (i, id) in sorted_ids.iter().enumerate() {
@@ -904,8 +905,7 @@ pub(crate) fn lower_sharded_protocol(
     }
 
     // Build shell StringPool: catalog + all global routes/boundaries + shell-owned fragments + named roots.
-    let frag_key_refs: Vec<&str> = sorted_ids.iter().map(String::as_str).collect();
-    let (named_set, _) = collect_named_root_ids(ir, &frag_key_refs);
+    let named_set = ir.named_root_ids_with_entry(entry_id);
     let mut shell_spb = StringPoolBuilder::default();
     collect_catalog_strings(ir, &mut shell_spb);
     let mut shell_indexed: Vec<(usize, &str)> = Vec::new();

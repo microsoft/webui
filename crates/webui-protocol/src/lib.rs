@@ -768,8 +768,21 @@ impl WebUIProtocol {
     /// emitted fragment list in `self.fragments`.
     #[must_use]
     pub fn named_root_ids(&self) -> HashSet<&str> {
+        self.named_root_ids_with_entry(None)
+    }
+
+    /// Like [`Self::named_root_ids`], also guaranteeing that an explicit
+    /// `entry_id` (even one targeted by an incoming edge such as `<if>`) is
+    /// included when present in `self.fragments`.
+    #[must_use]
+    pub fn named_root_ids_with_entry<'a>(&'a self, entry_id: Option<&'a str>) -> HashSet<&'a str> {
         let keys: Vec<&str> = self.fragments.keys().map(String::as_str).collect();
         let (mut named, _) = compact::encode::collect_named_root_ids(self, &keys);
+        if let Some(entry) = entry_id {
+            if let Some((stored, _)) = self.fragments.get_key_value(entry) {
+                named.insert(stored.as_str());
+            }
+        }
         named.retain(|id| self.fragments.contains_key(*id));
         named
     }

@@ -58,11 +58,7 @@ impl ResidentSnapshot {
             return Ok(Some((&protocol.body, loc.local_slot as usize)));
         }
         let Some(body) = self.loaded.get(loc.owner as usize).and_then(Option::as_ref) else {
-            let name = self
-                .directory
-                .slot_name(protocol, global_slot)
-                .unwrap_or("");
-            return Err(self.missing_shard_error(loc.owner, name));
+            return Err(self.missing_shard_slot_error(protocol, loc.owner, global_slot));
         };
         Ok(Some((body.as_ref(), loc.local_slot as usize)))
     }
@@ -101,6 +97,21 @@ impl ResidentSnapshot {
             .records
             .get(global_slot.0 as usize)
             .is_some_and(|r| (r.flags & SHARD_FLAG_ROOT_VIRTUAL_REPEAT) != 0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn missing_shard_slot_error(
+        &self,
+        protocol: &CompactProtocol,
+        shard_id: u32,
+        global_slot: FragId,
+    ) -> HandlerError {
+        if let Some(name) = self.directory.slot_name(protocol, global_slot) {
+            return self.missing_shard_error(shard_id, name);
+        }
+        let fallback = format!("~f{:06}", global_slot.0);
+        self.missing_shard_error(shard_id, &fallback)
     }
 
     #[cold]
@@ -845,4 +856,113 @@ pub(crate) fn initialized_once_lock<T>(value: T) -> OnceLock<T> {
     let lock = OnceLock::new();
     let _ = lock.set(value);
     lock
+}
+
+#[cfg(all(test, feature = "compiler-ir"))]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use webui_protocol::shards::{
+        encode_protocol_shard_deterministic, encode_protocol_shell_deterministic,
+        lower_sharded_ir_with_entry, sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+    };
+    use webui_protocol::{
+        ConditionExpr, FragmentList, ProtocolShard, ShardEdgeKind, ShardFragmentInfo,
+        WebUIFragment, WebUIProtocol,
+    };
+
+    #[test]
+    fn missing_shard_error_on_unnamed_slot_uses_synthetic_slot_label() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::if_cond(
+                    ConditionExpr::identifier("show"),
+                    "if-0",
+                )],
+            },
+        );
+        fragments.insert(
+            "if-0".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw("<p>hi</p>")],
+            },
+        );
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.build_id =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+
+        let sorted_ids = vec!["index.html".to_string(), "if-0".to_string()];
+        let owners = vec![0u32, 1u32];
+        let mut lowered =
+            lower_sharded_ir_with_entry(&ir, &sorted_ids, &owners, 1, Some("index.html"))
+                .expect("lower");
+        let (s_slots, s_body) = lowered.shard_bodies.remove(0);
+        let shard = ProtocolShard {
+            build_id: ir.build_id.as_str().into(),
+            shard_id: 1,
+            name: "branch".into(),
+            depends_on: Box::default(),
+            global_slots: s_slots.into_boxed_slice(),
+            body: s_body,
+        };
+        let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
+        let shell = ProtocolShell {
+            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+            catalog: lowered.catalog,
+            entry_id: "index.html".to_string(),
+            shell_global_slots: lowered.shell_global_slots,
+            directory: vec![
+                ShardFragmentInfo {
+                    fragment_id: "index.html".to_string(),
+                    owner_shard: 0,
+                    local_slot: 0,
+                    edge_words: vec![0, ShardEdgeKind::If as u32, 1],
+                    flags: 0,
+                    fragment_count: 1,
+                },
+                ShardFragmentInfo {
+                    fragment_id: String::new(),
+                    owner_shard: 1,
+                    local_slot: 0,
+                    edge_words: Vec::new(),
+                    flags: 0,
+                    fragment_count: 1,
+                },
+            ],
+            shards: vec![ProtocolShardDescriptor {
+                shard_id: 1,
+                name: "branch".to_string(),
+                href: format!(
+                    "protocol-shards/shard.branch.{}.bin",
+                    sha256_hex(&shard_bytes)
+                ),
+                content_hash: sha256_prefixed(&shard_bytes),
+                byte_length: u32::try_from(shard_bytes.len()).expect("len"),
+                depends_on: Vec::new(),
+                record_count: 1,
+            }],
+            boundaries: Vec::new(),
+            has_virtual_repeats: false,
+            misplaced_streaming_root_openings: false,
+            message_masks: lowered.message_masks,
+        };
+        let shell_bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
+        let protocol = Protocol::from_shell_bytes(&shell_bytes).expect("decode shell");
+        let store = protocol.sharded_store().expect("sharded store");
+        let snap = ResidentSnapshot {
+            directory: Arc::clone(&store.directory),
+            loaded: vec![None, None].into_boxed_slice(),
+        };
+        let err = snap
+            .resolve_slot(protocol.protocol(), FragId(1))
+            .expect_err("unloaded unnamed slot must fail with MissingShard");
+        assert!(
+            matches!(err, HandlerError::MissingShard(ref e) if e.fragment_id == "~f000001"),
+            "expected ~f000001 fallback label, got: {err:?}"
+        );
+    }
 }
