@@ -26,12 +26,12 @@ use super::{
     ATTR_WIRE_HAS_TEMPLATE, ATTR_WIRE_HAS_VALUE, BOUNDARY_FLAG_DEFERRABLE,
     BOUNDARY_FLAG_MAY_REPEAT, MSG_ARG_KIND_NUMBER, MSG_ARG_KIND_PATH, MSG_ARG_KIND_TEXT, OP_ATTR,
     OP_BOUNDARY, OP_BOUNDARY_END, OP_COMPONENT, OP_COMPONENT_STYLE_SRC, OP_FOR, OP_FOR_VIRTUAL,
-    OP_IF, OP_IF_LAZY, OP_MESSAGE, OP_OUTLET, OP_OUTLET_STYLE_SRC, OP_PLUGIN, OP_RAW, OP_ROUTE,
-    OP_SIGNAL_BASE, PROTOCOL_V2_MAGIC, PROTOCOL_V2_VERSION, ROUTE_FLAG_EXACT,
+    OP_IF, OP_IF_LAZY, OP_MESSAGE, OP_OUTLET, OP_OUTLET_STYLE_SRC, OP_PLUGIN, OP_RAW, OP_RAW_SHORT,
+    OP_ROUTE, OP_SIGNAL_BASE, PROTOCOL_V2_MAGIC, PROTOCOL_V2_VERSION, ROUTE_FLAG_EXACT,
     ROUTE_FLAG_KEEP_ALIVE, ROUTE_FLAG_STREAMING_STYLE_SOURCE, SEC_ASSET_STYLE_PRELOADS,
     SEC_BODY_BLOCK, SEC_BOUNDARIES, SEC_CLIENT_FRAGS, SEC_COMPONENTS, SEC_HEADER,
     SEC_HYDRATION_READS, SEC_MODULE_PRELOADS, SEC_NAMED_ROOTS, SEC_ROUTES, SEC_STYLE_CHUNKS,
-    SEC_STYLE_CLOSURES, SEC_TOKENS, SIGNAL_FLAG_RAW, SIGNAL_FLAG_RAW_TEXT_CONTEXT,
+    SEC_STYLE_CLOSURES, SEC_TOKENS, SHORT_RAW_LIMIT, SIGNAL_FLAG_RAW, SIGNAL_FLAG_RAW_TEXT_CONTEXT,
     SLOT_FLAG_CONTAINS_BOUNDARY, SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR, SLOT_FLAG_HAS_ROUTES,
     SLOT_FLAG_MISSING, SLOT_FLAG_NAMED,
 };
@@ -1417,11 +1417,12 @@ pub(crate) fn encode_body_block(
     }
     out.extend_from_slice(&body.slot_flags);
 
-    let mut op_tape = Vec::with_capacity(body.ops.len() * 4);
+    // The slot counts frame the opcode column. Only the operands need a length.
+    let mut operands = Vec::with_capacity(body.ops.len() * 3);
     for &op in &body.ops {
-        encode_op(op, body, &mut op_tape)?;
+        encode_op(op, body, out, &mut operands)?;
     }
-    write_bytes_with_len(&op_tape, out)?;
+    write_bytes_with_len(&operands, out)?;
 
     let cond_count = u32::try_from(body.cond_offsets.len().saturating_sub(1))
         .map_err(|_| WupError::VarintOverflow)?;
@@ -1446,15 +1447,21 @@ pub(crate) fn encode_body_block(
 fn encode_op(
     op: CompactOp,
     body: &CompactBodyBlock,
+    codes: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> std::result::Result<(), WupError> {
     match op {
+        CompactOp::Raw(id) if id.0 < SHORT_RAW_LIMIT => {
+            let [low, high, _, _] = id.0.to_le_bytes();
+            codes.push(OP_RAW_SHORT | high);
+            out.push(low);
+        }
         CompactOp::Raw(id) => {
-            out.push(OP_RAW);
+            codes.push(OP_RAW);
             write_varint(id.0, out);
         }
         CompactOp::Signal { value, flags } => {
-            out.push(OP_SIGNAL_BASE + (flags & 0b11));
+            codes.push(OP_SIGNAL_BASE + (flags & 0b11));
             write_varint(value.0, out);
         }
         CompactOp::Component {
@@ -1462,7 +1469,7 @@ fn encode_op(
             comp,
             streaming_style_source,
         } => {
-            out.push(if streaming_style_source {
+            codes.push(if streaming_style_source {
                 OP_COMPONENT_STYLE_SRC
             } else {
                 OP_COMPONENT
@@ -1472,21 +1479,17 @@ fn encode_op(
         }
         CompactOp::ForLoop(idx) => {
             let fl = body.for_loops[idx as usize];
-            if fl.virtual_config == u32::MAX {
-                out.push(OP_FOR);
-                write_varint(fl.item.0, out);
-                write_varint(fl.collection.0, out);
-                write_varint(fl.target.0, out);
-            } else {
-                out.push(OP_FOR_VIRTUAL);
-                write_varint(fl.item.0, out);
-                write_varint(fl.collection.0, out);
-                write_varint(fl.target.0, out);
+            let is_virtual = fl.virtual_config != u32::MAX;
+            codes.push(if is_virtual { OP_FOR_VIRTUAL } else { OP_FOR });
+            write_varint(fl.item.0, out);
+            write_varint(fl.collection.0, out);
+            write_varint(fl.target.0, out);
+            if is_virtual {
                 write_varint(fl.virtual_config, out);
             }
         }
         CompactOp::IfCond { cond, target, lazy } => {
-            out.push(if lazy { OP_IF_LAZY } else { OP_IF });
+            codes.push(if lazy { OP_IF_LAZY } else { OP_IF });
             write_varint(if cond.is_none() { 0 } else { cond.0 + 1 }, out);
             write_varint(target.0, out);
         }
@@ -1502,8 +1505,7 @@ fn encode_op(
                 ATTR_KIND_COND => ATTR_WIRE_HAS_COND,
                 _ => 0,
             };
-            out.push(OP_ATTR);
-            out.push(base | presence);
+            codes.push(OP_ATTR | base | presence);
             write_varint(name.0, out);
             if presence != 0 {
                 write_varint(operand, out);
@@ -1521,8 +1523,7 @@ fn encode_op(
             if !ext.cond.is_none() {
                 wf |= ATTR_WIRE_HAS_COND;
             }
-            out.push(OP_ATTR);
-            out.push(wf);
+            codes.push(OP_ATTR | wf);
             write_varint(ext.name.0, out);
             if !ext.value.is_empty() {
                 write_varint(ext.value.0, out);
@@ -1535,32 +1536,35 @@ fn encode_op(
             }
         }
         CompactOp::Plugin { start, len } => {
-            out.push(OP_PLUGIN);
+            codes.push(OP_PLUGIN);
             write_varint(start, out);
             write_varint(len, out);
         }
         CompactOp::Route(idx) => {
-            out.push(OP_ROUTE);
+            codes.push(OP_ROUTE);
             write_varint(idx, out);
         }
         CompactOp::Outlet {
             streaming_style_source,
         } => {
-            out.push(if streaming_style_source {
+            codes.push(if streaming_style_source {
                 OP_OUTLET_STYLE_SRC
             } else {
                 OP_OUTLET
             });
         }
         CompactOp::Boundary { idx, .. } => {
-            out.push(OP_BOUNDARY);
+            codes.push(OP_BOUNDARY);
             write_varint(idx, out);
         }
         CompactOp::BoundaryEnd(decl_id) => {
-            out.push(OP_BOUNDARY_END);
+            codes.push(OP_BOUNDARY_END);
             write_varint(decl_id, out);
         }
-        CompactOp::Message(idx) => encode_message_op(idx, body, out)?,
+        CompactOp::Message(idx) => {
+            codes.push(OP_MESSAGE);
+            encode_message_op(idx, body, out)?;
+        }
     }
     Ok(())
 }
@@ -1592,7 +1596,6 @@ fn encode_message_op(
         .get(msg.args_start as usize..args_end)
         .ok_or(WupError::OutOfBoundsId)?;
 
-    out.push(OP_MESSAGE);
     write_varint(msg.slot, out);
     write_varint(msg.key.0, out);
     write_varint(msg.args_len, out);

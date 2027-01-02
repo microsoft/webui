@@ -5,11 +5,13 @@
 
 The [i18n contract](i18n.md) defines the separate, release-specific message
 data addressed by `OP_MESSAGE`. Monolithic `WUPR002` and shard `WUSHD02` use
-version 3; route-split shell `WUSHL02` uses version 5 (encoding each shard
+version 4; route-split shell `WUSHL02` uses version 6 (encoding each shard
 descriptor's 16-byte raw `MurmurHash3_x86_128` integrity digest directly in
 `SEC_SHELL_META`, surfaced as `mmh3-128:<32-lowercase-hex>` in APIs and
-`shards.json` schema `webui.protocol-shards/v2`) and requires rebuilding
-earlier shells with the matching compiler.
+`shards.json` schema `webui.protocol-shards/v2`). All three use the same
+string-pool and opcode columns. Rebuild older artifacts with the matching
+compiler, including the shell, shard hashes and manifest. A matching logical
+`build_id` does not make different wire versions interchangeable.
 
 ## Goals & Architectural Invariants
 
@@ -25,7 +27,7 @@ earlier shells with the matching compiler.
 | Offset | Size | Field | Value |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `\x00WUPR002` (monolithic), `\x00WUSHL02` (shell), or `\x00WUSHD02` (shard) |
-| 8 | 2 | `version` | `3u16` for monolithic (`WUPR002`) and shard (`WUSHD02`), `5u16` for shell (`WUSHL02`) (little-endian) |
+| 8 | 2 | `version` | `4u16` for monolithic (`WUPR002`) and shard (`WUSHD02`), `6u16` for shell (`WUSHL02`) (little-endian) |
 | 10 | 2 | `flags` | `0u16` (little-endian; non-zero reserved flags are rejected) |
 
 The leading `0x00` byte is illegal in Protobuf 3 field tags, guaranteeing immediate rejection in both directions when stale artifacts are mismatched against a runtime.
@@ -56,7 +58,7 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
 | `0x0C` | `SEC_HYDRATION_READS` | Monolithic / Shell | Flattened `CompactHydrationReads` arena (`plans`, `roots`, `nodes`, `paths`, `repeats`, `scopes`, `fields`) |
 | `0x0D` | `SEC_ASSET_STYLE_PRELOADS` | Monolithic / Shell | `CompactAssetStylePreload` records + flattened href `StrId` runs |
 | `0x10` | `SEC_SHARD_HEADER` | Shard (`WUSHD02`) | `build_id`, `shard_id`, `name`, `depends_on: [u32]`, `global_slots: [u32]` |
-| `0x11` | `SEC_SHELL_META` | Shell (`WUSHL02` v5) | `schema_version`, `shell_flags`, `entry_id`, `shell_global_slots`, `shards` descriptors (each carrying raw 16-byte `MurmurHash3_x86_128` digest bytes, exposed as `mmh3-128:<32-hex>`), global `directory` (`ShardFragmentInfo` + packed `edge_words`), `boundaries` summaries, and `message_masks` (`[count: varint][mask_i: varint (u16)]...`, bit `i` = `1` iff arg `i` is `Path`, `0` for static/literal-only labels, indexed by dense global server slot) |
+| `0x11` | `SEC_SHELL_META` | Shell (`WUSHL02` v6) | `schema_version`, `shell_flags`, `entry_id`, `shell_global_slots`, `shards` descriptors (each carrying raw 16-byte `MurmurHash3_x86_128` digest bytes, exposed as `mmh3-128:<32-hex>`), global `directory` (`ShardFragmentInfo` + packed `edge_words`), `boundaries` summaries, and `message_masks` (`[count: varint][mask_i: varint (u16)]...`, bit `i` = `1` iff arg `i` is `Path`, `0` for static/literal-only labels, indexed by dense global server slot) |
 
 ## `CompactBodyBlock` Layout (`SEC_BODY_BLOCK`)
 
@@ -65,11 +67,15 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
    - `StrId(0)` is the sole canonical representation of `""`; noncanonical zero-length numbered entries (`len == 0` for `StrId(1..=count)`) are rejected at decode.
    - `StrId(1..=K)` hold raw `!attr_skip` attribute names whose camelCase component prop name differs from the raw attribute name, paired 1:1 with `prop_name_overrides: Box<[StrId]>` so runtime `body.prop_name(id)` is a single branch + array index with zero hashing or allocation.
    - Remaining strings are frequency-tiered (`1..=127` 1-byte varints, `128..=16_383` 2-byte varints, tail) and sorted lexicographically within each tier for deterministic LZ77/brotli clustering.
+   - Plain pool: `[count][blob_len][blob bytes][count full lengths]`. Empty pool: `[0][0]`. Integers are LEB128 `u32`.
+   - For nonzero `count`, a zero length marker selects sparse prefix sharing: `[count][0][expanded_len][literal_len][literal bytes][count full lengths][patch_count][(index_delta, prefix_len)...]`. Full lengths are nonzero and sum to `expanded_len`, which must not exceed `4 * literal_len`. A positive delta advances a zero-based string index, initially zero. Each patch omits the first `prefix_len` bytes of that entry from the literals and copies them from the immediately preceding reconstructed entry. Indices strictly increase and stay below `count`; the nonzero prefix must fit both entries. At least one patch is required. Consume all literals exactly and validate the reconstructed UTF-8 blob and every string boundary; a byte prefix may end inside a code point.
+   - The deterministic writer considers pools with at least 256 strings, takes adjacent longest common byte prefixes of at least 16 bytes, and uses sharing only if they save more than 10% of blob bytes before patch overhead and respect the expansion bound. Otherwise it writes the plain pool.
 2. **Dense `FragId` slots & 12-byte `CompactOp` arena:**
    - Named roots occupy the lowest dense `FragId(0..named_count)`; all internal synthetic IDs (`if-*`, `for-*`, `attr-*`, route content, boundary fallbacks) are omitted from the wire and string pool.
    - `slot_flags` precomputes `SLOT_FLAG_CONTAINS_BOUNDARY`, `SLOT_FLAG_HAS_ROUTES`, `SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR`, and (for malformed/test dangling targets only) `SLOT_FLAG_MISSING`.
-   - `op_tape` encodes each `CompactOp` with a 1-byte opcode followed by LEB128 `u32` operands (zero field tags, zero nested length prefixes).
-   - `OP_MESSAGE` (`0x13`) encodes a localized message instruction inline in `op_tape` as `[slot: varint][key: StrId][args_len: varint]` followed by `args_len` triples `[kind: u8 (0=Path, 1=Text, 2=Number)][name: StrId][value: StrId]`, reconstructing the flat `messages` and `message_args` side tables on decode with zero extra wire bytes when no messages are present. Non-empty `key`, `args_len <= MAX_MESSAGE_ARGS` (16), valid `kind`, in-bounds `StrId`s, and non-empty `name` for multi-argument calls are enforced during decode.
+   - After slot counts and flags, `op_tape` is `[one opcode byte per op][operand_byte_len: varint][operands in op order]`. The sum of the slot op counts frames the first column. The second column must be consumed exactly. Operands are LEB128 `u32` unless stated otherwise.
+   - Opcodes `0x40..=0x7f` encode a raw string ID as `(opcode & 0x3f) << 8 | low_byte` with a single `u8` operand. The writer uses `OP_RAW` (`0x01`) with a varint for IDs above 16,383. Opcodes `0x80..=0xff` encode attributes: bits 0-3 are the attribute flags, bits 4-6 select value, template and condition operands respectively after the required name. The former `0x0c` tag is invalid.
+   - `OP_MESSAGE` (`0x13`) has operands `[slot: varint][key: StrId][args_len: varint]` followed by `args_len` triples `[kind: u8 (0=Path, 1=Text, 2=Number)][name: StrId][value: StrId]`, reconstructing the flat `messages` and `message_args` side tables on decode with zero extra wire bytes when no messages are present. Non-empty `key`, `args_len <= MAX_MESSAGE_ARGS` (16), valid `kind`, in-bounds `StrId`s, and non-empty `name` for multi-argument calls are enforced during decode.
 3. **Single-Register Short-Circuit Condition Bytecode (`cond_tape`):**
    - Flat byte stream evaluated iteratively with a single `bool` accumulator (`acc`), zero heap allocations, and exact JS/WebUI short-circuit semantics (`COND_OP_AND_SKIP(skip)` / `COND_OP_OR_SKIP(skip)` jump forward over RHS when `acc` already determines the result).
    - Invalid authoring conditions (`> 5` logical operators or mixed `&&`/`||`) carry a leading `COND_OP_ERR_TOO_MANY(n)` or `COND_OP_ERR_MIXED` opcode so runtime evaluation fails in O(1) while `to_ir()` reconstructs the original AST losslessly.

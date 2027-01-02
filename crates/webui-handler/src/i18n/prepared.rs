@@ -248,7 +248,7 @@ impl Storage {
                 return Err(invalid_form(slot));
             }
         }
-        self.exact[first..].sort_unstable_by_key(|&(n, _)| n);
+        crate::small_sort::sort_by_key(&mut self.exact[first..], |&(n, _)| n);
         let id = u32::try_from(self.plurals.len()).map_err(|_| pack_too_large())?;
         self.plurals.push(Plural {
             selector,

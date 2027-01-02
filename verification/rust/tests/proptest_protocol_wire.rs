@@ -62,18 +62,19 @@ fn arb_component_data() -> impl Strategy<Value = ComponentData> {
         prop::option::of(0i32..=2i32),
         0i32..=2i32,
         prop::collection::vec(arb_ident(), 0..4),
+        prop::collection::vec(arb_ident(), 0..4),
         ".{0,32}",
     )
         .prop_map(
-            |(uses_shadow_dom, navigation_mode, css_strategy, hydration_mode, keys, css)| {
+            |(uses_shadow_dom, navigation_mode, css_strategy, hydration_mode, hydration_keys, navigation_keys, css)| {
                 ComponentData {
                     template: String::new(),
                     css,
                     css_href: String::new(),
                     is_template_host: false,
                     has_client_template: true,
-                    hydration_keys: keys.clone(),
-                    navigation_keys: keys,
+                    hydration_keys,
+                    navigation_keys,
                     hydration_mode,
                     navigation_mode,
                     uses_shadow_dom,
@@ -87,8 +88,6 @@ fn arb_component_data() -> impl Strategy<Value = ComponentData> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
     #[test]
     fn component_data_optional_zero_and_fields_roundtrip(comp in arb_component_data()) {
         let mut protocol = WebUIProtocol::default();
@@ -203,6 +202,35 @@ proptest! {
         prop_assert_eq!(decoded.style_chunks, protocol.style_chunks);
         prop_assert_eq!(decoded.tokens, protocol.tokens);
         prop_assert_eq!(decoded.css_strategy, protocol.css_strategy);
+    }
+
+    #[test]
+    fn shared_utf8_prefixes_roundtrip_and_mutations_remain_bounded(
+        suffix in ".{0,24}",
+        index in any::<usize>(),
+        flip in any::<u8>(),
+    ) {
+        let mut input = WebUIProtocol::default();
+        let fragments = (0..300)
+            .map(|i| {
+                let accent = if i % 2 == 0 { "\u{e9}" } else { "\u{ea}" };
+                WebUIFragment::raw(format!("shared-static-markup-{accent}-{i:03}-{suffix}-{i}"))
+            })
+            .collect();
+        input.fragments.insert("index.html".into(), FragmentList {
+            contains_boundary: false,
+            fragments,
+        });
+        let mut bytes = input.to_bytes().expect("encode");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode");
+        prop_assert_eq!(&input.fragments, &decoded.fragments);
+        prop_assert_eq!(&bytes, &decoded.to_bytes().expect("deterministic"));
+        let pos = index % bytes.len();
+        bytes[pos] ^= flip;
+        if let Ok(compact) = CompactProtocol::from_bytes(&bytes) {
+            let encoded = compact.to_bytes().expect("re-encode");
+            prop_assert_eq!(compact, CompactProtocol::from_bytes(&encoded).expect("re-decode"));
+        }
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub mod string_pool;
 #[cfg(feature = "compiler-ir")]
 pub(crate) mod to_ir;
 pub(crate) mod varint;
+#[cfg(all(test, feature = "compiler-ir"))]
+mod wire_tests;
 
 pub use cond_bytecode::CondId;
 pub use string_pool::{StrId, StringPool};
@@ -40,9 +42,9 @@ pub const PROTOCOL_SHELL_V2_MAGIC: [u8; 8] = *b"\x00WUSHL02";
 /// Route-split `WUP2` shard magic header (Step 3 composition).
 pub const PROTOCOL_SHARD_V2_MAGIC: [u8; 8] = *b"\x00WUSHD02";
 /// Current `WUP2` binary format version for monolithic `WUPR002` and shard `WUSHD02`.
-pub const PROTOCOL_V2_VERSION: u16 = 3;
+pub const PROTOCOL_V2_VERSION: u16 = 4;
 /// Current `WUP2` binary format version for route-split shell `WUSHL02`.
-pub const PROTOCOL_SHELL_V2_VERSION: u16 = 5;
+pub const PROTOCOL_SHELL_V2_VERSION: u16 = 6;
 
 // ── Section IDs (strictly ascending in WUP2 streams) ────────────────────
 pub(crate) const SEC_HEADER: u8 = 0x01;
@@ -70,7 +72,6 @@ pub(crate) const OP_FOR: u8 = 0x08;
 pub(crate) const OP_FOR_VIRTUAL: u8 = 0x09;
 pub(crate) const OP_IF: u8 = 0x0A;
 pub(crate) const OP_IF_LAZY: u8 = 0x0B;
-pub(crate) const OP_ATTR: u8 = 0x0C;
 pub(crate) const OP_PLUGIN: u8 = 0x0D;
 pub(crate) const OP_ROUTE: u8 = 0x0E;
 pub(crate) const OP_OUTLET: u8 = 0x0F;
@@ -78,6 +79,13 @@ pub(crate) const OP_OUTLET_STYLE_SRC: u8 = 0x10;
 pub(crate) const OP_BOUNDARY: u8 = 0x11;
 pub(crate) const OP_BOUNDARY_END: u8 = 0x12;
 pub(crate) const OP_MESSAGE: u8 = 0x13;
+// 01xxxxxx carries the high six bits of a 14-bit raw string ID.
+pub(crate) const OP_RAW_SHORT: u8 = 0x40;
+pub(crate) const OP_RAW_SHORT_MAX: u8 = 0x7f;
+#[cfg(feature = "compiler-ir")]
+pub(crate) const SHORT_RAW_LIMIT: u32 = 1 << 14;
+// 1xxxxxxx carries the seven attribute flag and operand-presence bits.
+pub(crate) const OP_ATTR: u8 = 0x80;
 
 // ── Message argument kind wire tags (`OP_MESSAGE`) ──────────────────────
 pub(crate) const MSG_ARG_KIND_PATH: u8 = 0;
@@ -1412,7 +1420,9 @@ mod message_wire_tests {
             write_varint(1, out); // slot_count
             write_varint(op_count, out); // slot 0 op count
             out.push(0); // slot 0 flags
-            write_bytes_with_len(op_tape, out)?;
+            let (codes, operands) = op_tape.split_at(op_tape.len().min(op_count as usize));
+            out.extend_from_slice(codes);
+            write_bytes_with_len(operands, out)?;
             write_varint(0, out); // cond_count
             write_bytes_with_len(&[], out)?; // plugin_blob
             write_varint(0, out); // vcfg_count
@@ -1555,7 +1565,7 @@ mod message_wire_tests {
     }
 
     #[test]
-    fn non_i18n_protocol_has_empty_message_tables_and_rejects_v2_header() {
+    fn non_i18n_protocol_has_empty_message_tables_and_rejects_old_headers() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "index.html".to_string(),
@@ -1566,19 +1576,17 @@ mod message_wire_tests {
         );
         let ir = WebUIProtocol::new(fragments);
         let mut bytes = ir.to_bytes().expect("encode");
-        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 3);
+        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 4);
 
         let decoded = CompactProtocol::from_bytes(&bytes).expect("decode");
         assert!(decoded.body.messages.is_empty());
         assert!(decoded.body.message_args.is_empty());
 
-        // Downgrading header version to 2 must be rejected explicitly.
-        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
-        let err = CompactProtocol::from_bytes(&bytes).unwrap_err();
-        assert!(
-            err.to_string().contains("version 2"),
-            "expected version mismatch error, got: {err}"
-        );
+        for stale in [2u16, 3] {
+            bytes[8..10].copy_from_slice(&stale.to_le_bytes());
+            let err = CompactProtocol::from_bytes(&bytes).unwrap_err().to_string();
+            assert!(err.contains(&format!("version {stale}")) && err.contains("webui build"));
+        }
     }
 
     #[test]
@@ -1753,7 +1761,8 @@ mod message_wire_tests {
                 write_varint(1, out); // slot_count
                 write_varint(1, out); // slot 0 op count
                 out.push(0); // slot 0 flags
-                write_bytes_with_len(op_tape, out)?;
+                out.push(op_tape[0]);
+                write_bytes_with_len(&op_tape[1..], out)?;
                 write_varint(0, out); // cond_count
                 write_bytes_with_len(&[], out)?; // plugin_blob
                 write_varint(0, out); // vcfg_count
@@ -1763,39 +1772,37 @@ mod message_wire_tests {
             buf
         };
 
-        // 1. Direct StringPool::decode rejects count=1, blob_len=0, len=0 (StrId(1) == "").
-        let raw_empty_only = [1u8, 0, 0];
-        let mut cursor = raw_empty_only.as_slice();
-        assert!(StringPool::decode(&mut cursor).is_err());
+        // A zero size selects sparse encoding; fewer bytes than entries fails before lengths.
+        assert!(StringPool::decode(&mut &[1, 0, 0][..]).is_err());
+        assert!(StringPool::decode(&mut &[2, 1, b'k', 1, 0][..]).is_err());
 
-        // 2. OP_MESSAGE smuggling an empty key via noncanonical StrId(1) == "".
-        let empty_key_tape = [OP_MESSAGE, 0, 1, 0];
-        assert!(CompactProtocol::from_bytes(&craft_raw_pool_wup2(
-            &raw_empty_only,
-            &empty_key_tape
-        ))
-        .is_err());
-
-        // 3. OP_MESSAGE smuggling an empty multi-arg name via noncanonical StrId(2) == ""
-        //    in a pool with count=2, blob="k" (len 1), lens=[1, 0].
-        let raw_mixed_pool = [2u8, 1, b'k', 1, 0];
+        // Both plain pools have two bytes and lengths summing to two. Only the
+        // second pool gives a numbered entry (StrId(2)) a zero length.
+        let valid = [2, 2, b'k', b'y', 1, 1];
+        let empty_second = [2, 2, b'k', b'y', 2, 0];
+        assert_eq!(
+            StringPool::decode(&mut &empty_second[..]),
+            Err(super::varint::WupError::InvalidStructure)
+        );
+        let key_tape = [OP_MESSAGE, 0, 2, 0];
         let multi_arg_smuggled_empty_name = [
             OP_MESSAGE,
             0,
-            1, // key = StrId(1) ("k")
+            1, // key = StrId(1)
             2, // args_len = 2
             MSG_ARG_KIND_TEXT,
-            1, // arg0.name = "k"
-            1, // arg0.value = "k"
+            1, // arg0.name
+            1, // arg0.value
             MSG_ARG_KIND_TEXT,
-            2, // arg1.name = StrId(2) (smuggled "")
-            1, // arg1.value = "k"
+            2, // arg1.name = StrId(2)
+            1, // arg1.value
         ];
-        assert!(CompactProtocol::from_bytes(&craft_raw_pool_wup2(
-            &raw_mixed_pool,
-            &multi_arg_smuggled_empty_name
-        ))
-        .is_err());
+        for tape in [&key_tape[..], &multi_arg_smuggled_empty_name[..]] {
+            assert!(CompactProtocol::from_bytes(&craft_raw_pool_wup2(&valid, tape)).is_ok());
+            assert!(
+                CompactProtocol::from_bytes(&craft_raw_pool_wup2(&empty_second, tape)).is_err()
+            );
+        }
     }
 }
 

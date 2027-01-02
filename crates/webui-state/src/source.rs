@@ -623,15 +623,16 @@ const DIGITS2: &[u8; 200] = b"00010203040506070809\
 80818283848586878889\
 90919293949596979899";
 
-#[inline(always)]
+// Share the digit loop across JSON, text and attribute writers in WASM.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn write_u64_digits_tail(mut value: u64, buf: &mut [u8]) -> usize {
     let mut pos = buf.len();
     while value >= 100 {
         let rem = (value % 100) as usize * 2;
         value /= 100;
         pos -= 2;
-        buf[pos] = DIGITS2[rem];
-        buf[pos + 1] = DIGITS2[rem + 1];
+        buf[pos..pos + 2].copy_from_slice(&DIGITS2[rem..rem + 2]);
     }
     if value >= 10 {
         #[expect(
@@ -640,8 +641,7 @@ fn write_u64_digits_tail(mut value: u64, buf: &mut [u8]) -> usize {
         )]
         let rem = (value as usize) * 2;
         pos -= 2;
-        buf[pos] = DIGITS2[rem];
-        buf[pos + 1] = DIGITS2[rem + 1];
+        buf[pos..pos + 2].copy_from_slice(&DIGITS2[rem..rem + 2]);
     } else {
         pos -= 1;
         #[expect(
