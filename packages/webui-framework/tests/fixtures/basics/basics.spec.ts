@@ -92,26 +92,13 @@ test.describe('basics: @input and @keydown events', () => {
     });
   });
 
-  // TODO: @input/@keydown events compile correctly in the template but
-  // the event listener doesn't fire after SSR hydration. This may be a
-  // path resolution mismatch between the template h-string and the SSR
-  // shadow root DOM. Tracking for investigation.
-  test.fixme('@input fires on text entry', async ({ page }) => {
-    await page.evaluate(() => {
-      const host = document.querySelector('test-basics') as any;
-      const input = host?.shadowRoot?.querySelector('.text-input') as HTMLInputElement;
-      input.value = 'typed';
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    });
+  test('@input fires on text entry', async ({ page }) => {
+    await page.locator('test-basics .text-input').fill('typed');
     await expect(page.locator('test-basics .input-value')).toHaveText('typed');
   });
 
-  test.fixme('@keydown captures key presses', async ({ page }) => {
-    await page.evaluate(() => {
-      const host = document.querySelector('test-basics') as any;
-      const input = host?.shadowRoot?.querySelector('.text-input') as HTMLInputElement;
-      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
-    });
+  test('@keydown captures key presses', async ({ page }) => {
+    await page.locator('test-basics .text-input').press('ArrowDown');
     await expect(page.locator('test-basics .last-key')).toHaveText('ArrowDown');
   });
 });

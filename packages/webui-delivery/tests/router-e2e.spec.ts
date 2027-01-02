@@ -392,18 +392,6 @@ test.describe('client-side navigation', () => {
     );
     expect(survived).toBe(true);
   });
-
-  // TODO: sibling navigation unmounts old page but fails to mount new one.
-  // The router fetches the correct partial (with template) but doesn't
-  // render the new component after the first client navigation.
-  test.fixme('navigates between sibling routes', async ({ page }) => {
-    await page.locator('nav a[href="/alpha"]').click();
-    await expect(page.locator('main h2')).toContainText('Alpha Page');
-
-    await page.locator('nav a[href="/beta"]').click();
-    await expect(page.locator('main h2')).toContainText('Beta Page');
-  });
-
 });
 
 test('zero freshness releases completed responses and refetches same-clock revisits', async ({ page }) => {
@@ -462,41 +450,32 @@ test('zero freshness releases completed responses and refetches same-clock revis
 test.describe('browser history', () => {
   test.beforeEach(async ({ page }) => {
     await page.goto('/');
-    await page.waitForFunction(() => {
-      const el = document.querySelector('route-shell');
-      return el && (el as any).$ready === true;
-    }, null);
+    await waitForDashboardRoute(page);
     await page.waitForFunction(
-      () => !!(window as any).navigation,
-      null,
-      { timeout: 5000 },
+      () => (window as CacheTestWindow).__testRouter?.startupNavigation === null,
     );
-    await page.waitForTimeout(300);
+    await page.evaluate(() => {
+      document.body.dataset.instance = 'same-document';
+    });
   });
 
-  // TODO: depends on sibling navigation fix (see fixme above)
-  test.fixme('back button returns to previous route', async ({ page }) => {
-    await page.locator('nav a[href="/alpha"]').click();
-    await expect(page.locator('main h2')).toContainText('Alpha Page');
-
-    await page.goBack();
-    await expect(page.locator('page-alpha')).toHaveCount(0);
-  });
-
-  // TODO: depends on sibling navigation fix (see fixme above)
-  test.fixme('forward button restores navigated route', async ({ page }) => {
+  test('forward button restores navigated route', async ({ page }) => {
     await page.locator('nav a[href="/beta"]').click();
     await expect(page.locator('main h2')).toContainText('Beta Page');
+    await expect(page.locator('body')).toHaveAttribute('data-instance', 'same-document');
 
     await page.goBack();
     await expect(page.locator('page-beta')).toHaveCount(0);
+    await expect(page.getByTestId('dashboard-title')).toHaveText('SSR Dashboard');
+    await expect(page.locator('body')).toHaveAttribute('data-instance', 'same-document');
 
     await page.goForward();
+    await expect(page.locator('route-dashboard')).toHaveCount(0);
     await expect(page.locator('main h2')).toContainText('Beta Page');
+    await expect(page.locator('body')).toHaveAttribute('data-instance', 'same-document');
   });
 
-  // TODO: depends on sibling navigation fix (see fixme above)
-  test.fixme('multi-step history traversal works correctly', async ({ page }) => {
+  test('multi-step history traversal works correctly', async ({ page }) => {
     await page.locator('nav a[href="/alpha"]').click();
     await expect(page.locator('main h2')).toContainText('Alpha Page');
 
@@ -508,9 +487,11 @@ test.describe('browser history', () => {
 
     await page.goBack();
     await expect(page.locator('main h2')).toContainText('Beta Page');
+    await expect(page.locator('body')).toHaveAttribute('data-instance', 'same-document');
 
     await page.goBack();
     await expect(page.locator('main h2')).toContainText('Alpha Page');
+    await expect(page.locator('body')).toHaveAttribute('data-instance', 'same-document');
   });
 });
 
