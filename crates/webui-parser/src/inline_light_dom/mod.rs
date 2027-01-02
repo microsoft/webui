@@ -599,21 +599,29 @@ pub(crate) fn strip_html_comments(input: &str) -> String {
     if !input.contains("<!--") {
         return input.to_string();
     }
+    use crate::plugin::webui::MarkupNamespace;
     // Walk actual HTML lexer comment tokens via `Walker` so `<!--...-->`
     // inside quoted attribute values (e.g. `data-label="a<!--literal-->b"`)
     // is preserved verbatim.
     let mut comment_ranges: Vec<Range<usize>> = Vec::new();
     let mut stack = Vec::with_capacity(8);
-    stack.push(0..input.len());
-    while let Some(range) = stack.pop() {
-        for event in Walker::new_range(input, range.start, range.end) {
+    stack.push((0..input.len(), MarkupNamespace::Html));
+    while let Some((range, ns)) = stack.pop() {
+        for event in Walker::new_range_in_namespace(input, range.start, range.end, ns) {
             match event {
                 Event::Comment(r) => comment_ranges.push(r),
                 Event::Element(el) => {
-                    if !el.self_closing() && !el.is_void() && !is_raw_text_scan_skip(el.name()) {
+                    if !el.self_closing()
+                        && !(ns.is_html_context()
+                            && (el.is_void() || is_raw_text_scan_skip(el.name())))
+                    {
                         let inner = el.inner();
                         if !inner.is_empty() {
-                            stack.push(inner);
+                            let child_ns = ns.child_for_element(
+                                el.name(),
+                                el.attrs().map(|a| (a.name, a.value)),
+                            );
+                            stack.push((inner, child_ns));
                         }
                     }
                 }
@@ -670,7 +678,7 @@ fn scan_html_graph(
                 inert_template_depth = inert_template_depth.saturating_sub(1);
             }
             Op::Range(range, ns) => {
-                for event in Walker::new_range(source, range.start, range.end) {
+                for event in Walker::new_range_in_namespace(source, range.start, range.end, ns) {
                     match event {
                         Event::Text(text) => {
                             if text.contains('<') || crate::i18n::contains_message_marker(text) {
@@ -696,7 +704,7 @@ fn scan_html_graph(
                                 ops.push(Op::Range(tail, ns));
                             }
                             if !el.self_closing()
-                                && !el.is_void()
+                                && !(ns.is_html_context() && el.is_void())
                                 && el.close_end() == el.content_end()
                             {
                                 leaf_disqualified = true;
@@ -1164,8 +1172,9 @@ fn dry_run_parent_call_sites(
     parent_shadowed_roots: &HashSet<String>,
     condition_parser: &ConditionParser,
 ) -> Option<(usize, usize, usize)> {
+    use crate::plugin::webui::MarkupNamespace;
     enum Op {
-        Range(Range<usize>),
+        Range(Range<usize>, MarkupNamespace),
         PopLoop,
         ExitBoundary,
     }
@@ -1174,7 +1183,7 @@ fn dry_run_parent_call_sites(
     let mut total_delta = 0usize;
     let mut max_site_delta = 0usize;
     let mut site_count = 0usize;
-    let mut ops = vec![Op::Range(0..source.len())];
+    let mut ops = vec![Op::Range(0..source.len(), MarkupNamespace::Html)];
 
     while let Some(op) = ops.pop() {
         match op {
@@ -1184,19 +1193,19 @@ fn dry_run_parent_call_sites(
             Op::ExitBoundary => {
                 in_boundary = false;
             }
-            Op::Range(range) => {
-                for event in Walker::new_range(source, range.start, range.end) {
+            Op::Range(range, ns) => {
+                for event in Walker::new_range_in_namespace(source, range.start, range.end, ns) {
                     let Event::Element(el) = event else {
                         continue;
                     };
                     let tail = el.close_end()..range.end;
                     if !tail.is_empty() {
-                        ops.push(Op::Range(tail));
+                        ops.push(Op::Range(tail, ns));
                     }
                     if el.name() == "boundary" {
                         if !el.self_closing() {
                             ops.push(Op::ExitBoundary);
-                            ops.push(Op::Range(el.inner()));
+                            ops.push(Op::Range(el.inner(), ns));
                             in_boundary = true;
                         }
                         break;
@@ -1209,10 +1218,10 @@ fn dry_run_parent_call_sites(
                         if !el.self_closing() {
                             if let Some(item) = item {
                                 ops.push(Op::PopLoop);
-                                ops.push(Op::Range(el.inner()));
+                                ops.push(Op::Range(el.inner(), ns));
                                 loop_vars.push(item);
                             } else {
-                                ops.push(Op::Range(el.inner()));
+                                ops.push(Op::Range(el.inner(), ns));
                             }
                         }
                         break;
@@ -1237,15 +1246,22 @@ fn dry_run_parent_call_sites(
                         if is_empty_leaf_body(body.html) && !el.self_closing() {
                             let inner = el.inner();
                             if !inner.is_empty() {
-                                ops.push(Op::Range(inner));
+                                ops.push(Op::Range(inner, ns));
                             }
                         }
                         break;
                     }
-                    if !el.self_closing() && !el.is_void() {
+                    if !el.self_closing()
+                        && !(ns.is_html_context()
+                            && (el.is_void() || is_raw_text_scan_skip(el.name())))
+                    {
                         let inner = el.inner();
-                        if !inner.is_empty() && !is_raw_text_scan_skip(el.name()) {
-                            ops.push(Op::Range(inner));
+                        if !inner.is_empty() {
+                            let child_ns = ns.child_for_element(
+                                el.name(),
+                                el.attrs().map(|a| (a.name, a.value)),
+                            );
+                            ops.push(Op::Range(inner, child_ns));
                         }
                     }
                     break;
@@ -1267,8 +1283,9 @@ fn expand_html_with_leaves(
     leaves: &HashMap<String, CommittedLeaf>,
     condition_parser: &ConditionParser,
 ) -> Option<(InlinedTemplate, usize)> {
+    use crate::plugin::webui::MarkupNamespace;
     enum Op<'a> {
-        Range(Range<usize>),
+        Range(Range<usize>, MarkupNamespace),
         EmitClose(&'a str, usize),
         PopLoop,
         ExitBoundary,
@@ -1282,7 +1299,7 @@ fn expand_html_with_leaves(
     let mut in_boundary = false;
     let mut max_child_depth = 0usize;
     let mut seed_style_cursor = 0usize;
-    let mut ops = vec![Op::Range(0..source.len())];
+    let mut ops = vec![Op::Range(0..source.len(), MarkupNamespace::Html)];
 
     let flush_seed_styles_up_to =
         |up_to: usize,
@@ -1316,9 +1333,9 @@ fn expand_html_with_leaves(
             Op::ExitBoundary => {
                 in_boundary = false;
             }
-            Op::Range(range) => {
+            Op::Range(range, ns) => {
                 let mut pos = range.start;
-                for event in Walker::new_range(source, range.start, range.end) {
+                for event in Walker::new_range_in_namespace(source, range.start, range.end, ns) {
                     match event {
                         Event::Text(text) => {
                             let t_end = pos + text.len();
@@ -1356,7 +1373,7 @@ fn expand_html_with_leaves(
                             }
                             let tail = el.close_end()..range.end;
                             if !tail.is_empty() {
-                                ops.push(Op::Range(tail));
+                                ops.push(Op::Range(tail, ns));
                             }
                             if !in_boundary {
                                 if let Some(leaf) = leaves.get(el.name()) {
@@ -1384,7 +1401,7 @@ fn expand_html_with_leaves(
                                             ops.push(Op::EmitClose(el.name(), el.content_end()));
                                             let inner = el.inner();
                                             if !inner.is_empty() {
-                                                ops.push(Op::Range(inner));
+                                                ops.push(Op::Range(inner, ns));
                                             }
                                         }
                                         break;
@@ -1432,7 +1449,8 @@ fn expand_html_with_leaves(
                                 inlined_host_offsets.push(output.len());
                             }
                             output.push_str(el.opening());
-                            if !el.self_closing() && !el.is_void() {
+                            let is_html = ns.is_html_context();
+                            if !el.self_closing() && !(is_html && el.is_void()) {
                                 if el.close_end() > el.content_end() {
                                     ops.push(Op::EmitClose(el.name(), el.content_end()));
                                 }
@@ -1441,7 +1459,7 @@ fn expand_html_with_leaves(
                                     ops.push(Op::ExitBoundary);
                                     in_boundary = true;
                                     if !inner.is_empty() {
-                                        ops.push(Op::Range(inner));
+                                        ops.push(Op::Range(inner, ns));
                                     }
                                 } else if el.name() == "for" {
                                     if let Some((item, _)) =
@@ -1451,13 +1469,17 @@ fn expand_html_with_leaves(
                                         loop_vars.push(item.to_string());
                                     }
                                     if !inner.is_empty() {
-                                        ops.push(Op::Range(inner));
+                                        ops.push(Op::Range(inner, ns));
                                     }
                                 } else if !inner.is_empty() {
-                                    if is_raw_text_scan_skip(el.name()) {
+                                    if is_html && is_raw_text_scan_skip(el.name()) {
                                         output.push_str(&source[inner]);
                                     } else {
-                                        ops.push(Op::Range(inner));
+                                        let child_ns = ns.child_for_element(
+                                            el.name(),
+                                            el.attrs().map(|a| (a.name, a.value)),
+                                        );
+                                        ops.push(Op::Range(inner, child_ns));
                                     }
                                 }
                             }

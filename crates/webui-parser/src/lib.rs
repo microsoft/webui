@@ -4877,10 +4877,17 @@ impl HtmlParser {
                                         ))
                                         .into());
                                 }
-                            } else if let Some((close_start, close_end)) = if is_html_ns {
-                                html::find_matching_end_in_html(remaining, tag.name, tag.close + 1)
-                            } else {
-                                html::find_matching_end(remaining, tag.name, tag.close + 1)
+                            } else if let Some((close_start, close_end)) = {
+                                let child_ns = self.markup_namespace.child_for_element(
+                                    tag.name,
+                                    tag.attrs().map(|attr| (attr.name, attr.value)),
+                                );
+                                html::find_matching_end_in_namespace(
+                                    remaining,
+                                    tag.name,
+                                    tag.close + 1,
+                                    child_ns,
+                                )
                             } {
                                 (index + close_start, index + close_end)
                             } else {
@@ -5323,6 +5330,7 @@ impl HtmlParser {
                 ops.push(ParseOp::RestorePreserveWhitespace(false));
                 self.preserve_whitespace = true;
             }
+            let parent_is_html = self.markup_namespace.is_html_context();
             let next_namespace = self.markup_namespace.child_for_element(
                 element.name(),
                 element.attrs().map(|attr| (attr.name, attr.value)),
@@ -5345,9 +5353,7 @@ impl HtmlParser {
                 // leading newline in the bound value.
                 self.add_raw_fragment("\n");
                 self.add_fragment(WebUIFragment::signal(&textarea_signal, false), fragments);
-            } else if self.markup_namespace.is_html_context()
-                && is_html_text_only_tag(element.name())
-            {
+            } else if parent_is_html && is_html_text_only_tag(element.name()) {
                 let inner = element.inner();
                 if let Some(boundary_rel) =
                     find_boundary_tag_offset(&element.source()[inner.clone()])

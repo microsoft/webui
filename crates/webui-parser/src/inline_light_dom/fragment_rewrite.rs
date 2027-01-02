@@ -13,6 +13,7 @@ use webui_protocol::{ComparisonOperator, ConditionExpr, LogicalOperator, Predica
 use crate::diagnostic::{codes, Diagnostic};
 use crate::html_parser::{Element, Event, Walker};
 use crate::native_property::{self, NativePropertyKind};
+use crate::plugin::webui::MarkupNamespace;
 use crate::{ConditionParser, HtmlParser, ParserError, Result};
 
 use super::rewrite::{
@@ -36,30 +37,30 @@ pub(crate) fn collect_fragment_free_roots(
         return Some(roots);
     }
     enum ScanOp {
-        Range(Range<usize>),
+        Range(Range<usize>, MarkupNamespace),
         PopLoop,
     }
     let mut loop_vars: Vec<String> = Vec::new();
-    let mut ops = vec![ScanOp::Range(0..html.len())];
+    let mut ops = vec![ScanOp::Range(0..html.len(), MarkupNamespace::Html)];
     while let Some(op) = ops.pop() {
         match op {
             ScanOp::PopLoop => {
                 loop_vars.pop();
             }
-            ScanOp::Range(range) => {
-                for event in Walker::new_range(html, range.start, range.end) {
+            ScanOp::Range(range, ns) => {
+                for event in Walker::new_range_in_namespace(html, range.start, range.end, ns) {
                     let Event::Element(el) = event else {
                         continue;
                     };
                     let tail = el.close_end()..range.end;
                     if !tail.is_empty() {
-                        ops.push(ScanOp::Range(tail));
+                        ops.push(ScanOp::Range(tail, ns));
                     }
                     if el.name() == "for" {
                         if let Some((item, _)) = el.attr("each").and_then(split_for_each) {
                             if !el.self_closing() {
                                 ops.push(ScanOp::PopLoop);
-                                ops.push(ScanOp::Range(el.inner()));
+                                ops.push(ScanOp::Range(el.inner(), ns));
                                 loop_vars.push(item.to_string());
                             }
                         }
@@ -72,14 +73,20 @@ pub(crate) fn collect_fragment_free_roots(
                             }
                         }
                     }
+                    let is_html = ns.is_html_context();
                     if !el.self_closing()
-                        && !el.is_void()
-                        && !is_opaque_raw_text_tag(el.name())
-                        && !is_text_interpolated_raw_tag(el.name())
+                        && !(is_html
+                            && (el.is_void()
+                                || is_opaque_raw_text_tag(el.name())
+                                || is_text_interpolated_raw_tag(el.name())))
                     {
                         let inner = el.inner();
                         if !inner.is_empty() {
-                            ops.push(ScanOp::Range(inner));
+                            let child_ns = ns.child_for_element(
+                                el.name(),
+                                el.attrs().map(|a| (a.name, a.value)),
+                            );
+                            ops.push(ScanOp::Range(inner, child_ns));
                         }
                     }
                     break;
@@ -343,7 +350,7 @@ pub(crate) fn rewrite_fragment_body(
 }
 
 enum Op<'a> {
-    Range(Range<usize>),
+    Range(Range<usize>, MarkupNamespace),
     EmitClose(&'a str),
     PopLoop,
 }
@@ -377,7 +384,7 @@ impl<'a> FragCtx<'a> {
     }
 
     fn rewrite_range(&mut self, initial: Range<usize>) -> Result<()> {
-        let mut ops = vec![Op::Range(initial)];
+        let mut ops = vec![Op::Range(initial, MarkupNamespace::Html)];
         while let Some(op) = ops.pop() {
             match op {
                 Op::EmitClose(name) => {
@@ -388,8 +395,8 @@ impl<'a> FragCtx<'a> {
                 Op::PopLoop => {
                     self.local_loop_vars.pop();
                 }
-                Op::Range(range) => {
-                    self.step_range(range, &mut ops)?;
+                Op::Range(range, ns) => {
+                    self.step_range(range, ns, &mut ops)?;
                 }
             }
         }
@@ -409,10 +416,15 @@ impl<'a> FragCtx<'a> {
         }
     }
 
-    fn step_range(&mut self, range: Range<usize>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+    fn step_range(
+        &mut self,
+        range: Range<usize>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<Op<'a>>,
+    ) -> Result<()> {
         let source = self.input.body_html;
         let mut pos = range.start;
-        for event in Walker::new_range(source, range.start, range.end) {
+        for event in Walker::new_range_in_namespace(source, range.start, range.end, ns) {
             match event {
                 Event::Text(text) => {
                     let t_end = pos + text.len();
@@ -439,9 +451,9 @@ impl<'a> FragCtx<'a> {
                 Event::Element(el) => {
                     let tail = el.close_end()..range.end;
                     if !tail.is_empty() {
-                        ops.push(Op::Range(tail));
+                        ops.push(Op::Range(tail, ns));
                     }
-                    self.rewrite_element(&el, ops)?;
+                    self.rewrite_element(&el, ns, ops)?;
                     return Ok(());
                 }
             }
@@ -449,14 +461,19 @@ impl<'a> FragCtx<'a> {
         Ok(())
     }
 
-    fn rewrite_element(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+    fn rewrite_element(
+        &mut self,
+        el: &Element<'a>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<Op<'a>>,
+    ) -> Result<()> {
         self.flush_styles_up_to(el.start);
         if el.name().eq_ignore_ascii_case("slot") {
-            return self.project_slot(el, ops);
+            return self.project_slot(el, ns, ops);
         }
         match el.name() {
-            "for" => return self.rewrite_for(el, ops),
-            "if" => return self.rewrite_if(el, ops),
+            "for" => return self.rewrite_for(el, ns, ops),
+            "if" => return self.rewrite_if(el, ns, ops),
             _ => {}
         }
 
@@ -476,13 +493,14 @@ impl<'a> FragCtx<'a> {
             return Ok(());
         }
         self.output.push('>');
-        if !el.is_void() {
+        let is_html = ns.is_html_context();
+        if !(is_html && el.is_void()) {
             if el.close_end() > el.content_end() {
                 ops.push(Op::EmitClose(el.name()));
             }
             let inner = el.inner();
             if !inner.is_empty() {
-                if is_opaque_raw_text_tag(el.name()) {
+                if is_html && is_opaque_raw_text_tag(el.name()) {
                     self.flush_styles_up_to(inner.end.saturating_sub(1));
                     let raw_inner = &self.input.body_html[inner];
                     if HtmlParser::contains_handlebars(raw_inner) {
@@ -497,18 +515,25 @@ impl<'a> FragCtx<'a> {
                     }
                     self.check_budget(0, raw_inner.len())?;
                     self.output.push_str(raw_inner);
-                } else if is_text_interpolated_raw_tag(el.name()) {
+                } else if is_html && is_text_interpolated_raw_tag(el.name()) {
                     self.flush_styles_up_to(inner.end.saturating_sub(1));
                     self.rewrite_text(&self.input.body_html[inner])?;
                 } else {
-                    ops.push(Op::Range(inner));
+                    let child_ns =
+                        ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+                    ops.push(Op::Range(inner, child_ns));
                 }
             }
         }
         Ok(())
     }
 
-    fn project_slot(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+    fn project_slot(
+        &mut self,
+        el: &Element<'a>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<Op<'a>>,
+    ) -> Result<()> {
         let name = el
             .attrs()
             .find(|a| a.name.eq_ignore_ascii_case("name"))
@@ -567,13 +592,18 @@ impl<'a> FragCtx<'a> {
         } else if !el.self_closing() {
             let inner = el.inner();
             if !inner.is_empty() {
-                ops.push(Op::Range(inner));
+                ops.push(Op::Range(inner, ns));
             }
         }
         Ok(())
     }
 
-    fn rewrite_for(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+    fn rewrite_for(
+        &mut self,
+        el: &Element<'a>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<Op<'a>>,
+    ) -> Result<()> {
         for attr in el.attrs() {
             if !matches!(attr.name, "each" | "key") {
                 return Err(fragment_call_error(
@@ -630,11 +660,16 @@ impl<'a> FragCtx<'a> {
         ops.push(Op::EmitClose("for"));
         ops.push(Op::PopLoop);
         self.local_loop_vars.push(item.to_string());
-        ops.push(Op::Range(el.inner()));
+        ops.push(Op::Range(el.inner(), ns));
         Ok(())
     }
 
-    fn rewrite_if(&mut self, el: &Element<'a>, ops: &mut Vec<Op<'a>>) -> Result<()> {
+    fn rewrite_if(
+        &mut self,
+        el: &Element<'a>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<Op<'a>>,
+    ) -> Result<()> {
         if let Some(diag) = crate::lazy::if_attribute_error(&el.tag) {
             return Err(diag.component(self.input.callee_tag).into());
         }
@@ -678,7 +713,7 @@ impl<'a> FragCtx<'a> {
             }
             RewrittenCond::Const(true) => {
                 if !el.self_closing() {
-                    ops.push(Op::Range(el.inner()));
+                    ops.push(Op::Range(el.inner(), ns));
                 }
             }
             RewrittenCond::Expr(expr) => {
@@ -698,7 +733,7 @@ impl<'a> FragCtx<'a> {
                 } else {
                     self.output.push('>');
                     ops.push(Op::EmitClose("if"));
-                    ops.push(Op::Range(el.inner()));
+                    ops.push(Op::Range(el.inner(), ns));
                 }
             }
         }

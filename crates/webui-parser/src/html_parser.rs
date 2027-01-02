@@ -159,6 +159,7 @@ pub(crate) struct Walker<'a> {
     source: &'a str,
     cursor: usize,
     end: usize,
+    namespace: crate::plugin::webui::MarkupNamespace,
 }
 
 impl<'a> Walker<'a> {
@@ -169,10 +170,26 @@ impl<'a> Walker<'a> {
 
     #[inline]
     pub(crate) fn new_range(source: &'a str, start: usize, end: usize) -> Self {
+        Self::new_range_in_namespace(
+            source,
+            start,
+            end,
+            crate::plugin::webui::MarkupNamespace::Html,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn new_range_in_namespace(
+        source: &'a str,
+        start: usize,
+        end: usize,
+        namespace: crate::plugin::webui::MarkupNamespace,
+    ) -> Self {
         Self {
             source,
             cursor: start,
             end,
+            namespace,
         }
     }
 }
@@ -206,18 +223,36 @@ impl<'a> Iterator for Walker<'a> {
                     }
 
                     let content_start = start + tag.close + 1;
-                    let (content_end, close_end) = if tag.self_closing || is_void_element(tag.name)
-                    {
-                        (content_start, content_start)
-                    } else if tag.name.eq_ignore_ascii_case("plaintext") {
-                        (self.end, self.end)
-                    } else if let Some((close_start, close_end)) =
-                        find_matching_end_in_html(remaining, tag.name, tag.close + 1)
-                    {
-                        (start + close_start, start + close_end)
-                    } else {
-                        (self.end, self.end)
-                    };
+                    let is_html = self.namespace.is_html_context();
+                    let (content_end, close_end) =
+                        if tag.self_closing || (is_html && is_void_element(tag.name)) {
+                            (content_start, content_start)
+                        } else if is_html && is_raw_text_element(tag.name) {
+                            if tag.name.eq_ignore_ascii_case("plaintext") {
+                                (self.end, self.end)
+                            } else if let Some((close_start, close_end)) =
+                                find_raw_text_tag_bounds(remaining, tag.name, tag.close + 1)
+                            {
+                                (start + close_start, start + close_end)
+                            } else {
+                                (self.end, self.end)
+                            }
+                        } else {
+                            let child_ns = self.namespace.child_for_element(
+                                tag.name,
+                                tag.attrs().map(|attr| (attr.name, attr.value)),
+                            );
+                            if let Some((close_start, close_end)) = find_matching_end_in_namespace(
+                                remaining,
+                                tag.name,
+                                tag.close + 1,
+                                child_ns,
+                            ) {
+                                (start + close_start, start + close_end)
+                            } else {
+                                (self.end, self.end)
+                            }
+                        };
 
                     self.cursor = close_end.max(content_start);
                     return Some(Event::Element(Element {
@@ -415,23 +450,35 @@ pub(crate) fn find_raw_text_tag_bounds(
 /// HTML `<template>` scope barriers (WHATWG §13.2.6.4.18) so literal closing
 /// tags inside `<textarea>`/`<script>`/`<template>` never prematurely close an
 /// outer element.
+#[inline]
 pub(crate) fn find_matching_end_in_html(
     input: &str,
     tag_name: &str,
     content_start: usize,
 ) -> Option<(usize, usize)> {
+    let child_ns =
+        crate::plugin::webui::MarkupNamespace::Html.child_for_element(tag_name, std::iter::empty());
+    find_matching_end_in_namespace(input, tag_name, content_start, child_ns)
+}
+
+/// Find the matching closing tag for an element whose body begins in
+/// `initial_namespace` at `content_start`.
+pub(crate) fn find_matching_end_in_namespace(
+    input: &str,
+    tag_name: &str,
+    content_start: usize,
+    initial_namespace: crate::plugin::webui::MarkupNamespace,
+) -> Option<(usize, usize)> {
+    use crate::plugin::webui::{ForeignNamespaceStack, MarkupNamespace};
+
     let mut depth = 1usize;
     let mut index = content_start;
-    let mut namespaces = webui_protocol::html_scan::ForeignNamespaceStack::new();
+    let mut namespaces = ForeignNamespaceStack::new(initial_namespace);
     let searching_template = tag_name.eq_ignore_ascii_case("template");
     // Each HTML `<template>` opens a fresh HTML namespace context and isolates
     // end tags inside it from outer elements (WHATWG §13.2.6.4.18).
-    let mut template_scopes: Vec<(webui_protocol::html_scan::ForeignNamespaceStack<'_>, usize)> =
-        Vec::new();
+    let mut template_scopes: Vec<(ForeignNamespaceStack<'_>, usize)> = Vec::new();
     let mut foreign_template_depth = 0usize;
-    if tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math") {
-        namespaces.enter_tag(tag_name, "", false);
-    }
     let bytes = input.as_bytes();
 
     while index < input.len() {
@@ -481,7 +528,7 @@ pub(crate) fn find_matching_end_in_html(
             if is_html {
                 let outer_ns = std::mem::replace(
                     &mut namespaces,
-                    webui_protocol::html_scan::ForeignNamespaceStack::new(),
+                    ForeignNamespaceStack::new(MarkupNamespace::Html),
                 );
                 template_scopes.push((outer_ns, foreign_template_depth));
                 foreign_template_depth = 0;
@@ -509,7 +556,7 @@ pub(crate) fn find_matching_end_in_html(
             continue;
         }
 
-        namespaces.enter_tag(tag.name, tag.raw_attrs(), tag.self_closing);
+        namespaces.enter_tag(&tag);
         index = tag_end;
     }
 
@@ -805,6 +852,38 @@ mod tests {
             walker.next().is_none(),
             "Walker must not expose elements after HTML <plaintext>"
         );
+
+        let svg_plaintext = "<plaintext>literal</plaintext><circle />";
+        let mut svg_walker = Walker::new_range_in_namespace(
+            svg_plaintext,
+            0,
+            svg_plaintext.len(),
+            crate::plugin::webui::MarkupNamespace::Svg,
+        );
+        let Some(Event::Element(svg_pt)) = svg_walker.next() else {
+            panic!("expected foreign plaintext element");
+        };
+        assert_eq!(svg_pt.name(), "plaintext");
+        assert_eq!(&svg_plaintext[svg_pt.inner()], "literal");
+        let Some(Event::Element(circle)) = svg_walker.next() else {
+            panic!("expected trailing <circle /> after foreign </plaintext>");
+        };
+        assert_eq!(circle.name(), "circle");
+        assert!(svg_walker.next().is_none());
+
+        let ta_slot = r#"<textarea><template></textarea><p slot="header">Heading</p>"#;
+        let mut ta_walker = Walker::new(ta_slot);
+        let Some(Event::Element(ta_el)) = ta_walker.next() else {
+            panic!("expected textarea element");
+        };
+        assert_eq!(ta_el.name(), "textarea");
+        assert_eq!(&ta_slot[ta_el.inner()], "<template>");
+        let Some(Event::Element(slot_p)) = ta_walker.next() else {
+            panic!("expected slotted <p> after <textarea><template></textarea>");
+        };
+        assert_eq!(slot_p.name(), "p");
+        assert_eq!(slot_p.attr("slot"), Some("header"));
+        assert!(ta_walker.next().is_none());
     }
 
     #[test]

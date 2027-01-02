@@ -4196,4 +4196,121 @@ fn inert_template_review_regressions_rawtext_xmp_plaintext_style_mathml_and_slot
             && host_json.contains(r#""cls""#),
         "inlined foreign <svg><template> leaf must preserve live binding: {host_json}"
     );
+
+    // 9. Follow-up regressions:
+    //    - SVG `<title>` with `<if>` must NOT be misclassified as HTML RCDATA in SSR;
+    //    - Foreign `<svg><plaintext>literal</plaintext><circle /></svg>` inside `<template w-inline>`
+    //      must expand without consuming `</plaintext>` and `<circle />` to EOF;
+    //    - `<textarea><template></textarea>` before a slotted sibling or `<slot>` must close at
+    //      `</textarea>` so slot discovery and named-slot distribution stay accurate.
+    let ssr_app = write_files(&[
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><body><svg-title-if></svg-title-if><svg-plain-host></svg-plain-host><slot-ta-host></slot-ta-host></body></html>"#,
+        ),
+        (
+            "svg-title-if/svg-title-if.html",
+            r#"<template><svg><title><if condition="show">{{label}}</if></title></svg></template>"#,
+        ),
+        ("svg-title-if/svg-title-if.ts", "export class SvgTitleIf {}"),
+        (
+            "svg-plain-frag/svg-plain-frag.html",
+            r#"<template w-inline><svg><plaintext>literal</plaintext><circle class="{{ccls}}" /></svg></template>"#,
+        ),
+        (
+            "svg-plain-host/svg-plain-host.html",
+            r#"<template><svg-plain-frag ccls="{{ccls}}"></svg-plain-frag></template>"#,
+        ),
+        (
+            "svg-plain-host/svg-plain-host.ts",
+            "export class SvgPlainHost {}",
+        ),
+        (
+            "slot-ta-card/slot-ta-card.html",
+            r#"<template w-inline><section><textarea><template></textarea><header><slot name="header"></slot></header><main><slot></slot></main></section></template>"#,
+        ),
+        (
+            "slot-ta-host/slot-ta-host.html",
+            r#"<template><slot-ta-card><textarea><template></textarea><p slot="header">Heading</p></slot-ta-card></template>"#,
+        ),
+        ("slot-ta-host/slot-ta-host.ts", "export class SlotTaHost {}"),
+    ]);
+    let ssr_built = build(BuildOptions {
+        app_dir: ssr_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("SVG <title><if>, foreign w-inline <svg><plaintext>, and <textarea><template> slot projection must build cleanly");
+
+    let svg_title_json = ssr_built
+        .component_template_json("svg-title-if")
+        .expect("svg-title-if");
+    assert!(
+        svg_title_json.contains(r#""c":"#) && svg_title_json.contains(r#""show""#),
+        "client template for <svg><title><if> must compile conditional: {svg_title_json}"
+    );
+    #[derive(Default)]
+    struct BufWriter(String);
+    impl webui::ResponseWriter for BufWriter {
+        fn write(&mut self, content: &str) -> webui::HandlerResult<()> {
+            self.0.push_str(content);
+            Ok(())
+        }
+        fn end(&mut self) -> webui::HandlerResult<()> {
+            Ok(())
+        }
+    }
+    let render_with = |state: serde_json::Value| -> String {
+        let protocol = webui::Protocol::from_bytes(&ssr_built.protocol_bytes).expect("protocol");
+        let handler = webui::WebUIHandler::with_plugin(|| {
+            Box::new(webui_handler::plugin::webui::WebUIHydrationPlugin::new())
+        });
+        let mut out = BufWriter::default();
+        handler
+            .render(
+                &protocol,
+                &state,
+                &webui::RenderOptions::new("index.html", "/"),
+                &mut out,
+            )
+            .expect("render");
+        out.0
+    };
+    let hidden_html = render_with(serde_json::json!({
+        "show": false,
+        "label": "Secret",
+        "ccls": "ok"
+    }));
+    let hidden_body = hidden_html.split("<script").next().unwrap_or(&hidden_html);
+    assert!(
+        !hidden_body.contains("<if") && !hidden_body.contains("Secret"),
+        "SSR must evaluate <if> inside SVG <title> rather than emitting literal RCDATA: {hidden_body}"
+    );
+    assert!(
+        hidden_body
+            .contains("<svg-title-if><svg><title><!--wc--><!--/wc--></title></svg></svg-title-if>"),
+        "SSR SVG <title> should omit falsy <if> body: {hidden_body}"
+    );
+    let shown_html = render_with(serde_json::json!({
+        "show": true,
+        "label": "Chart",
+        "ccls": "ok"
+    }));
+    let shown_body = shown_html.split("<script").next().unwrap_or(&shown_html);
+    assert!(
+        shown_body.contains(
+            "<svg-title-if><svg><title><!--wc-->Chart<!--/wc--></title></svg></svg-title-if>"
+        ),
+        "SSR SVG <title> should render truthy <if> body: {shown_body}"
+    );
+    assert!(
+        shown_body.contains("<svg><plaintext>literal</plaintext><circle class=\"ok\"/>"),
+        "foreign <svg><plaintext> in w-inline fragment must expand without EOF consumption: {shown_body}"
+    );
+    assert!(
+        shown_body.contains("<header><p>Heading</p></header><main><textarea><template></textarea></main>"),
+        "slot discovery and named-slot distribution must see elements after <textarea><template></textarea>: {shown_body}"
+    );
 }

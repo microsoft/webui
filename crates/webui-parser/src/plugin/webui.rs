@@ -863,13 +863,13 @@ fn child_namespace_for_tag(
     }
 }
 
-struct ForeignNamespaceStack<'a> {
+pub(crate) struct ForeignNamespaceStack<'a> {
     initial: MarkupNamespace,
     frames: Vec<(&'a str, MarkupNamespace)>,
 }
 
 impl<'a> ForeignNamespaceStack<'a> {
-    fn new(initial: MarkupNamespace) -> Self {
+    pub(crate) fn new(initial: MarkupNamespace) -> Self {
         Self {
             initial,
             frames: Vec::new(),
@@ -877,18 +877,18 @@ impl<'a> ForeignNamespaceStack<'a> {
     }
 
     #[inline]
-    fn current(&self) -> MarkupNamespace {
+    pub(crate) fn current(&self) -> MarkupNamespace {
         self.frames
             .last()
             .map_or(self.initial, |&(_, namespace)| namespace)
     }
 
     #[inline]
-    fn is_html_context(&self) -> bool {
+    pub(crate) fn is_html_context(&self) -> bool {
         self.current().is_html_context()
     }
 
-    fn enter_tag(&mut self, tag: &crate::html_parser::Tag<'a>) {
+    pub(crate) fn enter_tag(&mut self, tag: &crate::html_parser::Tag<'a>) {
         let current = self.current();
         if tag.self_closing || (current.is_html_context() && is_void_element(tag.name)) {
             return;
@@ -905,7 +905,7 @@ impl<'a> ForeignNamespaceStack<'a> {
         self.frames.push((tag.name, next));
     }
 
-    fn exit_tag(&mut self, tag_name: &str) {
+    pub(crate) fn exit_tag(&mut self, tag_name: &str) {
         if let Some(pos) = self
             .frames
             .iter()

@@ -17,6 +17,7 @@ use webui_protocol::{ComparisonOperator, ConditionExpr, LogicalOperator, Predica
 
 use crate::html_parser::{Element, Event, Walker};
 use crate::native_property::{self, NativePropertyKind};
+use crate::plugin::webui::MarkupNamespace;
 use crate::{ConditionParser, HtmlParser};
 
 /// One call-site attribute mapped onto a component's camelCase prop name.
@@ -300,15 +301,15 @@ pub(crate) fn collect_free_roots(
 ) -> Option<BTreeSet<String>> {
     let mut roots = BTreeSet::new();
     let mut loop_vars: Vec<String> = Vec::new();
-    let mut ops = vec![ScanOp::Range(0..html.len())];
+    let mut ops = vec![ScanOp::Range(0..html.len(), MarkupNamespace::Html)];
 
     while let Some(op) = ops.pop() {
         match op {
             ScanOp::PopLoop => {
                 loop_vars.pop();
             }
-            ScanOp::Range(range) => {
-                for event in Walker::new_range(html, range.start, range.end) {
+            ScanOp::Range(range, ns) => {
+                for event in Walker::new_range_in_namespace(html, range.start, range.end, ns) {
                     match event {
                         Event::Text(text) => {
                             collect_handlebars_roots(text, &loop_vars, &mut roots)?;
@@ -318,10 +319,10 @@ pub(crate) fn collect_free_roots(
                         Event::Element(el) => {
                             let tail = el.close_end()..range.end;
                             if !tail.is_empty() {
-                                ops.push(ScanOp::Range(tail));
+                                ops.push(ScanOp::Range(tail, ns));
                             }
                             scan_element_roots(
-                                &el,
+                                (&el, ns),
                                 condition_parser,
                                 &mut loop_vars,
                                 &mut roots,
@@ -338,12 +339,12 @@ pub(crate) fn collect_free_roots(
 }
 
 enum ScanOp {
-    Range(Range<usize>),
+    Range(Range<usize>, MarkupNamespace),
     PopLoop,
 }
 
 fn scan_element_roots(
-    el: &Element<'_>,
+    (el, ns): (&Element<'_>, MarkupNamespace),
     condition_parser: &ConditionParser,
     loop_vars: &mut Vec<String>,
     roots: &mut BTreeSet<String>,
@@ -356,7 +357,7 @@ fn scan_element_roots(
             record_path_root(coll, loop_vars, roots);
             if !el.self_closing() {
                 ops.push(ScanOp::PopLoop);
-                ops.push(ScanOp::Range(el.inner()));
+                ops.push(ScanOp::Range(el.inner(), ns));
                 loop_vars.push(item.to_string());
             }
             return Some(());
@@ -368,7 +369,7 @@ fn scan_element_roots(
                 .ok()?;
             collect_condition_roots(&cond, loop_vars, roots);
             if !el.self_closing() {
-                ops.push(ScanOp::Range(el.inner()));
+                ops.push(ScanOp::Range(el.inner(), ns));
             }
             return Some(());
         }
@@ -404,17 +405,19 @@ fn scan_element_roots(
         }
     }
 
-    if !el.self_closing() && !el.is_void() {
+    let is_html = ns.is_html_context();
+    if !el.self_closing() && !(is_html && el.is_void()) {
         let inner = el.inner();
         if !inner.is_empty() {
-            if is_opaque_raw_text_tag(el.name()) {
+            if is_html && is_opaque_raw_text_tag(el.name()) {
                 return Some(());
             }
-            if is_text_interpolated_raw_tag(el.name()) {
+            if is_html && is_text_interpolated_raw_tag(el.name()) {
                 collect_handlebars_roots(&el.source()[inner], loop_vars, roots)?;
                 return Some(());
             }
-            ops.push(ScanOp::Range(inner));
+            let child_ns = ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+            ops.push(ScanOp::Range(inner, child_ns));
         }
     }
     Some(())
@@ -433,7 +436,7 @@ pub(super) fn is_text_interpolated_raw_tag(name: &str) -> bool {
 // ── Iterative template rewriter ─────────────────────────────────────────
 
 enum RewriteOp<'a> {
-    Range(Range<usize>),
+    Range(Range<usize>, MarkupNamespace),
     EmitClose(&'a str),
     PopLoop,
 }
@@ -451,7 +454,7 @@ struct RewriteCtx<'a> {
 
 impl<'a> RewriteCtx<'a> {
     fn rewrite_range(&mut self, initial: Range<usize>) -> Option<()> {
-        let mut ops = vec![RewriteOp::Range(initial)];
+        let mut ops = vec![RewriteOp::Range(initial, MarkupNamespace::Html)];
         while let Some(op) = ops.pop() {
             match op {
                 RewriteOp::EmitClose(name) => {
@@ -462,17 +465,22 @@ impl<'a> RewriteCtx<'a> {
                 RewriteOp::PopLoop => {
                     self.local_loop_vars.pop();
                 }
-                RewriteOp::Range(range) => {
-                    self.step_range(range, &mut ops)?;
+                RewriteOp::Range(range, ns) => {
+                    self.step_range(range, ns, &mut ops)?;
                 }
             }
         }
         Some(())
     }
 
-    fn step_range(&mut self, range: Range<usize>, ops: &mut Vec<RewriteOp<'a>>) -> Option<()> {
+    fn step_range(
+        &mut self,
+        range: Range<usize>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<RewriteOp<'a>>,
+    ) -> Option<()> {
         let source = self.body.html;
-        for event in Walker::new_range(source, range.start, range.end) {
+        for event in Walker::new_range_in_namespace(source, range.start, range.end, ns) {
             match event {
                 Event::Text(text) => {
                     self.rewrite_text(text)?;
@@ -487,9 +495,9 @@ impl<'a> RewriteCtx<'a> {
                 Event::Element(el) => {
                     let tail = el.close_end()..range.end;
                     if !tail.is_empty() {
-                        ops.push(RewriteOp::Range(tail));
+                        ops.push(RewriteOp::Range(tail, ns));
                     }
-                    self.rewrite_element(&el, ops)?;
+                    self.rewrite_element(&el, ns, ops)?;
                     return Some(());
                 }
             }
@@ -497,10 +505,15 @@ impl<'a> RewriteCtx<'a> {
         Some(())
     }
 
-    fn rewrite_element(&mut self, el: &Element<'a>, ops: &mut Vec<RewriteOp<'a>>) -> Option<()> {
+    fn rewrite_element(
+        &mut self,
+        el: &Element<'a>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<RewriteOp<'a>>,
+    ) -> Option<()> {
         match el.name() {
-            "for" => return self.rewrite_for(el, ops),
-            "if" => return self.rewrite_if(el, ops),
+            "for" => return self.rewrite_for(el, ns, ops),
+            "if" => return self.rewrite_if(el, ns, ops),
             _ => {}
         }
 
@@ -533,23 +546,31 @@ impl<'a> RewriteCtx<'a> {
         }
         self.output.push('>');
 
-        if !el.is_void() {
+        let is_html = ns.is_html_context();
+        if !(is_html && el.is_void()) {
             if el.close_end() > el.content_end() {
                 ops.push(RewriteOp::EmitClose(el.name()));
             }
             let inner = el.inner();
             if !inner.is_empty() {
-                if el.name().eq_ignore_ascii_case("textarea") {
+                if is_html && el.name().eq_ignore_ascii_case("textarea") {
                     self.rewrite_text(&self.body.html[inner])?;
                 } else {
-                    ops.push(RewriteOp::Range(inner));
+                    let child_ns =
+                        ns.child_for_element(el.name(), el.attrs().map(|a| (a.name, a.value)));
+                    ops.push(RewriteOp::Range(inner, child_ns));
                 }
             }
         }
         Some(())
     }
 
-    fn rewrite_for(&mut self, el: &Element<'a>, ops: &mut Vec<RewriteOp<'a>>) -> Option<()> {
+    fn rewrite_for(
+        &mut self,
+        el: &Element<'a>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<RewriteOp<'a>>,
+    ) -> Option<()> {
         let each = el.attr("each")?;
         let (item, coll) = split_for_each(each)?;
         let rewritten_coll = self.rewrite_path_required(coll)?;
@@ -575,11 +596,16 @@ impl<'a> RewriteCtx<'a> {
         ops.push(RewriteOp::EmitClose("for"));
         ops.push(RewriteOp::PopLoop);
         self.local_loop_vars.push(item.to_string());
-        ops.push(RewriteOp::Range(el.inner()));
+        ops.push(RewriteOp::Range(el.inner(), ns));
         Some(())
     }
 
-    fn rewrite_if(&mut self, el: &Element<'a>, ops: &mut Vec<RewriteOp<'a>>) -> Option<()> {
+    fn rewrite_if(
+        &mut self,
+        el: &Element<'a>,
+        ns: MarkupNamespace,
+        ops: &mut Vec<RewriteOp<'a>>,
+    ) -> Option<()> {
         if crate::lazy::if_attribute_error(&el.tag).is_some()
             || el.attrs().any(|a| a.name.starts_with('@'))
         {
@@ -602,12 +628,12 @@ impl<'a> RewriteCtx<'a> {
                 }
                 self.output.push('>');
                 ops.push(RewriteOp::EmitClose("if"));
-                ops.push(RewriteOp::Range(el.inner()));
+                ops.push(RewriteOp::Range(el.inner(), ns));
                 Some(())
             }
             RewrittenCond::Const(true) => {
                 if !el.self_closing() {
-                    ops.push(RewriteOp::Range(el.inner()));
+                    ops.push(RewriteOp::Range(el.inner(), ns));
                 }
                 Some(())
             }
@@ -622,7 +648,7 @@ impl<'a> RewriteCtx<'a> {
                 }
                 self.output.push('>');
                 ops.push(RewriteOp::EmitClose("if"));
-                ops.push(RewriteOp::Range(el.inner()));
+                ops.push(RewriteOp::Range(el.inner(), ns));
                 Some(())
             }
         }
