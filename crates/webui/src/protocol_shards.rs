@@ -801,6 +801,50 @@ type ExtractedGraph = (
     Vec<(u32, u32)>,
 );
 
+enum SlotEdge {
+    Eager(ShardEdgeKind, u32),
+    Lazy(u32),
+    Route,
+    Outlet,
+}
+
+fn classify_fragment_edge(
+    frag: &webui_protocol::WebUIFragment,
+    slot_by_id: &HashMap<&str, u32>,
+) -> Result<Option<SlotEdge>, WebUIError> {
+    match frag.fragment.as_ref() {
+        Some(Fragment::Component(comp)) => Ok(Some(SlotEdge::Eager(
+            ShardEdgeKind::Component,
+            require_slot(slot_by_id, &comp.fragment_id)?,
+        ))),
+        Some(Fragment::IfCond(ic)) => {
+            let target = require_slot(slot_by_id, &ic.fragment_id)?;
+            Ok(Some(if ic.lazy {
+                SlotEdge::Lazy(target)
+            } else {
+                SlotEdge::Eager(ShardEdgeKind::If, target)
+            }))
+        }
+        Some(Fragment::ForLoop(fl)) => Ok(Some(SlotEdge::Eager(
+            ShardEdgeKind::For,
+            require_slot(slot_by_id, &fl.fragment_id)?,
+        ))),
+        Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => Ok(Some(SlotEdge::Eager(
+            ShardEdgeKind::Attribute,
+            require_slot(slot_by_id, &attr.template)?,
+        ))),
+        Some(Fragment::Route(_)) => Ok(Some(SlotEdge::Route)),
+        Some(Fragment::Outlet(_)) => Ok(Some(SlotEdge::Outlet)),
+        Some(Fragment::Boundary(boundary)) if !boundary.fallback_fragment_id.is_empty() => {
+            Ok(Some(SlotEdge::Eager(
+                ShardEdgeKind::BoundaryFallback,
+                require_slot(slot_by_id, &boundary.fallback_fragment_id)?,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn extract_graph(
     protocol: &WebUIProtocol,
     sorted_ids: &[String],
@@ -822,52 +866,28 @@ fn extract_graph(
 
         for (pos, frag) in list.fragments.iter().enumerate() {
             let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
-            match frag.fragment.as_ref() {
-                Some(Fragment::Component(comp)) => {
-                    let target = require_slot(slot_by_id, &comp.fragment_id)?;
-                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Component as u32, target]);
+            match classify_fragment_edge(frag, slot_by_id)? {
+                Some(SlotEdge::Eager(kind, target)) => {
+                    edges.extend_from_slice(&[pos_u32, kind as u32, target]);
                     eager.push(target);
                 }
-                Some(Fragment::IfCond(ic)) => {
-                    let target = require_slot(slot_by_id, &ic.fragment_id)?;
-                    if ic.lazy {
-                        edges.extend_from_slice(&[pos_u32, ShardEdgeKind::LazyIf as u32, target]);
-                        lazy_edges.push((slot_u32, target));
-                    } else {
-                        edges.extend_from_slice(&[pos_u32, ShardEdgeKind::If as u32, target]);
-                        eager.push(target);
+                Some(SlotEdge::Lazy(target)) => {
+                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::LazyIf as u32, target]);
+                    lazy_edges.push((slot_u32, target));
+                }
+                Some(SlotEdge::Route) => {
+                    if let Some(Fragment::Route(route)) = frag.fragment.as_ref() {
+                        let route_idx = u32::try_from(routes.len()).map_err(|_| {
+                            WebUIError::InvalidBuildOptions("route count exceeds u32".to_string())
+                        })?;
+                        routes.push((**route).clone());
+                        edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, route_idx]);
                     }
                 }
-                Some(Fragment::ForLoop(fl)) => {
-                    let target = require_slot(slot_by_id, &fl.fragment_id)?;
-                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::For as u32, target]);
-                    eager.push(target);
-                }
-                Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                    let target = require_slot(slot_by_id, &attr.template)?;
-                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Attribute as u32, target]);
-                    eager.push(target);
-                }
-                Some(Fragment::Route(route)) => {
-                    let route_idx = u32::try_from(routes.len()).map_err(|_| {
-                        WebUIError::InvalidBuildOptions("route count exceeds u32".to_string())
-                    })?;
-                    routes.push((**route).clone());
-                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, route_idx]);
-                }
-                Some(Fragment::Outlet(_)) => {
+                Some(SlotEdge::Outlet) => {
                     edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Outlet as u32, 0]);
                 }
-                Some(Fragment::Boundary(boundary)) if !boundary.fallback_fragment_id.is_empty() => {
-                    let target = require_slot(slot_by_id, &boundary.fallback_fragment_id)?;
-                    edges.extend_from_slice(&[
-                        pos_u32,
-                        ShardEdgeKind::BoundaryFallback as u32,
-                        target,
-                    ]);
-                    eager.push(target);
-                }
-                _ => {}
+                None => {}
             }
         }
         eager.sort_unstable();
@@ -925,40 +945,21 @@ fn rebuild_slot_edges(
     let mut edges = Vec::new();
     for (pos, frag) in list.fragments.iter().enumerate() {
         let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
-        match frag.fragment.as_ref() {
-            Some(Fragment::Component(comp)) => {
-                let target = require_slot(slot_by_id, &comp.fragment_id)?;
-                edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Component as u32, target]);
+        match classify_fragment_edge(frag, slot_by_id)? {
+            Some(SlotEdge::Eager(kind, target)) => {
+                edges.extend_from_slice(&[pos_u32, kind as u32, target]);
             }
-            Some(Fragment::IfCond(ic)) => {
-                let target = require_slot(slot_by_id, &ic.fragment_id)?;
-                let kind = if ic.lazy {
-                    ShardEdgeKind::LazyIf as u32
-                } else {
-                    ShardEdgeKind::If as u32
-                };
-                edges.extend_from_slice(&[pos_u32, kind, target]);
+            Some(SlotEdge::Lazy(target)) => {
+                edges.extend_from_slice(&[pos_u32, ShardEdgeKind::LazyIf as u32, target]);
             }
-            Some(Fragment::ForLoop(fl)) => {
-                let target = require_slot(slot_by_id, &fl.fragment_id)?;
-                edges.extend_from_slice(&[pos_u32, ShardEdgeKind::For as u32, target]);
-            }
-            Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                let target = require_slot(slot_by_id, &attr.template)?;
-                edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Attribute as u32, target]);
-            }
-            Some(Fragment::Route(_)) => {
+            Some(SlotEdge::Route) => {
                 // Remapped immediately afterward via `lowered.route_idx_by_pos`.
                 edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, 0]);
             }
-            Some(Fragment::Outlet(_)) => {
+            Some(SlotEdge::Outlet) => {
                 edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Outlet as u32, 0]);
             }
-            Some(Fragment::Boundary(boundary)) if !boundary.fallback_fragment_id.is_empty() => {
-                let target = require_slot(slot_by_id, &boundary.fallback_fragment_id)?;
-                edges.extend_from_slice(&[pos_u32, ShardEdgeKind::BoundaryFallback as u32, target]);
-            }
-            _ => {}
+            None => {}
         }
     }
     Ok(edges)

@@ -305,13 +305,25 @@ pub(crate) fn collect_named_root_ids<'a>(
     (named, dangling)
 }
 
-fn count_fragment_list_strings(list: &FragmentList, spb: &mut StringPoolBuilder) {
+pub(crate) fn count_fragment_list_strings(list: &FragmentList, spb: &mut StringPoolBuilder) {
+    for item in &list.fragments {
+        if let Some(Fragment::Raw(r)) = item.fragment.as_ref() {
+            spb.count(&r.value);
+        }
+    }
+    count_fragment_list_non_raw_strings(list, true, spb);
+}
+
+pub(crate) fn count_fragment_list_non_raw_strings(
+    list: &FragmentList,
+    include_global_refs: bool,
+    spb: &mut StringPoolBuilder,
+) {
     for item in &list.fragments {
         match item.fragment.as_ref() {
-            Some(Fragment::Raw(r)) => spb.count(&r.value),
             Some(Fragment::Signal(s)) => spb.count(&s.value),
             Some(Fragment::Message(m)) => count_message_strings(m, spb),
-            Some(Fragment::Component(c)) => spb.count(&c.fragment_id),
+            Some(Fragment::Component(c)) if include_global_refs => spb.count(&c.fragment_id),
             Some(Fragment::ForLoop(fl)) => {
                 spb.count(&fl.item);
                 spb.count(&fl.collection);
@@ -332,6 +344,26 @@ fn count_fragment_list_strings(list: &FragmentList, spb: &mut StringPoolBuilder)
                 }
             }
             Some(Fragment::Attribute(attr)) => count_attribute_strings(attr, spb),
+            Some(Fragment::Boundary(b)) if include_global_refs => {
+                spb.count(&b.owner_fragment_id);
+                spb.count(&b.name);
+                if let Some(ref k) = b.key {
+                    spb.count(k);
+                }
+            }
+            Some(Fragment::Route(r)) if include_global_refs => count_route_strings(r, spb),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn count_shell_external_route_boundary_strings(
+    list: &FragmentList,
+    spb: &mut StringPoolBuilder,
+) {
+    for item in &list.fragments {
+        match item.fragment.as_ref() {
+            Some(Fragment::Route(r)) => count_route_strings(r, spb),
             Some(Fragment::Boundary(b)) => {
                 spb.count(&b.owner_fragment_id);
                 spb.count(&b.name);
@@ -339,7 +371,6 @@ fn count_fragment_list_strings(list: &FragmentList, spb: &mut StringPoolBuilder)
                     spb.count(k);
                 }
             }
-            Some(Fragment::Route(r)) => count_route_strings(r, spb),
             _ => {}
         }
     }
@@ -893,19 +924,7 @@ pub(crate) fn lower_sharded_protocol(
             shell_global_slots.push(u32::try_from(slot).map_err(|_| WupError::VarintOverflow)?);
         } else {
             // Non-shell route and boundary metadata live in the shell's global tables.
-            for item in &list.fragments {
-                match item.fragment.as_ref() {
-                    Some(Fragment::Route(r)) => count_route_strings(r, &mut shell_spb),
-                    Some(Fragment::Boundary(b)) => {
-                        shell_spb.count(&b.owner_fragment_id);
-                        shell_spb.count(&b.name);
-                        if let Some(ref k) = b.key {
-                            shell_spb.count(k);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            count_shell_external_route_boundary_strings(list, &mut shell_spb);
         }
     }
     let (shell_strings, shell_str_ids, shell_prop_overrides) = shell_spb.finish()?;
@@ -1113,36 +1132,16 @@ pub(crate) fn lower_sharded_protocol(
 
 /// Like `count_fragment_list_strings`, excluding `Route`/`Boundary` metadata
 /// strings which live in the shell's global `StringPool`.
-#[cfg(feature = "shards")]
-fn count_fragment_list_strings_body_only(list: &FragmentList, spb: &mut StringPoolBuilder) {
+pub(crate) fn count_fragment_list_strings_body_only(
+    list: &FragmentList,
+    spb: &mut StringPoolBuilder,
+) {
     for item in &list.fragments {
-        match item.fragment.as_ref() {
-            Some(Fragment::Raw(r)) => spb.count(&r.value),
-            Some(Fragment::Signal(s)) => spb.count(&s.value),
-            Some(Fragment::Message(m)) => count_message_strings(m, spb),
-            Some(Fragment::ForLoop(fl)) => {
-                spb.count(&fl.item);
-                spb.count(&fl.collection);
-                if let Some(vc) = fl.virtual_config.as_deref() {
-                    spb.count(&vc.columns_path);
-                    spb.count(&vc.count_path);
-                    spb.count(&vc.start_path);
-                    spb.count(&vc.row_unit);
-                    spb.count(&vc.column_unit);
-                    if let Some(ref sc) = vc.sticky_condition {
-                        count_condition_strings(sc, |s| spb.count(s));
-                    }
-                }
-            }
-            Some(Fragment::IfCond(ic)) => {
-                if let Some(ref c) = ic.condition {
-                    count_condition_strings(c, |s| spb.count(s));
-                }
-            }
-            Some(Fragment::Attribute(attr)) => count_attribute_strings(attr, spb),
-            _ => {}
+        if let Some(Fragment::Raw(r)) = item.fragment.as_ref() {
+            spb.count(&r.value);
         }
     }
+    count_fragment_list_non_raw_strings(list, false, spb);
 }
 
 fn count_message_strings(msg: &MessageUse, spb: &mut StringPoolBuilder) {

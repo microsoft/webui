@@ -70,9 +70,6 @@ pub(crate) fn decode_named_roots_sec(
     }
     let names = read_str_ids(input, strings, n)?;
     check_sorted_unique(&names, strings)?;
-    if names.first().is_some_and(|id| id.is_empty()) {
-        return Err(WupError::InvalidStructure);
-    }
     let mut out = Vec::with_capacity(n);
     for &name in &names {
         let slot = read_varint(input)?;

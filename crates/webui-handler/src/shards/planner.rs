@@ -54,9 +54,14 @@ pub struct GraphRecord {
 
 /// Contiguous, zero-per-record-`Vec` decoded representation of a
 /// [`ProtocolShell`]'s logical directory.
+///
+/// Starting in `WUSHL02` v6, unnamed synthetic fragment IDs are omitted from
+/// the shell wire format and externally addressable roots live in
+/// [`CompactProtocol::named_roots`] at dense global slots `0..named_roots.len()`.
+/// Callers resolve fragment names and slots via [`Self::slot`] and
+/// [`Self::slot_name`] by passing the shell's [`CompactProtocol`] catalog
+/// (replacing the removed `fragment_ids` and `fragment_slots` fields).
 pub struct ShardDirectory {
-    /// True when `catalog.named_roots` slots are dense `0..named_roots.len()`, enabling O(1) `slot_name`.
-    named_contiguous: bool,
     /// Physical owner + local slot for each global slot.
     pub locations: Box<[FragmentLocation]>,
     /// Compact edge slice offsets and precomputed flags for each global slot.
@@ -79,13 +84,6 @@ impl ShardDirectory {
             .iter()
             .map(|info| info.edge_words.len())
             .sum();
-
-        let named_contiguous = shell
-            .catalog
-            .named_roots
-            .iter()
-            .enumerate()
-            .all(|(idx, &(_, slot))| slot.0 as usize == idx);
 
         let mut locations = Vec::with_capacity(dir_len);
         let mut records = Vec::with_capacity(dir_len);
@@ -112,7 +110,6 @@ impl ShardDirectory {
         let route_index = CompiledRouteIndex::new(&shell.catalog);
 
         Self {
-            named_contiguous,
             locations: locations.into_boxed_slice(),
             records: records.into_boxed_slice(),
             edge_words: edge_words.into_boxed_slice(),
@@ -121,18 +118,26 @@ impl ShardDirectory {
         }
     }
 
-    /// Resolve a named root fragment ID to its dense global slot.
+    /// Resolve a named root fragment ID to its dense global slot using the
+    /// shell's [`CompactProtocol`] catalog (`WUSHL02` v6 migration: replaces
+    /// `slot(id)`).
     #[inline]
     #[must_use]
     pub fn slot(&self, catalog: &CompactProtocol, id: &str) -> Option<u32> {
         catalog.named_root_exact(id).map(|slot| slot.0)
     }
 
-    /// Borrow the fragment ID string for a dense global named-root slot.
+    /// Borrow the fragment ID string for a dense global named-root slot in O(1)
+    /// using the shell's [`CompactProtocol`] catalog (`WUSHL02` v6 migration:
+    /// replaces `slot_name(slot)`).
     #[inline]
     #[must_use]
     pub fn slot_name<'a>(&self, catalog: &'a CompactProtocol, slot: FragId) -> Option<&'a str> {
-        catalog.named_slot_name(slot, self.named_contiguous)
+        catalog
+            .named_roots
+            .get(slot.0 as usize)
+            .filter(|&&(_, fid)| fid == slot)
+            .map(|&(sid, _)| catalog.str(sid))
     }
 
     /// Borrow packed edge triples `[position, kind, operand]` for `slot`.

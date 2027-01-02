@@ -18,6 +18,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use super::encode::{
+    collect_named_root_ids, count_fragment_list_non_raw_strings, count_fragment_list_strings,
+    count_fragment_list_strings_body_only, count_shell_external_route_boundary_strings,
+};
+use super::encode_tables::collect_catalog_strings;
+use super::string_pool::StringPoolBuilder;
+use super::CompactProtocol;
 use crate::ir::web_ui_fragment::Fragment;
 use crate::ir::{FragmentList, WebUIProtocol};
 use crate::WebUIFragment;
@@ -46,6 +53,13 @@ pub fn deduplicate_raw_fragments(ir: &mut WebUIProtocol) {
     }
 }
 
+fn encoded_wire_len(ir: &WebUIProtocol) -> Option<usize> {
+    CompactProtocol::from_ir(ir)
+        .and_then(|compact| compact.to_bytes())
+        .ok()
+        .map(|bytes| bytes.len())
+}
+
 fn deduplicate_raw_fragments_once(ir: &mut WebUIProtocol) -> bool {
     let (slot_keys, pinned) = collect_eligible_keys_and_pinned(ir);
 
@@ -59,7 +73,8 @@ fn deduplicate_raw_fragments_once(ir: &mut WebUIProtocol) -> bool {
         }
         for (idx, frag) in list.fragments.iter().enumerate() {
             if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
-                if !pinned.contains(&raw.value) && is_eligible_raw(&list.fragments, idx, &raw.value)
+                if pinned.count_of(&raw.value) == 0
+                    && is_eligible_raw(&list.fragments, idx, &raw.value)
                 {
                     *raw_freq.entry(raw.value.clone()).or_insert(0) += 1;
                 }
@@ -79,40 +94,61 @@ fn deduplicate_raw_fragments_once(ir: &mut WebUIProtocol) -> bool {
         return false;
     }
 
-    let mut changed = false;
+    let before_wire = encoded_wire_len(ir);
+    let mut backups: Vec<(String, FragmentList)> = Vec::new();
     for key in &slot_keys {
         let Some(list) = ir.fragments.get_mut(key) else {
             continue;
         };
-        if slot_has_shadow_styles(list) {
+        if slot_has_shadow_styles(list) || !list_has_matching_split(list, &split_map) {
             continue;
         }
-        if apply_splits_to_list(list, &split_map) {
-            changed = true;
+        backups.push((key.clone(), list.clone()));
+        apply_splits_to_list(list, &split_map);
+    }
+    if backups.is_empty() {
+        return false;
+    }
+
+    // Verify actual encoded WUP2 wire size strictly improved (guards against
+    // disrupting existing adjacent-prefix sharing or crossing the 256-string threshold).
+    if let (Some(before), Some(after)) = (before_wire, encoded_wire_len(ir)) {
+        if after >= before {
+            for (key, original) in backups {
+                ir.fragments.insert(key, original);
+            }
+            return false;
         }
     }
-    changed
+    true
 }
 
-/// Collect deterministically sorted non-template slot keys plus the set of
-/// `Raw` strings pinned in ineligible positions (which would remain in
-/// `StringPool` even if split elsewhere).
-fn collect_eligible_keys_and_pinned(ir: &WebUIProtocol) -> (Vec<String>, HashSet<String>) {
+/// Collect deterministically sorted non-template slot keys plus every string
+/// retained in `StringPool` by catalog metadata, named roots, non-`Raw` ops,
+/// or excluded/ineligible `Raw` ops (so splitting an eligible `Raw` never
+/// retains both the original string and its pieces).
+fn collect_eligible_keys_and_pinned(ir: &WebUIProtocol) -> (Vec<String>, StringPoolBuilder) {
     let attr_templates = collect_attr_template_slots(ir);
-    let mut slot_keys = Vec::with_capacity(ir.fragments.len());
-    let mut pinned = HashSet::new();
+    let frag_keys: Vec<&str> = ir.fragments.keys().map(String::as_str).collect();
+    let (named_set, _) = collect_named_root_ids(ir, &frag_keys);
 
+    let mut pinned = StringPoolBuilder::default();
+    collect_catalog_strings(ir, &mut pinned);
+
+    let mut slot_keys = Vec::with_capacity(ir.fragments.len());
     for (key, list) in &ir.fragments {
+        if named_set.contains(key.as_str()) {
+            pinned.count(key);
+        }
+        count_fragment_list_non_raw_strings(list, true, &mut pinned);
         let excluded_slot = attr_templates.contains(key.as_str()) || slot_has_shadow_styles(list);
         if !excluded_slot {
             slot_keys.push(key.clone());
         }
         for (idx, frag) in list.fragments.iter().enumerate() {
             if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
-                if raw.value.len() >= MIN_SPAN_BYTES
-                    && (excluded_slot || !is_eligible_raw(&list.fragments, idx, &raw.value))
-                {
-                    pinned.insert(raw.value.clone());
+                if excluded_slot || !is_eligible_raw(&list.fragments, idx, &raw.value) {
+                    pinned.count(&raw.value);
                 }
             }
         }
@@ -122,56 +158,44 @@ fn collect_eligible_keys_and_pinned(ir: &WebUIProtocol) -> (Vec<String>, HashSet
 }
 
 /// Re-coalesce adjacent `Fragment::Raw` instructions across all shards in one
-/// pass (scanning attribute-template references once instead of per shard).
+/// pass when neither side has any other consumer in that shard's `StringPool`
+/// (including non-`Raw` ops, and for shell bucket `0`, global catalog/route/boundary
+/// strings).
+///
+/// `shard_buckets[0]` must be the shell (`owner_shard == 0`) slot list;
+/// `shard_buckets[1..]` are isolated non-shell shards.
 pub fn coalesce_unshared_raw_for_shards(
     ir: &WebUIProtocol,
     shard_buckets: &[Vec<&str>],
 ) -> HashMap<String, FragmentList> {
     let attr_templates = collect_attr_template_slots(ir);
     let mut overrides = HashMap::new();
-    for shard_slot_ids in shard_buckets {
+    for (bucket_idx, shard_slot_ids) in shard_buckets.iter().enumerate() {
         if !shard_slot_ids.is_empty() {
-            coalesce_shard_bucket(ir, shard_slot_ids, &attr_templates, &mut overrides);
+            coalesce_shard_bucket(
+                ir,
+                bucket_idx == 0,
+                shard_slot_ids,
+                &attr_templates,
+                &mut overrides,
+            );
         }
     }
-    overrides
-}
-
-/// Re-coalesce adjacent `Fragment::Raw` instructions inside a single route
-/// shard when neither side is shared elsewhere within that shard.
-///
-/// Monolithic builds may legitimately split a span that repeats across
-/// different shards (e.g. once in `alpha` and once in `beta`). Inside a
-/// single shard where the split piece occurs only once, merging adjacent
-/// unshared `Raw` ops saves op-tape bytes, op-arena RAM, and SSR writes.
-pub fn coalesce_unshared_raw_for_shard(
-    ir: &WebUIProtocol,
-    shard_slot_ids: &[&str],
-) -> HashMap<String, FragmentList> {
-    let attr_templates = collect_attr_template_slots(ir);
-    let mut overrides = HashMap::new();
-    coalesce_shard_bucket(ir, shard_slot_ids, &attr_templates, &mut overrides);
     overrides
 }
 
 fn coalesce_shard_bucket(
     ir: &WebUIProtocol,
+    is_shell: bool,
     shard_slot_ids: &[&str],
     attr_templates: &HashSet<&str>,
     overrides: &mut HashMap<String, FragmentList>,
 ) {
-    let mut freq: HashMap<&str, usize> = HashMap::new();
-    for &id in shard_slot_ids {
-        let Some(list) = ir.fragments.get(id) else {
-            continue;
-        };
-        for frag in &list.fragments {
-            if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
-                *freq.entry(raw.value.as_str()).or_insert(0) += 1;
-            }
-        }
-    }
+    let pool_counts = build_shard_pool_counts(ir, is_shell, shard_slot_ids, None);
+    let before_unique = pool_counts.unique_len();
 
+    let mut bucket_overrides: HashMap<String, FragmentList> = HashMap::new();
+    let mut saved_ops = 0usize;
     for &id in shard_slot_ids {
         if attr_templates.contains(id) {
             continue;
@@ -179,7 +203,7 @@ fn coalesce_shard_bucket(
         let Some(list) = ir.fragments.get(id) else {
             continue;
         };
-        if slot_has_shadow_styles(list) || !has_mergeable_raw_pair(list, &freq) {
+        if slot_has_shadow_styles(list) || !has_mergeable_raw_pair(list, &pool_counts) {
             continue;
         }
         let mut merged: Vec<WebUIFragment> = Vec::with_capacity(list.fragments.len());
@@ -187,13 +211,14 @@ fn coalesce_shard_bucket(
         for (idx, frag) in list.fragments.iter().enumerate() {
             if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
                 let after_streaming_root = preceded_by_streaming_root(&list.fragments, idx);
-                let is_singleton = freq.get(raw.value.as_str()).copied().unwrap_or(0) <= 1;
+                let is_singleton = raw.value.is_empty() || pool_counts.count_of(&raw.value) <= 1;
                 if !after_streaming_root && is_singleton && prev_can_merge {
                     if let Some(WebUIFragment {
                         fragment: Some(Fragment::Raw(prev)),
                     }) = merged.last_mut()
                     {
                         prev.value.push_str(&raw.value);
+                        saved_ops += 1;
                         continue;
                     }
                 }
@@ -204,7 +229,7 @@ fn coalesce_shard_bucket(
                 prev_can_merge = false;
             }
         }
-        overrides.insert(
+        bucket_overrides.insert(
             id.to_owned(),
             FragmentList {
                 fragments: merged,
@@ -212,14 +237,81 @@ fn coalesce_shard_bucket(
             },
         );
     }
+
+    if bucket_overrides.is_empty() {
+        return;
+    }
+
+    // If this shard was eligible for sparse prefix sharing (>= 256 strings),
+    // verify coalescing did not enlarge the encoded StringPool + op stream
+    // (for instance by crossing below the 256-string threshold).
+    if before_unique >= 256 {
+        let after_counts =
+            build_shard_pool_counts(ir, is_shell, shard_slot_ids, Some(&bucket_overrides));
+        if let (Some(before_pool), Some(after_pool)) = (
+            encoded_pool_len(pool_counts),
+            encoded_pool_len(after_counts),
+        ) {
+            if after_pool >= before_pool.saturating_add(saved_ops.saturating_mul(2)) {
+                return;
+            }
+        }
+    }
+
+    overrides.extend(bucket_overrides);
 }
 
-fn has_mergeable_raw_pair(list: &FragmentList, freq: &HashMap<&str, usize>) -> bool {
+fn build_shard_pool_counts(
+    ir: &WebUIProtocol,
+    is_shell: bool,
+    shard_slot_ids: &[&str],
+    overrides: Option<&HashMap<String, FragmentList>>,
+) -> StringPoolBuilder {
+    let mut spb = StringPoolBuilder::default();
+    if is_shell {
+        collect_catalog_strings(ir, &mut spb);
+        let frag_keys: Vec<&str> = ir.fragments.keys().map(String::as_str).collect();
+        let (named_set, _) = collect_named_root_ids(ir, &frag_keys);
+        let shell_set: HashSet<&str> = shard_slot_ids.iter().copied().collect();
+        for (id, list) in &ir.fragments {
+            if named_set.contains(id.as_str()) {
+                spb.count(id);
+            }
+            if shell_set.contains(id.as_str()) {
+                let effective = overrides.and_then(|map| map.get(id)).unwrap_or(list);
+                count_fragment_list_strings(effective, &mut spb);
+            } else {
+                count_shell_external_route_boundary_strings(list, &mut spb);
+            }
+        }
+    } else {
+        for &id in shard_slot_ids {
+            let Some(list) = overrides
+                .and_then(|map| map.get(id))
+                .or_else(|| ir.fragments.get(id))
+            else {
+                continue;
+            };
+            count_fragment_list_strings_body_only(list, &mut spb);
+        }
+    }
+    spb
+}
+
+fn encoded_pool_len(spb: StringPoolBuilder) -> Option<usize> {
+    let (pool, _, _) = spb.finish().ok()?;
+    let mut buf = Vec::new();
+    pool.encode(&mut buf).ok()?;
+    Some(buf.len())
+}
+
+fn has_mergeable_raw_pair(list: &FragmentList, pool_counts: &StringPoolBuilder) -> bool {
     let mut prev_singleton = false;
     for (idx, frag) in list.fragments.iter().enumerate() {
         if let Some(Fragment::Raw(raw)) = frag.fragment.as_ref() {
             let after_sr = preceded_by_streaming_root(&list.fragments, idx);
-            let is_singleton = !after_sr && freq.get(raw.value.as_str()).copied().unwrap_or(0) <= 1;
+            let is_singleton =
+                !after_sr && (raw.value.is_empty() || pool_counts.count_of(&raw.value) <= 1);
             if is_singleton && prev_singleton {
                 return true;
             }
@@ -722,16 +814,15 @@ fn filter_profitable_occurrences(
         .collect()
 }
 
-fn apply_splits_to_list(list: &mut FragmentList, split_map: &HashMap<String, Vec<String>>) -> bool {
-    let any_split = list.fragments.iter().enumerate().any(|(idx, frag)| {
+fn list_has_matching_split(list: &FragmentList, split_map: &HashMap<String, Vec<String>>) -> bool {
+    list.fragments.iter().enumerate().any(|(idx, frag)| {
         matches!(frag.fragment.as_ref(), Some(Fragment::Raw(raw))
             if !preceded_by_streaming_root(&list.fragments, idx)
                 && split_map.contains_key(&raw.value))
-    });
-    if !any_split {
-        return false;
-    }
+    })
+}
 
+fn apply_splits_to_list(list: &mut FragmentList, split_map: &HashMap<String, Vec<String>>) {
     let original = std::mem::take(&mut list.fragments);
     let mut out = Vec::with_capacity(original.len() + 4);
     for (idx, frag) in original.iter().enumerate() {
@@ -748,7 +839,6 @@ fn apply_splits_to_list(list: &mut FragmentList, split_map: &HashMap<String, Vec
         out.push(frag.clone());
     }
     list.fragments = out;
-    true
 }
 
 #[cfg(test)]
@@ -915,7 +1005,7 @@ mod tests {
             },
         );
         let proto = WebUIProtocol::new(fragments);
-        let overrides = coalesce_unshared_raw_for_shard(&proto, &["alpha"]);
+        let overrides = coalesce_unshared_raw_for_shards(&proto, &[Vec::new(), vec!["alpha"]]);
         assert_eq!(overrides["alpha"].fragments.len(), 1);
         assert!(matches!(
             overrides["alpha"].fragments[0].fragment.as_ref(),
@@ -1088,5 +1178,163 @@ mod tests {
             2,
             "Raw string pinned in an excluded slot must not be split"
         );
+    }
+
+    #[test]
+    fn non_raw_consumers_pin_strings_during_dedup_and_coalescing() {
+        let svg = make_svg(5, 180);
+        let shared_raw = format!(r#"<div class="pinned">{svg}<span>x</span></div>"#);
+        let mut fragments = HashMap::new();
+        // Attribute value retains `shared_raw`, so dedup must NOT split `shared_raw`!
+        fragments.insert(
+            "a".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::raw(shared_raw.clone()),
+                    WebUIFragment::attribute("data-cache", shared_raw),
+                ],
+            },
+        );
+        // Another slot with same `svg` embedded so `svg` would otherwise look profitable.
+        fragments.insert(
+            "b".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw(format!(
+                    r#"<div class="other">{svg}<span>y</span></div>"#
+                ))],
+            },
+        );
+        // Adjacent Raw("part-a") + Raw("part-b") where an attribute in the same shard
+        // retains "part-a" and a catalog token retains "part-c" in the shell bucket!
+        fragments.insert(
+            "shard-slot".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::raw("part-a"),
+                    WebUIFragment::raw("part-b"),
+                    WebUIFragment::attribute("data-a", "part-a"),
+                ],
+            },
+        );
+        fragments.insert(
+            "shell-slot".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw("part-c"), WebUIFragment::raw("part-d")],
+            },
+        );
+
+        let mut proto = WebUIProtocol::new(fragments);
+        proto.tokens.push("part-c".to_string());
+        deduplicate_raw_fragments(&mut proto);
+        assert_eq!(
+            proto.fragments["a"].fragments.len(),
+            2,
+            "Raw string referenced by an attribute must remain pinned and unsplit"
+        );
+
+        let overrides =
+            coalesce_unshared_raw_for_shards(&proto, &[vec!["shell-slot"], vec!["shard-slot"]]);
+        assert!(
+            !overrides.contains_key("shard-slot"),
+            "shard coalescing must not merge Raw when a shard attribute retains one side"
+        );
+        assert!(
+            !overrides.contains_key("shell-slot"),
+            "shell coalescing must not merge Raw when a catalog string retains one side"
+        );
+    }
+
+    #[test]
+    fn rejects_raw_splits_that_increase_encoded_wire_size() -> crate::Result<()> {
+        // Construct a 256-string pool that triggers sparse prefix sharing (>10% savings):
+        // 252 prefix-shared entries + "index.html" named root + standalone `tag_a`
+        // + standalone `tag_b` + `tag_a + tag_b` = 256 unique strings total.
+        // Splitting `tag_a + tag_b` into `[tag_a, tag_b]` drops the pool from 256 to 255
+        // strings, turning OFF sparse prefix sharing and blowing up encoded wire bytes!
+        let tag_a = format!(r#"<section data-part="a-{}">"#, "a".repeat(80));
+        let tag_b = format!(r#"<article data-part="b-{}">"#, "b".repeat(80));
+        let mut fragments = HashMap::new();
+        let mut frags = Vec::with_capacity(255);
+        for i in 0..252 {
+            // 24-byte shared prefix + 24-byte unique tail (~50% shared, within
+            // `StringPool`'s >10% savings and <=4x expansion window).
+            frags.push(WebUIFragment::raw(format!(
+                "shared-prefix-0123456789-{i:04}-unique-tail-{:06}",
+                i * 7919
+            )));
+        }
+        frags.push(WebUIFragment::raw(tag_a.clone()));
+        frags.push(WebUIFragment::raw(tag_b.clone()));
+        frags.push(WebUIFragment::raw(format!("{tag_a}{tag_b}")));
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: frags,
+            },
+        );
+        let mut proto = WebUIProtocol::new(fragments);
+        let before_compact = CompactProtocol::from_ir(&proto)?;
+        assert_eq!(before_compact.body.strings.len(), 256);
+        let before_bytes = proto.to_bytes()?;
+        assert!(
+            before_bytes.len() < before_compact.body.strings.blob_len(),
+            "baseline 256-string pool must have sparse prefix sharing active"
+        );
+
+        deduplicate_raw_fragments(&mut proto);
+        let after_bytes = proto.to_bytes()?;
+        assert_eq!(
+            after_bytes.len(),
+            before_bytes.len(),
+            "dedup must revert threshold-crossing split that disables prefix sharing"
+        );
+        assert_eq!(after_bytes, before_bytes);
+        assert_eq!(
+            proto.fragments["index.html"].fragments.len(),
+            255,
+            "threshold-crossing split must be reverted to preserve prefix sharing"
+        );
+
+        // Also cover an already-prefix-shared pool staying >= 256 strings where
+        // splitting a repeated prefix (already elided by StringPool prefix sharing)
+        // would only add op bytes: encoded wire bytes must never increase.
+        let shared_prefix = format!(r#"<div class="shared-hdr-{}">"#, "p".repeat(64));
+        let mut pref_frags = Vec::with_capacity(270);
+        for i in 0..268 {
+            pref_frags.push(WebUIFragment::raw(format!(
+                "prefix-pool-0123456789ab-{i:04}-unique-tail-{:06}",
+                i * 7919
+            )));
+        }
+        pref_frags.push(WebUIFragment::raw(format!(
+            "{shared_prefix}<span class=\"u1\">one</span></div>"
+        )));
+        pref_frags.push(WebUIFragment::raw(format!(
+            "{shared_prefix}<span class=\"u2\">two</span></div>"
+        )));
+        let mut pref_map = HashMap::new();
+        pref_map.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: pref_frags,
+            },
+        );
+        let mut pref_proto = WebUIProtocol::new(pref_map);
+        let pref_before = pref_proto.to_bytes()?;
+        deduplicate_raw_fragments(&mut pref_proto);
+        let pref_after = pref_proto.to_bytes()?;
+        assert!(
+            pref_after.len() <= pref_before.len(),
+            "dedup on already-prefix-shared pool must never regress wire bytes ({} -> {})",
+            pref_before.len(),
+            pref_after.len()
+        );
+        Ok(())
     }
 }

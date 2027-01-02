@@ -529,11 +529,15 @@ fn decode_directory_meta(
         info.edge_words = decode_packed_edges(input, edge_count as usize)?;
     }
 
-    for &(name_id, slot) in &catalog.named_roots {
-        let info = directory
-            .get_mut(slot.0 as usize)
-            .ok_or(WupError::OutOfBoundsId)?;
-        info.fragment_id = catalog.str(name_id).to_owned();
+    if catalog.named_roots.len() > dir_len {
+        return Err(WupError::OutOfBoundsId);
+    }
+    for (idx, &(name_id, slot)) in catalog.named_roots.iter().enumerate() {
+        let name = catalog.str(name_id);
+        if name.is_empty() || slot.0 as usize != idx {
+            return Err(WupError::InvalidStructure);
+        }
+        directory[idx].fragment_id = name.to_owned();
     }
 
     Ok((directory, shell_global_slots))
@@ -880,29 +884,28 @@ fn validate_directory(
         validate_edge_words(info, dir_len, route_count)?;
     }
 
-    let mut seen_named_slots = vec![false; dir_len];
+    if catalog.named_roots.len() > dir_len {
+        return Err(shard_validation_error(
+            "named_roots count exceeds directory length".to_string(),
+        ));
+    }
     let mut prev_name: Option<&str> = None;
-    for &(name_id, slot) in &catalog.named_roots {
+    for (idx, &(name_id, slot)) in catalog.named_roots.iter().enumerate() {
         let name = catalog.str(name_id);
-        let idx = slot.0 as usize;
-        let ordered = !name_id.is_empty() && prev_name.is_none_or(|prev| prev < name);
+        let valid = catalog.body.strings.contains(name_id)
+            && !name.is_empty()
+            && slot.0 as usize == idx
+            && prev_name.is_none_or(|prev| prev < name)
+            && directory[idx].fragment_id == name;
         prev_name = Some(name);
-        let valid = ordered
-            && match directory.get(idx) {
-                Some(info) if !seen_named_slots[idx] && info.fragment_id == name => {
-                    seen_named_slots[idx] = true;
-                    true
-                }
-                _ => false,
-            };
         if !valid {
             return Err(shard_validation_error(format!(
                 "invalid named root `{name}` at directory slot {idx}"
             )));
         }
     }
-    for (idx, info) in directory.iter().enumerate() {
-        if !seen_named_slots[idx] && !info.fragment_id.is_empty() {
+    for (idx, info) in directory.iter().enumerate().skip(catalog.named_roots.len()) {
+        if !info.fragment_id.is_empty() {
             return Err(shard_validation_error(format!(
                 "unnamed directory slot {idx} has unexpected fragment_id `{}`",
                 info.fragment_id
@@ -1524,6 +1527,30 @@ mod tests {
         empty_root.catalog.named_roots[0].0 = crate::StrId::EMPTY;
         empty_root.directory[0].fragment_id.clear();
         assert!(validate_protocol_shell(&empty_root).is_err());
+
+        // Out-of-range nonzero `StrId` in `named_roots` must also fail validation.
+        let (mut oob_root, ..) = sample_shell_and_shard();
+        oob_root.catalog.named_roots[0].0 = crate::StrId(9999);
+        oob_root.directory[0].fragment_id.clear();
+        assert!(validate_protocol_shell(&oob_root).is_err());
+
+        // Non-contiguous `named_roots` slot index must fail validation.
+        let (mut non_dense, ..) = sample_shell_and_shard();
+        non_dense.directory.insert(
+            0,
+            ShardFragmentInfo {
+                fragment_id: String::new(),
+                owner_shard: 1,
+                local_slot: 0,
+                edge_words: Vec::new(),
+                flags: 0,
+                fragment_count: 1,
+            },
+        );
+        non_dense.directory[2].local_slot = 1;
+        non_dense.catalog.named_roots[0].1 = crate::FragId(1);
+        non_dense.catalog.named_roots[1].1 = crate::FragId(2);
+        assert!(validate_protocol_shell(&non_dense).is_err());
 
         // Non-empty `fragment_id` on an unnamed directory slot must fail validation.
         let (mut unnamed_nonempty, ..) = sample_shell_and_shard();

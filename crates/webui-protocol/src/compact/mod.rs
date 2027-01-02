@@ -1072,11 +1072,12 @@ impl CompactProtocol {
         self.route_tags.get(s..e).unwrap_or(&[])
     }
 
-    /// Look up the authored string name of a global named-root slot without consulting
-    /// `body.slot_flags` (usable by both monolithic and sharded protocols).
+    /// Look up the authored string name of a fragment slot in O(1) for both named
+    /// canonical slots and unnamed synthetic slots.
+    #[inline]
     #[must_use]
-    pub fn named_slot_name(&self, slot: FragId, contiguous: bool) -> Option<&str> {
-        if slot.is_none() {
+    pub fn slot_name(&self, slot: FragId) -> Option<&str> {
+        if slot.is_none() || (self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_NAMED) == 0 {
             return None;
         }
         if let Some(&(sid, fid)) = self.named_roots.get(slot.0 as usize) {
@@ -1084,24 +1085,10 @@ impl CompactProtocol {
                 return Some(self.body.strings.get(sid));
             }
         }
-        if contiguous {
-            return None;
-        }
         self.named_roots
             .iter()
             .find(|(_, fid)| *fid == slot)
             .map(|(sid, _)| self.body.strings.get(*sid))
-    }
-
-    /// Look up the authored string name of a fragment slot in O(1) for both named
-    /// canonical slots and unnamed synthetic slots.
-    #[inline]
-    #[must_use]
-    pub fn slot_name(&self, slot: FragId) -> Option<&str> {
-        if (self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_NAMED) == 0 {
-            return None;
-        }
-        self.named_slot_name(slot, false)
     }
 
     /// Return whether a component authored a declarative Shadow DOM root.
