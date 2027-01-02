@@ -2608,6 +2608,63 @@ fn global_events_build_ssr_aot_codegen_and_unsupported_context_diagnostics() {
     );
     assert!(ep_js.contains("if(_t(_r(h,\"open\")))_cond("), "{ep_js}");
 
+    // 1d. Async `<if lazy>` body with raw HTML + descendant `<if @window:resize>` (no direct global
+    //     event on the lazy root) must emit `_dv` try/catch guards in both `_m0_r` and `_y0_r`.
+    let lazy_raw = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><lr-host></lr-host></body></html>",
+        ),
+        (
+            "lr-host/lr-host.html",
+            concat!(
+                r#"<if condition="show" lazy>"#,
+                r#"<div class="raw">{{{rawHtml}}}</div>"#,
+                r#"<if condition="inner" @window:resize="{onResize()}"><span>live</span></if>"#,
+                r#"<span w-ref="{afterRef}">ok</span>"#,
+                r#"</if>"#,
+            ),
+        ),
+        (
+            "lr-host/lr-host.ts",
+            concat!(
+                "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                "export class LrHost extends WebUIElement {\n",
+                "  @observable show = true;\n",
+                "  @observable inner = true;\n",
+                "  @observable rawHtml = '<b>hi</b>';\n",
+                "  afterRef?: HTMLElement;\n",
+                "  onResize() {}\n",
+                "}\n",
+                "LrHost.define('lr-host');\n",
+            ),
+        ),
+    ]);
+    let lr_built = build(light_options(lazy_raw.path())).expect("lazy raw-HTML global build");
+    let lazy_js = lr_built
+        .js_client_output
+        .as_ref()
+        .expect("js client output")
+        .files
+        .iter()
+        .find(|f| f.path.contains("lazy") && f.content.contains("function _m0_r("))
+        .expect("lazy chunk file with _m0_r")
+        .content
+        .as_str();
+    let m_idx = lazy_js.find("function _m0_r(").expect("lazy raw _m0_r");
+    let y_idx = lazy_js.find("function _y0_r(").expect("lazy raw _y0_r");
+    let p_idx = lazy_js.find("function _p0_r(").expect("lazy raw _p0_r");
+    assert!(
+        lazy_js[m_idx..y_idx].contains("}catch(_e){_dv(h,v,false);throw _e;}"),
+        "lazy raw _m0_r must guard descendant global listeners: {}",
+        &lazy_js[m_idx..y_idx]
+    );
+    assert!(
+        lazy_js[y_idx..p_idx].contains("}catch(_e){_dv(h,v,false);throw _e;}"),
+        "lazy raw _y0_r must guard descendant global listeners: {}",
+        &lazy_js[y_idx..p_idx]
+    );
+
     // 2. Reject `@window:*` / `@document:*` inside `<template w-inline>` body (on element & on `<if>`),
     //    even if the inline fragment is never invoked by any caller.
     let w_inline_el = create_app(&[

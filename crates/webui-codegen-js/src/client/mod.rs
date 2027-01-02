@@ -252,6 +252,7 @@ pub fn emit_client(
         owner_exported_blocks: &lazy_plan.owner_exported_blocks,
         owner_lazy: &lazy_plan.owner_lazy,
         empty_global_externals: &lazy_plan.empty_global_externals,
+        global_externals: &lazy_plan.global_externals,
         runtime_spec,
     };
     emit_component_files(&components, &comp_ctx, &mut files)?;
@@ -601,6 +602,7 @@ pub(crate) struct ComponentEmitCtx<'a> {
     pub(crate) owner_exported_blocks: &'a HashMap<String, BTreeSet<usize>>,
     pub(crate) owner_lazy: &'a HashMap<String, Vec<lazy::OwnerLazyEntry>>,
     pub(crate) empty_global_externals: &'a HashSet<String>,
+    pub(crate) global_externals: &'a HashSet<String>,
     pub(crate) runtime_spec: &'a str,
 }
 
@@ -739,6 +741,7 @@ pub(crate) fn compile_inlined_component<'a>(
             ssr_only_html,
             exported_blocks: &empty_exports,
             empty_global_externals: ctx.empty_global_externals,
+            global_externals: ctx.global_externals,
         },
         &mut state.fn_pools,
         &mut state.imports,
@@ -851,6 +854,7 @@ fn emit_component_files(
                 ssr_only_html: data.ssr_only_html,
                 exported_blocks: exported,
                 empty_global_externals: ctx.empty_global_externals,
+                global_externals: ctx.global_externals,
             },
             &mut pools,
             &mut imports,

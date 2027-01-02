@@ -92,7 +92,7 @@ Object.defineProperty(globalThis, 'window', {
 });
 
 const { _evs, _vw, _wr } = await import('./element/dom.js');
-const { _cond, _db, afterHydrateRoot, disposeView } = await import('./element/diff.js');
+const { _cond, _db, _hc, _hrg, afterHydrateRoot, disposeView } = await import('./element/diff.js');
 const { AotElement } = await import('./element.js');
 type AotView = import('./element/aot-types.js').AotView;
 
@@ -480,6 +480,255 @@ describe('AOT global event listeners (@window:* & @document:*)', () => {
       () => failingHydrateBlock.y(host, host as unknown as Node, void 0),
       /boom-in-ref/,
     );
+    assert.equal(win.listeners.length, 0);
+    assert.equal(host.$g, undefined);
+    win.dispatch('resize');
+    assert.deepEqual(host.events, []);
+  });
+
+  test('async two-row repeat hydration publishes rep before hydrating rows so row-2 failure disposes row-1 global listeners', () => {
+    const win = new MockTarget();
+    const doc = new MockDoc(win);
+    const host = new GlobalHost();
+    setOwnerDoc(host, doc);
+    setConnected(host, true);
+    const items = [{ id: 1 }, { id: 2 }];
+    (host as unknown as { items: typeof items }).items = items;
+
+    let refWrites = 0;
+    Object.defineProperty(host, 'rowRef', {
+      configurable: true,
+      set() {
+        refWrites++;
+        if (refWrites === 2) throw new Error('boom-on-row-2');
+      },
+    });
+
+    interface FakeNode {
+      nodeType: number;
+      data?: string;
+      parentNode: FakeNode | null;
+      firstChild: FakeNode | null;
+      nextSibling: FakeNode | null;
+      removeChild?: (n: FakeNode) => FakeNode;
+    }
+    const mkComment = (data: string): FakeNode => ({
+      nodeType: 8,
+      data,
+      parentNode: null,
+      firstChild: null,
+      nextSibling: null,
+    });
+    const mkElem = (): FakeNode => ({
+      nodeType: 1,
+      parentNode: null,
+      firstChild: null,
+      nextSibling: null,
+    });
+    const link = (children: FakeNode[]): FakeNode => {
+      const parent: FakeNode = {
+        nodeType: 1,
+        parentNode: null,
+        firstChild: children[0] ?? null,
+        nextSibling: null,
+        removeChild(n) {
+          const i = children.indexOf(n);
+          if (i >= 0) children.splice(i, 1);
+          n.parentNode = null;
+          parent.firstChild = children[0] ?? null;
+          for (let j = 0; j < children.length; j++) children[j].nextSibling = children[j + 1] ?? null;
+          return n;
+        },
+      };
+      for (let i = 0; i < children.length; i++) {
+        children[i].parentNode = parent;
+        children[i].nextSibling = children[i + 1] ?? null;
+      }
+      return parent;
+    };
+
+    // Row spec: attaches `@window:resize` and writes `host.rowRef` (which throws on row 2).
+    const rowSpec = _db(
+      0,
+      0,
+      [0, 0, 0, 0, 0, 0, 0, [_wr, [-3, 'resize', 'onResize', 1, 0], 0, 'rowRef']],
+    );
+
+    // 1. `_by` data-driven async hydration (`drainingHydrate === false`, matching `<if lazy>` hydration):
+    const rs = mkComment('wc');
+    const rfStart = mkComment('wr');
+    const item0 = mkComment('wi');
+    const el0 = mkElem();
+    const item1 = mkComment('wi');
+    const el1 = mkElem();
+    const rfEnd = mkComment('/wr');
+    const re = mkComment('/wc');
+    const parent = link([rs, rfStart, item0, el0, item1, el1, rfEnd, re]);
+
+    const lazyParent = _db(
+      0,
+      0,
+      [
+        0, 0, [1], 0, 0, 0, 0, 0,
+        [1, rowSpec, 'item', 0, 0, -1, 'items', 0],
+      ],
+    );
+
+    assert.throws(
+      () => lazyParent.y(host, parent as unknown as Node, void 0, rs as unknown as Node, re as unknown as Node),
+      /boom-on-row-2/,
+    );
+    // Row 0's global listener MUST have been disposed when row 1 threw!
+    assert.equal(win.listeners.length, 0);
+    assert.equal(host.$g, undefined);
+    win.dispatch('resize');
+    assert.deepEqual(host.events, []);
+
+    // 2. `_hrg` (raw-HTML emitted `_y` path) with parent try/catch `disposeView`:
+    refWrites = 0;
+    const rs2 = mkComment('wc');
+    const rfStart2 = mkComment('wr');
+    const i20 = mkComment('wi');
+    const e20 = mkElem();
+    const i21 = mkComment('wi');
+    const e21 = mkElem();
+    const rfEnd2 = mkComment('/wr');
+    const re2 = mkComment('/wc');
+    const parent2 = link([rs2, rfStart2, i20, e20, i21, e21, rfEnd2, re2]);
+
+    const v2 = _vw(parent2 as unknown as ParentNode & Node, void 0, void 0, 0, 0, 1, () => {});
+    const marker = {
+      start: rfStart2 as unknown as Comment,
+      end: rfEnd2 as unknown as Comment,
+      items: [i20 as unknown as Comment, i21 as unknown as Comment],
+    };
+    assert.throws(() => {
+      try {
+        _hrg(
+          host,
+          v2,
+          0,
+          rowSpec,
+          'item',
+          0 as unknown as import('./element/aot-types.js').AotKeyFn,
+          marker,
+          [],
+          parent2 as unknown as Node,
+          void 0,
+          rs2 as unknown as Node,
+          re2 as unknown as Node,
+          0,
+          -1,
+          'items',
+          items,
+          [],
+        );
+      } catch (err) {
+        disposeView(host, v2, false);
+        throw err;
+      }
+    }, /boom-on-row-2/);
+    assert.equal(win.listeners.length, 0);
+    assert.equal(host.$g, undefined);
+    win.dispatch('resize');
+    assert.deepEqual(host.events, []);
+  });
+
+  test('failed async lazy raw-HTML mount and hydration dispose descendant global listeners via parent catch guard', () => {
+    const win = new MockTarget();
+    const doc = new MockDoc(win);
+    (doc as unknown as { createDocumentFragment: () => unknown }).createDocumentFragment = () => ({
+      nodeType: 11,
+      firstChild: null,
+      ownerDocument: doc,
+    });
+    const host = new GlobalHost();
+    setOwnerDoc(host, doc);
+    setConnected(host, true);
+
+    const childGlobalSpec = _db(
+      0,
+      0,
+      [0, 0, 0, 0, 0, 0, 0, [-3, 'resize', 'onResize', 1, 0]],
+    );
+
+    // 1. Failed lazy raw-HTML mount: parent has no direct global events, child <if> mounts `@window:resize`,
+    //    then a later condition getter throws inside the parent's initial patch -> parent catch disposes child.
+    let getterThrows = true;
+    Object.defineProperty(host, 'secondCond', {
+      configurable: true,
+      get() {
+        if (getterThrows) throw new Error('boom-in-second-cond');
+        return false;
+      },
+    });
+    const parentMountView = _vw(host as unknown as ParentNode & Node, void 0, void 0, 0, 2, 0, () => {});
+    const anchor = {
+      nodeType: 8,
+      parentNode: {
+        insertBefore() {},
+        removeChild() {},
+      },
+      nextSibling: null,
+    } as unknown as Comment;
+    parentMountView.cd[0] = anchor;
+    assert.throws(() => {
+      try {
+        _cond(host, parentMountView, 0, true, childGlobalSpec, false);
+        assert.equal(win.listeners.length, 1);
+        void (host as unknown as { secondCond: boolean }).secondCond;
+      } catch (err) {
+        disposeView(host, parentMountView, false);
+        throw err;
+      }
+    }, /boom-in-second-cond/);
+    assert.equal(win.listeners.length, 0);
+    assert.equal(host.$g, undefined);
+    win.dispatch('resize');
+    assert.deepEqual(host.events, []);
+
+    // 2. Failed lazy raw-HTML hydration: child <if> hydrates `@window:resize`, then a later ref setter throws
+    //    -> parent catch disposes child.
+    getterThrows = false;
+    Object.defineProperty(host, 'afterRef', {
+      configurable: true,
+      set() {
+        throw new Error('boom-in-after-ref');
+      },
+    });
+    const parentHydrateView = _vw(host as unknown as ParentNode & Node, void 0, void 0, 0, 1, 0, () => {});
+    const cs = { nodeType: 8, data: 'wc', parentNode: null as unknown, nextSibling: null as unknown };
+    const span = { nodeType: 1, parentNode: null as unknown, nextSibling: null as unknown };
+    const ce = { nodeType: 8, data: '/wc', parentNode: null as unknown, nextSibling: null as unknown };
+    const pNode = { nodeType: 1, firstChild: cs, removeChild() {} };
+    cs.parentNode = span.parentNode = ce.parentNode = pNode;
+    cs.nextSibling = span;
+    span.nextSibling = ce;
+
+    assert.throws(() => {
+      try {
+        _hc(
+          host,
+          parentHydrateView,
+          0,
+          childGlobalSpec,
+          [cs as unknown as Comment, ce as unknown as Comment],
+          [],
+          pNode as unknown as Node,
+          void 0,
+          void 0,
+          null,
+          0,
+          -1,
+          [],
+        );
+        assert.equal(win.listeners.length, 1);
+        (host as unknown as { afterRef: unknown }).afterRef = span;
+      } catch (err) {
+        disposeView(host, parentHydrateView, false);
+        throw err;
+      }
+    }, /boom-in-after-ref/);
     assert.equal(win.listeners.length, 0);
     assert.equal(host.$g, undefined);
     win.dispatch('resize');

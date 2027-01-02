@@ -1069,8 +1069,8 @@ export function _hrf(
   if (!target) return;
   const rep = _rf(spec, keyFn, target[0], target[1], col, scope);
   if (vp) { rep.vp = vp; if (vs) rep.vs = vs; if (vsk) rep.vsk = vsk; }
-  hydrateRepeatCommon(host, rep, marker, target[0], Array.isArray(resolved) ? resolved : EMPTY_ITEMS, hasCol ?? host.$k(col, scope), stale);
   owner.rp[idx] = rep;
+  hydrateRepeatCommon(host, rep, marker, target[0], Array.isArray(resolved) ? resolved : EMPTY_ITEMS, hasCol ?? host.$k(col, scope), stale);
 }
 
 /** Extract inner `<!--wr-->` range from a fused `<if><for>` SSR `<!--wc-->`..`<!--/wc-->` pair. */
@@ -1104,8 +1104,8 @@ export function _hrg(
   if (!target) return;
   const rep = _rg(spec, itemVar, keyFn, target[0], target[1], scope, owner, col);
   if (vp) { rep.vp = vp; if (vs) rep.vs = vs; if (vsk) rep.vsk = vsk; }
-  hydrateRepeatCommon(host, rep, marker, target[0], Array.isArray(resolved) ? resolved : EMPTY_ITEMS, host.$k(col, scope), stale);
   owner.rp[idx] = rep;
+  hydrateRepeatCommon(host, rep, marker, target[0], Array.isArray(resolved) ? resolved : EMPTY_ITEMS, host.$k(col, scope), stale);
 }
 
 // ── OSR-Friendly Single-Pass Leaf Fast Path ─────────────────────────
@@ -1870,8 +1870,8 @@ function _by(
                 ? _rg(reps[i + 1] as AotBlockSpec, reps[i + 2] as string, reps[i + 3] as AotKeyFn, target[0], target[1], s, v, col)
                 : _rf(reps[i + 1] as AotLeafSpec, reps[i + 3] as AotKeyFn, target[0], target[1], col, s);
               if (vp && vpAt) (vp[0] as VpHookFn)(rep, e, rt, vp, vpAt);
-              hydrateRepeatCommon(h, rep, mk, target[0], Array.isArray(val) ? val : EMPTY_ITEMS, hasCol ?? h.$k(col, s), st);
               v.rp[ri] = rep;
+              hydrateRepeatCommon(h, rep, mk, target[0], Array.isArray(val) ? val : EMPTY_ITEMS, hasCol ?? h.$k(col, s), st);
             }
           }
         }

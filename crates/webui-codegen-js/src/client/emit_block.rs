@@ -284,6 +284,7 @@ struct CompEmitCtx<'a> {
     external_blocks: &'a HashMap<String, String>,
     owner_blocks: Option<&'a [BlockMeta]>,
     empty_global_externals: &'a HashSet<String>,
+    global_externals: &'a HashSet<String>,
     imports: &'a mut RuntimeImports,
     pools: &'a mut SharedFnPools,
     /// Tracks which local blocks `0..meta.blocks.len()` have already been emitted
@@ -538,6 +539,83 @@ pub(crate) struct LazyFragmentEmitSpec<'a> {
     pub(crate) external_blocks: &'a HashMap<String, String>,
     pub(crate) owner_blocks: Option<&'a [BlockMeta]>,
     pub(crate) empty_global_externals: &'a HashSet<String>,
+    pub(crate) global_externals: &'a HashSet<String>,
+}
+
+fn push_global_child_ref(
+    target: &BlockRef,
+    stack: &mut Vec<(bool, usize)>,
+    visited_local: &mut [bool],
+    visited_owner: &mut [bool],
+    global_externals: &HashSet<String>,
+) -> bool {
+    match target {
+        BlockRef::Local(bi) => {
+            if let Some(seen) = visited_local.get_mut(*bi) {
+                if !*seen {
+                    *seen = true;
+                    stack.push((false, *bi));
+                }
+            }
+            false
+        }
+        BlockRef::Owner(bi) => {
+            if let Some(seen) = visited_owner.get_mut(*bi) {
+                if !*seen {
+                    *seen = true;
+                    stack.push((true, *bi));
+                }
+            }
+            false
+        }
+        BlockRef::External(id) => global_externals.contains(id.as_str()),
+    }
+}
+
+/// Iteratively checks whether `root` or any reachable descendant conditional/repeat block
+/// binds a `@window:*` or `@document:*` global listener.
+pub(crate) fn block_tree_has_global_events(
+    root: &BlockMeta,
+    local_blocks: &[BlockMeta],
+    owner_blocks: Option<&[BlockMeta]>,
+    global_externals: &HashSet<String>,
+) -> bool {
+    if root.has_global_events() {
+        return true;
+    }
+    let mut stack: Vec<(bool, usize)> = Vec::new();
+    let mut visited_local = vec![false; local_blocks.len()];
+    let mut visited_owner = vec![false; owner_blocks.map_or(0, <[BlockMeta]>::len)];
+    let mut cur = Some(root);
+    while let Some(block) = cur {
+        if block.has_global_events() {
+            return true;
+        }
+        let child_targets = block
+            .conds
+            .iter()
+            .map(|c| &c.target)
+            .chain(block.repeats.iter().map(|r| &r.target));
+        for target in child_targets {
+            if push_global_child_ref(
+                target,
+                &mut stack,
+                &mut visited_local,
+                &mut visited_owner,
+                global_externals,
+            ) {
+                return true;
+            }
+        }
+        cur = stack.pop().and_then(|(is_owner, bi)| {
+            if is_owner {
+                owner_blocks.and_then(|bs| bs.get(bi))
+            } else {
+                local_blocks.get(bi)
+            }
+        });
+    }
+    false
 }
 
 /// Emit a standalone lazy `<if lazy>` body descriptor (`const _b0_r = ...;`
@@ -566,6 +644,7 @@ pub(crate) fn emit_lazy_fragment(
         external_blocks: spec.external_blocks,
         owner_blocks: spec.owner_blocks,
         empty_global_externals: spec.empty_global_externals,
+        global_externals: spec.global_externals,
         imports,
         pools,
         emitted_blocks: vec![false; meta.blocks.len()],
@@ -648,6 +727,7 @@ pub(crate) struct ComponentEmitSpec<'a> {
     pub(crate) ssr_only_html: bool,
     pub(crate) exported_blocks: &'a BTreeSet<usize>,
     pub(crate) empty_global_externals: &'a HashSet<String>,
+    pub(crate) global_externals: &'a HashSet<String>,
 }
 
 /// Emit all helper functions, block descriptors, and the top-level component
@@ -661,6 +741,7 @@ pub(crate) fn emit_component(
     imports: &mut RuntimeImports,
 ) -> Result<(), CodegenError> {
     let empty_global_externals = HashSet::new();
+    let global_externals = HashSet::new();
     let mut pools = SharedFnPools::default();
     pools.add_ref_blocks(meta);
     let mut body = String::with_capacity(2048);
@@ -672,6 +753,7 @@ pub(crate) fn emit_component(
             ssr_only_html,
             exported_blocks,
             empty_global_externals: &empty_global_externals,
+            global_externals: &global_externals,
         },
         &mut pools,
         imports,
@@ -706,6 +788,7 @@ pub(crate) fn emit_component_indexed(
         external_blocks: &empty_externals,
         owner_blocks: None,
         empty_global_externals: spec.empty_global_externals,
+        global_externals: spec.global_externals,
         imports,
         pools,
         emitted_blocks: vec![false; spec.meta.blocks.len()],
@@ -2171,6 +2254,15 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         Ok(buf)
     }
 
+    fn subtree_has_global_events(&self) -> bool {
+        block_tree_has_global_events(
+            self.block,
+            &self.ctx.meta.blocks,
+            self.ctx.owner_blocks,
+            self.ctx.global_externals,
+        )
+    }
+
     fn empty_global_cond_indices(&self) -> Vec<usize> {
         let mut out = Vec::new();
         for &orig_ci in &self.fusion.active_conds {
@@ -2770,7 +2862,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         if !self.share_wire {
             self.emit_assign_attr_targets(&mut mount_body, can_unroll, "_r");
         }
-        let guard_global_mount = block.has_global_events();
+        let guard_global_mount = self.subtree_has_global_events();
         if guard_global_mount {
             self.ctx.imports.need("_dv");
             mount_body.push_str("  try{\n");
@@ -3205,7 +3297,7 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             body.push('\n');
         }
 
-        let guard_global_hydrate = block.has_global_events();
+        let guard_global_hydrate = self.subtree_has_global_events();
         if guard_global_hydrate {
             self.ctx.imports.need("_dv");
         }
@@ -6616,6 +6708,7 @@ mod tests {
         let exports = BTreeSet::new();
         let externals = HashMap::new();
         let empty_global_externals = HashSet::new();
+        let global_externals = HashSet::new();
         let mut pools = SharedFnPools::default();
         assert!(emit_component_indexed(
             &mut combined,
@@ -6625,6 +6718,7 @@ mod tests {
                 ssr_only_html: false,
                 exported_blocks: &exports,
                 empty_global_externals: &empty_global_externals,
+                global_externals: &global_externals,
             },
             &mut pools,
             &mut imports,
@@ -6638,6 +6732,7 @@ mod tests {
                 ssr_only_html: false,
                 exported_blocks: &exports,
                 empty_global_externals: &empty_global_externals,
+                global_externals: &global_externals,
             },
             &mut pools,
             &mut imports,
@@ -6651,6 +6746,7 @@ mod tests {
                 external_blocks: &externals,
                 owner_blocks: None,
                 empty_global_externals: &empty_global_externals,
+                global_externals: &global_externals,
             },
             &mut pools,
             &mut imports,
@@ -6985,6 +7081,7 @@ mod tests {
         };
         let mut empty_global_externals = HashSet::new();
         empty_global_externals.insert("host::lazy:@0".to_owned());
+        let global_externals = empty_global_externals.clone();
         let mut out = String::new();
         let mut imports = RuntimeImports::default();
         let exports = BTreeSet::new();
@@ -6997,6 +7094,7 @@ mod tests {
                 ssr_only_html: false,
                 exported_blocks: &exports,
                 empty_global_externals: &empty_global_externals,
+                global_externals: &global_externals,
             },
             &mut pools,
             &mut imports,
@@ -7010,6 +7108,116 @@ mod tests {
         assert!(
             out.contains("_cond(h,v,1,true,\"host::lazy:@0\",true);"),
             "empty lazy global-event <if> must be primed in _ah: {out}"
+        );
+    }
+
+    #[test]
+    fn guards_raw_html_lazy_mount_and_hydrate_when_only_descendant_has_global_events() {
+        // Parent lazy fragment root uses raw HTML (`tx` with `raw = true`) and has NO direct
+        // global events, while child block `b[0]` binds `@window:resize`.
+        let json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["rawHtml", "inner"],
+            "tr": ["rawHtml", "inner"],
+            "tx": [[[1, 0, 0], [0], 1]],
+            "c": [[[[0], [1]], 0, [0, 0, 1]]],
+            "dp": {
+                "rawHtml": [-1],
+                "inner": [0]
+            },
+            "b": [
+                {
+                    "h": "<span>child</span>",
+                    "l": [2, 0],
+                    "eg": [
+                        ["resize", [["onResize", [], -3]]]
+                    ]
+                }
+            ]
+        }"#;
+        let Ok(meta) = parse_component_meta("lazy-raw", json) else {
+            panic!("expected valid meta");
+        };
+        let externals = HashMap::new();
+        let empty_global_externals = HashSet::new();
+        let global_externals = HashSet::new();
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let mut pools = SharedFnPools::default();
+        assert!(emit_lazy_fragment(
+            &mut out,
+            &LazyFragmentEmitSpec {
+                meta: &meta,
+                root_start_ns: HtmlStartNs::Html,
+                external_blocks: &externals,
+                owner_blocks: None,
+                empty_global_externals: &empty_global_externals,
+                global_externals: &global_externals,
+            },
+            &mut pools,
+            &mut imports,
+        )
+        .is_ok());
+
+        let m_idx = out.find("function _m0_r(").expect("raw-HTML _m0_r");
+        let y_idx = out.find("function _y0_r(").expect("raw-HTML _y0_r");
+        let p_idx = out.find("function _p0_r(").expect("raw-HTML _p0_r");
+        let mount_fn = &out[m_idx..y_idx];
+        let hydrate_fn = &out[y_idx..p_idx];
+        assert!(
+            mount_fn.contains("}catch(_e){_dv(h,v,false);throw _e;}"),
+            "expected _dv catch guard in raw-HTML _m0_r when descendant has global events: {mount_fn}"
+        );
+        assert!(
+            hydrate_fn.contains("}catch(_e){_dv(h,v,false);throw _e;}"),
+            "expected _dv catch guard in raw-HTML _y0_r when descendant has global events: {hydrate_fn}"
+        );
+
+        // Negative control: raw-HTML lazy fragment with NO global events anywhere must NOT emit `_dv` guard.
+        let plain_json = r#"{
+            "v": 8,
+            "h": "<div></div>",
+            "l": [2, 0],
+            "p": ["rawHtml", "inner"],
+            "tr": ["rawHtml", "inner"],
+            "tx": [[[1, 0, 0], [0], 1]],
+            "c": [[[[0], [1]], 0, [0, 0, 1]]],
+            "dp": {
+                "rawHtml": [-1],
+                "inner": [0]
+            },
+            "b": [
+                {
+                    "h": "<span>child</span>",
+                    "l": [2, 0]
+                }
+            ]
+        }"#;
+        let Ok(plain_meta) = parse_component_meta("lazy-plain", plain_json) else {
+            panic!("expected valid plain meta");
+        };
+        let mut plain_out = String::new();
+        let mut plain_imports = RuntimeImports::default();
+        let mut plain_pools = SharedFnPools::default();
+        assert!(emit_lazy_fragment(
+            &mut plain_out,
+            &LazyFragmentEmitSpec {
+                meta: &plain_meta,
+                root_start_ns: HtmlStartNs::Html,
+                external_blocks: &externals,
+                owner_blocks: None,
+                empty_global_externals: &empty_global_externals,
+                global_externals: &global_externals,
+            },
+            &mut plain_pools,
+            &mut plain_imports,
+        )
+        .is_ok());
+        assert!(
+            !plain_out.contains("_dv("),
+            "plain raw-HTML block without global events must not emit _dv guard: {plain_out}"
         );
     }
 }
