@@ -88,8 +88,6 @@ fn arb_component_data() -> impl Strategy<Value = ComponentData> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
     #[test]
     fn component_data_optional_zero_and_fields_roundtrip(comp in arb_component_data()) {
         let mut protocol = WebUIProtocol::default();
