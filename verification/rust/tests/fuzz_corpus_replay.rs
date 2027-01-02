@@ -145,11 +145,33 @@ fn replay_fuzz_css_minify_corpus() {
 
 #[test]
 fn replay_fuzz_json_tape_corpus() {
-    let seeds = corpus_files("fuzz_json_tape");
+    let mut seeds = corpus_files("fuzz_json_tape");
     assert!(!seeds.is_empty(), "expected json_tape fuzz seeds");
+    // Explicit escape-boundary, surrogate-pair, and malformed-string cases.
+    for extra in [
+        r#""""#,
+        r#""\u0000\u007f\u0080\u07ff\u0800\uffff\ud83d\ude42""#,
+        r#""prefix\"\\\/\b\f\n\r\tsuffix""#,
+        r#""\ud800""#,
+        r#""\udc00""#,
+        r#""\ud83d\u0041""#,
+        r#""\u123""#,
+        r#""unterminated"#,
+        r#""\n" "#,
+    ] {
+        seeds.push(extra.as_bytes().to_vec());
+    }
     let mut buf = JsonTapeBuf::new();
+    let mut scratch = String::new();
     for data in seeds {
         if let Ok(input) = std::str::from_utf8(&data) {
+            let unescaped = webui_state::unescape_json_string(input);
+            let into =
+                webui_state::unescape_json_string_into(input, &mut scratch).map(str::to_owned);
+            let counted = webui_state::decoded_json_string_len(input);
+            assert_eq!(into, unescaped);
+            assert_eq!(counted, unescaped.map(|s| s.len()));
+
             let tape_res = buf.parse(input);
             let serde_res = serde_json::from_str::<Value>(input);
             if let (Ok(tape), Ok(val)) = (tape_res, serde_res) {

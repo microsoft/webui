@@ -66,7 +66,15 @@ fn arb_component_data() -> impl Strategy<Value = ComponentData> {
         ".{0,32}",
     )
         .prop_map(
-            |(uses_shadow_dom, navigation_mode, css_strategy, hydration_mode, hydration_keys, navigation_keys, css)| {
+            |(
+                uses_shadow_dom,
+                navigation_mode,
+                css_strategy,
+                hydration_mode,
+                hydration_keys,
+                navigation_keys,
+                css,
+            )| {
                 ComponentData {
                     template: String::new(),
                     css,
