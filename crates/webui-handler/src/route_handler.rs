@@ -1268,6 +1268,7 @@ impl Protocol {
     fn request_index(&self) -> RequestProtocolIndex<'_> {
         RequestProtocolIndex {
             style_resource_index: self.style_resource_index(),
+            style_chunk_index: self.style_chunk_index(),
             route_index: self.route_index(),
             active_lazy: None,
             #[cfg(feature = "shards")]
@@ -1282,6 +1283,7 @@ impl Protocol {
     ) -> RequestProtocolIndex<'a> {
         RequestProtocolIndex {
             style_resource_index: self.style_resource_index(),
+            style_chunk_index: self.style_chunk_index(),
             route_index: self.route_index(),
             active_lazy: None,
             resident,
@@ -1301,6 +1303,7 @@ struct ProtocolIndex {
     /// Authored route template patterns compiled once.
     pub route_index: CompiledRouteIndex,
     style_resource_index: HashMap<String, u32>,
+    style_chunk_index: HashMap<String, u32>,
 }
 
 struct ComponentAssets<'a> {
@@ -1723,16 +1726,13 @@ impl Serialize for BorrowedStyleClosures<'_> {
     }
 }
 
-pub(crate) fn collect_borrowed_component_style_delta<'a, S>(
+pub(crate) fn collect_borrowed_component_style_delta<'a>(
     protocol: &'a CompactProtocol,
     roots: impl IntoIterator<Item = &'a str>,
     style_inventory: &[u8],
     style_resource_index: &HashMap<String, u32>,
-    chunk_index: &HashMap<S, u32>,
-) -> Result<BorrowedComponentStyleDelta<'a>, HandlerError>
-where
-    S: std::borrow::Borrow<str> + Eq + std::hash::Hash,
-{
+    chunk_index: &HashMap<String, u32>,
+) -> Result<BorrowedComponentStyleDelta<'a>, HandlerError> {
     if protocol.style_closures.is_empty() {
         if protocol
             .components
@@ -1752,6 +1752,23 @@ where
         .filter(|root| is_style_root(protocol, root))
         .filter(|root| seen_roots.insert(*root))
         .collect();
+    collect_style_delta(
+        protocol,
+        roots,
+        style_inventory,
+        style_resource_index,
+        chunk_index,
+    )
+}
+
+// Share the closure walk across buffered, streaming and partial root iterators.
+fn collect_style_delta<'a>(
+    protocol: &'a CompactProtocol,
+    roots: Vec<&'a str>,
+    style_inventory: &[u8],
+    style_resource_index: &HashMap<String, u32>,
+    chunk_index: &HashMap<String, u32>,
+) -> Result<BorrowedComponentStyleDelta<'a>, HandlerError> {
     if roots.is_empty() {
         return Ok(BorrowedComponentStyleDelta::empty(protocol.css_strategy));
     }
@@ -1845,7 +1862,7 @@ where
     })
 }
 
-pub(crate) fn is_style_root(protocol: &CompactProtocol, root: &str) -> bool {
+fn is_style_root(protocol: &CompactProtocol, root: &str) -> bool {
     protocol.client_fragment(root).is_none_or(|fragment| {
         fragment.entry
             && protocol
@@ -2055,6 +2072,7 @@ impl ProtocolIndex {
         Self {
             component_index: build_component_index(protocol),
             style_resource_index: build_style_resource_index(protocol),
+            style_chunk_index: protocol.style_chunk_index_owned(),
             route_index: CompiledRouteIndex::new(protocol),
         }
     }
@@ -2066,6 +2084,7 @@ impl ProtocolIndex {
             } else {
                 &self.style_resource_index
             },
+            style_chunk_index: &self.style_chunk_index,
             route_index: &self.route_index,
             active_lazy: None,
             #[cfg(feature = "shards")]
@@ -2076,6 +2095,7 @@ impl ProtocolIndex {
 
 struct RequestProtocolIndex<'a> {
     style_resource_index: &'a HashMap<String, u32>,
+    style_chunk_index: &'a HashMap<String, u32>,
     route_index: &'a CompiledRouteIndex,
     active_lazy: Option<&'a crate::lazy::LazySelection<'a>>,
     #[cfg(feature = "shards")]
@@ -5098,8 +5118,8 @@ fn render_partial_indexed_with_state<'a>(
         all_resolved_tags.extend(entry.cache_tags.iter().cloned());
     }
 
-    let tag_refs: Vec<&str> = component_ids.iter().map(String::as_str).collect();
-    let assets = collect_component_assets(protocol, &tag_refs, &client_style_inventory, index)?;
+    let assets =
+        collect_component_assets(protocol, &component_ids, &client_style_inventory, index)?;
     let style_inv = borrowed_style_inventory(&assets.component_styles, index.style_resource_index)?;
 
     let cache_tags = if all_resolved_tags.is_empty() {
@@ -5387,11 +5407,10 @@ fn render_action_response_indexed(
 /// Shared helper: collect style metadata, FAST legacy templates, and scriptless static-host tags.
 fn collect_component_assets<'a>(
     protocol: &'a CompactProtocol,
-    tags: &[&str],
+    tags: &[String],
     client_style_inventory: &[u8],
-    index: &mut RequestProtocolIndex<'_>,
+    index: &RequestProtocolIndex<'_>,
 ) -> Result<ComponentAssets<'a>, HandlerError> {
-    let chunk_index = protocol.style_chunk_index();
     let borrowed_tags: Vec<&'a str> = tags
         .iter()
         .filter_map(|tag| {
@@ -5412,7 +5431,7 @@ fn collect_component_assets<'a>(
         borrowed_tags.iter().copied(),
         client_style_inventory,
         index.style_resource_index,
-        &chunk_index,
+        index.style_chunk_index,
     )?;
     let mut templates = Vec::new();
     let mut static_hosts = Vec::new();
@@ -7811,7 +7830,7 @@ mod tests {
             serde_json::json!({}),
             "the exact style-resource inventory should suppress a registered chunk"
         );
-        let chunk_index = protocol.style_chunk_index();
+        let chunk_index = protocol.style_chunk_index_owned();
         let borrowed = collect_borrowed_component_style_delta(
             &protocol,
             ["index.html"],
@@ -7915,7 +7934,7 @@ mod tests {
                 &style_index,
             )
             .unwrap();
-            let chunk_index = protocol.style_chunk_index();
+            let chunk_index = protocol.style_chunk_index_owned();
             let borrowed = collect_borrowed_component_style_delta(
                 &protocol,
                 ["index.html"],
@@ -7992,6 +8011,16 @@ mod tests {
             styles["resources"]["_chunk-a-card-2"].is_object(),
             "the closure carries the chunk itself, not a dependency on another closure"
         );
+
+        let handler = Protocol::from_compact(protocol);
+        let index = handler.request_index();
+        let roots = ["lazy-panel".to_owned()];
+        let assets = collect_component_assets(handler.protocol(), &roots, &[], &index).unwrap();
+        assert_eq!(assets.component_styles.to_serde_value(), styles);
+        let mut known = Vec::new();
+        set_component(&mut known, index.style_resource_index["_chunk-a-card-2"]);
+        let delta = collect_component_assets(handler.protocol(), &roots, &known, &index).unwrap();
+        assert!(!delta.component_styles.has_resources());
     }
 
     /// A member with no covering chunk still delivers its own stylesheet.

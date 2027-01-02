@@ -80,13 +80,12 @@ impl Protocol {
         let document = self.protocol();
         let components = self.component_index();
         let style_index = self.style_resource_index();
-        let chunk_index = document.style_chunk_index();
         let styles = route_handler::collect_borrowed_component_style_delta(
             document,
             component_ids.iter().copied(),
             &[],
             style_index,
-            &chunk_index,
+            self.style_chunk_index(),
         )?;
         let link_hrefs: Vec<String> = styles.link_hrefs().into_iter().map(str::to_owned).collect();
         let mut style_bits = Vec::new();
@@ -151,7 +150,7 @@ impl<'a> Pack<'a> {
         let selected = collect_resources(protocol, root)?;
         let components = protocol.component_index();
         let style_index = protocol.style_resource_index();
-        let chunk_index = document.style_chunk_index();
+        let chunk_index = protocol.style_chunk_index();
 
         // The owner and its eager closure (plus any shared pack chunks) provide these resources.
         let mut owned = Vec::new();
@@ -165,7 +164,7 @@ impl<'a> Pack<'a> {
             owner.iter().copied().chain(excluded.iter().copied()),
             &[],
             style_index,
-            &chunk_index,
+            chunk_index,
         )?;
         let mut owned_styles = Vec::new();
         for name in owner_styles.resource_names() {
@@ -178,7 +177,7 @@ impl<'a> Pack<'a> {
             selected.iter().copied(),
             &owned_styles,
             style_index,
-            &chunk_index,
+            chunk_index,
         )?;
         let mut style_bits = Vec::new();
         for name in styles.resource_names() {
