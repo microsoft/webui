@@ -1038,13 +1038,9 @@ export class LiveTranscript extends WebUIElement {
     return stream;
   }
 
-  protected override hydratedCallback(): void {
-    this.ensureStream();
-  }
-
   override connectedCallback(): void {
     super.connectedCallback();
-    if (this.outputEl) this.ensureStream();
+    this.ensureStream();
   }
 
   pushChunk(delta: string): void {
@@ -1319,36 +1315,72 @@ elements in place:
 Changes to `@observable` properties update their bindings without requiring a
 server round trip. Event handlers can still call your backend when needed.
 
+### Component lifecycle, `$signal`, and cleanup return
+
+`WebUIElement.define(tagName)` gates overridden `connectedCallback()`,
+`disconnectedCallback()`, and `connectedMoveCallback()` methods so authored
+lifecycle code always runs against hydrated DOM and stays strictly symmetric
+across disconnects and reconnects (classes that do not override these methods
+stay on the unwrapped zero-overhead base prototype):
+
+- **`connectedCallback(): void | (() => void)`** runs only after the component
+  is connected and hydrated (synchronously on client/eager SSR mounts, or upon
+  activation for lazy, ancestor-barrier, streamed, or stylesheet-gated mounts)
+  and re-runs on every subsequent reconnect (same-turn reattach, post-teardown
+  remount, or `insertBefore()` reparenting). Calling `super.connectedCallback()`
+  remains supported as a safe idempotent no-op.
+- **`this.$signal: AbortSignal`** is allocated lazily on first connected read
+  (0 bytes when unused) and aborted automatically on disconnect or `$destroy()`
+  before cleanup and `disconnectedCallback()`. Reading `$signal` while detached
+  returns a shared pre-aborted `AbortSignal`.
+- **Optional cleanup return:** returning a `() => void` function from
+  `connectedCallback()` runs that cleanup automatically on disconnect (after
+  `$signal` aborts and before authored `disconnectedCallback()`).
+- **`disconnectedCallback()`** is strictly 1:1 paired with live connections and
+  never runs unpaired if a deferred element detaches before hydrating.
+- **`connectedMoveCallback()`** runs on atomic `moveBefore()` moves while
+  keeping `$signal` live and skipping disconnect/connect churn.
+- **`hydratedCallback()`** runs once per instance immediately before the first
+  `connectedCallback()` and is never retried on reconnect.
+
+```ts
+export class ResizeWatcher extends WebUIElement {
+  panel!: HTMLDivElement;
+
+  override connectedCallback(): () => void {
+    window.addEventListener('resize', this.onResize, { signal: this.$signal });
+    const ro = new ResizeObserver(() => this.measure());
+    ro.observe(this.panel);
+    return () => ro.disconnect();
+  }
+
+  private onResize = (): void => { this.measure(); };
+  private measure(): void { /* read this.panel */ }
+}
+```
+
 ### Setting observable state during setup
 
 The server owns the first paint, and the framework **trusts** the HTML it
 produced. Hydration wires bindings to the existing DOM instead of re-rendering
-it. A value you write *before hydration finishes*, in an `@observable` field
-initializer, the `constructor`, or before you call `super.connectedCallback()`,
-updates the property's backing field but cannot touch the DOM yet, so it is
-dropped. The property can then disagree with what is on screen.
+it. A value you write *before hydration finishes*—in an `@observable` field
+initializer or the `constructor`—updates the property's backing field but cannot
+touch the DOM yet, so it is dropped. The property can then disagree with what is
+on screen.
 
 Development builds warn when the framework detects a mismatch:
 
 ```
-[WebUI] Hydration mismatch on <my-counter>: "count" changed at or before
-super.connectedCallback() to a value that differs from the server-rendered DOM…
+[WebUI] Hydration mismatch on <my-counter>: "count" changed before hydration to
+a value that differs from the server-rendered DOM…
 ```
 
 Follow these rules to stay correct:
 
 - **A value that must appear in the first render belongs in the SSR state.** Provide it in the JSON state so the server renders it; the client then hydrates against a matching DOM.
-- **Assign post-hydration state from `hydratedCallback()`**, where
-  `@observable` writes flow through live bindings on ordinary, streamed, and
-  client-created components.
-
-On a normal buffered page or client-created mount,
-`super.connectedCallback()` hydrates synchronously. A progressive streaming host
-can connect while its checkpoint or generated parent span is incomplete, so the
-same call returns while hydration is still deferred. `hydratedCallback()` is the
-cross-mode lifecycle: WebUI invokes it synchronously exactly once after the
-first successful hydration or mount. Its once-latch is set before author code,
-so reconnecting the element or throwing from the callback does not retry it.
+- **Assign post-hydration state from `connectedCallback()` (or `hydratedCallback()` for once-ever setup)**, where
+  `@observable` writes flow through live bindings on ordinary, lazy, streamed,
+  and client-created components.
 
 Buffered pages rely on loading authored component code with a parser-inserted,
 non-async ES module script or a classic `defer` script. If a classic script
@@ -1371,8 +1403,8 @@ export class MyCounter extends WebUIElement {
     // this.count = 3;
   }
 
-  protected override hydratedCallback(): void {
-    // ✓ Correct: this hook runs after hydration in every mode.
+  override connectedCallback(): void {
+    // ✓ Correct: runs after hydration in every mode (eager, lazy, streamed, client).
     this.count = 3;
   }
 }
@@ -1399,8 +1431,7 @@ export class LivePriceBadge extends WebUIElement {
 ```
 
 `$hydratedFromSSR` is `true` for eager, lazy-deferred (`w-hydrate="lazy"` /
-`w-render="lazy"`), and streamed (`<boundary>`) SSR instances (including
-immediately after `super.connectedCallback()` while deferred), `false` for
+`w-render="lazy"`), and streamed (`<boundary>`) SSR instances, `false` for
 client-created mounts (`document.createElement`, `<if>`/`<for>` client
 insertions, soft-navigation mounts), and sticky across disconnect/reconnect.
 

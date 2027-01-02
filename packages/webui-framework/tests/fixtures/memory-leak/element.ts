@@ -54,6 +54,12 @@ export class LeakItem extends WebUIElement {
   btnEl?: HTMLButtonElement;
   noteEl?: HTMLParagraphElement;
   payload?: LeakPayload;
+  onSignalConnect?: (signal: AbortSignal) => (() => void) | void;
+
+  override connectedCallback(): (() => void) | void {
+    super.connectedCallback();
+    if (this.onSignalConnect) return this.onSignalConnect(this.$signal);
+  }
 
   onItemClick(): void {
     itemClicks += 1;
@@ -225,6 +231,13 @@ export interface LeakHarness {
     keepOk: boolean;
     tracked: number;
   }>;
+  runSignalAndCleanupScenario(count: number): {
+    mounted: number;
+    pingsWhileMounted: number;
+    pingsAfterDisconnect: number;
+    cleanupsRan: number;
+    tracked: number;
+  };
 }
 
 declare global {
@@ -879,6 +892,54 @@ window.__leakHarness = {
     return {
       evicted,
       keepOk: _ix(keepScope, 0) === `Static-${keepId}`,
+      tracked: buckets.get(bucket)?.length ?? 0,
+    };
+  },
+
+  runSignalAndCleanupScenario(count: number) {
+    const bucket = 'signal-cleanup';
+    buckets.delete(bucket);
+    const mount = getMount();
+    mount.replaceChildren();
+
+    let pings = 0;
+    let cleanupsRan = 0;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < count; i++) {
+      const el = document.createElement('leak-item') as LeakItem;
+      const payload = makePayload(700_000 + i);
+      el.title = `sig-${i}`;
+      el.onSignalConnect = (sig) => {
+        track(bucket, sig);
+        const listener = () => {
+          void payload.bytes.byteLength;
+          pings += 1;
+        };
+        window.addEventListener('webui-leak-signal-ping', listener, { signal: sig });
+        return () => {
+          void payload.id;
+          cleanupsRan += 1;
+        };
+      };
+      track(bucket, el);
+      track(bucket, payload);
+      frag.appendChild(el);
+    }
+    mount.appendChild(frag);
+    const mounted = mount.children.length;
+
+    window.dispatchEvent(new Event('webui-leak-signal-ping'));
+    const pingsWhileMounted = pings;
+
+    mount.replaceChildren();
+    window.dispatchEvent(new Event('webui-leak-signal-ping'));
+    const pingsAfterDisconnect = pings;
+
+    return {
+      mounted,
+      pingsWhileMounted,
+      pingsAfterDisconnect,
+      cleanupsRan,
       tracked: buckets.get(bucket)?.length ?? 0,
     };
   },

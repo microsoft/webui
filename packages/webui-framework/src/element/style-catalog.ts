@@ -91,27 +91,18 @@ function isNonEmptyString(value: unknown): value is string {
 
 /** Compare prepared resources without allocating serialized copies. */
 export function sameComponentStyleResource(
-  current: ComponentStyleResource,
-  next: ComponentStyleResource,
+  a: ComponentStyleResource,
+  b: ComponentStyleResource,
 ): boolean {
-  if (current === next) return true;
-  if (current.kind !== next.kind) return false;
-  const currentMembers = current.members;
-  const nextMembers = next.members;
-  if (
-    currentMembers !== nextMembers &&
-    (!currentMembers || !nextMembers || !sameComponentStyleClosure(currentMembers, nextMembers))
-  ) {
+  if (a === b) return true;
+  if (a.kind !== b.kind || (a.members !== b.members && (!a.members || !b.members || !sameComponentStyleClosure(a.members, b.members)))) {
     return false;
   }
-  if (current.kind === 'style') {
-    const a = current.css ?? current.p;
-    const b = (next as typeof current).css;
-    return a == null || b === null || a === b;
-  }
-  return current.kind === 'link'
-    ? current.href === (next as typeof current).href
-    : current.specifier === (next as typeof current).specifier && current.css === (next as typeof current).css;
+  return a.kind === 'style'
+    ? ((a.css ?? a.p) == null || (b as typeof a).css === null || (a.css ?? a.p) === (b as typeof a).css)
+    : a.kind === 'link'
+      ? a.href === (b as typeof a).href
+      : a.specifier === (b as typeof a).specifier && a.css === (b as typeof a).css;
 }
 
 /** Compare closures without allocating serialized copies. */
@@ -162,7 +153,7 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
     const resource = rawResources[id];
     let prepared: ComponentStyleResource | undefined;
     if (id && isObject(resource)) {
-      const { kind, href, css, specifier } = resource;
+      const { kind, href, css, specifier, members: rawMembers } = resource;
       const hasCss = typeof css === 'string';
       prepared =
         kind === 'link'
@@ -172,20 +163,19 @@ export function prepareComponentStyles(value: unknown): ComponentStyles | undefi
             : kind === 'module' && hasCss && isNonEmptyString(specifier)
               ? { kind, specifier, css }
               : undefined;
+      if (prepared && rawMembers !== undefined) {
+        if (
+          !Array.isArray(rawMembers) ||
+          rawMembers.length < 2 ||
+          !rawMembers.every(isNonEmptyString) ||
+          new Set(rawMembers).size !== rawMembers.length
+        ) {
+          failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid component style resource members "${id}".` : undefined);
+        }
+        prepared.members = [...rawMembers] as string[];
+      }
     }
     if (!prepared) failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid component style resource "${id}".` : undefined);
-    const rawMembers = (resource as Record<string, unknown>).members;
-    if (rawMembers !== undefined) {
-      if (
-        !Array.isArray(rawMembers) ||
-        rawMembers.length < 2 ||
-        !rawMembers.every(isNonEmptyString) ||
-        new Set(rawMembers).size !== rawMembers.length
-      ) {
-        failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Invalid component style resource members "${id}".` : undefined);
-      }
-      prepared.members = [...rawMembers] as string[];
-    }
     resources[id] = prepared;
   }
 

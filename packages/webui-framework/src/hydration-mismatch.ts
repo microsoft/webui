@@ -114,10 +114,10 @@ export function formatHydrationMismatch(tag: string, paths: string[]): string {
   const list = paths.map((p) => `"${p}"`).join(', ');
   return (
     `[WebUI] Hydration mismatch on <${tag}>: ` +
-    `${list} changed at or before super.connectedCallback() to a value that ` +
+    `${list} changed before hydration to a value that ` +
     `differs from the server-rendered DOM. The DOM keeps the server value ` +
     `(SSR content is trusted), so the element's state and DOM disagree. ` +
-    `Add the value to the SSR state, or assign it after super.connectedCallback().`
+    `Add the value to the SSR state, or assign it in connectedCallback().`
   );
 }
 

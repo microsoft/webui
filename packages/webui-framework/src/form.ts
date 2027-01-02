@@ -161,16 +161,9 @@ export class WebUIFormElement extends WebUIElement {
     }
   }
 
-  override connectedCallback(): void {
-    super.connectedCallback();
-    if (this.#currentValidationControl() && this.isConnected && !this.#invalidListener) {
-      this.#attachInvalidListener();
-    }
-  }
-
-  override disconnectedCallback(): void {
-    this.#teardownValidation(false);
-    super.disconnectedCallback();
+  protected override $dc(): void {
+    if (!this.isConnected) this.#teardownValidation(false);
+    super.$dc();
   }
 
   override $destroy(): void {

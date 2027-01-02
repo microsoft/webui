@@ -64,6 +64,6 @@ export function installLinkStylesRuntime(): void {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;
     window.__webuiDocumentLinks = documentLinks;
-    (window as { __webuiHasShadow?: (tag: string) => boolean }).__webuiHasShadow = (tag: string) => Boolean(aotRegistry.get(tag)?.sd);
+    (window as { __webuiHasShadow?: (tag: string) => boolean }).__webuiHasShadow = (tag: string) => !!aotRegistry.get(tag)?.sd;
   }
 }

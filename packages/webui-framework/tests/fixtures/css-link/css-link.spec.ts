@@ -1094,6 +1094,57 @@ test.describe('css link fixture', () => {
       { adopted: 0, links: 1, styleLoads: 1 },
     ]);
   });
+
+  test('warm mounts with hydratedCallback synchronously adopt promoted sheets without <link> deferral', async ({ page }) => {
+    await openFixture(page);
+
+    // Warm instance #1 so promoted constructable sheets are cached on state.sh.
+    await page.locator('test-link-host .spawn').click();
+    await expect.poll(async () => page.locator('test-link-host').evaluate((host) => {
+      const first = (host.shadowRoot ?? host).querySelector('test-link-child');
+      return first?.shadowRoot?.adoptedStyleSheets.length ?? 0;
+    })).toBe(2);
+
+    // Mount 20 additional instances overriding hydratedCallback(): every single one must
+    // adopt state.sh, disable its native <link>s, and complete hydration synchronously inside append().
+    const batch = await page.evaluate(() => {
+      const box = document.createElement('div');
+      document.body.appendChild(box);
+      const out = [];
+      for (let i = 0; i < 20; i++) {
+        const el = document.createElement('test-link-child') as HTMLElement & {
+          $ready?: boolean;
+          hydratedCount?: number;
+          hydratedHadContent?: boolean;
+        };
+        box.appendChild(el);
+        const links = Array.from(el.shadowRoot!.querySelectorAll('link[rel="stylesheet"]'));
+        const label = el.shadowRoot!.querySelector('.child-label') as HTMLElement | null;
+        out.push({
+          adopted: el.shadowRoot!.adoptedStyleSheets.length,
+          allDisabled: links.length === 2 && links.every((l) => (l as HTMLLinkElement).disabled),
+          ready: el.$ready === true,
+          hydratedCount: el.hydratedCount ?? 0,
+          hydratedHadContent: el.hydratedHadContent === true,
+          color: label ? getComputedStyle(label).color : null,
+        });
+      }
+      box.remove();
+      return out;
+    });
+
+    expect(batch).toHaveLength(20);
+    for (const item of batch) {
+      expect(item).toEqual({
+        adopted: 2,
+        allDisabled: true,
+        ready: true,
+        hydratedCount: 1,
+        hydratedHadContent: true,
+        color: 'rgb(128, 0, 128)',
+      });
+    }
+  });
 });
 
 interface FrameObserverResult {

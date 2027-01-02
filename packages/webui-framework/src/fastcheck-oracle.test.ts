@@ -803,4 +803,312 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       assert.equal(observingRender, false);
     }
   });
+
+  test('symmetric component lifecycle state machine matches reference model across arbitrary interleavings', async () => {
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevHtml = (globalThis as { HTMLElement?: unknown }).HTMLElement;
+    const prevEl = (globalThis as { Element?: unknown }).Element;
+    if (typeof (globalThis as { HTMLElement?: unknown }).HTMLElement === 'undefined') {
+      class StubElement {}
+      class StubHTMLElement extends StubElement {}
+      Object.defineProperty(globalThis, 'Element', { configurable: true, value: StubElement });
+      Object.defineProperty(globalThis, 'HTMLElement', { configurable: true, value: StubHTMLElement });
+    }
+    const defs = new Map<string, CustomElementConstructor>();
+    const elMod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lazyMod = await import('./lazy-hydration-contract.js');
+    const prevReady = regMod.aotRuntimeReady;
+    regMod.setAotRuntimeReady(true);
+    lazyMod.registerLazyHydrationCoordinator({
+      supportsLazyHydration: () => true,
+      observe: () => {},
+      observeStreamed: () => {},
+      disconnect: () => {},
+      isStreamedActivation: () => false,
+    });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: { get: (t: string) => defs.get(t), define: (t: string, c: CustomElementConstructor) => { defs.set(t, c); } },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: { readyState: 'complete', head: null, getElementById: () => null, querySelector: () => null, querySelectorAll: () => [], addEventListener() {}, removeEventListener() {} },
+    });
+    const noop = () => {};
+    const mkSpec = (wp?: 1): AotComponentSpec => ({
+      r: {
+        h: { h: '' },
+        m: () => ({ c: null, n: [], t: [], cd: [], rp: [], up: noop } as never),
+        y: (_h: unknown, rt: unknown) => ({ c: rt, n: [], t: [], cd: [], rp: [], up: noop } as never),
+        p: noop,
+      },
+      bs: [{ h: '' }],
+      ...(wp ? { wp } : {}),
+    });
+    domMod._r1('fc-life-eager', mkSpec(), undefined, 'b1');
+    domMod._r1('fc-life-lazy', mkSpec(1), undefined, 'b1');
+
+    type Op =
+      | 'connect'
+      | 'disconnect'
+      | 'insertBeforeMove'
+      | 'moveBefore'
+      | 'activateDeferred'
+      | 'destroy'
+      | 'readSignal'
+      | 'drainMicrotasks'
+      | 'setState';
+
+    const arbOp = fc.constantFrom<Op>(
+      'connect', 'disconnect', 'insertBeforeMove', 'moveBefore',
+      'activateDeferred', 'destroy', 'readSignal', 'drainMicrotasks', 'setState',
+    );
+
+    try {
+      class ModelEl extends elMod.WebUIElement {
+        hydratedCalls = 0;
+        connectCalls = 0;
+        disconnectCalls = 0;
+        cleanupCalls = 0;
+        moveCalls = 0;
+        returnsCleanup = true;
+        protected override hydratedCallback(): void { this.hydratedCalls++; }
+        override connectedCallback(): void | (() => void) {
+          super.connectedCallback();
+          this.connectCalls++;
+          if (this.returnsCleanup) return () => { this.cleanupCalls++; };
+        }
+        override disconnectedCallback(): void {
+          this.disconnectCalls++;
+          super.disconnectedCallback();
+        }
+        override connectedMoveCallback(): void {
+          this.moveCalls++;
+          super.connectedMoveCallback();
+        }
+      }
+      ModelEl.define('fc-life-eager');
+      class LazyModelEl extends ModelEl {}
+      LazyModelEl.define('fc-life-lazy');
+
+      await fc.assert(
+        fc.asyncProperty(
+          fc.boolean(),
+          fc.boolean(),
+          fc.array(arbOp, { minLength: 1, maxLength: 28 }),
+          async (isLazy, returnsCleanup, ops) => {
+            const Ctor = isLazy ? LazyModelEl : ModelEl;
+            const tag = isLazy ? 'fc-life-lazy' : 'fc-life-eager';
+            const el = Object.create(Ctor.prototype) as ModelEl & { _connected: boolean };
+            el.hydratedCalls = el.connectCalls = el.disconnectCalls = el.cleanupCalls = el.moveCalls = 0;
+            el.returnsCleanup = returnsCleanup;
+            el._connected = false;
+            Object.defineProperties(el, {
+              isConnected: {
+                configurable: true,
+                get() { return el._connected; },
+                set(v: boolean) { el._connected = v; },
+              },
+              localName: { configurable: true, value: tag },
+              shadowRoot: { configurable: true, value: null },
+              firstChild: { configurable: true, value: { nodeType: 3 } as ChildNode },
+              ownerDocument: { configurable: true, value: document },
+              hasAttribute: { configurable: true, value: () => false },
+              getAttribute: { configurable: true, value: () => null },
+              getRootNode: { configurable: true, value: () => document },
+              parentNode: { configurable: true, value: null },
+              parentElement: { configurable: true, value: null },
+              assignedSlot: { configurable: true, value: null },
+            });
+
+            // Reference model state
+            let connected = false;
+            let everHydrated = false;
+            let mounted = false;
+            let deferred = false;
+            let authoredLive = false;
+            let pendingDestroy = false;
+            let expectedHydrated = 0;
+            let expectedConnect = 0;
+            let expectedDisconnect = 0;
+            let expectedCleanup = 0;
+            let expectedMove = 0;
+            let liveSignal: AbortSignal | undefined;
+            const retiredSignals: AbortSignal[] = [];
+
+            const retireSignal = () => {
+              if (liveSignal) {
+                retiredSignals.push(liveSignal);
+                liveSignal = undefined;
+              }
+            };
+            const finishHydrate = () => {
+              mounted = true;
+              deferred = false;
+              if (!everHydrated) {
+                everHydrated = true;
+                expectedHydrated = 1;
+              }
+              if (!authoredLive && connected) {
+                authoredLive = true;
+                expectedConnect++;
+              }
+            };
+            const assertInvariants = (step: string) => {
+              assert.equal(el.hydratedCalls, expectedHydrated, `${step}: hydratedCalls`);
+              assert.ok(el.hydratedCalls <= 1, `${step}: hydratedCallback must be at most once`);
+              assert.equal(el.connectCalls, expectedConnect, `${step}: connectCalls`);
+              assert.equal(el.disconnectCalls, expectedDisconnect, `${step}: disconnectCalls`);
+              assert.equal(el.cleanupCalls, expectedCleanup, `${step}: cleanupCalls`);
+              assert.equal(el.moveCalls, expectedMove, `${step}: moveCalls`);
+              assert.equal(
+                el.connectCalls - el.disconnectCalls,
+                authoredLive ? 1 : 0,
+                `${step}: strict 1:1 connect/disconnect pairing (${el.connectCalls} vs ${el.disconnectCalls})`,
+              );
+              if (liveSignal) assert.equal(liveSignal.aborted, false, `${step}: live $signal must stay non-aborted`);
+              for (const s of retiredSignals) assert.equal(s.aborted, true, `${step}: retired $signal must be aborted`);
+              if (!connected) {
+                assert.equal((el as unknown as { $as?: unknown }).$as, undefined, `${step}: no leaked $as while detached`);
+              }
+              if (!authoredLive) {
+                assert.equal((el as unknown as { $cl?: unknown }).$cl, undefined, `${step}: no leaked $cl while inactive`);
+              }
+            };
+
+            for (const op of ops) {
+              switch (op) {
+                case 'connect':
+                  if (connected) break;
+                  connected = true;
+                  el._connected = true;
+                  pendingDestroy = false;
+                  el.connectedCallback();
+                  if (deferred) {
+                    // stays deferred until activateDeferred
+                  } else if (mounted) {
+                    if (!authoredLive) { authoredLive = true; expectedConnect++; }
+                  } else if (isLazy && !everHydrated) {
+                    deferred = true;
+                  } else {
+                    finishHydrate();
+                  }
+                  break;
+                case 'disconnect':
+                  if (!connected) break;
+                  connected = false;
+                  el._connected = false;
+                  el.disconnectedCallback();
+                  retireSignal();
+                  if (authoredLive) {
+                    authoredLive = false;
+                    if (returnsCleanup) expectedCleanup++;
+                    expectedDisconnect++;
+                  }
+                  if (mounted) pendingDestroy = true;
+                  break;
+                case 'insertBeforeMove':
+                  if (!connected) break;
+                  // Synchronous reparenting: isConnected remains true across disconnectedCallback -> connectedCallback
+                  el.disconnectedCallback();
+                  if (authoredLive) {
+                    authoredLive = false;
+                    retireSignal();
+                    if (returnsCleanup) expectedCleanup++;
+                    expectedDisconnect++;
+                  }
+                  el.connectedCallback();
+                  if (deferred) {
+                    // stays deferred
+                  } else if (mounted) {
+                    if (!authoredLive) { authoredLive = true; expectedConnect++; }
+                  } else if (isLazy && !everHydrated) {
+                    deferred = true;
+                  } else {
+                    finishHydrate();
+                  }
+                  break;
+                case 'moveBefore':
+                  if (!connected) break;
+                  el.connectedMoveCallback();
+                  if (authoredLive) expectedMove++;
+                  break;
+                case 'activateDeferred':
+                  if (!connected || !deferred) break;
+                  el[lazyMod.LAZY_HYDRATION_ACTIVATE](undefined);
+                  finishHydrate();
+                  break;
+                case 'destroy':
+                  el.$destroy();
+                  retireSignal();
+                  if (authoredLive) {
+                    authoredLive = false;
+                    if (returnsCleanup) expectedCleanup++;
+                    expectedDisconnect++;
+                  }
+                  mounted = false;
+                  deferred = false;
+                  pendingDestroy = false;
+                  break;
+                case 'readSignal': {
+                  const sig = el.$signal;
+                  if (!connected) {
+                    assert.equal(sig.aborted, true, 'detached $signal must be pre-aborted');
+                  } else if (authoredLive) {
+                    if (liveSignal) assert.strictEqual(sig, liveSignal);
+                    else liveSignal = sig;
+                    assert.equal(sig.aborted, false);
+                  } else {
+                    // Connected while deferred (or after explicit $destroy while still connected): live AbortSignal
+                    // is still aborted on next disconnect/$destroy.
+                    if (liveSignal) assert.strictEqual(sig, liveSignal);
+                    else liveSignal = sig;
+                  }
+                  break;
+                }
+                case 'drainMicrotasks':
+                  await Promise.resolve();
+                  await Promise.resolve();
+                  if (pendingDestroy && !connected) {
+                    mounted = false;
+                    pendingDestroy = false;
+                  }
+                  break;
+                case 'setState':
+                  el.setState({ x: 1 });
+                  break;
+              }
+              assertInvariants(op);
+            }
+            // Final cleanup
+            el._connected = false;
+            el.$destroy();
+            await Promise.resolve();
+            await Promise.resolve();
+          },
+        ),
+        { numRuns: 150, seed: 0x7e57_5011 },
+      );
+    } finally {
+      regMod.aotRegistry.delete('fc-life-eager');
+      regMod.aotRegistry.delete('fc-life-lazy');
+      regMod.setAotRuntimeReady(prevReady);
+      lazyMod.__resetLazyHydrationContractForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+      if (prevHtml === undefined) Reflect.deleteProperty(globalThis, 'HTMLElement');
+      else Object.defineProperty(globalThis, 'HTMLElement', { configurable: true, value: prevHtml });
+      if (prevEl === undefined) Reflect.deleteProperty(globalThis, 'Element');
+      else Object.defineProperty(globalThis, 'Element', { configurable: true, value: prevEl });
+    }
+  });
 });

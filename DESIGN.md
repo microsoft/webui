@@ -536,14 +536,26 @@ requires activation. Component work policies may defer SSR hydration to
 visibility or interaction and may independently let the browser defer
 offscreen rendering. The HTML remains present. A parent must hydrate before
 ordinary descendants can mutate its SSR markers; successful first activation
-calls the authored hydration lifecycle once. Optional coordinators are loaded
-only when the application imports their entry points.
+calls the once-ever `hydratedCallback` lifecycle, followed by the authored
+`connectedCallback`. Optional coordinators are loaded only when the application
+imports their entry points.
 
-Authored property state is separate from its effects. Construction may store
-values, but property callbacks wait for connection and this component's own
-DOM and refs. Live callbacks remain synchronous, while template updates
-coalesce independently. Disconnect pauses authored effects without losing the
-state needed to reconcile on reconnect.
+Authored property state and lifecycle effects are gated on hydration and
+connection. Construction may store values, but property callbacks and authored
+connection lifecycle wait for connection and this component's own DOM and refs.
+Registration gates overridden `connectedCallback`, `disconnectedCallback`, and
+`connectedMoveCallback` prototypes once at `define()` time while leaving
+non-overriding classes on the unwrapped base prototype: authored
+`connectedCallback` runs symmetrically on initial hydration and every
+subsequent reconnect, `disconnectedCallback` runs only when paired with a live
+connection (never unpaired on pre-hydration detach), and atomic DOM moves
+(`moveBefore()`) dispatch `connectedMoveCallback` without tearing down
+connection-scoped resources. Connection teardown runs a lazily allocated
+per-connection `AbortSignal` (`$signal`), any optional cleanup function
+returned from `connectedCallback`, and then authored `disconnectedCallback`.
+Live property callbacks remain synchronous, while template updates coalesce
+independently. Disconnect pauses authored effects without losing the state
+needed to reconcile on reconnect.
 
 Event bindings attach directly to their bound elements rather than delegating
 through a global or per-block root listener, preserving native `currentTarget`,

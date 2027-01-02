@@ -9,6 +9,7 @@
 import {
   COMPONENT_LAZY_OWNER,
   COMPONENT_ROOT_FRESH,
+  listenLink,
 } from './sheet-adopt.js';
 import { resolveAsset } from '../asset-base.js';
 import {
@@ -93,9 +94,51 @@ function appendStyleLink(
   return appendLinkResource(doc, markerScope(target), id, resolveAsset(resource.href, doc, resource), before, staged);
 }
 
-export function enableLinkCommon(): typeof appendStyleLink {
+export const linkStyleWaits = new WeakMap<Element, Promise<unknown>>();
+
+function awaitClosureLinks(
+  closure: readonly string[],
+  target: StyleTarget,
+  state: TargetStyleState,
+  catalog: DocumentCatalog,
+  inserted: readonly HTMLLinkElement[] | undefined,
+  lazy?: boolean,
+  markers: Map<string, Element> | undefined = directResourceMarkers(target, state, catalog),
+): Promise<void> | undefined {
+  let waits: Promise<unknown>[] | undefined;
+  for (const id of closure) {
+    const link = (markers?.get(id) ?? state.dl?.byId.get(id)) as HTMLLinkElement | undefined;
+    if (!link?.rel || link.disabled || link.sheet) continue;
+    let p = linkStyleWaits.get(link);
+    const own = !!inserted?.includes(link);
+    if (!p && (own || lazy)) {
+      p = new Promise<void>((resolve, reject) => {
+        const settled: EventListener = event => {
+          listenLink(link, settled, true);
+          linkStyleWaits.delete(link);
+          if (event.type === 'load') return resolve();
+          evictLinkResource(link, state, catalog);
+          reject(new Error((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
+            ? '[WebUI] Stylesheet failed to load: ' : '') + link.href));
+        };
+        listenLink(link, settled);
+      });
+      if (own) linkStyleWaits.set(link, p);
+    }
+    if (p) (waits ??= []).push(p);
+  }
+  return waits && Promise.all(waits).then(() => {});
+}
+
+export type LinkCommonOps = readonly [
+  append: typeof appendStyleLink,
+  awaitLinks: typeof awaitClosureLinks,
+  cancelWait: (host: HTMLElement) => void,
+];
+
+export function enableLinkCommon(): LinkCommonOps {
   createLinkSource = linkSource;
-  return appendStyleLink;
+  return [appendStyleLink, awaitClosureLinks, host => { linkStyleWaits.delete(host); }];
 }
 
 function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCatalog): DocumentLinks {
@@ -123,7 +166,6 @@ export function awaitPreloadLink<T>(
   finish: (reason?: string) => T,
 ): Promise<T> {
   return new Promise(resolve => {
-    let timer: ReturnType<typeof setTimeout> | 0 = setTimeout(() => done('preload timeout'), 3_000);
     const done = (reason?: string): void => {
       if (!timer) return;
       clearTimeout(timer);
@@ -131,13 +173,10 @@ export function awaitPreloadLink<T>(
       link.onload = link.onerror = null;
       resolve(finish(reason));
     };
+    let timer: ReturnType<typeof setTimeout> | 0 = setTimeout(done, 3_000, 'preload timeout');
     link.onload = () => done();
     link.onerror = () => done('preload failed');
-    try {
-      document.head.appendChild(link);
-    } catch (error) {
-      done(error instanceof Error ? error.message : String(error));
-    }
+    try { document.head.appendChild(link); } catch (e) { done((e as Error)?.message ?? String(e)); }
   });
 }
 
@@ -195,20 +234,12 @@ function claimLazySsrNode(
   node: Element,
   target: StyleTarget,
   state: TargetStyleState,
-  catalog?: DocumentCatalog,
 ): void {
-  const attr = 'data-webui-lazy-style';
-  if (catalog) {
-    if (node.hasAttribute('data-ws')) {
-      scanSsrMarkerElements(node.querySelectorAll(`[${attr}]`), catalog, state, target);
-    }
-    return;
-  }
-  if (node.getAttribute(attr) === null) return;
+  if (node.getAttribute('data-webui-lazy-style') === null) return;
   state.dl?.record(node, [node.getAttribute('data-webui-resource')!]);
   const scope = markerScope(target);
   if (node.parentNode !== scope) scope.appendChild(node);
-  node.removeAttribute(attr);
+  node.removeAttribute('data-webui-lazy-style');
   state.m = undefined;
 }
 
@@ -306,18 +337,13 @@ export function scanSsrMarkerElements(
     const id = candidate.getAttribute('data-webui-resource');
     if (id === null) continue;
     const strategy = candidate.getAttribute('data-webui-strategy');
-    const resource = catalog.resources.get(id);
-    if (
-      !resource ||
-      (strategy !== null && strategy !== resource.kind) ||
-      candidate.localName !== (resource.kind === 'link' ? 'link' : 'style')
-    ) {
+    const resource = catalog.resources.get(id), kind = resource?.kind;
+    if (!kind || (strategy !== null && strategy !== kind) || candidate.localName !== (kind === 'link' ? 'link' : 'style')) {
       if (strategy !== 'module') catalog.k |= 1;
       continue;
     }
-    const kind = resource.kind;
     if (kind === 'style') {
-      if (resource.css === null) resolveInlineStyle(catalog, id, candidate.textContent ?? '');
+      if (resource!.css === null) resolveInlineStyle(catalog, id, candidate.textContent ?? '');
       candidate.removeAttribute('data-ws-style');
     }
     if (kind !== 'module') markResourceInstalled(state, id, resource, candidate);
@@ -343,11 +369,8 @@ export function targetStyleState(
   freshShadow = false,
 ): TargetStyleState {
   const existing = targetStates.get(target);
-  if (existing !== undefined && typeof existing !== 'string') return existing;
-  const state: TargetStyleState = {
-    c: existing,
-    i: existing,
-  };
+  if (typeof existing === 'object') return existing;
+  const state: TargetStyleState = { c: existing, i: existing };
   targetStates.set(target, state);
   if (isDocument(target) && styleGlobal(target)?.documentLinkRoot && createLinkSource) {
     state.dl = createLinkSource(target, state, catalog);
@@ -368,14 +391,14 @@ export function claimSsrComponentStyles(
   catalog: DocumentCatalog,
   flags: number,
 ): TargetStyleState {
-  const lateScan = (flags & COMPONENT_LAZY_OWNER) !== 0 && targetStates.has(target)
-    && lazyComponentStylesRequested ? claimLazySsrNode : undefined;
+  const late = (flags & COMPONENT_LAZY_OWNER) !== 0 && targetStates.has(target)
+    && lazyComponentStylesRequested && source.hasAttribute('data-ws');
   const state = targetStyleState(target, catalog, (flags & COMPONENT_ROOT_FRESH) !== 0);
   const route = source.parentElement;
   if (route?.localName === 'webui-route') {
     scanSsrMarkerElements(route.children, catalog, state, target);
   }
-  lateScan?.(source, target, state, catalog);
+  if (late) scanSsrMarkerElements(source.querySelectorAll('[data-webui-lazy-style]'), catalog, state, target);
   return state;
 }
 
@@ -385,15 +408,12 @@ export function directResourceMarkers(
   state: TargetStyleState,
   catalog: DocumentCatalog,
 ): Map<string, Element> | undefined {
-  const scope = markerScope(target);
-  const cached = state.m;
-  const count = scope.childElementCount;
+  const scope = markerScope(target), cached = state.m, count = scope.childElementCount;
   if (cached && cached.c === count) return cached.m.size ? cached.m : undefined;
   if (!isDocument(target) && !count) return state.m = undefined;
-  const candidates = scope.children;
   const markers = new Map<string, Element>();
-  scanSsrMarkerElements(candidates, catalog, state, target, markers);
-  state.m = { c: candidates.length, m: markers };
+  scanSsrMarkerElements(scope.children, catalog, state, target, markers);
+  state.m = { c: scope.childElementCount, m: markers };
   return markers.size ? markers : undefined;
 }
 

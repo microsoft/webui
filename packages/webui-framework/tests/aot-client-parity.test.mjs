@@ -1355,8 +1355,7 @@ test("AOT Step 2 parity: w-hydrate='lazy' viewport activation, form.js WebUIForm
         import { observable } from "@microsoft/webui-framework";
         export class LazyField extends WebUIFormElement {
           @observable lazyVal = "secret";
-          override connectedCallback(): void {
-            super.connectedCallback();
+          override formAssociatedCallback(): void {
             this.$setFormValue(this.lazyVal);
             this.$setValidity({ valueMissing: true }, "Needs value");
           }

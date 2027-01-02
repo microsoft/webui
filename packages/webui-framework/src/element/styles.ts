@@ -15,7 +15,6 @@ import {
   COMPONENT_LINKS_EAGER,
   COMPONENT_LINKS_NO_SHARE,
   COMPONENT_ROOT_FRESH,
-  listenLink,
   performanceNow,
 } from './sheet-adopt.js';
 import type {
@@ -35,17 +34,17 @@ import { installedStyleCaps, noteStyleCap } from './style-catalog-contract.js';
 import {
   claimSsrComponentStyles,
   directResourceMarkers,
-  evictLinkResource,
   hasCompactId,
   installOrderedElements,
   isDocument,
+  linkStyleWaits,
   markClosureComplete,
   markResourceInstalled,
   owningDocument,
   styleGlobal,
   targetStates,
   targetStyleState,
-  type enableLinkCommon,
+  type LinkCommonOps,
   type StyleTarget,
   type TargetStyleState,
 } from './style-common.js';
@@ -56,6 +55,7 @@ import type {
 } from './inline-styles.js';
 import type { installModuleClosure } from './module-styles.js';
 import {
+  failMissingStyle,
   installComponentStyleRuntime,
   lazyComponentStylesRequested,
   type ComponentStyleRuntime,
@@ -137,7 +137,7 @@ export type ModuleStyleOps = readonly [
 /** `state`: 0 = started, 1 = ended (other guards remain), 2 = ended (last guard). */
 export type StyleGuardHook = (host: HTMLElement, state: number, error?: Error) => void;
 
-let opLink: ReturnType<typeof enableLinkCommon> | undefined;
+let opLink: LinkCommonOps | undefined;
 let opShadow: ShadowLinkOps | undefined;
 let opStyle: InlineStyleOps | undefined;
 let opMod: ModuleStyleOps | undefined;
@@ -147,42 +147,6 @@ let prepareLinkStyles: ((
   resident?: () => ReadonlyMap<string, HTMLLinkElement> | undefined,
 ) => Promise<void> | undefined) | undefined;
 let onStyleGuard: StyleGuardHook | undefined;
-
-const styleWaits = new WeakMap<Element, Promise<unknown>>();
-
-function awaitClosureLinks(
-  closure: readonly string[],
-  target: StyleTarget,
-  state: TargetStyleState,
-  catalog: DocumentCatalog,
-  inserted: readonly HTMLLinkElement[] | undefined,
-  lazy?: boolean,
-  markers: Map<string, Element> | undefined = directResourceMarkers(target, state, catalog),
-): Promise<void> | undefined {
-  let waits: Promise<unknown>[] | undefined;
-  for (const id of closure) {
-    const link = (markers?.get(id) ?? state.dl?.byId.get(id)) as HTMLLinkElement | undefined;
-    if (!link?.rel || link.disabled || link.sheet) continue;
-    let p = styleWaits.get(link);
-    const own = !!inserted?.includes(link);
-    if (!p && (own || lazy)) {
-      p = new Promise<void>((resolve, reject) => {
-        const settled: EventListener = event => {
-          listenLink(link, settled, true);
-          styleWaits.delete(link);
-          if (event.type === 'load') return resolve();
-          evictLinkResource(link, state, catalog);
-          reject(new Error((typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__
-            ? '[WebUI] Stylesheet failed to load: ' : '') + link.href));
-        };
-        listenLink(link, settled);
-      });
-      if (own) styleWaits.set(link, p);
-    }
-    if (p) (waits ??= []).push(p);
-  }
-  return waits && Promise.all(waits).then(() => {});
-}
 
 const sharedStyleRuntime: ComponentStyleRuntime = {
   install: (tag, target, host, freshShadow, meta) => installStyles(
@@ -196,7 +160,7 @@ const sharedStyleRuntime: ComponentStyleRuntime = {
   ),
   lz: (rootId, target, host) => installStyles(rootId, target, host, 0, false, true),
   og: hook => { onStyleGuard = hook; opShadow?.[3](hook); },
-  cm: (root, host) => (styleWaits.delete(host!), opShadow?.[4](root, host) ?? false),
+  cm: (root, host) => (opLink?.[2](host!), opShadow?.[4](root, host) ?? false),
 };
 
 function registerStyleBridge(
@@ -211,11 +175,7 @@ function registerStyleBridge(
 export function activateSharedStyleRuntime(): ComponentStyleRuntime {
   ensureStyleCatalogBridge();
   installComponentStyleRuntime(sharedStyleRuntime);
-  if (
-    typeof window < 'u' &&
-    typeof window.addEventListener === 'function' &&
-    window.__webuiRegisterComponentStyles !== registerStyleBridge
-  ) {
+  if (typeof window < 'u' && typeof window.addEventListener === 'function' && window.__webuiRegisterComponentStyles !== registerStyleBridge) {
     window.__webuiRegisterComponentStyles = registerStyleBridge;
     if (window.__webui?.componentStyles) {
       registerComponentStyleCatalog(window.__webui.componentStyles);
@@ -226,7 +186,7 @@ export function activateSharedStyleRuntime(): ComponentStyleRuntime {
 
 /** Additively enable Light or Shadow+Light Link stylesheet handling. */
 export function enableLinkStyleEngine(
-  appendLink: ReturnType<typeof enableLinkCommon>,
+  appendLink: LinkCommonOps,
   prepareLinks: NonNullable<typeof prepareLinkStyles>,
   shadowOps?: ShadowLinkOps,
   checkAuthor?: typeof templateMayContainAuthorStyles,
@@ -336,10 +296,7 @@ function installStyles(
     return undefined;
   }
 
-  let cMask = 0;
-  let hasElementWork = false;
-  let hasModWork = false;
-  let miss = state.me?.size && !opMod ? 3 : -1;
+  let cMask = 0, work = 0, miss = state.me?.size && !opMod ? 3 : -1;
   for (const id of closure) {
     const installed = hasCompactId(state.i, id);
     const r = catalog.resources.get(id);
@@ -356,17 +313,10 @@ function installStyles(
     if (!installed) {
       const cap = c || (isShadow ? 1 : 0);
       if (miss < 0 && !(installedStyleCaps & (1 << cap))) miss = cap;
-      if (c > 2) hasModWork = true;
-      else hasElementWork = true;
+      work |= c > 2 ? 2 : 1;
     }
   }
-  if (miss >= 0) {
-    if (typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__) {
-      const [fn, sub] = [['lightLinkStyles', 'light-link'], ['linkStyles', 'link'], ['inlineStyles', 'style'], ['moduleStyles', 'module']][miss];
-      fail(`Pass { styles } to startRuntime() before mounting styled <${rootId}> (import { ${fn} } from '@microsoft/webui-framework/styles/${sub}.js').`);
-    }
-    fail('Missing.');
-  }
+  if (miss >= 0) failMissingStyle(rootId, miss);
 
   // Monotonic mixed-tree invariant: keep mixed CSS trees in DOM element order
   // from the start so adoptedStyleSheets never overrides later <link>/<style> nodes.
@@ -376,15 +326,17 @@ function installStyles(
     : multi(catalog.k) || (mixedEngines && (lazyComponentStylesRequested || !!sg?.componentStyles || !!sg?.documentLinkRoot));
   const noShare = domOnly ? COMPONENT_LINKS_NO_SHARE : 0;
 
-  if (domOnly && state.me) {
-    state.me.forEach((el, id) => markResourceInstalled(state, id, catalog.resources.get(id), el));
-    state.me = undefined;
+  if (domOnly) {
+    if (state.me) {
+      state.me.forEach((el, id) => markResourceInstalled(state, id, catalog.resources.get(id), el));
+      state.me = undefined;
+    }
+    if (work & 2) work |= 1;
   }
-  if (domOnly && hasModWork) hasElementWork = true;
 
   let linkElements: HTMLLinkElement[] | undefined;
   let markers: Map<string, Element> | undefined;
-  if (hasElementWork) {
+  if (work & 1) {
     markers = lazy ? undefined : directResourceMarkers(target, state, catalog);
     const isShadowMount = !lazy && host !== undefined && isShadow;
     const adopted =
@@ -403,13 +355,11 @@ function installStyles(
         closure,
         state,
         markers,
-        (id, r, b, s) => opLink && r.kind === 'link'
-          ? opLink(target, id, r, b, s)
-          : opStyle && r.kind === 'style' && !s
-            ? opStyle[0](target, catalog, id, r, b)
-            : opMod && r.kind === 'module'
-              ? opMod[1](target, catalog, id, r, b, s)
-              : undefined,
+        (id, r, b, s) => r.kind === 'link'
+          ? opLink?.[0](target, id, r, b, s)
+          : r.kind === 'style'
+            ? (s ? undefined : opStyle?.[0](target, catalog, id, r, b))
+            : opMod?.[1](target, catalog, id, r, b, s),
         rootId,
         linkElements,
       );
@@ -419,7 +369,7 @@ function installStyles(
 
   state.dl?.record(host, closure);
 
-  const ready = !domOnly && (hasModWork || state.me?.size) && opMod
+  const ready = !domOnly && ((work & 2) || state.me?.size) && opMod
     ? opMod[0](target, catalog, closure, lazy ? undefined : rootId, state)
     : undefined;
   const complete = () => { if (!ready) markClosureComplete(state, rootId); };
@@ -430,19 +380,19 @@ function installStyles(
       }
       complete();
     };
-    const p = awaitClosureLinks(closure, target, state, catalog, linkElements, true)?.then(done) ?? (done(), undefined);
+    const p = opLink?.[1](closure, target, state, catalog, linkElements, true)?.then(done) ?? (done(), undefined);
     return ready ? Promise.all([ready, p]).then(() => markClosureComplete(state, rootId)) : p;
   }
   const pending = !isShadow && host && onStyleGuard && (cMask & 1)
-    ? awaitClosureLinks(closure, target, state, catalog, linkElements, false, markers)
+    ? opLink?.[1](closure, target, state, catalog, linkElements, false, markers)
     : undefined;
   if (pending) {
-    if (!styleWaits.has(host!)) onStyleGuard!(host!, 0);
-    styleWaits.set(host!, pending);
+    if (!linkStyleWaits.has(host!)) onStyleGuard!(host!, 0);
+    linkStyleWaits.set(host!, pending);
     const stop = (e?: Error | void) => {
       if (!e) complete();
-      if (styleWaits.get(host!) === pending) {
-        styleWaits.delete(host!);
+      if (linkStyleWaits.get(host!) === pending) {
+        linkStyleWaits.delete(host!);
         onStyleGuard!(host!, 2, e as Error | undefined);
       }
     };

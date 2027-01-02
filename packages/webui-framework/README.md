@@ -94,12 +94,17 @@ and [State management](https://microsoft.github.io/webui/learn/state-management/
 | `$whenRendered(callback?)` | Await pending DOM updates and affected WebUI descendants (survives synchronous connected DOM moves; with a callback, runs only while the same connection stays active and resolves `undefined` on cancel) |
 | `$whenHydrated(callback?)` | Opt-in (`@microsoft/webui-framework/hydration.js`): passively await custom-element upgrade and initial hydration/mount without forcing deferred hydration (also exported as standalone `whenHydrated(el, callback?)`) |
 | `<property>Changed(oldValue, newValue)` | Respond to initial and subsequent reactive property values |
-| `protected hydratedCallback()` | Run once when this component's DOM and refs are ready |
+| `connectedCallback(): void \| (() => void)` | Post-hydration symmetric connect hook (runs once hydrated on initial mount and every reconnect; may return a per-connection cleanup function) |
+| `disconnectedCallback()` | Paired per-connection cleanup hook (never runs unpaired on pre-hydration detach) |
+| `connectedMoveCallback()` | Runs on atomic DOM moves (`moveBefore()`) without aborting `$signal` or running disconnect/connect |
+| `$signal` | Lazy per-connection `AbortSignal` (allocated on first connected read; aborted on disconnect/`$destroy()`; pre-aborted while detached) |
+| `protected hydratedCallback()` | Run once per instance when this component's DOM and refs are first ready (before the first `connectedCallback()`) |
 | `$hydratedFromSSR` | Read-only boolean: `true` if initial mount hydrated SSR DOM (eager, deferred, or streamed), `false` for client-created mounts |
 
-Use `hydratedCallback()` for initial DOM work, rather than assuming
-`connectedCallback()` means hydration has finished. Use native
-`disconnectedCallback()` for per-connection cleanup.
+Use `connectedCallback()` for connection-scoped setup (listeners via
+`{ signal: this.$signal }`, observers via a returned cleanup function, or paired
+`disconnectedCallback()`), and `hydratedCallback()` only for strictly
+once-per-instance work.
 
 ## Post-render DOM work
 

@@ -41,7 +41,11 @@ export class MismatchConstructor extends WebUIElement {
 }
 MismatchConstructor.define('mismatch-constructor');
 
-/** Assigns before `super.connectedCallback()`. Expect a warning. */
+/**
+ * Assigns before `super.connectedCallback()`. Because `define()` gates authored
+ * `connectedCallback()` until hydration completes, this now executes post-hydration:
+ * no warning and the DOM updates cleanly.
+ */
 export class MismatchBeforeSuper extends WebUIElement {
   @observable show = false;
   @observable value = '';

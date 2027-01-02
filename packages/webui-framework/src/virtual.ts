@@ -106,7 +106,6 @@ const savedContainers = new WeakMap<HTMLElement, { s: string[]; ar?: boolean; ac
 const authoredAriaCache = new WeakMap<object, number>();
 const hostStates = new WeakMap<AotHost, Set<VState>>();
 const pendingMounts = new WeakMap<AotRepeat, { h: AotHost; it: readonly unknown[]; fl: boolean }>();
-const hookedProtos = new WeakSet<object>();
 const docObservers = new WeakMap<Document, DocObs>();
 
 const rAF: (fn: FrameRequestCallback) => number = globalThis.requestAnimationFrame
@@ -1020,36 +1019,26 @@ function updRow(s: VState, r: Row, g: number, val: unknown, k: AotKey, full?: bo
   rowAria(s, r, g);
 }
 
-function hookProto(host: AotHost): void {
-  let p: object | null = Object.getPrototypeOf(host);
-  while (p && p !== HTMLElement.prototype && !Object.hasOwn(p, 'connectedCallback')) p = Object.getPrototypeOf(p);
-  if (!p || p === HTMLElement.prototype || hookedProtos.has(p)) return;
-  hookedProtos.add(p);
-  const proto = p as { connectedCallback(): void; disconnectedCallback(): void };
-  const oc = proto.connectedCallback, od = proto.disconnectedCallback;
-  proto.connectedCallback = function (this: AotHost): void {
-    oc.call(this);
-    hostStates.get(this)?.forEach((s) => {
-      if (s.su && !s.di) {
-        s.su = false; attach(s);
-        reconcileVp(s, true);
-        if (s.sv > 0) {
-          writeTop(s, s.sv);
-          if (relTop(s) > 0) { s.lt = relTop(s); s.sv = 0; reconcileVp(s, true); }
-        }
+function onVirtualConnect(host: AotHost): void {
+  hostStates.get(host)?.forEach((s) => {
+    if (s.su && !s.di) {
+      s.su = false; attach(s);
+      reconcileVp(s, true);
+      if (s.sv > 0) {
+        writeTop(s, s.sv);
+        if (relTop(s) > 0) { s.lt = relTop(s); s.sv = 0; reconcileVp(s, true); }
       }
-    });
-  };
-  proto.disconnectedCallback = function (this: AotHost): void {
-    hostStates.get(this)?.forEach((s) => {
-      if (!s.su && !s.di) { s.su = true; s.sv = logTopOf(s, relTop(s) || s.lt || s.pv); detach(s); }
-    });
-    od.call(this);
-  };
+    }
+  });
+}
+
+function onVirtualDisconnect(host: AotHost): void {
+  hostStates.get(host)?.forEach((s) => {
+    if (!s.su && !s.di) { s.su = true; s.sv = logTopOf(s, relTop(s) || s.lt || s.pv); detach(s); }
+  });
 }
 
 function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLElement, items: readonly unknown[]): VState {
-  hookProto(host);
   const doc = host.ownerDocument, gr = plan.m === MODE_GRID, sp = plan.ct !== undefined;
   const s: VState = {
     h: host, d: doc, rep, p: plan, el,
@@ -1770,22 +1759,6 @@ setAotVirtualEngine({
     return g >= 0 ? scrollIdx(s, g, options) : Promise.resolve(false);
   },
 
-  onConnect(host: AotHost): void {
-    hostStates.get(host)?.forEach((s) => {
-      if (s.su && !s.di) {
-        s.su = false; attach(s);
-        reconcileVp(s, true);
-        if (s.sv > 0) {
-          writeTop(s, s.sv);
-          if (relTop(s) > 0) { s.lt = relTop(s); s.sv = 0; reconcileVp(s, true); }
-        }
-      }
-    });
-  },
-
-  onDisconnect(host: AotHost): void {
-    hostStates.get(host)?.forEach((s) => {
-      if (!s.su && !s.di) { s.su = true; s.sv = logTopOf(s, relTop(s) || s.lt || s.pv); detach(s); }
-    });
-  },
+  onConnect: onVirtualConnect,
+  onDisconnect: onVirtualDisconnect,
 });

@@ -2451,4 +2451,586 @@ describe('downstream Step 3 regressions', () => {
   });
 });
 
+describe('symmetric component lifecycle, $signal, and cleanup return', () => {
+  async function setupLifecycleHarness() {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lazyMod = await import('./lazy-hydration-contract.js');
+    const streamMod = await import('./streaming-mode.js');
+    const formMod = await import('./form.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const defs = new Map<string, CustomElementConstructor>();
+    const registeredTags: string[] = [];
+    let streamingMeta = false;
+    regMod.setAotRuntimeReady(true);
+    streamMod.resetStreamingModeForTests();
+    lazyMod.registerLazyHydrationCoordinator({
+      supportsLazyHydration: () => true,
+      observe: () => {},
+      observeStreamed: () => {},
+      disconnect: () => {},
+      isStreamedActivation: () => false,
+    });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => { defs.set(t, c); },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: (s: string) => (streamingMeta && s.includes('webui-streaming') ? ({} as Element) : null),
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    const noop = () => {};
+    const registerSpec = (tag: string, extra?: { wp?: 1 | 2 }) => {
+      registeredTags.push(tag);
+      domMod._r1(tag, {
+        r: {
+          h: { h: '' },
+          m: () => ({ c: null, n: [], t: [], cd: [], rp: [], up: noop } as never),
+          y: (_h: unknown, rt: unknown) => ({ c: rt, n: [], t: [], cd: [], rp: [], up: noop } as never),
+          p: noop,
+        },
+        bs: [{ h: '' }],
+        ...(extra ?? {}),
+      }, undefined, 'b1');
+    };
+    const mkInstance = <T extends InstanceType<typeof mod.AotElement>>(
+      Ctor: new () => T,
+      tag: string,
+      opts?: { ssr?: boolean; connected?: boolean; parent?: Element | null; attrs?: Record<string, string> },
+    ): T & { _connected: boolean; _attrs: Map<string, string> } => {
+      const attrs = new Map<string, string>(Object.entries(opts?.attrs ?? {}));
+      const host = Object.create(Ctor.prototype) as T & { _connected: boolean; _attrs: Map<string, string> };
+      host._connected = opts?.connected ?? true;
+      host._attrs = attrs;
+      Object.defineProperty(host, 'isConnected', {
+        configurable: true,
+        get() { return host._connected; },
+        set(v: boolean) { host._connected = v; },
+      });
+      Object.assign(host, {
+        localName: tag,
+        shadowRoot: null,
+        firstChild: opts?.ssr ? ({ nodeType: 3 } as ChildNode) : null,
+        ownerDocument: document,
+        hasAttribute: (k: string) => attrs.has(k),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+        removeAttribute: (k: string) => { attrs.delete(k); },
+        getRootNode: () => document,
+        parentNode: opts?.parent ?? null,
+        parentElement: opts?.parent ?? null,
+        assignedSlot: null,
+        remove() {
+          host._connected = false;
+          host.disconnectedCallback();
+        },
+      });
+      return host;
+    };
+    const cleanup = () => {
+      for (const tag of registeredTags) {
+        regMod.aotRegistry.delete(tag);
+        regMod.pendingDefinitions.delete(tag);
+      }
+      regMod.setAotRuntimeReady(prevReady);
+      lazyMod.__resetLazyHydrationContractForTests();
+      streamMod.resetStreamingModeForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    };
+    return {
+      mod, formMod, lazyMod, streamMod,
+      registerSpec, mkInstance, cleanup,
+      setStreaming(on: boolean) { streamingMeta = on; streamMod.resetStreamingModeForTests(); },
+    };
+  }
+
+  test('non-overriding WebUIElement and WebUIFormElement subclasses stay on the unwrapped 0-overhead fast path', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      h.registerSpec('lf-plain-el');
+      h.registerSpec('lf-plain-form');
+      class PlainEl extends h.mod.WebUIElement {}
+      class PlainForm extends h.formMod.WebUIFormElement {}
+      PlainEl.define('lf-plain-el');
+      PlainForm.define('lf-plain-form');
+
+      assert.strictEqual(PlainEl.prototype.connectedCallback, h.mod.AotElement.prototype.connectedCallback);
+      assert.strictEqual(PlainEl.prototype.disconnectedCallback, h.mod.AotElement.prototype.disconnectedCallback);
+      assert.strictEqual(PlainEl.prototype.connectedMoveCallback, h.mod.AotElement.prototype.connectedMoveCallback);
+      assert.equal((PlainEl.prototype as unknown as { $lc?: unknown }).$lc, undefined);
+
+      assert.strictEqual(PlainForm.prototype.connectedCallback, h.mod.AotElement.prototype.connectedCallback);
+      assert.strictEqual(PlainForm.prototype.disconnectedCallback, h.mod.AotElement.prototype.disconnectedCallback);
+      assert.strictEqual(PlainForm.prototype.connectedMoveCallback, h.mod.AotElement.prototype.connectedMoveCallback);
+      assert.equal((PlainForm.prototype as unknown as { $lc?: unknown }).$lc, undefined);
+
+      const inst = h.mkInstance(PlainEl, 'lf-plain-el');
+      inst.connectedCallback();
+      assert.equal(inst.$hydrated, true);
+      assert.equal((inst as unknown as { $as?: unknown }).$as, undefined, 'no AbortController allocated when $signal unused');
+      assert.equal((inst as unknown as { $cl?: unknown }).$cl, undefined, 'no cleanup slot allocated when unused');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('multi-level inheritance works in every .define() order, with or without super.connectedCallback()', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      for (const order of ['sub-first', 'base-first'] as const) {
+        const log: string[] = [];
+        const baseTag = `lf-inh-base-${order}`;
+        const midTag = `lf-inh-mid-${order}`;
+        const leafTag = `lf-inh-leaf-${order}`;
+        h.registerSpec(baseTag);
+        h.registerSpec(midTag);
+        h.registerSpec(leafTag);
+
+        class GrandBase extends h.mod.WebUIElement {
+          override connectedCallback(): void {
+            log.push(`base:before:${this.$hydrated}`);
+            super.connectedCallback();
+            log.push(`base:after:${this.$hydrated}`);
+          }
+          override disconnectedCallback(): void {
+            log.push('base:disc');
+            super.disconnectedCallback();
+          }
+          override connectedMoveCallback(): void {
+            log.push('base:move');
+            super.connectedMoveCallback();
+          }
+        }
+        class MidSilent extends GrandBase {}
+        class LeafChild extends MidSilent {
+          override connectedCallback(): void {
+            log.push(`leaf:before:${this.$hydrated}`);
+            super.connectedCallback();
+            log.push(`leaf:after:${this.$hydrated}`);
+          }
+          override disconnectedCallback(): void {
+            log.push('leaf:disc');
+            super.disconnectedCallback();
+          }
+          override connectedMoveCallback(): void {
+            log.push('leaf:move');
+            super.connectedMoveCallback();
+          }
+        }
+
+        if (order === 'sub-first') {
+          LeafChild.define(leafTag);
+          MidSilent.define(midTag);
+          GrandBase.define(baseTag);
+        } else {
+          GrandBase.define(baseTag);
+          MidSilent.define(midTag);
+          LeafChild.define(leafTag);
+        }
+
+        const leaf = h.mkInstance(LeafChild, leafTag);
+        leaf.connectedCallback();
+        assert.deepEqual(log, [
+          'leaf:before:true',
+          'base:before:true',
+          'base:after:true',
+          'leaf:after:true',
+        ], `${order}: leaf must run post-hydration with super chain intact`);
+
+        log.length = 0;
+        leaf.connectedMoveCallback();
+        assert.deepEqual(log, ['leaf:move', 'base:move'], `${order}: move chain intact`);
+
+        log.length = 0;
+        leaf._connected = false;
+        leaf.disconnectedCallback();
+        assert.deepEqual(log, ['leaf:disc', 'base:disc'], `${order}: disconnect chain intact`);
+
+        log.length = 0;
+        const base = h.mkInstance(GrandBase, baseTag);
+        base.connectedCallback();
+        assert.deepEqual(log, ['base:before:true', 'base:after:true'], `${order}: base itself still works`);
+      }
+
+      // Component overriding connectedCallback WITHOUT calling super.connectedCallback()
+      const noSuperTag = 'lf-no-super';
+      h.registerSpec(noSuperTag);
+      const noSuperLog: string[] = [];
+      class NoSuper extends h.mod.WebUIElement {
+        override connectedCallback(): void {
+          noSuperLog.push(`connect:${this.$hydrated}`);
+        }
+        override disconnectedCallback(): void {
+          noSuperLog.push('disconnect');
+        }
+      }
+      NoSuper.define(noSuperTag);
+      const ns = h.mkInstance(NoSuper, noSuperTag);
+      ns.connectedCallback();
+      assert.equal(ns.$hydrated, true);
+      assert.deepEqual(noSuperLog, ['connect:true']);
+      ns._connected = false;
+      ns.disconnectedCallback();
+      assert.deepEqual(noSuperLog, ['connect:true', 'disconnect']);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('deferred (lazy, barrier, streamed) SSR gates connectedCallback, skips unpaired disconnectedCallback, and runs hydratedCallback once before connectedCallback', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      // 1. Lazy SSR: detach before activation never fires disconnectedCallback; activation fires hydrated -> connected
+      h.registerSpec('lf-lazy', { wp: 1 });
+      const lazyEvents: string[] = [];
+      class LazyEl extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { lazyEvents.push('hydrated'); }
+        override connectedCallback(): void { super.connectedCallback(); lazyEvents.push('connected'); }
+        override disconnectedCallback(): void { lazyEvents.push('disconnected'); super.disconnectedCallback(); }
+        override connectedMoveCallback(): void { lazyEvents.push('moved'); super.connectedMoveCallback(); }
+      }
+      LazyEl.define('lf-lazy');
+
+      const lazyDetached = h.mkInstance(LazyEl, 'lf-lazy', { ssr: true });
+      lazyDetached.connectedCallback();
+      assert.equal(lazyDetached.$hydrated, false);
+      assert.equal(lazyDetached.$deferredSSR, true);
+      lazyDetached.connectedMoveCallback();
+      lazyDetached._connected = false;
+      lazyDetached.disconnectedCallback();
+      assert.deepEqual(lazyEvents, [], 'no authored lifecycle hooks may fire before deferred hydration');
+
+      const lazyActive = h.mkInstance(LazyEl, 'lf-lazy', { ssr: true });
+      lazyActive.connectedCallback();
+      assert.deepEqual(lazyEvents, []);
+      lazyActive[h.lazyMod.LAZY_HYDRATION_ACTIVATE](undefined);
+      assert.deepEqual(lazyEvents, ['hydrated', 'connected']);
+      lazyActive.connectedMoveCallback();
+      assert.deepEqual(lazyEvents, ['hydrated', 'connected', 'moved']);
+      lazyActive._connected = false;
+      lazyActive.disconnectedCallback();
+      assert.deepEqual(lazyEvents, ['hydrated', 'connected', 'moved', 'disconnected']);
+
+      // 2. Ancestor barrier SSR child waits until ancestor hydrates
+      h.registerSpec('lf-barrier-parent', { wp: 1 });
+      h.registerSpec('lf-barrier-child');
+      const childEvents: string[] = [];
+      class BarrierParent extends h.mod.WebUIElement {}
+      class BarrierChild extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { childEvents.push('hydrated'); }
+        override connectedCallback(): void { super.connectedCallback(); childEvents.push('connected'); }
+      }
+      BarrierParent.define('lf-barrier-parent');
+      BarrierChild.define('lf-barrier-child');
+      const parent = h.mkInstance(BarrierParent, 'lf-barrier-parent', { ssr: true });
+      parent.connectedCallback();
+      const child = h.mkInstance(BarrierChild, 'lf-barrier-child', { ssr: true, parent });
+      child.connectedCallback();
+      assert.deepEqual(childEvents, [], 'barrier-deferred child must not run connectedCallback yet');
+      parent[h.lazyMod.LAZY_HYDRATION_ACTIVATE](undefined);
+      assert.deepEqual(childEvents, ['hydrated', 'connected']);
+
+      // 3. Streamed SSR waits for STREAMING_BOUNDARY_ACTIVATE
+      h.setStreaming(true);
+      h.registerSpec('lf-streamed');
+      const streamEvents: string[] = [];
+      class StreamedEl extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { streamEvents.push('hydrated'); }
+        override connectedCallback(): void { super.connectedCallback(); streamEvents.push('connected'); }
+        override disconnectedCallback(): void { streamEvents.push('disconnected'); super.disconnectedCallback(); }
+      }
+      StreamedEl.define('lf-streamed');
+      const streamed = h.mkInstance(StreamedEl, 'lf-streamed', { ssr: true, attrs: { 'data-ws': '' } });
+      streamed.connectedCallback();
+      assert.deepEqual(streamEvents, []);
+      streamed.removeAttribute('data-ws');
+      streamed[h.streamMod.STREAMING_BOUNDARY_ACTIVATE](undefined);
+      assert.deepEqual(streamEvents, ['hydrated', 'connected']);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('symmetric reconnect ($dq same-turn, post-$destroy, insertBefore move, and atomic moveBefore) plus $signal and cleanup return order', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      h.registerSpec('lf-sym');
+      const log: string[] = [];
+      const signals: AbortSignal[] = [];
+      class SymEl extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { log.push('hydrated'); }
+        override connectedCallback(): () => void {
+          super.connectedCallback();
+          const sig = this.$signal;
+          assert.strictEqual(this.$signal, sig, '$signal must be memoized per connection');
+          assert.equal(sig.aborted, false);
+          signals.push(sig);
+          sig.addEventListener('abort', () => log.push(`abort:${signals.length}`));
+          const id = signals.length;
+          log.push(`connect:${id}`);
+          return () => log.push(`cleanup:${id}`);
+        }
+        override disconnectedCallback(): void {
+          log.push(`disconnect:sigAborted=${this.$signal.aborted}`);
+          super.disconnectedCallback();
+        }
+        override connectedMoveCallback(): void {
+          log.push(`move:sigAborted=${this.$signal.aborted}`);
+          super.connectedMoveCallback();
+        }
+      }
+      SymEl.define('lf-sym');
+
+      const el = h.mkInstance(SymEl, 'lf-sym', { connected: false });
+      // Reading $signal while detached before connect returns pre-aborted signal without allocating $as
+      const preSig = el.$signal;
+      assert.equal(preSig.aborted, true);
+      assert.equal((el as unknown as { $as?: unknown }).$as, undefined);
+
+      // 1. Initial connect
+      el._connected = true;
+      el.connectedCallback();
+      assert.deepEqual(log, ['hydrated', 'connect:1']);
+
+      // 2. Atomic moveBefore -> connectedMoveCallback preserves $signal & cleanup (no disconnect/connect)
+      log.length = 0;
+      el.connectedMoveCallback();
+      assert.deepEqual(log, ['move:sigAborted=false']);
+      assert.equal(signals[0].aborted, false);
+
+      // 3. Same-turn detach + reattach ($dq === 1)
+      log.length = 0;
+      el._connected = false;
+      el.disconnectedCallback();
+      assert.deepEqual(log, ['abort:1', 'cleanup:1', 'disconnect:sigAborted=true']);
+      assert.equal((el as unknown as { $as?: unknown }).$as, undefined, 'disconnect must not allocate new $as when reading $signal');
+
+      log.length = 0;
+      el._connected = true;
+      el.connectedCallback();
+      assert.deepEqual(log, ['connect:2'], 'same-turn reconnect re-runs connectedCallback without re-running hydratedCallback');
+      assert.notStrictEqual(signals[1], signals[0]);
+      assert.equal(signals[1].aborted, false);
+
+      // 4. Post-$destroy (microtask drain) reconnect
+      log.length = 0;
+      el._connected = false;
+      el.disconnectedCallback();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(el.$hydrated, false, 'microtask drain must have run $destroy()');
+      assert.deepEqual(log, ['abort:2', 'cleanup:2', 'disconnect:sigAborted=true']);
+
+      log.length = 0;
+      el._connected = true;
+      el.connectedCallback();
+      assert.deepEqual(log, ['connect:3'], 'post-$destroy reconnect re-runs connectedCallback, hydratedCallback stays once-ever');
+
+      // 5. Synchronous insertBefore reparenting (isConnected remains true during disconnectedCallback)
+      log.length = 0;
+      el._connected = true;
+      el.disconnectedCallback();
+      el.connectedCallback();
+      assert.deepEqual(log, ['abort:3', 'cleanup:3', 'disconnect:sigAborted=true', 'connect:4']);
+      assert.equal(signals[3].aborted, false);
+
+      // 6. Explicit $destroy() while connected aborts $signal, runs cleanup, and runs authored disconnectedCallback once
+      log.length = 0;
+      el.$destroy();
+      assert.deepEqual(log, ['abort:4', 'cleanup:4', 'disconnect:sigAborted=true']);
+      assert.equal(signals[3].aborted, true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('self-removal during connectedCallback/hydratedCallback and throwing callbacks preserve teardown invariants', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      // 1. Self-remove inside connectedCallback runs returned cleanup immediately
+      h.registerSpec('lf-self-rm');
+      const rmLog: string[] = [];
+      class SelfRemove extends h.mod.WebUIElement {
+        override connectedCallback(): () => void {
+          super.connectedCallback();
+          rmLog.push('connect');
+          this.remove();
+          return () => rmLog.push('late-cleanup');
+        }
+        override disconnectedCallback(): void {
+          rmLog.push('disconnect');
+          super.disconnectedCallback();
+        }
+      }
+      SelfRemove.define('lf-self-rm');
+      const sr = h.mkInstance(SelfRemove, 'lf-self-rm');
+      sr.connectedCallback();
+      assert.deepEqual(rmLog, ['connect', 'disconnect', 'late-cleanup']);
+      assert.equal((sr as unknown as { $cl?: unknown }).$cl, undefined);
+
+      // 1b. Self-remove + synchronous re-append inside connectedCallback runs outer cleanup
+      //     immediately without overwriting the inner connection's cleanup.
+      h.registerSpec('lf-self-reappend');
+      const reLog: string[] = [];
+      let attempt = 0;
+      class SelfReappend extends h.mod.WebUIElement {
+        override connectedCallback(): () => void {
+          const n = ++attempt;
+          reLog.push(`connect:${n}`);
+          if (n === 1) {
+            this.remove();
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+          }
+          return () => reLog.push(`cleanup:${n}`);
+        }
+        override disconnectedCallback(): void {
+          reLog.push(`disconnect:${attempt}`);
+          super.disconnectedCallback();
+        }
+      }
+      SelfReappend.define('lf-self-reappend');
+      const sra = h.mkInstance(SelfReappend, 'lf-self-reappend');
+      sra.connectedCallback();
+      assert.deepEqual(reLog, ['connect:1', 'disconnect:1', 'connect:2', 'cleanup:1']);
+      sra._connected = false;
+      sra.disconnectedCallback();
+      assert.deepEqual(reLog, ['connect:1', 'disconnect:1', 'connect:2', 'cleanup:1', 'cleanup:2', 'disconnect:2']);
+
+      // 2. Self-remove inside hydratedCallback suppresses authored connectedCallback;
+      //    disconnect-only subclass still receives paired disconnectedCallback.
+      h.registerSpec('lf-hyd-rm');
+      const hydRmLog: string[] = [];
+      class HydRemove extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { hydRmLog.push('hydrated'); this.remove(); }
+        override connectedCallback(): void { hydRmLog.push('must-not-run'); }
+        override disconnectedCallback(): void { hydRmLog.push('must-not-disconnect'); }
+      }
+      HydRemove.define('lf-hyd-rm');
+      h.mkInstance(HydRemove, 'lf-hyd-rm').connectedCallback();
+      assert.deepEqual(hydRmLog, ['hydrated']);
+
+      h.registerSpec('lf-disc-only');
+      const discOnlyLog: string[] = [];
+      class DiscOnly extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { discOnlyLog.push('hydrated'); this.remove(); }
+        override disconnectedCallback(): void { discOnlyLog.push('disconnected'); super.disconnectedCallback(); }
+      }
+      DiscOnly.define('lf-disc-only');
+      h.mkInstance(DiscOnly, 'lf-disc-only').connectedCallback();
+      assert.deepEqual(discOnlyLog, ['hydrated', 'disconnected']);
+
+      // 3. Throwing cleanup still runs authored disconnectedCallback and framework teardown;
+      //    throwing connectedCallback still allows later disconnect cleanup.
+      h.registerSpec('lf-throw-clean');
+      const throwLog: string[] = [];
+      class ThrowClean extends h.mod.WebUIElement {
+        override connectedCallback(): () => void {
+          const sig = this.$signal;
+          sig.addEventListener('abort', () => throwLog.push('aborted'));
+          return () => { throwLog.push('cleanup-throws'); throw new Error('cleanup boom'); };
+        }
+        override disconnectedCallback(): void {
+          throwLog.push('authored-disconnect');
+          super.disconnectedCallback();
+        }
+      }
+      ThrowClean.define('lf-throw-clean');
+      const tc = h.mkInstance(ThrowClean, 'lf-throw-clean');
+      tc.connectedCallback();
+      tc._connected = false;
+      assert.throws(() => tc.disconnectedCallback(), /cleanup boom/);
+      assert.deepEqual(throwLog, ['aborted', 'cleanup-throws', 'authored-disconnect']);
+      // Framework teardown queued destroy cleanly:
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(tc.$hydrated, false);
+
+      h.registerSpec('lf-throw-conn');
+      const connLog: string[] = [];
+      class ThrowConn extends h.mod.WebUIElement {
+        override connectedCallback(): void {
+          this.$signal.addEventListener('abort', () => connLog.push('aborted'));
+          throw new Error('connect boom');
+        }
+        override disconnectedCallback(): void {
+          connLog.push('disconnect');
+          super.disconnectedCallback();
+        }
+      }
+      ThrowConn.define('lf-throw-conn');
+      const tconn = h.mkInstance(ThrowConn, 'lf-throw-conn');
+      assert.throws(() => tconn.connectedCallback(), /connect boom/);
+      tconn._connected = false;
+      tconn.disconnectedCallback();
+      assert.deepEqual(connLog, ['aborted', 'disconnect']);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('WeakRef GC gate: $signal and cleanup return closures release zero retained references after disconnect', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      h.registerSpec('lf-gc');
+      const { setFlagsFromString } = await import('node:v8');
+      const { runInNewContext } = await import('node:vm');
+      setFlagsFromString('--expose-gc');
+      const gc = runInNewContext('gc') as () => void;
+
+      class GcEl extends h.mod.WebUIElement {
+        override connectedCallback(): () => void {
+          const payload = { buf: new Uint8Array(256) };
+          lastPayloadRef = new WeakRef(payload);
+          const sig = this.$signal;
+          lastSignalRef = new WeakRef(sig);
+          const onAbort = () => { void payload.buf.byteLength; };
+          sig.addEventListener('abort', onAbort);
+          return () => { void payload.buf.byteLength; };
+        }
+      }
+      GcEl.define('lf-gc');
+
+      let lastPayloadRef!: WeakRef<object>;
+      let lastSignalRef!: WeakRef<AbortSignal>;
+      const el = h.mkInstance(GcEl, 'lf-gc');
+      el.connectedCallback();
+      el._connected = false;
+      el.disconnectedCallback();
+      await Promise.resolve();
+      await Promise.resolve();
+      for (let i = 0; i < 4; i++) {
+        await new Promise((r) => setTimeout(r, 0));
+        gc();
+      }
+      assert.equal(lastPayloadRef.deref(), undefined, 'cleanup/signal closure payload must be GC-collected after disconnect');
+      assert.equal(lastSignalRef.deref(), undefined, 'aborted AbortSignal must be GC-collected after disconnect');
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+
 

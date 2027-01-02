@@ -191,14 +191,18 @@ export function _rc(
   while (stack.length) {
     const cur = stack.pop()!;
     if (cur.c === prev) cur.c = next;
-    for (const rep of cur.rp) {
-      if (rep.c === prev) rep.c = next;
-      if (rep.f === 1) {
-        if (rep.vst) stack.push(rep.vst);
-        for (const child of rep.rs) stack.push(child);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
+      for (const rep of cur.rp) {
+        if (rep.c === prev) rep.c = next;
+        if (rep.f === 1) {
+          if (rep.vst) stack.push(rep.vst);
+          for (const child of rep.rs) stack.push(child);
+        }
       }
     }
-    for (const slot of cur.cd) if (slot && (slot as AotView).up) stack.push(slot as AotView);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
+      for (const slot of cur.cd) if (slot && (slot as AotView).up) stack.push(slot as AotView);
+    }
   }
 }
 
@@ -331,34 +335,38 @@ export function disposeView(host: AotHost, root: AotView, remove: boolean | 2): 
       }
       view.ls = undefined;
     }
-    for (const rep of view.rp) {
-      if (!rep) continue;
-      if (rep.vh && aotVirtualEngine) {
-        aotVirtualEngine.dispose(host, rep, remove);
-        rep.vh = undefined;
-      } else if (!(remove === true && rep.rs.length > 1 && rep.c && (rep.f === 0 || rep.c === view.c) && clearRepeatBulk(host, rep, rep.c, true))) {
-        if (rep.f === 0) {
-          if (remove === true) for (const row of rep.rs) if (row) rmLeaf(row.n);
-        } else {
-          for (const child of rep.rs) if (child) (stack ??= []).push(child);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 1)) {
+      for (const rep of view.rp) {
+        if (!rep) continue;
+        if (rep.vh && aotVirtualEngine) {
+          aotVirtualEngine.dispose(host, rep, remove);
+          rep.vh = undefined;
+        } else if (!(remove === true && rep.rs.length > 1 && rep.c && (rep.f === 0 || rep.c === view.c) && clearRepeatBulk(host, rep, rep.c, true))) {
+          if (rep.f === 0) {
+            if (remove === true) for (const row of rep.rs) if (row) rmLeaf(row.n);
+          } else {
+            for (const child of rep.rs) if (child) (stack ??= []).push(child);
+          }
         }
+        rep.rs.length = 0;
+        clearKeys(rep);
+        rep.c = rep.a = null;
+        rep.s = undefined;
+        rep.vs = undefined;
+        if (rep.f === 1) rep.vst = undefined;
       }
-      rep.rs.length = 0;
-      clearKeys(rep);
-      rep.c = rep.a = null;
-      rep.s = undefined;
-      rep.vs = undefined;
-      if (rep.f === 1) rep.vst = undefined;
     }
     if (remove === true) removeNodes(view.n);
-    for (const slot of view.cd) {
-      if (slot && (slot as AotView).up) {
-        (stack ??= []).push(slot as AotView);
-      } else if (
-        (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128))
-        && slot
-      ) {
-        lazyAotEngine?.c(slot as Comment, remove === true);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 16)) {
+      for (const slot of view.cd) {
+        if (slot && (slot as AotView).up) {
+          (stack ??= []).push(slot as AotView);
+        } else if (
+          (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 128))
+          && slot
+        ) {
+          lazyAotEngine?.c(slot as Comment, remove === true);
+        }
       }
     }
     view.s = view.p = view.rw = view.an = undefined;
@@ -410,33 +418,24 @@ export function hydrateRoot(host: AotHost, spec: AotRootBlockSpec, root: Node): 
     if (nested) return top;
     while (hydrateCursor < hydrateQueue.length) {
       const kind = hydrateQueue[hydrateCursor++] as number;
-      if (kind === 0) {
-        const owner = hydrateQueue[hydrateCursor++] as AotView;
-        const idx = hydrateQueue[hydrateCursor++] as number;
-        const childSpec = hydrateQueue[hydrateCursor++] as AotBlockSpec;
-        const h = hydrateQueue[hydrateCursor++] as AotHost;
-        const parent = hydrateQueue[hydrateCursor++] as Node;
-        const scope = hydrateQueue[hydrateCursor++] as AotScope | undefined;
-        const marker = hydrateQueue[hydrateCursor++] as Comment;
-        const endMarker = hydrateQueue[hydrateCursor++] as Comment | null;
-        const anchor = hydrateQueue[hydrateCursor++] as Comment;
-        const child = childSpec.y(h, parent, scope, marker, endMarker);
-        child.p = owner;
-        owner.cd[idx] = child;
-        hydrateRanges.push(0, child, marker, endMarker, anchor);
+      const target = hydrateQueue[hydrateCursor++];
+      const idx = hydrateQueue[hydrateCursor++] as number;
+      const childSpec = (kind ? (target as AotGeneralRepeat).b : hydrateQueue[hydrateCursor++]) as AotBlockSpec;
+      const h = hydrateQueue[hydrateCursor++] as AotHost;
+      const parent = hydrateQueue[hydrateCursor++] as Node;
+      const scope = hydrateQueue[hydrateCursor++] as AotScope | undefined;
+      const start = hydrateQueue[hydrateCursor++] as Comment;
+      const end = hydrateQueue[hydrateCursor++] as Comment | null;
+      const anchor = kind ? null : (hydrateQueue[hydrateCursor++] as Comment);
+      const child = childSpec.y(h, parent, scope, start, end);
+      if (kind) {
+        child.p = (target as AotGeneralRepeat).o;
+        (target as AotGeneralRepeat).rs[idx] = child;
       } else {
-        const rep = hydrateQueue[hydrateCursor++] as AotGeneralRepeat;
-        const j = hydrateQueue[hydrateCursor++] as number;
-        const h = hydrateQueue[hydrateCursor++] as AotHost;
-        const parent = hydrateQueue[hydrateCursor++] as Node;
-        const scope = hydrateQueue[hydrateCursor++] as AotScope;
-        const start = hydrateQueue[hydrateCursor++] as Node;
-        const end = hydrateQueue[hydrateCursor++] as Node | null;
-        const child = rep.b.y(h, parent, scope, start, end);
-        child.p = rep.o;
-        rep.rs[j] = child;
-        hydrateRanges.push(1, child, start, end, null);
+        child.p = target as AotView;
+        (target as AotView).cd[idx] = child;
       }
+      hydrateRanges.push(kind, child, start, end, anchor);
     }
     // Bottom-up post-order range capture now that every nested repeat/cond view is attached.
     // Pass `staleSet` so soon-to-be-removed descendant SSR markers are excluded from `child.n`.
@@ -1563,18 +1562,18 @@ export function withIsolatedStructuralQueues(
   c?: never,
 ): unknown {
   if (!repeatQ[3] && !condQ[3] && !patchQ[3]) return fn(a, b, c);
-  const saved = allQs.map((q) => {
-    const prev: [number, number, number, number] = [q[1], q[2], q[3], q[0].length];
+  const saved: number[] = [];
+  for (const q of allQs) {
+    saved.push(q[1], q[2], q[3], q[0].length);
     q[1] = q[2] = q[0].length;
     q[3] = 0;
-    return prev;
-  });
+  }
   try {
     return fn(a, b, c);
   } finally {
-    for (let i = 0; i < 3; i++) {
-      const q = allQs[i], p = saved[i];
-      q[1] = p[0]; q[2] = p[1]; q[3] = p[2]; q[0].length = p[3];
+    for (let i = 0, j = 0; i < 3; i++) {
+      const q = allQs[i];
+      q[1] = saved[j++]; q[2] = saved[j++]; q[3] = saved[j++]; q[0].length = saved[j++];
     }
   }
 }
