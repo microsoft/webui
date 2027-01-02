@@ -4450,6 +4450,26 @@ fn walk_matched_route_children<'protocol>(
                 .with_document_target(child_targets_document)
                 .with_inventory_only(inventory_only),
             );
+
+            for sid in [matched.pending_component, matched.error_component] {
+                if !sid.is_empty() {
+                    let cname = ctx.protocol.str(sid);
+                    let boundary_targets_document =
+                        child_targets_document && !ctx.protocol.component_uses_shadow_dom(cname);
+                    stack.push(
+                        QueuedFragment::new(
+                            ctx.protocol.named_root(cname).unwrap_or(FragId::NONE),
+                            Some(cname),
+                            ctx.protocol
+                                .component_by_tag(cname)
+                                .is_some_and(has_template_payload),
+                            child_base,
+                        )
+                        .with_document_target(boundary_targets_document)
+                        .with_inventory_only(true),
+                    );
+                }
+            }
         }
 
         let kids = ctx.protocol.route_child_indices(matched);
