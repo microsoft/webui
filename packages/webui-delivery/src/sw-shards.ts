@@ -219,6 +219,146 @@ export function isMissingShardError(error: unknown): error is MissingShardErrorL
   return candidate.code === 'WEBUI_MISSING_SHARD' && typeof candidate.shardId === 'number';
 }
 
+const CANONICAL_SHARD_HASH_RE = /^mmh3-128:[0-9a-f]{32}$/;
+const SAFE_HREF_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_U32 = 0xffff_ffff;
+
+function validateRelativeHref(href: unknown, label: string): string {
+  if (
+    typeof href !== 'string' ||
+    href.length === 0 ||
+    href.startsWith('/') ||
+    href.endsWith('/') ||
+    href.includes('\\') ||
+    href.includes('?') ||
+    href.includes('#')
+  ) {
+    throw new Error(`[webui-sw] Invalid ${label} href "${String(href)}"`);
+  }
+  const segments = href.split('/');
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.length === 0 || seg === '.' || seg === '..' || !SAFE_HREF_SEGMENT_RE.test(seg)) {
+      throw new Error(`[webui-sw] Invalid ${label} href segment "${seg}" in "${href}"`);
+    }
+  }
+  return href;
+}
+
+function validatePositiveU32(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0 || value > MAX_U32) {
+    throw new Error(`[webui-sw] Invalid ${label}: expected positive u32, got ${String(value)}`);
+  }
+  return value;
+}
+
+function validateArtifactDescriptor(artifact: unknown, label: string): ProtocolArtifactDescriptor {
+  if (!artifact || typeof artifact !== 'object') {
+    throw new Error(`[webui-sw] Missing ${label} descriptor in shard manifest`);
+  }
+  const desc = artifact as Partial<ProtocolArtifactDescriptor>;
+  validateRelativeHref(desc.href, label);
+  if (typeof desc.contentHash !== 'string' || !CANONICAL_SHARD_HASH_RE.test(desc.contentHash)) {
+    throw new Error(
+      `[webui-sw] Invalid ${label} contentHash "${String(desc.contentHash)}" (expected mmh3-128:<32-lowercase-hex>)`,
+    );
+  }
+  validatePositiveU32(desc.byteLength, `${label}.byteLength`);
+  return desc as ProtocolArtifactDescriptor;
+}
+
+function validateManifest(manifest: ProtocolShardManifest): void {
+  if (!manifest || typeof manifest !== 'object') {
+    throw new Error('[webui-sw] Shard manifest must be an object');
+  }
+  if (manifest.schema !== 'webui.protocol-shards/v2') {
+    throw new Error(
+      `[webui-sw] Unsupported shard manifest schema "${String(manifest.schema)}" (expected "webui.protocol-shards/v2"; rebuild with matching webui build)`,
+    );
+  }
+  if (typeof manifest.buildId !== 'string' || manifest.buildId.length === 0) {
+    throw new Error('[webui-sw] Shard manifest requires non-empty buildId');
+  }
+  if (typeof manifest.entry !== 'string' || manifest.entry.length === 0) {
+    throw new Error('[webui-sw] Shard manifest requires non-empty entry');
+  }
+  validateArtifactDescriptor(manifest.shell, 'shell');
+  if (!Array.isArray(manifest.shards)) {
+    throw new Error('[webui-sw] Shard manifest requires shards array');
+  }
+  const seenNames = new Set<string>();
+  const shardCount = manifest.shards.length;
+  for (let i = 0; i < shardCount; i++) {
+    const desc = manifest.shards[i];
+    const label = `shards[${i}]`;
+    validateArtifactDescriptor(desc, label);
+    const expectedId = i + 1;
+    if (desc.id !== expectedId) {
+      throw new Error(
+        `[webui-sw] Invalid ${label}.id ${String(desc.id)} (expected dense ${expectedId})`,
+      );
+    }
+    if (typeof desc.name !== 'string' || desc.name.length === 0 || seenNames.has(desc.name)) {
+      throw new Error(`[webui-sw] Invalid or duplicate ${label}.name "${String(desc.name)}"`);
+    }
+    seenNames.add(desc.name);
+    validatePositiveU32(desc.recordCount, `${label}.recordCount`);
+    if (!Array.isArray(desc.dependsOn)) {
+      throw new Error(`[webui-sw] Invalid ${label}.dependsOn (expected array)`);
+    }
+    let prevDep = 0;
+    for (let j = 0; j < desc.dependsOn.length; j++) {
+      const dep = desc.dependsOn[j];
+      if (
+        typeof dep !== 'number' ||
+        !Number.isInteger(dep) ||
+        dep <= prevDep ||
+        dep >= desc.id
+      ) {
+        throw new Error(
+          `[webui-sw] Invalid or non-topological ${label}.dependsOn entry ${String(dep)}`,
+        );
+      }
+      prevDep = dep;
+    }
+  }
+  const checkShardIdList = (ids: unknown, label: string): void => {
+    if (!Array.isArray(ids)) {
+      throw new Error(`[webui-sw] Invalid ${label}: expected shardIds array`);
+    }
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (typeof id !== 'number' || !Number.isInteger(id) || id < 1 || id > shardCount) {
+        throw new Error(`[webui-sw] Unknown shard ID ${String(id)} in ${label}`);
+      }
+    }
+  };
+  if (manifest.offlineRoutes !== undefined) {
+    if (!Array.isArray(manifest.offlineRoutes)) {
+      throw new Error('[webui-sw] Invalid offlineRoutes (expected array)');
+    }
+    for (let i = 0; i < manifest.offlineRoutes.length; i++) {
+      const recipe = manifest.offlineRoutes[i];
+      if (!recipe || typeof recipe.path !== 'string' || recipe.path.length === 0) {
+        throw new Error(`[webui-sw] Invalid offlineRoutes[${i}].path`);
+      }
+      checkShardIdList(recipe.shardIds, `offlineRoutes[${i}].shardIds`);
+    }
+  }
+  if (manifest.routeHints !== undefined) {
+    if (!Array.isArray(manifest.routeHints)) {
+      throw new Error('[webui-sw] Invalid routeHints (expected array)');
+    }
+    for (let i = 0; i < manifest.routeHints.length; i++) {
+      const hint = manifest.routeHints[i];
+      if (!hint || typeof hint.prefix !== 'string' || hint.prefix.length === 0) {
+        throw new Error(`[webui-sw] Invalid routeHints[${i}].prefix`);
+      }
+      checkShardIdList(hint.shardIds, `routeHints[${i}].shardIds`);
+    }
+  }
+}
+
 function normalizeAssetUrl(assetBase: string, href: string): string {
   const cleanBase = assetBase.endsWith('/') ? assetBase : `${assetBase}/`;
   const cleanHref = href.startsWith('/') ? href.slice(1) : href;
@@ -263,8 +403,8 @@ export function computeShardHash(bytes: Uint8Array): string {
   let h3 = 0;
   let h4 = 0;
 
-  const len = bytes.byteLength >>> 0;
-  const blockBytes = (len >>> 4) * 16;
+  const len = bytes.byteLength;
+  const blockBytes = Math.floor(len / 16) * 16;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, len);
 
   for (let o = 0; o < blockBytes; o += 16) {
@@ -336,10 +476,11 @@ export function computeShardHash(bytes: Uint8Array): string {
     /* eslint-enable no-fallthrough */
   }
 
-  h1 ^= len;
-  h2 ^= len;
-  h3 ^= len;
-  h4 ^= len;
+  const len32 = len >>> 0;
+  h1 ^= len32;
+  h2 ^= len32;
+  h3 ^= len32;
+  h4 ^= len32;
 
   h1 = (h1 + h2 + h3 + h4) | 0;
   h2 = (h2 + h1) | 0;
@@ -382,6 +523,35 @@ class Semaphore {
   }
 }
 
+interface ProtocolGeneration<TProtocol extends ShardedWasmProtocol> {
+  readonly id: number;
+  protocol: TProtocol | null;
+  initPromise: Promise<TProtocol> | null;
+  readonly inFlightShards: Map<number, Promise<void>>;
+  readonly prefetchedShardBytes: Map<
+    number,
+    Promise<{ readonly bytes: Uint8Array; readonly fromCache: boolean }>
+  >;
+  activeLeases: number;
+  retired: boolean;
+  readonly leaseWaiters: Array<() => void>;
+}
+
+function createGeneration<TProtocol extends ShardedWasmProtocol>(
+  id: number,
+): ProtocolGeneration<TProtocol> {
+  return {
+    id,
+    protocol: null,
+    initPromise: null,
+    inFlightShards: new Map(),
+    prefetchedShardBytes: new Map(),
+    activeLeases: 0,
+    retired: false,
+    leaseWaiters: [],
+  };
+}
+
 /**
  * Create a generation-scoped Service Worker shard protocol manager for a
  * build's `shards.json` manifest.
@@ -390,11 +560,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   options: ShardedProtocolOptions<TProtocol>,
 ): ShardedProtocolManager<TProtocol> {
   const { manifest } = options;
-  if (manifest.schema !== 'webui.protocol-shards/v2') {
-    throw new Error(
-      `[webui-sw] Unsupported shard manifest schema "${String(manifest.schema)}" (expected "webui.protocol-shards/v2"; rebuild with matching webui build)`,
-    );
-  }
+  validateManifest(manifest);
   const assetBase = options.assetBase ?? '/';
   const shellHashShort = manifest.shell.contentHash.replace(/^mmh3-128:/, '').slice(0, 16);
   const cacheName = options.cacheName ?? `webui-shards-${shellHashShort}`;
@@ -409,7 +575,6 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   const cachesApi = options.cachesImpl ?? (typeof caches !== 'undefined' ? caches : undefined);
   const fetchGate = new Semaphore(Math.max(1, options.maxConcurrentFetches ?? 4));
   const decodeGate = new Semaphore(Math.max(1, options.maxConcurrentDecodes ?? 1));
-  const verifiedHrefs = new Set<string>();
 
   const descriptorsById = new Map<number, ProtocolShardDescriptor>();
   const descriptorsByName = new Map<string, ProtocolShardDescriptor>();
@@ -419,16 +584,8 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     descriptorsByName.set(desc.name, desc);
   }
 
-  let generation = 0;
-  let protocol: TProtocol | null = null;
-  let shellInitPromise: Promise<TProtocol> | null = null;
-  const inFlightShards = new Map<number, Promise<void>>();
-  const prefetchedShardBytes = new Map<
-    number,
-    Promise<{ readonly bytes: Uint8Array; readonly fromCache: boolean }>
-  >();
-  let activeLeases = 0;
-  const leaseWaiters: Array<() => void> = [];
+  let nextGenId = 1;
+  let activeGen: ProtocolGeneration<TProtocol> = createGeneration(0);
 
   const normalizeHintPath = (raw: string): string => {
     const q = raw.indexOf('?');
@@ -463,18 +620,21 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     return bestIds;
   };
 
-  const startHintedShardPrefetch = (requestPath: string): void => {
-    if (protocol !== null) return;
+  const startHintedShardPrefetch = (
+    gen: ProtocolGeneration<TProtocol>,
+    requestPath: string,
+  ): void => {
+    if (gen.retired || gen.protocol !== null) return;
     const hintIds = matchRouteHintShardIds(requestPath);
     for (let i = 0; i < hintIds.length; i++) {
       const id = hintIds[i];
-      if (prefetchedShardBytes.has(id) || inFlightShards.has(id)) continue;
+      if (gen.prefetchedShardBytes.has(id) || gen.inFlightShards.has(id)) continue;
       const desc = descriptorsById.get(id);
       if (!desc) continue;
       const p = readOrFetchArtifact(desc, false);
       // Swallow unhandled rejections if shell init fails before consumption.
       void p.catch(() => {});
-      prefetchedShardBytes.set(id, p);
+      gen.prefetchedShardBytes.set(id, p);
     }
   };
 
@@ -500,25 +660,26 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
 
   const readOrFetchArtifact = async (
     artifact: ProtocolArtifactDescriptor,
-    verifyInJs: boolean,
+    verifyNetworkInJs: boolean,
+    requireCache = false,
   ): Promise<{ readonly bytes: Uint8Array; readonly fromCache: boolean }> => {
     const url = normalizeAssetUrl(assetBase, artifact.href);
     const cache = await openCache();
+    if (requireCache && !cache) {
+      throw new Error(`[webui-sw] Cache Storage is unavailable for precaching "${cacheName}"`);
+    }
     if (cache) {
       const hit = await cache.match(url);
       if (hit) {
         const bytes = new Uint8Array(await hit.arrayBuffer());
-        if (bytes.byteLength === artifact.byteLength) {
-          if (!verifyInJs || verifiedHrefs.has(artifact.href)) {
-            return { bytes, fromCache: true };
-          }
-          if (computeShardHash(bytes) === artifact.contentHash) {
-            verifiedHrefs.add(artifact.href);
-            return { bytes, fromCache: true };
-          }
+        // Always verify cached bytes against both byteLength and mmh3-128 digest
+        // so corrupt or replaced Cache Storage entries are evicted and refetched.
+        if (
+          bytes.byteLength === artifact.byteLength &&
+          computeShardHash(bytes) === artifact.contentHash
+        ) {
+          return { bytes, fromCache: true };
         }
-        // Corrupt or truncated cached artifact -> evict before refetching.
-        verifiedHrefs.delete(artifact.href);
         await cache.delete(url);
       }
     }
@@ -534,16 +695,15 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
           `[webui-sw] Artifact length mismatch for ${url}: expected ${artifact.byteLength}, got ${bytes.byteLength}`,
         );
       }
-      if (verifyInJs) {
+      if (verifyNetworkInJs) {
         const digest = computeShardHash(bytes);
         if (digest !== artifact.contentHash) {
           throw new Error(
             `[webui-sw] Artifact digest mismatch for ${url}: expected ${artifact.contentHash}, got ${digest}`,
           );
         }
-        verifiedHrefs.add(artifact.href);
       }
-      if (cache && verifyInJs) {
+      if (cache && verifyNetworkInJs) {
         const copy = new Uint8Array(bytes.byteLength);
         copy.set(bytes);
         await cache.put(
@@ -582,52 +742,61 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     );
   };
 
-  const ensureShell = async (): Promise<TProtocol> => {
-    if (protocol) return protocol;
-    if (shellInitPromise) return shellInitPromise;
+  const ensureShellForGen = async (gen: ProtocolGeneration<TProtocol>): Promise<TProtocol> => {
+    if (gen.retired) {
+      throw new Error('[webui-sw] Protocol released during shell initialization');
+    }
+    if (gen.protocol) return gen.protocol;
+    if (gen.initPromise) return gen.initPromise;
 
-    const myGen = generation;
     const task = (async () => {
       const [ctor, shellArtifact] = await Promise.all([
         resolveCtor(),
         readOrFetchArtifact(manifest.shell, true),
       ]);
-      if (myGen !== generation) {
+      if (gen.retired) {
         throw new Error('[webui-sw] Protocol released during shell initialization');
       }
       const instance = await decodeGate.run(async () => {
-        if (myGen !== generation) {
+        if (gen.retired) {
           throw new Error('[webui-sw] Protocol released before shell decode');
         }
         return ctor.fromShell(shellArtifact.bytes, plugin);
       });
-      if (myGen !== generation) {
+      if (gen.retired) {
         instance.free();
         throw new Error('[webui-sw] Protocol released after shell decode');
       }
-      if (instance.buildId() !== manifest.buildId) {
+      const actualBuildId = instance.buildId();
+      if (actualBuildId !== manifest.buildId) {
         instance.free();
         throw new Error(
-          `[webui-sw] Shell buildId mismatch: manifest=${manifest.buildId}, shell=${instance.buildId()}`,
+          `[webui-sw] Shell buildId mismatch: manifest=${manifest.buildId}, shell=${actualBuildId}`,
         );
       }
       if (maxShards !== undefined) {
         instance.setMaxLoadedShards(maxShards);
       }
-      protocol = instance;
+      gen.protocol = instance;
       return instance;
     })();
 
-    shellInitPromise = task;
+    gen.initPromise = task;
     try {
       return await task;
     } finally {
-      if (Object.is(shellInitPromise, task)) shellInitPromise = null;
+      if (Object.is(gen.initPromise, task)) gen.initPromise = null;
     }
   };
 
-  const loadOneShard = async (proto: TProtocol, shardId: number, myGen: number): Promise<void> => {
-    const existing = inFlightShards.get(shardId);
+  const ensureShell = (): Promise<TProtocol> => ensureShellForGen(activeGen);
+
+  const loadOneShard = async (
+    gen: ProtocolGeneration<TProtocol>,
+    proto: TProtocol,
+    shardId: number,
+  ): Promise<void> => {
+    const existing = gen.inFlightShards.get(shardId);
     if (existing) {
       await existing;
       return;
@@ -638,15 +807,14 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     }
 
     const work = (async () => {
-      // Single integrity check: Rust `loadShard()` verifies exact byte length + `mmh3-128`.
-      // Reuse any 1-RTT hinted prefetch in flight, and cache only AFTER `loadShard()` succeeds
-      // (skipping copy when already served from Cache Storage).
-      const prefetched = prefetchedShardBytes.get(shardId);
-      if (prefetched) prefetchedShardBytes.delete(shardId);
+      // Cache hits are verified synchronously in readOrFetchArtifact (evicting
+      // corrupt entries automatically); network bytes are verified by Rust loadShard().
+      const prefetched = gen.prefetchedShardBytes.get(shardId);
+      if (prefetched) gen.prefetchedShardBytes.delete(shardId);
       const { bytes, fromCache } = prefetched
         ? await prefetched
         : await readOrFetchArtifact(desc, false);
-      if (myGen !== generation || protocol !== proto) {
+      if (gen.retired || gen.protocol !== proto) {
         return;
       }
       let cacheCopy: Uint8Array | null = null;
@@ -655,47 +823,57 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
         cacheCopy.set(bytes);
       }
       await decodeGate.run(async () => {
-        if (myGen !== generation || protocol !== proto) return;
-        proto.loadShard(shardId, bytes);
+        if (gen.retired || gen.protocol !== proto) return;
+        try {
+          proto.loadShard(shardId, bytes);
+        } catch (error) {
+          if (fromCache) {
+            const cache = await openCache();
+            if (cache) {
+              await cache.delete(normalizeAssetUrl(assetBase, desc.href)).catch(() => {});
+            }
+          }
+          throw error;
+        }
       });
-      if (cacheCopy && myGen === generation) {
+      if (cacheCopy && !gen.retired) {
         void cacheVerifiedBytes(desc, cacheCopy).catch(() => {});
       }
     })();
 
-    inFlightShards.set(shardId, work);
+    gen.inFlightShards.set(shardId, work);
     try {
       await work;
     } finally {
-      if (Object.is(inFlightShards.get(shardId), work)) {
-        inFlightShards.delete(shardId);
+      if (Object.is(gen.inFlightShards.get(shardId), work)) {
+        gen.inFlightShards.delete(shardId);
       }
     }
   };
 
   const loadShardIdsInOrder = async (
+    gen: ProtocolGeneration<TProtocol>,
     proto: TProtocol,
     ids: Uint32Array | readonly number[],
-    myGen: number,
   ): Promise<void> => {
     if (ids.length === 0) return;
     // Fetch & load in parallel through bounded fetch/decode semaphores.
     const tasks: Array<Promise<void>> = [];
     for (let i = 0; i < ids.length; i++) {
-      tasks.push(loadOneShard(proto, ids[i], myGen));
+      tasks.push(loadOneShard(gen, proto, ids[i]));
     }
     await Promise.all(tasks);
   };
 
-  const acquireLease = (): void => {
-    activeLeases += 1;
+  const acquireLease = (gen: ProtocolGeneration<TProtocol>): void => {
+    gen.activeLeases += 1;
   };
 
-  const releaseLease = (): void => {
-    activeLeases = Math.max(0, activeLeases - 1);
-    if (activeLeases === 0 && leaseWaiters.length > 0) {
-      while (leaseWaiters.length > 0) {
-        const wake = leaseWaiters.shift();
+  const releaseLease = (gen: ProtocolGeneration<TProtocol>): void => {
+    gen.activeLeases = Math.max(0, gen.activeLeases - 1);
+    if (gen.activeLeases === 0 && gen.leaseWaiters.length > 0) {
+      while (gen.leaseWaiters.length > 0) {
+        const wake = gen.leaseWaiters.shift();
         if (wake) wake();
       }
     }
@@ -708,78 +886,87 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     await withPreparedRoute(requestPath, mode, () => {});
   };
 
-  const withPreparedRoute = async <T>(
+  const withPreparedRouteInternal = async <T>(
     requestPath: string,
     mode: 'buffered' | 'streaming',
-    fn: (route: PreparedShardRouteHandle, protocol: TProtocol) => Promise<T> | T,
+    fn: (
+      route: PreparedShardRouteHandle,
+      protocol: TProtocol,
+      gen: ProtocolGeneration<TProtocol>,
+    ) => Promise<T> | T,
   ): Promise<T> => {
     // 1-RTT cold boot: start `ensureShell()` first so `shell.bin` is never queued
     // behind hinted shards, then immediately kick off hinted shard fetches in parallel.
-    const hintedIds = protocol === null ? matchRouteHintShardIds(requestPath) : [];
-    const clearHints = (): void => {
+    const hintedIds = activeGen.protocol === null ? matchRouteHintShardIds(requestPath) : [];
+    let gen: ProtocolGeneration<TProtocol>;
+    let proto: TProtocol;
+    const clearHints = (target: ProtocolGeneration<TProtocol>): void => {
       for (let i = 0; i < hintedIds.length; i++) {
-        prefetchedShardBytes.delete(hintedIds[i]);
+        target.prefetchedShardBytes.delete(hintedIds[i]);
       }
     };
-    let proto: TProtocol;
-    let myGen: number;
     while (true) {
-      const shellPromise = ensureShell();
-      if (hintedIds.length > 0 && protocol === null) {
-        startHintedShardPrefetch(requestPath);
+      gen = activeGen;
+      const shellPromise = ensureShellForGen(gen);
+      if (hintedIds.length > 0 && gen.protocol === null) {
+        startHintedShardPrefetch(gen, requestPath);
       }
       try {
         proto = await shellPromise;
       } catch (error) {
-        clearHints();
+        clearHints(gen);
         throw error;
       }
-      if (protocol === proto) {
-        myGen = generation;
+      if (!gen.retired && gen.protocol === proto) {
         break;
       }
-      // `release()` freed `proto` during the await microtask; re-initialize cleanly.
+      // `release()` retired `gen` during the await microtask; re-initialize on the fresh generation.
     }
     let route: PreparedShardRouteHandle;
     try {
       route = proto.prepareShardRoute(entry, requestPath, mode);
     } catch (error) {
-      clearHints();
+      clearHints(gen);
       throw error;
     }
-    acquireLease();
+    acquireLease(gen);
     try {
       const missing = route.missingShardIds();
       if (missing.length > 0) {
-        await loadShardIdsInOrder(proto, missing, myGen);
-        if (myGen !== generation || protocol !== proto) {
+        await loadShardIdsInOrder(gen, proto, missing);
+        if (gen.retired || gen.protocol !== proto) {
           throw new Error('[webui-sw] Protocol released while loading route shards');
         }
         route.refresh();
       }
-      clearHints();
-      return await fn(route, proto);
+      clearHints(gen);
+      return await fn(route, proto, gen);
     } finally {
-      clearHints();
+      clearHints(gen);
       try {
         route.free();
       } catch {
         // Ignore already-freed WASM handle.
       }
-      releaseLease();
+      releaseLease(gen);
     }
   };
+
+  const withPreparedRoute = <T>(
+    requestPath: string,
+    mode: 'buffered' | 'streaming',
+    fn: (route: PreparedShardRouteHandle, protocol: TProtocol) => Promise<T> | T,
+  ): Promise<T> => withPreparedRouteInternal(requestPath, mode, (route, proto) => fn(route, proto));
 
   let capBoostUsers = 0;
   const runTypedBufferedWithRetry = (
     requestPath: string,
     run: (route: PreparedShardRouteHandle) => string,
   ): Promise<string> =>
-    withPreparedRoute(requestPath, 'buffered', async (route, proto) => {
+    withPreparedRouteInternal(requestPath, 'buffered', async (route, proto, gen) => {
       // Keep the single `PreparedShardRoute` open across bounded `WEBUI_MISSING_SHARD`
       // retries so Rust reservations keep `requiredShardIds` pinned (preventing LRU
       // eviction livelock when e.g. `maxShards: 2` and a route needs `common + route + overlays`).
-      const myGen = generation;
       const retriedShards = new Set<number>();
       let boostedCap = false;
       try {
@@ -801,8 +988,8 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
                 proto.setMaxLoadedShards(needed);
               }
             }
-            await loadOneShard(proto, error.shardId, myGen);
-            if (myGen !== generation || protocol !== proto) {
+            await loadOneShard(gen, proto, error.shardId);
+            if (gen.retired || gen.protocol !== proto) {
               throw new Error('[webui-sw] Protocol released while loading dynamic shard');
             }
             route.refresh();
@@ -811,7 +998,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
       } finally {
         if (boostedCap) {
           capBoostUsers = Math.max(0, capBoostUsers - 1);
-          if (capBoostUsers === 0 && maxShards !== undefined && protocol === proto) {
+          if (capBoostUsers === 0 && maxShards !== undefined && !gen.retired && gen.protocol === proto) {
             proto.setMaxLoadedShards(maxShards);
           }
         }
@@ -838,6 +1025,11 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     runTypedBufferedWithRetry(requestPath, (route) => route.render(stateJson, renderOptions));
 
   const precacheToDisk = async (precacheOpts: PrecacheDiskOptions = {}): Promise<number> => {
+    const cache = await openCache();
+    if (!cache) {
+      throw new Error(`[webui-sw] Cache Storage is unavailable for precaching "${cacheName}"`);
+    }
+
     const targetIds = new Set<number>();
     if (precacheOpts.shardNames && precacheOpts.shardNames.length > 0) {
       for (let i = 0; i < precacheOpts.shardNames.length; i++) {
@@ -859,14 +1051,14 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     }
 
     // 0 B WASM RAM: verify synchronously via `mmh3-128` and write straight to Cache Storage.
-    await readOrFetchArtifact(manifest.shell, true);
+    await readOrFetchArtifact(manifest.shell, true, true);
     let cachedCount = 1;
     const tasks: Array<Promise<void>> = [];
     for (const id of targetIds) {
       const desc = descriptorsById.get(id);
       if (!desc) continue;
       tasks.push(
-        readOrFetchArtifact(desc, true).then(() => {
+        readOrFetchArtifact(desc, true, true).then(() => {
           cachedCount += 1;
         }),
       );
@@ -876,16 +1068,25 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   };
 
   const release = async (): Promise<void> => {
-    generation += 1;
-    inFlightShards.clear();
-    prefetchedShardBytes.clear();
-    if (activeLeases > 0) {
+    // Synchronously retire the active generation and swap in a fresh generation
+    // so new callers never attach leases to the retiring protocol or reuse its
+    // cancelled shell initialization promise.
+    const retiring = activeGen;
+    retiring.retired = true;
+    activeGen = createGeneration(nextGenId++);
+    retiring.inFlightShards.clear();
+    retiring.prefetchedShardBytes.clear();
+
+    if (retiring.initPromise) {
+      await retiring.initPromise.catch(() => {});
+    }
+    if (retiring.activeLeases > 0) {
       await new Promise<void>((resolve) => {
-        leaseWaiters.push(resolve);
+        retiring.leaseWaiters.push(resolve);
       });
     }
-    const current = protocol;
-    protocol = null;
+    const current = retiring.protocol;
+    retiring.protocol = null;
     if (current) {
       try {
         current.free();
@@ -963,7 +1164,8 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   };
 
   const stats = async (): Promise<ShardedProtocolStats> => {
-    const loadedIds = protocol ? Array.from(protocol.loadedShards()) : [];
+    const currentProto = activeGen.protocol;
+    const loadedIds = currentProto ? Array.from(currentProto.loadedShards()) : [];
     let loadedShardBytes = 0;
     for (let i = 0; i < loadedIds.length; i++) {
       loadedShardBytes += descriptorsById.get(loadedIds[i])?.byteLength ?? 0;
@@ -980,7 +1182,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     return {
       buildId: manifest.buildId,
       shellHash: manifest.shell.contentHash,
-      wasmLoaded: protocol !== null,
+      wasmLoaded: currentProto !== null,
       shellBytes: manifest.shell.byteLength,
       loadedShardIds: loadedIds,
       loadedShardBytes,

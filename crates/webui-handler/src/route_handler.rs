@@ -4231,6 +4231,15 @@ pub fn collect_nested_route_params(
     entry_id: &str,
     request_path: &str,
 ) -> HashMap<String, String> {
+    if let Some(store) = protocol.sharded_store() {
+        return collect_nested_route_params_from_directory(
+            &store.directory,
+            protocol.protocol(),
+            protocol.route_index(),
+            entry_id,
+            request_path,
+        );
+    }
     let route_index = protocol.route_index();
     let protocol = protocol.protocol();
     let mut all_params = HashMap::new();
@@ -4320,6 +4329,137 @@ pub fn collect_nested_route_params(
         }
     }
 
+    all_params
+}
+
+fn select_best_directory_route(
+    protocol: &CompactProtocol,
+    route_index: &CompiledRouteIndex,
+    group: &[[u32; 3]],
+    base_str: &str,
+    segments: &[&str],
+) -> Option<(u32, route_matcher::RouteMatch)> {
+    let mut best: Option<(u32, route_matcher::RouteMatch)> = None;
+    for &[_, _, route_idx] in group {
+        let Some(route_frag) = protocol.routes.get(route_idx as usize) else {
+            continue;
+        };
+        if let Some(rm) = route_matcher::match_route_indexed_with_segments(
+            route_index,
+            protocol.str(route_frag.path),
+            base_str,
+            segments,
+            route_frag.exact(),
+        ) {
+            if best
+                .as_ref()
+                .is_none_or(|(_, prev)| rm.specificity > prev.specificity)
+            {
+                best = Some((route_idx, rm));
+            }
+        }
+    }
+    best
+}
+
+fn collect_nested_route_params_from_directory(
+    dir: &crate::shards::ShardDirectory,
+    protocol: &CompactProtocol,
+    route_index: &CompiledRouteIndex,
+    entry_id: &str,
+    request_path: &str,
+) -> HashMap<String, String> {
+    let mut all_params = HashMap::new();
+    let Some(entry_slot) = dir.slot(entry_id) else {
+        return all_params;
+    };
+    let segments = route_matcher::split_request_path(request_path);
+    let mut visited_fragments = Vec::new();
+    let mut arena = RouteBaseArena::new();
+    let mut stack = vec![QueuedFragment {
+        slot: FragId(entry_slot),
+        name: Some(entry_id),
+        inventoryable: false,
+        route_base: RouteBaseArena::ROOT,
+    }];
+
+    while let Some(queued) = stack.pop() {
+        if queued.slot.is_none() || !mark_fragment_visited(&mut visited_fragments, &queued, true) {
+            continue;
+        }
+        let edges = dir.edges(queued.slot.0);
+        let mut idx = 0usize;
+        while idx < edges.len() {
+            let [pos, kind_u32, operand] = edges[idx];
+            let kind =
+                webui_protocol::ShardEdgeKind::try_from(i32::try_from(kind_u32).unwrap_or(0))
+                    .unwrap_or(webui_protocol::ShardEdgeKind::Unspecified);
+            match kind {
+                webui_protocol::ShardEdgeKind::Route => {
+                    let mut group_end = idx + 1;
+                    let mut prev_pos = pos;
+                    while group_end < edges.len() {
+                        let [next_pos, next_kind, _] = edges[group_end];
+                        if next_kind == kind_u32 && next_pos == prev_pos.saturating_add(1) {
+                            prev_pos = next_pos;
+                            group_end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let best = select_best_directory_route(
+                        protocol,
+                        route_index,
+                        &edges[idx..group_end],
+                        arena.get(queued.route_base),
+                        &segments,
+                    );
+                    if let Some((route_idx, rm)) = best {
+                        if let Some(route_frag) = protocol.routes.get(route_idx as usize) {
+                            if !route_frag.target_frag.is_none() {
+                                all_params.extend(rm.params);
+                                let child_route_base =
+                                    arena.intern_owned(route_matcher::compute_route_base(
+                                        request_path,
+                                        rm.consumed_segments,
+                                    ));
+                                stack.push(QueuedFragment {
+                                    slot: route_frag.target_frag,
+                                    name: None,
+                                    inventoryable: false,
+                                    route_base: child_route_base,
+                                });
+                                collect_params_from_children(
+                                    protocol.route_child_indices(route_frag),
+                                    arena.get(child_route_base),
+                                    &mut all_params,
+                                    &ChildWalkCtx {
+                                        request_path,
+                                        protocol,
+                                        route_index,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    idx = group_end;
+                    continue;
+                }
+                webui_protocol::ShardEdgeKind::Component
+                | webui_protocol::ShardEdgeKind::If
+                | webui_protocol::ShardEdgeKind::For => {
+                    stack.push(QueuedFragment {
+                        slot: FragId(operand),
+                        name: None,
+                        inventoryable: false,
+                        route_base: queued.route_base,
+                    });
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+    }
     all_params
 }
 

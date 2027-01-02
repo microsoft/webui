@@ -726,3 +726,221 @@ test('createShardedProtocol rejects stale v1 manifests and tampered shell payloa
   });
   await assert.rejects(() => manager.ensureShell(), /Artifact digest mismatch/);
 });
+
+test('createShardedProtocol rejects malformed v2 descriptors and unsafe hrefs', () => {
+  const { manifest, fetchImpl, MockProtocol } = buildTestFixture();
+  // Duplicate shard ID
+  assert.throws(
+    () =>
+      createShardedProtocol({
+        Protocol: MockProtocol,
+        manifest: {
+          ...manifest,
+          shards: [manifest.shards[0], { ...manifest.shards[1], id: 1 }],
+        },
+        fetchImpl,
+      }),
+    /Invalid shards\[1\]\.id/,
+  );
+  // Duplicate shard name
+  assert.throws(
+    () =>
+      createShardedProtocol({
+        Protocol: MockProtocol,
+        manifest: {
+          ...manifest,
+          shards: [manifest.shards[0], { ...manifest.shards[1], name: 'mail' }],
+        },
+        fetchImpl,
+      }),
+    /duplicate shards\[1\]\.name/,
+  );
+  // Non-canonical hash
+  assert.throws(
+    () =>
+      createShardedProtocol({
+        Protocol: MockProtocol,
+        manifest: {
+          ...manifest,
+          shell: { ...manifest.shell, contentHash: 'sha256:0000' },
+        },
+        fetchImpl,
+      }),
+    /Invalid shell contentHash/,
+  );
+  // URL-unsafe href with '#'
+  assert.throws(
+    () =>
+      createShardedProtocol({
+        Protocol: MockProtocol,
+        manifest: {
+          ...manifest,
+          shell: { ...manifest.shell, href: 'my#build/shell.aaa.bin' },
+        },
+        fetchImpl,
+      }),
+    /Invalid shell href/,
+  );
+  // Unknown shard ID in offlineRoutes
+  assert.throws(
+    () =>
+      createShardedProtocol({
+        Protocol: MockProtocol,
+        manifest: {
+          ...manifest,
+          offlineRoutes: [{ path: '/mail', shardIds: [99] }],
+        },
+        fetchImpl,
+      }),
+    /Unknown shard ID 99/,
+  );
+});
+
+test('corrupted same-length Cache Storage entries are evicted and refetched for shell and shards', async () => {
+  const { manifest, fetchImpl, MockProtocol, counters } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl,
+  });
+
+  await manager.precacheToDisk({ mode: 'offline-routes' });
+  const fetchesAfterPrecache = counters().fetchCalls;
+  assert.equal(fetchesAfterPrecache, 2);
+
+  // Tamper with BOTH cached shell and cached mail shard using identical byte lengths.
+  const cacheName = `webui-shards-${manifest.shell.contentHash.replace(/^mmh3-128:/, '').slice(0, 16)}`;
+  const cache = await cachesImpl.open(cacheName);
+  const corruptShell = new Uint8Array(manifest.shell.byteLength).fill(0x55);
+  const corruptMail = new Uint8Array(manifest.shards[0].byteLength).fill(0x77);
+  await cache.put(`/${manifest.shell.href}`, new Response(corruptShell));
+  await cache.put(`/${manifest.shards[0].href}`, new Response(corruptMail));
+
+  // Re-precaching must detect the modified shell & shard (no verifiedHrefs bypass) and refetch both.
+  await manager.precacheToDisk({ mode: 'offline-routes' });
+  assert.equal(counters().fetchCalls, fetchesAfterPrecache + 2);
+
+  // Corrupt mail shard again and verify normal route load evicts & refetches cleanly.
+  await cache.put(`/${manifest.shards[0].href}`, new Response(corruptMail));
+  const beforeRouteFetches = counters().fetchCalls;
+  await manager.ensureRoute('/mail');
+  assert.equal(counters().fetchCalls, beforeRouteFetches + 1);
+});
+
+test('release() isolates new generations from active leases and cancelled shell inits', async () => {
+  const { manifest, fetchImpl, MockProtocol, counters } = buildTestFixture();
+  const cachesImpl = makeMemoryCaches();
+  let releaseFetch!: () => void;
+  let signalFetchStarted!: () => void;
+  const fetchStarted = new Promise<void>((r) => {
+    signalFetchStarted = r;
+  });
+  let blockFirstShell = true;
+  const blockedFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (blockFirstShell && url.includes('shell')) {
+      blockFirstShell = false;
+      signalFetchStarted();
+      await new Promise<void>((r) => {
+        releaseFetch = r;
+      });
+    }
+    return fetchImpl(input, init);
+  };
+
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest,
+    fetchImpl: blockedFetch,
+    cachesImpl,
+  });
+
+  // Start shell init, retire via release() while fetch is in flight, then call ensureShell() again.
+  const cancelledInit = manager.ensureShell();
+  await fetchStarted;
+  const releaseDone = manager.release();
+  releaseFetch();
+  await assert.rejects(() => cancelledInit, /Protocol released/);
+  await releaseDone;
+
+  // Next ensureShell() must use a fresh generation and succeed cleanly.
+  const freshProto = await manager.ensureShell();
+  assert.equal(freshProto.buildId(), manifest.buildId);
+
+  // Active lease + overlapping release() + new route call must never use a freed handle.
+  let holdLease!: () => void;
+  let leaseEntered!: () => void;
+  const entered = new Promise<void>((r) => {
+    leaseEntered = r;
+  });
+  const firstLease = manager.withPreparedRoute('/mail', 'buffered', async (_r, proto) => {
+    leaseEntered();
+    await new Promise<void>((r) => {
+      holdLease = r;
+    });
+    assert.equal((proto as unknown as { freed: boolean }).freed, false);
+    return 'first';
+  });
+  await entered;
+  const retiring = manager.release();
+  const secondLease = manager.withPreparedRoute('/mail', 'buffered', async (_r, proto) => {
+    assert.equal((proto as unknown as { freed: boolean }).freed, false);
+    return 'second';
+  });
+  holdLease();
+  assert.deepEqual(await Promise.all([firstLease, secondLease]), ['first', 'second']);
+  await retiring;
+  assert.equal(counters().protocolFrees, 1);
+  await manager.release();
+  assert.equal(counters().protocolFrees, 2);
+});
+
+test('ensureShell buildId mismatch reports actual id without use-after-free, and precacheToDisk fails when Cache Storage is unavailable', async () => {
+  const { manifest, fetchImpl, MockProtocol } = buildTestFixture();
+  class StrictOwnershipMismatchProtocol extends MockProtocol {
+    static override fromShell(): StrictOwnershipMismatchProtocol {
+      return new StrictOwnershipMismatchProtocol();
+    }
+    override buildId(): string {
+      if (this.freed) throw new Error('use-after-free on buildId()');
+      return 'sha256:other-build';
+    }
+  }
+  const mismatchMgr = createShardedProtocol({
+    Protocol: StrictOwnershipMismatchProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl: makeMemoryCaches(),
+  });
+  await assert.rejects(
+    () => mismatchMgr.ensureShell(),
+    /Shell buildId mismatch: manifest=sha256:build111, shell=sha256:other-build/,
+  );
+
+  const failingCaches = {
+    async open() {
+      throw new Error('storage quota denied');
+    },
+    async keys() {
+      return [];
+    },
+    async delete() {
+      return false;
+    },
+    async has() {
+      return false;
+    },
+    async match() {
+      return undefined;
+    },
+  } as unknown as CacheStorage;
+  const noCacheMgr = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest,
+    fetchImpl,
+    cachesImpl: failingCaches,
+  });
+  await assert.rejects(() => noCacheMgr.precacheToDisk(), /Cache Storage is unavailable/);
+});

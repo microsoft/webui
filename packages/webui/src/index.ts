@@ -528,7 +528,7 @@ export class Protocol {
     return this.#native.tokens();
   }
 
-  /** Load a route-split protocol shell envelope (`shell.<64-hex>.bin`). */
+  /** Load a route-split protocol shell envelope (`shell.<32-hex>.bin`). */
   static fromShell(shellData: Buffer, options?: ProtocolOptions): Protocol {
     const addon = loadAddon();
     const Ctor = addon.Protocol;

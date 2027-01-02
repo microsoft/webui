@@ -356,6 +356,26 @@ struct ShellMetaFields {
     message_masks: Box<[u16]>,
 }
 
+fn try_vec_with_capacity<T>(
+    count: usize,
+    remaining_bytes: usize,
+    min_wire_bytes: usize,
+) -> std::result::Result<Vec<T>, WupError> {
+    if count > remaining_bytes / min_wire_bytes {
+        return Err(WupError::UnexpectedEof);
+    }
+    let byte_cap = count
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or(WupError::UnexpectedEof)?;
+    if byte_cap > isize::MAX as usize {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| WupError::UnexpectedEof)?;
+    Ok(out)
+}
+
 fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, WupError> {
     let schema_version = read_varint(input)?;
     let sflags = read_u8(input)?;
@@ -369,10 +389,7 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
 
     let shard_len = read_varint(input)? as usize;
     // Each descriptor encodes at least 16 raw digest bytes + 6 varint/length bytes (22 B min).
-    if shard_len > input.len() / 22 {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut shards = Vec::with_capacity(shard_len);
+    let mut shards = try_vec_with_capacity::<ProtocolShardDescriptor>(shard_len, input.len(), 22)?;
     for _ in 0..shard_len {
         let shard_id = read_varint(input)?;
         let name = read_len_str(input)?.to_owned();
@@ -397,10 +414,8 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     }
 
     let dir_len = read_varint(input)? as usize;
-    if dir_len > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut directory = Vec::with_capacity(dir_len);
+    // Each directory entry encodes at least 6 varint/length bytes.
+    let mut directory = try_vec_with_capacity::<ShardFragmentInfo>(dir_len, input.len(), 6)?;
     for _ in 0..dir_len {
         let fragment_id = read_len_str(input)?.to_owned();
         let owner_shard = read_varint(input)?;
@@ -420,10 +435,8 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     }
 
     let b_len = read_varint(input)? as usize;
-    if b_len > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut boundaries = Vec::with_capacity(b_len);
+    // Each boundary summary encodes at least 5 bytes (4 varints/len + 1 flags byte).
+    let mut boundaries = try_vec_with_capacity::<ShardBoundaryInfo>(b_len, input.len(), 5)?;
     for _ in 0..b_len {
         let declaration_id = read_varint(input)?;
         let record_slot = read_varint(input)?;
@@ -444,10 +457,7 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     }
 
     let mask_len = read_varint(input)? as usize;
-    if mask_len > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut message_masks = Vec::with_capacity(mask_len);
+    let mut message_masks = try_vec_with_capacity::<u16>(mask_len, input.len(), 1)?;
     for _ in 0..mask_len {
         let raw = read_varint(input)?;
         let mask = u16::try_from(raw).map_err(|_| WupError::VarintOverflow)?;
@@ -692,7 +702,7 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
             shell.entry_id
         )));
     }
-    validate_boundaries(&shell.boundaries, shell.directory.len())?;
+    validate_boundaries(&shell.boundaries, &shell.directory, &shell.catalog)?;
     validate_shard_record_counts(&shell.directory, &shell.shards)?;
 
     let expected_shell_records = shell
@@ -893,7 +903,35 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
     Ok(())
 }
 
-fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Result<()> {
+fn validate_boundaries(
+    boundaries: &[ShardBoundaryInfo],
+    directory: &[ShardFragmentInfo],
+    catalog: &CompactProtocol,
+) -> Result<()> {
+    if boundaries.len() != catalog.boundaries.len() {
+        return Err(shard_validation_error(format!(
+            "ProtocolShell boundary summary count {} does not match catalog boundary count {}",
+            boundaries.len(),
+            catalog.boundaries.len()
+        )));
+    }
+    let mut catalog_by_id: Vec<(u32, usize)> = catalog
+        .boundaries
+        .iter()
+        .enumerate()
+        .map(|(idx, cb)| (cb.declaration_id, idx))
+        .collect();
+    catalog_by_id.sort_unstable_by_key(|&(id, _)| id);
+    for pair in catalog_by_id.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(shard_validation_error(format!(
+                "duplicate catalog boundary declaration_id {}",
+                pair[0].0
+            )));
+        }
+    }
+
+    let dir_len = directory.len();
     let mut seen_ids = HashSet::with_capacity(boundaries.len());
     let mut seen_owner_names = HashSet::with_capacity(boundaries.len());
     for info in boundaries {
@@ -903,8 +941,9 @@ fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Resu
                 info.declaration_id
             )));
         }
+        let owner_idx = usize::try_from(info.owner_slot).unwrap_or(usize::MAX);
         if usize::try_from(info.record_slot).unwrap_or(usize::MAX) >= dir_len
-            || usize::try_from(info.owner_slot).unwrap_or(usize::MAX) >= dir_len
+            || owner_idx >= dir_len
         {
             return Err(shard_validation_error(format!(
                 "boundary declaration {} slot out of range",
@@ -915,6 +954,35 @@ fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Resu
             return Err(shard_validation_error(format!(
                 "invalid or duplicate boundary name `{}` for owner slot {}",
                 info.name, info.owner_slot
+            )));
+        }
+        let Ok(pos) = catalog_by_id.binary_search_by_key(&info.declaration_id, |&(id, _)| id)
+        else {
+            return Err(shard_validation_error(format!(
+                "boundary summary declaration_id {} is absent from catalog",
+                info.declaration_id
+            )));
+        };
+        let cat_b = &catalog.boundaries[catalog_by_id[pos].1];
+        let expected_name = catalog.str(cat_b.name);
+        if info.name != expected_name {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} name mismatch: summary has `{}`, catalog has `{expected_name}`",
+                info.declaration_id, info.name
+            )));
+        }
+        if !cat_b.owner_frag.is_none() && info.owner_slot != cat_b.owner_frag.0 {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} owner_slot mismatch: summary has {}, catalog expects {}",
+                info.declaration_id, info.owner_slot, cat_b.owner_frag.0
+            )));
+        }
+        let expected_owner = catalog.str(cat_b.owner_name);
+        let summary_owner = directory[owner_idx].fragment_id.as_str();
+        if !expected_owner.is_empty() && summary_owner != expected_owner {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} owner mismatch: summary slot {} (`{summary_owner}`), catalog expects `{expected_owner}`",
+                info.declaration_id, info.owner_slot
             )));
         }
         match ShardBoundaryClass::try_from(info.hydration_class) {
@@ -1958,5 +2026,42 @@ mod tests {
         );
         let conflict_ir = WebUIProtocol::new(conflict_frags);
         assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &owners, 1).is_err());
+
+        // Mismatched slice lengths and out-of-range shard owner must return Err, never panic.
+        assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &[0u32], 1).is_err());
+        assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &[0u32, 2], 1).is_err());
+    }
+
+    #[test]
+    fn shard_encoder_rejects_corrupt_tables_and_shell_reconciles_boundaries() {
+        let (mut shell, _, mut shard, _) = sample_shell_and_shard();
+
+        // Out-of-bounds ForLoop index in CompactBodyBlock returns Err instead of panicking.
+        let mut bad_for = shard.clone();
+        bad_for.body.ops = Box::from([CompactOp::ForLoop(99)]);
+        bad_for.body.slot_offsets = Box::from([0u32, 1]);
+        assert!(encode_protocol_shard_deterministic(&bad_for).is_err());
+
+        // Out-of-bounds AttributeExt index returns Err instead of panicking.
+        let mut bad_attr = shard.clone();
+        bad_attr.body.ops = Box::from([CompactOp::AttributeExt(42)]);
+        bad_attr.body.slot_offsets = Box::from([0u32, 1]);
+        assert!(encode_protocol_shard_deterministic(&bad_attr).is_err());
+
+        // Decreasing slot_offsets returns Err instead of panicking on underflow.
+        shard.body.slot_offsets = Box::from([2u32, 1]);
+        assert!(encode_protocol_shard_deterministic(&shard).is_err());
+
+        // Shell with a catalog boundary but missing/mismatched summary is rejected.
+        shell.catalog.boundaries = Box::from([crate::compact::CompactBoundary {
+            declaration_id: 7,
+            owner_frag: crate::FragId(0),
+            owner_name: crate::StrId(0),
+            fallback_frag: crate::FragId::NONE,
+            name: crate::StrId(0),
+            key: crate::StrId(0),
+            flags: 0,
+        }]);
+        assert!(validate_protocol_shell(&shell).is_err());
     }
 }

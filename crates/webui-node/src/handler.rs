@@ -626,7 +626,7 @@ impl Protocol {
         })
     }
 
-    /// Decode a route-split protocol shell envelope (`shell.<64-hex>.bin`).
+    /// Decode a route-split protocol shell envelope (`shell.<32-hex>.bin`).
     #[napi(factory)]
     pub fn from_shell(shell_data: Buffer, plugin: Option<String>) -> napi::Result<Self> {
         let inner = Arc::new(
@@ -653,7 +653,9 @@ impl Protocol {
         self.inner.build_id().to_string()
     }
 
-    /// Verify SHA-256 + directory integrity and load one shard binary (`idempotent`).
+    /// Verify 128-bit integrity digest (`mmh3-128`) + directory integrity and load
+    /// one shard binary (`idempotent`). Detects accidental corruption and version
+    /// skew within a shared trust boundary; authenticate untrusted transports externally.
     #[napi]
     pub fn load_shard(&self, shard_id: u32, shard_data: Buffer) -> napi::Result<()> {
         self.inner

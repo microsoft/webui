@@ -191,6 +191,8 @@ pub fn plan_route_shards(
     let shard_count = dir.descriptors.len();
     let mut shard_needed = vec![false; shard_count + 1];
     let mut visited_slots = vec![false; dir.locations.len()];
+    let mut visited_outlet: std::collections::HashSet<(u32, (u32, u32, usize))> =
+        std::collections::HashSet::new();
     let mut deferred_streaming_lazy: Vec<(u32, usize)> = Vec::new();
     let mut planner = RoutePlannerState {
         dir,
@@ -212,7 +214,11 @@ pub fn plan_route_shards(
         if let Some(flag) = shard_needed.get_mut(loc.owner as usize) {
             *flag = true;
         }
-        if frame.outlet_children.is_none() {
+        if let Some(outlet_ctx) = frame.outlet_children {
+            if !visited_outlet.insert((frame.slot, outlet_ctx)) {
+                continue;
+            }
+        } else {
             if visited_slots[slot_idx] {
                 continue;
             }
@@ -257,10 +263,17 @@ pub fn plan_route_shards(
                 | ShardEdgeKind::For
                 | ShardEdgeKind::Attribute
                 | ShardEdgeKind::BoundaryFallback => {
+                    // Propagate active child-route outlet context into nested layout
+                    // fragments that transitively reach `<outlet />`.
+                    let child_outlet = frame.outlet_children.filter(|_| {
+                        dir.records.get(operand as usize).is_some_and(|r| {
+                            (r.flags & webui_protocol::shards::SHARD_FLAG_HAS_OUTLET) != 0
+                        })
+                    });
                     planner.stack.push(PlanFrame {
                         slot: operand,
                         base_segments: frame.base_segments,
-                        outlet_children: None,
+                        outlet_children: child_outlet,
                     });
                 }
                 ShardEdgeKind::Unspecified => {}

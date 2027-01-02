@@ -2698,6 +2698,21 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
             webui_protocol_load_shard(protocol, 1, shard_bytes.as_ptr(), shard_bytes.len()),
             0
         );
+
+        // Resident fast-path must STILL verify supplied bytes (rejecting truncated/tampered input).
+        assert_eq!(
+            webui_protocol_load_shard(protocol, 1, tampered_shard.as_ptr(), tampered_shard.len()),
+            -1
+        );
+        assert_eq!(
+            webui_protocol_load_shard(protocol, 1, shard_bytes.as_ptr(), shard_bytes.len() - 1),
+            -1
+        );
+        // Valid idempotent reload still succeeds.
+        assert_eq!(
+            webui_protocol_load_shard(protocol, 1, shard_bytes.as_ptr(), shard_bytes.len()),
+            0
+        );
         let missing_after =
             webui_protocol_missing_shards_for_route(protocol, entry.as_ptr(), path.as_ptr(), 0);
         assert_eq!(CStr::from_ptr(missing_after).to_str().unwrap(), "[]");

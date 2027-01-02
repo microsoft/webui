@@ -9,9 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(feature = "serde-json")]
 use serde_json::Value;
 use webui_protocol::shards::{
-    decode_protocol_shard_with_view, decode_protocol_shell, BorrowedShardFragmentInfo,
-    ShardDirectoryView, SHARD_FLAG_HAS_LAZY, SHARD_FLAG_HAS_OUTLET, SHARD_FLAG_REACHES_ROUTE,
-    SHARD_FLAG_ROOT_VIRTUAL_REPEAT,
+    decode_protocol_shell, BorrowedShardFragmentInfo, ShardDirectoryView, SHARD_FLAG_HAS_LAZY,
+    SHARD_FLAG_HAS_OUTLET, SHARD_FLAG_REACHES_ROUTE, SHARD_FLAG_ROOT_VIRTUAL_REPEAT,
 };
 use webui_protocol::{
     CompactBodyBlock, CompactProtocol, FragId, ProtocolShardDescriptor, ProtocolShell,
@@ -279,6 +278,10 @@ impl ShardedStore {
                 "unknown shard_id {shard_id}"
             )))
         })?;
+        // Always verify the supplied buffer against the descriptor before
+        // returning success (even when this shard is already resident) and
+        // never evict a working resident shard before admission succeeds.
+        webui_protocol::shards::verify_shard_integrity(bytes, desc)?;
         {
             let mut reg = lock_registry(&self.registry)?;
             if reg
@@ -289,11 +292,11 @@ impl ShardedStore {
                 reg.touch_lru(shard_id);
                 return Ok(());
             }
-            reg.evict_to_budget(shard_id, &desc.depends_on);
         }
 
-        let shard = decode_protocol_shard_with_view(
-            bytes,
+        let shard = webui_protocol::ProtocolShard::from_bytes(bytes)?;
+        webui_protocol::shards::validate_protocol_shard_with_view(
+            &shard,
             &protocol.protocol().build_id,
             desc,
             self,
