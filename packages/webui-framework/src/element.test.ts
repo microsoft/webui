@@ -2915,20 +2915,24 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
       assert.equal((sr as unknown as { $cl?: unknown }).$cl, undefined);
 
       // 1b. Self-remove + synchronous re-append inside mountedCallback runs outer cleanup
-      //     immediately without overwriting the inner connection's cleanup.
+      //     immediately without overwriting the inner connection's cleanup, and $signal
+      //     read inside that retiring cleanup sees an aborted signal without touching gen 2's live signal.
       h.registerSpec('lf-self-reappend');
       const reLog: string[] = [];
       let attempt = 0;
+      let gen2Sig!: AbortSignal;
       class SelfReappend extends h.mod.WebUIElement {
         protected override mountedCallback(): () => void {
           const n = ++attempt;
+          const sig = this.$signal;
+          if (n === 2) gen2Sig = sig;
           reLog.push(`mount:${n}`);
           if (n === 1) {
             this.remove();
             (this as unknown as { _connected: boolean })._connected = true;
             this.connectedCallback();
           }
-          return () => reLog.push(`cleanup:${n}`);
+          return () => reLog.push(`cleanup:${n}:sigAborted=${this.$signal.aborted}`);
         }
         protected override unmountedCallback(): void {
           reLog.push(`unmount:${attempt}`);
@@ -2937,10 +2941,12 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
       SelfReappend.define('lf-self-reappend');
       const sra = h.mkInstance(SelfReappend, 'lf-self-reappend');
       sra.connectedCallback();
-      assert.deepEqual(reLog, ['mount:1', 'unmount:1', 'mount:2', 'cleanup:1']);
+      assert.deepEqual(reLog, ['mount:1', 'unmount:1', 'mount:2', 'cleanup:1:sigAborted=true']);
+      assert.equal(gen2Sig.aborted, false, 'gen 2 live $signal must stay non-aborted after retiring gen 1 cleanup');
+      assert.strictEqual(sra.$signal, gen2Sig, 'host $signal must remain gen 2 live signal');
       sra._connected = false;
       sra.disconnectedCallback();
-      assert.deepEqual(reLog, ['mount:1', 'unmount:1', 'mount:2', 'cleanup:1', 'cleanup:2', 'unmount:2']);
+      assert.deepEqual(reLog, ['mount:1', 'unmount:1', 'mount:2', 'cleanup:1:sigAborted=true', 'cleanup:2:sigAborted=true', 'unmount:2']);
 
       // 2. Self-remove inside hydratedCallback suppresses mountedCallback and unpaired unmountedCallback;
       //    native disconnectedCallback still runs cleanly.

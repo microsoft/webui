@@ -1683,10 +1683,15 @@ function runConnectHooks(el: AotElement): void {
   if (el['mountedCallback'] !== baseMounted && !(el['$lf'] & LifeFlag.Mounted) && el['$ce']()) {
     const lf = el['$lf'], disc = lf & LifeFlag.Unmounting;
     el['$lf'] = (lf & ~disc) | LifeFlag.Mounted | LifeFlag.Mounting;
-    let cl: void | (() => void), same = 0;
-    try { cl = el['mountedCallback'](); same = el['$lf'] & LifeFlag.Mounting; }
-    finally { el['$lf'] = (el['$lf'] & ~LifeFlag.Mounting) | disc; }
-    if (typeof cl === 'function') same ? (el['$cl'] = cl) : cl();
+    try {
+      const cl = el['mountedCallback']();
+      if (typeof cl === 'function') {
+        if (el['$lf'] & LifeFlag.Mounting) el['$cl'] = cl;
+        else { el['$lf'] |= LifeFlag.Unmounting; cl(); }
+      }
+    } finally {
+      el['$lf'] = (el['$lf'] & ~(LifeFlag.Mounting | LifeFlag.Unmounting)) | disc;
+    }
   }
 }
 
