@@ -1772,39 +1772,37 @@ mod message_wire_tests {
             buf
         };
 
-        // 1. Direct StringPool::decode rejects count=1, blob_len=0, len=0 (StrId(1) == "").
-        let raw_empty_only = [1u8, 0, 0];
-        let mut cursor = raw_empty_only.as_slice();
-        assert!(StringPool::decode(&mut cursor).is_err());
+        // A zero size selects sparse encoding; fewer bytes than entries fails before lengths.
+        assert!(StringPool::decode(&mut &[1, 0, 0][..]).is_err());
+        assert!(StringPool::decode(&mut &[2, 1, b'k', 1, 0][..]).is_err());
 
-        // 2. OP_MESSAGE smuggling an empty key via noncanonical StrId(1) == "".
-        let empty_key_tape = [OP_MESSAGE, 0, 1, 0];
-        assert!(CompactProtocol::from_bytes(&craft_raw_pool_wup2(
-            &raw_empty_only,
-            &empty_key_tape
-        ))
-        .is_err());
-
-        // 3. OP_MESSAGE smuggling an empty multi-arg name via noncanonical StrId(2) == ""
-        //    in a pool with count=2, blob="k" (len 1), lens=[1, 0].
-        let raw_mixed_pool = [2u8, 1, b'k', 1, 0];
+        // Both plain pools have two bytes and lengths summing to two. Only the
+        // second pool gives a numbered entry (StrId(2)) a zero length.
+        let valid = [2, 2, b'k', b'y', 1, 1];
+        let empty_second = [2, 2, b'k', b'y', 2, 0];
+        assert_eq!(
+            StringPool::decode(&mut &empty_second[..]),
+            Err(super::varint::WupError::InvalidStructure)
+        );
+        let key_tape = [OP_MESSAGE, 0, 2, 0];
         let multi_arg_smuggled_empty_name = [
             OP_MESSAGE,
             0,
-            1, // key = StrId(1) ("k")
+            1, // key = StrId(1)
             2, // args_len = 2
             MSG_ARG_KIND_TEXT,
-            1, // arg0.name = "k"
-            1, // arg0.value = "k"
+            1, // arg0.name
+            1, // arg0.value
             MSG_ARG_KIND_TEXT,
-            2, // arg1.name = StrId(2) (smuggled "")
-            1, // arg1.value = "k"
+            2, // arg1.name = StrId(2)
+            1, // arg1.value
         ];
-        assert!(CompactProtocol::from_bytes(&craft_raw_pool_wup2(
-            &raw_mixed_pool,
-            &multi_arg_smuggled_empty_name
-        ))
-        .is_err());
+        for tape in [&key_tape[..], &multi_arg_smuggled_empty_name[..]] {
+            assert!(CompactProtocol::from_bytes(&craft_raw_pool_wup2(&valid, tape)).is_ok());
+            assert!(
+                CompactProtocol::from_bytes(&craft_raw_pool_wup2(&empty_second, tape)).is_err()
+            );
+        }
     }
 }
 

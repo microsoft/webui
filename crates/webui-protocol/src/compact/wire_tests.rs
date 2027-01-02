@@ -129,6 +129,41 @@ fn sparse_prefix_chains_and_invalid_spans() -> Result<(), WupError> {
 }
 
 #[test]
+fn sparse_writer_respects_pool_prefix_and_savings_boundaries() -> Result<(), WupError> {
+    // Each adjacent pair shares exactly `prefix` bytes. At 256 entries and
+    // 80 bytes each, 128 shared 16-byte prefixes save exactly 10%.
+    for (count, prefix, width, shared) in [
+        (255, 16, 32, false),
+        (256, 15, 32, false),
+        (256, 16, 32, true),
+        (256, 16, 80, false),
+        (256, 16, 79, true),
+    ] {
+        let mut builder = StringPoolBuilder::default();
+        for i in 0..count {
+            let tail = if i % 2 == 0 { "a" } else { "b" };
+            builder.count(&format!(
+                "{:0prefix$}{}",
+                i / 2,
+                tail.repeat(width - prefix)
+            ));
+        }
+        let (pool, _, _) = builder.finish()?;
+        let mut bytes = Vec::new();
+        pool.encode(&mut bytes)?;
+        let mut input = &bytes[..];
+        assert_eq!(read_varint(&mut input)?, count);
+        assert_eq!(
+            read_varint(&mut input)? == 0,
+            shared,
+            "{count}/{prefix}/{width}"
+        );
+        assert_eq!(StringPool::decode(&mut &bytes[..])?, pool);
+    }
+    Ok(())
+}
+
+#[test]
 fn very_repetitive_pool_falls_back_to_literals_within_decode_budget() -> Result<(), WupError> {
     let mut builder = StringPoolBuilder::default();
     let prefix = "x".repeat(128);
