@@ -1136,25 +1136,37 @@ fn validate_boundaries(
     dir_len: usize,
     catalog: &CompactProtocol,
 ) -> Result<()> {
-    let mut seen_ids = HashSet::with_capacity(boundaries.len().max(catalog.boundaries.len()));
-    for cat_boundary in &catalog.boundaries {
-        if !seen_ids.insert(cat_boundary.declaration_id) {
+    let mut cat_by_decl: std::collections::HashMap<u32, usize> =
+        std::collections::HashMap::with_capacity(catalog.boundaries.len());
+    for (idx, cat_boundary) in catalog.boundaries.iter().enumerate() {
+        if cat_by_decl
+            .insert(cat_boundary.declaration_id, idx)
+            .is_some()
+        {
             return Err(shard_validation_error(format!(
                 "duplicate catalog boundary declaration_id {}",
                 cat_boundary.declaration_id
             )));
         }
     }
-    seen_ids.clear();
 
     let mut seen_owner_names = HashSet::with_capacity(boundaries.len());
-    for (idx, info) in boundaries.iter().enumerate() {
-        if !seen_ids.insert(info.declaration_id) {
+    for info in boundaries {
+        let Some(slot_entry) = cat_by_decl.get_mut(&info.declaration_id) else {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} is missing from shell catalog boundaries",
+                info.declaration_id
+            )));
+        };
+        if *slot_entry == usize::MAX {
             return Err(shard_validation_error(format!(
                 "duplicate boundary declaration_id {}",
                 info.declaration_id
             )));
         }
+        let cat_boundary = &catalog.boundaries[*slot_entry];
+        *slot_entry = usize::MAX;
+
         let owner_idx = usize::try_from(info.owner_slot).unwrap_or(usize::MAX);
         if usize::try_from(info.record_slot).unwrap_or(usize::MAX) >= dir_len
             || owner_idx >= dir_len
@@ -1172,22 +1184,6 @@ fn validate_boundaries(
                 catalog.named_roots.len()
             )));
         };
-        let cat_boundary = catalog
-            .boundaries
-            .get(idx)
-            .filter(|b| b.declaration_id == info.declaration_id)
-            .or_else(|| {
-                catalog
-                    .boundaries
-                    .iter()
-                    .find(|b| b.declaration_id == info.declaration_id)
-            })
-            .ok_or_else(|| {
-                shard_validation_error(format!(
-                    "boundary declaration {} is missing from shell catalog boundaries",
-                    info.declaration_id
-                ))
-            })?;
         if cat_boundary.owner_frag.0 != info.owner_slot
             || catalog.str(cat_boundary.owner_name) != catalog.str(owner_name_id)
             || catalog.str(cat_boundary.name) != info.name
