@@ -533,6 +533,9 @@ fn analyze_candidate(
 }
 
 fn contains_opening_template_tag(html: &str) -> bool {
+    if !slots::contains_ascii_case_insensitive(html, b"<template") {
+        return false;
+    }
     let mut stack = Vec::with_capacity(8);
     stack.push(0..html.len());
     while let Some(range) = stack.pop() {
@@ -570,7 +573,7 @@ fn find_sole_root_template_start(source: &str) -> Option<usize> {
     if !is_root_wrapper {
         return None;
     }
-    let (_, close_end) = html::find_matching_end(trimmed, tag.name, tag.close + 1)?;
+    let (_, close_end) = html::find_matching_end_in_html(trimmed, tag.name, tag.close + 1)?;
     let (tail, _) = html::leading_content(&trimmed[close_end..]);
     tail.is_empty().then_some(offset)
 }
@@ -773,6 +776,8 @@ fn is_raw_text_scan_skip(name: &str) -> bool {
         || name.eq_ignore_ascii_case("title")
         || name.eq_ignore_ascii_case("xmp")
         || name.eq_ignore_ascii_case("iframe")
+        || name.eq_ignore_ascii_case("noembed")
+        || name.eq_ignore_ascii_case("noframes")
         || name.eq_ignore_ascii_case("plaintext")
 }
 

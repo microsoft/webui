@@ -72,7 +72,8 @@ use crate::component_registry::Component;
 use crate::diagnostic::{codes, Diagnostic};
 use crate::html_parser::{
     find_comment_close, find_declaration_close, find_element_end, find_matching_end,
-    find_tag_close, is_void_element, leading_content, parse_tag, style_element_bounds,
+    find_matching_end_in_html, find_tag_close, is_void_element, leading_content, parse_tag,
+    style_element_bounds,
 };
 use crate::{ConditionParser, Result};
 use std::borrow::Cow;
@@ -214,9 +215,11 @@ impl WebUIParserPlugin {
                 Err(err) => {
                     // Cold path: if inlining expanded `template_html`, re-compile
                     // against the original authored source so diagnostics keep
-                    // exact authored lines, columns, and snippets.
+                    // exact authored lines, columns, and snippets. Keep the
+                    // processed error if the authored source triggers a
+                    // different code (e.g., an unexpanded `<template slot>`).
                     if c.template_html != c.root_event_source {
-                        generate_compiled_template_with_root_source(
+                        if let Err(authored_err) = generate_compiled_template_with_root_source(
                             &c.root_event_source,
                             &c.root_event_source,
                             TemplatePayloadOptions {
@@ -225,7 +228,18 @@ impl WebUIParserPlugin {
                                 emit_static_host: !is_authored,
                                 compile_hydration_reads: has_authored_components,
                             },
-                        )?;
+                        ) {
+                            let same_code = match (&err, &authored_err) {
+                                (
+                                    crate::ParserError::Template(a),
+                                    crate::ParserError::Template(b),
+                                ) => a.error_code() == b.error_code(),
+                                _ => false,
+                            };
+                            if same_code {
+                                return Err(authored_err);
+                            }
+                        }
                     }
                     return Err(err);
                 }
@@ -546,7 +560,7 @@ const MIN_TEXT_MARKER_LEN: usize =
     TEXT_MARKER_PREFIX.len() + MIN_TEXT_MARKER_DIGITS + TEXT_MARKER_SUFFIX.len();
 const TEXT_MARKER_INDEX_RADIX: usize = 10;
 
-const MARKUP_NAMESPACE_COUNT: usize = 5;
+const MARKUP_NAMESPACE_COUNT: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MarkupNamespace {
@@ -555,11 +569,15 @@ pub(crate) enum MarkupNamespace {
     Svg,
     MathMl,
     MathMlTextIntegration,
-    /// Inside MathML `<annotation-xml>` whose `encoding` attribute is dynamic
-    /// (`{{...}}`). At runtime it may resolve to an HTML integration point or
-    /// stay MathML, so any nested `<noscript>` has no single static client
-    /// topology and is rejected at build time.
+    /// Direct child context of a MathML `<annotation-xml>` whose `encoding`
+    /// attribute is dynamic (`{{...}}`). A direct `<svg>` child always enters
+    /// SVG for either encoding per HTML5 §13.2.6.5, whereas `<noscript>` and
+    /// `<template>` have no single static client topology and fail at build time.
     MathMlDynamicAnnotationXml,
+    /// Non-direct descendant inside a dynamically-encoded `<annotation-xml>`
+    /// (e.g., `<annotation-xml encoding="{{enc}}"><span>...`), where even
+    /// nested `<svg>` depends on whether the runtime encoding is HTML or MathML.
+    MathMlDynamicAnnotationXmlNested,
 }
 
 impl MarkupNamespace {
@@ -569,11 +587,20 @@ impl MarkupNamespace {
         Self::MathMl,
         Self::MathMlTextIntegration,
         Self::MathMlDynamicAnnotationXml,
+        Self::MathMlDynamicAnnotationXmlNested,
     ];
 
     #[inline]
     pub(crate) fn is_html_context(self) -> bool {
         matches!(self, Self::Html | Self::MathMlTextIntegration)
+    }
+
+    #[inline]
+    pub(crate) fn is_dynamic_annotation_xml(self) -> bool {
+        matches!(
+            self,
+            Self::MathMlDynamicAnnotationXml | Self::MathMlDynamicAnnotationXmlNested
+        )
     }
 
     #[inline]
@@ -584,6 +611,7 @@ impl MarkupNamespace {
             Self::MathMl => 2,
             Self::MathMlTextIntegration => 3,
             Self::MathMlDynamicAnnotationXml => 4,
+            Self::MathMlDynamicAnnotationXmlNested => 5,
         }
     }
 
@@ -809,6 +837,19 @@ fn child_namespace_for_tag(
             }
         }
         MarkupNamespace::MathMlDynamicAnnotationXml => {
+            if tag_name.eq_ignore_ascii_case("svg") {
+                MarkupNamespace::Svg
+            } else if tag_name.eq_ignore_ascii_case("math") {
+                MarkupNamespace::MathMl
+            } else if tag_name.eq_ignore_ascii_case("annotation-xml")
+                && encoding_attr() == AnnotationEncoding::Html
+            {
+                MarkupNamespace::Html
+            } else {
+                MarkupNamespace::MathMlDynamicAnnotationXmlNested
+            }
+        }
+        MarkupNamespace::MathMlDynamicAnnotationXmlNested => {
             if tag_name.eq_ignore_ascii_case("math") {
                 MarkupNamespace::MathMl
             } else if tag_name.eq_ignore_ascii_case("annotation-xml")
@@ -816,7 +857,7 @@ fn child_namespace_for_tag(
             {
                 MarkupNamespace::Html
             } else {
-                MarkupNamespace::MathMlDynamicAnnotationXml
+                MarkupNamespace::MathMlDynamicAnnotationXmlNested
             }
         }
     }
@@ -1033,12 +1074,21 @@ fn contains_initial_lf_tag(html: &str) -> bool {
 
 /// Returns true when a named `<for>` body can compile differently across HTML
 /// and foreign (SVG/MathML) namespaces (`<noscript>` fallback stripping,
-/// HTML-only initial-LF handling on `<pre>`/`<textarea>`/`<listing>`, or
-/// `<template>` inert vs. foreign live-child semantics).
+/// HTML-only initial-LF handling on `<pre>`/`<textarea>`/`<listing>`,
+/// `<template>` inert vs. foreign live-child semantics, or HTML-only rawtext /
+/// RCDATA parsing on `<xmp>`, `<title>`, `<script>`, `<iframe>`, `<noembed>`,
+/// `<noframes>`, and `<plaintext>`).
 pub(crate) fn is_namespace_sensitive_markup(html: &str) -> bool {
     contains_noscript_tag(html)
         || contains_initial_lf_tag(html)
         || contains_opening_tag_ascii(html, b"template")
+        || contains_opening_tag_ascii(html, b"xmp")
+        || contains_opening_tag_ascii(html, b"title")
+        || contains_opening_tag_ascii(html, b"script")
+        || contains_opening_tag_ascii(html, b"iframe")
+        || contains_opening_tag_ascii(html, b"noembed")
+        || contains_opening_tag_ascii(html, b"noframes")
+        || contains_opening_tag_ascii(html, b"plaintext")
 }
 
 fn contains_opening_tag_ascii(html: &str, needle: &[u8]) -> bool {
@@ -2708,6 +2758,8 @@ fn compile_section<'a>(
         if let Some((raw_tag, close_start, close_end)) = text_only_close {
             if i >= close_start {
                 meta.html.push_str(&input[close_start..close_end]);
+                inert_templates.exit_tag(raw_tag);
+                namespaces.exit_tag(raw_tag);
                 preserve_ws.exit_tag(raw_tag);
                 text_only_close = None;
                 i = close_end;
@@ -2725,7 +2777,7 @@ fn compile_section<'a>(
             TextBindingMode {
                 allow_i18n,
                 inert: is_inert,
-                element: None,
+                element: text_only_close.map(|(raw_tag, _, _)| raw_tag),
             },
             meta,
         )? {
@@ -2735,8 +2787,13 @@ fn compile_section<'a>(
 
         // <if condition="...">...</if> → marker + conditional
         if bytes[i] == b'<' {
+            if text_only_close.is_some() {
+                meta.html.push('<');
+                i += 1;
+                continue;
+            }
             let remaining = &input[i..];
-            if text_only_close.is_none() && remaining.starts_with("<!--") {
+            if remaining.starts_with("<!--") {
                 if let Some(close) = remaining.find("-->") {
                     strip_pending_formatting(
                         input,
@@ -2881,13 +2938,19 @@ fn compile_section<'a>(
                 }
             }
 
-            if text_only_close.is_some() {
-                meta.html.push('<');
-                i += 1;
-                continue;
-            }
-
             if let Some((open_end, close_start, close_end)) = find_style_element_bounds(input, i) {
+                if is_inert {
+                    parse_regular_tag(
+                        component,
+                        &input[i..open_end],
+                        meta,
+                        RegularTagSite {
+                            source: &source,
+                            abs_start: source.range.start + i,
+                            is_inert: true,
+                        },
+                    )?;
+                }
                 strip_pending_formatting(
                     input,
                     last_markup_end,
@@ -2982,7 +3045,7 @@ fn compile_section<'a>(
                 if let Some(tag) = opening_tag {
                     inert_templates.enter_tag(tag, is_html_ctx);
                     preserve_ws.enter_tag(tag);
-                    if !tag.self_closing && is_html_ctx && is_html_text_only_tag(tag.name) {
+                    if !tag.self_closing && is_html_ctx && crate::is_html_text_only_tag(tag.name) {
                         let (rel_start, rel_end) =
                             raw_text_element_bounds(remaining, consumed, tag.name);
                         text_only_close = Some((tag.name, i + rel_start, i + rel_end));
@@ -3178,37 +3241,21 @@ fn is_rcdata_tag(tag_name: &str) -> bool {
     }
 }
 
-/// HTML-namespace rawtext and RCDATA tags (excluding `<style>` and `<noscript>`,
-/// which have dedicated handlers) whose bodies are character data rather than
-/// nested HTML elements.
-#[inline]
-fn is_html_text_only_tag(tag_name: &str) -> bool {
-    match tag_name.len() {
-        3 => tag_name.eq_ignore_ascii_case("xmp"),
-        5 => tag_name.eq_ignore_ascii_case("title"),
-        6 => tag_name.eq_ignore_ascii_case("script") || tag_name.eq_ignore_ascii_case("iframe"),
-        7 => tag_name.eq_ignore_ascii_case("noembed"),
-        8 => tag_name.eq_ignore_ascii_case("textarea") || tag_name.eq_ignore_ascii_case("noframes"),
-        9 => tag_name.eq_ignore_ascii_case("plaintext"),
-        _ => false,
-    }
-}
-
 /// Return `(close_start, close_end)` relative to `remaining` for an HTML
 /// rawtext/RCDATA element whose opening tag ends at `content_offset`.
+///
+/// Per HTML5 §13.2.5.7, `<plaintext>` consumes the remainder of the input
+/// through EOF without any closing tag.
 fn raw_text_element_bounds(
     remaining: &str,
     content_offset: usize,
     tag_name: &str,
 ) -> (usize, usize) {
     let bytes = remaining.as_bytes();
-    let close_end = if tag_name.eq_ignore_ascii_case("plaintext") {
-        // Match an authored `</plaintext>` if present so serialized `meta.h`
-        // does not duplicate the closing tag while still keeping inner markup raw.
-        find_closing_tag_end(bytes, content_offset, tag_name)
-    } else {
-        webui_protocol::html_scan::find_raw_text_close(bytes, content_offset, tag_name)
-    };
+    if tag_name.eq_ignore_ascii_case("plaintext") {
+        return (bytes.len(), bytes.len());
+    }
+    let close_end = webui_protocol::html_scan::find_raw_text_close(bytes, content_offset, tag_name);
     if close_end > content_offset && bytes.get(close_end - 1) == Some(&b'>') {
         let mut pos = close_end - 1;
         while pos > content_offset {
@@ -3224,34 +3271,6 @@ fn raw_text_element_bounds(
         }
     }
     (close_end, close_end)
-}
-
-fn find_closing_tag_end(bytes: &[u8], content_offset: usize, tag_name: &str) -> usize {
-    let tag_bytes = tag_name.as_bytes();
-    let mut cursor = content_offset;
-    while cursor < bytes.len() {
-        let Some(rel) = bytes[cursor..].iter().position(|&b| b == b'<') else {
-            break;
-        };
-        let pos = cursor + rel;
-        let name_start = pos + 2;
-        let name_end = name_start + tag_bytes.len();
-        if name_end < bytes.len()
-            && bytes[pos + 1] == b'/'
-            && bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
-            && matches!(
-                bytes[name_end],
-                b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0C
-            )
-        {
-            if let Some(gt_rel) = bytes[name_end..].iter().position(|&b| b == b'>') {
-                return name_end + gt_rel + 1;
-            }
-            return bytes.len();
-        }
-        cursor = pos + 1;
-    }
-    bytes.len()
 }
 
 #[inline]
@@ -3275,7 +3294,7 @@ fn validate_opening_tag_namespace(
             &source.html()[offset..],
         ));
     }
-    if namespaces.current() == MarkupNamespace::MathMlDynamicAnnotationXml {
+    if namespaces.current().is_dynamic_annotation_xml() {
         if tag.name.eq_ignore_ascii_case("noscript") {
             return Err(dynamic_annotation_xml_noscript(
                 component, tag.name, source, offset,
@@ -3478,17 +3497,17 @@ fn inert_template_for_error(
 }
 
 #[derive(Clone, Copy)]
-struct TextBindingMode {
+struct TextBindingMode<'a> {
     allow_i18n: bool,
     inert: bool,
-    element: Option<&'static str>,
+    element: Option<&'a str>,
 }
 
 fn compile_text_binding_at(
     component: &str,
     source: &TemplateSource<'_>,
     index: usize,
-    mode: TextBindingMode,
+    mode: TextBindingMode<'_>,
     meta: &mut TemplateSectionMeta,
 ) -> Result<Option<usize>> {
     let input = source.html();
@@ -3552,7 +3571,12 @@ fn compile_text_binding_at(
             let expr = input[index + 2..end].trim();
             if expr.starts_with('@') {
                 if !mode.allow_i18n {
-                    return Err(disallowed_i18n_style_error(component, expr).into());
+                    return Err(disallowed_i18n_raw_text_error(
+                        component,
+                        mode.element.unwrap_or("style"),
+                        expr,
+                    )
+                    .into());
                 }
                 let msg = crate::i18n::parse_marker(expr)
                     .map_err(|err| enrich_i18n_error(err, component, None))?;
@@ -4243,9 +4267,15 @@ fn serialize_fragment_element(
         counter,
         layout,
     );
-    out.push_str("</");
-    out.push_str(&element.tag_name);
-    out.push('>');
+    // HTML5 `<plaintext>` consumes the remainder of the document without a
+    // closing tag; any authored `</plaintext>` bytes are already in `children`.
+    if !(parent_text_mode.namespace.is_html_context()
+        && element.tag_name.eq_ignore_ascii_case("plaintext"))
+    {
+        out.push_str("</");
+        out.push_str(&element.tag_name);
+        out.push('>');
+    }
 }
 
 struct CollectedTextRun {
@@ -4602,13 +4632,13 @@ fn parse_fragment_nodes_in_namespace(
                     index = len;
                     continue;
                 } else if current_namespace.is_html_context()
-                    && is_html_text_only_tag(&element.tag_name)
+                    && crate::is_html_text_only_tag(&element.tag_name)
                 {
                     let (rel_close_start, rel_close_end) =
                         raw_text_element_bounds(remaining, consumed, &element.tag_name);
                     let content_start = index + consumed;
                     let close_start = index + rel_close_start;
-                    push_html_text_only_nodes(
+                    push_style_raw_text_nodes(
                         &mut element.children,
                         &input[content_start..close_start],
                         content_start,
@@ -4649,58 +4679,6 @@ fn parse_fragment_nodes_in_namespace(
     }
 
     roots
-}
-
-fn push_html_text_only_nodes(
-    children: &mut Vec<FragmentNode>,
-    input: &str,
-    base_offset: usize,
-    text_marker_offsets: &[usize],
-) {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut index = 0usize;
-    let mut text_start = 0usize;
-
-    while index + 8 <= len {
-        if bytes[index] != b'<' {
-            index += 1;
-            continue;
-        }
-        if let Some((marker_index, marker_end)) =
-            find_text_marker_comment(input, index, base_offset, text_marker_offsets)
-        {
-            if text_start < index {
-                children.push(FragmentNode::Text(input[text_start..index].to_string()));
-            }
-            children.push(FragmentNode::TextMarker(marker_index));
-            index = marker_end;
-            text_start = marker_end;
-            continue;
-        }
-        let rem = &input[index..];
-        if (rem.starts_with("<!--c:") || rem.starts_with("<!--r:")) && rem.len() >= 9 {
-            if let Some(close) = rem.find("-->") {
-                let data = &rem[4..close];
-                if parse_marker_index(data, "c:").is_some()
-                    || parse_marker_index(data, "r:").is_some()
-                {
-                    if text_start < index {
-                        children.push(FragmentNode::Text(input[text_start..index].to_string()));
-                    }
-                    children.push(FragmentNode::Comment(data.to_string()));
-                    index += close + 3;
-                    text_start = index;
-                    continue;
-                }
-            }
-        }
-        index += 1;
-    }
-
-    if text_start < len {
-        children.push(FragmentNode::Text(input[text_start..].to_string()));
-    }
 }
 
 fn push_style_raw_text_nodes(
@@ -4956,7 +4934,7 @@ fn parse_shadow_template_wrapper(html: &str) -> Option<ShadowTemplateWrapper<'_>
         return None;
     }
     let inner_start = tag.close + 1;
-    let (inner_end, close_end) = find_matching_end(html, tag.name, inner_start)?;
+    let (inner_end, close_end) = find_matching_end_in_html(html, tag.name, inner_start)?;
     (close_end == html.len()).then_some(ShadowTemplateWrapper {
         body: offset + inner_start..offset + inner_end,
         delegates_focus,
@@ -4986,7 +4964,7 @@ fn parse_light_root_template_wrapper(html: &str) -> Option<Range<usize>> {
         }
     }
     let inner_start = tag.close + 1;
-    let (inner_end, close_end) = find_matching_end(trimmed, tag.name, inner_start)?;
+    let (inner_end, close_end) = find_matching_end_in_html(trimmed, tag.name, inner_start)?;
     let (tail_after_comments, _) = leading_content(&trimmed[close_end..]);
     tail_after_comments
         .is_empty()
@@ -6484,13 +6462,15 @@ fn disallowed_i18n_raw_error(
 
 #[cold]
 #[inline(never)]
-fn disallowed_i18n_style_error(component: &str, expr: &str) -> Diagnostic {
-    Diagnostic::error("localized message markers cannot be used inside <style>")
-        .code(codes::UNSUPPORTED_MESSAGE_CONTEXT)
-        .component(component)
-        .element("style")
-        .snippet(format!("{{{{{expr}}}}}"))
-        .help("localized markers are only allowed in text and inert text attributes")
+fn disallowed_i18n_raw_text_error(component: &str, element: &str, expr: &str) -> Diagnostic {
+    Diagnostic::error(format!(
+        "localized message markers cannot be used inside <{element}>"
+    ))
+    .code(codes::UNSUPPORTED_MESSAGE_CONTEXT)
+    .component(component)
+    .element(element)
+    .snippet(format!("{{{{{expr}}}}}"))
+    .help("localized markers are only allowed in text and inert text attributes")
 }
 
 #[cold]

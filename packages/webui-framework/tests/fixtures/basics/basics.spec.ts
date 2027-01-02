@@ -135,14 +135,25 @@ test.describe('browser parser quirks', () => {
 
     await expect(host.locator('.cell')).toHaveText('cell');
     await expect(host.locator('.after')).toHaveText('after');
+    await expect(host.locator('.parked-tpl')).toHaveAttribute('data-kind', 'initial');
+    await expect(host.locator('svg.svg-quirk rect')).toHaveAttribute('class', 'rect-a');
 
-    // A binding after both constructs must still land on its own element.
+    // A binding after both constructs must still land on its own element,
+    // and live attributes on <template> itself + foreign <svg><template> children update reactively.
     await page.evaluate(() => {
-      (document.querySelector('test-parser-quirks') as unknown as { cellValue: string })
-        .cellValue = 'updated';
+      const el = document.querySelector('test-parser-quirks') as unknown as {
+        cellValue: string;
+        tplKind: string;
+        svgRectClass: string;
+      };
+      el.cellValue = 'updated';
+      el.tplKind = 'updated-kind';
+      el.svgRectClass = 'rect-b';
     });
     await expect(host.locator('.cell')).toHaveText('updated');
     await expect(host.locator('.after')).toHaveText('after');
+    await expect(host.locator('.parked-tpl')).toHaveAttribute('data-kind', 'updated-kind');
+    await expect(host.locator('svg.svg-quirk rect')).toHaveAttribute('class', 'rect-b');
 
     // And the event target after them must be the button, not a neighbour.
     await host.locator('.after').click();

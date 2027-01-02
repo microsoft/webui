@@ -3857,3 +3857,262 @@ fn inert_template_adversarial_edge_cases_self_closing_virtual_named_for_siblings
         "expected live {{note}} inside <textarea><template>...</template></textarea>: {rc_json}"
     );
 }
+
+#[test]
+fn inert_template_review_regressions_rawtext_xmp_plaintext_style_mathml_and_slot_errors() {
+    // 1. Named `<for id>` with `<xmp>` specializes in BOTH HTML->SVG and SVG->HTML directions.
+    let xmp_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><xmp-h2s></xmp-h2s><xmp-s2h></xmp-s2h></body></html>",
+        ),
+        (
+            "xmp-h2s/xmp-h2s.html",
+            r#"<template><div><for id="row" each="item in htmlItems"><xmp><g></g></xmp><circle class="{{item.cls}}" /></for></div><svg><for id="row" each="item in svgItems" /></svg></template>"#,
+        ),
+        ("xmp-h2s/xmp-h2s.ts", "export class XmpH2S {}"),
+        (
+            "xmp-s2h/xmp-s2h.html",
+            r#"<template><svg><for id="row" each="item in svgItems"><xmp><g></g></xmp><circle class="{{item.cls}}" /></for></svg><div><for id="row" each="item in htmlItems" /></div></template>"#,
+        ),
+        ("xmp-s2h/xmp-s2h.ts", "export class XmpS2H {}"),
+    ]);
+    let xmp_built = build(BuildOptions {
+        app_dir: xmp_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("xmp named <for> specialization must build cleanly");
+    for tag in ["xmp-h2s", "xmp-s2h"] {
+        let json = xmp_built.component_template_json(tag).expect(tag);
+        assert!(
+            json.contains(r#""ag":[[2,0,1]]"#) && json.contains(r#""ag":[[3,0,1]]"#),
+            "{tag} must emit separate HTML (ordinal 2) and SVG (ordinal 3) blocks: {json}"
+        );
+    }
+
+    // 2. SSR + client parity for HTML text-only `<textarea><!--note--></textarea>`, literal `<div @click>` in `<textarea>`,
+    //    authored `<!--c:0-->` inside `<textarea>`, `<if>` text inside `<template><textarea>`, `<plaintext>` through EOF,
+    //    `<math><mtext><textarea>x</textarea><mglyph><template><mi>{{value}}</mi></template></mglyph></mtext></math>`,
+    //    and direct `<svg>` child of `<annotation-xml encoding="{{enc}}">`.
+    let parity_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><ta-parity></ta-parity><pt-eof></pt-eof><math-ctx></math-ctx></body></html>",
+        ),
+        (
+            "ta-parity/ta-parity.html",
+            r#"<template><if condition="show"><b>Shown</b></if><textarea><!--note--><!--c:0--><div @click="{literal()}"></div></textarea><template><textarea><if condition="flag">example</if></textarea></template></template>"#,
+        ),
+        ("ta-parity/ta-parity.ts", "export class TaParity {}"),
+        (
+            "pt-eof/pt-eof.html",
+            r#"<template><plaintext>a</plaintext><b class="{{x}}"></b></template>"#,
+        ),
+        ("pt-eof/pt-eof.ts", "export class PtEof {}"),
+        (
+            "math-ctx/math-ctx.html",
+            r#"<template><math><mtext><textarea>x</textarea><mglyph><template><mi>{{value}}</mi></template></mglyph></mtext><annotation-xml encoding="{{enc}}"><svg><template><rect class="{{rcls}}" /></template></svg></annotation-xml></math></template>"#,
+        ),
+        ("math-ctx/math-ctx.ts", "export class MathCtx {}"),
+    ]);
+    let parity_built = build(BuildOptions {
+        app_dir: parity_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("text-only parity, plaintext EOF, and MathML namespace transitions must build cleanly");
+
+    let ta_json = parity_built
+        .component_template_json("ta-parity")
+        .expect("ta-parity");
+    assert!(
+        ta_json.contains(
+            r#"<textarea><!--note--><!--c:0--><div @click=\"{literal()}\"></div></textarea>"#
+        ) && ta_json.contains(r#""c":[[[[0],[0]],0,[0,0]]]"#),
+        "textarea must keep comments, literal c:0, and literal @click intact without corrupting root <if> slot: {ta_json}"
+    );
+    let ta_ssr_raw: String = parity_built.protocol.fragments["ta-parity"]
+        .fragments
+        .iter()
+        .filter_map(|f| match f.fragment.as_ref() {
+            Some(Fragment::Raw(r)) => Some(r.value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        ta_ssr_raw.contains(
+            r#"<textarea><!--note--><!--c:0--><div @click="{literal()}"></div></textarea>"#
+        ),
+        "SSR must match client textarea literal content verbatim: {ta_ssr_raw}"
+    );
+
+    let pt_json = parity_built
+        .component_template_json("pt-eof")
+        .expect("pt-eof");
+    assert!(
+        pt_json.contains(r#""l":[3,1]"#) && !pt_json.contains(r#""ag":"#),
+        "HTML <plaintext> must consume through EOF without creating a <b> element: {pt_json}"
+    );
+
+    let math_json = parity_built
+        .component_template_json("math-ctx")
+        .expect("math-ctx");
+    assert!(
+        math_json.contains(r#""value""#) && math_json.contains(r#""rcls""#),
+        "MathML <mglyph><template> after <textarea> and direct <annotation-xml><svg><template> must stay live: {math_json}"
+    );
+
+    // 3. Literal `</template>` inside `<textarea>` inside inert `<template>` must match outer `</template>` and report `[inert-template-binding]`.
+    let ta_tpl_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><ta-tpl></ta-tpl></body></html>",
+        ),
+        (
+            "ta-tpl/ta-tpl.html",
+            r#"<template><div><template><textarea></template></textarea><span class="{{x}}"></span></template></div></template>"#,
+        ),
+        ("ta-tpl/ta-tpl.ts", "export class TaTpl {}"),
+    ]);
+    let ta_tpl_err = build(BuildOptions {
+        app_dir: ta_tpl_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("binding after <textarea></template></textarea> inside inert <template> must fail");
+    assert!(
+        ta_tpl_err
+            .chain_message()
+            .contains("[inert-template-binding]"),
+        "expected [inert-template-binding], got: {}",
+        ta_tpl_err.chain_message()
+    );
+
+    // 4. Inert `<style>` opening-tag dynamic attributes, events, and refs must report `[inert-template-binding]`.
+    for (name, style_tag) in [
+        (
+            "style-attr",
+            r#"<style media="{{media}}">p { color: red; }</style>"#,
+        ),
+        (
+            "style-ref",
+            r#"<style w-ref="{sheet}">p { color: red; }</style>"#,
+        ),
+        (
+            "style-ev",
+            r#"<style @load="{onLoad()}">p { color: red; }</style>"#,
+        ),
+    ] {
+        let app = write_files(&[
+            (
+                "index.html",
+                "<!DOCTYPE html><html><body><style-inert></style-inert></body></html>",
+            ),
+            (
+                "style-inert/style-inert.html",
+                &format!("<div><template>{style_tag}</template></div>"),
+            ),
+            (
+                "style-inert/style-inert.ts",
+                "export class StyleInert { onLoad() {} }",
+            ),
+        ]);
+        let err = build(BuildOptions {
+            app_dir: app.path().to_path_buf(),
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            ..BuildOptions::default()
+        })
+        .expect_err(&format!("{name} must fail"));
+        assert!(
+            err.chain_message().contains("[inert-template-binding]"),
+            "{name} expected [inert-template-binding], got: {}",
+            err.chain_message()
+        );
+    }
+
+    // 5. Localized messages inside `<script>` / `<xmp>` report the actual element name, not `style`.
+    for (tag, snippet) in [
+        ("script", r#"<script>const s = "{{@msg}}";</script>"#),
+        ("xmp", r#"<xmp>{{@msg}}</xmp>"#),
+    ] {
+        let err = webui_parser::plugin::webui::generate_compiled_template("i18n-raw", snippet)
+            .expect_err(&format!("expected disallowed i18n error for <{tag}>"));
+        let webui_parser::ParserError::Template(diag) = err else {
+            panic!("expected Template diagnostic");
+        };
+        assert_eq!(diag.error_code(), Some("unsupported-message-context"));
+        assert_eq!(diag.element_name(), Some(tag), "{diag}");
+        assert!(
+            diag.to_string().contains(&format!("<{tag}>")),
+            "expected <{tag}> in diagnostic message: {diag}"
+        );
+    }
+
+    // 6. Authored `<template slot="header">{{selectedId}}</template>` for `<template w-inline>` must NOT
+    //    mask a real later authoring error (such as `[invalid-event-handler]`) during diagnostic recompilation.
+    let slot_err_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><slot-caller></slot-caller></body></html>",
+        ),
+        (
+            "ui-box/ui-box.html",
+            r#"<template w-inline><section><slot name="header"></slot><slot></slot></section></template>"#,
+        ),
+        (
+            "slot-caller/slot-caller.html",
+            r#"<template><ui-box><template slot="header"><span>{{selectedId}}</span></template><button @click="{bad}">Click</button></ui-box></template>"#,
+        ),
+        ("slot-caller/slot-caller.ts", "export class SlotCaller {}"),
+    ]);
+    let slot_err = build(BuildOptions {
+        app_dir: slot_err_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("invalid event handler after <template slot> must fail");
+    let slot_msg = slot_err.chain_message();
+    assert!(
+        slot_msg.contains("[invalid-event-handler]"),
+        "expected [invalid-event-handler] (not masked by inert-template-binding): {slot_msg}"
+    );
+
+    // 7. Non-direct `<annotation-xml encoding="{{enc}}"><span><svg><template>` still fails with `[inert-template-binding]`.
+    let nested_ann_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><nested-ann></nested-ann></body></html>",
+        ),
+        (
+            "nested-ann/nested-ann.html",
+            r#"<template><math><annotation-xml encoding="{{enc}}"><span><svg><template><rect /></template></svg></span></annotation-xml></math></template>"#,
+        ),
+        ("nested-ann/nested-ann.ts", "export class NestedAnn {}"),
+    ]);
+    let nested_ann_err = build(BuildOptions {
+        app_dir: nested_ann_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect_err("non-direct <svg><template> inside dynamic <annotation-xml> must fail");
+    assert!(
+        nested_ann_err
+            .chain_message()
+            .contains("[inert-template-binding]"),
+        "expected [inert-template-binding], got: {}",
+        nested_ann_err.chain_message()
+    );
+}

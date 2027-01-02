@@ -281,7 +281,9 @@ pub mod codes {
     pub const DYNAMIC_ANNOTATION_XML_NOSCRIPT: &str = "dynamic-annotation-xml-noscript";
     /// A dynamic WebUI binding, directive, event, or `w-ref` appears inside a
     /// nested inert HTML `<template>` element whose descendants live in
-    /// `HTMLTemplateElement.content` rather than live DOM.
+    /// `HTMLTemplateElement.content` rather than live DOM, or a `<template>`
+    /// appears inside a MathML `<annotation-xml>` with a dynamic `encoding`
+    /// attribute whose HTML vs. MathML namespace cannot be determined at build time.
     pub const INERT_TEMPLATE_BINDING: &str = "inert-template-binding";
     /// A condition expression mixes `&&` and `||` operators or exceeds the
     /// 5-operator limit, which fails at render/codegen time. Severity: warning.

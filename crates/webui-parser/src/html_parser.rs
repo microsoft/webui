@@ -42,6 +42,11 @@ pub(crate) struct Tag<'a> {
 
 impl<'a> Tag<'a> {
     #[inline]
+    pub(crate) fn raw_attrs(&self) -> &'a str {
+        &self.source[self.attrs_start..self.attrs_end]
+    }
+
+    #[inline]
     pub(crate) fn attrs(&self) -> Attrs<'a> {
         Attrs {
             input: self.source,
@@ -205,7 +210,7 @@ impl<'a> Iterator for Walker<'a> {
                     {
                         (content_start, content_start)
                     } else if let Some((close_start, close_end)) =
-                        find_matching_end(remaining, tag.name, tag.close + 1)
+                        find_matching_end_in_html(remaining, tag.name, tag.close + 1)
                     {
                         (start + close_start, start + close_end)
                     } else {
@@ -387,6 +392,104 @@ pub(crate) fn find_matching_end(
         }
 
         index += tag.close + 1;
+    }
+
+    None
+}
+
+/// Find `(close_start, close_end)` for an HTML rawtext/RCDATA element whose
+/// content starts at `content_start`. Returns `None` if no closing tag exists.
+pub(crate) fn find_raw_text_tag_bounds(
+    input: &str,
+    tag_name: &str,
+    content_start: usize,
+) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let close_end = webui_protocol::html_scan::find_raw_text_close(bytes, content_start, tag_name);
+    if close_end > content_start && bytes.get(close_end - 1) == Some(&b'>') {
+        let mut pos = close_end - 1;
+        while pos > content_start {
+            pos -= 1;
+            if bytes[pos] == b'<'
+                && bytes.get(pos + 1) == Some(&b'/')
+                && bytes
+                    .get(pos + 2..pos + 2 + tag_name.len())
+                    .is_some_and(|slice| slice.eq_ignore_ascii_case(tag_name.as_bytes()))
+            {
+                return Some((pos, close_end));
+            }
+        }
+    }
+    None
+}
+
+/// Find the matching closing tag for an HTML-context element body starting at
+/// `content_start`, skipping nested HTML rawtext/RCDATA bodies so literal
+/// closing-tag text inside `<textarea>`/`<script>`/`<style>`/etc. never
+/// prematurely closes an ancestor element.
+pub(crate) fn find_matching_end_in_html(
+    input: &str,
+    tag_name: &str,
+    content_start: usize,
+) -> Option<(usize, usize)> {
+    let mut depth = 1usize;
+    let mut index = content_start;
+    let mut namespaces = webui_protocol::html_scan::ForeignNamespaceStack::new();
+    if tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math") {
+        namespaces.enter_tag(tag_name, "", false);
+    }
+    let bytes = input.as_bytes();
+
+    while index < input.len() {
+        let relative = input[index..].find('<')?;
+        index += relative;
+
+        if input[index..].starts_with("<!--") {
+            index += find_comment_close(&input[index..]).unwrap_or(input.len() - index);
+            continue;
+        }
+
+        let Some(tag) = parse_tag(&input[index..]) else {
+            index += 1;
+            continue;
+        };
+
+        let tag_end = index + tag.close + 1;
+        if tag.closing {
+            if tag.name.eq_ignore_ascii_case(tag_name) {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((index, tag_end));
+                }
+            }
+            namespaces.exit_tag(tag.name);
+            index = tag_end;
+            continue;
+        }
+
+        let is_html = namespaces.is_html_context();
+        if tag.name.eq_ignore_ascii_case(tag_name)
+            && !tag.self_closing
+            && !(is_html && is_void_element(tag.name))
+        {
+            depth += 1;
+        }
+
+        if !tag.self_closing
+            && is_html
+            && is_raw_text_element(tag.name)
+            && !tag.name.eq_ignore_ascii_case("plaintext")
+        {
+            index = webui_protocol::html_scan::find_raw_text_close(bytes, tag_end, tag.name);
+            continue;
+        }
+
+        namespaces.enter_tag(
+            tag.name,
+            &input[index + tag.attrs_start..index + tag.attrs_end],
+            tag.self_closing,
+        );
+        index = tag_end;
     }
 
     None

@@ -723,11 +723,13 @@ carrying only root directives (`@event*`, `w-render`, `w-hydrate`,
 `w-reserve-block-size`) unwraps cleanly in Light DOM and registers its `@event`
 bindings as host-root listeners. Mixing root directives with arbitrary HTML
 attributes on the root `<template>` fails the build with
-`invalid-root-template-attribute`. Nested HTML `<template>` elements remain
-inert static content (`HTMLTemplateElement.content`): bindings, `w-ref`, and
-`@event` on the `<template>` element itself are live, while dynamic bindings,
-directives (`<if>`, `<for>`), `w-ref`, or `@event` inside an inert `<template>`
-fail the build with `inert-template-binding`.
+`invalid-root-template-attribute`. Nested HTML `<template>` elements require a
+paired `</template>` closing tag (`<template />` fails with `unclosed-html-tag`,
+while foreign `<svg><template />` / `<math><template />` honors self-closing)
+and remain inert static content (`HTMLTemplateElement.content`): bindings,
+`w-ref`, and `@event` on the `<template>` element itself are live, while dynamic
+bindings, directives (`<if>`, `<for>`), `w-ref`, or `@event` inside an inert
+`<template>` fail the build with `inert-template-binding`.
 
 ```html
 <!-- my-card.html -->

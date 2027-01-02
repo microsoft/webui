@@ -291,7 +291,7 @@ fn differential_oracle_rust_value_tape_and_aot_js_byte_parity() {
     .expect("write index");
     fs::write(
         app_dir.join("item-card/item-card.html"),
-        r#"<article data-score="{{score}}"><if condition="active"><strong>{{label}}</strong></if><if condition="!active"><em>{{label}}</em></if></article>"#,
+        r#"<article data-score="{{score}}"><template id="row-tpl" data-label="{{label}}"><span>static</span><textarea><!--keep--></textarea></template><svg><template><rect data-r="{{score}}" /></template></svg><if condition="active"><strong>{{label}}</strong></if><if condition="!active"><em>{{label}}</em></if></article>"#,
     )
     .expect("write component");
     fs::write(

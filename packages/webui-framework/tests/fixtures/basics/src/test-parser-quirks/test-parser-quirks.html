@@ -1,5 +1,6 @@
 <table class="grid">
   <tr><td class="cell">{{cellValue}}</td></tr>
 </table>
-<div class="holder"><template><span class="parked">parked</span></template></div>
+<div class="holder"><template class="parked-tpl" data-kind="{{tplKind}}"><span class="parked">parked</span><template><b>nested</b></template></template></div>
+<svg class="svg-quirk"><template><rect class="{{svgRectClass}}" /></template></svg>
 <button class="after" @click="{bump()}">{{afterLabel}}</button>
