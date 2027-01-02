@@ -47,11 +47,9 @@ export interface AotRawState {
 /** Direct removable DOM event listener (zero per-binding closures). */
 export interface AotListener extends EventListenerObject {
   readonly o: AotHost;
-  t: EventTarget | null;
+  readonly t: EventTarget;
   readonly e: string;
   readonly c: boolean;
-  /** Packed global-target flags (`0` = local DOM, bit 1 = passive, bit 2 = document, bit 3 = window). */
-  readonly g: number;
   readonly m: (...args: unknown[]) => unknown;
   readonly d: 0 | 1 | string | boolean | number | null | readonly unknown[] | ((h: AotHost, m: (...args: unknown[]) => unknown, ev: Event, s?: AotScope) => void);
   readonly s: AotScope | undefined;

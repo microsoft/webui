@@ -828,13 +828,12 @@ and `@document:<event>` (plus optional `.capture` and `.passive` modifiers):
   prefixes resolve to global targets (`host.ownerDocument.defaultView` and
   `host.ownerDocument`). Custom colon-namespaced events such as `@cart:updated`
   remain ordinary element or root-host listeners.
-- **Conditional and iframe-safe lifecycle:** global listeners on `<if>` attach
-  when the branch mounts and detach when it closes. All global listeners detach
-  synchronously in `disconnectedCallback()` (before coalesced teardown, so
-  detached hosts never receive global events or stay strongly retained by
-  `window` / `document`), re-attach without duplicates on same-turn reconnect,
-  migrate cleanly across `<iframe>` / `adoptNode()` document moves, and skip
-  window attachment safely when `ownerDocument.defaultView` is `null`.
+- **Conditional and iframe-safe lifecycle:** global listeners start when their
+  owning component or `<if>` branch mounts and stop immediately when the branch
+  closes or the component disconnects, so detached hosts do not receive global
+  events. They re-attach without duplicates on reconnect, migrate cleanly when
+  adopted into another document (such as an `<iframe>`), and skip window
+  attachment safely when `ownerDocument.defaultView` is `null`.
 - **Supported placements:** valid on scripted component root `<template>`
   wrappers, `<if>` blocks (including `<if lazy>` and `<if>` inside `<for>`),
   and inner elements. Placing `@window:*` or `@document:*` on `<for>`, on an
@@ -845,8 +844,10 @@ and `@document:<event>` (plus optional `.capture` and `.passive` modifiers):
   deferred behind `w-hydrate="interaction"` or `installIslandDelegation()`,
   events fired directly on `window` or `document` (such as `resize` or
   `visibilitychange`) will not wake the island before a local interaction. Use
-  eager hydration or call `wake()` explicitly for components that must observe
-  global events immediately on page load.
+  eager hydration, call `wakeInteractionHydration(root?)` from
+  `@microsoft/webui-framework/interaction-hydration.js`, or call
+  `handle.wake(tag)` on the handle returned by `installIslandDelegation()` for
+  components that must observe global events before local interaction.
 
 ### Custom Events and Parent-Child Communication
 

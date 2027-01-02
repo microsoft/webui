@@ -282,11 +282,17 @@ impl BlockMeta {
 
     #[must_use]
     pub(crate) fn is_empty_global_event_block(&self) -> bool {
-        self.html.is_empty()
-            && self.i18n_inits.is_empty()
+        is_only_i18n_placeholders(&self.html)
             && self.conds.is_empty()
             && self.repeats.is_empty()
             && self.has_global_events()
+            && self.i18n_inits.iter().all(|init| {
+                matches!(init.target, StaticI18nTarget::ChildNode(_))
+                    && init
+                        .parts
+                        .iter()
+                        .all(|p| !matches!(p, AttrPart::Static(s) if !s.is_empty()))
+            })
             && self.texts.iter().all(|t| {
                 !t.raw
                     && t.parts
@@ -938,6 +944,21 @@ fn as_isize(v: &Value, ctx: &str) -> Result<isize, CodegenError> {
     })?;
     isize::try_from(raw)
         .map_err(|_| CodegenError::InvalidProtocol(format!("integer overflow in {ctx}")))
+}
+
+fn is_only_i18n_placeholders(mut html: &str) -> bool {
+    while !html.is_empty() {
+        if let Some(rest) = html
+            .strip_prefix("&#x200b;")
+            .or_else(|| html.strip_prefix('\u{200b}'))
+            .or_else(|| html.strip_prefix("<!---->"))
+        {
+            html = rest;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn as_event_target(v: &Value, ctx: &str) -> Result<isize, CodegenError> {

@@ -884,53 +884,49 @@ export function _ms(
   }
 }
 
-function globalTarget(host: AotHost, g: number): EventTarget | null {
-  const doc = host.ownerDocument;
-  return !doc ? null : g & 8 ? doc.defaultView : doc;
+interface GlobalAotListener extends AotListener {
+  /** Active DOM EventTarget (`ownerDocument` or `defaultView`), or `null` when detached/inert. */
+  gt: EventTarget | null;
+  /** Packed global flags: bit 1 = passive, bit 2 = document, bit 3 = window. */
+  readonly gf: number;
+  /** Invoked by `disposeView()` via `l.t.removeEventListener(l.e, l, l.c)`. */
+  removeEventListener(): void;
 }
 
-function syncListener(host: AotHost, l: AotListener | undefined, attach: boolean): number {
-  if (!l || !l.g) return 0;
-  const next = attach ? globalTarget(host, l.g) : null;
-  if (l.t !== next) {
-    l.t?.removeEventListener(l.e, l, l.c);
-    l.t = next;
-    if (next) next.addEventListener(l.e, l, l.g & 2 ? { capture: l.c, passive: true } : l.c || undefined);
+let hostGlobals: WeakMap<AotHost, Set<GlobalAotListener>> | undefined;
+
+function globalTarget(host: AotHost, gf: number): EventTarget | null {
+  const doc = host.ownerDocument;
+  return !doc ? null : gf & 8 ? doc.defaultView : doc;
+}
+
+function disposeGlobalListener(this: GlobalAotListener): void {
+  if (this.gt) {
+    this.gt.removeEventListener(this.e, this, this.c);
+    this.gt = null;
   }
-  return 1;
+  const set = hostGlobals?.get(this.o);
+  if (set) {
+    set.delete(this);
+    if (!set.size) {
+      hostGlobals!.delete(this.o);
+      this.o.$g = void 0;
+    }
+  }
 }
 
 function syncGlobalEv(this: AotHost): void {
-  const root = (this as unknown as { $r?: AotView | null }).$r;
-  if (!root) { this.$g = void 0; return; }
+  const set = hostGlobals?.get(this);
+  if (!set) { this.$g = void 0; return; }
   const attach = this.isConnected;
-  let found = 0;
-  let stack: AotView[] | undefined;
-  for (let view: AotView | undefined = root; view; view = stack?.pop()) {
-    const ls = view.ls;
-    if (ls) {
-      if (Array.isArray(ls)) {
-        for (let i = 0; i < ls.length; i++) found |= syncListener(this, ls[i], attach);
-      } else {
-        found |= syncListener(this, ls, attach);
-      }
-    }
-    for (const slot of view.cd) {
-      if (slot && (slot as AotView).up) (stack ??= []).push(slot as AotView);
-    }
-    for (const rep of view.rp) {
-      if (rep?.f === 1) {
-        if (rep.vst) (stack ??= []).push(rep.vst);
-        if (rep.vh) {
-          const rm = (rep.vh as { rm?: Map<unknown, { e: AotView }> }).rm;
-          if (rm) for (const r of rm.values()) (stack ??= []).push(r.e);
-        } else {
-          for (const child of rep.rs) if (child) (stack ??= []).push(child);
-        }
-      }
+  for (const l of set) {
+    const next = attach ? globalTarget(this, l.gf) : null;
+    if (l.gt !== next) {
+      l.gt?.removeEventListener(l.e, l, l.c);
+      l.gt = next;
+      if (next) next.addEventListener(l.e, l, l.gf & 2 ? { capture: l.c, passive: true } : l.c || undefined);
     }
   }
-  if (!found) this.$g = void 0;
 }
 
 function handleAotEvent(this: AotListener, event: Event): void {
@@ -982,33 +978,48 @@ export function _ev(
   scope: AotScope | undefined,
   slot?: number,
 ): void {
-  const g = flags & 12 ? flags & 14 : 0;
-  if (!g && (!target || (target !== host && (target as Node).nodeType !== 1))) return;
+  const gf = flags & 12 ? flags & 14 : 0;
+  if (!gf && (!target || (target !== host && (target as Node).nodeType !== 1))) return;
   const method = (host as unknown as Record<string, unknown>)[handlerName];
   if (typeof method !== 'function') return;
-  const resolved: EventTarget | null = g
-    ? (host.isConnected ? globalTarget(host, g) : null)
-    : target!;
   const capture = !!(flags & 1);
-  const listener: AotListener = {
-    o: host,
-    t: resolved,
-    e: eventName,
-    c: capture,
-    g,
-    m: method as (...args: unknown[]) => unknown,
-    d: dispatcher,
-    s: scope,
-    handleEvent: handleAotEvent,
-  };
-  if (resolved) {
-    resolved.addEventListener(
-      eventName,
-      listener,
-      flags & 2 ? { capture, passive: true } : capture || undefined,
-    );
+  const opts = flags & 2 ? { capture, passive: true } : capture || undefined;
+  let listener: AotListener;
+  if (gf) {
+    const resolved = host.isConnected ? globalTarget(host, gf) : null;
+    const gl: GlobalAotListener = {
+      o: host,
+      t: null as unknown as EventTarget,
+      e: eventName,
+      c: capture,
+      m: method as (...args: unknown[]) => unknown,
+      d: dispatcher,
+      s: scope,
+      handleEvent: handleAotEvent,
+      gt: resolved,
+      gf,
+      removeEventListener: disposeGlobalListener,
+    };
+    (gl as { t: EventTarget }).t = gl as unknown as EventTarget;
+    if (resolved) resolved.addEventListener(eventName, gl, opts);
+    let set = (hostGlobals ??= new WeakMap()).get(host);
+    if (!set) hostGlobals.set(host, set = new Set());
+    set.add(gl);
+    host.$g = syncGlobalEv;
+    listener = gl;
+  } else {
+    listener = {
+      o: host,
+      t: target!,
+      e: eventName,
+      c: capture,
+      m: method as (...args: unknown[]) => unknown,
+      d: dispatcher,
+      s: scope,
+      handleEvent: handleAotEvent,
+    };
+    target!.addEventListener(eventName, listener, opts);
   }
-  if (g) host.$g = syncGlobalEv;
   if (slot !== undefined) {
     (view.ls as AotListener[])[slot] = listener;
     return;

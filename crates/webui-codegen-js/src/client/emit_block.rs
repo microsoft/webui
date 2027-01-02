@@ -2205,28 +2205,18 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             return Ok(());
         }
         let ci = self.ctx.ci;
+        let check_scope = !matches!(self.scope, ScopeCtx::Root);
         self.ctx.imports.need("_ah");
         self.ctx.imports.need("_cond");
-        out.push_str("_ah(()=>{");
+        if check_scope {
+            self.ctx.imports.need("_sk");
+            out.push_str("_ah(()=>{if(_sk(s)){");
+        } else {
+            out.push_str("_ah(()=>{");
+        }
         for &orig_ci in cond_indices {
             let rt_ci = self.fusion.cond_to_runtime[orig_ci].unwrap_or(orig_ci);
             let c = &self.block.conds[orig_ci];
-            if !c.cond.paths.is_empty() {
-                self.ctx.imports.need("_hs");
-                out.push_str("if(");
-                for (pi, &pr) in c.cond.paths.iter().enumerate() {
-                    let p = self.ctx.meta.paths.get(pr).ok_or_else(|| {
-                        CodegenError::InvalidProtocol("cond path ref out of bounds".to_owned())
-                    })?;
-                    if pi > 0 {
-                        out.push_str("&&");
-                    }
-                    out.push_str("_hs(h,s,");
-                    emit_path_spec_literal(out, p);
-                    out.push(')');
-                }
-                out.push(')');
-            }
             out.push_str("if(");
             {
                 let mut ec = self.expr_ctx(flags);
@@ -2236,7 +2226,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             emit_block_target_expr(out, ci, &c.target, self.ctx.external_blocks);
             out.push_str(",true);");
         }
-        out.push_str("});");
+        if check_scope {
+            out.push_str("}});");
+        } else {
+            out.push_str("});");
+        }
         Ok(())
     }
 
@@ -2776,6 +2770,11 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
         if !self.share_wire {
             self.emit_assign_attr_targets(&mut mount_body, can_unroll, "_r");
         }
+        let guard_global_mount = block.has_global_events();
+        if guard_global_mount {
+            self.ctx.imports.need("_dv");
+            mount_body.push_str("  try{\n");
+        }
         self.emit_wire_events_and_refs(&mut pre_mount, &mut mount_body, can_unroll, "_r");
 
         if !self.is_root {
@@ -2792,6 +2791,9 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             } else {
                 mount_body.push_str("  if(ct)v.c=ct;\n");
             }
+        }
+        if guard_global_mount {
+            mount_body.push_str("  }catch(_e){_dv(h,v,false);throw _e;}\n");
         }
         mount_body.push_str("  return v;\n}\n");
         out.push_str(&pre_mount);
@@ -3203,14 +3205,24 @@ impl<'a, 'b> SectionEmit<'a, 'b> {
             body.push('\n');
         }
 
+        let guard_global_hydrate = block.has_global_events();
+        if guard_global_hydrate {
+            self.ctx.imports.need("_dv");
+        }
         out.push_str(&pre_hydrate);
         out.push_str(&head);
         if flags.uses_tmp {
             out.push_str("  let _a;\n");
         }
+        if guard_global_hydrate {
+            out.push_str("  try{\n");
+        }
         out.push_str(&body);
         if !self.is_root {
             out.push_str("  if(rs)v.n=_rn(rs,re,v);\n");
+        }
+        if guard_global_hydrate {
+            out.push_str("  }catch(_e){_dv(h,v,false);throw _e;}\n");
         }
         out.push_str("  return v;\n}\n");
         Ok(())
@@ -6861,10 +6873,81 @@ mod tests {
         let exports = BTreeSet::new();
         assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
 
-        // Single global event in raw-HTML block encodes window flag bit (8) | passive (2) = 10.
+        // Single global event in raw-HTML block encodes window flag bit (8) | passive (2) = 10,
+        // and wraps mount/hydrate in try/catch with `_dv(h,v,false)` cleanup.
         assert!(
             out.contains("_ev(h,v,void 0,\"resize\",\"onResize\",1,10,s);"),
             "expected inline _ev global window passive flags (10): {out}"
+        );
+        assert!(
+            out.contains("}catch(_e){_dv(h,v,false);throw _e;}"),
+            "expected _dv cleanup guard on raw-HTML block with global event: {out}"
+        );
+    }
+
+    #[test]
+    fn primes_negated_missing_or_and_localized_empty_global_event_conds_on_ssr() {
+        let json = r#"{
+            "v": 8,
+            "h": "",
+            "l": [1],
+            "p": ["missing", "present", "open"],
+            "tr": ["missing", "present", "open"],
+            "c": [
+                [[[1], [0]], 0, [0, 0, 0]],
+                [[[0, 0, 0, -2, -1, 0, 1, 0, -2, 0], [0, 1]], 1, [0, 0, 1]],
+                [[[0], [2]], 2, [0, 0, 2]]
+            ],
+            "dp": {
+                "missing": [0, 1],
+                "present": [1],
+                "open": [2]
+            },
+            "b": [
+                {
+                    "h": "",
+                    "l": [1],
+                    "eg": [["resize", [["onNeg", [], -3]]]]
+                },
+                {
+                    "h": "",
+                    "l": [1],
+                    "eg": [["blur", [["onOr", [], -3]]]]
+                },
+                {
+                    "h": "&#x200b;",
+                    "l": [1],
+                    "il": [[0, 0, [{"m": {"key": "label", "args": [], "slot": 0}}]]],
+                    "eg": [["focus", [["onI18n", [], -3]]]]
+                }
+            ]
+        }"#;
+        let mut meta = match parse_component_meta("edge-global", json) {
+            Ok(meta) => meta,
+            Err(err) => panic!("expected valid meta: {err}"),
+        };
+        assert!(meta.assign_messages(false).is_ok());
+        let mut out = String::new();
+        let mut imports = RuntimeImports::default();
+        let exports = BTreeSet::new();
+        assert!(emit_component(&mut out, &meta, false, &exports, &mut imports).is_ok());
+
+        // `!missing` and `present || missing` must NOT gate on `_hs(h,s,"missing")`
+        // so genuinely absent server state keys still evaluate truthy at SSR hydration.
+        assert!(
+            out.contains("if(!_t(_r(h,\"missing\")))_cond(h,v,0,true,_b0_0,true);"),
+            "expected unguarded !missing prime: {out}"
+        );
+        assert!(
+            out.contains(
+                "if((_t(_r(h,\"present\"))||_t(_r(h,\"missing\"))))_cond(h,v,1,true,_b0_1,true);"
+            ),
+            "expected unguarded || prime: {out}"
+        );
+        // Localized-only `&#x200b;` + `il` block must be classified as potentially empty and primed.
+        assert!(
+            out.contains("if(_t(_r(h,\"open\")))_cond(h,v,2,true,_b0_2,true);"),
+            "expected localized-only global <if> prime: {out}"
         );
     }
 

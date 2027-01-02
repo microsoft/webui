@@ -91,7 +91,7 @@ Object.defineProperty(globalThis, 'window', {
   configurable: true,
 });
 
-const { _evs, _vw } = await import('./element/dom.js');
+const { _evs, _vw, _wr } = await import('./element/dom.js');
 const { _cond, _db, afterHydrateRoot, disposeView } = await import('./element/diff.js');
 const { AotElement } = await import('./element.js');
 type AotView = import('./element/aot-types.js').AotView;
@@ -125,15 +125,30 @@ function attachView(host: GlobalHost, spec: readonly unknown[], parent?: AotView
 }
 
 describe('AOT global event listeners (@window:* & @document:*)', () => {
-  test('components without global listeners leave $g undefined (zero overhead)', () => {
+  test('local listeners carry zero extra fields and leave $g undefined across a 10,000-listener list', () => {
     const host = new GlobalHost();
     setConnected(host, true);
     const root = attachView(host, [-1, 'click', 'onClick', 0, 0]);
     setRoot(host, root);
 
+    // Local AotListener must keep the exact 8-property shape with zero global-listener fields.
+    const localListener = root.ls as unknown as Record<string, unknown>;
+    assert.deepEqual(Object.keys(localListener).sort(), ['c', 'd', 'e', 'handleEvent', 'm', 'o', 's', 't']);
+    assert.equal('g' in localListener, false);
+    assert.equal('gf' in localListener, false);
+    assert.equal('gt' in localListener, false);
     assert.equal(host.$g, undefined);
     (host as unknown as MockTarget).dispatch('click');
     assert.deepEqual(host.events, ['local:click']);
+
+    // Stress 10,000 local listeners to confirm zero global-hook overhead or extra fields.
+    const views: AotView[] = new Array(10_000);
+    for (let i = 0; i < 10_000; i++) {
+      views[i] = attachView(host, [-1, 'click', 'onClick', 0, 0]);
+    }
+    assert.equal(host.$g, undefined);
+    assert.equal(Object.keys(views[9_999].ls as object).length, 8);
+    for (let i = 0; i < 10_000; i++) disposeView(host, views[i], false);
 
     setConnected(host, false);
     host.disconnectedCallback();
@@ -379,5 +394,95 @@ describe('AOT global event listeners (@window:* & @document:*)', () => {
 
     disposeView(host, view, false);
     assert.equal(win.listeners.length, 0);
+  });
+
+  test('disconnect triggered by a w-ref setter mid-mount (before $r/cd publication) detaches global listeners immediately', () => {
+    const win = new MockTarget();
+    const doc = new MockDoc(win);
+    (doc as unknown as { createDocumentFragment: () => unknown }).createDocumentFragment = () => ({
+      nodeType: 11,
+      firstChild: null,
+      ownerDocument: doc,
+    });
+    const host = new GlobalHost();
+    setOwnerDoc(host, doc);
+    setConnected(host, true);
+    // `$r` is NOT set yet (simulating mid-mount / mid-hydrate before root/child publication).
+    Object.defineProperty(host, 'refEl', {
+      configurable: true,
+      set() {
+        setConnected(host, false);
+        host.disconnectedCallback();
+      },
+    });
+
+    const block = _db(
+      0,
+      0,
+      [0, 0, 0, 0, 0, 0, 0, [_wr, [-3, 'resize', 'onResize', 1, 0, -2, 'keydown', 'onKey', 1, 0], 0, 'refEl']],
+    );
+    // Hydrate directly without publishing `$r` or `cd`.
+    const view = block.y(host, host as unknown as Node, void 0);
+
+    // Both global listeners MUST already be detached even though `$r` was never published.
+    assert.equal(win.listeners.length, 0);
+    assert.equal(doc.listeners.length, 0);
+    win.dispatch('resize');
+    doc.dispatch('keydown');
+    assert.deepEqual(host.events, []);
+
+    disposeView(host, view, false);
+    assert.equal(host.$g, undefined);
+  });
+
+  test('throwing getter during _bm or _by aborts cleanly and disposes already-attached global listeners', () => {
+    const win = new MockTarget();
+    const doc = new MockDoc(win);
+    (doc as unknown as { createDocumentFragment: () => unknown }).createDocumentFragment = () => ({
+      nodeType: 11,
+      firstChild: null,
+      ownerDocument: doc,
+    });
+    const host = new GlobalHost();
+    setOwnerDoc(host, doc);
+    setConnected(host, true);
+
+    // 1. Failing `_bm` initial patch throws after `wireBlock` attached global listeners.
+    const failingMountBlock = _db(
+      0,
+      0,
+      [0, 0, 0, 0, 0, 0, 0, [-3, 'resize', 'onResize', 1, 0, -2, 'keydown', 'onKey', 1, 0]],
+    );
+    failingMountBlock.p = () => {
+      throw new Error('boom-in-patch');
+    };
+    assert.throws(
+      () => failingMountBlock.m(host, void 0, void 0, null),
+      /boom-in-patch/,
+    );
+    assert.equal(win.listeners.length, 0);
+    assert.equal(doc.listeners.length, 0);
+    assert.equal(host.$g, undefined);
+
+    // 2. Failing `_by` ref setter throws after `_evs` attached global listeners.
+    Object.defineProperty(host, 'badRef', {
+      configurable: true,
+      set() {
+        throw new Error('boom-in-ref');
+      },
+    });
+    const failingHydrateBlock = _db(
+      0,
+      0,
+      [0, 0, 0, 0, 0, 0, 0, [_wr, [-3, 'resize', 'onResize', 1, 0], 0, 'badRef']],
+    );
+    assert.throws(
+      () => failingHydrateBlock.y(host, host as unknown as Node, void 0),
+      /boom-in-ref/,
+    );
+    assert.equal(win.listeners.length, 0);
+    assert.equal(host.$g, undefined);
+    win.dispatch('resize');
+    assert.deepEqual(host.events, []);
   });
 });

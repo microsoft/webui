@@ -1079,11 +1079,17 @@ impl TemplateSectionMeta {
     }
 
     fn is_empty_global_event_block(&self) -> bool {
-        self.html.is_empty()
-            && self.i18n_inits.is_empty()
+        is_only_i18n_placeholders(&self.html)
             && self.conditionals.is_empty()
             && self.repeats.is_empty()
             && self.event_targets.iter().any(|&t| t < 0)
+            && self.i18n_inits.iter().all(|init| {
+                matches!(init.target, StaticI18nTarget::Text(_))
+                    && init
+                        .parts
+                        .iter()
+                        .all(|p| !matches!(p, CompiledAttrPart::Static(s) if !s.is_empty()))
+            })
             && self.text_runs.iter().all(|(_, parts, raw)| {
                 !*raw
                     && parts
@@ -1091,6 +1097,21 @@ impl TemplateSectionMeta {
                         .all(|p| !matches!(p, CompiledAttrPart::Static(s) if !s.is_empty()))
             })
     }
+}
+
+fn is_only_i18n_placeholders(mut html: &str) -> bool {
+    while !html.is_empty() {
+        if let Some(rest) = html
+            .strip_prefix("&#x200b;")
+            .or_else(|| html.strip_prefix('\u{200b}'))
+            .or_else(|| html.strip_prefix("<!---->"))
+        {
+            html = rest;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone)]
@@ -9002,6 +9023,30 @@ mod tests {
         assert!(
             lazy_json.contains(r#""eg":[["resize",[["onResize",[["e"]],-3,1]],2]]"#),
             "lazy <if> must preserve -3 target and passive flag: {lazy_json}"
+        );
+    }
+
+    #[test]
+    fn test_localized_only_global_if_retains_condition_hydration_read() {
+        let html = r#"<if condition="open" @window:resize="{onResize()}">{{@label}}</if>"#;
+        let payload = super::generate_compiled_template_with_root_source(
+            html,
+            html,
+            super::TemplatePayloadOptions {
+                owner: "i18n-global",
+                shadow_dom: false,
+                emit_static_host: false,
+                compile_hydration_reads: true,
+            },
+        )
+        .expect("localized-only <if> with global event");
+
+        let plan = payload.hydration_reads.expect("hydration read plan");
+        assert!(
+            plan.roots
+                .iter()
+                .any(|r| r.key == "open" && r.reaches_event),
+            "localized-only global-event <if> condition root must reach hydration read: {plan:?}"
         );
     }
 

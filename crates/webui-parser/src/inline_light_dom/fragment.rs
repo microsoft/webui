@@ -1048,10 +1048,8 @@ fn validate_no_inline_global_events(
 }
 
 fn is_raw_skip(name: &str) -> bool {
-    name.eq_ignore_ascii_case("script")
-        || name.eq_ignore_ascii_case("style")
-        || name.eq_ignore_ascii_case("textarea")
-        || name.eq_ignore_ascii_case("title")
+    super::rewrite::is_opaque_raw_text_tag(name)
+        || super::rewrite::is_text_interpolated_raw_tag(name)
 }
 
 #[cold]

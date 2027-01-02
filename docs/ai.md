@@ -653,20 +653,23 @@ and `host.ownerDocument`), so custom colon-namespaced events like
 `@cart:updated` remain ordinary local events.
 
 Global `@window:<event>` and `@document:<event>` listeners work on root
-`<template>` wrappers, `<if>` blocks (attaching when the condition opens and
-removing when it closes), and elements inside scripted components, with safe
-iframe/cross-document adoption and null `defaultView` handling. They detach
-synchronously inside `disconnectedCallback()` (suppressing events before
-deferred teardown) and re-attach without duplicates on same-turn reconnect.
+`<template>` wrappers, `<if>` blocks (starting when the condition opens and
+stopping when it closes), and elements inside scripted components. They stop
+immediately when the component disconnects, re-attach without duplicates on
+reconnect, migrate across `<iframe>` / `adoptNode()` document moves, and skip
+window attachment safely when `ownerDocument.defaultView` is `null`.
 Empty global event names (`@window:`, `@document:`), `<for @window:*>`,
 entry-page `<if @window:*>`, and `@window:*` / `@document:*` inside or passed
 to `<template w-inline>` fail the build with `invalid-global-event`. Note that
 components deferred behind `w-hydrate="interaction"` or
 `installIslandDelegation()` do not attach `@window:*` / `@document:*` listeners
-until the island activates; use eager hydration or an explicit `wake()` when a
-component must respond to global window or document events prior to local
-interaction. Prefer `@focusin` / `@focusout` when bubbling focus events suffice,
-or `@focus.capture` / `@blur.capture` when capturing non-bubbling events on an
+until the island activates; use eager hydration,
+`wakeInteractionHydration(root?)` (from
+`@microsoft/webui-framework/interaction-hydration.js`), or `handle.wake(tag)`
+(on the handle returned by `installIslandDelegation()`) when a component must
+respond to global window or document events prior to local interaction. Prefer
+`@focusin` / `@focusout` when bubbling focus events suffice, or
+`@focus.capture` / `@blur.capture` when capturing non-bubbling events on an
 ancestor or host.
 
 Each `@event` attaches directly to the element it is written on rather than

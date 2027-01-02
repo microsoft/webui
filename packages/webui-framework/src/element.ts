@@ -553,7 +553,7 @@ function drainDestroy(): void {
     while (destroyCursor < pendingDestroy.length) {
       const el = pendingDestroy[destroyCursor]!;
       pendingDestroy[destroyCursor++] = undefined;
-      if ((el['$dq'] ?? 0) & 1) {
+      if (el['$dq']! & 1) {
         if (!el.isConnected) {
           el['$dq'] = 0;
           el.$destroy();

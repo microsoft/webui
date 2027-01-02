@@ -2541,9 +2541,72 @@ fn global_events_build_ssr_aot_codegen_and_unsupported_context_diagnostics() {
         "expected _ah prime for empty lazy <if @window:focus>: {client_js}"
     );
     assert!(
-        client_js.contains("_hs(h,s,\"textTrack\")"),
+        client_js.contains("_t(_r(h,\"textTrack\"))"),
         "expected _ah prime for text-only <if @window:scroll>: {client_js}"
     );
+
+    // 1b. `<xmp>` inside `<template w-inline>` is opaque raw text and must NOT reject apparent global events!
+    let xmp_inline = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><xmp-doc></xmp-doc></body></html>",
+        ),
+        (
+            "xmp-doc.html",
+            r#"<template w-inline><xmp><div @window:resize="{onResize()}">literal</div></xmp></template>"#,
+        ),
+    ]);
+    let xmp_built = build(light_options(xmp_inline.path()))
+        .expect("<xmp> raw text containing @window: inside <template w-inline> must be allowed");
+    let xmp_html = render_rust_ssr(&xmp_built.protocol_bytes, &json!({}));
+    assert!(strip_webui_data(&xmp_html).contains("<xmp>"), "{xmp_html}");
+
+    // 1c. Empty-translation localized `<if condition="open" @window:resize="{onResize()}">{{@label}}</if>`
+    //     plus `!missing` and `present || missing` empty global `<if>` branches compile and prime cleanly.
+    let edge_primes = create_app(&[
+        (
+            "index.html",
+            "<!doctype html><html><body><ep-host></ep-host></body></html>",
+        ),
+        (
+            "ep-host/ep-host.html",
+            concat!(
+                "<if condition=\"!missing\" @window:resize=\"{onNeg()}\"></if>",
+                "<if condition=\"present || missing\" @window:blur=\"{onOr()}\"></if>",
+                "<if condition=\"open\" @window:focus=\"{onI18n()}\">{{@label}}</if>",
+            ),
+        ),
+        (
+            "ep-host/ep-host.ts",
+            concat!(
+                "import { WebUIElement, observable } from '@microsoft/webui-framework';\n",
+                "export class EpHost extends WebUIElement {\n",
+                "  @observable open = true;\n",
+                "  @observable present = true;\n",
+                "  onNeg() {}\n",
+                "  onOr() {}\n",
+                "  onI18n() {}\n",
+                "}\n",
+                "EpHost.define('ep-host');\n",
+            ),
+        ),
+    ]);
+    let ep_built = build(light_options(edge_primes.path())).expect("edge prime build");
+    let ep_js: String = ep_built
+        .js_client_output
+        .as_ref()
+        .expect("js client output")
+        .files
+        .iter()
+        .map(|f| f.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(ep_js.contains("!_t(_r(h,\"missing\"))"), "{ep_js}");
+    assert!(
+        ep_js.contains("_t(_r(h,\"present\"))||_t(_r(h,\"missing\"))"),
+        "{ep_js}"
+    );
+    assert!(ep_js.contains("if(_t(_r(h,\"open\")))_cond("), "{ep_js}");
 
     // 2. Reject `@window:*` / `@document:*` inside `<template w-inline>` body (on element & on `<if>`),
     //    even if the inline fragment is never invoked by any caller.
