@@ -403,4 +403,19 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
       `$signal + cleanup return retained ${gc.alive}/${gc.total} WeakRefs`,
     ).toBe(0);
   });
+
+  test('14. repeatedly superseded virtual $scrollToIndex render waits release hosts, rows, and continuations on destroy', async ({ page }) => {
+    const res = await page.evaluate(() =>
+      window.__leakHarness.runVirtualSupersededJumpLeakScenario(25, 12),
+    );
+    expect(res.mounted).toBe(25);
+    expect(res.settledFalse).toBe(300);
+    expect(res.tracked).toBeGreaterThanOrEqual(625);
+
+    const gc = await waitForCollection(page, cdp, 'virtual-jump-waits');
+    expect(
+      gc.alive,
+      `superseded virtual $scrollToIndex waits retained ${gc.alive}/${gc.total} WeakRefs`,
+    ).toBe(0);
+  });
 });

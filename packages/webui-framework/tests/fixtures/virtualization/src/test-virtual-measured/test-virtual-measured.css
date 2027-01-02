@@ -13,3 +13,20 @@
 .card[data-size="xl"] { height: 180px; }
 .card[data-size="none"] { display: none; }
 .card[data-size="wrap"] { height: auto; line-height: 20px; word-break: break-word; }
+.vp-compact {
+  height: 320px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.crow {
+  height: 26px;
+  box-sizing: border-box;
+}
+.crow[data-size="match"] { height: 32px; }
+.crow[data-size="frac"] { height: 26.25px; }
+.crow[data-size="tall"] { height: 48px; }
+.crow[data-size="scaled"] { height: 40px; transform: scaleY(0.99); }
+.crow[data-size="tiny"] { height: 10px; font-size: 8px; line-height: 10px; overflow: hidden; }
+.crow[data-size="px1"] { height: 1px; font-size: 1px; line-height: 1px; overflow: hidden; }
+.crow[data-size="xl"] { height: 180px; }
+.crow[data-size="huge"] { height: 600px; }

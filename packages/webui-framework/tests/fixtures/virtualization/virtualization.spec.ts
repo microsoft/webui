@@ -1135,7 +1135,10 @@ test.describe('virtualization E2E', () => {
 
   test('virtual-scroll-root="#id" and "window" refresh origin when preceding flow content resizes or toggles without scroll-time layout reads', async ({ page }) => {
     await page.goto('/virtualization/fixture.html');
-    await page.waitForFunction(() => (document.querySelector('test-virtual-table') as any)?.$ready === true);
+    await page.waitForFunction(() =>
+      (document.querySelector('test-virtual-table') as any)?.$ready === true
+      && (document.querySelector('test-virtual-measured') as any)?.$ready === true,
+    );
 
     const res = await page.evaluate(async () => {
       const host = document.querySelector('test-virtual-table') as HTMLElement;
@@ -1192,23 +1195,46 @@ test.describe('virtualization E2E', () => {
       tableBanner.style.height = '';
       await waitFrames();
 
-      // 2. Passive scrolling on outer `#table-scroll` and `window` must perform 0 layout/style reads.
+      // 2. Passive scrolling on outer `#table-scroll`, `window`, and upward passive scrolling on a
+      // measured 1D list (`test-virtual-measured`) must perform 0 layout/style/scrollHeight reads.
+      const measuredHost = document.querySelector('test-virtual-measured') as HTMLElement;
+      const measuredVp = measuredHost.shadowRoot!.querySelector('.vp') as HTMLElement;
+      // Prime measured heights along the upward scroll path before arming readback spies.
+      for (let y = 0; y <= 900; y += 150) {
+        measuredVp.scrollTop = y;
+        await new Promise(r => requestAnimationFrame(r));
+      }
+      await waitFrames();
+
+      const measuredStartTop = measuredVp.scrollTop;
       let rectCalls = 0;
       let styleCalls = 0;
+      let scrollHeightCalls = 0;
       const origRect = Element.prototype.getBoundingClientRect;
       const origStyle = window.getComputedStyle;
+      const shDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight')!;
       Element.prototype.getBoundingClientRect = function (...args) { rectCalls++; return origRect.apply(this, args); };
       window.getComputedStyle = function (...args: Parameters<typeof origStyle>) { styleCalls++; return origStyle.apply(this, args); };
+      Object.defineProperty(Element.prototype, 'scrollHeight', {
+        configurable: true,
+        get() { scrollHeightCalls++; return shDesc.get!.call(this); },
+      });
       try {
         for (let i = 1; i <= 6; i++) {
           scroller.scrollTop = i * 360;
+          await new Promise(r => requestAnimationFrame(r));
+        }
+        for (let i = 5; i >= 0; i--) {
+          measuredVp.scrollTop = i * 150;
           await new Promise(r => requestAnimationFrame(r));
         }
         await waitFrames();
       } finally {
         Element.prototype.getBoundingClientRect = origRect;
         window.getComputedStyle = origStyle;
+        Object.defineProperty(Element.prototype, 'scrollHeight', shDesc);
       }
+      const measuredEndTop = measuredVp.scrollTop;
 
       // 3. `virtual-scroll-root="window"` refreshes origin when above-the-list banner resizes dynamically.
       const originBefore = winList.getBoundingClientRect().top + window.scrollY;
@@ -1236,6 +1262,9 @@ test.describe('virtualization E2E', () => {
         idxAnchoredAfter,
         rectCalls,
         styleCalls,
+        scrollHeightCalls,
+        measuredStartTop,
+        measuredEndTop,
         originDelta: originAfter - originBefore,
         hasRow25: row25 !== null,
         row25Top,
@@ -1250,8 +1279,11 @@ test.describe('virtualization E2E', () => {
     expect(res.idxAfterInsert).toBe(0);
     expect(res.idxAfterRemove).toBeGreaterThanOrEqual(20);
     expect(Math.abs(res.idxAnchoredAfter - res.idxAnchoredBefore)).toBeLessThanOrEqual(4);
+    expect(res.measuredStartTop).toBeGreaterThanOrEqual(800);
+    expect(res.measuredEndTop).toBe(0);
     expect(res.rectCalls).toBe(0);
     expect(res.styleCalls).toBe(0);
+    expect(res.scrollHeightCalls).toBe(0);
 
     expect(res.originDelta).toBeGreaterThanOrEqual(595);
     expect(res.hasRow25).toBe(true);
@@ -1506,6 +1538,7 @@ test.describe('virtualization E2E', () => {
       const waitFrames = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
       const host = document.querySelector('test-virtual-grid') as HTMLElement & {
         showCondGrid: boolean;
+        showCond1D: boolean;
         showCondAriaGrid: boolean;
       };
       const root = host.shadowRoot!;
@@ -1521,7 +1554,14 @@ test.describe('virtualization E2E', () => {
       flatBox.style.overflow = 'auto';
 
       host.showCondGrid = true;
+      host.showCond1D = true;
       host.showCondAriaGrid = true;
+      await waitFrames();
+      await waitFrames();
+
+      // Disposing a sibling 1D virtual repeat sharing flatBox must not consume or restore
+      // the active grid repeat's saved container styles.
+      host.showCond1D = false;
       await waitFrames();
       await waitFrames();
 
@@ -2031,5 +2071,1379 @@ test.describe('virtualization E2E', () => {
     expect(out.afterRestoreTop).toBe(240);
     expect(out.afterResizeTop).toBe(0);
     expect(out.restoredAfterReset).toBe(320);
+  });
+
+  test('sparse measured list settles at bottom and mid-list without transient spacer clamp when rows differ from estimate', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const inspect = (vp: HTMLElement, lastIdx: number) => {
+        const vr = vp.getBoundingClientRect();
+        const rows = Array.from(vp.querySelectorAll('.msrow'));
+        const vis = rows
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.bottom > vr.top + 0.5 && r.top < vr.bottom - 0.5;
+          })
+          .map((el) => Number(el.getAttribute('data-idx')));
+        return {
+          scrollTop: vp.scrollTop,
+          scrollHeight: vp.scrollHeight,
+          gap: Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100,
+          firstVis: vis[0] ?? -1,
+          lastVis: vis[vis.length - 1] ?? -1,
+          lastVisible: vis.includes(lastIdx),
+        };
+      };
+
+      const host = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const vp = host.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      await waitSettled();
+
+      // Instrument scrollTo to verify no scroll correction runs while DOM rows are collapsed to 0
+      // or before spacers reflect the full sparse extent.
+      const collapsedScrollWrites: number[] = [];
+      let checkAsyncExtent = false;
+      const origScrollTo = vp.scrollTo.bind(vp);
+      vp.scrollTo = ((arg: ScrollToOptions | number) => {
+        if (vp.querySelectorAll('.msrow').length === 0) {
+          if (!checkAsyncExtent || vp.scrollHeight < 500 * 32) {
+            collapsedScrollWrites.push(vp.scrollHeight);
+          }
+        }
+        return origScrollTo(arg as ScrollToOptions);
+      }) as typeof vp.scrollTo;
+
+      // 1. Shorter rows (26px vs 32px estimate): jump directly to bottom.
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      const shortBottom = inspect(vp, 50);
+
+      // 2. Mid-list jump (scrollTop = 900) from top must land near row 31, not clamp back to 638.
+      vp.scrollTop = 0;
+      await waitSettled();
+      vp.scrollTop = 900;
+      await waitSettled();
+      const shortMid = inspect(vp, 50);
+
+      // 3. Matching 32px control: jump directly to bottom.
+      vp.scrollTop = 0;
+      host.measuredMode = 'match';
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      const matchBottom = inspect(vp, 50);
+
+      // 4. Taller rows (48px vs 32px estimate): direct jump in virtual-anchor="start" preserves
+      // top-visible reading anchor (~row 41) without the 736px sparse clamp regression.
+      vp.scrollTop = 0;
+      host.measuredMode = 'tall';
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      const tallJump = inspect(vp, 50);
+
+      // 5. Real async server-windowed sparse list (500 rows, 40-row async slice, 26px rows).
+      vp.scrollTop = 0;
+      checkAsyncExtent = true;
+      host.measuredMode = 'short';
+      host.asyncMeasuredSlice = true;
+      host.measuredSparseTotal = 500;
+      host.loadMeasuredSlice(0, 40);
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await new Promise((r) => setTimeout(r, 120));
+      await waitSettled();
+      const asyncBottom = inspect(vp, 499);
+
+      return { collapsedScrollWrites, shortBottom, shortMid, matchBottom, tallJump, asyncBottom };
+    });
+
+    expect(res.collapsedScrollWrites).toEqual([]);
+    expect(res.shortBottom.gap).toBeLessThanOrEqual(1);
+    expect(res.shortBottom.lastVisible).toBe(true);
+    expect(res.shortMid.firstVis).toBeGreaterThanOrEqual(30);
+    expect(res.shortMid.firstVis).toBeLessThanOrEqual(32);
+    expect(res.matchBottom.gap).toBeLessThanOrEqual(1);
+    expect(res.matchBottom.lastVisible).toBe(true);
+    expect(res.tallJump.firstVis).toBeGreaterThanOrEqual(40);
+    expect(res.asyncBottom.gap).toBeLessThanOrEqual(1);
+    expect(res.asyncBottom.lastVisible).toBe(true);
+
+    // 6. Native keyboard End jump on sparse 26px list also settles at the bottom.
+    await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const vp = host.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      host.asyncMeasuredSlice = false;
+      host.measuredMode = 'short';
+      host.measuredSparseTotal = 51;
+      host.loadMeasuredSlice(0, 51);
+      await host.$whenRendered();
+      vp.scrollTop = 0;
+      for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      vp.focus();
+    });
+    await page.keyboard.press('End');
+    const endKey = await page.evaluate(async () => {
+      const host = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const vp = host.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      for (let i = 0; i < 8; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      const vr = vp.getBoundingClientRect();
+      const row50 = vp.querySelector('.msrow[data-idx="50"]');
+      const r50 = row50?.getBoundingClientRect();
+      return {
+        gap: Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100,
+        lastVisible: !!r50 && r50.bottom > vr.top + 0.5 && r50.top < vr.bottom - 0.5,
+      };
+    });
+    expect(endKey.gap).toBeLessThanOrEqual(1);
+    expect(endKey.lastVisible).toBe(true);
+  });
+
+  test('resident measured list stays at bottom on shorter rows, extreme ratios, and dynamic above-anchor shrink without double-subtracting browser clamp', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 8; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const mkRows = (n: number, size: string) =>
+        Array.from({ length: n }, (_, i) => ({ id: `c-${size}-${i}`, idx: i, size, label: `Compact ${i}` }));
+      const inspect = (vp: HTMLElement, lastIdx: number) => {
+        const vr = vp.getBoundingClientRect();
+        const row = vp.querySelector(`.crow[data-idx="${lastIdx}"]`);
+        const r = row?.getBoundingClientRect();
+        return {
+          scrollTop: vp.scrollTop,
+          scrollHeight: vp.scrollHeight,
+          gap: Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100,
+          lastVisible: !!r && r.bottom > vr.top + 0.5 && r.top < vr.bottom - 0.5,
+        };
+      };
+
+      const host = document.querySelector('test-virtual-measured') as TestVirtualMeasured;
+      const vp = host.shadowRoot!.querySelector('.vp-compact') as HTMLElement;
+
+      // 1. 51 resident rows at 26px vs 32px estimate: jump to bottom must settle at 0px gap.
+      host.compactRows = mkRows(51, 'short');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      const shortBottom = inspect(vp, 50);
+
+      // 2. Extreme estimate-to-actual ratio (32px estimate vs 10px actual): converges monotonically to bottom.
+      vp.scrollTop = 0;
+      host.compactRows = mkRows(100, 'tiny');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      const tinyBottom = inspect(vp, 99);
+
+      // 3. Dynamic shrink of an already-measured row strictly above anchor while at bottom (180px -> 32px).
+      vp.scrollTop = 0;
+      host.compactRows = mkRows(51, 'match');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      host.setCompactSize(36, 'xl');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      host.setCompactSize(36, 'match');
+      await host.$whenRendered();
+      await waitSettled();
+      const afterShrink = inspect(vp, 50);
+
+      // 4. Existing measured row 35 shrinks (180px -> 32px) with forced synchronous layout before
+      // ResizeObserver delivery: must preserve pre-clamp s.lt and stay at 0px gap.
+      host.setCompactSize(35, 'xl');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      host.setCompactSize(35, 'match');
+      await host.$whenRendered();
+      void vp.offsetHeight;
+      void vp.scrollTop;
+      await waitSettled();
+      const afterForcedLayoutShrink = inspect(vp, 50);
+
+      // 5. Deliberate upward scroll (1460 -> 1360) followed in a later callback of the same frame
+      // by shrinking row 35 (180px -> 32px) must preserve the 1360 reading position (settling at 1212),
+      // not mistake the deliberate scroll for a bottom clamp at 1312.
+      host.setCompactSize(35, 'xl');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      await new Promise<void>((resolve) => {
+        vp.addEventListener('scroll', () => {
+          requestAnimationFrame(() => {
+            host.setCompactSize(35, 'match');
+            resolve();
+          });
+        }, { once: true });
+        vp.scrollTop = 1360;
+      });
+      await host.$whenRendered();
+      await waitSettled();
+      const deliberateUpThenShrinkTop = Math.round(vp.scrollTop);
+
+      // 5b. Deliberate upward scroll (1460 -> 1360) followed by a direct CSS/inline-style shrink
+      // of row 35 (180px -> 32px, without syncData) must also preserve reading position at 1212.
+      host.setCompactSize(35, 'xl');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      await new Promise<void>((resolve) => {
+        vp.addEventListener('scroll', () => {
+          requestAnimationFrame(() => {
+            const row35 = vp.querySelector('.crow[data-idx="35"]') as HTMLElement | null;
+            if (row35) row35.style.height = '32px';
+            resolve();
+          });
+        }, { once: true });
+        vp.scrollTop = 1360;
+      });
+      await waitSettled();
+      const deliberateUpThenCssShrinkTop = Math.round(vp.scrollTop);
+      const row35Reset = vp.querySelector('.crow[data-idx="35"]') as HTMLElement | null;
+      if (row35Reset) row35Reset.style.height = '';
+
+      return {
+        shortBottom,
+        tinyBottom,
+        afterShrink,
+        afterForcedLayoutShrink,
+        deliberateUpThenShrinkTop,
+        deliberateUpThenCssShrinkTop,
+      };
+    });
+
+    expect(res.shortBottom.gap).toBeLessThanOrEqual(1);
+    expect(res.shortBottom.lastVisible).toBe(true);
+    expect(res.tinyBottom.gap).toBeLessThanOrEqual(1);
+    expect(res.tinyBottom.lastVisible).toBe(true);
+    expect(res.afterShrink.gap).toBeLessThanOrEqual(1);
+    expect(res.afterShrink.lastVisible).toBe(true);
+    expect(res.afterForcedLayoutShrink.gap).toBeLessThanOrEqual(1);
+    expect(res.afterForcedLayoutShrink.lastVisible).toBe(true);
+    expect(Math.abs(res.deliberateUpThenShrinkTop - 1212)).toBeLessThanOrEqual(2);
+    expect(Math.abs(res.deliberateUpThenCssShrinkTop - 1212)).toBeLessThanOrEqual(2);
+  });
+
+  test('$scrollToIndex aligns to end after measurement settles for both shorter and taller rows in sparse and resident modes', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as { $ready?: boolean } | null)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const checkRow = (vp: HTMLElement, sel: string) => {
+        const vr = vp.getBoundingClientRect();
+        const r = vp.querySelector(sel)?.getBoundingClientRect();
+        return {
+          gap: Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100,
+          visible: !!r && r.top >= vr.top - 1 && r.bottom <= vr.bottom + 1,
+        };
+      };
+
+      const sparse = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const svp = sparse.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      await waitSettled();
+
+      // Sparse 26px -> $scrollToIndex(50, { align: 'end', target: 1 })
+      const okSparseShort = await sparse.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const sparseShort = checkRow(svp, '.msrow[data-idx="50"]');
+
+      // Sparse 48px -> $scrollToIndex(50, { align: 'end', target: 1 })
+      svp.scrollTop = 0;
+      sparse.measuredMode = 'tall';
+      await sparse.$whenRendered();
+      await waitSettled();
+      const okSparseTall = await sparse.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const sparseTall = checkRow(svp, '.msrow[data-idx="50"]');
+
+      const measured = document.querySelector('test-virtual-measured') as TestVirtualMeasured;
+      const mvp = measured.shadowRoot!.querySelector('.vp-compact') as HTMLElement;
+
+      // Resident 26px -> $scrollToIndex(50, { align: 'end', target: 1 })
+      measured.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `rs-${i}`, idx: i, size: 'short', label: `R ${i}` }));
+      await measured.$whenRendered();
+      await waitSettled();
+      const okResShort = await measured.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const resShort = checkRow(mvp, '.crow[data-idx="50"]');
+
+      // Resident 48px -> $scrollToIndex(50, { align: 'end', target: 1 })
+      mvp.scrollTop = 0;
+      measured.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `rt-${i}`, idx: i, size: 'tall', label: `T ${i}` }));
+      await measured.$whenRendered();
+      await waitSettled();
+      const okResTall = await measured.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const resTall = checkRow(mvp, '.crow[data-idx="50"]');
+
+      return { okSparseShort, sparseShort, okSparseTall, sparseTall, okResShort, resShort, okResTall, resTall };
+    });
+
+    expect(res.okSparseShort).toBe(true);
+    expect(res.sparseShort.gap).toBeLessThanOrEqual(1);
+    expect(res.sparseShort.visible).toBe(true);
+    expect(res.okSparseTall).toBe(true);
+    expect(res.sparseTall.gap).toBeLessThanOrEqual(1);
+    expect(res.sparseTall.visible).toBe(true);
+    expect(res.okResShort).toBe(true);
+    expect(res.resShort.gap).toBeLessThanOrEqual(1);
+    expect(res.resShort.visible).toBe(true);
+    expect(res.okResTall).toBe(true);
+    expect(res.resTall.gap).toBeLessThanOrEqual(1);
+    expect(res.resTall.visible).toBe(true);
+  });
+
+  test('bottom-anchored measured list stays pinned on initial mount when rows are shorter than estimated and honors same-turn scroll override', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-chat') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const host = document.querySelector('test-virtual-chat') as TestVirtualChat;
+      const vp = host.shadowRoot!.querySelector('.vp-short') as HTMLElement;
+      await waitSettled();
+
+      const gapOf = () => Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+      const vis = (idx: number) => {
+        const vr = vp.getBoundingClientRect();
+        const r = vp.querySelector(`.smsg[data-idx="${idx}"]`)?.getBoundingClientRect();
+        return !!r && r.bottom > vr.top + 0.5 && r.top < vr.bottom - 0.5;
+      };
+
+      const initialGap = gapOf();
+      const initialLastVisible = vis(50);
+
+      // Appending while pinned must auto-follow to the new last message (proves s.pi was not falsely cleared).
+      host.appendShortMessage('New bottom message');
+      await host.$whenRendered();
+      await waitSettled();
+      const afterAppendGap = gapOf();
+      const afterAppendLastVisible = vis(51);
+
+      // Non-scrolling keydowns (Shift, typing 'a', plain Space, Shift+Space on a button,
+      // ArrowUp/Home inside an input) and downward wheel (deltaY > 0) at the bottom must not
+      // mark upward scroll input, so an immediate (0ms) forced-layout row shrink preserves
+      // the end pin and auto-follows the next append.
+      const rowToShrink = vp.querySelector('.smsg[data-idx="46"]') as HTMLElement | null;
+      if (rowToShrink) {
+        rowToShrink.style.height = '180px';
+        await waitSettled();
+        const btn = document.createElement('button');
+        const inp = document.createElement('input');
+        rowToShrink.append(btn, inp);
+        vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
+        vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+        vp.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+        btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', shiftKey: true, bubbles: true }));
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+        vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+        btn.remove();
+        inp.remove();
+        rowToShrink.style.height = '26px';
+        void vp.offsetHeight;
+        void vp.scrollTop;
+        await waitSettled();
+      }
+      host.appendShortMessage('After shrink while pinned');
+      await host.$whenRendered();
+      await waitSettled();
+      const afterShrinkAppendGap = gapOf();
+      const afterShrinkAppendLastVisible = vis(52);
+      if (rowToShrink) rowToShrink.style.height = '';
+
+      // Same-turn script scrollTop override immediately after append must detach auto-follow
+      // instead of being swallowed or snapped back to the bottom.
+      host.appendShortMessage('Another message');
+      await host.$whenRendered();
+      vp.scrollTop = 200;
+      await waitSettled();
+      const afterOverrideTop = vp.scrollTop;
+      const row6Visible = vis(6);
+
+      // Subsequent append while detached must keep the viewport stationary (not snap to bottom).
+      host.appendShortMessage('Detached append');
+      await host.$whenRendered();
+      await waitSettled();
+      const afterDetachedAppendTop = vp.scrollTop;
+
+      // Vertical scroll override while an end-anchored $scrollToIndex(last) is awaiting
+      // $whenRendered() must clear the end pin so a same-turn append does not snap back to bottom.
+      const jumpP = host.$scrollToIndex(host.shortChatMessages.length - 1, { target: vp, behavior: 'instant' });
+      vp.scrollTop = 0;
+      host.appendShortMessage('Same-turn append after cancelled jump');
+      const cancelledJumpOk = await jumpP;
+      await host.$whenRendered();
+      await waitSettled();
+      const afterCancelledJumpTop = vp.scrollTop;
+
+      return {
+        initialGap,
+        initialLastVisible,
+        afterAppendGap,
+        afterAppendLastVisible,
+        afterShrinkAppendGap,
+        afterShrinkAppendLastVisible,
+        afterOverrideTop,
+        row6Visible,
+        afterDetachedAppendTop,
+        cancelledJumpOk,
+        afterCancelledJumpTop,
+      };
+    });
+
+    expect(res.initialGap).toBeLessThanOrEqual(1);
+    expect(res.initialLastVisible).toBe(true);
+    expect(res.afterAppendGap).toBeLessThanOrEqual(1);
+    expect(res.afterAppendLastVisible).toBe(true);
+    expect(res.afterShrinkAppendGap).toBeLessThanOrEqual(1);
+    expect(res.afterShrinkAppendLastVisible).toBe(true);
+    expect(res.afterOverrideTop).toBeLessThan(300);
+    expect(res.row6Visible).toBe(true);
+    expect(Math.abs(res.afterDetachedAppendTop - res.afterOverrideTop)).toBeLessThanOrEqual(1);
+    expect(res.cancelledJumpOk).toBe(false);
+    expect(res.afterCancelledJumpTop).toBeLessThanOrEqual(1);
+  });
+
+  test('bulk-appending more rows than overscan to pinned fixed end-anchored list renders newly appended bottom rows', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-chat') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const host = document.querySelector('test-virtual-chat') as TestVirtualChat;
+      const vp = host.shadowRoot!.querySelector('.vp-fixed') as HTMLElement;
+
+      host.appendFixedBatch(40);
+      await host.$whenRendered();
+      await waitSettled();
+
+      // Append 10 rows at once (> default overscan of 2): all trailing rows must mount visibly.
+      host.appendFixedBatch(10);
+      await host.$whenRendered();
+      await waitSettled();
+
+      const vr = vp.getBoundingClientRect();
+      const vis = Array.from(vp.querySelectorAll('.fmsg'))
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.bottom > vr.top + 0.5 && r.top < vr.bottom - 0.5;
+        })
+        .map((el) => Number(el.getAttribute('data-idx')));
+
+      return {
+        gap: Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100,
+        visCount: vis.length,
+        lastVisible: vis.includes(49),
+      };
+    });
+
+    expect(res.gap).toBeLessThanOrEqual(1);
+    expect(res.visCount).toBeGreaterThanOrEqual(7);
+    expect(res.lastVisible).toBe(true);
+  });
+
+  test('railed sparse measured list preserves bounded rail origin on ordinary prune corrections', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const host = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const vp = host.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+
+      // 500,000 rows * 32px estimate = 16,000,000px (> 8M px rail), with 26px measured rows.
+      host.measuredMode = 'short';
+      host.asyncMeasuredSlice = false;
+      host.measuredSparseTotal = 500_000;
+      host.loadMeasuredSlice(199_980, 80);
+      await host.$whenRendered();
+      await waitSettled();
+
+      // Establish mid-rail origin (2.4M) via jump to index 200,000 (6.4M logical -> 4.0M physical),
+      // then move physical position to 5.2M (logical 7.6M, index 237,500) under wheel scrolling
+      // so origin stays 2.4M inside the [1M, 7M] guard band.
+      await host.$scrollToIndex(200_000, { align: 'start', behavior: 'instant', target: 1 });
+      await waitSettled();
+      host.loadMeasuredSlice(237_480, 120);
+      await host.$whenRendered();
+      vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 100, bubbles: true, cancelable: true }));
+      vp.scrollTop = 5_200_000;
+      await waitSettled();
+      const beforeTop = vp.scrollTop;
+
+      // Scroll forward by 500px (< 2 * vh = 640px) so measured rows exit and prune (pd > 0).
+      // An ordinary prune inside the guard band must keep physical scroll near ~5.2M, not 4M.
+      vp.scrollTop = beforeTop + 500;
+      await waitSettled();
+      const afterTop = vp.scrollTop;
+
+      return { beforeTop, afterTop, delta: Math.abs(afterTop - (beforeTop + 500)) };
+    });
+
+    // Must stay near ~5.2M (not recentered back toward 4,000,000px!).
+    expect(res.beforeTop).toBeGreaterThan(5_000_000);
+    expect(res.afterTop).toBeGreaterThan(5_000_000);
+    expect(res.delta).toBeLessThan(200);
+  });
+
+  test('$scrollToIndex handles same-key row height growth, extreme short rows, and disconnect/input cancellation', async ({ page }) => {
+    await page.goto('/virtualization/fixture.html');
+    await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as { $ready?: boolean } | null)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as { $ready?: boolean } | null)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-table') as { $ready?: boolean } | null)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-grid') as { $ready?: boolean } | null)?.$ready === true);
+
+    const res = await page.evaluate(async () => {
+      const waitSettled = async () => {
+        for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      };
+      const host = document.querySelector('test-virtual-measured') as TestVirtualMeasured;
+      const vp = host.shadowRoot!.querySelector('.vp-compact') as HTMLElement;
+
+      // 1. Same-key height update on already-mounted last row (26px -> 48px) immediately before $scrollToIndex.
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `sk-${i}`, idx: i, size: 'short', label: `SK ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+
+      host.setCompactSize(50, 'tall');
+      await host.$whenRendered();
+      const okSameKey = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const vr1 = vp.getBoundingClientRect();
+      const r50 = vp.querySelector('.crow[data-idx="50"]')?.getBoundingClientRect();
+      const sameKeyGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+      const sameKeyVisible = !!r50 && r50.top >= vr1.top - 1 && r50.bottom <= vr1.bottom + 1;
+
+      // 2. Extreme short rows (10px vs 32px estimate) converge to aligned bottom in $scrollToIndex.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 100 }, (_, i) => ({ id: `ex-${i}`, idx: i, size: 'tiny', label: `EX ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      const okExtreme = await host.$scrollToIndex(99, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const vr2 = vp.getBoundingClientRect();
+      const r99 = vp.querySelector('.crow[data-idx="99"]')?.getBoundingClientRect();
+      const extremeGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+      const extremeVisible = !!r99 && r99.top >= vr2.top - 1 && r99.bottom <= vr2.bottom + 1;
+
+      // 3. Disconnect + reconnect while a sparse measured jump is awaiting data invalidates the old continuation.
+      const sparse = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const parent = sparse.parentElement!;
+      const nextSib = sparse.nextSibling;
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredSparseTotal = 500;
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      await waitSettled();
+
+      const pendingJump = sparse.$scrollToIndex(450, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await Promise.resolve();
+      sparse.remove();
+      parent.insertBefore(sparse, nextSib);
+      sparse.loadMeasuredSlice(430, 50);
+      await sparse.$whenRendered();
+      const disconnectOk = await pendingJump;
+
+      // 4. User wheel interruption while awaiting sparse jump data cancels without scrolling back or focusing.
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      await waitSettled();
+      const svp = sparse.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      const wheelJump = sparse.$scrollToIndex(460, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await Promise.resolve();
+      svp.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, bubbles: true, cancelable: true }));
+      sparse.loadMeasuredSlice(440, 40);
+      await sparse.$whenRendered();
+      const wheelCancelOk = await wheelJump;
+
+      // 5. Viewport height increase immediately after a programmatic write still reconciles newly exposed rows.
+      const fixed = document.querySelector('test-virtual-fixed') as TestVirtualFixed;
+      const fvp = fixed.shadowRoot!.querySelector('.vp') as HTMLElement;
+      fvp.scrollTop = 0;
+      await waitSettled();
+      await fixed.$scrollToIndex(0, { align: 'start', behavior: 'instant' });
+      const beforeResizeCount = fvp.querySelectorAll('.row').length;
+      fvp.style.height = '600px';
+      await waitSettled();
+      const afterResizeCount = fvp.querySelectorAll('.row').length;
+      fvp.style.height = '';
+
+      // 6. Concurrent horizontal scroll on a 2D grid during a bottom-clamped vertical write mounts new columns.
+      const grid = document.querySelector('test-virtual-grid') as HTMLElement & { $scrollToIndex: TestVirtualMeasured['$scrollToIndex'] };
+      const gvp = grid.shadowRoot!.querySelector('.vp') as HTMLElement;
+      await grid.$scrollToIndex(3999, { align: 'end', behavior: 'instant' });
+      gvp.scrollLeft = 1000;
+      await waitSettled();
+      const gridFirstCol = Number(gvp.querySelector('[role="row"] .gcell')?.getAttribute('aria-colindex') ?? 0);
+
+      // 7. Scroll-plus-slice ordering: setting scrollTop and delivering the slice before the native scroll
+      // event must cancel the pending sparse jump instead of overwriting s.lt and jumping back.
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredSparseTotal = 500;
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      await waitSettled();
+      const overrideJump = sparse.$scrollToIndex(460, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      svp.scrollTop = 0;
+      sparse.loadMeasuredSlice(440, 40);
+      await sparse.$whenRendered();
+      const scrollPlusSliceOk = await overrideJump;
+      await waitSettled();
+      const scrollPlusSliceTop = svp.scrollTop;
+
+      // 8. Fractional same-key growth (26px -> 26.25px across 16 trailing rows) before $scrollToIndex.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `fr-${i}`, idx: i, size: 'short', label: `FR ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      host.compactRows = host.compactRows.map((r, i) => (i >= 35 ? { ...r, size: 'frac' } : r));
+      await host.$whenRendered();
+      const okFrac = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const fracGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+
+      // 9. Same-turn growth of overscanned row above anchor followed immediately by align: 'nearest'.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `nr-${i}`, idx: i, size: 'match', label: `NR ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = 10 * 32;
+      await waitSettled();
+      const vrBeforeNearest = vp.getBoundingClientRect();
+      const row10BeforeTop = vp.querySelector('.crow[data-idx="10"]')!.getBoundingClientRect().top - vrBeforeNearest.top;
+      host.setCompactSize(8, 'xl');
+      await host.$whenRendered();
+      const okNearest = await host.$scrollToIndex(10, { align: 'nearest', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const row10AfterTop = vp.querySelector('.crow[data-idx="10"]')!.getBoundingClientRect().top - vrBeforeNearest.top;
+      const nearestDrift = Math.abs(row10AfterTop - row10BeforeTop);
+
+      // 10. Transformed rows (40px height with transform: scaleY(0.99)) keep exact untransformed border-box
+      // alignment (40px, not 39.6px) across $scrollToIndex(50, { align: 'end' }).
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `sc-${i}`, idx: i, size: 'scaled', label: `SC ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      const okScaled = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const scaledGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+
+      // 11. Oversized row (600px in a 320px viewport) settles stably with align: 'nearest' and transfers focus.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 40 }, (_, i) => ({
+        id: `ov-${i}`,
+        idx: i,
+        size: i === 20 ? 'huge' : 'match',
+        label: `OV ${i}`,
+      }));
+      await host.$whenRendered();
+      await waitSettled();
+      const okOversized = await host.$scrollToIndex(20, { align: 'nearest', behavior: 'instant', focus: true, target: 1 });
+      await waitSettled();
+      const oversizedFocused = host.shadowRoot!.activeElement === vp.querySelector('.crow[data-idx="20"]');
+
+      // 11b. 1,000 resident 1px rows with 32px estimate (320px viewport, overscan 6) require >8 passes
+      // to discover all rows; refinement continues while making progress and focuses row 999.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 1000 }, (_, i) => ({ id: `p1-${i}`, idx: i, size: 'px1', label: '' }));
+      await host.$whenRendered();
+      await waitSettled();
+      const okPx1 = await host.$scrollToIndex(999, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await waitSettled();
+      const px1Gap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+      const px1Focused = host.shadowRoot!.activeElement === vp.querySelector('.crow[data-idx="999"]');
+
+      // 11c. Script changes scrollTop while a non-smooth jump awaits $whenRendered() and a row
+      // ResizeObserver fires before the native scroll event: RO must cancel the jump without overwriting s.lt.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `ro-${i}`, idx: i, size: 'match', label: `RO ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      let releaseRender!: () => void;
+      const origWhenRendered = host.$whenRendered.bind(host);
+      let intercepted = false;
+      host.$whenRendered = ((cb?: () => void) => {
+        if (!intercepted) {
+          intercepted = true;
+          return new Promise<void>((res) => {
+            releaseRender = () => { cb?.(); res(); };
+          });
+        }
+        return origWhenRendered(cb as () => void);
+      }) as typeof host.$whenRendered;
+      const roRaceJump = host.$scrollToIndex(50, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await Promise.resolve();
+      const mountedRow = vp.querySelector('.crow') as HTMLElement | null;
+      if (mountedRow) mountedRow.style.height = '60px';
+      vp.scrollTop = 0;
+      await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      releaseRender();
+      host.$whenRendered = origWhenRendered;
+      const roRaceOk = await roRaceJump;
+      await waitSettled();
+      const roRaceTop = vp.scrollTop;
+
+      // 12. Disconnect during pending $whenRendered inside $scrollToIndex settles to false instead of hanging.
+      const hostParent = host.parentElement!;
+      const hostNext = host.nextSibling;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `dc-${i}`, idx: i, size: 'short', label: `DC ${i}` }));
+      const discRenderJump = host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      host.remove();
+      const discRenderOk = await Promise.race([
+        discRenderJump,
+        new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 1000)),
+      ]);
+      hostParent.insertBefore(host, hostNext);
+      await waitSettled();
+
+      // 13. Replacing all keys immediately after an instant fixed-size jump preserves the jumped bottom window.
+      const fixedItemsOrig = fixed.fixedItems;
+      const fixedKeyJump = fixed.$scrollToIndex(499, { align: 'end', behavior: 'instant' });
+      fixed.fixedItems = Array.from({ length: 500 }, (_, i) => ({ id: `rk-${i}`, idx: i, label: `RK ${i}` }));
+      await fixed.$whenRendered();
+      const fixedKeyJumpOk = await fixedKeyJump;
+      await waitSettled();
+      const fixedHasLastAfterReplace = fvp.querySelector('.row[data-idx="499"]') !== null;
+      fixed.fixedItems = fixedItemsOrig;
+
+      // 14. Event/frame/slice ordering: queued scroll rAF sees an earlier app rAF override scrollTop=0
+      // before the sparse slice arrives, cancelling the jump without scrolling back or stealing focus.
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredSparseTotal = 500;
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      await waitSettled();
+      let appRafRan = false;
+      requestAnimationFrame(() => {
+        svp.scrollTop = 0;
+        appRafRan = true;
+      });
+      const rafOverrideJump = sparse.$scrollToIndex(460, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
+      sparse.loadMeasuredSlice(440, 40);
+      await sparse.$whenRendered();
+      const rafOverrideOk = await rafOverrideJump;
+      await waitSettled();
+      const rafOverrideTop = svp.scrollTop;
+
+      // 15. Nearby unloaded sparse target whose arriving slice excludes previously measured overscan
+      // rows (triggering a prune shift inside syncData) must keep the prune-adjusted s.lt and focus.
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredMode = 'short';
+      sparse.measuredSparseTotal = 100;
+      sparse.loadMeasuredSlice(0, 22);
+      await sparse.$whenRendered();
+      svp.scrollTop = 0;
+      await waitSettled();
+      const pruneSliceJump = sparse.$scrollToIndex(25, { align: 'start', behavior: 'instant', focus: true, target: 1 });
+      await Promise.resolve();
+      sparse.loadMeasuredSlice(20, 40);
+      await sparse.$whenRendered();
+      const pruneSliceOk = await pruneSliceJump;
+      await waitSettled();
+      const pruneSliceFocused = sparse.shadowRoot!.activeElement === svp.querySelector('.msrow[data-idx="25"]');
+
+      // 16. Synchronous @virtual-range handler starting a replacement jump must cancel the first jump
+      // before it installs s.sw and allow the replacement jump to resolve and focus cleanly.
+      sparse.loadMeasuredSlice(0, 20);
+      await sparse.$whenRendered();
+      svp.scrollTop = 0;
+      await waitSettled();
+      let replacementPromise: Promise<boolean> | undefined;
+      const origOnRange = sparse.onMeasuredRange.bind(sparse);
+      let triggeredReplace = false;
+      sparse.onMeasuredRange = (e) => {
+        if (!triggeredReplace && e.detail.start >= 40) {
+          triggeredReplace = true;
+          replacementPromise = sparse.$scrollToIndex(80, { align: 'start', behavior: 'instant', focus: true, target: 1 });
+        }
+        origOnRange(e);
+      };
+      const firstReplacedJump = sparse.$scrollToIndex(50, { align: 'start', behavior: 'instant', focus: true, target: 1 });
+      sparse.onMeasuredRange = origOnRange;
+      sparse.loadMeasuredSlice(70, 30);
+      await sparse.$whenRendered();
+      const [firstReplacedOk, secondReplacementOk] = await Promise.all([
+        firstReplacedJump,
+        replacementPromise ?? Promise.resolve(false),
+      ]);
+      await waitSettled();
+      const replacementFocused = sparse.shadowRoot!.activeElement === svp.querySelector('.msrow[data-idx="80"]');
+
+      // 17. Same-turn scrollTop = 0 + sparse slice replacement without changing virtual-count
+      // must keep scrollTop at 0 and mount top rows rather than writing back a stale prune offset.
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredMode = 'short';
+      sparse.measuredSparseTotal = 100;
+      sparse.loadMeasuredSlice(60, 40);
+      await sparse.$whenRendered();
+      svp.scrollTop = svp.scrollHeight;
+      await waitSettled();
+      svp.scrollTop = 0;
+      sparse.loadMeasuredSlice(0, 25);
+      await sparse.$whenRendered();
+      await waitSettled();
+      const sameTurnTopScrollTop = svp.scrollTop;
+      const sameTurnTopRow0Mounted = svp.querySelector('.msrow[data-idx="0"]') !== null;
+
+      // 18. Ancestor-scaled container with fractional 26.25px transformed rows must converge
+      // cleanly using untransformed border-box heights matching ResizeObserver.
+      const liveVp = host.shadowRoot!.querySelector('.vp-compact') as HTMLElement;
+      liveVp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `as-${i}`, idx: i, size: 'frac', label: `AS ${i}` }));
+      liveVp.style.transform = 'scaleY(0.5)';
+      await host.$whenRendered();
+      await waitSettled();
+      const okAncestorScaled = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const ancestorScaledGap = Math.round((liveVp.scrollHeight - liveVp.clientHeight - liveVp.scrollTop) * 100) / 100;
+      liveVp.style.transform = '';
+
+      // 19. Fixed-size sparse replacement jump started synchronously from @virtual-range must not be
+      // overwritten by the superseded reconcileVp call.
+      const fsvp = sparse.shadowRoot!.querySelector('.vp') as HTMLElement;
+      fsvp.scrollTop = 0;
+      await waitSettled();
+      let fixedReplacement: Promise<boolean> | undefined;
+      const origFixedRange = sparse.onRange.bind(sparse);
+      let fixedReplaceFired = false;
+      sparse.onRange = (e) => {
+        origFixedRange(e);
+        if (!fixedReplaceFired && e.detail.start >= 400) {
+          fixedReplaceFired = true;
+          fixedReplacement = sparse.$scrollToIndex(1200, { align: 'start', behavior: 'instant', focus: true, target: 0 });
+        }
+      };
+      const fixedFirstJump = sparse.$scrollToIndex(500, { align: 'start', behavior: 'instant', focus: true, target: 0 });
+      sparse.onRange = origFixedRange;
+      await sparse.$whenRendered();
+      const [fixedFirstOk, fixedReplacementOk] = await Promise.all([
+        fixedFirstJump,
+        fixedReplacement ?? Promise.resolve(false),
+      ]);
+      await waitSettled();
+      const fixedReplacementFocused = sparse.shadowRoot!.activeElement === fsvp.querySelector('.srow[data-idx="1200"]');
+
+      // 20. Viewport growing (320px -> 640px) while a measured jump awaits $whenRendered() must
+      // read live s.vh during refinement, settle to true, and focus the target row.
+      liveVp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `vg-${i}`, idx: i, size: 'match', label: `VG ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      let releaseGrow!: () => void;
+      const origWr2 = host.$whenRendered.bind(host);
+      let growIntercepted = false;
+      host.$whenRendered = ((cb?: () => void) => {
+        if (!growIntercepted) {
+          growIntercepted = true;
+          return new Promise<void>((resolve) => { releaseGrow = () => { cb?.(); resolve(); }; });
+        }
+        return cb ? origWr2(cb) : origWr2();
+      }) as typeof host.$whenRendered;
+      const growJump = host.$scrollToIndex(50, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      liveVp.style.height = '640px';
+      await waitSettled();
+      releaseGrow();
+      const growJumpOk = await growJump;
+      host.$whenRendered = origWr2;
+      await waitSettled();
+      const growJumpGap = Math.round((liveVp.scrollHeight - liveVp.clientHeight - liveVp.scrollTop) * 100) / 100;
+      const growJumpFocused = host.shadowRoot!.activeElement === liveVp.querySelector('.crow[data-idx="50"]');
+      liveVp.style.height = '';
+      await waitSettled();
+
+      // 21. Repeated superseded jumps while $whenRendered() is pending reuse the single in-flight
+      // render wait (no accumulation), and once that reused wait settles the winning jump opens a
+      // fresh observation for its own pending descendant work before resolving and focusing.
+      let releaseReuse1!: () => void;
+      let releaseReuse2!: () => void;
+      let reuseRenderCalls = 0;
+      host.$whenRendered = ((cb?: () => void) => {
+        reuseRenderCalls++;
+        if (reuseRenderCalls === 1) {
+          return new Promise<void>((resolve) => { releaseReuse1 = () => { cb?.(); resolve(); }; });
+        }
+        if (reuseRenderCalls === 2) {
+          return new Promise<void>((resolve) => { releaseReuse2 = () => { cb?.(); resolve(); }; });
+        }
+        return cb ? origWr2(cb) : origWr2();
+      }) as typeof host.$whenRendered;
+      const rj1 = host.$scrollToIndex(10, { align: 'start', behavior: 'instant', target: 1 });
+      const rj2 = host.$scrollToIndex(20, { align: 'start', behavior: 'instant', target: 1 });
+      let rj3Settled = false;
+      const rj3 = host.$scrollToIndex(30, { align: 'start', behavior: 'instant', focus: true, target: 1 })
+        .then((v) => { rj3Settled = true; return v; });
+      const reuseCallsWhilePending = reuseRenderCalls;
+      releaseReuse1();
+      await Promise.resolve();
+      await Promise.resolve();
+      const reuseFreshOpened = reuseRenderCalls >= 2;
+      const rj3WaitedForFresh = !rj3Settled;
+      releaseReuse2();
+      const [rj1Ok, rj2Ok, rj3Ok] = await Promise.all([rj1, rj2, rj3]);
+      const rj3Focused = host.shadowRoot!.activeElement === liveVp.querySelector('.crow[data-idx="30"]');
+      host.$whenRendered = origWr2;
+
+      // 22. Outer scroll root with overflow-anchor: none: resizing a preceding banner while a jump
+      // awaits $whenRendered() must preserve the jump and focus the target row instead of cancelling.
+      const tblHost = document.querySelector('test-virtual-table') as TestVirtualFixed & {
+        $whenRendered(cb?: () => void): Promise<void>;
+      };
+      const tblRoot = tblHost.shadowRoot!;
+      const tblScroller = tblRoot.getElementById('table-scroll') as HTMLElement;
+      const tblBanner = tblRoot.querySelector('.table-banner') as HTMLElement;
+      tblScroller.style.overflowAnchor = 'none';
+      tblScroller.scrollTop = 0;
+      await waitSettled();
+      let releaseBanner!: () => void;
+      const origTblWr = tblHost.$whenRendered.bind(tblHost);
+      let bannerIntercepted = false;
+      tblHost.$whenRendered = ((cb?: () => void) => {
+        if (!bannerIntercepted) {
+          bannerIntercepted = true;
+          return new Promise<void>((resolve) => { releaseBanner = () => { cb?.(); resolve(); }; });
+        }
+        return origTblWr(cb);
+      }) as typeof tblHost.$whenRendered;
+      const bannerJump = tblHost.$scrollToIndex(60, { align: 'start', behavior: 'instant', focus: true, target: tblScroller });
+      tblBanner.style.height = '400px';
+      await waitSettled();
+      releaseBanner();
+      const bannerJumpOk = await bannerJump;
+      tblHost.$whenRendered = origTblWr;
+      await waitSettled();
+      const bannerJumpFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="60"]');
+      tblBanner.style.height = '';
+      tblScroller.style.overflowAnchor = '';
+
+      // 23. Sparse grid whose data update changes virtual-count and updates a retained cell's payload
+      // while @virtual-range synchronously starts a jump within the loaded window must preserve the
+      // pending keyed rebind and render the updated cell content in the nested jump's window.
+      const gridHost = document.querySelector('test-virtual-grid') as TestVirtualFixed & {
+        flatSparseTotal: number;
+        flatSparseStart: number;
+        flatSparseCells: Array<{ id: string; idx: number; label: string }>;
+        onFlatSparseRange(e: CustomEvent<{ start: number; end: number; overscanStart: number; overscanEnd: number; total: number }>): void;
+      };
+      const flatSparseVp = gridHost.shadowRoot!.querySelector('.flat-sparse-vp') as HTMLElement;
+      const mkGridSlice = (len: number, updated21?: string) => Array.from({ length: len }, (_, i) => ({
+        id: `fs-${i}`,
+        idx: i,
+        label: i === 21 && updated21 ? updated21 : `FS ${i}`,
+      }));
+      const origFlatSparseRange = gridHost.onFlatSparseRange.bind(gridHost);
+      gridHost.onFlatSparseRange = () => {};
+      gridHost.flatSparseStart = 0;
+      gridHost.flatSparseTotal = 4000;
+      gridHost.flatSparseCells = mkGridSlice(200);
+      await gridHost.$whenRendered();
+      flatSparseVp.scrollTop = 0;
+      flatSparseVp.scrollLeft = 0;
+      await waitSettled();
+      let gridNestedPromise: Promise<boolean> | undefined;
+      let gridNestedTriggered = false;
+      gridHost.onFlatSparseRange = (e) => {
+        if (!gridNestedTriggered && e.detail.total === 4001) {
+          gridNestedTriggered = true;
+          gridNestedPromise = gridHost.$scrollToIndex(21, { align: 'start', behavior: 'instant', focus: true, target: flatSparseVp });
+        }
+      };
+      gridHost.flatSparseTotal = 4001;
+      gridHost.flatSparseCells = mkGridSlice(200, 'FS 21 UPDATED');
+      await gridHost.$whenRendered();
+      const gridNestedJumpOk = await (gridNestedPromise ?? Promise.resolve(false));
+      gridHost.onFlatSparseRange = origFlatSparseRange;
+      await waitSettled();
+      const gridCell21 = flatSparseVp.querySelector('.fscell[data-idx="21"]');
+      const gridNestedCellText = gridCell21?.textContent?.trim();
+      const gridNestedFocused = gridHost.shadowRoot!.activeElement === gridCell21;
+
+      // 24. Instant grid jump awaiting $whenRendered() must be cancelled by an external scrollLeft
+      // override and must not focus the offscreen target.
+      const gridVp = gridHost.shadowRoot!.querySelector('.vp') as HTMLElement;
+      gridVp.scrollTop = 0;
+      gridVp.scrollLeft = 0;
+      await waitSettled();
+      let releaseGridWr!: () => void;
+      const origGridWr = gridHost.$whenRendered.bind(gridHost);
+      let gridWrIntercepted = false;
+      gridHost.$whenRendered = ((cb?: () => void) => {
+        if (!gridWrIntercepted) {
+          gridWrIntercepted = true;
+          return new Promise<void>((resolve) => { releaseGridWr = () => { cb?.(); resolve(); }; });
+        }
+        return cb ? origGridWr(cb) : origGridWr();
+      }) as typeof gridHost.$whenRendered;
+      const gridHorizJump = gridHost.$scrollToIndex(15, { align: 'start', behavior: 'instant', focus: true, target: gridVp });
+      gridVp.scrollLeft = 0;
+      await waitSettled();
+      releaseGridWr();
+      const gridHorizOverrideOk = await gridHorizJump;
+      gridHost.$whenRendered = origGridWr;
+      const gridHorizFocused = gridHost.shadowRoot!.activeElement === gridVp.querySelector('.gcell[data-idx="15"]');
+
+      // 25. External scrollTop override + measured viewport width resize while a jump awaits
+      // $whenRendered() must cancel the jump inside ResizeObserver and keep the override position.
+      liveVp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `wr-${i}`, idx: i, size: 'short', label: `WR ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      let releaseWidthWr!: () => void;
+      let widthIntercepted = false;
+      host.$whenRendered = ((cb?: () => void) => {
+        if (!widthIntercepted) {
+          widthIntercepted = true;
+          return new Promise<void>((resolve) => { releaseWidthWr = () => { cb?.(); resolve(); }; });
+        }
+        return cb ? origWr2(cb) : origWr2();
+      }) as typeof host.$whenRendered;
+      const widthOverrideJump = host.$scrollToIndex(50, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      liveVp.scrollTop = 0;
+      liveVp.style.width = '240px';
+      await waitSettled();
+      releaseWidthWr();
+      const widthOverrideOk = await widthOverrideJump;
+      host.$whenRendered = origWr2;
+      await waitSettled();
+      const widthOverrideTop = liveVp.scrollTop;
+      liveVp.style.width = '';
+      await waitSettled();
+
+      // 26. Calling $scrollToIndex while a host is disconnected/suspended must return false
+      // without attempting focus on retained rows.
+      const fParent = fixed.parentElement!;
+      const fNext = fixed.nextSibling;
+      fixed.remove();
+      const suspendedJumpOk = await fixed.$scrollToIndex(1, { align: 'start', behavior: 'instant', focus: true });
+      fParent.insertBefore(fixed, fNext);
+      await waitSettled();
+
+      // 27. Leased sparse grid cell at column 0 inside visible columns must remain BEFORE column 1
+      // in DOM order when the slice is replaced with one starting at column 1.
+      gridHost.onFlatSparseRange = () => {};
+      gridHost.flatSparseStart = 0;
+      gridHost.flatSparseTotal = 4000;
+      gridHost.flatSparseCells = mkGridSlice(200);
+      await gridHost.$whenRendered();
+      flatSparseVp.scrollTop = 0;
+      flatSparseVp.scrollLeft = 0;
+      await waitSettled();
+      const cell0 = flatSparseVp.querySelector('.fscell[data-idx="0"]') as HTMLElement;
+      cell0.setAttribute('tabindex', '-1');
+      cell0.focus({ preventScroll: true });
+      await waitSettled();
+      gridHost.flatSparseStart = 1;
+      gridHost.flatSparseCells = Array.from({ length: 199 }, (_, i) => ({
+        id: `fs-${i + 1}`,
+        idx: i + 1,
+        label: `FS ${i + 1}`,
+      }));
+      await gridHost.$whenRendered();
+      await waitSettled();
+      const leasedOrder = Array.from(flatSparseVp.querySelectorAll('.fscell'))
+        .slice(0, 4)
+        .map((el) => Number(el.getAttribute('data-idx')));
+      gridHost.onFlatSparseRange = origFlatSparseRange;
+
+      // 28. Reconnecting a host after its external outer scroll root (window) moved to a different
+      // nonzero offset must restore the saved scroll position (s.sv) instead of discarding it.
+      const winBanner = tblRoot.querySelector('.win-banner') as HTMLElement;
+      tblScroller.style.height = '240px';
+      tblScroller.style.border = '1px solid #ccc';
+      tblScroller.style.overflow = 'auto';
+      winBanner.style.height = '40px';
+      const winList = tblRoot.querySelector('.win-list') as HTMLElement;
+      const winOrigin = winList.getBoundingClientRect().top + window.scrollY;
+      window.scrollTo({ top: winOrigin + 960, behavior: 'instant' });
+      await waitSettled();
+      const tblParent = tblHost.parentElement!;
+      const tblNext = tblHost.nextSibling;
+      const savedOuterBefore = window.scrollY;
+      tblHost.remove();
+      window.scrollTo({ top: winOrigin + 120, behavior: 'instant' });
+      tblParent.insertBefore(tblHost, tblNext);
+      await waitSettled();
+      const restoredOuterAfter = window.scrollY;
+      tblScroller.style.height = '';
+      tblScroller.style.border = '';
+      tblScroller.style.overflow = '';
+      winBanner.style.height = '';
+      window.scrollTo({ top: 0, behavior: 'instant' });
+
+      // 29. Outer scroll root with content above the list: jumping to index 0 sets s.lt = 0 at
+      // physical position s.oy. Scrolling back above the list (scrollTop = 0) while $whenRendered()
+      // is pending must cancel the jump via unclipped root coordinates rather than focusing row 0.
+      tblBanner.style.height = '400px';
+      tblScroller.scrollTop = 0;
+      await waitSettled();
+      let releaseAbove!: () => void;
+      let aboveIntercepted = false;
+      tblHost.$whenRendered = ((cb?: () => void) => {
+        if (!aboveIntercepted) {
+          aboveIntercepted = true;
+          return new Promise<void>((resolve) => { releaseAbove = () => { cb?.(); resolve(); }; });
+        }
+        return origTblWr(cb);
+      }) as typeof tblHost.$whenRendered;
+      const aboveJump = tblHost.$scrollToIndex(0, { align: 'start', behavior: 'instant', focus: true, target: tblScroller });
+      tblScroller.scrollTop = 0;
+      await waitSettled();
+      releaseAbove();
+      const aboveOverrideOk = await aboveJump;
+      tblHost.$whenRendered = origTblWr;
+      const aboveOverrideTop = tblScroller.scrollTop;
+      const aboveOverrideFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="0"]');
+
+      // 30. Outer scroll root whose max scroll cannot reach the list origin (s.oy > maxScroll):
+      // browser-clamped landing on a short filtered list must keep jump ownership, resolve true,
+      // and focus the target row (both when maxScroll > 0 and when non-scrollable maxScroll === 0).
+      const origTblRows = (tblHost as unknown as { tableRows: unknown[] }).tableRows;
+      (tblHost as unknown as { tableRows: unknown[] }).tableRows = origTblRows.slice(0, 4);
+      tblScroller.scrollTop = 0;
+      await tblHost.$whenRendered();
+      await waitSettled();
+      const tbodyEl = tblRoot.querySelector('tbody') as HTMLElement;
+      const tblOrigin = tbodyEl.getBoundingClientRect().top - tblScroller.getBoundingClientRect().top + tblScroller.scrollTop;
+      const tblMaxScroll = tblScroller.scrollHeight - tblScroller.clientHeight;
+      const unreachableOriginOk = await tblHost.$scrollToIndex(0, { align: 'start', behavior: 'instant', focus: true, target: tblScroller });
+      const unreachableOriginFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="0"]');
+
+      tblBanner.style.height = '80px';
+      (tblHost as unknown as { tableRows: unknown[] }).tableRows = origTblRows.slice(0, 2);
+      tblScroller.scrollTop = 0;
+      await tblHost.$whenRendered();
+      await waitSettled();
+      const unscrollableMaxScroll = tblScroller.scrollHeight - tblScroller.clientHeight;
+      const unscrollableOriginOk = await tblHost.$scrollToIndex(1, { align: 'start', behavior: 'instant', focus: true, target: tblScroller });
+      const unscrollableOriginFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="1"]');
+
+      (tblHost as unknown as { tableRows: unknown[] }).tableRows = origTblRows;
+      tblBanner.style.height = '';
+      await tblHost.$whenRendered();
+
+      return {
+        okSameKey,
+        sameKeyGap,
+        sameKeyVisible,
+        okExtreme,
+        extremeGap,
+        extremeVisible,
+        disconnectOk,
+        wheelCancelOk,
+        beforeResizeCount,
+        afterResizeCount,
+        gridFirstCol,
+        scrollPlusSliceOk,
+        scrollPlusSliceTop,
+        okFrac,
+        fracGap,
+        okNearest,
+        nearestDrift,
+        discRenderOk,
+        okScaled,
+        scaledGap,
+        okOversized,
+        oversizedFocused,
+        okPx1,
+        px1Gap,
+        px1Focused,
+        roRaceOk,
+        roRaceTop,
+        fixedKeyJumpOk,
+        fixedHasLastAfterReplace,
+        appRafRan,
+        rafOverrideOk,
+        rafOverrideTop,
+        pruneSliceOk,
+        pruneSliceFocused,
+        firstReplacedOk,
+        secondReplacementOk,
+        replacementFocused,
+        sameTurnTopScrollTop,
+        sameTurnTopRow0Mounted,
+        okAncestorScaled,
+        ancestorScaledGap,
+        fixedFirstOk,
+        fixedReplacementOk,
+        fixedReplacementFocused,
+        growJumpOk,
+        growJumpGap,
+        growJumpFocused,
+        reuseCallsWhilePending,
+        reuseFreshOpened,
+        rj3WaitedForFresh,
+        rj1Ok,
+        rj2Ok,
+        rj3Ok,
+        rj3Focused,
+        bannerJumpOk,
+        bannerJumpFocused,
+        gridNestedJumpOk,
+        gridNestedCellText,
+        gridNestedFocused,
+        gridHorizOverrideOk,
+        gridHorizFocused,
+        widthOverrideOk,
+        widthOverrideTop,
+        suspendedJumpOk,
+        leasedOrder,
+        savedOuterBefore,
+        restoredOuterAfter,
+        aboveOverrideOk,
+        aboveOverrideTop,
+        aboveOverrideFocused,
+        tblOrigin,
+        tblMaxScroll,
+        unreachableOriginOk,
+        unreachableOriginFocused,
+        unscrollableMaxScroll,
+        unscrollableOriginOk,
+        unscrollableOriginFocused,
+      };
+    });
+
+    expect(res.okSameKey).toBe(true);
+    expect(res.sameKeyGap).toBeLessThanOrEqual(1);
+    expect(res.sameKeyVisible).toBe(true);
+    expect(res.okExtreme).toBe(true);
+    expect(res.extremeGap).toBeLessThanOrEqual(1);
+    expect(res.extremeVisible).toBe(true);
+    expect(res.disconnectOk).toBe(false);
+    expect(res.wheelCancelOk).toBe(false);
+    expect(res.afterResizeCount).toBeGreaterThan(res.beforeResizeCount);
+    expect(res.gridFirstCol).toBeGreaterThanOrEqual(7);
+    expect(res.scrollPlusSliceOk).toBe(false);
+    expect(res.scrollPlusSliceTop).toBe(0);
+    expect(res.okFrac).toBe(true);
+    expect(res.fracGap).toBeLessThanOrEqual(1);
+    expect(res.okNearest).toBe(true);
+    expect(res.nearestDrift).toBeLessThanOrEqual(1.5);
+    expect(res.discRenderOk).toBe(false);
+    expect(res.okScaled).toBe(true);
+    expect(res.scaledGap).toBeLessThanOrEqual(1);
+    expect(res.okOversized).toBe(true);
+    expect(res.oversizedFocused).toBe(true);
+    expect(res.okPx1).toBe(true);
+    expect(res.px1Gap).toBeLessThanOrEqual(1);
+    expect(res.px1Focused).toBe(true);
+    expect(res.roRaceOk).toBe(false);
+    expect(res.roRaceTop).toBe(0);
+    expect(res.fixedKeyJumpOk).toBe(true);
+    expect(res.fixedHasLastAfterReplace).toBe(true);
+    expect(res.appRafRan).toBe(true);
+    expect(res.rafOverrideOk).toBe(false);
+    expect(res.rafOverrideTop).toBe(0);
+    expect(res.pruneSliceOk).toBe(true);
+    expect(res.pruneSliceFocused).toBe(true);
+    expect(res.firstReplacedOk).toBe(false);
+    expect(res.secondReplacementOk).toBe(true);
+    expect(res.replacementFocused).toBe(true);
+    expect(res.sameTurnTopScrollTop).toBe(0);
+    expect(res.sameTurnTopRow0Mounted).toBe(true);
+    expect(res.okAncestorScaled).toBe(true);
+    expect(res.ancestorScaledGap).toBeLessThanOrEqual(1);
+    expect(res.fixedFirstOk).toBe(false);
+    expect(res.fixedReplacementOk).toBe(true);
+    expect(res.fixedReplacementFocused).toBe(true);
+    expect(res.growJumpOk).toBe(true);
+    expect(res.growJumpGap).toBeLessThanOrEqual(1);
+    expect(res.growJumpFocused).toBe(true);
+    expect(res.reuseCallsWhilePending).toBe(1);
+    expect(res.reuseFreshOpened).toBe(true);
+    expect(res.rj3WaitedForFresh).toBe(true);
+    expect(res.rj1Ok).toBe(false);
+    expect(res.rj2Ok).toBe(false);
+    expect(res.rj3Ok).toBe(true);
+    expect(res.rj3Focused).toBe(true);
+    expect(res.bannerJumpOk).toBe(true);
+    expect(res.bannerJumpFocused).toBe(true);
+    expect(res.gridNestedJumpOk).toBe(true);
+    expect(res.gridNestedCellText).toBe('FS 21 UPDATED');
+    expect(res.gridNestedFocused).toBe(true);
+    expect(res.gridHorizOverrideOk).toBe(false);
+    expect(res.gridHorizFocused).toBe(false);
+    expect(res.widthOverrideOk).toBe(false);
+    expect(res.widthOverrideTop).toBe(0);
+    expect(res.suspendedJumpOk).toBe(false);
+    expect(res.leasedOrder).toEqual([0, 1, 2, 3]);
+    expect(Math.abs(res.restoredOuterAfter - res.savedOuterBefore)).toBeLessThanOrEqual(2);
+    expect(res.aboveOverrideOk).toBe(false);
+    expect(res.aboveOverrideTop).toBe(0);
+    expect(res.aboveOverrideFocused).toBe(false);
+    expect(res.tblMaxScroll).toBeGreaterThan(0);
+    expect(res.tblMaxScroll).toBeLessThan(res.tblOrigin - 2);
+    expect(res.unreachableOriginOk).toBe(true);
+    expect(res.unreachableOriginFocused).toBe(true);
+    expect(res.unscrollableMaxScroll).toBe(0);
+    expect(res.unscrollableOriginOk).toBe(true);
+    expect(res.unscrollableOriginFocused).toBe(true);
+
+    // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
+    // must not be self-cancelled by its own bubbling keydown event.
+    await page.evaluate(async () => {
+      const sparse = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const svp = sparse.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      sparse.asyncMeasuredSlice = true;
+      sparse.measuredMode = 'short';
+      sparse.measuredSparseTotal = 500;
+      sparse.keyJumpTarget = 460;
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      svp.scrollTop = 0;
+      for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      (svp.querySelector('.msrow[data-idx="0"]') as HTMLElement).focus();
+    });
+    await page.keyboard.press('Enter');
+    const keyRes = await page.evaluate(async () => {
+      const sparse = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const svp = sparse.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      const ok = await sparse.lastKeyJumpPromise;
+      for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      const row460 = svp.querySelector('.msrow[data-idx="460"]');
+      return {
+        ok,
+        has460: row460 !== null,
+        focused460: sparse.shadowRoot!.activeElement === row460,
+      };
+    });
+    expect(keyRes.ok).toBe(true);
+    expect(keyRes.has460).toBe(true);
+    expect(keyRes.focused460).toBe(true);
   });
 });

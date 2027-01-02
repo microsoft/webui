@@ -7,3 +7,13 @@
     <div key="{{row.id}}" class="srow" data-idx="{{row.idx}}" tabindex="-1">{{row.label}}</div>
   </for>
 </div>
+<div class="vp-measured" data-mode="{{measuredMode}}" tabindex="0">
+  <for each="row in measuredSparseRows"
+    virtual-estimate-size="32"
+    virtual-overscan="6"
+    virtual-count="{{measuredSparseTotal}}"
+    virtual-start="{{measuredSparseStart}}"
+    @virtual-range="{onMeasuredRange(e)}">
+    <div key="{{row.id}}" class="msrow" data-idx="{{row.idx}}" tabindex="-1" @keydown="{onMeasuredKey(e)}">{{row.label}}</div>
+  </for>
+</div>

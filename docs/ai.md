@@ -550,7 +550,8 @@ when needed).
   sparse windowing; use `virtual-column-size` + `virtual-columns` for uniform
   2D grids; use `virtual-sticky` for sticky section headings; use
   `$scrollToKey()` / `$scrollToIndex()` for programmatic jumps and
-  source-backed Find.
+  source-backed Find (resolving `false` without transferring focus if canceled
+  by input/scroll/disconnect or if measured alignment does not settle).
 - See [Virtualized lists and grids](/learn/directives/virtual) for all
   attributes, scenarios, and accessibility fallback requirements.
 

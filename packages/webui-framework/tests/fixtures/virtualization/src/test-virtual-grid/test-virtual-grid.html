@@ -25,6 +25,11 @@
       <div key="{{cell.id}}" class="cgcell" data-idx="{{cell.idx}}">{{cell.label}}</div>
     </for>
   </if>
+  <if condition="showCond1D">
+    <for each="cell in cond1dItems" virtual-row-size="24">
+      <div key="{{cell.id}}" class="c1dcell">{{cell.label}}</div>
+    </for>
+  </if>
 </div>
 <div class="cond-aria-grid-host" role="grid" aria-label="Conditional ARIA Grid">
   <if condition="showCondAriaGrid">

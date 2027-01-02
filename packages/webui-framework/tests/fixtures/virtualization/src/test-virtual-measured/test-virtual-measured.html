@@ -5,3 +5,8 @@
     </article>
   </for>
 </div>
+<div class="vp-compact" tabindex="0">
+  <for each="row in compactRows" virtual-estimate-size="32" virtual-overscan="6">
+    <div key="{{row.id}}" class="crow" data-idx="{{row.idx}}" data-size="{{row.size}}" tabindex="-1">{{row.label}}</div>
+  </for>
+</div>

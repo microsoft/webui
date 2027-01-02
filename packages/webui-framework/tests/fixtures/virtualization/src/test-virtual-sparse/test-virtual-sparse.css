@@ -7,3 +7,14 @@
   height: 40px;
   box-sizing: border-box;
 }
+.vp-measured {
+  height: 320px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.msrow {
+  height: 26px;
+  box-sizing: border-box;
+}
+.vp-measured[data-mode="match"] .msrow { height: 32px; }
+.vp-measured[data-mode="tall"] .msrow { height: 48px; }
