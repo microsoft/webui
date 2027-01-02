@@ -472,3 +472,109 @@ fn partial_navigation_deep_nested_object_and_indexed_array_single_pass() {
         "deep 32-level object/array projection must scan in one pass with bounded scratch (allocated {allocated} B)"
     );
 }
+
+#[test]
+fn partial_navigation_skips_covered_descendant_slots_on_overlapping_reads() {
+    let _guard = TEST_SERIAL.lock().unwrap();
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::route("/overlap", "overlap-card")],
+            contains_boundary: false,
+        },
+    );
+    fragments.insert(
+        "overlap-card".to_string(),
+        FragmentList {
+            fragments: vec![WebUIFragment::raw("<div>overlap</div>")],
+            contains_boundary: false,
+        },
+    );
+
+    // 4,096 descendant reads (`msg.a.f0` .. `msg.a.f4095`) followed by whole-field
+    // read (`msg.a`). Sorting shorter paths first ensures only 2 slots (`root`, `a`)
+    // are allocated instead of 4,098.
+    let mut values = Vec::with_capacity(4_097);
+    for i in 0..4_096 {
+        values.push(HydrationReadPath {
+            path: vec![
+                HydrationReadField {
+                    key: "a".to_string(),
+                    array_index: None,
+                },
+                HydrationReadField {
+                    key: format!("f{i}"),
+                    array_index: None,
+                },
+            ],
+            truthy: false,
+        });
+    }
+    values.push(HydrationReadPath {
+        path: vec![HydrationReadField {
+            key: "a".to_string(),
+            array_index: None,
+        }],
+        truthy: false,
+    });
+
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+    ir.components.insert(
+        "overlap-card".to_string(),
+        ComponentData {
+            has_client_template: true,
+            hydration_mode: StateProjectionMode::None as i32,
+            navigation_mode: Some(StateProjectionMode::None as i32),
+            ..Default::default()
+        },
+    );
+    ir.hydration_reads.insert(
+        "overlap-card".to_string(),
+        HydrationReadPlan {
+            roots: vec![HydrationReadRoot {
+                key: "msg".to_string(),
+                node: 0,
+                reaches_event: true,
+            }],
+            nodes: vec![HydrationReadNode {
+                values,
+                reads_event: true,
+                ..Default::default()
+            }],
+            has_lazy_edges: false,
+        },
+    );
+
+    let bytes = ir.to_bytes().expect("encode WUP2");
+    let protocol = Protocol::from_bytes(&bytes).expect("decode WUP2");
+    let state_json = r#"{"msg":{"a":{"f0":1e2,"f1":2},"drop":[1,2,3]}}"#;
+
+    let warm = protocol
+        .render_partial_json(state_json, "index.html", "/overlap", "")
+        .expect("warm render");
+    assert!(
+        warm.contains(r#""msg":{"a":{"f0":1e2,"f1":2}}"#),
+        "unexpected: {warm}"
+    );
+
+    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    let out = protocol
+        .render_partial_json(state_json, "index.html", "/overlap", "")
+        .expect("measured render");
+    let count = ALLOC_COUNT.load(Ordering::SeqCst);
+    let allocated = ALLOC_BYTES.load(Ordering::SeqCst);
+    assert!(
+        out.contains(r#""msg":{"a":{"f0":1e2,"f1":2}}"#),
+        "unexpected: {out}"
+    );
+    // 4,098 RawSlots + their parent field table would allocate >1 MiB; with
+    // prefix-first sorting only 2 RawSlots exist alongside the flat `todo`
+    // buffer (~164 KiB for 4,097 Reads), keeping total allocations tiny.
+    assert!(
+        count < 64 && allocated < 224 * 1024,
+        "whole-field parent read must skip allocating 4,096 covered descendant slots (count={count}, allocated={allocated} B)"
+    );
+}

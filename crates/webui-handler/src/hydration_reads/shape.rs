@@ -93,8 +93,11 @@ impl<'a> ReadSelection<'a> {
             out.extend_from_slice(raw.as_bytes());
             return Ok(true);
         }
-        let (mut slots, compact_lengths) =
-            build_raw_slots(self.protocol, &expander.todo, self.can_compact_strings(key));
+        let (mut slots, compact_lengths) = build_raw_slots(
+            self.protocol,
+            &mut expander.todo,
+            self.can_compact_strings(key),
+        );
         scan_raw_slots(raw, &mut slots, compact_lengths)?;
         emit_raw_slots(&slots, out)?;
         Ok(true)
@@ -372,11 +375,14 @@ enum RawShape<'s> {
 
 fn build_raw_slots<'a, 's>(
     protocol: &'a CompactProtocol,
-    reads: &[Read<'a>],
+    reads: &mut [Read<'a>],
     mut compact_lengths: bool,
 ) -> (Vec<RawSlot<'a, 's>>, bool) {
+    // Process shorter prefix paths before longer descendants so any whole-field
+    // parent read stops descendant traversal before allocating unused slots.
+    crate::small_sort::sort_by_key(reads, |read| read.path.len());
     let mut slots = vec![RawSlot::default()];
-    for read in reads {
+    for read in reads.iter() {
         let mut parent = 0usize;
         let mut prev_key = "";
         let mut truncated = false;
@@ -404,12 +410,7 @@ fn build_raw_slots<'a, 's>(
             prev_key = key;
         }
         if !truncated {
-            if prev_key == "length" && !slots[parent].fields.is_empty() {
-                compact_lengths = false;
-            }
             slots[parent].whole = true;
-            slots[parent].fields.clear();
-            slots[parent].indices.clear();
         }
     }
     (slots, compact_lengths)
@@ -954,4 +955,97 @@ fn write_field(out: &mut Vec<u8>, first: &mut bool, name: &str) -> Result<()> {
 #[inline(never)]
 fn json_utf8_error(error: std::str::Utf8Error) -> HandlerError {
     HandlerError::Rendering(format!("invalid hydration state UTF-8: {error}"))
+}
+
+#[cfg(all(test, feature = "compiler-ir"))]
+mod raw_slot_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use webui_protocol::{
+        HydrationReadField, HydrationReadNode, HydrationReadPath, HydrationReadPlan,
+        HydrationReadRoot, InitialStateStrategy, StateProjectionMode, WebUIProtocol,
+    };
+
+    #[test]
+    fn build_raw_slots_skips_covered_descendants_when_parent_follows() {
+        let mut values = Vec::with_capacity(4_097);
+        for i in 0..4_096 {
+            values.push(HydrationReadPath {
+                path: vec![
+                    HydrationReadField {
+                        key: "a".to_string(),
+                        array_index: None,
+                    },
+                    HydrationReadField {
+                        key: format!("f{i}"),
+                        array_index: None,
+                    },
+                ],
+                truthy: false,
+            });
+        }
+        values.push(HydrationReadPath {
+            path: vec![HydrationReadField {
+                key: "a".to_string(),
+                array_index: None,
+            }],
+            truthy: false,
+        });
+        let mut ir = WebUIProtocol::new(HashMap::new());
+        ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+        ir.components.insert(
+            "x-card".to_string(),
+            webui_protocol::ComponentData {
+                has_client_template: true,
+                hydration_mode: StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        ir.hydration_reads.insert(
+            "x-card".to_string(),
+            HydrationReadPlan {
+                roots: vec![HydrationReadRoot {
+                    key: "msg".to_string(),
+                    node: 0,
+                    reaches_event: true,
+                }],
+                nodes: vec![HydrationReadNode {
+                    values,
+                    reads_event: true,
+                    ..Default::default()
+                }],
+                has_lazy_edges: false,
+            },
+        );
+        let proto = CompactProtocol::from_ir(&ir).unwrap();
+        let reads = crate::hydration_reads::select(
+            &proto,
+            ["x-card"].into_iter(),
+            KeyView::Borrowed(&[]),
+            false,
+        )
+        .unwrap()
+        .expect("selection");
+        let selectors = reads.get_root("msg").expect("root");
+        let mut expander = ScopeExpander {
+            protocol: &proto,
+            active_lazy: None,
+            verbatim_events: true,
+            todo: Vec::new(),
+            seen: HashSet::new(),
+        };
+        expander
+            .todo
+            .extend(selectors.iter().copied().map(Read::scope));
+        let (full, _) = expander.expand(0).unwrap();
+        assert!(!full);
+        let (slots, _) = build_raw_slots(&proto, &mut expander.todo, true);
+        assert_eq!(
+            slots.len(),
+            2,
+            "only root and whole parent `a` slots should exist"
+        );
+        assert!(slots[1].whole);
+        assert!(slots[1].fields.is_empty());
+    }
 }
