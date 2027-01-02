@@ -990,6 +990,13 @@ pub fn eq_i64(left: StateRef<'_>, right: i64) -> bool {
     left.json_equals(StateRef::int(right))
 }
 
+/// Fast equality check against a compile-time `u64` literal.
+#[inline]
+#[must_use]
+pub fn eq_u64(left: StateRef<'_>, right: u64) -> bool {
+    left.json_equals(StateRef::uint(right))
+}
+
 /// Fast equality check against a compile-time finite `f64` literal.
 #[inline]
 #[must_use]

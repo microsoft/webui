@@ -1,0 +1,8 @@
+<template
+  shadowrootmode="open"
+  @window:custom-win.capture="{onCustomWin(e)}"
+  @document:custom-doc.passive="{onCustomDoc(e)}"
+>
+  <span class="win-log">{{winLog}}</span>
+  <span class="doc-log">{{docLog}}</span>
+</template>

@@ -536,14 +536,26 @@ requires activation. Component work policies may defer SSR hydration to
 visibility or interaction and may independently let the browser defer
 offscreen rendering. The HTML remains present. A parent must hydrate before
 ordinary descendants can mutate its SSR markers; successful first activation
-calls the authored hydration lifecycle once. Optional coordinators are loaded
-only when the application imports their entry points.
+calls the once-ever `hydratedCallback` lifecycle, followed by the symmetric
+post-hydration `mountedCallback` hook. Optional coordinators are loaded only
+when the application imports their entry points.
 
-Authored property state is separate from its effects. Construction may store
-values, but property callbacks wait for connection and this component's own
-DOM and refs. Live callbacks remain synchronous, while template updates
-coalesce independently. Disconnect pauses authored effects without losing the
-state needed to reconcile on reconnect.
+Authored property state and post-hydration lifecycle effects are separate from
+native custom-element callbacks. Native `connectedCallback`,
+`disconnectedCallback`, and `connectedMoveCallback` remain standard unwrapped
+platform callbacks (preserving pre-`super.connectedCallback()` ordering and
+direct `customElements.define()` compatibility). Construction may store values,
+while property callbacks and symmetric `mountedCallback` / `unmountedCallback`
+hooks wait for connection and this component's own DOM and refs:
+`mountedCallback` runs on initial hydration and every subsequent reconnect,
+`unmountedCallback` runs strictly paired with `mountedCallback` (never unpaired
+on pre-hydration detach), and atomic DOM moves (`moveBefore()`) keep
+connection-scoped resources alive without teardown/remount churn. Connection
+teardown runs a lazily allocated per-connection `AbortSignal` (`$signal`), any
+optional cleanup function returned from `mountedCallback`, and then
+`unmountedCallback`. Live property callbacks remain synchronous, while template
+updates coalesce independently. Disconnect pauses authored effects without
+losing the state needed to reconcile on reconnect.
 
 Event bindings attach directly to their bound elements rather than delegating
 through a global or per-block root listener, preserving native `currentTarget`,
@@ -554,7 +566,13 @@ closures, tracks listeners in an exact-capacity array per template block, and
 removes every owned listener deterministically (including matching capture
 phase) on block teardown or component disconnect. Root host listeners on either
 an open Shadow root or a top-level Light DOM `<template>` wrapper provide an
-opt-in single-listener path across large repeated lists.
+opt-in single-listener path across large repeated lists. Global `@window:*`
+and `@document:*` listeners on a component root `<template>`, `<if>` block, or
+inner element resolve against the host's owning `Document` and `defaultView`
+for iframe/cross-realm safety, detach synchronously on disconnect (before
+coalesced teardown), re-attach or migrate on reconnect and cross-document
+adoption without duplicates, and incur zero runtime overhead on components that
+do not declare them.
 
 One browser render scheduler owns the queue of ready component updates and
 drains their synchronous consequences in the same microtask, or on demand

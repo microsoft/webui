@@ -323,6 +323,7 @@ fn flip_operator(op: ComparisonOperator) -> ComparisonOperator {
 fn exact_numeric_literal(op: PredicateOperand<'_>) -> Option<f64> {
     match op {
         PredicateOperand::Integer(v) if v.unsigned_abs() <= MAX_SAFE_INT => Some(v as f64),
+        PredicateOperand::Uint(v) => Some(v as f64),
         PredicateOperand::Float(v) if v.is_finite() => Some(v),
         _ => None,
     }
@@ -334,12 +335,21 @@ fn operands_equivalent(a: PredicateOperand<'_>, b: PredicateOperand<'_>) -> bool
         | (PredicateOperand::String(x), PredicateOperand::String(y)) => x == y,
         (PredicateOperand::Bool(x), PredicateOperand::Bool(y)) => x == y,
         (PredicateOperand::Integer(x), PredicateOperand::Integer(y)) => x == y,
+        (PredicateOperand::Uint(x), PredicateOperand::Uint(y)) => x == y,
+        (PredicateOperand::Integer(i), PredicateOperand::Uint(u))
+        | (PredicateOperand::Uint(u), PredicateOperand::Integer(i)) => {
+            u64::try_from(i).is_ok_and(|iu| iu == u)
+        }
         (PredicateOperand::Float(x), PredicateOperand::Float(y)) => {
             x.is_finite() && y.is_finite() && x == y
         }
         (PredicateOperand::Integer(i), PredicateOperand::Float(f))
         | (PredicateOperand::Float(f), PredicateOperand::Integer(i)) => {
             i.unsigned_abs() <= MAX_SAFE_INT && f.is_finite() && (i as f64) == f
+        }
+        (PredicateOperand::Uint(u), PredicateOperand::Float(f))
+        | (PredicateOperand::Float(f), PredicateOperand::Uint(u)) => {
+            u <= MAX_SAFE_INT && f.is_finite() && (u as f64) == f
         }
         _ => false,
     }
@@ -350,6 +360,13 @@ fn js_numeric_coercion(op: PredicateOperand<'_>) -> Option<JsNumeric> {
         PredicateOperand::Bool(b) => Some(JsNumeric::Finite(if b { 1.0 } else { 0.0 })),
         PredicateOperand::Integer(v) => {
             if v.unsigned_abs() <= MAX_SAFE_INT {
+                Some(JsNumeric::Finite(v as f64))
+            } else {
+                Some(JsNumeric::Ambiguous)
+            }
+        }
+        PredicateOperand::Uint(v) => {
+            if v <= MAX_SAFE_INT {
                 Some(JsNumeric::Finite(v as f64))
             } else {
                 Some(JsNumeric::Ambiguous)
@@ -559,6 +576,37 @@ mod tests {
         let big2 =
             ConditionExpr::predicate("row.id", ComparisonOperator::Equal, "9007199254740993");
         assert!(!branches_are_mutually_exclusive(&[Some(big1), Some(big2)]));
+
+        // u64 literals > i64::MAX: `==` vs `!=` on identical literal is mutually exclusive,
+        // ordered intervals remain disjoint under f64 ordering, and distinct literals that
+        // round to the same f64 stay conservatively rejected due to browser Number rounding.
+        let u64_eq =
+            ConditionExpr::predicate("row.id", ComparisonOperator::Equal, "18446744073709551615");
+        let u64_ne = ConditionExpr::predicate(
+            "row.id",
+            ComparisonOperator::NotEqual,
+            "18446744073709551615",
+        );
+        let u64_other =
+            ConditionExpr::predicate("row.id", ComparisonOperator::Equal, "18446744073709551614");
+        let u64_gt = ConditionExpr::predicate(
+            "row.n",
+            ComparisonOperator::GreaterThan,
+            "9999999999999999999",
+        );
+        let zero_le = ConditionExpr::predicate("row.n", ComparisonOperator::LessThanOrEqual, "0");
+        assert!(branches_are_mutually_exclusive(&[
+            Some(u64_eq.clone()),
+            Some(u64_ne)
+        ]));
+        assert!(branches_are_mutually_exclusive(&[
+            Some(u64_gt),
+            Some(zero_le)
+        ]));
+        assert!(!branches_are_mutually_exclusive(&[
+            Some(u64_eq),
+            Some(u64_other)
+        ]));
     }
 
     #[test]

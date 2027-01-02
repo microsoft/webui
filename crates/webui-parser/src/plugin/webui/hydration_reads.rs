@@ -162,7 +162,7 @@ pub(super) fn compile(owner: &str, meta: &TemplateMeta) -> Result<CompiledHydrat
             });
         }
         compiler
-            .add_section(index, section)
+            .add_section(index, section, &meta.blocks)
             .ok_or_else(|| limit_error(owner))?;
     }
     compiler
@@ -290,7 +290,12 @@ impl<'a> Compiler<'a> {
         .then_some(())
     }
 
-    fn add_section(&mut self, index: usize, section: &'a TemplateSectionMeta) -> Option<()> {
+    fn add_section(
+        &mut self,
+        index: usize,
+        section: &'a TemplateSectionMeta,
+        blocks: &'a [TemplateSectionMeta],
+    ) -> Option<()> {
         self.add_events(index, &section.events)?;
         let mut binding_reads = Vec::new();
         for (_, parts, _) in &section.text_runs {
@@ -359,7 +364,10 @@ impl<'a> Compiler<'a> {
             });
         }
         for (position, (condition, block_index)) in section.conditionals.iter().enumerate() {
-            self.add_condition(index, condition, false, &mut binding_reads)?;
+            let primes_empty_global = blocks
+                .get(*block_index)
+                .is_some_and(TemplateSectionMeta::is_empty_global_event_block);
+            self.add_condition(index, condition, primes_empty_global, &mut binding_reads)?;
             self.conditionals.push(ReactiveConditionalEdge {
                 section: section_u32,
                 child_section: u32::try_from(block_index + 1).ok()?,

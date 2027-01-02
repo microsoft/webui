@@ -87,6 +87,55 @@ callbacks resume on an explicit flush or reconnect. Hydration notification is
 latched only when `hydratedCallback` is entered, separately from DOM mount
 completion.
 
+### Symmetric post-hydration lifecycle (`mountedCallback` / `unmountedCallback`), `$signal`, and cleanup return
+
+Native `connectedCallback()`, `disconnectedCallback()`, and
+`connectedMoveCallback()` remain standard unwrapped Custom Elements callbacks
+with zero prototype patching (preserving pre-`super.connectedCallback()`
+ordering, multi-level `super.*` chains, and direct `customElements.define()`
+registration). For post-hydration connection-scoped work, `AotElement` provides
+symmetric lifecycle hooks and lazy teardown primitives with zero per-instance
+allocation when unused:
+
+- **Post-hydration, symmetric `mountedCallback(): void | (() => void)`:** Runs
+  only after the element is connected and hydrated (synchronously during client
+  mount or eager SSR hydration; deferred until activation on lazy,
+  ancestor-barrier, streamed, or stylesheet-gated mounts), and re-runs
+  symmetrically on every subsequent reconnection (same-turn coalesced
+  reconnect, post-`$destroy()` remount, and synchronous `insertBefore()`
+  reparenting).
+- **Once-ever `hydratedCallback()`:** Runs once per instance immediately before
+  the first `mountedCallback()` (never re-run on reconnect).
+- **Strict 1:1 pairing for `unmountedCallback()`:** Runs on disconnect (including
+  `insertBefore()` reparenting) or imperative `$destroy()` only when
+  `mountedCallback()` ran for the retiring connection (never unpaired on detach
+  of an unhydrated/deferred element).
+- **Lazy `$signal: AbortSignal` and optional cleanup return:** Reading
+  `this.$signal` while connected lazily allocates one `AbortController` per
+  connection (zero allocation when unused); reading it while detached or
+  unmounting returns a fresh pre-aborted `AbortSignal` (avoiding global
+  listener retention). Returning a `() => void` cleanup function from
+  `mountedCallback()` registers per-connection teardown (invoked immediately if
+  the element self-detached during `mountedCallback()`). On every disconnect
+  (including `insertBefore()` reparenting) or `$destroy()`, teardown captures
+  and clears `$signal`/cleanup slots before invoking user callbacks and
+  executes in deterministic order: abort `$signal` -> invoke returned cleanup
+  -> invoke `unmountedCallback()` -> run framework teardown (each protected by
+  `try`/`finally`; synchronous re-attach inside `unmountedCallback()` skips
+  stale disconnect bookkeeping).
+- **Atomic `moveBefore()` / `connectedMoveCallback()`:** Atomic moves preserve
+  `$signal` and returned cleanup without firing `unmountedCallback()` or
+  `mountedCallback()`, while deferred elements still recheck their ancestor
+  hydration barrier.
+- **Shadow `<link>` promotion fast path:** Warm instances (`#2..N`) of Shadow
+  DOM `<link>` templates synchronously adopt promoted constructable sheets even
+  when the class overrides `hydratedCallback()` or `mountedCallback()`. For
+  classes with such hooks, a retained reconciler runs in `finally` after every
+  connection and reverts adoption back to native `<link>` cascade order if
+  author code appends an inline `<style>`, replaces `adoptedStyleSheets`, or
+  mutates/removes a template `<link>` (classes without lifecycle hooks skip
+  reconciler allocation and DOM scans completely).
+
 Captured pre-upgrade own properties survive constructor defaults and initial
 attribute reactions. An explicit property assignment after upgrade supersedes
 the captured value, including while the element remains detached. On SSR hosts,
@@ -309,10 +358,17 @@ Text during hydration. No slottable sentinel is emitted solely to hide that
 distinction.
 
 An empty SSR conditional range does not prove that the condition was false: a
-true text-only body can render no bytes. Its text dependencies must remain
-reachable until a client write can reconcile the conditional with known state.
-That provisional dependency tracking ends after the first evaluation, so
-known-inactive or client-created bodies do not receive unrelated body writes.
+true empty, text-only, or localized-only body can render no bytes. Its text
+dependencies must remain reachable until a client write can reconcile the
+conditional with known state. That provisional dependency tracking ends after
+the first evaluation, so known-inactive or client-created bodies do not receive
+unrelated body writes. When a potentially empty conditional block owns
+`@window:*` or `@document:*` global event listeners, build-time hydration-read
+analysis retains the condition's operand reads at hydration and AOT codegen
+emits a post-hydration prime (`_ah`) that evaluates the condition (honoring
+missing-path falsiness for negations and `||` expressions, and guarding
+unhydrated `<for>` scopes via `_sk(s)`) so initially true empty SSR branches
+attach their global listeners immediately.
 
 An emitted text run preserves all of its static pieces, including indentation
 around bindings. SSR fragments and client text parts must agree on those
@@ -547,7 +603,7 @@ The internal compiler IR fields compiled into AOT ES modules by `webui-codegen-j
 | `r` | Repeat blocks with `[collectionRef, itemVar, blockRef, slot, keyPathRef?]`. |
 | `dp` | Per-section compiled multi-root dependency map (`Record<string, number[]>`). Maps each reactive root key to packed signed slot integers targeting this section's `tx`, `a`, `c`, `r` bindings and negative child-block descent indices (`-1 - k` in reverse document order for LIFO stack push) for nested `<if>`/`<for>` blocks whose descendants read that root. On `<for>` blocks that also read outer roots (or contain nested `<for>` blocks), `dp` includes the block's own `itemVar` (empty `[]` when the body reads only outer roots) so collection updates reconcile only item-dependent bindings while legacy v8 blocks omitting `dp[itemVar]` fall back to full row updates; component root `dp` never leaks shadowed `itemVar` keys. |
 | `fs` | Optional build-time `<for>` row skip capability: `3` when compiler-verified that no native live-property (`:value`, `:checked`, …) binding reads `itemVar` or any nested loop alias derived from it (safe to skip any reused row satisfying `Object.is(prevItem, nextItem)` under WebUI's immutable-item contract, including unfrozen objects, deep paths, `:prop` child bindings, and nested `<for>` loops); legacy v8 `1` / `2` hints (emitted prior to nested derived-alias live-input verification) and absent `fs` (uncompiled metadata or native live-property item bindings) reconcile conservatively without skipping. |
-| `eg` | Event bindings grouped into `[name, bindings, flags?]` tuples, where `flags` is an optional bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0`). Grouping preserves per-element listener registration order across groups so same-element listeners with different modifier flags attach in authored order. |
+| `eg` | Event bindings grouped into `[name, bindings, flags?]` tuples, where `flags` is an optional bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0`). Each binding carries a signed target index: `0` = section root, `> 0` = pre-order element index, `-2` = `host.ownerDocument` (`@document:*`), and `-3` = `host.ownerDocument.defaultView` (`@window:*`). Grouping preserves per-target listener registration order across groups so same-target listeners with different modifier flags attach in authored order. |
 | `b` | Nested block table (sub-templates for conditional/repeat bodies). |
 | `sd` | Shadow DOM configuration when client-created instances attach a shadow root: `1` for a plain open shadow root (using a shared `{ mode: 'open' }` constant), or a pre-compiled `ShadowRootInit` object (`{ mode: 'open', delegatesFocus?, clonable?, serializable?, referenceTarget? }`) passed directly to `attachShadow`. Omitted for Light DOM. |
 | `re` | Root-level host events as individual `[name, handler, args, flags?]` tuples (same optional `flags` bitmask as `eg`: `1` = capture, `2` = passive, `3` = both; omitted when `0`), authored on a top-level `<template shadowrootmode="open" @event>` or unwrapped Light DOM `<template @event>` wrapper. Attached once to the custom-element host; observe events targeted at the host itself plus anything bubbling to it (`composed` is required only to cross a shadow boundary). |
@@ -965,19 +1021,21 @@ state is unknown or partial.
 
 ## Events
 
-Two flavours:
+Three flavours:
 
-- **Element events** (`@click="{handler(item.id, e)}"`, plus optional `.capture` / `.passive` modifiers and `$event` alias; `.` in `@event` attribute names is reserved for modifiers, so custom events use hyphens or colons rather than dots): wired during view finalization. The compiled metadata emits `eg` groups shaped as `[event, [[handler, argSpecs, targetPath, usesEvent?]], flags?]`, where optional `flags` is a bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0` so unmodified events add 0 bytes). Consecutive bindings sharing `(event, flags)` are grouped unless doing so would reorder two listeners targeting the same element with different modifier flags, preserving authored `addEventListener` registration order. Hydration resolves `targetPath` to the real element and retains the active scope frame so `argSpecs` resolve against the same repeat item or component state at dispatch time. Listeners attach to the bound element, so `event.currentTarget` is correct and `stopPropagation()` behaves as authored.
+- **Element events** (`@click="{handler(item.id, e)}"`, plus optional `.capture` / `.passive` modifiers and `$event` alias; `.` in `@event` attribute names is reserved for modifiers, so custom events use hyphens or colons rather than dots): wired during view finalization. The compiled metadata emits `eg` groups shaped as `[event, [[handler, argSpecs, targetIndex, usesEvent?]], flags?]`, where optional `flags` is a bitmask (`1` = capture, `2` = passive, `3` = both; omitted when `0` so unmodified events add 0 bytes). Consecutive bindings sharing `(event, flags)` are grouped unless doing so would reorder two listeners targeting the same target with different modifier flags, preserving authored `addEventListener` registration order. Hydration resolves `targetIndex >= 0` to the real element and retains the active scope frame so `argSpecs` resolve against the same repeat item or component state at dispatch time. Listeners attach to the bound element, so `event.currentTarget` is correct and `stopPropagation()` behaves as authored.
 
   Bindings are never delegated to the render root. Finalization runs once per block instance and the render root is shared across instances, so delegating would stack one listener per block on the same node and fire all of them per dispatch - O(N) for no reduction in listener count. It would also miss non-bubbling events (`focus`, `blur`, `mouseenter`, `load`, `error`, `toggle`, media) and app-defined events dispatched without `bubbles: true`, which no shipped event-name table can cover.
-- **Root events** (`re` field): used for `@event` (with optional `.capture` / `.passive` modifiers) on a component's top-level `<template shadowrootmode="open" @event>` or unwrapped Light DOM `<template @event>` wrapper. Emits individual `[event, handler, argSpecs, flags?]` tuples (same optional `flags` bitmask as `eg`, omitted when `0`) and attaches once to the **host element**. In Shadow DOM, the host observes events dispatched on the host itself and `composed` events crossing out of the shadow tree (`event.target` is retargeted to the host - use `event.composedPath()[0]`). In Light DOM, the wrapper is unwrapped (no inert `<template>` is rendered) and the host observes any bubbling event (or non-bubbling event such as `@focus.capture`) from descendant Light DOM nodes with `event.target` preserved, enabling 1-listener host delegation for repeated rows.
+- **Root events** (`re` field): used for local `@event` (with optional `.capture` / `.passive` modifiers) on a component's top-level `<template shadowrootmode="open" @event>` or unwrapped Light DOM `<template @event>` wrapper. Emits individual `[event, handler, argSpecs, flags?]` tuples (same optional `flags` bitmask as `eg`, omitted when `0`) and attaches once to the **host element** (AOT target index `-1`). In Shadow DOM, the host observes events dispatched on the host itself and `composed` events crossing out of the shadow tree (`event.target` is retargeted to the host - use `event.composedPath()[0]`). In Light DOM, the wrapper is unwrapped (no inert `<template>` is rendered) and the host observes any bubbling event (or non-bubbling event such as `@focus.capture`) from descendant Light DOM nodes with `event.target` preserved, enabling 1-listener host delegation for repeated rows.
+- **Global events** (`@window:<event>` and `@document:<event>` with optional `.capture` / `.passive` modifiers): only the exact `window:` and `document:` prefixes are reserved, leaving custom colon-namespaced events (such as `@cart:updated`) as ordinary element or root events. Valid on scripted component root `<template>` wrappers, `<if>` blocks (including `<if lazy>` and `<if>` inside `<for>`), and inner elements; emit into the owning section's `eg` table with target index `-3` (`host.ownerDocument.defaultView`) or `-2` (`host.ownerDocument`). Global listeners are tracked per host in a lazy `WeakMap` and keep local `AotListener` records free of extra fields. Unlike DOM-element listeners whose removal can wait for coalesced `$destroy()`, global listeners detach **synchronously** inside `disconnectedCallback()` when `!host.isConnected` (including during in-progress mounts/hydrations before `$r`/`cd`/`rp` publication), re-attach or migrate without duplicates on `connectedCallback()` (handling same-turn reconnects, cross-document `adoptNode()`/`<iframe>` moves, and `null` `defaultView` safely), and dispose deterministically on block teardown, failed mount/hydration, or `$destroy()`.
 
 Each direct listener is also its removal record and shares dispatch code;
 listeners do not allocate separate dispatch and removal closures. The view sizes
 its listener storage from compiled binding counts. Listener cleanup is automatic.
 `$destroy` (called from `disconnectedCallback` via a microtask, so repeat
 reconciliation moves don't trigger teardown) removes everything wired during
-`$mount`, including listeners on retained root DOM.
+`$mount`, including listeners on retained root DOM, while global listeners
+detach synchronously on disconnect and re-attach on same-turn reconnect.
 
 ---
 

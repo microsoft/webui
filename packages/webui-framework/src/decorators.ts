@@ -165,19 +165,15 @@ export function attributeNameForProperty(
 
 function reflectPropertyToAttribute(
   instance: ReactiveInstance,
-  definition: AttrDefinition,
+  { a, b }: AttrDefinition,
   value: unknown,
 ): void {
-  const element = instance as unknown as HTMLElement;
-  const attrName = definition.a;
-  const attrValue = definition.b
-    ? (value ? '' : null)
-    : value == null ? null : String(value);
-  if (definition.b ? element.hasAttribute(attrName) === !!value : element.getAttribute(attrName) === attrValue) return;
-  const token = instance[reflectingAttribute] = attrValue === null ? attrName : `${attrName}=${attrValue}`;
+  const el = instance as unknown as HTMLElement;
+  const v = b ? (value ? '' : null) : value == null ? null : String(value);
+  if (b ? el.hasAttribute(a) === !!value : el.getAttribute(a) === v) return;
+  const token = instance[reflectingAttribute] = v === null ? a : `${a}=${v}`;
   try {
-    if (attrValue === null) element.removeAttribute(attrName);
-    else element.setAttribute(attrName, attrValue);
+    v === null ? el.removeAttribute(a) : el.setAttribute(a, v);
   } finally {
     if (instance[reflectingAttribute] === token) instance[reflectingAttribute] = undefined;
   }
@@ -186,15 +182,9 @@ function reflectPropertyToAttribute(
 /** Reflect every @attr property of an instance to its attribute at mount. */
 export function syncAttrProperties(instance: object, ctor: Function): void {
   const attrs = lookupRegistry(attrByProperty, ctor);
-  if (!attrs) return;
-
-  const reactiveInstance = instance as ReactiveInstance;
-  for (const definition of attrs.values()) {
-    reflectPropertyToAttribute(
-      reactiveInstance,
-      definition,
-      reactiveInstance[definition.p],
-    );
+  if (attrs) {
+    const r = instance as ReactiveInstance;
+    for (const def of attrs.values()) reflectPropertyToAttribute(r, def, r[def.p]);
   }
 }
 

@@ -88,9 +88,10 @@ For a normal buffered page, load authored component definitions with a
 parser-inserted, non-async ES module script or a classic `defer` script. If a
 classic script blocks parsing, place it after every SSR instance it may upgrade.
 This guarantees that each component subtree exists before upgrade. WebUI then
-hydrates synchronously inside `super.connectedCallback()`; when it returns,
-bindings, events, and `w-ref` references are ready. Progressive streaming pages
-use the early async module contract described below instead.
+hydrates synchronously inside `super.connectedCallback()` and invokes
+`hydratedCallback()` (once) and `mountedCallback()`, so bindings, events, and
+`w-ref` references are ready when your post-hydration hooks run. Progressive
+streaming pages use the early async module contract described below instead.
 
 Until a containing WebUI component hydrates, descendants must not insert,
 remove, or reorder its server-rendered nodes.
@@ -523,13 +524,15 @@ An explicitly bounded child can hydrate before its unfinished parent.
 Other descendants wait for the parent. Registration alone does not prove
 readiness: streamed metadata and HTML must also have arrived.
 
-Use `hydratedCallback()` for setup that needs bindings, events, or `w-ref`
-references. It runs synchronously exactly once after the first successful
-ordinary hydration, client mount, streamed activation, or dormant static-host
-wake, including a lazy activation. `connectedCallback()` can run earlier on a
-lazy or deferred streamed host and can run again after reconnect, so it is not a
-universal post-hydration signal. Actual timing still depends on module download,
-visibility, server progress, and transport delivery.
+Use `mountedCallback()` (with `this.$signal`, an optional returned cleanup
+function, or paired `unmountedCallback()`) for connection-scoped setup that
+needs bindings, events, or `w-ref` references and should re-run symmetrically
+on reconnect across ordinary hydration, client mounts, lazy activation,
+streamed activation, and dormant static-host wake. Use `hydratedCallback()` for
+strictly once-ever setup (it runs synchronously once before the first
+`mountedCallback()`). Native `connectedCallback()` remains unwrapped and can
+run earlier on a lazy or deferred streamed host. Actual timing still depends on
+module download, visibility, server progress, and transport delivery.
 
 WebUI dispatches these events on `window`:
 

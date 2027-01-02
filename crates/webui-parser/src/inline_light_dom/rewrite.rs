@@ -580,7 +580,9 @@ impl<'a> RewriteCtx<'a> {
     }
 
     fn rewrite_if(&mut self, el: &Element<'a>, ops: &mut Vec<RewriteOp<'a>>) -> Option<()> {
-        if crate::lazy::if_attribute_error(&el.tag).is_some() {
+        if crate::lazy::if_attribute_error(&el.tag).is_some()
+            || el.attrs().any(|a| a.name.starts_with('@'))
+        {
             return None;
         }
         let cond_str = el.attr("condition")?;
@@ -1002,6 +1004,7 @@ impl<'a> RewriteCtx<'a> {
             PredicateOperand::String(_)
             | PredicateOperand::Bool(_)
             | PredicateOperand::Integer(_)
+            | PredicateOperand::Uint(_)
             | PredicateOperand::Float(_) => right.to_string(),
             PredicateOperand::Invalid => return None,
         };

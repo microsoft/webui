@@ -710,6 +710,7 @@ pub enum PredicateOperand<'a> {
     String(&'a str),
     Bool(bool),
     Integer(i64),
+    Uint(u64),
     Float(f64),
     Invalid,
 }
@@ -725,12 +726,16 @@ impl<'a> PredicateOperand<'a> {
             [b'\'' | b'"', ..] => Self::Invalid,
             [b'0'..=b'9', ..] | [b'-', b'0'..=b'9', ..] => {
                 if let Ok(value) = text.parse::<i64>() {
-                    Self::Integer(value)
-                } else if let Ok(value) = text.parse::<f64>() {
-                    Self::Float(value)
-                } else {
-                    Self::Invalid
+                    return Self::Integer(value);
                 }
+                // Unsigned integers strictly greater than `i64::MAX` (`9223372036854775807`)
+                // always have at least 19 ASCII digits and no leading `-`.
+                if text.len() >= 19 && !text.starts_with('-') {
+                    if let Ok(value) = text.parse::<u64>() {
+                        return Self::Uint(value);
+                    }
+                }
+                text.parse::<f64>().map_or(Self::Invalid, Self::Float)
             }
             b"true" => Self::Bool(true),
             b"false" => Self::Bool(false),
@@ -3996,6 +4001,76 @@ mod tests {
                 & compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR,
             0,
             "virtual <for> inside an open <div> wrapper must not set SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+    }
+
+    #[test]
+    fn predicate_operand_classify_preserves_u64_and_boundaries() {
+        assert_eq!(
+            PredicateOperand::classify("0"),
+            PredicateOperand::Integer(0)
+        );
+        assert_eq!(
+            PredicateOperand::classify("-0"),
+            PredicateOperand::Integer(0)
+        );
+        assert_eq!(
+            PredicateOperand::classify("9223372036854775807"),
+            PredicateOperand::Integer(i64::MAX)
+        );
+        assert_eq!(
+            PredicateOperand::classify("-9223372036854775808"),
+            PredicateOperand::Integer(i64::MIN)
+        );
+        assert_eq!(
+            PredicateOperand::classify("9223372036854775808"),
+            PredicateOperand::Uint(9_223_372_036_854_775_808)
+        );
+        assert_eq!(
+            PredicateOperand::classify("9223372036854775809"),
+            PredicateOperand::Uint(9_223_372_036_854_775_809)
+        );
+        assert_eq!(
+            PredicateOperand::classify("18446744073709551615"),
+            PredicateOperand::Uint(u64::MAX)
+        );
+        assert_eq!(
+            PredicateOperand::classify("00018446744073709551615"),
+            PredicateOperand::Uint(u64::MAX)
+        );
+        assert_eq!(
+            PredicateOperand::classify("18446744073709551616"),
+            PredicateOperand::Float(18_446_744_073_709_551_616.0)
+        );
+        assert_eq!(
+            PredicateOperand::classify("-9223372036854775809"),
+            PredicateOperand::Float(-9_223_372_036_854_775_808.0)
+        );
+        assert_eq!(
+            PredicateOperand::classify("1e20"),
+            PredicateOperand::Float(1e20)
+        );
+        assert!(matches!(
+            PredicateOperand::classify("1e309"),
+            PredicateOperand::Float(v) if v.is_infinite() && v.is_sign_positive()
+        ));
+        let huge = "9".repeat(400);
+        assert!(matches!(
+            PredicateOperand::classify(&huge),
+            PredicateOperand::Float(v) if v.is_infinite() && v.is_sign_positive()
+        ));
+        assert_eq!(
+            PredicateOperand::classify("18446744073709551615abc"),
+            PredicateOperand::Invalid
+        );
+        assert_eq!(
+            PredicateOperand::classify("+18446744073709551615"),
+            PredicateOperand::Path("+18446744073709551615")
+        );
+        assert!(
+            std::mem::size_of::<PredicateOperand<'_>>() <= 24,
+            "PredicateOperand size must stay compact (got {})",
+            std::mem::size_of::<PredicateOperand<'_>>()
         );
     }
 }

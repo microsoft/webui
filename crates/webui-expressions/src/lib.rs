@@ -514,6 +514,7 @@ fn parse_literal<'a>(literal: PredicateOperand<'a>, text: &str) -> Result<StateR
         PredicateOperand::String(value) => Ok(StateRef::str(value)),
         PredicateOperand::Bool(value) => Ok(StateRef::bool(value)),
         PredicateOperand::Integer(value) => Ok(StateRef::int(value)),
+        PredicateOperand::Uint(value) => Ok(StateRef::uint(value)),
         PredicateOperand::Float(value) => {
             if value.is_finite() {
                 Ok(StateRef::float(value))
@@ -1725,6 +1726,273 @@ mod tests {
                 })
                 .expect("eval"),
                 want
+            );
+        }
+    }
+
+    #[test]
+    fn u64_literals_above_i64_max_preserve_exact_equality_and_f64_ordering() {
+        use std::collections::HashMap;
+        use webui_protocol::{
+            CompactOp, CompactProtocol, FragmentList, WebUIFragment, WebUIProtocol,
+        };
+
+        let eval_all_paths = |cond: &ConditionExpr, json: &str| -> Result<bool> {
+            let value: Value = serde_json::from_str(json).expect("parse json");
+            let mut tape_buf = webui_state::JsonTapeBuf::new();
+            let tape = tape_buf.parse(json).expect("parse tape");
+
+            let mut frags = HashMap::new();
+            frags.insert(
+                "entry".to_string(),
+                FragmentList {
+                    fragments: vec![WebUIFragment::if_cond(cond.clone(), "body")],
+                    contains_boundary: false,
+                },
+            );
+            frags.insert("body".to_string(), FragmentList::default());
+            let compact = CompactProtocol::from_ir(&WebUIProtocol::new(frags)).expect("lower");
+            let slot = compact.named_root("entry").expect("entry");
+            let CompactOp::IfCond { cond: cid, .. } = compact.body.slot_ops(slot.0 as usize)[0]
+            else {
+                panic!("expected IfCond");
+            };
+            let bc = compact.body.cond_slice(cid).expect("cond tape");
+
+            let res_val = evaluate(cond, &value);
+            let res_tape = evaluate_state(cond, &tape);
+            let res_bc = evaluate_bytecode_with_state_resolver(bc, &compact.body.strings, |p| {
+                find_state_by_dotted_path(p, &tape)
+            });
+
+            assert_eq!(
+                res_val.as_ref().ok(),
+                res_tape.as_ref().ok(),
+                "value vs tape ok mismatch for {cond:?}"
+            );
+            assert_eq!(
+                res_val.is_err(),
+                res_tape.is_err(),
+                "value vs tape err mismatch for {cond:?}"
+            );
+            assert_eq!(
+                res_val.as_ref().ok(),
+                res_bc.as_ref().ok(),
+                "value vs bytecode ok mismatch for {cond:?}"
+            );
+            assert_eq!(
+                res_val.is_err(),
+                res_bc.is_err(),
+                "value vs bytecode err mismatch for {cond:?}"
+            );
+            res_val
+        };
+
+        let json = r#"{
+            "maxU64": 18446744073709551615,
+            "maxU64Minus1": 18446744073709551614,
+            "pow63": 9223372036854775808,
+            "pow63Plus1": 9223372036854775809,
+            "pow63Float": 9223372036854775808.0,
+            "pow64Float": 18446744073709551616.0,
+            "maxI64": 9223372036854775807,
+            "minI64": -9223372036854775808,
+            "negOne": -1,
+            "zero": 0,
+            "negZero": -0.0,
+            "hugeFloat": 1e20
+        }"#;
+
+        let cases = [
+            // Exact u64::MAX equality and inequality
+            (
+                "maxU64",
+                ComparisonOperator::Equal,
+                "18446744073709551615",
+                true,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::NotEqual,
+                "18446744073709551615",
+                false,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::Equal,
+                "00018446744073709551615",
+                true,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::Equal,
+                "18446744073709551614",
+                false,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::NotEqual,
+                "18446744073709551614",
+                true,
+            ),
+            (
+                "maxU64Minus1",
+                ComparisonOperator::Equal,
+                "18446744073709551614",
+                true,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::Equal,
+                "18446744073709551616",
+                false,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::Equal,
+                "18446744073709551616.0",
+                false,
+            ),
+            (
+                "pow64Float",
+                ComparisonOperator::Equal,
+                "18446744073709551615",
+                false,
+            ),
+            (
+                "pow64Float",
+                ComparisonOperator::Equal,
+                "18446744073709551616",
+                true,
+            ),
+            // i64::MAX + 1 / i64::MAX + 2 boundary and ULP collision prevention
+            (
+                "pow63",
+                ComparisonOperator::Equal,
+                "9223372036854775808",
+                true,
+            ),
+            (
+                "pow63Plus1",
+                ComparisonOperator::Equal,
+                "9223372036854775809",
+                true,
+            ),
+            (
+                "pow63",
+                ComparisonOperator::Equal,
+                "9223372036854775809",
+                false,
+            ),
+            (
+                "pow63Float",
+                ComparisonOperator::Equal,
+                "9223372036854775808",
+                true,
+            ),
+            (
+                "pow63Float",
+                ComparisonOperator::Equal,
+                "9223372036854775809",
+                false,
+            ),
+            (
+                "pow63",
+                ComparisonOperator::Equal,
+                "9223372036854775808.0",
+                true,
+            ),
+            // Signed boundaries and -0
+            (
+                "maxI64",
+                ComparisonOperator::Equal,
+                "9223372036854775807",
+                true,
+            ),
+            (
+                "maxI64",
+                ComparisonOperator::Equal,
+                "9223372036854775808",
+                false,
+            ),
+            (
+                "minI64",
+                ComparisonOperator::Equal,
+                "-9223372036854775808",
+                true,
+            ),
+            (
+                "negOne",
+                ComparisonOperator::Equal,
+                "18446744073709551615",
+                false,
+            ),
+            ("zero", ComparisonOperator::Equal, "-0", true),
+            ("negZero", ComparisonOperator::Equal, "0", true),
+            // Ordered comparisons use IEEE 754 f64 per specs/expressions-and-state.md
+            (
+                "zero",
+                ComparisonOperator::LessThan,
+                "18446744073709551615",
+                true,
+            ),
+            (
+                "negOne",
+                ComparisonOperator::LessThan,
+                "9223372036854775808",
+                true,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::LessThan,
+                "18446744073709551615",
+                false,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::LessThanOrEqual,
+                "18446744073709551615",
+                true,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::GreaterThan,
+                "18446744073709551615",
+                false,
+            ),
+            (
+                "maxU64",
+                ComparisonOperator::GreaterThanOrEqual,
+                "18446744073709551615",
+                true,
+            ),
+            (
+                "hugeFloat",
+                ComparisonOperator::GreaterThan,
+                "18446744073709551615",
+                true,
+            ),
+        ];
+
+        for (left, op, right, expected) in cases {
+            let cond = ConditionExpr::predicate(left, op, right);
+            assert_eq!(
+                eval_all_paths(&cond, json).expect("evaluate predicate"),
+                expected,
+                "failed for `{left} {op:?} {right}`"
+            );
+        }
+
+        // Non-finite overflow literals (> f64::MAX) must fail cleanly with TypeError
+        let huge_400 = "9".repeat(400);
+        for overflow_lit in ["1e309", huge_400.as_str()] {
+            let cond = ConditionExpr::predicate("maxU64", ComparisonOperator::Equal, overflow_lit);
+            assert!(
+                matches!(
+                    eval_all_paths(&cond, json),
+                    Err(ExpressionError::TypeError(_))
+                ),
+                "expected TypeError for non-finite literal `{overflow_lit}`"
             );
         }
     }
