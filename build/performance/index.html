@@ -270,7 +270,11 @@ in <code>@microsoft/webui/build.js</code>) to emit content-addressed route shard
 artifacts share the exact monolithic <code>buildId</code>, global component index, and
 global style inventory bit positions - so a page rendered by the server on first
 load hands off <code>X-WebUI-Style-Inventory</code> cleanly to Service Worker partial
-navigations with zero duplicate stylesheet delivery.</p><p>In your Service Worker, import the standalone zero-import helper
+navigations with zero duplicate stylesheet delivery.</p><p>When upgrading the compiler or renderer, rebuild <code>protocol.bin</code> and publish
+the matching shell, shards, and <code>shards.json</code> together. Update the Service
+Worker's WASM handler at the same time. A matching <code>buildId</code> identifies the
+application content, not the binary format version. An incompatible renderer
+rejects the artifact rather than interpreting an older layout.</p><p>In your Service Worker, import the standalone zero-import helper
 <code>@microsoft/webui-delivery/sw-shards.js</code> (0 bytes in main-thread bundles):</p><code-block><template shadowrootmode="open"><link rel="stylesheet" href="code-block.css" data-webui-resource="code-block" data-webui-strategy="link"><div class="wrapper"><button class="copy-btn" aria-label="Copy code">Copy</button><slot></slot></div></template><pre class="code-block"><code><span class="hl-keyword">import</span> &#123; createShardedProtocol, isPrefetchRequest &#125; <span class="hl-keyword">from</span> <span class="hl-string">'</span><span class="hl-string">@microsoft/webui-delivery/sw-shards.js</span><span class="hl-string">'</span>;
 <span class="hl-keyword">import</span> &#123; Protocol &#125; <span class="hl-keyword">from</span> <span class="hl-string">'</span><span class="hl-string">./webui_wasm_handler.js</span><span class="hl-string">'</span>;
 <span class="hl-keyword">import</span> manifest <span class="hl-keyword">from</span> <span class="hl-string">'</span><span class="hl-string">./protocol-shards/shards.json</span><span class="hl-string">'</span> <span class="hl-keyword">with</span> &#123; type: <span class="hl-string">'</span><span class="hl-string">json</span><span class="hl-string">'</span> &#125;;
