@@ -43,7 +43,7 @@ export interface ShardedRenderOptions {
 }
 
 export interface ProtocolShardManifest {
-  readonly schema: 'webui.protocol-shards/v1';
+  readonly schema: 'webui.protocol-shards/v2';
   readonly buildId: string;
   readonly entry: string;
   readonly shell: ProtocolArtifactDescriptor;
@@ -186,7 +186,7 @@ export interface ShardedProtocolManager<TProtocol extends ShardedWasmProtocol> {
   ): Promise<string>;
   /**
    * Precache `shell` + selected/all shards to Cache Storage with 0 B WASM RAM.
-   * Verifies byte length + SHA-256 via Web Crypto before writing to Cache Storage.
+   * Verifies byte length + `mmh3-128` digest synchronously before writing to Cache Storage.
    */
   precacheToDisk(options?: PrecacheDiskOptions): Promise<number>;
   /**
@@ -225,15 +225,138 @@ function normalizeAssetUrl(assetBase: string, href: string): string {
   return `${cleanBase}${cleanHref}`;
 }
 
-async function computeSha256Prefixed(bytes: Uint8Array): Promise<string> {
-  const copy = new Uint8Array(bytes.byteLength);
-  copy.set(bytes);
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', copy.buffer));
-  let hex = 'sha256:';
-  for (let i = 0; i < digest.length; i++) {
-    hex += digest[i].toString(16).padStart(2, '0');
+function rotl32(x: number, r: number): number {
+  return (x << r) | (x >>> (32 - r));
+}
+
+function fmix32(h: number): number {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35);
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+function hexLe32(v: number): string {
+  const bswap =
+    (((v & 0xff) << 24) |
+      ((v & 0xff00) << 8) |
+      ((v >>> 8) & 0xff00) |
+      ((v >>> 24) & 0xff)) >>>
+    0;
+  return bswap.toString(16).padStart(8, '0');
+}
+
+/**
+ * Compute the deterministic `"mmh3-128:<32-lowercase-hex>"` (`MurmurHash3_x86_128`,
+ * seed 0) integrity digest of `bytes` synchronously with zero buffer copies.
+ * Matches `webui_protocol::shards::shard_hash_prefixed` byte-for-byte.
+ */
+export function computeShardHash(bytes: Uint8Array): string {
+  const C1 = 0x239b961b;
+  const C2 = 0xab0e9789;
+  const C3 = 0x38b34ae5;
+  const C4 = 0xa1e38b93;
+
+  let h1 = 0;
+  let h2 = 0;
+  let h3 = 0;
+  let h4 = 0;
+
+  const len = bytes.byteLength >>> 0;
+  const blockBytes = (len >>> 4) * 16;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, len);
+
+  for (let o = 0; o < blockBytes; o += 16) {
+    let k1 = Math.imul(dv.getUint32(o, true), C1);
+    k1 = Math.imul(rotl32(k1, 15), C2);
+    h1 ^= k1;
+    h1 = (Math.imul((rotl32(h1, 19) + h2) | 0, 5) + 0x561ccd1b) | 0;
+
+    let k2 = Math.imul(dv.getUint32(o + 4, true), C2);
+    k2 = Math.imul(rotl32(k2, 16), C3);
+    h2 ^= k2;
+    h2 = (Math.imul((rotl32(h2, 17) + h3) | 0, 5) + 0x0bcaa747) | 0;
+
+    let k3 = Math.imul(dv.getUint32(o + 8, true), C3);
+    k3 = Math.imul(rotl32(k3, 17), C4);
+    h3 ^= k3;
+    h3 = (Math.imul((rotl32(h3, 15) + h4) | 0, 5) + 0x96cd1c35) | 0;
+
+    let k4 = Math.imul(dv.getUint32(o + 12, true), C4);
+    k4 = Math.imul(rotl32(k4, 18), C1);
+    h4 ^= k4;
+    h4 = (Math.imul((rotl32(h4, 13) + h1) | 0, 5) + 0x32ac3b17) | 0;
   }
-  return hex;
+
+  const rem = len & 15;
+  if (rem > 0) {
+    const o = blockBytes;
+    let k1 = 0;
+    let k2 = 0;
+    let k3 = 0;
+    let k4 = 0;
+    /* eslint-disable no-fallthrough */
+    switch (rem) {
+      case 15:
+        k4 ^= bytes[o + 14] << 16;
+      case 14:
+        k4 ^= bytes[o + 13] << 8;
+      case 13:
+        k4 ^= bytes[o + 12];
+        h4 ^= Math.imul(rotl32(Math.imul(k4, C4), 18), C1);
+      case 12:
+        k3 ^= bytes[o + 11] << 24;
+      case 11:
+        k3 ^= bytes[o + 10] << 16;
+      case 10:
+        k3 ^= bytes[o + 9] << 8;
+      case 9:
+        k3 ^= bytes[o + 8];
+        h3 ^= Math.imul(rotl32(Math.imul(k3, C3), 17), C4);
+      case 8:
+        k2 ^= bytes[o + 7] << 24;
+      case 7:
+        k2 ^= bytes[o + 6] << 16;
+      case 6:
+        k2 ^= bytes[o + 5] << 8;
+      case 5:
+        k2 ^= bytes[o + 4];
+        h2 ^= Math.imul(rotl32(Math.imul(k2, C2), 16), C3);
+      case 4:
+        k1 ^= bytes[o + 3] << 24;
+      case 3:
+        k1 ^= bytes[o + 2] << 16;
+      case 2:
+        k1 ^= bytes[o + 1] << 8;
+      case 1:
+        k1 ^= bytes[o];
+        h1 ^= Math.imul(rotl32(Math.imul(k1, C1), 15), C2);
+    }
+    /* eslint-enable no-fallthrough */
+  }
+
+  h1 ^= len;
+  h2 ^= len;
+  h3 ^= len;
+  h4 ^= len;
+
+  h1 = (h1 + h2 + h3 + h4) | 0;
+  h2 = (h2 + h1) | 0;
+  h3 = (h3 + h1) | 0;
+  h4 = (h4 + h1) | 0;
+
+  h1 = fmix32(h1);
+  h2 = fmix32(h2);
+  h3 = fmix32(h3);
+  h4 = fmix32(h4);
+
+  h1 = (h1 + h2 + h3 + h4) | 0;
+  h2 = (h2 + h1) | 0;
+  h3 = (h3 + h1) | 0;
+  h4 = (h4 + h1) | 0;
+
+  return `mmh3-128:${hexLe32(h1)}${hexLe32(h2)}${hexLe32(h3)}${hexLe32(h4)}`;
 }
 
 class Semaphore {
@@ -267,8 +390,13 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
   options: ShardedProtocolOptions<TProtocol>,
 ): ShardedProtocolManager<TProtocol> {
   const { manifest } = options;
+  if (manifest.schema !== 'webui.protocol-shards/v2') {
+    throw new Error(
+      `[webui-sw] Unsupported shard manifest schema "${String(manifest.schema)}" (expected "webui.protocol-shards/v2"; rebuild with matching webui build)`,
+    );
+  }
   const assetBase = options.assetBase ?? '/';
-  const shellHashShort = manifest.shell.contentHash.replace(/^sha256:/, '').slice(0, 16);
+  const shellHashShort = manifest.shell.contentHash.replace(/^mmh3-128:/, '').slice(0, 16);
   const cacheName = options.cacheName ?? `webui-shards-${shellHashShort}`;
   const entry = options.entry ?? manifest.entry ?? 'index.html';
   const plugin = options.plugin ?? 'webui';
@@ -384,7 +512,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
           if (!verifyInJs || verifiedHrefs.has(artifact.href)) {
             return { bytes, fromCache: true };
           }
-          if ((await computeSha256Prefixed(bytes)) === artifact.contentHash) {
+          if (computeShardHash(bytes) === artifact.contentHash) {
             verifiedHrefs.add(artifact.href);
             return { bytes, fromCache: true };
           }
@@ -407,7 +535,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
         );
       }
       if (verifyInJs) {
-        const digest = await computeSha256Prefixed(bytes);
+        const digest = computeShardHash(bytes);
         if (digest !== artifact.contentHash) {
           throw new Error(
             `[webui-sw] Artifact digest mismatch for ${url}: expected ${artifact.contentHash}, got ${digest}`,
@@ -510,7 +638,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     }
 
     const work = (async () => {
-      // Single integrity check: Rust `loadShard()` verifies exact byte length + SHA-256.
+      // Single integrity check: Rust `loadShard()` verifies exact byte length + `mmh3-128`.
       // Reuse any 1-RTT hinted prefetch in flight, and cache only AFTER `loadShard()` succeeds
       // (skipping copy when already served from Cache Storage).
       const prefetched = prefetchedShardBytes.get(shardId);
@@ -730,7 +858,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
       }
     }
 
-    // 0 B WASM RAM: verify via Web Crypto and write straight to Cache Storage.
+    // 0 B WASM RAM: verify synchronously via `mmh3-128` and write straight to Cache Storage.
     await readOrFetchArtifact(manifest.shell, true);
     let cachedCount = 1;
     const tasks: Array<Promise<void>> = [];

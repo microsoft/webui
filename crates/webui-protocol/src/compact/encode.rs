@@ -835,7 +835,6 @@ impl<'a> LowerBodyCtx<'a> {
 
 /// Output of [`lower_sharded_protocol`]: the shell catalog+body, per-shard
 /// self-contained [`CompactBodyBlock`]s, and the exact global route index map.
-#[cfg(feature = "shards")]
 pub(crate) struct LoweredShardedProtocol {
     pub(crate) catalog: CompactProtocol,
     pub(crate) shell_global_slots: Vec<u32>,
@@ -850,7 +849,6 @@ pub(crate) struct LoweredShardedProtocol {
 /// (catalog + shell-owned fragments) and one self-contained [`CompactBodyBlock`]
 /// per non-shell shard, preserving global `FragId`, `CompId`, `Route`, and
 /// `Boundary` indices across all shards.
-#[cfg(feature = "shards")]
 pub(crate) fn lower_sharded_protocol(
     ir: &WebUIProtocol,
     sorted_ids: &[String],
@@ -1113,7 +1111,6 @@ pub(crate) fn lower_sharded_protocol(
 
 /// Like `count_fragment_list_strings`, excluding `Route`/`Boundary` metadata
 /// strings which live in the shell's global `StringPool`.
-#[cfg(feature = "shards")]
 fn count_fragment_list_strings_body_only(list: &FragmentList, spb: &mut StringPoolBuilder) {
     for item in &list.fragments {
         match item.fragment.as_ref() {

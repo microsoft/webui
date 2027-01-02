@@ -362,6 +362,32 @@ fn protocol_size_sweep_bench(c: &mut Criterion) {
     group.finish();
 }
 
+fn verify_shard_integrity_bench(c: &mut Criterion) {
+    use webui_protocol::shards::{shard_hash_prefixed, verify_shard_integrity};
+    use webui_protocol::ProtocolShardDescriptor;
+
+    let mut group = c.benchmark_group("shard_verify_integrity");
+    for &size in &[16 * 1024usize, 64 * 1024, 200 * 1024] {
+        let payload: Vec<u8> = (0..size)
+            .map(|i| u8::try_from((i.wrapping_mul(131) ^ (i >> 3)) & 0xff).unwrap_or(0))
+            .collect();
+        let desc = ProtocolShardDescriptor {
+            shard_id: 1,
+            name: "bench".to_string(),
+            href: "protocol-shards/shard.bench.bin".to_string(),
+            content_hash: shard_hash_prefixed(&payload),
+            byte_length: u32::try_from(size).unwrap_or(u32::MAX),
+            depends_on: Vec::new(),
+            record_count: 1,
+        };
+        group.throughput(Throughput::Bytes(size as u64));
+        group.bench_with_input(BenchmarkId::new("mmh3_128", size), &payload, |b, bytes| {
+            b.iter(|| verify_shard_integrity(black_box(bytes), black_box(&desc)));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     serialize_wup2_benchmark,
@@ -369,6 +395,7 @@ criterion_group!(
     complex_condition_benchmark,
     serialize_medium_benchmark,
     deserialize_medium_benchmark,
-    protocol_size_sweep_bench
+    protocol_size_sweep_bench,
+    verify_shard_integrity_bench
 );
 criterion_main!(benches);

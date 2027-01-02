@@ -5,9 +5,11 @@
 
 The [i18n contract](i18n.md) defines the separate, release-specific message
 data addressed by `OP_MESSAGE`. Monolithic `WUPR002` and shard `WUSHD02` use
-version 3; route-split shell `WUSHL02` uses version 4 (adding `message_masks`
-in `SEC_SHELL_META`) and requires rebuilding version 3 shells with the matching
-compiler.
+version 3; route-split shell `WUSHL02` uses version 5 (encoding each shard
+descriptor's 16-byte raw `MurmurHash3_x86_128` integrity digest directly in
+`SEC_SHELL_META`, surfaced as `mmh3-128:<32-lowercase-hex>` in APIs and
+`shards.json` schema `webui.protocol-shards/v2`) and requires rebuilding
+earlier shells with the matching compiler.
 
 ## Goals & Architectural Invariants
 
@@ -23,7 +25,7 @@ compiler.
 | Offset | Size | Field | Value |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `\x00WUPR002` (monolithic), `\x00WUSHL02` (shell), or `\x00WUSHD02` (shard) |
-| 8 | 2 | `version` | `3u16` for monolithic (`WUPR002`) and shard (`WUSHD02`), `4u16` for shell (`WUSHL02`) (little-endian) |
+| 8 | 2 | `version` | `3u16` for monolithic (`WUPR002`) and shard (`WUSHD02`), `5u16` for shell (`WUSHL02`) (little-endian) |
 | 10 | 2 | `flags` | `0u16` (little-endian; non-zero reserved flags are rejected) |
 
 The leading `0x00` byte is illegal in Protobuf 3 field tags, guaranteeing immediate rejection in both directions when stale artifacts are mismatched against a runtime.
@@ -54,7 +56,7 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
 | `0x0C` | `SEC_HYDRATION_READS` | Monolithic / Shell | Flattened `CompactHydrationReads` arena (`plans`, `roots`, `nodes`, `paths`, `repeats`, `scopes`, `fields`) |
 | `0x0D` | `SEC_ASSET_STYLE_PRELOADS` | Monolithic / Shell | `CompactAssetStylePreload` records + flattened href `StrId` runs |
 | `0x10` | `SEC_SHARD_HEADER` | Shard (`WUSHD02`) | `build_id`, `shard_id`, `name`, `depends_on: [u32]`, `global_slots: [u32]` |
-| `0x11` | `SEC_SHELL_META` | Shell (`WUSHL02` v4) | `schema_version`, `shell_flags`, `entry_id`, `shell_global_slots`, `shards` descriptors, global `directory` (`ShardFragmentInfo` + packed `edge_words`), `boundaries` summaries, and `message_masks` (`[count: varint][mask_i: varint (u16)]...`, bit `i` = `1` iff arg `i` is `Path`, `0` for static/literal-only labels, indexed by dense global server slot) |
+| `0x11` | `SEC_SHELL_META` | Shell (`WUSHL02` v5) | `schema_version`, `shell_flags`, `entry_id`, `shell_global_slots`, `shards` descriptors (each carrying raw 16-byte `MurmurHash3_x86_128` digest bytes, exposed as `mmh3-128:<32-hex>`), global `directory` (`ShardFragmentInfo` + packed `edge_words`), `boundaries` summaries, and `message_masks` (`[count: varint][mask_i: varint (u16)]...`, bit `i` = `1` iff arg `i` is `Path`, `0` for static/literal-only labels, indexed by dense global server slot) |
 
 ## `CompactBodyBlock` Layout (`SEC_BODY_BLOCK`)
 
@@ -92,3 +94,4 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
 - Every section length is checked against remaining input bytes before reading; counts never pre-allocate unbounded `Vec`s from untrusted varints.
 - Every `StrId`, `FragId`, `CompId`, `CondId`, `ForLoop`, `AttrExt`, `Message`, `MessageArg`, `Route`, `Boundary`, and slice `(start, len)` span is bounds-checked during decode before returning `Ok(CompactProtocol)`.
 - Unknown `StateProjectionMode` values fail-safe to `StateProjectionMode::All` (complete state) rather than silently dropping hydration state.
+- **Shard integrity scope (`mmh3-128`):** `WUSHL02` shard descriptors and `shards.json` (`webui.protocol-shards/v2`) carry deterministic 128-bit `MurmurHash3_x86_128` (seed `0`) digests (`mmh3-128:<32-lowercase-hex>`). These verify accidental corruption, truncation, cache staleness, and version skew within a shared trust boundary (packaged native resources or same-origin HTTPS + Cache Storage) with zero external runtime dependencies. They are intentionally non-cryptographic; deployments fetching shards over an untrusted channel must authenticate transport (TLS, signed packages, or host-level cryptographic verification) before calling `load_shard`.

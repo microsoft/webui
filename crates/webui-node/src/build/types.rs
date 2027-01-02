@@ -130,9 +130,9 @@ pub struct JsProtocolShardOptions {
 /// One emitted binary protocol shell artifact.
 #[napi(object)]
 pub struct JsProtocolArtifact {
-    /// Output-root-relative POSIX path (e.g. `"protocol-shards/shell.<64-hex>.bin"`).
+    /// Output-root-relative POSIX path (e.g. `"protocol-shards/shell.<32-hex>.bin"`).
     pub href: String,
-    /// Full `"sha256:<64-hex>"` content digest of `bytes`.
+    /// Full `"mmh3-128:<32-hex>"` integrity digest of `bytes`.
     pub content_hash: String,
     /// Exact byte length of `bytes`.
     pub byte_length: u32,
@@ -149,7 +149,7 @@ pub struct JsProtocolShardArtifact {
     pub name: String,
     /// Output-root-relative POSIX path.
     pub href: String,
-    /// Full `"sha256:<64-hex>"` content digest of `bytes`.
+    /// Full `"mmh3-128:<32-hex>"` integrity digest of `bytes`.
     pub content_hash: String,
     /// Exact byte length of `bytes`.
     pub byte_length: u32,

@@ -749,13 +749,12 @@ fn streaming_projects_message_paths_and_pins_the_prepared_locale() {
     assert!(tape_session.advance().unwrap().done);
 }
 
-#[cfg(feature = "shards")]
 #[test]
 fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
     use webui_protocol::shards::{
         encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, lower_sharded_ir,
-        sha256_prefixed, ProtocolShard, ProtocolShardDescriptor, ProtocolShell, ShardFragmentInfo,
-        PROTOCOL_SHARD_SCHEMA_VERSION,
+        shard_hash_prefixed, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
+        ShardFragmentInfo, PROTOCOL_SHARD_SCHEMA_VERSION,
     };
 
     let mut fragments = HashMap::new();
@@ -869,7 +868,7 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
             shard_id: 1,
             name: "mail".to_string(),
             href: "shards/mail.wushd".to_string(),
-            content_hash: sha256_prefixed(&shard_bytes),
+            content_hash: shard_hash_prefixed(&shard_bytes),
             byte_length: u32::try_from(shard_bytes.len()).unwrap(),
             depends_on: Vec::new(),
             record_count: u32::try_from(shard1_global_slots.len()).unwrap(),

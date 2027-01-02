@@ -99,7 +99,6 @@ impl Protocol {
         if !self.protocol().body.messages.is_empty() {
             return Err(super::missing_pack_error(self.build_id()));
         }
-        #[cfg(feature = "shards")]
         if self
             .sharded_store()
             .is_some_and(|store| !store.message_masks.is_empty())

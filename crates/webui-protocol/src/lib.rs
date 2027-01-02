@@ -50,15 +50,11 @@ pub use style_filename::{
     css_strategy_for_template_paths, parse_component_style_filename, COMPONENT_STYLE_SUFFIXES,
 };
 
-#[cfg(any(
-    feature = "content-identity",
-    feature = "projection-manifest",
-    feature = "shards"
-))]
+#[cfg(any(feature = "content-identity", feature = "projection-manifest"))]
 mod build_hash;
 #[cfg(feature = "content-identity")]
 mod content_identity;
-#[cfg(feature = "shards")]
+mod shard_hash;
 pub mod shards;
 
 // Compile-time guard verified on both 64-bit native and 32-bit wasm32 targets.
@@ -89,7 +85,6 @@ pub use enums::*;
 #[cfg(feature = "compiler-ir")]
 pub use ir::*;
 pub use plugin::FastElementData;
-#[cfg(feature = "shards")]
 pub use shards::{
     ProtocolShard, ProtocolShardDescriptor, ProtocolShell, ShardBoundaryClass, ShardBoundaryInfo,
     ShardEdgeKind, ShardFragmentInfo,

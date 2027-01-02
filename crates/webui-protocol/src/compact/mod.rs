@@ -42,7 +42,7 @@ pub const PROTOCOL_SHARD_V2_MAGIC: [u8; 8] = *b"\x00WUSHD02";
 /// Current `WUP2` binary format version for monolithic `WUPR002` and shard `WUSHD02`.
 pub const PROTOCOL_V2_VERSION: u16 = 3;
 /// Current `WUP2` binary format version for route-split shell `WUSHL02`.
-pub const PROTOCOL_SHELL_V2_VERSION: u16 = 4;
+pub const PROTOCOL_SHELL_V2_VERSION: u16 = 5;
 
 // ── Section IDs (strictly ascending in WUP2 streams) ────────────────────
 pub(crate) const SEC_HEADER: u8 = 0x01;
@@ -59,7 +59,6 @@ pub(crate) const SEC_CLIENT_FRAGS: u8 = 0x0B;
 pub(crate) const SEC_HYDRATION_READS: u8 = 0x0C;
 pub(crate) const SEC_ASSET_STYLE_PRELOADS: u8 = 0x0D;
 pub(crate) const SEC_SHARD_HEADER: u8 = 0x10;
-#[cfg(feature = "shards")]
 pub(crate) const SEC_SHELL_META: u8 = 0x11;
 
 // ── `op_tape` opcodes ───────────────────────────────────────────────────

@@ -296,6 +296,48 @@ proptest! {
     }
 
     #[test]
+    fn shard_hash_is_deterministic_detects_bit_flips_and_verifies_roundtrip(
+        payload in prop::collection::vec(any::<u8>(), 1..512),
+        flip_pos in any::<proptest::sample::Index>(),
+        bit in 0u8..8u8,
+    ) {
+        use webui_protocol::shards::{
+            shard_hash_bytes, shard_hash_hex, shard_hash_prefixed, verify_shard_integrity,
+        };
+        use webui_protocol::ProtocolShardDescriptor;
+
+        let digest_a = shard_hash_bytes(&payload);
+        let digest_b = shard_hash_bytes(&payload);
+        prop_assert_eq!(digest_a, digest_b);
+
+        let prefixed = shard_hash_prefixed(&payload);
+        let hex = shard_hash_hex(&payload);
+        let expected = format!("mmh3-128:{hex}");
+        prop_assert_eq!(prefixed.as_str(), expected.as_str());
+        prop_assert_eq!(hex.len(), 32);
+
+        let desc = ProtocolShardDescriptor {
+            shard_id: 1,
+            name: "route".to_string(),
+            href: format!("protocol-shards/shard.route.{hex}.bin"),
+            content_hash: prefixed,
+            byte_length: u32::try_from(payload.len()).expect("len fits u32"),
+            depends_on: Vec::new(),
+            record_count: 1,
+        };
+        prop_assert!(verify_shard_integrity(&payload, &desc).is_ok());
+
+        let mut flipped = payload.clone();
+        let idx = flip_pos.index(flipped.len());
+        flipped[idx] ^= 1u8 << bit;
+        prop_assert_ne!(shard_hash_bytes(&flipped), digest_a);
+        prop_assert!(verify_shard_integrity(&flipped, &desc).is_err());
+
+        // Truncated payload must also be rejected.
+        prop_assert!(verify_shard_integrity(&payload[..payload.len() - 1], &desc).is_err());
+    }
+
+    #[test]
     fn nested_negations_up_to_40_levels_roundtrip(depth in 1usize..=40usize) {
         let mut expr = ConditionExpr::identifier("x");
         for _ in 0..depth {

@@ -8,16 +8,15 @@ use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use webui_handler::plugin::webui::WebUIHydrationPlugin;
 use webui_handler::{
-    with_thread_local_tape, HandlerError, PreparedLocalePack, Protocol as HandlerProtocol,
-    RenderCapacityHints, RenderOptions, ResponseWriter, StateSource, WebUIHandler,
+    with_thread_local_tape, HandlerError, PreparedLocalePack,
+    PreparedShardRoute as HandlerPreparedShardRoute, Protocol as HandlerProtocol,
+    RenderCapacityHints, RenderOptions, ResponseWriter, ShardPlanMode, StateSource, WebUIHandler,
 };
 #[cfg(feature = "handler-streaming")]
 use webui_handler::{
     BoundaryDescriptor, BoundaryInstanceId, BoundaryKey, BoundaryMode, OwnedJsonTape,
     SessionOptions, StreamStep as HandlerStreamStep, StreamingSession as HandlerStreamingSession,
 };
-#[cfg(feature = "handler-shards")]
-use webui_handler::{PreparedShardRoute as HandlerPreparedShardRoute, ShardPlanMode};
 #[cfg(test)]
 use webui_protocol::WebUIProtocol;
 
@@ -37,13 +36,15 @@ extern "C" {
 
     #[wasm_bindgen(js_namespace = Reflect, catch, js_name = get)]
     fn reflect_get(target: &JsValue, key: &JsValue) -> Result<JsValue, JsValue>;
-}
 
-#[cfg(any(feature = "handler-streaming", feature = "handler-shards"))]
-#[wasm_bindgen]
-extern "C" {
     #[wasm_bindgen(js_namespace = Reflect, catch, js_name = set)]
     fn reflect_set(target: &JsValue, key: &JsValue, value: &JsValue) -> Result<bool, JsValue>;
+
+    #[wasm_bindgen(js_name = Error, typescript_type = "Error")]
+    type JsError;
+
+    #[wasm_bindgen(constructor, js_class = "Error")]
+    fn new_js_error(message: &str) -> JsError;
 }
 
 #[cfg(feature = "handler-streaming")]
@@ -57,16 +58,6 @@ extern "C" {
 
     #[wasm_bindgen(constructor, js_class = "Uint8Array")]
     fn new_uint8_array_from_slice(data: &[u8]) -> JsUint8Array;
-}
-
-#[cfg(feature = "handler-shards")]
-#[wasm_bindgen]
-extern "C" {
-    #[wasm_bindgen(js_name = Error, typescript_type = "Error")]
-    type JsError;
-
-    #[wasm_bindgen(constructor, js_class = "Error")]
-    fn new_js_error(message: &str) -> JsError;
 }
 
 const STREAM_CHUNK_SIZE: usize = 16 * 1024;
@@ -242,11 +233,10 @@ impl Protocol {
         })
     }
 
-    /// Decode a route-split shell envelope (`shell.<64-hex>.bin`).
+    /// Decode a route-split shell envelope (`shell.<32-hex>.bin`).
     ///
     /// Takes an owned `Vec<u8>` so the JS->WASM copy buffer is dropped
     /// immediately after `WUP2` decode and before index construction.
-    #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = fromShell)]
     pub fn from_shell(shell_bytes: Vec<u8>, plugin: Option<String>) -> Result<Protocol, JsValue> {
         let plugin = parse_optional_plugin(plugin.as_deref())
@@ -260,23 +250,21 @@ impl Protocol {
     }
 
     /// Whether this protocol was loaded from a route-split shell envelope.
-    #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = isSharded)]
     pub fn is_sharded(&self) -> bool {
         self.inner.is_sharded()
     }
 
     /// Opaque content build identity (`"sha256:..."`).
-    #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = buildId)]
     pub fn build_id(&self) -> String {
         self.inner.build_id().to_string()
     }
 
-    /// Verify SHA-256 + directory integrity and load one shard binary (`idempotent`).
+    /// Verify 128-bit integrity digest (`mmh3-128`) + directory integrity and load
+    /// one shard binary (`idempotent`).
     ///
     /// Takes an owned `Vec<u8>` so the copy buffer is freed immediately on return.
-    #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = loadShard)]
     pub fn load_shard(&self, shard_id: u32, shard_bytes: Vec<u8>) -> Result<(), JsValue> {
         let result = self
@@ -288,21 +276,18 @@ impl Protocol {
     }
 
     /// Evict a resident non-shell shard, returning `true` if previously loaded.
-    #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = evictShard)]
     pub fn evict_shard(&self, shard_id: u32) -> bool {
         self.inner.evict_shard(shard_id)
     }
 
     /// Return currently resident non-shell shard IDs as a compact `Uint32Array`.
-    #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = loadedShards)]
     pub fn loaded_shards(&self) -> Vec<u32> {
         self.inner.loaded_shards()
     }
 
     /// Configure an optional automatic LRU cap on resident non-shell shards.
-    #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = setMaxLoadedShards)]
     pub fn set_max_loaded_shards(&self, cap: Option<u32>) {
         self.inner.set_max_loaded_shards(cap.map(|c| c as usize));
@@ -310,7 +295,6 @@ impl Protocol {
 
     /// Prepare a route in one call: matches the route, atomically reserves its
     /// required shard set, and returns a reusable `PreparedShardRoute` handle.
-    #[cfg(feature = "handler-shards")]
     #[wasm_bindgen(js_name = prepareShardRoute)]
     pub fn prepare_shard_route(
         &self,
@@ -378,16 +362,7 @@ impl Protocol {
             .with_style_inventory(inventory_hex);
         self.inner
             .render_partial_json_with_options(state_json, &options)
-            .map_err(|error| {
-                #[cfg(feature = "handler-shards")]
-                {
-                    shard_handler_error_prefixed(error, "render_partial failed")
-                }
-                #[cfg(not(feature = "handler-shards"))]
-                {
-                    JsValue::from_str(&format!("render_partial failed: {error}"))
-                }
-            })
+            .map_err(|error| shard_handler_error_prefixed(error, "render_partial failed"))
     }
 
     /// Return CSS token names in build order.
@@ -630,7 +605,6 @@ fn optional_string_property(options: &JsObject, key: &str) -> Result<Option<Stri
 }
 
 /// Prepared route handle pinning required shards with a numeric hot-path API.
-#[cfg(feature = "handler-shards")]
 #[wasm_bindgen]
 pub struct PreparedShardRoute {
     inner: HandlerPreparedShardRoute,
@@ -639,7 +613,6 @@ pub struct PreparedShardRoute {
     request_path: String,
 }
 
-#[cfg(feature = "handler-shards")]
 #[wasm_bindgen]
 impl PreparedShardRoute {
     /// Required non-shell shard IDs in topological dependency order.
@@ -740,7 +713,6 @@ impl PreparedShardRoute {
     }
 }
 
-#[cfg(feature = "handler-shards")]
 fn shard_optional_string_prop(options: &JsObject, key: &str) -> Result<Option<String>, JsValue> {
     let value = reflect_get(options.as_ref(), &JsValue::from_str(key))
         .map_err(|_| JsValue::from_str(&format!("failed to read '{key}' option")))?;
@@ -753,7 +725,6 @@ fn shard_optional_string_prop(options: &JsObject, key: &str) -> Result<Option<St
         .ok_or_else(|| JsValue::from_str(&format!("'{key}' must be a string")))
 }
 
-#[cfg(feature = "handler-shards")]
 fn parse_shard_plan_mode(mode: Option<&str>) -> Result<ShardPlanMode, JsValue> {
     match mode {
         None | Some("buffered") => Ok(ShardPlanMode::Buffered),
@@ -764,21 +735,19 @@ fn parse_shard_plan_mode(mode: Option<&str>) -> Result<ShardPlanMode, JsValue> {
     }
 }
 
-#[cfg(feature = "handler-shards")]
 #[cold]
 #[inline(never)]
 fn shard_handler_error(error: HandlerError) -> JsValue {
     shard_handler_error_inner(error, None)
 }
 
-#[cfg(all(feature = "handler-shards", feature = "handler-partial"))]
+#[cfg(feature = "handler-partial")]
 #[cold]
 #[inline(never)]
 fn shard_handler_error_prefixed(error: HandlerError, prefix: &str) -> JsValue {
     shard_handler_error_inner(error, Some(prefix))
 }
 
-#[cfg(feature = "handler-shards")]
 #[cold]
 #[inline(never)]
 fn shard_handler_error_inner(error: HandlerError, prefix: Option<&str>) -> JsValue {
@@ -1423,13 +1392,12 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "handler-shards")]
     #[test]
     fn from_shell_loads_renders_and_evicts_wup2_shards() {
         use std::collections::HashMap;
         use webui_protocol::shards::{
             encode_protocol_shard_deterministic, encode_protocol_shell_deterministic,
-            lower_sharded_ir, sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+            lower_sharded_ir, shard_hash_hex, shard_hash_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
             SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_REACHES_ROUTE,
         };
         use webui_protocol::{
@@ -1510,9 +1478,9 @@ mod tests {
                 name: "mail".to_string(),
                 href: format!(
                     "protocol-shards/shard.mail.{}.bin",
-                    sha256_hex(&shard_bytes)
+                    shard_hash_hex(&shard_bytes)
                 ),
-                content_hash: sha256_prefixed(&shard_bytes),
+                content_hash: shard_hash_prefixed(&shard_bytes),
                 byte_length: u32::try_from(shard_bytes.len()).expect("len"),
                 depends_on: Vec::new(),
                 record_count: 1,

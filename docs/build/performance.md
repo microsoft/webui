@@ -385,11 +385,17 @@ webui build ./src --out ./dist --plugin webui --protocol-shards
 ```
 
 This writes `dist/protocol.bin` for servers plus `dist/protocol-shards/`
-(`shell.<sha256>.bin`, `shard.<group>.<sha256>.bin`, and `shards.json`). Both
+(`shell.<hash>.bin`, `shard.<group>.<hash>.bin`, and `shards.json` v2). Both
 artifacts share the exact monolithic `buildId`, global component index, and
 global style inventory bit positions - so a page rendered by the server on first
 load hands off `X-WebUI-Style-Inventory` cleanly to Service Worker partial
-navigations with zero duplicate stylesheet delivery.
+navigations with zero duplicate stylesheet delivery. Shard filenames and
+`contentHash` fields use deterministic 128-bit `mmh3-128:<32-hex>` digests
+(`MurmurHash3_x86_128`) to detect accidental corruption, truncation, and cache
+skew within a shared trust boundary (packaged native resources or same-origin
+HTTPS + Cache Storage) without shipping cryptographic runtime dependencies;
+deployments fetching shards over an untrusted channel should authenticate
+transport externally before calling `loadShard`.
 
 In your Service Worker, import the standalone zero-import helper
 `@microsoft/webui-delivery/sw-shards.js` (0 bytes in main-thread bundles):

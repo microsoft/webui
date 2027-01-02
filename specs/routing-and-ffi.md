@@ -74,8 +74,12 @@ and host metadata travel in state.
   a JSON array of unloaded shard descriptors in topological dependency order
   (`streaming != 0` preflights the full conservative continuation/fallback closure).
 - `webui_protocol_load_shard(proto, shard_id, bytes, len)` verifies exact byte
-  length, full SHA-256 digest, `build_id`, and directory edges before making the
-  shard resident (idempotent; returns `0` on success, `-1` on error).
+  length, 128-bit `mmh3-128` integrity digest (`MurmurHash3_x86_128`, seed `0`),
+  `build_id`, and directory edges before making the shard resident (idempotent;
+  returns `0` on success, `-1` on error). This digest detects accidental
+  corruption, truncation, and version skew within a shared trust boundary;
+  hosts fetching shards over an untrusted channel must authenticate transport
+  externally before loading.
 - `webui_protocol_evict_shard(proto, shard_id)` removes shard `shard_id` (`> 0`)
   from future requests without disrupting active renders or streaming sessions
   (`1` evicted, `0` absent/shell, `-1` null handle).

@@ -2543,8 +2543,8 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
     };
     use webui_protocol::shards::{
         encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, lower_sharded_ir,
-        sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION, SHARD_FLAG_HAS_DIRECT_ROUTE,
-        SHARD_FLAG_REACHES_ROUTE,
+        shard_hash_hex, shard_hash_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+        SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_REACHES_ROUTE,
     };
     use webui_protocol::{
         web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
@@ -2620,9 +2620,9 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
             name: "mail".to_string(),
             href: format!(
                 "protocol-shards/shard.mail.{}.bin",
-                sha256_hex(&shard_bytes)
+                shard_hash_hex(&shard_bytes)
             ),
-            content_hash: sha256_prefixed(&shard_bytes),
+            content_hash: shard_hash_prefixed(&shard_bytes),
             byte_length: u32::try_from(shard_bytes.len()).expect("len"),
             depends_on: Vec::new(),
             record_count: 1,
@@ -2677,6 +2677,21 @@ fn sharded_protocol_create_load_render_evict_and_null_guards() {
             path.as_ptr()
         )
         .is_null());
+
+        // Tampered shard payload must be rejected by 128-bit integrity check before loading.
+        let mut tampered_shard = shard_bytes.clone();
+        let last_idx = tampered_shard.len() - 1;
+        tampered_shard[last_idx] ^= 0xff;
+        assert_eq!(
+            webui_protocol_load_shard(protocol, 1, tampered_shard.as_ptr(), tampered_shard.len()),
+            -1
+        );
+        assert!(
+            last_error_string()
+                .unwrap_or_default()
+                .contains("digest mismatch"),
+            "expected digest mismatch error"
+        );
 
         // Load shard 1 -> missing becomes empty -> render succeeds!
         assert_eq!(

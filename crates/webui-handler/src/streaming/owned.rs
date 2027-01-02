@@ -150,7 +150,6 @@ pub struct StreamStep {
 pub struct StreamingSession {
     handler: Arc<WebUIHandler>,
     protocol: Arc<Protocol>,
-    #[cfg(feature = "shards")]
     resident: Option<Arc<crate::shards::store::ResidentSnapshot>>,
     options: SessionOptions,
     core: SessionCore,
@@ -173,7 +172,6 @@ impl StreamingSession {
         protocol: Arc<Protocol>,
         options: SessionOptions,
     ) -> Result<Self> {
-        #[cfg(feature = "shards")]
         let resident = protocol
             .snapshot_for_route(
                 &options.entry_id,
@@ -181,13 +179,7 @@ impl StreamingSession {
                 crate::shards::ShardPlanMode::Streaming,
             )?
             .map(Arc::new);
-        Self::new_inner(
-            handler,
-            protocol,
-            options,
-            #[cfg(feature = "shards")]
-            resident,
-        )
+        Self::new_inner(handler, protocol, options, resident)
     }
 
     /// Provide a one-shot advisory buffer capacity for the immediately following
@@ -209,7 +201,6 @@ impl StreamingSession {
         (&self.options.entry_id, &self.options.request_path)
     }
 
-    #[cfg(feature = "shards")]
     pub(crate) fn new_with_resident(
         handler: Arc<WebUIHandler>,
         protocol: Arc<Protocol>,
@@ -223,7 +214,7 @@ impl StreamingSession {
         handler: Arc<WebUIHandler>,
         protocol: Arc<Protocol>,
         options: SessionOptions,
-        #[cfg(feature = "shards")] resident: Option<Arc<crate::shards::store::ResidentSnapshot>>,
+        resident: Option<Arc<crate::shards::store::ResidentSnapshot>>,
     ) -> Result<Self> {
         protocol.check_locale(options.locale_pack.as_ref())?;
         let _ = crate::route_handler::resolve_client_inventory(
@@ -234,7 +225,6 @@ impl StreamingSession {
             &protocol.protocol().build_id,
             options.style_inventory.as_deref(),
         )?;
-        #[cfg(feature = "shards")]
         let mut core = SessionCore::new_with_resident(
             &handler,
             &protocol,
@@ -242,18 +232,10 @@ impl StreamingSession {
             &options.request_path,
             resident.as_deref(),
         )?;
-        #[cfg(not(feature = "shards"))]
-        let mut core = SessionCore::new(
-            &handler,
-            &protocol,
-            &options.entry_id,
-            &options.request_path,
-        )?;
         core.set_client_style_inventory(client_style_inventory_bits);
         Ok(Self {
             handler,
             protocol,
-            #[cfg(feature = "shards")]
             resident,
             options,
             core,
@@ -542,7 +524,6 @@ impl StreamingSession {
             SessionCall {
                 handler: &self.handler,
                 protocol: &self.protocol,
-                #[cfg(feature = "shards")]
                 resident: self.resident.as_deref(),
                 options: &options,
                 writer: &mut sink,

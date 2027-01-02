@@ -205,7 +205,7 @@ export interface ProtocolShardOptions {
 export interface ProtocolArtifact {
   /** Output-root-relative POSIX path. */
   href: string;
-  /** Full `"sha256:<64-hex>"` content digest of `bytes`. */
+  /** Full `"mmh3-128:<32-hex>"` integrity digest of `bytes`. */
   contentHash: string;
   /** Exact byte length of `bytes`. */
   byteLength: number;

@@ -2,9 +2,9 @@
 // Licensed under the MIT license.
 
 import { strict as assert } from 'node:assert';
-import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import {
+  computeShardHash,
   createShardedProtocol,
   isMissingShardError,
   isPrefetchRequest,
@@ -12,10 +12,6 @@ import {
   type ProtocolShardManifest,
   type ShardedWasmProtocol,
 } from './sw-shards.js';
-
-function sha256(bytes: Uint8Array): string {
-  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-}
 
 function makeMemoryCaches(): CacheStorage {
   const buckets = new Map<string, Map<string, ArrayBuffer>>();
@@ -66,12 +62,12 @@ function buildTestFixture() {
   const mailBytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 10, 20]);
   const overlayBytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 30, 40, 50]);
   const manifest: ProtocolShardManifest = {
-    schema: 'webui.protocol-shards/v1',
+    schema: 'webui.protocol-shards/v2',
     buildId: 'sha256:build111',
     entry: 'index.html',
     shell: {
       href: 'protocol-shards/shell.aaa.bin',
-      contentHash: sha256(shellBytes),
+      contentHash: computeShardHash(shellBytes),
       byteLength: shellBytes.byteLength,
     },
     shards: [
@@ -79,7 +75,7 @@ function buildTestFixture() {
         id: 1,
         name: 'mail',
         href: 'protocol-shards/shard.mail.bbb.bin',
-        contentHash: sha256(mailBytes),
+        contentHash: computeShardHash(mailBytes),
         byteLength: mailBytes.byteLength,
         dependsOn: [],
         recordCount: 2,
@@ -88,7 +84,7 @@ function buildTestFixture() {
         id: 2,
         name: 'overlays',
         href: 'protocol-shards/shard.overlays.ccc.bin',
-        contentHash: sha256(overlayBytes),
+        contentHash: computeShardHash(overlayBytes),
         byteLength: overlayBytes.byteLength,
         dependsOn: [],
         recordCount: 1,
@@ -405,12 +401,12 @@ test('maxShards: 2 does not livelock when buffered render retries a dynamic over
     ['/protocol-shards/shard.overlays.333.bin', new TextEncoder().encode('overlays-bytes')],
   ]);
   const manifest: ProtocolShardManifest = {
-    schema: 'webui.protocol-shards/v1',
+    schema: 'webui.protocol-shards/v2',
     buildId: 'sha256:livelock-test',
     entry: 'index.html',
     shell: {
       href: 'protocol-shards/shell.aaa.bin',
-      contentHash: 'sha256:d9d51d21990da94f17a7f7ce8b441c6a142e998bef5e1a7bc5b22f4935e29143',
+      contentHash: computeShardHash(bytesByPath.get('/protocol-shards/shell.aaa.bin')!),
       byteLength: bytesByPath.get('/protocol-shards/shell.aaa.bin')!.byteLength,
     },
     shards: [
@@ -418,7 +414,7 @@ test('maxShards: 2 does not livelock when buffered render retries a dynamic over
         id: 1,
         name: 'common',
         href: 'protocol-shards/shard.common.111.bin',
-        contentHash: 'sha256:111',
+        contentHash: computeShardHash(bytesByPath.get('/protocol-shards/shard.common.111.bin')!),
         byteLength: bytesByPath.get('/protocol-shards/shard.common.111.bin')!.byteLength,
         dependsOn: [],
         recordCount: 2,
@@ -427,7 +423,7 @@ test('maxShards: 2 does not livelock when buffered render retries a dynamic over
         id: 2,
         name: 'mail',
         href: 'protocol-shards/shard.mail.222.bin',
-        contentHash: 'sha256:222',
+        contentHash: computeShardHash(bytesByPath.get('/protocol-shards/shard.mail.222.bin')!),
         byteLength: bytesByPath.get('/protocol-shards/shard.mail.222.bin')!.byteLength,
         dependsOn: [1],
         recordCount: 4,
@@ -436,7 +432,7 @@ test('maxShards: 2 does not livelock when buffered render retries a dynamic over
         id: 3,
         name: 'overlays',
         href: 'protocol-shards/shard.overlays.333.bin',
-        contentHash: 'sha256:333',
+        contentHash: computeShardHash(bytesByPath.get('/protocol-shards/shard.overlays.333.bin')!),
         byteLength: bytesByPath.get('/protocol-shards/shard.overlays.333.bin')!.byteLength,
         dependsOn: [1],
         recordCount: 2,
@@ -661,4 +657,72 @@ test('cache-only warm scopes to routeHints, skips redundant re-hashing, and swal
     },
   });
   await wait2;
+});
+
+test('computeShardHash matches Rust MurmurHash3_x86_128 golden vectors and handles sub-slices', () => {
+  const enc = (s: string) => new TextEncoder().encode(s);
+  const p49 = new Uint8Array(49);
+  for (let i = 0; i < 49; i++) p49[i] = (i * 37 + 11) & 0xff;
+
+  const vectors: Array<[Uint8Array, string]> = [
+    [new Uint8Array(0), 'mmh3-128:00000000000000000000000000000000'],
+    [enc('a'), 'mmh3-128:3c9394a71bb056551bb056551bb05655'],
+    [enc('hello world'), 'mmh3-128:881ab2c0e1c1f3141a150d1c2c9e0c9b'],
+    [enc('0123456789abcdef'), 'mmh3-128:09447dfb0ad3ae369b1dad48fd3b2b57'],
+    [enc('0123456789abcdef!'), 'mmh3-128:876782542ee11f1c9ad05f7477e80a61'],
+    [p49, 'mmh3-128:33ec6313f7e7ad07a804d5080c45f0e9'],
+  ];
+  for (const [input, expected] of vectors) {
+    assert.equal(computeShardHash(input), expected);
+    // Verify non-zero byteOffset sub-slice matches identically.
+    const padded = new Uint8Array(input.byteLength + 7);
+    padded.fill(0xaa);
+    padded.set(input, 3);
+    assert.equal(computeShardHash(padded.subarray(3, 3 + input.byteLength)), expected);
+  }
+
+  // Cumulative 0..255 seed-0 prefix digest exercises every tail branch (0..15)
+  // and matches `crates/webui-protocol/src/shard_hash.rs` byte-for-byte.
+  const key = new Uint8Array(256);
+  const acc = new Uint8Array(256 * 16);
+  for (let i = 0; i < 256; i++) {
+    key[i] = i;
+    const hex = computeShardHash(key.subarray(0, i)).slice(9);
+    for (let j = 0; j < 16; j++) {
+      acc[i * 16 + j] = Number.parseInt(hex.slice(j * 2, j * 2 + 2), 16);
+    }
+  }
+  assert.equal(computeShardHash(acc), 'mmh3-128:2da8b0d95b74baa129fc9888107a272d');
+});
+
+test('createShardedProtocol rejects stale v1 manifests and tampered shell payloads', async () => {
+  const { manifest, fetchImpl, MockProtocol } = buildTestFixture();
+  assert.throws(
+    () =>
+      createShardedProtocol({
+        Protocol: MockProtocol,
+        manifest: {
+          ...manifest,
+          schema: 'webui.protocol-shards/v1',
+        } as unknown as ProtocolShardManifest,
+        fetchImpl,
+      }),
+    /Unsupported shard manifest schema.*webui\.protocol-shards\/v1/,
+  );
+
+  // Tampered shell digest fails fail-closed in ensureShell().
+  const tampered: ProtocolShardManifest = {
+    ...manifest,
+    shell: {
+      ...manifest.shell,
+      contentHash: 'mmh3-128:ffffffffffffffffffffffffffffffff',
+    },
+  };
+  const manager = createShardedProtocol({
+    Protocol: MockProtocol,
+    manifest: tampered,
+    fetchImpl,
+    cachesImpl: makeMemoryCaches(),
+  });
+  await assert.rejects(() => manager.ensureShell(), /Artifact digest mismatch/);
 });

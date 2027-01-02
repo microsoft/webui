@@ -4,8 +4,8 @@
 //! Deterministic build-time route-group sharding for finalized [`WebUIProtocol`]
 //! artifacts.
 //!
-//! Emits a versioned [`ProtocolShell`] (`shell.<64-hex>.bin`), independently
-//! loadable [`ProtocolShard`] binaries (`shard.<name>.<64-hex>.bin`), and a
+//! Emits a versioned [`ProtocolShell`] (`shell.<32-hex>.bin`), independently
+//! loadable [`ProtocolShard`] binaries (`shard.<name>.<32-hex>.bin`), and a
 //! bootstrap JSON manifest (`shards.json`) alongside the unchanged monolithic
 //! `protocol.bin`.
 
@@ -19,7 +19,7 @@ use webui_handler::shards::{
 };
 use webui_protocol::shards::{
     encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, lower_sharded_ir,
-    measure_shell_section_bytes, sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+    measure_shell_section_bytes, shard_hash_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
 };
 use webui_protocol::{
     web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
@@ -105,11 +105,11 @@ impl Default for ProtocolShardOptions {
 /// One emitted binary protocol artifact (shell or monolithic metadata).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolArtifact {
-    /// Basename inside [`ProtocolShardsOutput::out_dir`] (e.g. `"shell.<64-hex>.bin"`).
+    /// Basename inside [`ProtocolShardsOutput::out_dir`] (e.g. `"shell.<32-hex>.bin"`).
     pub file_name: String,
-    /// Output-root-relative POSIX path (e.g. `"protocol-shards/shell.<64-hex>.bin"`).
+    /// Output-root-relative POSIX path (e.g. `"protocol-shards/shell.<32-hex>.bin"`).
     pub href: String,
-    /// Full `"sha256:<64-hex>"` digest of [`Self::bytes`].
+    /// Full `"mmh3-128:<32-hex>"` integrity digest of [`Self::bytes`].
     pub content_hash: String,
     /// Byte length of [`Self::bytes`].
     pub byte_length: usize,
@@ -128,7 +128,7 @@ pub struct ProtocolShardArtifact {
     pub file_name: String,
     /// Output-root-relative POSIX path.
     pub href: String,
-    /// Full `"sha256:<64-hex>"` digest of [`Self::bytes`].
+    /// Full `"mmh3-128:<32-hex>"` integrity digest of [`Self::bytes`].
     pub content_hash: String,
     /// Byte length of [`Self::bytes`].
     pub byte_length: usize,
@@ -156,7 +156,7 @@ pub struct OfflineRouteRecipe {
 pub struct ProtocolShardsReport {
     /// Finalized monolithic `protocol.bin` byte length.
     pub monolithic_bytes: usize,
-    /// Emitted `shell.<64-hex>.bin` byte length.
+    /// Emitted `shell.<32-hex>.bin` byte length.
     pub shell_bytes: usize,
     /// Serialized byte length of `ProtocolShell.catalog` (global metadata).
     pub shell_catalog_bytes: usize,
@@ -335,7 +335,7 @@ pub fn partition_protocol(
         }
     }
 
-    // Serialize each non-shell shard deterministically (`WUSHD02`) and compute full SHA-256 digests.
+    // Serialize each non-shell shard deterministically (`WUSHD02`) and compute 128-bit integrity digests.
     let mut shard_artifacts = Vec::with_capacity(shard_count);
     let mut descriptors = Vec::with_capacity(shard_count);
     let mut shard_sizes = BTreeMap::new();
@@ -359,8 +359,10 @@ pub fn partition_protocol(
             body,
         };
         let bytes = encode_protocol_shard_deterministic(&shard_msg)?;
-        let digest_hex = sha256_hex(&bytes);
-        let content_hash = sha256_prefixed(&bytes);
+        let content_hash = shard_hash_prefixed(&bytes);
+        let digest_hex = content_hash
+            .strip_prefix("mmh3-128:")
+            .unwrap_or(content_hash.as_str());
         let byte_length = bytes.len();
         let file_name = format!("shard.{name}.{digest_hex}.bin");
         let href = format!("{out_dir}/{file_name}");
@@ -429,8 +431,10 @@ pub fn partition_protocol(
         .saturating_sub(shell_catalog_bytes)
         .saturating_sub(shell_bodies_bytes);
 
-    let shell_digest_hex = sha256_hex(&shell_bytes_vec);
-    let shell_content_hash = sha256_prefixed(&shell_bytes_vec);
+    let shell_content_hash = shard_hash_prefixed(&shell_bytes_vec);
+    let shell_digest_hex = shell_content_hash
+        .strip_prefix("mmh3-128:")
+        .unwrap_or(shell_content_hash.as_str());
     let shell_file_name = format!("shell.{shell_digest_hex}.bin");
     let shell_href = format!("{out_dir}/{shell_file_name}");
 
@@ -458,7 +462,7 @@ pub fn partition_protocol(
     let route_hints = build_route_shard_hints(&dir, &shell_msg.catalog, entry_slot, &routes);
 
     let manifest = ManifestJson {
-        schema: "webui.protocol-shards/v1",
+        schema: "webui.protocol-shards/v2",
         build_id: &protocol.build_id,
         entry: entry_id,
         shell: ManifestArtifactJson {
@@ -1392,7 +1396,7 @@ mod tests {
         let catalog = &decoded_shell.catalog;
         assert_eq!(catalog.build_id.as_ref(), result.protocol.build_id.as_str());
 
-        // Every shard decodes & passes SHA-256 + directory-edge validation, covering 100% of fragments.
+        // Every shard decodes & passes 128-bit digest + directory-edge validation, covering 100% of fragments.
         let mut seen_fragment_ids: HashSet<String> = HashSet::new();
         for (local_idx, &global_slot) in decoded_shell.shell_global_slots.iter().enumerate() {
             let id = &decoded_shell.directory[global_slot as usize].fragment_id;
@@ -1487,7 +1491,14 @@ mod tests {
                 .expect("read shards.json");
         let manifest: serde_json::Value =
             serde_json::from_str(&manifest_text).expect("parse shards.json");
-        assert_eq!(manifest["schema"], "webui.protocol-shards/v1");
+        assert_eq!(manifest["schema"], "webui.protocol-shards/v2");
+        assert!(
+            manifest["shell"]["contentHash"]
+                .as_str()
+                .is_some_and(|h| h.starts_with("mmh3-128:") && h.len() == 41),
+            "expected mmh3-128 contentHash, got: {}",
+            manifest["shell"]["contentHash"]
+        );
         let shell_href = manifest["shell"]["href"].as_str().expect("shell href");
         assert!(out.path().join(shell_href).is_file());
         let shard_names: Vec<&str> = manifest["shards"]
