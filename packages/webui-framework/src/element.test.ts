@@ -3447,6 +3447,102 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
       await Promise.resolve();
       await Promise.resolve();
       assert.equal(mr.$hydrated, false, 'drainDestroy must still dispose the detached host');
+
+      // 12. Retiring cleanup starting DETACHED (mountedCallback removed host) that reattaches
+      //     and removes the host again must detach global listeners ($g), set $dq & 1, and dispose.
+      h.registerSpec('lf-det-cl-reattach-rm');
+      const detClLog: string[] = [];
+      let detClGen = 0;
+      let globalAttached = false;
+      virtCalls.length = 0;
+      class DetCleanupReattachRemove extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const g = ++detClGen;
+          detClLog.push(`mount:${g}:sigAborted=${this.$signal.aborted}`);
+          if (g === 1) {
+            this.remove();
+            return () => {
+              detClLog.push(`clean:1:sigAborted=${this.$signal.aborted}`);
+              (this as unknown as { _connected: boolean })._connected = true;
+              this.connectedCallback();
+              assert.equal(globalAttached, true, 'reattach inside retiring cleanup must re-bind $g');
+              this.remove();
+            };
+          }
+          return () => detClLog.push(`clean:${g}`);
+        }
+        protected override unmountedCallback(): void {
+          detClLog.push(`unm:${detClGen}`);
+        }
+      }
+      DetCleanupReattachRemove.define('lf-det-cl-reattach-rm');
+      const dcr = h.mkInstance(DetCleanupReattachRemove, 'lf-det-cl-reattach-rm');
+      dcr.$g = () => { globalAttached = dcr.isConnected; };
+      dcr.connectedCallback();
+      assert.deepEqual(detClLog, [
+        'mount:1:sigAborted=false',
+        'unm:1',
+        'clean:1:sigAborted=true',
+        'mount:2:sigAborted=false',
+        'clean:2',
+        'unm:2',
+      ]);
+      assert.equal(globalAttached, false, 'global listeners ($g) must be detached after retiring cleanup removes host');
+      assert.equal((dcr as unknown as { $dq: number }).$dq & 1, 1, 'detached host must remain queued for destroy');
+      assert.equal(virtCalls.at(-1), 'onDisconnect', 'virtual onDisconnect must run on second removal');
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(dcr.$hydrated, false, 'drainDestroy must dispose view after detached-start retiring cleanup');
+
+      // 13. Retiring cleanup starting CONNECTED that moves the host between connected containers
+      //     (insertBefore) must still run virtual suspend/resume and the $dq |= 2 fast resume.
+      h.registerSpec('lf-conn-cl-move');
+      const cmLog: string[] = [];
+      let cmGen = 0;
+      let dqAfterMoveDisc = -1;
+      virtCalls.length = 0;
+      class ConnCleanupMove extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const g = ++cmGen;
+          cmLog.push(`mount:${g}:sigAborted=${this.$signal.aborted}`);
+          if (g === 1) {
+            this.remove();
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+            return () => {
+              cmLog.push(`clean:1:sigAborted=${this.$signal.aborted}`);
+              // Simulate connected insertBefore() move while retiring cleanup runs:
+              (this as unknown as { _connected: boolean })._connected = true;
+              this.disconnectedCallback();
+              dqAfterMoveDisc = (this as unknown as { $dq: number }).$dq;
+              this.connectedCallback();
+            };
+          }
+          return () => cmLog.push(`clean:${g}`);
+        }
+        protected override unmountedCallback(): void {
+          cmLog.push(`unm:${cmGen}`);
+        }
+      }
+      ConnCleanupMove.define('lf-conn-cl-move');
+      const ccm = h.mkInstance(ConnCleanupMove, 'lf-conn-cl-move');
+      ccm.connectedCallback();
+      assert.deepEqual(cmLog, [
+        'mount:1:sigAborted=false',
+        'unm:1',
+        'mount:2:sigAborted=false',
+        'clean:1:sigAborted=true',
+        'clean:2',
+        'unm:2',
+        'mount:3:sigAborted=false',
+      ]);
+      assert.equal(dqAfterMoveDisc & 2, 2, 'connected move inside retiring cleanup must set $dq |= 2 for fast resume');
+      assert.deepEqual(
+        virtCalls.slice(-2),
+        ['onDisconnect', 'onConnect'],
+        'connected move inside retiring cleanup must run virtual suspend/resume',
+      );
+      assert.equal(ccm.$signal.aborted, false, 'final mounted connection must have live $signal');
     } finally {
       virtMod.setAotVirtualEngine(prevVirt as import('./virtual-contract.js').AotVirtualEngine);
       h.cleanup();

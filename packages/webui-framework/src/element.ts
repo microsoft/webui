@@ -149,6 +149,7 @@ const enum LifeFlag {
   Mounting = 2,
   Unmounting = 4,
   HasSignal = 8,
+  Retiring = 16,
 }
 const enum DestroyLimit {
   SyncBatch = 32,
@@ -811,7 +812,7 @@ export class AotElement extends HTMLElement implements AotHost {
 
   /** Connection-scoped `AbortSignal` allocated lazily on first read and aborted on disconnect or teardown. */
   get $signal(): AbortSignal {
-    if (!this.isConnected || (this.$lf & LifeFlag.Unmounting)) return AbortSignal.abort();
+    if (!this.isConnected || (this.$lf & (LifeFlag.Unmounting | LifeFlag.Retiring))) return AbortSignal.abort();
     let ac = this.$as;
     if (!ac) {
       this.$lf |= LifeFlag.HasSignal;
@@ -935,7 +936,7 @@ export class AotElement extends HTMLElement implements AotHost {
     if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
       const wasConn = this.isConnected;
       try { teardownConnection(this, lf & LifeFlag.Mounted); }
-      finally { if (!(lf & LifeFlag.Unmounting) && (wasConn || !this.isConnected)) finishDisconnect(this); }
+      finally { if (wasConn || !this.isConnected) finishDisconnect(this); }
     } else if (!(lf & LifeFlag.Unmounting)) {
       finishDisconnect(this);
     }
@@ -1680,18 +1681,16 @@ function runConnectHooks(el: AotElement): void {
     el['hydratedCallback']();
   }
   if (el['mountedCallback'] !== baseMounted && !(el['$lf'] & LifeFlag.Mounted) && el['$ce']()) {
-    const lf = el['$lf'], disc = lf & LifeFlag.Unmounting;
-    el['$lf'] = (lf & ~disc) | LifeFlag.Mounted | LifeFlag.Mounting;
-    let ret: boolean | undefined;
+    const lf = el['$lf'], prev = lf & (LifeFlag.Unmounting | LifeFlag.Retiring);
+    el['$lf'] = (lf & ~prev) | LifeFlag.Mounted | LifeFlag.Mounting;
     try {
       const cl = el['mountedCallback']();
       if (typeof cl === 'function') {
         if (el['$lf'] & LifeFlag.Mounting) el['$cl'] = cl;
-        else { ret = !disc && el.isConnected; el['$lf'] |= LifeFlag.Unmounting; cl(); }
+        else { el['$lf'] |= LifeFlag.Retiring; cl(); }
       }
     } finally {
-      el['$lf'] = (el['$lf'] & ~(LifeFlag.Mounting | LifeFlag.Unmounting)) | disc;
-      if (ret && !el.isConnected) finishDisconnect(el);
+      el['$lf'] = (el['$lf'] & ~(LifeFlag.Mounting | LifeFlag.Retiring)) | prev;
     }
   }
 }
