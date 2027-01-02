@@ -276,8 +276,8 @@ export interface AotHost extends HTMLElement {
   $ds?: Record<string, unknown>;
   $us?: boolean;
   $mp?: number;
-  /** Relaxed partial-state flag during active render pass. */
-  $x?: boolean;
+  /** Relaxed partial-state flag during active render pass (restored to `undefined` after a pass). */
+  $x?: boolean | undefined;
   /** `hasAuthoredMember` */
   $a(key: string): boolean;
   /** `hasStateRoot` */

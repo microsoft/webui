@@ -794,12 +794,12 @@ export class AotElement extends HTMLElement implements AotHost {
   declare private $mr: boolean | undefined;
   declare private $dm: boolean | undefined;
   declare private $sr: boolean | undefined;
-  declare $mp: number | undefined;
-  declare $us: boolean | undefined;
-  declare $ts: Record<string, unknown> | undefined;
-  declare $pr: Set<string> | undefined;
-  declare $ds: Record<string, unknown> | undefined;
-  declare $x: boolean | undefined;
+  declare $mp?: number;
+  declare $us?: boolean;
+  declare $ts?: Record<string, unknown>;
+  declare $pr?: Set<string>;
+  declare $ds?: Record<string, unknown>;
+  declare $x?: boolean | undefined;
   declare private $dp: number | string | string[] | null | undefined;
   declare [RENDER_PENDING]?: number;
   declare private $dq: number | undefined;
