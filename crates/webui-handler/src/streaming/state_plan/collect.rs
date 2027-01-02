@@ -119,10 +119,7 @@ enum WalkItem<'a> {
 pub(super) struct RouteWalkContext<'a, 'req> {
     pub(super) route_index: &'req CompiledRouteIndex,
     pub(super) reachability: Option<(&'req Protocol, &'req [u8])>,
-    #[cfg(feature = "shards")]
     pub(super) resident: Option<&'a crate::shards::store::ResidentSnapshot>,
-    #[cfg(not(feature = "shards"))]
-    pub(super) _marker: std::marker::PhantomData<&'a ()>,
 }
 
 const MAX_SCOPE_REFINEMENTS: u8 = 8;
@@ -163,14 +160,11 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         if !requires_full_state {
             keys.insert(STATE_INJECT_KEY.to_string());
         }
-        #[cfg(feature = "shards")]
         let entry_slot = if let Some(res) = routes.resident {
             res.directory.slot(entry_id).map(FragId)
         } else {
             protocol.named_root(entry_id)
         };
-        #[cfg(not(feature = "shards"))]
-        let entry_slot = protocol.named_root(entry_id);
         let (pending, entry_missing) = match entry_slot {
             Some(slot) => (
                 vec![WalkItem::ServerFragment {
@@ -347,18 +341,13 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 next_scope
             }
         };
-        #[cfg(feature = "shards")]
         let slot_name = crate::resolve_slot_name(self.protocol, self.routes.resident, slot);
-        #[cfg(not(feature = "shards"))]
-        let slot_name = crate::resolve_slot_name(self.protocol, slot);
         if let Some(name) = slot_name {
             self.visited_hydration_roots.insert(name);
         }
-        #[cfg(feature = "shards")]
-        let resolved = crate::resolve_slot_body(self.protocol, self.routes.resident, slot)?;
-        #[cfg(not(feature = "shards"))]
-        let resolved = crate::resolve_slot_body(self.protocol, slot)?;
-        let Some((body, local_slot)) = resolved else {
+        let Some((body, local_slot)) =
+            crate::resolve_slot_body(self.protocol, self.routes.resident, slot)?
+        else {
             return Err(HandlerError::MissingFragment(
                 slot_name.map_or_else(|| format!("slot:{}", slot.0), str::to_owned),
             ));
@@ -425,11 +414,9 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                     route_depth,
                     loop_scope: LoopScope::empty(),
                 });
-                #[cfg(feature = "shards")]
-                let tag = crate::resolve_slot_name(self.protocol, self.routes.resident, target);
-                #[cfg(not(feature = "shards"))]
-                let tag = crate::resolve_slot_name(self.protocol, target);
-                if let Some(tag) = tag {
+                if let Some(tag) =
+                    crate::resolve_slot_name(self.protocol, self.routes.resident, target)
+                {
                     self.collect_component_hydration_keys(tag);
                 }
             }
@@ -459,7 +446,6 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             }
             CompactOp::IfCond { cond, target, lazy } => {
                 self.collect_condition_keys(body, cond, scope);
-                #[cfg(feature = "shards")]
                 if lazy {
                     if let Some(res) = self.routes.resident {
                         if res.resolve_slot(self.protocol, target).is_err() {
@@ -696,14 +682,11 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         if !self.visited_client_components.insert(id) {
             return Ok(());
         }
-        #[cfg(feature = "shards")]
         let slot = if let Some(res) = self.routes.resident {
             res.directory.slot(id).map(FragId)
         } else {
             self.protocol.named_root(id)
         };
-        #[cfg(not(feature = "shards"))]
-        let slot = self.protocol.named_root(id);
         let cf = self.protocol.client_fragment(id);
         if slot.is_none() && self.protocol.component_by_tag(id).is_none() && cf.is_none() {
             return Err(HandlerError::MissingFragment(id.to_string()));
@@ -725,24 +708,19 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
         if !self.visited_client_fragments.insert(slot) {
             return;
         }
-        #[cfg(feature = "shards")]
-        let resolved = crate::resolve_slot_body(self.protocol, self.routes.resident, slot)
-            .ok()
-            .flatten();
-        #[cfg(not(feature = "shards"))]
-        let resolved = crate::resolve_slot_body(self.protocol, slot).ok().flatten();
-        let Some((body, local_slot)) = resolved else {
+        let Some((body, local_slot)) =
+            crate::resolve_slot_body(self.protocol, self.routes.resident, slot)
+                .ok()
+                .flatten()
+        else {
             return;
         };
         for &op in body.slot_ops(local_slot) {
             match op {
                 CompactOp::Component { target, .. } => {
-                    #[cfg(feature = "shards")]
-                    let name =
-                        crate::resolve_slot_name(self.protocol, self.routes.resident, target);
-                    #[cfg(not(feature = "shards"))]
-                    let name = crate::resolve_slot_name(self.protocol, target);
-                    if let Some(name) = name {
+                    if let Some(name) =
+                        crate::resolve_slot_name(self.protocol, self.routes.resident, target)
+                    {
                         self.pending.push(WalkItem::ClientOnlyComponent(name));
                     }
                 }
@@ -892,10 +870,7 @@ pub(super) fn collect_state_keys_for_request(
         RouteWalkContext {
             route_index,
             reachability: None,
-            #[cfg(feature = "shards")]
             resident: None,
-            #[cfg(not(feature = "shards"))]
-            _marker: std::marker::PhantomData,
         },
         limit,
     )

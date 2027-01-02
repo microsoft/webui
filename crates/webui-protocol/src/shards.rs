@@ -2,21 +2,22 @@
 // Licensed under the MIT license.
 
 //! Versioned `WUP2` binary envelopes (`\x00WUSHL02` / `\x00WUSHD02`),
-//! deterministic serialization, SHA-256 integrity verification, and strict
-//! structural validation for opt-in route-split protocol sharding.
+//! deterministic serialization, 128-bit `MurmurHash3_x86_128` integrity
+//! verification, and strict structural validation for opt-in route-split
+//! protocol sharding.
 
 #[cfg(feature = "compiler-ir")]
 use std::collections::HashMap;
 use std::collections::HashSet;
-
-use sha2::{Digest, Sha256};
 
 use crate::compact::decode::{
     check_header_version, decode_protocol_sections, validate_cross_section_refs_with_bound,
 };
 #[cfg(feature = "compiler-ir")]
 use crate::compact::encode::{encode_protocol_sections, lower_sharded_protocol};
-use crate::compact::varint::{read_len_str, read_u32_vec, read_u8, read_varint, WupError};
+use crate::compact::varint::{
+    read_bytes, read_len_str, read_u32_vec, read_u8, read_varint, WupError,
+};
 #[cfg(feature = "compiler-ir")]
 use crate::compact::varint::{write_bytes_with_len, write_section, write_u32_slice, write_varint};
 #[cfg(feature = "compiler-ir")]
@@ -26,15 +27,18 @@ use crate::compact::{
     PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_SHELL_V2_VERSION,
     SLOT_FLAG_CONTAINS_BOUNDARY,
 };
+use crate::shard_hash::{
+    format_shard_hash, format_shard_hash_hex, murmur3_x86_128, parse_shard_hash,
+};
 use crate::{ProtocolError, Result};
 
 /// Current wire schema version for [`ProtocolShell`].
 pub const PROTOCOL_SHARD_SCHEMA_VERSION: u32 = PROTOCOL_SHELL_V2_VERSION as u32;
 
-/// Fixed 8-byte magic prefix for `shell.<64-hex>.bin` (`WUSHL02`).
+/// Fixed 8-byte magic prefix for `shell.<32-hex>.bin` (`WUSHL02`).
 pub const PROTOCOL_SHELL_MAGIC: [u8; 8] = PROTOCOL_SHELL_V2_MAGIC;
 
-/// Fixed 8-byte magic prefix for `shard.<name>.<64-hex>.bin` (`WUSHD02`).
+/// Fixed 8-byte magic prefix for `shard.<name>.<32-hex>.bin` (`WUSHD02`).
 pub const PROTOCOL_SHARD_MAGIC: [u8; 8] = PROTOCOL_SHARD_V2_MAGIC;
 
 /// Fragment record directly or transitively reaches `<if lazy>`.
@@ -175,21 +179,22 @@ pub struct ProtocolShell {
     pub message_masks: Box<[u16]>,
 }
 
-/// Compute `"sha256:<64-lowercase-hex>"` over `bytes`.
+/// Compute the raw 16-byte `MurmurHash3_x86_128` integrity digest over `bytes`.
 #[must_use]
-pub fn sha256_prefixed(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    crate::build_hash::format_sha256(digest.as_slice())
+pub fn shard_hash_bytes(bytes: &[u8]) -> [u8; 16] {
+    murmur3_x86_128(bytes)
 }
 
-/// Compute lowercase 64-char hex SHA-256 over `bytes` (for content-addressed filenames).
+/// Compute `"mmh3-128:<32-lowercase-hex>"` over `bytes`.
 #[must_use]
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let prefixed = sha256_prefixed(bytes);
-    prefixed
-        .strip_prefix("sha256:")
-        .unwrap_or(prefixed.as_str())
-        .to_owned()
+pub fn shard_hash_prefixed(bytes: &[u8]) -> String {
+    format_shard_hash(&murmur3_x86_128(bytes))
+}
+
+/// Compute lowercase 32-char hex `MurmurHash3_x86_128` over `bytes` (for content-addressed filenames).
+#[must_use]
+pub fn shard_hash_hex(bytes: &[u8]) -> String {
+    format_shard_hash_hex(&murmur3_x86_128(bytes))
 }
 
 /// Result of build-time sharded IR lowering.
@@ -297,7 +302,8 @@ fn encode_shell_meta(
         write_varint(desc.shard_id, out);
         write_bytes_with_len(desc.name.as_bytes(), out)?;
         write_bytes_with_len(desc.href.as_bytes(), out)?;
-        write_bytes_with_len(desc.content_hash.as_bytes(), out)?;
+        let digest = parse_shard_hash(&desc.content_hash).ok_or(WupError::InvalidStructure)?;
+        out.extend_from_slice(&digest);
         write_varint(desc.byte_length, out);
         write_varint(desc.record_count, out);
         let dep_n = u32::try_from(desc.depends_on.len()).map_err(|_| WupError::VarintOverflow)?;
@@ -350,6 +356,26 @@ struct ShellMetaFields {
     message_masks: Box<[u16]>,
 }
 
+fn try_vec_with_capacity<T>(
+    count: usize,
+    remaining_bytes: usize,
+    min_wire_bytes: usize,
+) -> std::result::Result<Vec<T>, WupError> {
+    if count > remaining_bytes / min_wire_bytes {
+        return Err(WupError::UnexpectedEof);
+    }
+    let byte_cap = count
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or(WupError::UnexpectedEof)?;
+    if byte_cap > isize::MAX as usize {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| WupError::UnexpectedEof)?;
+    Ok(out)
+}
+
 fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, WupError> {
     let schema_version = read_varint(input)?;
     let sflags = read_u8(input)?;
@@ -362,15 +388,16 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     let shell_global_slots = read_u32_vec(input, sg_len)?;
 
     let shard_len = read_varint(input)? as usize;
-    if shard_len > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut shards = Vec::with_capacity(shard_len);
+    // Each descriptor encodes at least 16 raw digest bytes + 6 varint/length bytes (22 B min).
+    let mut shards = try_vec_with_capacity::<ProtocolShardDescriptor>(shard_len, input.len(), 22)?;
     for _ in 0..shard_len {
         let shard_id = read_varint(input)?;
         let name = read_len_str(input)?.to_owned();
         let href = read_len_str(input)?.to_owned();
-        let content_hash = read_len_str(input)?.to_owned();
+        let raw_digest = read_bytes(input, 16)?;
+        let mut digest = [0u8; 16];
+        digest.copy_from_slice(raw_digest);
+        let content_hash = format_shard_hash(&digest);
         let byte_length = read_varint(input)?;
         let record_count = read_varint(input)?;
         let dep_n = read_varint(input)? as usize;
@@ -387,10 +414,8 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     }
 
     let dir_len = read_varint(input)? as usize;
-    if dir_len > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut directory = Vec::with_capacity(dir_len);
+    // Each directory entry encodes at least 6 varint/length bytes.
+    let mut directory = try_vec_with_capacity::<ShardFragmentInfo>(dir_len, input.len(), 6)?;
     for _ in 0..dir_len {
         let fragment_id = read_len_str(input)?.to_owned();
         let owner_shard = read_varint(input)?;
@@ -410,10 +435,8 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     }
 
     let b_len = read_varint(input)? as usize;
-    if b_len > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut boundaries = Vec::with_capacity(b_len);
+    // Each boundary summary encodes at least 5 bytes (4 varints/len + 1 flags byte).
+    let mut boundaries = try_vec_with_capacity::<ShardBoundaryInfo>(b_len, input.len(), 5)?;
     for _ in 0..b_len {
         let declaration_id = read_varint(input)?;
         let record_slot = read_varint(input)?;
@@ -434,10 +457,7 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     }
 
     let mask_len = read_varint(input)? as usize;
-    if mask_len > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut message_masks = Vec::with_capacity(mask_len);
+    let mut message_masks = try_vec_with_capacity::<u16>(mask_len, input.len(), 1)?;
     for _ in 0..mask_len {
         let raw = read_varint(input)?;
         let mask = u16::try_from(raw).map_err(|_| WupError::VarintOverflow)?;
@@ -565,9 +585,9 @@ impl ShardDirectoryView for SliceDirectoryView<'_> {
     }
 }
 
-/// Decode, verify SHA-256 + byte length, and strictly validate a [`ProtocolShard`]
-/// against the shell's build identity, descriptor, directory, catalog bounds,
-/// and global message live-operand masks.
+/// Decode, verify 128-bit integrity digest + byte length, and strictly validate
+/// a [`ProtocolShard`] against the shell's build identity, descriptor,
+/// directory, catalog bounds, and global message live-operand masks.
 pub fn decode_protocol_shard(
     bytes: &[u8],
     shell: &ProtocolShell,
@@ -586,8 +606,9 @@ pub fn decode_protocol_shard(
     )
 }
 
-/// Decode, verify SHA-256 + byte length, and strictly validate a [`ProtocolShard`]
-/// using a borrowed [`ShardDirectoryView`] without cloning the global directory.
+/// Decode, verify 128-bit integrity digest + byte length, and strictly validate
+/// a [`ProtocolShard`] using a borrowed [`ShardDirectoryView`] without cloning
+/// the global directory.
 pub fn decode_protocol_shard_with_view<D: ShardDirectoryView>(
     bytes: &[u8],
     expected_build_id: &str,
@@ -601,27 +622,52 @@ pub fn decode_protocol_shard_with_view<D: ShardDirectoryView>(
     Ok(shard)
 }
 
-/// Verify byte length and exact SHA-256 digest of a raw shard binary against its
-/// descriptor before decoding.
+/// Verify byte length and exact `mmh3-128` digest of a raw shard binary against
+/// its descriptor before decoding (zero heap allocations on success).
 pub fn verify_shard_integrity(bytes: &[u8], descriptor: &ProtocolShardDescriptor) -> Result<()> {
     let expected_len = usize::try_from(descriptor.byte_length).unwrap_or(usize::MAX);
     if bytes.len() != expected_len {
-        return Err(shard_validation_error(format!(
-            "shard {} (`{}`) byte length mismatch: expected {} bytes, got {}",
-            descriptor.shard_id,
-            descriptor.name,
-            descriptor.byte_length,
-            bytes.len()
-        )));
+        return Err(shard_length_mismatch(descriptor, bytes.len()));
     }
-    let actual_hash = sha256_prefixed(bytes);
-    if actual_hash != descriptor.content_hash {
-        return Err(shard_validation_error(format!(
-            "shard {} (`{}`) digest mismatch: expected {}, got {actual_hash}",
-            descriptor.shard_id, descriptor.name, descriptor.content_hash
-        )));
+    let Some(expected_digest) = parse_shard_hash(&descriptor.content_hash) else {
+        return Err(invalid_shard_hash_error(descriptor));
+    };
+    let actual_digest = shard_hash_bytes(bytes);
+    if actual_digest != expected_digest {
+        return Err(shard_digest_mismatch(descriptor, &actual_digest));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn shard_length_mismatch(descriptor: &ProtocolShardDescriptor, actual_len: usize) -> ProtocolError {
+    shard_validation_error(format!(
+        "shard {} (`{}`) byte length mismatch: expected {} bytes, got {actual_len}",
+        descriptor.shard_id, descriptor.name, descriptor.byte_length,
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_shard_hash_error(descriptor: &ProtocolShardDescriptor) -> ProtocolError {
+    shard_validation_error(format!(
+        "shard {} (`{}`) has invalid content_hash `{}` (expected mmh3-128:<32-hex>)",
+        descriptor.shard_id, descriptor.name, descriptor.content_hash
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn shard_digest_mismatch(
+    descriptor: &ProtocolShardDescriptor,
+    actual_digest: &[u8; 16],
+) -> ProtocolError {
+    let actual_hash = format_shard_hash(actual_digest);
+    shard_validation_error(format!(
+        "shard {} (`{}`) digest mismatch: expected {}, got {actual_hash}",
+        descriptor.shard_id, descriptor.name, descriptor.content_hash
+    ))
 }
 
 /// Validate all structural invariants of a [`ProtocolShell`].
@@ -656,7 +702,7 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
             shell.entry_id
         )));
     }
-    validate_boundaries(&shell.boundaries, shell.directory.len())?;
+    validate_boundaries(&shell.boundaries, &shell.directory, &shell.catalog)?;
     validate_shard_record_counts(&shell.directory, &shell.shards)?;
 
     let expected_shell_records = shell
@@ -705,9 +751,9 @@ fn validate_descriptors(shards: &[ProtocolShardDescriptor]) -> Result<()> {
                 desc.href
             )));
         }
-        if !desc.content_hash.starts_with("sha256:") || desc.content_hash.len() != 71 {
+        if parse_shard_hash(&desc.content_hash).is_none() {
             return Err(shard_validation_error(format!(
-                "invalid shard content_hash `{}`",
+                "invalid shard content_hash `{}` (expected mmh3-128:<32-hex>)",
                 desc.content_hash
             )));
         }
@@ -857,7 +903,35 @@ fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: us
     Ok(())
 }
 
-fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Result<()> {
+fn validate_boundaries(
+    boundaries: &[ShardBoundaryInfo],
+    directory: &[ShardFragmentInfo],
+    catalog: &CompactProtocol,
+) -> Result<()> {
+    if boundaries.len() != catalog.boundaries.len() {
+        return Err(shard_validation_error(format!(
+            "ProtocolShell boundary summary count {} does not match catalog boundary count {}",
+            boundaries.len(),
+            catalog.boundaries.len()
+        )));
+    }
+    let mut catalog_by_id: Vec<(u32, usize)> = catalog
+        .boundaries
+        .iter()
+        .enumerate()
+        .map(|(idx, cb)| (cb.declaration_id, idx))
+        .collect();
+    catalog_by_id.sort_unstable_by_key(|&(id, _)| id);
+    for pair in catalog_by_id.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(shard_validation_error(format!(
+                "duplicate catalog boundary declaration_id {}",
+                pair[0].0
+            )));
+        }
+    }
+
+    let dir_len = directory.len();
     let mut seen_ids = HashSet::with_capacity(boundaries.len());
     let mut seen_owner_names = HashSet::with_capacity(boundaries.len());
     for info in boundaries {
@@ -867,8 +941,9 @@ fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Resu
                 info.declaration_id
             )));
         }
+        let owner_idx = usize::try_from(info.owner_slot).unwrap_or(usize::MAX);
         if usize::try_from(info.record_slot).unwrap_or(usize::MAX) >= dir_len
-            || usize::try_from(info.owner_slot).unwrap_or(usize::MAX) >= dir_len
+            || owner_idx >= dir_len
         {
             return Err(shard_validation_error(format!(
                 "boundary declaration {} slot out of range",
@@ -879,6 +954,35 @@ fn validate_boundaries(boundaries: &[ShardBoundaryInfo], dir_len: usize) -> Resu
             return Err(shard_validation_error(format!(
                 "invalid or duplicate boundary name `{}` for owner slot {}",
                 info.name, info.owner_slot
+            )));
+        }
+        let Ok(pos) = catalog_by_id.binary_search_by_key(&info.declaration_id, |&(id, _)| id)
+        else {
+            return Err(shard_validation_error(format!(
+                "boundary summary declaration_id {} is absent from catalog",
+                info.declaration_id
+            )));
+        };
+        let cat_b = &catalog.boundaries[catalog_by_id[pos].1];
+        let expected_name = catalog.str(cat_b.name);
+        if info.name != expected_name {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} name mismatch: summary has `{}`, catalog has `{expected_name}`",
+                info.declaration_id, info.name
+            )));
+        }
+        if !cat_b.owner_frag.is_none() && info.owner_slot != cat_b.owner_frag.0 {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} owner_slot mismatch: summary has {}, catalog expects {}",
+                info.declaration_id, info.owner_slot, cat_b.owner_frag.0
+            )));
+        }
+        let expected_owner = catalog.str(cat_b.owner_name);
+        let summary_owner = directory[owner_idx].fragment_id.as_str();
+        if !expected_owner.is_empty() && summary_owner != expected_owner {
+            return Err(shard_validation_error(format!(
+                "boundary declaration {} owner mismatch: summary slot {} (`{summary_owner}`), catalog expects `{expected_owner}`",
+                info.declaration_id, info.owner_slot
             )));
         }
         match ShardBoundaryClass::try_from(info.hydration_class) {
@@ -1324,7 +1428,7 @@ mod tests {
             body: mail_body,
         };
         let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
-        let shard_hash = sha256_prefixed(&shard_bytes);
+        let shard_hash = shard_hash_prefixed(&shard_bytes);
 
         let route_idx = lowered.route_idx_by_pos[&(0, 0)];
         let shell = ProtocolShell {
@@ -1355,7 +1459,7 @@ mod tests {
                 name: "mail".to_string(),
                 href: format!(
                     "protocol-shards/shard.mail.{}.bin",
-                    sha256_hex(&shard_bytes)
+                    shard_hash_hex(&shard_bytes)
                 ),
                 content_hash: shard_hash,
                 byte_length: u32::try_from(shard_bytes.len()).expect("len"),
@@ -1429,9 +1533,16 @@ mod tests {
 
     #[test]
     fn tampered_shard_digest_and_mismatched_edges_are_rejected() {
-        let (shell, _, _, mut shard_bytes) = sample_shell_and_shard();
+        let (mut shell, _, _, mut shard_bytes) = sample_shell_and_shard();
 
-        // Flip a payload byte -> SHA-256 verification fails.
+        // Legacy sha256: content_hash descriptor must be rejected explicitly.
+        let orig_hash = shell.shards[0].content_hash.clone();
+        shell.shards[0].content_hash = format!("sha256:{}", "a".repeat(64));
+        assert!(validate_protocol_shell(&shell).is_err());
+        assert!(verify_shard_integrity(&shard_bytes, &shell.shards[0]).is_err());
+        shell.shards[0].content_hash = orig_hash;
+
+        // Flip a payload byte -> 128-bit integrity verification fails.
         let last = shard_bytes.len() - 1;
         shard_bytes[last] ^= 0xff;
         assert!(decode_protocol_shard(&shard_bytes, &shell, &shell.shards[0]).is_err());
@@ -1520,7 +1631,7 @@ mod tests {
             body: mail_body,
         };
         let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
-        let shard_hash = sha256_prefixed(&shard_bytes);
+        let shard_hash = shard_hash_prefixed(&shard_bytes);
 
         let route_idx = lowered.route_idx_by_pos[&(0, 1)];
         let shell = ProtocolShell {
@@ -1551,7 +1662,7 @@ mod tests {
                 name: "mail".to_string(),
                 href: format!(
                     "protocol-shards/shard.mail.{}.bin",
-                    sha256_hex(&shard_bytes)
+                    shard_hash_hex(&shard_bytes)
                 ),
                 content_hash: shard_hash,
                 byte_length: u32::try_from(shard_bytes.len()).expect("len"),
@@ -1726,7 +1837,7 @@ mod tests {
             body: mail_body,
         };
         let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
-        let shard_hash = sha256_prefixed(&shard_bytes);
+        let shard_hash = shard_hash_prefixed(&shard_bytes);
         let route_idx = lowered.route_idx_by_pos[&(0, 0)];
 
         let shell = ProtocolShell {
@@ -1757,7 +1868,7 @@ mod tests {
                 name: "mail".to_string(),
                 href: format!(
                     "protocol-shards/shard.mail.{}.bin",
-                    sha256_hex(&shard_bytes)
+                    shard_hash_hex(&shard_bytes)
                 ),
                 content_hash: shard_hash,
                 byte_length: u32::try_from(shard_bytes.len()).expect("len"),
@@ -1780,11 +1891,15 @@ mod tests {
         assert!(decoded_shell.catalog.body.messages.is_empty());
         assert_eq!(decoded_shell.message_masks.as_ref(), &[0u16, 0b10u16]);
 
-        for stale in [3u16, 4] {
+        // Downgrading shell header version to 3, 4, or 5 must be rejected explicitly.
+        for stale in [3u16, 4, 5] {
             let mut stale_shell = shell_bytes.clone();
             stale_shell[8..10].copy_from_slice(&stale.to_le_bytes());
             let err = decode_protocol_shell(&stale_shell).unwrap_err().to_string();
-            assert!(err.contains(&format!("version {stale}")) && err.contains("webui build"));
+            assert!(
+                err.contains(&format!("version {stale}")) && err.contains("webui build"),
+                "expected version {stale} rebuild error, got: {err}"
+            );
         }
 
         // Corrupt shell meta: forged huge message_masks count must fail without OOM.
@@ -1911,5 +2026,82 @@ mod tests {
         );
         let conflict_ir = WebUIProtocol::new(conflict_frags);
         assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &owners, 1).is_err());
+
+        // Mismatched slice lengths and out-of-range shard owner must return Err, never panic.
+        assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &[0u32], 1).is_err());
+        assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &[0u32, 2], 1).is_err());
+    }
+
+    #[test]
+    fn shard_encoder_rejects_corrupt_tables_and_shell_reconciles_boundaries() {
+        let (mut shell, _, mut shard, _) = sample_shell_and_shard();
+
+        // Out-of-bounds ForLoop index in CompactBodyBlock returns Err instead of panicking.
+        let mut bad_for = shard.clone();
+        bad_for.body.ops = Box::from([CompactOp::ForLoop(99)]);
+        bad_for.body.slot_offsets = Box::from([0u32, 1]);
+        assert!(encode_protocol_shard_deterministic(&bad_for).is_err());
+
+        // Out-of-bounds AttributeExt index returns Err instead of panicking.
+        let mut bad_attr = shard.clone();
+        bad_attr.body.ops = Box::from([CompactOp::AttributeExt(42)]);
+        bad_attr.body.slot_offsets = Box::from([0u32, 1]);
+        assert!(encode_protocol_shard_deterministic(&bad_attr).is_err());
+
+        // Decreasing slot_offsets returns Err instead of panicking on underflow.
+        shard.body.slot_offsets = Box::from([2u32, 1]);
+        assert!(encode_protocol_shard_deterministic(&shard).is_err());
+
+        // Shell with a catalog boundary but missing/mismatched summary is rejected.
+        shell.catalog.boundaries = Box::from([crate::compact::CompactBoundary {
+            declaration_id: 7,
+            owner_frag: crate::FragId(0),
+            owner_name: crate::StrId(0),
+            fallback_frag: crate::FragId::NONE,
+            name: crate::StrId(0),
+            key: crate::StrId(0),
+            flags: 0,
+        }]);
+        assert!(validate_protocol_shell(&shell).is_err());
+    }
+
+    #[test]
+    fn decode_shell_meta_enforces_22_byte_descriptor_guard_and_accepts_minimal_descriptor() {
+        // 1. Forged `shard_len` strictly above `remaining / 22` yet `<= remaining`
+        //    must fail before descriptor parsing with `UnexpectedEof`.
+        let mut forged = Vec::new();
+        write_varint(PROTOCOL_SHARD_SCHEMA_VERSION, &mut forged);
+        forged.push(0); // shell_flags
+        write_bytes_with_len(b"e", &mut forged).expect("entry_id");
+        write_varint(0, &mut forged); // shell_global_slots len = 0
+                                      // Claim 2 descriptors while providing only 25 trailing bytes (2 <= 25, but 2 > 25 / 22 == 1).
+        write_varint(2, &mut forged);
+        forged.extend_from_slice(&[0u8; 25]);
+        let mut cursor = forged.as_slice();
+        assert!(matches!(
+            decode_shell_meta(&mut cursor),
+            Err(WupError::UnexpectedEof)
+        ));
+        // Must have rejected before consuming any of the 25 trailing descriptor bytes.
+        assert_eq!(cursor.len(), 25);
+
+        // 2. Minimum-size valid descriptor (1-char name `"a"`, 1-char href `"b"`, 0 deps)
+        //    encodes in 24 bytes (>= 22-byte lower bound) and decodes cleanly.
+        let (mut shell, _, _, shard_bytes) = sample_shell_and_shard();
+        shell.shards[0].name = "a".to_string();
+        shell.shards[0].href = "b".to_string();
+        shell.shards[0].byte_length = 1;
+        shell.shards[0].record_count = 1;
+        shell.shards[0].depends_on.clear();
+        let _ = shard_bytes;
+        let mut meta_bytes = Vec::new();
+        encode_shell_meta(&shell, &mut meta_bytes).expect("encode minimal meta");
+        let mut meta_cursor = meta_bytes.as_slice();
+        let decoded = decode_shell_meta(&mut meta_cursor).expect("decode minimal meta");
+        assert!(meta_cursor.is_empty());
+        assert_eq!(decoded.shards.len(), 1);
+        assert_eq!(decoded.shards[0].name, "a");
+        assert_eq!(decoded.shards[0].href, "b");
+        assert_eq!(decoded.shards[0].content_hash, shell.shards[0].content_hash);
     }
 }

@@ -74,7 +74,6 @@ pub fn run() -> Result<(), String> {
         "handler-lite",
         "handler-streaming",
         "handler-partial",
-        "handler-shards",
     ] {
         check_wasm_subset(subset)?;
     }

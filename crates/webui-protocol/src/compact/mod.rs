@@ -44,7 +44,7 @@ pub const PROTOCOL_SHARD_V2_MAGIC: [u8; 8] = *b"\x00WUSHD02";
 /// Current `WUP2` binary format version for monolithic `WUPR002` and shard `WUSHD02`.
 pub const PROTOCOL_V2_VERSION: u16 = 4;
 /// Current `WUP2` binary format version for route-split shell `WUSHL02`.
-pub const PROTOCOL_SHELL_V2_VERSION: u16 = 5;
+pub const PROTOCOL_SHELL_V2_VERSION: u16 = 6;
 
 // ── Section IDs (strictly ascending in WUP2 streams) ────────────────────
 pub(crate) const SEC_HEADER: u8 = 0x01;

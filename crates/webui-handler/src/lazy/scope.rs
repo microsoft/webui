@@ -95,9 +95,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
             &'protocol CompactBodyBlock,
             CompactOp,
         ),
-        #[cfg(feature = "shards")] resident: Option<
-            &'protocol crate::shards::store::ResidentSnapshot,
-        >,
+        resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
         target: &mut Scope<'protocol, 'state>,
     ) -> Result<()> {
         let (protocol, body, op) = source;
@@ -144,11 +142,7 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
         let owned = if !cond_id.is_none() {
             Some(OwnedValue::Bool(self.condition(body, cond_id)?))
         } else if !template_slot.is_none() {
-            #[cfg(feature = "shards")]
-            let rendered = self.template_attribute(protocol, resident, template_slot)?;
-            #[cfg(not(feature = "shards"))]
-            let rendered = self.template_attribute(protocol, template_slot)?;
-            match rendered {
+            match self.template_attribute(protocol, resident, template_slot)? {
                 Some(text) => Some(OwnedValue::from(text)),
                 None => {
                     record_absent_prop(target, prop_cow);
@@ -199,18 +193,12 @@ impl<'context, 'protocol, 'state> Values<'context, 'protocol, 'state> {
     fn template_attribute(
         &self,
         protocol: &CompactProtocol,
-        #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
+        resident: Option<&crate::shards::store::ResidentSnapshot>,
         slot: FragId,
     ) -> Result<Option<String>> {
-        #[cfg(feature = "shards")]
-        let resolved = crate::resolve_slot_body(protocol, resident, slot)?;
-        #[cfg(not(feature = "shards"))]
-        let resolved = crate::resolve_slot_body(protocol, slot)?;
-        let Some((tpl_body, local_slot)) = resolved else {
-            #[cfg(feature = "shards")]
+        let Some((tpl_body, local_slot)) = crate::resolve_slot_body(protocol, resident, slot)?
+        else {
             let name = crate::resolve_slot_name(protocol, resident, slot);
-            #[cfg(not(feature = "shards"))]
-            let name = crate::resolve_slot_name(protocol, slot);
             return Err(HandlerError::MissingFragment(name.unwrap_or("").to_owned()));
         };
         let ops = tpl_body.slot_ops(local_slot);

@@ -36,9 +36,7 @@ mod response_writer;
 pub mod route_handler;
 pub mod route_matcher;
 pub(crate) mod route_renderer;
-#[cfg(feature = "shards")]
 pub mod shards;
-#[cfg(feature = "shards")]
 pub use shards::{MissingShardError, PreparedShardRoute, ShardPlanMode, ShardRef};
 pub(crate) mod small_sort {
     pub(crate) use webui_state::small_sort::{
@@ -217,7 +215,6 @@ pub enum HandlerError {
 
     /// A sharded protocol render attempted to read a declared fragment whose
     /// owning shard is not currently resident.
-    #[cfg(feature = "shards")]
     MissingShard(Box<shards::MissingShardError>),
 }
 
@@ -255,7 +252,6 @@ impl fmt::Display for HandlerError {
             Self::DuplicateStreamingHeadStart => {
                 f.write_str("streaming protocol emitted duplicate `head_start` signals")
             }
-            #[cfg(feature = "shards")]
             Self::MissingShard(err) => write!(f, "{err}"),
         }
     }
@@ -1095,7 +1091,7 @@ impl<'protocol, 'state> BorrowedScope<'protocol, 'state> {
 /// Number of inline component bits tracked per render without hashing.
 const INLINE_RENDERED_COMPONENT_BITS: usize = 128;
 
-#[cfg(all(feature = "shards", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 #[cold]
 #[inline(never)]
 fn resolve_sharded_slot_body<'a>(
@@ -1112,14 +1108,14 @@ fn resolve_sharded_slot_body<'a>(
 #[inline]
 pub(crate) fn resolve_slot_body<'a>(
     protocol: &'a CompactProtocol,
-    #[cfg(feature = "shards")] resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    resident: Option<&'a crate::shards::store::ResidentSnapshot>,
     slot: FragId,
 ) -> Result<Option<(&'a webui_protocol::CompactBodyBlock, usize)>> {
-    #[cfg(all(feature = "shards", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(snap) = resident {
         return resolve_sharded_slot_body(protocol, snap, slot);
     }
-    #[cfg(all(feature = "shards", target_arch = "wasm32"))]
+    #[cfg(target_arch = "wasm32")]
     if let Some(snap) = resident {
         return snap.resolve_slot(protocol, slot);
     }
@@ -1138,10 +1134,9 @@ pub(crate) fn resolve_slot_body<'a>(
 #[inline]
 pub(crate) fn resolve_slot_name<'a>(
     protocol: &'a CompactProtocol,
-    #[cfg(feature = "shards")] resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    resident: Option<&'a crate::shards::store::ResidentSnapshot>,
     slot: FragId,
 ) -> Option<&'a str> {
-    #[cfg(feature = "shards")]
     if let Some(snap) = resident {
         return snap.slot_name(slot);
     }
@@ -1171,7 +1166,6 @@ pub(crate) struct WebUIProcessContext<'protocol, 'state, 'output> {
     /// executing (`&protocol.body` on monolithic/shell fragments, or the owning
     /// shard's body block on sharded fragments).
     pub(crate) body: &'protocol webui_protocol::CompactBodyBlock,
-    #[cfg(feature = "shards")]
     pub(crate) resident_shards: Option<&'protocol crate::shards::store::ResidentSnapshot>,
     /// Build-constant component asset style metadata serialized once when the
     /// runtime [`Protocol`] is created.
@@ -1393,15 +1387,11 @@ pub(crate) fn structural_signal_value(value: &str, flags: u8) -> Option<&str> {
 #[inline]
 pub(crate) fn plugin_fragment_id<'a>(
     protocol: &'a CompactProtocol,
-    #[cfg(feature = "shards")] resident: Option<&'a crate::shards::store::ResidentSnapshot>,
+    resident: Option<&'a crate::shards::store::ResidentSnapshot>,
     slot: FragId,
     buf: &'a mut [u8; 16],
 ) -> &'a str {
-    #[cfg(feature = "shards")]
-    let resolved = resolve_slot_name(protocol, resident, slot);
-    #[cfg(not(feature = "shards"))]
-    let resolved = resolve_slot_name(protocol, slot);
-    if let Some(name) = resolved {
+    if let Some(name) = resolve_slot_name(protocol, resident, slot) {
         return name;
     }
     let mut digits_buf = [0u8; 20];
@@ -1433,7 +1423,6 @@ pub(crate) fn write_interaction_marker(
     ) {
         context.writer.write(" data-webui-interaction")?;
     }
-    #[cfg(feature = "shards")]
     let has_root_virtual = if let Some(res) = context.resident_shards {
         res.directory
             .slot(tag)
@@ -1444,10 +1433,6 @@ pub(crate) fn write_interaction_marker(
                 != 0
         })
     };
-    #[cfg(not(feature = "shards"))]
-    let has_root_virtual = context.protocol.named_root(tag).is_some_and(|slot| {
-        (context.protocol.body.slot_flags(slot.0 as usize) & SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR) != 0
-    });
     if has_root_virtual {
         context.writer.write(" data-wv-list")?;
     }
@@ -1752,7 +1737,7 @@ pub(crate) fn push_component_attr_name(buffer: &mut String, name: &str) {
 #[inline(never)]
 pub(crate) fn collect_style_only_inlined_assets<'protocol>(
     protocol: &'protocol CompactProtocol,
-    #[cfg(feature = "shards")] resident: Option<&crate::shards::store::ResidentSnapshot>,
+    resident: Option<&crate::shards::store::ResidentSnapshot>,
     rendered_components: &HashSet<String>,
     component_styles: &crate::route_handler::BorrowedComponentStyleDelta<'_>,
     outputs: (
@@ -1767,13 +1752,10 @@ pub(crate) fn collect_style_only_inlined_assets<'protocol>(
             continue;
         };
         let tag = protocol.str(component.tag);
-        #[cfg(feature = "shards")]
         let has_frag = resident.map_or_else(
             || protocol.named_root(tag).is_some(),
             |r| r.directory.slot(tag).is_some(),
         );
-        #[cfg(not(feature = "shards"))]
-        let has_frag = protocol.named_root(tag).is_some();
         if has_frag {
             continue;
         }
@@ -3265,7 +3247,6 @@ fn borrowed_state_array<'state>(
 
 struct RenderTarget<'a> {
     protocol: &'a Protocol,
-    #[cfg(feature = "shards")]
     resident: Option<&'a shards::store::ResidentSnapshot>,
 }
 
@@ -3328,15 +3309,10 @@ impl WebUIHandler {
         start: usize,
         context: &mut WebUIProcessContext<'data, '_, '_>,
     ) -> Result<()> {
-        #[cfg(feature = "shards")]
-        let resolved = resolve_slot_body(context.protocol, context.resident_shards, slot)?;
-        #[cfg(not(feature = "shards"))]
-        let resolved = resolve_slot_body(context.protocol, slot)?;
-        let Some((body, local_slot)) = resolved else {
-            #[cfg(feature = "shards")]
+        let Some((body, local_slot)) =
+            resolve_slot_body(context.protocol, context.resident_shards, slot)?
+        else {
             let name = resolve_slot_name(context.protocol, context.resident_shards, slot);
-            #[cfg(not(feature = "shards"))]
-            let name = resolve_slot_name(context.protocol, slot);
             return Err(HandlerError::MissingFragment(name.unwrap_or("").to_owned()));
         };
         let prev_body = context.body;
@@ -3803,20 +3779,12 @@ impl WebUIHandler {
 
     pub(crate) fn ensure_request_route_chain(context: &mut WebUIProcessContext) {
         if context.route_chain.is_none() {
-            #[cfg(feature = "shards")]
             let plan = crate::route_handler::collect_route_chain_plan_with_resident(
                 context.protocol,
                 context.entry_id,
                 context.request_path,
                 context.route_index,
                 context.resident_shards,
-            );
-            #[cfg(not(feature = "shards"))]
-            let plan = crate::route_handler::collect_route_chain_plan(
-                context.protocol,
-                context.entry_id,
-                context.request_path,
-                context.route_index,
             );
             context.route_document_style_targets = plan.document_style_targets;
             context.route_chain = Some(plan.entries);
@@ -3942,7 +3910,6 @@ impl WebUIHandler {
 
     fn request_reachable_components(context: &WebUIProcessContext) -> Result<Vec<String>> {
         let Some(index) = context.prepared_protocol.lazy_index() else {
-            #[cfg(feature = "shards")]
             return Ok(route_handler::collect_reachable_with_lazy_and_resident(
                 context.protocol,
                 (context.entry_id, context.request_path),
@@ -3950,19 +3917,9 @@ impl WebUIHandler {
                 None,
                 context.resident_shards,
             ));
-            #[cfg(not(feature = "shards"))]
-            return Ok(
-                route_handler::collect_reachable_component_order_for_request(
-                    context.protocol,
-                    context.entry_id,
-                    context.request_path,
-                    context.route_index,
-                ),
-            );
         };
         let active = lazy::select(lazy::SelectionInput {
             protocol: context.protocol,
-            #[cfg(feature = "shards")]
             resident: context.resident_shards,
             index,
             state: context.state,
@@ -3971,21 +3928,12 @@ impl WebUIHandler {
             request_path: context.request_path,
             routes: context.route_index,
         })?;
-        #[cfg(feature = "shards")]
-        return Ok(route_handler::collect_reachable_with_lazy_and_resident(
+        Ok(route_handler::collect_reachable_with_lazy_and_resident(
             context.protocol,
             (context.entry_id, context.request_path),
             context.route_index,
             Some(&active),
             context.resident_shards,
-        ));
-        #[cfg(not(feature = "shards"))]
-        Ok(route_handler::collect_reachable_with_lazy(
-            context.protocol,
-            context.entry_id,
-            context.request_path,
-            context.route_index,
-            Some(&active),
         ))
     }
 
@@ -4224,10 +4172,7 @@ impl WebUIHandler {
                 .filter(|&i| i != u32::MAX);
             (id, idx)
         } else {
-            #[cfg(feature = "shards")]
             let name = resolve_slot_name(context.protocol, context.resident_shards, target);
-            #[cfg(not(feature = "shards"))]
-            let name = resolve_slot_name(context.protocol, target);
             let id = name.unwrap_or("");
             let idx = context.component_index.get(id).copied();
             (id, idx)
@@ -4683,7 +4628,6 @@ impl WebUIHandler {
         let frag_id = if (context.plugin_hooks & PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0 {
             plugin_fragment_id(
                 context.protocol,
-                #[cfg(feature = "shards")]
                 context.resident_shards,
                 for_loop.target,
                 &mut id_buf,
@@ -4801,7 +4745,6 @@ impl WebUIHandler {
         let frag_id = if (context.plugin_hooks & PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0 {
             plugin_fragment_id(
                 context.protocol,
-                #[cfg(feature = "shards")]
                 context.resident_shards,
                 for_loop.target,
                 &mut id_buf,
@@ -5222,7 +5165,6 @@ impl WebUIHandler {
                 if context.has_style_only_inlined && (has_link_strategy || has_module_strategy) {
                     collect_style_only_inlined_assets(
                         context.protocol,
-                        #[cfg(feature = "shards")]
                         context.resident_shards,
                         &context.rendered_components,
                         &component_styles,
@@ -5411,7 +5353,6 @@ impl WebUIHandler {
         let frag_id = if lazy || (context.plugin_hooks & PLUGIN_HOOK_CONTROL_FLOW_NAME) != 0 {
             plugin_fragment_id(
                 context.protocol,
-                #[cfg(feature = "shards")]
                 context.resident_shards,
                 target,
                 &mut id_buf,
@@ -5682,15 +5623,10 @@ impl WebUIHandler {
         context: &mut WebUIProcessContext,
         buffer: Option<String>,
     ) -> Result<String> {
-        #[cfg(feature = "shards")]
-        let resolved = resolve_slot_body(context.protocol, context.resident_shards, template_slot)?;
-        #[cfg(not(feature = "shards"))]
-        let resolved = resolve_slot_body(context.protocol, template_slot)?;
-        let Some((tpl_body, local_slot)) = resolved else {
-            #[cfg(feature = "shards")]
+        let Some((tpl_body, local_slot)) =
+            resolve_slot_body(context.protocol, context.resident_shards, template_slot)?
+        else {
             let name = resolve_slot_name(context.protocol, context.resident_shards, template_slot);
-            #[cfg(not(feature = "shards"))]
-            let name = resolve_slot_name(context.protocol, template_slot);
             return Err(missing_attribute_template_error(name.unwrap_or("")));
         };
         let ops = tpl_body.slot_ops(local_slot);
@@ -5761,7 +5697,6 @@ impl WebUIHandler {
         options: &RenderOptions<'a>,
         writer: &'a mut dyn ResponseWriter,
     ) -> Result<()> {
-        #[cfg(feature = "shards")]
         if let Some(snapshot) = protocol.snapshot_for_route(
             options.entry_id,
             options.request_path,
@@ -5782,7 +5717,6 @@ impl WebUIHandler {
         self.render_state_inner(
             RenderTarget {
                 protocol,
-                #[cfg(feature = "shards")]
                 resident: None,
             },
             state,
@@ -5791,7 +5725,6 @@ impl WebUIHandler {
         )
     }
 
-    #[cfg(feature = "shards")]
     pub(crate) fn render_with_snapshot<'a, S: StateSource + ?Sized>(
         &self,
         target: (&'a Protocol, &'a shards::store::ResidentSnapshot),
@@ -5829,7 +5762,6 @@ impl WebUIHandler {
         let (state, root_json_value) = state;
         protocol.ensure_style_metadata()?;
         let document = protocol.protocol();
-        #[cfg(feature = "shards")]
         let entry_resolved = if let Some(res) = target.resident {
             res.resolve_by_id(document, options.entry_id)?
         } else {
@@ -5840,13 +5772,6 @@ impl WebUIHandler {
                     .map(|(b, l)| (s, b, l))
             })
         };
-        #[cfg(not(feature = "shards"))]
-        let entry_resolved = document.named_root(options.entry_id).and_then(|s| {
-            resolve_slot_body(document, s)
-                .ok()
-                .flatten()
-                .map(|(b, l)| (s, b, l))
-        });
         let Some((entry_slot, entry_body, entry_local)) = entry_resolved else {
             return Err(HandlerError::MissingFragment(options.entry_id.to_string()));
         };
@@ -5885,7 +5810,6 @@ impl WebUIHandler {
             prepared_protocol: protocol,
             protocol: document,
             body: entry_body,
-            #[cfg(feature = "shards")]
             resident_shards: target.resident,
             component_asset_style_manifest,
             component_asset_style_links: protocol.component_asset_style_links(),
@@ -8330,7 +8254,6 @@ mod tests {
         let state = test_json!({"href": "https://global.example"});
         let active = lazy::select(lazy::SelectionInput {
             protocol: protocol.protocol(),
-            #[cfg(feature = "shards")]
             resident: None,
             index: lazy_index,
             state: state.as_state_ref(),
@@ -8347,7 +8270,6 @@ mod tests {
         let empty_state = test_json!({"missingUrl": ""});
         let active_empty = lazy::select(lazy::SelectionInput {
             protocol: protocol.protocol(),
-            #[cfg(feature = "shards")]
             resident: None,
             index: lazy_index,
             state: empty_state.as_state_ref(),

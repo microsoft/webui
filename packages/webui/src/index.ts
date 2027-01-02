@@ -528,7 +528,7 @@ export class Protocol {
     return this.#native.tokens();
   }
 
-  /** Load a route-split protocol shell envelope (`shell.<64-hex>.bin`). */
+  /** Load a route-split protocol shell envelope (`shell.<32-hex>.bin`). */
   static fromShell(shellData: Buffer, options?: ProtocolOptions): Protocol {
     const addon = loadAddon();
     const Ctor = addon.Protocol;
@@ -551,7 +551,7 @@ export class Protocol {
     return this.#native.buildId?.() ?? "";
   }
 
-  /** Verify SHA-256 + directory integrity and load one shard binary (idempotent). */
+  /** Verify 128-bit integrity digest (`mmh3-128`) + directory integrity and load one shard binary (idempotent). */
   loadShard(shardId: number, shardData: Buffer): void {
     if (typeof this.#native.loadShard !== "function") {
       throw new Error(`[webui] Native addon does not support loadShard(). ${addonInstallHelp()}`);

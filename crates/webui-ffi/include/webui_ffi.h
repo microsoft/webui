@@ -227,7 +227,7 @@ webui_protocol_t *webui_protocol_create(const uint8_t *protocol_data, uintptr_t 
 void webui_protocol_destroy(webui_protocol_t *protocol_ptr);
 
 /**
- * Create a sharded WebUI protocol handle from a `shell.<64-hex>.bin` envelope.
+ * Create a sharded WebUI protocol handle from a `shell.<32-hex>.bin` envelope.
  *
  * Destroy the returned handle with [`webui_protocol_destroy`]. Returns `NULL`
  * on error; call [`webui_last_error`] for details.
@@ -239,8 +239,8 @@ void webui_protocol_destroy(webui_protocol_t *protocol_ptr);
 webui_protocol_t *webui_protocol_create_from_shell(const uint8_t *shell_data, uintptr_t shell_len);
 
 /**
- * Verify SHA-256 + directory integrity and load one shard binary into a
- * sharded protocol handle (idempotent).
+ * Verify 128-bit integrity digest (`mmh3-128`) + directory integrity and load
+ * one shard binary into a sharded protocol handle (idempotent).
  *
  * Returns `0` on success, or `-1` on error (inspect [`webui_last_error`]).
  *

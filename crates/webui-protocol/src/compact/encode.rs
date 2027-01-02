@@ -835,7 +835,6 @@ impl<'a> LowerBodyCtx<'a> {
 
 /// Output of [`lower_sharded_protocol`]: the shell catalog+body, per-shard
 /// self-contained [`CompactBodyBlock`]s, and the exact global route index map.
-#[cfg(feature = "shards")]
 pub(crate) struct LoweredShardedProtocol {
     pub(crate) catalog: CompactProtocol,
     pub(crate) shell_global_slots: Vec<u32>,
@@ -850,13 +849,19 @@ pub(crate) struct LoweredShardedProtocol {
 /// (catalog + shell-owned fragments) and one self-contained [`CompactBodyBlock`]
 /// per non-shell shard, preserving global `FragId`, `CompId`, `Route`, and
 /// `Boundary` indices across all shards.
-#[cfg(feature = "shards")]
 pub(crate) fn lower_sharded_protocol(
     ir: &WebUIProtocol,
     sorted_ids: &[String],
     owner_shard_id: &[u32],
     shard_count: usize,
 ) -> std::result::Result<LoweredShardedProtocol, WupError> {
+    if sorted_ids.len() != owner_shard_id.len()
+        || owner_shard_id
+            .iter()
+            .any(|&owner| (owner as usize) > shard_count)
+    {
+        return Err(WupError::InvalidStructure);
+    }
     let mut frag_slots: HashMap<&str, FragId> = HashMap::with_capacity(sorted_ids.len());
     for (i, id) in sorted_ids.iter().enumerate() {
         let slot = u32::try_from(i).map_err(|_| WupError::VarintOverflow)?;
@@ -1113,7 +1118,6 @@ pub(crate) fn lower_sharded_protocol(
 
 /// Like `count_fragment_list_strings`, excluding `Route`/`Boundary` metadata
 /// strings which live in the shell's global `StringPool`.
-#[cfg(feature = "shards")]
 fn count_fragment_list_strings_body_only(list: &FragmentList, spb: &mut StringPoolBuilder) {
     for item in &list.fragments {
         match item.fragment.as_ref() {
@@ -1413,10 +1417,25 @@ pub(crate) fn encode_body_block(
         write_varint(id.0, out);
     }
 
+    if (!body.slot_offsets.is_empty() && body.slot_offsets.len() != body.slot_flags.len() + 1)
+        || (body.slot_offsets.is_empty() && !body.slot_flags.is_empty())
+    {
+        return Err(WupError::InvalidStructure);
+    }
+    if let Some(&last_off) = body.slot_offsets.last() {
+        if last_off as usize != body.ops.len() {
+            return Err(WupError::InvalidStructure);
+        }
+    } else if !body.ops.is_empty() {
+        return Err(WupError::InvalidStructure);
+    }
     let slot_count = u32::try_from(body.slot_count()).map_err(|_| WupError::VarintOverflow)?;
     write_varint(slot_count, out);
     for pair in body.slot_offsets.windows(2) {
-        write_varint(pair[1] - pair[0], out);
+        let len = pair[1]
+            .checked_sub(pair[0])
+            .ok_or(WupError::InvalidStructure)?;
+        write_varint(len, out);
     }
     out.extend_from_slice(&body.slot_flags);
 
@@ -1431,9 +1450,19 @@ pub(crate) fn encode_body_block(
         .map_err(|_| WupError::VarintOverflow)?;
     write_varint(cond_count, out);
     if cond_count > 0 {
+        if body
+            .cond_offsets
+            .last()
+            .is_none_or(|&end| end as usize > body.cond_tape.len())
+        {
+            return Err(WupError::InvalidStructure);
+        }
         write_bytes_with_len(&body.cond_tape, out)?;
         for pair in body.cond_offsets.windows(2) {
-            write_varint(pair[1] - pair[0], out);
+            let len = pair[1]
+                .checked_sub(pair[0])
+                .ok_or(WupError::InvalidStructure)?;
+            write_varint(len, out);
         }
     }
 
@@ -1481,8 +1510,14 @@ fn encode_op(
             write_varint(if comp.is_none() { 0 } else { comp.0 + 1 }, out);
         }
         CompactOp::ForLoop(idx) => {
-            let fl = body.for_loops[idx as usize];
+            let fl = *body
+                .for_loops
+                .get(idx as usize)
+                .ok_or(WupError::OutOfBoundsId)?;
             let is_virtual = fl.virtual_config != u32::MAX;
+            if is_virtual && (fl.virtual_config as usize) >= body.virtual_configs.len() {
+                return Err(WupError::OutOfBoundsId);
+            }
             codes.push(if is_virtual { OP_FOR_VIRTUAL } else { OP_FOR });
             write_varint(fl.item.0, out);
             write_varint(fl.collection.0, out);
@@ -1515,7 +1550,10 @@ fn encode_op(
             }
         }
         CompactOp::AttributeExt(idx) => {
-            let ext = body.attr_ext[idx as usize];
+            let ext = *body
+                .attr_ext
+                .get(idx as usize)
+                .ok_or(WupError::OutOfBoundsId)?;
             let mut wf = ext.flags & 0x0f;
             if !ext.value.is_empty() {
                 wf |= ATTR_WIRE_HAS_VALUE;

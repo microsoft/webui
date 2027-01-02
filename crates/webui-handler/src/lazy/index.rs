@@ -103,7 +103,6 @@ impl LazyIndex {
     /// Construct a [`LazyIndex`] from precomputed global `HAS_LAZY`/`HAS_OUTLET`
     /// flags only (for zero-clone sharded protocols; per-slot steps compile lazily
     /// on first visit from the resident shard's fragment body).
-    #[cfg(feature = "shards")]
     pub(crate) fn from_flags_only(flags: &[u8]) -> Self {
         let steps = (0..flags.len()).map(|_| OnceLock::new()).collect();
         Self {

@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Feature-gated route-split protocol sharding types, shared global-fact
+//! Route-split protocol sharding types, shared global-fact
 //! extraction, and route-dependency planning.
 
 pub mod planner;
@@ -23,7 +23,7 @@ pub struct ShardRef<'a> {
     pub name: &'a str,
     /// Output-root-relative POSIX path to the immutable shard binary.
     pub href: &'a str,
-    /// Full `"sha256:<64-hex>"` content digest of the complete shard binary.
+    /// Full `"mmh3-128:<32-hex>"` integrity digest of the complete shard binary.
     pub content_hash: &'a str,
     /// Exact byte length of the shard binary.
     pub byte_length: u32,

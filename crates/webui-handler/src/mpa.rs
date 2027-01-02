@@ -160,7 +160,6 @@ pub fn collect_mpa_route_patterns(protocol: &WebUIProtocol, entry_id: &str) -> M
 
 /// Collect MPA route patterns directly from a sharded protocol's shell directory
 /// and global `CompactProtocol::routes` table.
-#[cfg(feature = "shards")]
 #[must_use]
 pub(crate) fn collect_mpa_route_patterns_from_directory(
     directory: &crate::shards::planner::ShardDirectory,

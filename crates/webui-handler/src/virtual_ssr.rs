@@ -765,7 +765,6 @@ impl WebUIHandler {
         let for_name = if context.plugin.is_some() {
             crate::plugin_fragment_id(
                 context.protocol,
-                #[cfg(feature = "shards")]
                 context.resident_shards,
                 spec.for_loop.target,
                 &mut id_buf,

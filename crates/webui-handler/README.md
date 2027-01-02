@@ -76,7 +76,10 @@ traversal still requires a unique string or numeric `key`.
 ## Cargo features
 
 By default, `microsoft-webui-handler` enables `streaming-tape`,
-`fast-plugins`, `compiler-ir`, `derive`, and `serde-json`.
+`fast-plugins`, `compiler-ir`, `derive`, and `serde-json`. Route-split protocol
+sharding (`Protocol::from_shell_bytes`, `prepare_shard_route`, `load_shard`,
+`evict_shard`) is always available with zero extra dependencies and does not
+require a Cargo feature flag.
 
 - `serde-json` *(default)*: Enables `serde` and `serde_json::Value` host APIs
   (`Protocol::render_partial`, `Protocol::prepare_partial`, and `Value`-backed
@@ -89,8 +92,6 @@ By default, `microsoft-webui-handler` enables `streaming-tape`,
   across streaming steps.
 - `fast-plugins` *(default)*: Includes FAST v2/v3 hydration marker plugins.
 - `derive` *(default)*: Re-exports `#[derive(WebUIState)]`.
-- `shards`: Enables opt-in route-split protocol sharding (`Protocol::from_shell_bytes`,
-  `prepare_shard_route`, `load_shard`, `evict_shard`).
 - `packs`: Build-time content-addressed lazy-region packs (implies `serde-json`).
 - `slim-core`: Opt-out size profile used by `microsoft-webui-wasm`'s
   `handler-core` build; ordinary `default-features = false` hosts keep full SSR

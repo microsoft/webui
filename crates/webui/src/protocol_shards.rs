@@ -4,8 +4,8 @@
 //! Deterministic build-time route-group sharding for finalized [`WebUIProtocol`]
 //! artifacts.
 //!
-//! Emits a versioned [`ProtocolShell`] (`shell.<64-hex>.bin`), independently
-//! loadable [`ProtocolShard`] binaries (`shard.<name>.<64-hex>.bin`), and a
+//! Emits a versioned [`ProtocolShell`] (`shell.<32-hex>.bin`), independently
+//! loadable [`ProtocolShard`] binaries (`shard.<name>.<32-hex>.bin`), and a
 //! bootstrap JSON manifest (`shards.json`) alongside the unchanged monolithic
 //! `protocol.bin`.
 
@@ -19,7 +19,7 @@ use webui_handler::shards::{
 };
 use webui_protocol::shards::{
     encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, lower_sharded_ir,
-    measure_shell_section_bytes, sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+    measure_shell_section_bytes, shard_hash_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
 };
 use webui_protocol::{
     web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
@@ -105,11 +105,11 @@ impl Default for ProtocolShardOptions {
 /// One emitted binary protocol artifact (shell or monolithic metadata).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolArtifact {
-    /// Basename inside [`ProtocolShardsOutput::out_dir`] (e.g. `"shell.<64-hex>.bin"`).
+    /// Basename inside [`ProtocolShardsOutput::out_dir`] (e.g. `"shell.<32-hex>.bin"`).
     pub file_name: String,
-    /// Output-root-relative POSIX path (e.g. `"protocol-shards/shell.<64-hex>.bin"`).
+    /// Output-root-relative POSIX path (e.g. `"protocol-shards/shell.<32-hex>.bin"`).
     pub href: String,
-    /// Full `"sha256:<64-hex>"` digest of [`Self::bytes`].
+    /// Full `"mmh3-128:<32-hex>"` integrity digest of [`Self::bytes`].
     pub content_hash: String,
     /// Byte length of [`Self::bytes`].
     pub byte_length: usize,
@@ -128,7 +128,7 @@ pub struct ProtocolShardArtifact {
     pub file_name: String,
     /// Output-root-relative POSIX path.
     pub href: String,
-    /// Full `"sha256:<64-hex>"` digest of [`Self::bytes`].
+    /// Full `"mmh3-128:<32-hex>"` integrity digest of [`Self::bytes`].
     pub content_hash: String,
     /// Byte length of [`Self::bytes`].
     pub byte_length: usize,
@@ -156,7 +156,7 @@ pub struct OfflineRouteRecipe {
 pub struct ProtocolShardsReport {
     /// Finalized monolithic `protocol.bin` byte length.
     pub monolithic_bytes: usize,
-    /// Emitted `shell.<64-hex>.bin` byte length.
+    /// Emitted `shell.<32-hex>.bin` byte length.
     pub shell_bytes: usize,
     /// Serialized byte length of `ProtocolShell.catalog` (global metadata).
     pub shell_catalog_bytes: usize,
@@ -335,7 +335,7 @@ pub fn partition_protocol(
         }
     }
 
-    // Serialize each non-shell shard deterministically (`WUSHD02`) and compute full SHA-256 digests.
+    // Serialize each non-shell shard deterministically (`WUSHD02`) and compute 128-bit integrity digests.
     let mut shard_artifacts = Vec::with_capacity(shard_count);
     let mut descriptors = Vec::with_capacity(shard_count);
     let mut shard_sizes = BTreeMap::new();
@@ -359,8 +359,10 @@ pub fn partition_protocol(
             body,
         };
         let bytes = encode_protocol_shard_deterministic(&shard_msg)?;
-        let digest_hex = sha256_hex(&bytes);
-        let content_hash = sha256_prefixed(&bytes);
+        let content_hash = shard_hash_prefixed(&bytes);
+        let digest_hex = content_hash
+            .strip_prefix("mmh3-128:")
+            .unwrap_or(content_hash.as_str());
         let byte_length = bytes.len();
         let file_name = format!("shard.{name}.{digest_hex}.bin");
         let href = format!("{out_dir}/{file_name}");
@@ -429,8 +431,10 @@ pub fn partition_protocol(
         .saturating_sub(shell_catalog_bytes)
         .saturating_sub(shell_bodies_bytes);
 
-    let shell_digest_hex = sha256_hex(&shell_bytes_vec);
-    let shell_content_hash = sha256_prefixed(&shell_bytes_vec);
+    let shell_content_hash = shard_hash_prefixed(&shell_bytes_vec);
+    let shell_digest_hex = shell_content_hash
+        .strip_prefix("mmh3-128:")
+        .unwrap_or(shell_content_hash.as_str());
     let shell_file_name = format!("shell.{shell_digest_hex}.bin");
     let shell_href = format!("{out_dir}/{shell_file_name}");
 
@@ -458,7 +462,7 @@ pub fn partition_protocol(
     let route_hints = build_route_shard_hints(&dir, &shell_msg.catalog, entry_slot, &routes);
 
     let manifest = ManifestJson {
-        schema: "webui.protocol-shards/v1",
+        schema: "webui.protocol-shards/v2",
         build_id: &protocol.build_id,
         entry: entry_id,
         shell: ManifestArtifactJson {
@@ -683,12 +687,17 @@ fn normalize_and_validate_options(
     if out_dir.is_empty()
         || out_dir.contains('\\')
         || out_dir.contains('\0')
-        || out_dir
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || out_dir.split('/').any(|seg| {
+            seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || !seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
     {
         return Err(WebUIError::InvalidBuildOptions(format!(
-            "invalid protocol shard output directory `{}`",
+            "invalid protocol shard output directory `{}` (path segments must use ASCII alphanumeric, `-`, `_`, or `.` characters)",
             options.out_dir
         )));
     }
@@ -1392,7 +1401,7 @@ mod tests {
         let catalog = &decoded_shell.catalog;
         assert_eq!(catalog.build_id.as_ref(), result.protocol.build_id.as_str());
 
-        // Every shard decodes & passes SHA-256 + directory-edge validation, covering 100% of fragments.
+        // Every shard decodes & passes 128-bit digest + directory-edge validation, covering 100% of fragments.
         let mut seen_fragment_ids: HashSet<String> = HashSet::new();
         for (local_idx, &global_slot) in decoded_shell.shell_global_slots.iter().enumerate() {
             let id = &decoded_shell.directory[global_slot as usize].fragment_id;
@@ -1487,7 +1496,14 @@ mod tests {
                 .expect("read shards.json");
         let manifest: serde_json::Value =
             serde_json::from_str(&manifest_text).expect("parse shards.json");
-        assert_eq!(manifest["schema"], "webui.protocol-shards/v1");
+        assert_eq!(manifest["schema"], "webui.protocol-shards/v2");
+        assert!(
+            manifest["shell"]["contentHash"]
+                .as_str()
+                .is_some_and(|h| h.starts_with("mmh3-128:") && h.len() == 41),
+            "expected mmh3-128 contentHash, got: {}",
+            manifest["shell"]["contentHash"]
+        );
         let shell_href = manifest["shell"]["href"].as_str().expect("shell href");
         assert!(out.path().join(shell_href).is_file());
         let shard_names: Vec<&str> = manifest["shards"]
@@ -1612,5 +1628,188 @@ mod tests {
             "expected `/mail/compose` hint, got: {:?}",
             shards_out.route_hints
         );
+    }
+
+    #[test]
+    fn rejects_url_unsafe_out_dir_and_preserves_nested_outlet_params_and_residency() {
+        let dir = TempDir::new().expect("tempdir");
+        // `aaa-mail-page` sorts lexicographically BEFORE `index.html`, ensuring
+        // global slot != shell-local slot (regression for collect_nested_route_params),
+        // and `<outlet>` lives inside nested `<layout-frame>` (regression for planner).
+        let files = [
+            (
+                "index.html",
+                concat!(
+                    "<!DOCTYPE html><html><head><title>App</title></head><body>",
+                    "<route path=\"/\" component=\"app-shell\">",
+                    "<route path=\"/mail/:folderId\" component=\"aaa-mail-page\"></route>",
+                    "<route path=\"/settings\" component=\"settings-page\"></route>",
+                    "</route></body></html>",
+                ),
+            ),
+            (
+                "app-shell.html",
+                "<template><layout-frame></layout-frame></template>",
+            ),
+            (
+                "layout-frame.html",
+                "<template><main><outlet></outlet></main></template>",
+            ),
+            ("aaa-mail-page.html", "<template><p>Mail</p></template>"),
+            ("settings-page.html", "<template><p>Settings</p></template>"),
+        ];
+        for (name, content) in files {
+            fs::write(dir.path().join(name), content).expect("write fixture");
+        }
+
+        // URL-special characters in `out_dir` must be rejected at build time.
+        for bad_dir in ["my#build", "my?build", "bad space", "a%20b"] {
+            assert!(
+                build(BuildOptions {
+                    app_dir: dir.path().to_path_buf(),
+                    plugin: Some(Plugin::WebUI),
+                    protocol_shards: Some(ProtocolShardOptions {
+                        out_dir: bad_dir.to_string(),
+                        ..ProtocolShardOptions::default()
+                    }),
+                    ..BuildOptions::default()
+                })
+                .is_err(),
+                "expected `{bad_dir}` to be rejected"
+            );
+        }
+
+        let built = build(BuildOptions {
+            app_dir: dir.path().to_path_buf(),
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            protocol_shards: Some(ProtocolShardOptions::default()),
+            ..BuildOptions::default()
+        })
+        .expect("build nested outlet app");
+        let shards_out = built.protocol_shards.as_ref().expect("shards");
+        let sharded =
+            webui_handler::Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("shell");
+
+        // Issue #11: Nested `<layout-frame><outlet></outlet></layout-frame>` must still
+        // report `mail` as missing for `/mail/inbox` in both Buffered and Streaming modes.
+        let missing_buf = sharded
+            .missing_shards_for_route("index.html", "/mail/inbox", ShardPlanMode::Buffered)
+            .expect("plan buffered");
+        assert!(
+            missing_buf.iter().any(|s| s.name == "mail"),
+            "expected nested outlet to require `mail` shard, got: {missing_buf:?}"
+        );
+        let missing_stream = sharded
+            .missing_shards_for_route("index.html", "/mail/inbox", ShardPlanMode::Streaming)
+            .expect("plan streaming");
+        assert!(
+            missing_stream.iter().any(|s| s.name == "mail"),
+            "expected nested outlet streaming plan to require `mail` shard, got: {missing_stream:?}"
+        );
+
+        // Issue #12: `collect_nested_route_params` must extract `:folderId` even when
+        // `aaa-mail-page` sorts before `index.html` (global slot != shell-local slot).
+        let params = webui_handler::route_handler::collect_nested_route_params(
+            &sharded,
+            "index.html",
+            "/mail/inbox",
+        );
+        assert_eq!(params.get("folderId").map(String::as_str), Some("inbox"));
+
+        // Issue #10: Failed admission of another shard must NOT evict a working resident shard.
+        let mail_art = shards_out
+            .shards
+            .iter()
+            .find(|s| s.name == "mail")
+            .expect("mail shard");
+        let settings_art = shards_out
+            .shards
+            .iter()
+            .find(|s| s.name == "settings")
+            .expect("settings shard");
+        sharded.set_max_loaded_shards(Some(1));
+        sharded
+            .load_shard(mail_art.id, &mail_art.bytes)
+            .expect("load mail");
+        assert_eq!(sharded.loaded_shards(), vec![mail_art.id]);
+
+        let mut bad_settings = settings_art.bytes.clone();
+        bad_settings[0] ^= 0xff;
+        assert!(sharded.load_shard(settings_art.id, &bad_settings).is_err());
+        assert_eq!(
+            sharded.loaded_shards(),
+            vec![mail_art.id],
+            "failed shard admission must not evict resident mail shard"
+        );
+    }
+
+    #[test]
+    fn sharded_route_params_match_monolith_for_separated_siblings_and_lazy_if_routes() {
+        let dir = TempDir::new().expect("tempdir");
+        let files = [
+            (
+                "index.html",
+                concat!(
+                    "<!DOCTYPE html><html><head><title>Parity</title></head><body>",
+                    "<route path=\"/users/:id\" component=\"user-detail\"></route>",
+                    "<div class=\"sep\"></div>",
+                    "<route path=\"/users/settings\" component=\"user-settings\"></route>",
+                    "<if condition=\"showExtra\" lazy>",
+                    "<route path=\"/extra/:slug\" component=\"extra-page\"></route>",
+                    "</if></body></html>",
+                ),
+            ),
+            ("user-detail.html", "<template><p>User</p></template>"),
+            ("user-settings.html", "<template><p>Settings</p></template>"),
+            ("extra-page.html", "<template><p>Extra</p></template>"),
+        ];
+        for (name, content) in files {
+            fs::write(dir.path().join(name), content).expect("write fixture");
+        }
+
+        let built = build(BuildOptions {
+            app_dir: dir.path().to_path_buf(),
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            protocol_shards: Some(ProtocolShardOptions::default()),
+            ..BuildOptions::default()
+        })
+        .expect("build parity fixture");
+        let shards_out = built.protocol_shards.as_ref().expect("shards");
+        let monolith = webui_handler::Protocol::from_bytes(&built.protocol_bytes).expect("mono");
+        let sharded =
+            webui_handler::Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("shell");
+
+        for path in ["/users/settings", "/users/42", "/extra/hello"] {
+            let mono_params = webui_handler::route_handler::collect_nested_route_params(
+                &monolith,
+                "index.html",
+                path,
+            );
+            let shard_params = webui_handler::route_handler::collect_nested_route_params(
+                &sharded,
+                "index.html",
+                path,
+            );
+            assert_eq!(shard_params, mono_params, "param parity mismatch on {path}");
+        }
+        let settings_params = webui_handler::route_handler::collect_nested_route_params(
+            &sharded,
+            "index.html",
+            "/users/settings",
+        );
+        assert!(
+            !settings_params.contains_key("id"),
+            "literal /users/settings must beat separated /users/:id: {settings_params:?}"
+        );
+        let extra_params = webui_handler::route_handler::collect_nested_route_params(
+            &sharded,
+            "index.html",
+            "/extra/hello",
+        );
+        assert_eq!(extra_params.get("slug").map(String::as_str), Some("hello"));
     }
 }

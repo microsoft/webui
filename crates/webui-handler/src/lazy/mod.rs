@@ -9,8 +9,6 @@ use crate::{
     ScopeEntry, VisibleLoopScope,
 };
 use index::Step;
-#[cfg(not(feature = "shards"))]
-use index::HAS_LAZY;
 use scope::{Scope, Values};
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -18,9 +16,7 @@ use webui_protocol::compact::{CompactRoute, SLOT_FLAG_HAS_ROUTES};
 use webui_protocol::{CompactOp, CompactProtocol, FragId};
 use webui_state::{StateArrayRef, StateRef};
 
-pub(crate) use index::LazyIndex;
-#[cfg(feature = "shards")]
-pub(crate) use index::{HAS_LAZY, HAS_OUTLET};
+pub(crate) use index::{LazyIndex, HAS_LAZY, HAS_OUTLET};
 pub(crate) type LazySelection<'a> = HashSet<&'a str>;
 
 pub(crate) const MAX_PLAN_STEPS: usize = 1_000_000;
@@ -28,7 +24,6 @@ pub(crate) const MAX_PLAN_DEPTH: usize = 1024;
 
 pub(crate) struct SelectionInput<'protocol, 'state> {
     pub(crate) protocol: &'protocol CompactProtocol,
-    #[cfg(feature = "shards")]
     pub(crate) resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
     pub(crate) index: &'protocol LazyIndex,
     pub(crate) state: StateRef<'state>,
@@ -79,14 +74,11 @@ struct Selection<'protocol, 'state> {
 pub(crate) fn select<'protocol>(
     input: SelectionInput<'protocol, '_>,
 ) -> Result<LazySelection<'protocol>> {
-    #[cfg(feature = "shards")]
     let entry_slot = if let Some(snap) = input.resident {
         snap.directory.slot(input.entry).map(FragId)
     } else {
         input.protocol.named_root(input.entry)
     };
-    #[cfg(not(feature = "shards"))]
-    let entry_slot = input.protocol.named_root(input.entry);
     let slot = entry_slot
         .ok_or_else(|| HandlerError::MissingFragment(input.entry.to_owned()))?
         .0 as usize;
@@ -129,15 +121,9 @@ impl<'protocol, 'state> Selection<'protocol, 'state> {
         slot: usize,
     ) -> Result<(&'protocol webui_protocol::CompactBodyBlock, usize)> {
         let fid = FragId(u32::try_from(slot).unwrap_or(u32::MAX));
-        #[cfg(feature = "shards")]
         let resolved = crate::resolve_slot_body(self.input.protocol, self.input.resident, fid)?;
-        #[cfg(not(feature = "shards"))]
-        let resolved = crate::resolve_slot_body(self.input.protocol, fid)?;
         resolved.ok_or_else(|| {
-            #[cfg(feature = "shards")]
             let name = crate::resolve_slot_name(self.input.protocol, self.input.resident, fid);
-            #[cfg(not(feature = "shards"))]
-            let name = crate::resolve_slot_name(self.input.protocol, fid);
             HandlerError::MissingFragment(name.unwrap_or("").to_owned())
         })
     }
@@ -269,15 +255,11 @@ impl<'protocol, 'state> Selection<'protocol, 'state> {
                 }
                 let mut scope = Scope::new(self.loops.len());
                 for &op in &ops[attr_start as usize..attr_end as usize] {
-                    #[cfg(feature = "shards")]
                     self.values().attribute_op(
                         (protocol, body, op),
                         self.input.resident,
                         &mut scope,
                     )?;
-                    #[cfg(not(feature = "shards"))]
-                    self.values()
-                        .attribute_op((protocol, body, op), &mut scope)?;
                 }
                 self.component(target_idx, scope)
             }
@@ -291,11 +273,9 @@ impl<'protocol, 'state> Selection<'protocol, 'state> {
                 }
                 if self.values().condition(body, cond)? {
                     if lazy {
-                        #[cfg(feature = "shards")]
-                        let name = crate::resolve_slot_name(protocol, self.input.resident, target);
-                        #[cfg(not(feature = "shards"))]
-                        let name = crate::resolve_slot_name(protocol, target);
-                        if let Some(name) = name {
+                        if let Some(name) =
+                            crate::resolve_slot_name(protocol, self.input.resident, target)
+                        {
                             self.active.insert(name);
                         }
                     }

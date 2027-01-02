@@ -116,6 +116,16 @@ pub mod mpa {
 
     #[must_use]
     #[inline]
+    pub(crate) fn collect_mpa_route_patterns_from_directory(
+        _directory: &crate::shards::planner::ShardDirectory,
+        _catalog: &CompactProtocol,
+        _entry_id: &str,
+    ) -> MpaRoutePatterns {
+        MpaRoutePatterns::default()
+    }
+
+    #[must_use]
+    #[inline]
     pub(crate) fn collect_mpa_route_patterns_compact(
         _protocol: &CompactProtocol,
         _entry_slot: FragId,
@@ -185,6 +195,9 @@ pub(crate) mod lazy {
     use webui_protocol::CompactProtocol;
     use webui_state::StateRef;
 
+    pub(crate) const HAS_LAZY: u8 = 1 << 0;
+    pub(crate) const HAS_OUTLET: u8 = 1 << 1;
+
     pub(crate) type LazySelection<'a> = HashSet<&'a str>;
 
     pub(crate) struct LazyIndex;
@@ -196,6 +209,11 @@ pub(crate) mod lazy {
         }
 
         #[inline]
+        pub(crate) fn from_flags_only(_flags: &[u8]) -> Self {
+            Self
+        }
+
+        #[inline]
         pub(crate) fn relevant(&self, _slot: usize, _streaming: bool) -> bool {
             false
         }
@@ -204,7 +222,6 @@ pub(crate) mod lazy {
     #[allow(dead_code)]
     pub(crate) struct SelectionInput<'protocol, 'state> {
         pub(crate) protocol: &'protocol CompactProtocol,
-        #[cfg(feature = "shards")]
         pub(crate) resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
         pub(crate) index: &'protocol LazyIndex,
         pub(crate) state: StateRef<'state>,

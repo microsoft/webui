@@ -40,8 +40,6 @@ serde-json = [
 ]
 # Build-time content-addressed lazy-region packs; runtime hosts never need them.
 packs = ["dep:sha2", "compiler-ir", "serde-json"]
-# Opt-in route-split protocol sharding runtime and shared planner helpers.
-shards = ["microsoft-webui-protocol/shards", "full-ssr"]
 # Opt-out size profile used by `microsoft-webui-wasm`'s `handler-core` build to
 # omit virtual-SSR, MPA speculation rules, lazy-region selection, and narrow
 # hydration read plans. Ordinary hosts — including `default-features = false` —

@@ -900,5 +900,5 @@ the writer and avoids the per-chunk buffer.
 | `ClientDisconnected` | Streaming receiver dropped; caller should abort the render. |
 | `StreamTimeout` | `with_flush_timeout` deadline exceeded; ops should alert on slow-loris patterns. |
 | `MissingFragment(String)` | `entry_id` not found in the protocol. |
-| `MissingShard(Box<MissingShardError>)` | *(requires `shards` feature)* Required or active `<if lazy>` shard is not yet loaded in a sharded `Protocol` (`shard_id`, `shard_name`, `href`, `fragment_id`). |
+| `MissingShard(Box<MissingShardError>)` | Required or active `<if lazy>` shard is not yet loaded in a sharded `Protocol` (`shard_id`, `shard_name`, `href`, `fragment_id`). |
 | `TypeError(String)` / `Evaluation(String)` | Template/expression runtime errors. |

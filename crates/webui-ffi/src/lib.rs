@@ -280,7 +280,7 @@ pub unsafe extern "C" fn webui_protocol_destroy(protocol_ptr: *mut webui_protoco
     }
 }
 
-/// Create a sharded WebUI protocol handle from a `shell.<64-hex>.bin` envelope.
+/// Create a sharded WebUI protocol handle from a `shell.<32-hex>.bin` envelope.
 ///
 /// Destroy the returned handle with [`webui_protocol_destroy`]. Returns `NULL`
 /// on error; call [`webui_last_error`] for details.
@@ -320,8 +320,8 @@ pub unsafe extern "C" fn webui_protocol_create_from_shell(
     }
 }
 
-/// Verify SHA-256 + directory integrity and load one shard binary into a
-/// sharded protocol handle (idempotent).
+/// Verify 128-bit integrity digest (`mmh3-128`) + directory integrity and load
+/// one shard binary into a sharded protocol handle (idempotent).
 ///
 /// Returns `0` on success, or `-1` on error (inspect [`webui_last_error`]).
 ///

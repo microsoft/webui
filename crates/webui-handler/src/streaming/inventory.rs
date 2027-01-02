@@ -371,7 +371,6 @@ mod tests {
             prepared_protocol: &protocol,
             protocol: protocol.protocol(),
             body: &protocol.protocol().body,
-            #[cfg(feature = "shards")]
             resident_shards: None,
             component_asset_style_manifest: protocol.component_asset_style_manifest()?,
             component_asset_style_links: protocol.component_asset_style_links(),
