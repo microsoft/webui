@@ -1401,3 +1401,137 @@ fn split_leading_doctype_raw_ops_match_monolith_in_sharded_render() {
         "sharded render must preserve monolithic style placement for split leading Raw doctype ops"
     );
 }
+
+#[test]
+fn route_pending_and_error_components_with_incoming_if_edges_stay_named_in_v6_shell() {
+    use std::collections::HashMap;
+    use webui::{partition_protocol, WebUIProtocol};
+    use webui_protocol::{
+        ConditionExpr, FragmentList, InitialStateStrategy, WebUIFragment, WebUIFragmentBoundary,
+        WebUIFragmentRoute,
+    };
+
+    // Both `pending-view` and `error-view` are targeted by eager `<if>` edges and have NO
+    // `components` or `client_fragments` metadata; they must still remain in `named_roots`
+    // so v6 shard planning and streaming state planning never return `MissingFragment`.
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            contains_boundary: true,
+            fragments: vec![
+                WebUIFragment::raw("<!DOCTYPE html><html><head>"),
+                WebUIFragment::signal("}}}webui:head_start", true),
+                WebUIFragment::signal("}}}webui:head_end", true),
+                WebUIFragment::raw("</head><body>"),
+                WebUIFragment::if_cond(ConditionExpr::identifier("previewPending"), "pending-view"),
+                WebUIFragment::if_cond(ConditionExpr::identifier("previewError"), "error-view"),
+                WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(Box::new(
+                        WebUIFragmentRoute {
+                            path: "/mail".to_string(),
+                            fragment_id: "mail-page".to_string(),
+                            pending_component: "pending-view".to_string(),
+                            error_component: "error-view".to_string(),
+                            ..Default::default()
+                        },
+                    ))),
+                },
+                WebUIFragment::signal("}}}webui:body_end", true),
+                WebUIFragment::raw("</body></html>"),
+            ],
+        },
+    );
+    fragments.insert(
+        "mail-page".to_string(),
+        FragmentList {
+            contains_boundary: true,
+            fragments: vec![
+                WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
+                        Box::new(WebUIFragmentBoundary {
+                            declaration_id: 0,
+                            owner_fragment_id: "mail-page".to_string(),
+                            name: "feed".to_string(),
+                            key: None,
+                            may_repeat: false,
+                            deferrable: true,
+                            fallback_fragment_id: String::new(),
+                        }),
+                    )),
+                },
+                WebUIFragment::raw("<p>"),
+                WebUIFragment::signal("msg", false),
+                WebUIFragment::raw("</p>"),
+                WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::BoundaryEnd(0)),
+                },
+            ],
+        },
+    );
+    fragments.insert(
+        "pending-view".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment::raw("<span>Loading</span>")],
+        },
+    );
+    fragments.insert(
+        "error-view".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment::raw("<span>Error</span>")],
+        },
+    );
+
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+    ir.assign_build_id().expect("assign build id");
+
+    let named = ir.named_root_ids_with_entry(Some("index.html"));
+    assert!(
+        named.contains("pending-view") && named.contains("error-view"),
+        "route pending_component and error_component must stay in named_roots despite incoming eager <if> edges"
+    );
+
+    let mono_bytes = ir.to_bytes().expect("mono bytes");
+    let shards = partition_protocol(
+        &ir,
+        "index.html",
+        mono_bytes.len(),
+        &ProtocolShardOptions::default(),
+    )
+    .expect("partition protocol");
+
+    let mono = Arc::new(Protocol::from_bytes(&mono_bytes).expect("mono proto"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards.shell.bytes).expect("sharded proto"));
+    for s in &shards.shards {
+        sharded.load_shard(s.id, &s.bytes).expect("load shard");
+    }
+
+    let mut route = sharded
+        .prepare_shard_route("index.html", "/mail", ShardPlanMode::Streaming)
+        .expect("prepare streaming shard route must resolve pending/error names");
+    assert!(route.refresh().expect("route ready"));
+
+    let handler = Arc::new(WebUIHandler::new());
+    let state = json!({ "msg": "hi", "previewPending": false, "previewError": false });
+    let mut mono_stream = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&mono),
+        SessionOptions::new("index.html", "/mail"),
+    )
+    .expect("mono streaming session");
+    let mut sharded_stream = route
+        .stream_response(
+            Arc::clone(&handler),
+            SessionOptions::new("index.html", "/mail"),
+        )
+        .expect(
+            "sharded streaming session must plan pending/error components without MissingFragment",
+        );
+
+    let m1 = mono_stream.start(&state).expect("mono start");
+    let s1 = sharded_stream.start(&state).expect("sharded start");
+    assert_eq!(s1.bytes, m1.bytes);
+}

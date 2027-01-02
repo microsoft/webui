@@ -288,6 +288,12 @@ pub(crate) fn collect_named_root_ids<'a>(
                         if !route.content_fragment_id.is_empty() {
                             note_target(route.content_fragment_id.as_str());
                         }
+                        if !route.pending_component.is_empty() {
+                            named.insert(route.pending_component.as_str());
+                        }
+                        if !route.error_component.is_empty() {
+                            named.insert(route.error_component.as_str());
+                        }
                         stack.extend(route.children.iter());
                     }
                 }
@@ -427,9 +433,20 @@ impl<'a> LowerBodyCtx<'a> {
         &mut self,
         indexed_keys: &[(usize, &str)],
     ) -> std::result::Result<(), WupError> {
+        self.lower_indexed_slots_with_overrides(indexed_keys, None)
+    }
+
+    fn lower_indexed_slots_with_overrides(
+        &mut self,
+        indexed_keys: &[(usize, &str)],
+        overrides: Option<&HashMap<String, FragmentList>>,
+    ) -> std::result::Result<(), WupError> {
         self.slot_offsets.push(0);
         for &(global_slot, key) in indexed_keys {
-            let Some(list) = self.ir.fragments.get(key) else {
+            let Some(list) = overrides
+                .and_then(|map| map.get(key))
+                .or_else(|| self.ir.fragments.get(key))
+            else {
                 self.slot_flags.push(SLOT_FLAG_MISSING);
                 let end = u32::try_from(self.ops.len()).map_err(|_| WupError::VarintOverflow)?;
                 self.slot_offsets.push(end);
@@ -1105,7 +1122,7 @@ type ShellCatalogTables<'a> = (
 
 fn assemble_shell_catalog<'a>(
     ir: &'a WebUIProtocol,
-    shell_ctx: LowerBodyCtx<'_>,
+    mut shell_ctx: LowerBodyCtx<'_>,
     (shell_strings, shell_prop_overrides, empty_slots): (
         super::string_pool::StringPool,
         Box<[StrId]>,
@@ -1120,10 +1137,10 @@ fn assemble_shell_catalog<'a>(
         .collect();
     named_roots.sort_unstable_by(|a, b| shell_strings.get(a.0).cmp(shell_strings.get(b.0)));
 
-    let routes = shell_ctx.routes.clone().into_boxed_slice();
-    let route_children = shell_ctx.route_children.clone().into_boxed_slice();
-    let route_tags = shell_ctx.route_tags.clone().into_boxed_slice();
-    let boundaries = shell_ctx.boundaries.clone().into_boxed_slice();
+    let routes = std::mem::take(&mut shell_ctx.routes).into_boxed_slice();
+    let route_children = std::mem::take(&mut shell_ctx.route_children).into_boxed_slice();
+    let route_tags = std::mem::take(&mut shell_ctx.route_tags).into_boxed_slice();
+    let boundaries = std::mem::take(&mut shell_ctx.boundaries).into_boxed_slice();
     let shell_body = finish_body_block(shell_ctx, shell_strings, shell_prop_overrides, empty_slots);
 
     let (components, component_keys) = lower_components(ir, comp_keys, shell_str_ids)?;
@@ -1306,7 +1323,8 @@ impl<'a> BucketMeasureIndex<'a> {
         .ok()?;
         ctx.precomputed_routes = Some(&route_idx_by_pos);
         ctx.precomputed_boundaries = Some(&boundary_idx_by_decl);
-        lower_bucket_slots(&mut ctx, self.ir, &indexed, overrides)?;
+        ctx.lower_indexed_slots_with_overrides(&indexed, overrides)
+            .ok()?;
 
         let catalog = assemble_shell_catalog(
             self.ir,
@@ -1363,7 +1381,8 @@ impl<'a> BucketMeasureIndex<'a> {
         );
         ctx.precomputed_routes = Some(&local_routes);
         ctx.precomputed_boundaries = Some(&self.boundary_idx_by_decl);
-        lower_bucket_slots(&mut ctx, self.ir, &indexed, overrides)?;
+        ctx.lower_indexed_slots_with_overrides(&indexed, overrides)
+            .ok()?;
 
         let body = finish_body_block(ctx, strings, prop_overrides, indexed.is_empty());
         let mut buf = Vec::new();
@@ -1380,68 +1399,6 @@ fn count_route_tree_nodes(root: &WebUiFragmentRoute) -> Option<u32> {
         stack.extend(node.children.iter());
     }
     Some(count)
-}
-
-fn lower_bucket_slots(
-    ctx: &mut LowerBodyCtx<'_>,
-    ir: &WebUIProtocol,
-    indexed: &[(usize, &str)],
-    overrides: Option<&HashMap<String, FragmentList>>,
-) -> Option<()> {
-    ctx.slot_offsets.push(0);
-    for &(global_slot, key) in indexed {
-        let Some(list) = overrides
-            .and_then(|map| map.get(key))
-            .or_else(|| ir.fragments.get(key))
-        else {
-            ctx.slot_flags.push(SLOT_FLAG_MISSING);
-            ctx.slot_offsets.push(u32::try_from(ctx.ops.len()).ok()?);
-            continue;
-        };
-        lower_single_bucket_slot(ctx, ir, (global_slot, key), list)?;
-    }
-    Some(())
-}
-
-fn lower_single_bucket_slot(
-    ctx: &mut LowerBodyCtx<'_>,
-    ir: &WebUIProtocol,
-    (global_slot, key): (usize, &str),
-    list: &FragmentList,
-) -> Option<()> {
-    let slot_start = ctx.ops.len();
-    let mut flags = if list.contains_boundary {
-        SLOT_FLAG_CONTAINS_BOUNDARY
-    } else {
-        0
-    };
-    let mut open_boundary_op: Option<(u32, usize)> = None;
-    let mut maybe_root_virtual = false;
-    for (op_pos, item) in list.fragments.iter().enumerate() {
-        let Some(inner) = item.fragment.as_ref() else {
-            continue;
-        };
-        match inner {
-            Fragment::Route(_) => flags |= SLOT_FLAG_HAS_ROUTES,
-            Fragment::ForLoop(fl) if fl.virtual_config.is_some() => {
-                maybe_root_virtual = true;
-            }
-            Fragment::IfCond(_) => maybe_root_virtual = true,
-            _ => {}
-        }
-        ctx.lower_op(
-            inner,
-            (global_slot, op_pos, slot_start),
-            &mut open_boundary_op,
-        )
-        .ok()?;
-    }
-    if maybe_root_virtual && component_has_root_virtual_for(ir, key) {
-        flags |= SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR;
-    }
-    ctx.slot_flags.push(flags);
-    ctx.slot_offsets.push(u32::try_from(ctx.ops.len()).ok()?);
-    Some(())
 }
 
 /// Like `count_fragment_list_strings`, excluding `Route`/`Boundary` metadata

@@ -6,7 +6,7 @@ use crate::{
     ClientFragmentData, ComponentAssetStylePreload, ComponentData, ComponentStyleClosure,
     FragmentList, HydrationReadPlan, StyleChunk, WebUIProtocol,
 };
-use serde::{ser::SerializeMap, ser::SerializeSeq, Serialize, Serializer};
+use serde::{ser::SerializeMap, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -126,7 +126,6 @@ struct CoalescedFragmentList<'a>(&'a FragmentList);
 
 impl Serialize for CoalescedFragmentList<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
         let has_adjacent_raw = self.0.fragments.windows(2).any(|w| {
             matches!(
                 (&w[0].fragment, &w[1].fragment),
@@ -139,51 +138,55 @@ impl Serialize for CoalescedFragmentList<'_> {
         if !has_adjacent_raw {
             return self.0.serialize(serializer);
         }
-        struct CoalescedSeq<'a>(&'a [crate::WebUIFragment]);
-        impl Serialize for CoalescedSeq<'_> {
-            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let mut seq = serializer.serialize_seq(None)?;
-                let mut i = 0;
-                while i < self.0.len() {
-                    if let Some(crate::web_ui_fragment::Fragment::Raw(first)) =
-                        self.0[i].fragment.as_ref()
-                    {
-                        let mut j = i + 1;
-                        while j < self.0.len()
-                            && matches!(
-                                self.0[j].fragment.as_ref(),
-                                Some(crate::web_ui_fragment::Fragment::Raw(_))
-                            )
-                        {
-                            j += 1;
-                        }
-                        if j == i + 1 {
-                            seq.serialize_element(&self.0[i])?;
-                        } else {
-                            let mut merged = String::from(first.value.as_str());
-                            for item in &self.0[i + 1..j] {
-                                if let Some(crate::web_ui_fragment::Fragment::Raw(r)) =
-                                    item.fragment.as_ref()
-                                {
-                                    merged.push_str(&r.value);
-                                }
-                            }
-                            let combined = crate::WebUIFragment::raw(merged);
-                            seq.serialize_element(&combined)?;
-                        }
-                        i = j;
-                    } else {
-                        seq.serialize_element(&self.0[i])?;
-                        i += 1;
-                    }
+        let mut coalesced = Vec::with_capacity(self.0.fragments.len());
+        let mut i = 0;
+        while i < self.0.fragments.len() {
+            if let Some(crate::web_ui_fragment::Fragment::Raw(first)) =
+                self.0.fragments[i].fragment.as_ref()
+            {
+                let mut j = i + 1;
+                while j < self.0.fragments.len()
+                    && matches!(
+                        self.0.fragments[j].fragment.as_ref(),
+                        Some(crate::web_ui_fragment::Fragment::Raw(_))
+                    )
+                {
+                    j += 1;
                 }
-                seq.end()
+                if j == i + 1 {
+                    coalesced.push(self.0.fragments[i].clone());
+                } else {
+                    let total_len: usize = self.0.fragments[i..j]
+                        .iter()
+                        .filter_map(|item| match item.fragment.as_ref() {
+                            Some(crate::web_ui_fragment::Fragment::Raw(r)) => Some(r.value.len()),
+                            _ => None,
+                        })
+                        .sum();
+                    let mut merged = String::with_capacity(total_len);
+                    merged.push_str(&first.value);
+                    for item in &self.0.fragments[i + 1..j] {
+                        if let Some(crate::web_ui_fragment::Fragment::Raw(r)) =
+                            item.fragment.as_ref()
+                        {
+                            merged.push_str(&r.value);
+                        }
+                    }
+                    coalesced.push(crate::WebUIFragment::raw(merged));
+                }
+                i = j;
+            } else {
+                coalesced.push(self.0.fragments[i].clone());
+                i += 1;
             }
         }
-        let mut st = serializer.serialize_struct("FragmentList", 2)?;
-        st.serialize_field("fragments", &CoalescedSeq(&self.0.fragments))?;
-        st.serialize_field("contains_boundary", &self.0.contains_boundary)?;
-        st.end()
+        // Reuse `FragmentList`'s derived `Serialize` implementation so field order,
+        // names, and future schema changes cannot drift between split and unsplit paths.
+        let normalized = FragmentList {
+            fragments: coalesced,
+            ..*self.0
+        };
+        normalized.serialize(serializer)
     }
 }
 
