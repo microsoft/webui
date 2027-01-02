@@ -578,3 +578,119 @@ fn partial_navigation_skips_covered_descendant_slots_on_overlapping_reads() {
         "whole-field parent read must skip allocating 4,096 covered descendant slots (count={count}, allocated={allocated} B)"
     );
 }
+
+#[test]
+fn partial_navigation_deep_shared_ancestors_do_not_copy_reads_per_level() {
+    let _guard = TEST_SERIAL.lock().unwrap();
+    for use_arrays in [false, true] {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::route("/deepwide", "deepwide-card")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "deepwide-card".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>deepwide</div>")],
+                contains_boundary: false,
+            },
+        );
+
+        // 4,096 reads sharing 64 object or indexed-array ancestors. Without
+        // in-place subrange partitioning, retaining per-level copies allocates
+        // 65 * 4,096 = 266,240 Reads (>10 MiB). With in-place partitioning,
+        // `todo` stays at 4,096 Reads across all 64 levels.
+        let depth = 64usize;
+        let mut values = Vec::with_capacity(4_096);
+        for i in 0..4_096 {
+            let mut path = Vec::with_capacity(depth + 1);
+            for d in 0..depth {
+                if use_arrays {
+                    path.push(HydrationReadField {
+                        key: "0".to_string(),
+                        array_index: Some(0),
+                    });
+                } else {
+                    path.push(HydrationReadField {
+                        key: format!("l{d}"),
+                        array_index: None,
+                    });
+                }
+            }
+            path.push(HydrationReadField {
+                key: format!("f{i}"),
+                array_index: None,
+            });
+            values.push(HydrationReadPath {
+                path,
+                truthy: false,
+            });
+        }
+
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+        ir.components.insert(
+            "deepwide-card".to_string(),
+            ComponentData {
+                has_client_template: true,
+                hydration_mode: StateProjectionMode::None as i32,
+                navigation_mode: Some(StateProjectionMode::None as i32),
+                ..Default::default()
+            },
+        );
+        ir.hydration_reads.insert(
+            "deepwide-card".to_string(),
+            HydrationReadPlan {
+                roots: vec![HydrationReadRoot {
+                    key: "msg".to_string(),
+                    node: 0,
+                    reaches_event: true,
+                }],
+                nodes: vec![HydrationReadNode {
+                    values,
+                    reads_event: true,
+                    ..Default::default()
+                }],
+                has_lazy_edges: false,
+            },
+        );
+
+        let bytes = ir.to_bytes().expect("encode WUP2");
+        let protocol = Protocol::from_bytes(&bytes).expect("decode WUP2");
+
+        let mut state_json = String::new();
+        state_json.push_str(r#"{"msg":"#);
+        for d in 0..depth {
+            if use_arrays {
+                state_json.push('[');
+            } else {
+                state_json.push_str(&format!(r#"{{"l{d}":"#));
+            }
+        }
+        state_json.push_str(r#"{"f0":42,"drop":1}"#);
+        for _ in 0..depth {
+            state_json.push(if use_arrays { ']' } else { '}' });
+        }
+        state_json.push('}');
+
+        let warm = protocol
+            .render_partial_json(&state_json, "index.html", "/deepwide", "")
+            .expect("warm render");
+        assert!(warm.contains(r#"{"f0":42}"#), "unexpected: {warm}");
+
+        ALLOC_BYTES.store(0, Ordering::SeqCst);
+        let out = protocol
+            .render_partial_json(&state_json, "index.html", "/deepwide", "")
+            .expect("measured render");
+        let allocated = ALLOC_BYTES.load(Ordering::SeqCst);
+        assert!(out.contains(r#"{"f0":42}"#), "unexpected: {out}");
+        assert!(
+            allocated < 1024 * 1024,
+            "64 shared {} ancestors over 4,096 reads must partition in-place without per-level copies or eager absent-leaf slots (allocated {allocated} B)",
+            if use_arrays { "array" } else { "object" }
+        );
+    }
+}

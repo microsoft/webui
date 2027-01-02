@@ -317,12 +317,29 @@ impl<'a> ScopeExpander<'a, '_> {
     }
 }
 
+struct RawFieldEntry<'a> {
+    key: &'a str,
+    reads_start: usize,
+    reads_end: usize,
+    is_whole: bool,
+    child: usize,
+}
+
+struct RawIndexEntry {
+    index: usize,
+    reads_start: usize,
+    reads_end: usize,
+    is_whole: bool,
+    child: usize,
+}
+
 struct RawSlot<'a, 's> {
-    fields: Vec<(&'a str, usize)>,
-    indices: Vec<(usize, usize)>,
+    fields: Vec<RawFieldEntry<'a>>,
+    indices: Vec<RawIndexEntry>,
     max_encoded_key: usize,
     reads_start: usize,
     reads_end: usize,
+    depth: u16,
     is_whole: bool,
     fields_built: bool,
     indices_built: bool,
@@ -332,27 +349,17 @@ struct RawSlot<'a, 's> {
 
 impl<'a> RawSlot<'a, '_> {
     fn root(reads: std::ops::Range<usize>) -> Self {
-        Self {
-            fields: Vec::new(),
-            indices: Vec::new(),
-            max_encoded_key: 0,
-            reads_start: reads.start,
-            reads_end: reads.end,
-            is_whole: false,
-            fields_built: false,
-            indices_built: false,
-            remaining: 0,
-            value: RawShape::Missing,
-        }
+        Self::child(reads, 0, false)
     }
 
-    fn child(reads: std::ops::Range<usize>, is_whole: bool) -> Self {
+    fn child(reads: std::ops::Range<usize>, depth: u16, is_whole: bool) -> Self {
         Self {
             fields: Vec::new(),
             indices: Vec::new(),
             max_encoded_key: 0,
             reads_start: reads.start,
             reads_end: reads.end,
+            depth,
             is_whole,
             fields_built: false,
             indices_built: false,
@@ -362,20 +369,88 @@ impl<'a> RawSlot<'a, '_> {
     }
 
     #[inline]
-    fn get_field(&self, key: &str) -> Option<usize> {
+    fn find_field_entry(&self, key: &str) -> Option<usize> {
         self.fields
-            .binary_search_by(|&(k, _)| k.cmp(key))
+            .binary_search_by(|entry| entry.key.cmp(key))
             .ok()
-            .map(|pos| self.fields[pos].1)
     }
 
     #[inline]
-    fn get_index(&self, index: usize) -> Option<usize> {
+    fn find_index_entry(&self, index: usize) -> Option<usize> {
         self.indices
-            .binary_search_by_key(&index, |&(k, _)| k)
+            .binary_search_by_key(&index, |entry| entry.index)
             .ok()
-            .map(|pos| self.indices[pos].1)
     }
+}
+
+/// Resolve (and lazily allocate on first visit) the child `RawSlot` for
+/// `slots[parent].fields[entry_idx]`. Absent keys in JSON never allocate a
+/// `RawSlot`.
+fn get_or_alloc_field_child<'a, 's>(
+    slots: &mut Vec<RawSlot<'a, 's>>,
+    parent: usize,
+    entry_idx: usize,
+) -> usize {
+    let existing = slots[parent].fields[entry_idx].child;
+    if existing != 0 {
+        return existing;
+    }
+    let next_depth = slots[parent].depth.saturating_add(1);
+    let entry = &slots[parent].fields[entry_idx];
+    let reads = entry.reads_start..entry.reads_end;
+    let is_whole = entry.is_whole;
+    let child_id = slots.len();
+    slots.push(RawSlot::child(reads, next_depth, is_whole));
+    slots[parent].fields[entry_idx].child = child_id;
+    child_id
+}
+
+/// Resolve (and lazily allocate on first visit) the child `RawSlot` for
+/// `slots[parent].indices[entry_idx]`. Absent array elements never allocate a
+/// `RawSlot`.
+fn get_or_alloc_index_child<'a, 's>(
+    slots: &mut Vec<RawSlot<'a, 's>>,
+    parent: usize,
+    entry_idx: usize,
+) -> usize {
+    let existing = slots[parent].indices[entry_idx].child;
+    if existing != 0 {
+        return existing;
+    }
+    let next_depth = slots[parent].depth.saturating_add(1);
+    let entry = &slots[parent].indices[entry_idx];
+    let reads = entry.reads_start..entry.reads_end;
+    let is_whole = entry.is_whole;
+    let child_id = slots.len();
+    slots.push(RawSlot::child(reads, next_depth, is_whole));
+    slots[parent].indices[entry_idx].child = child_id;
+    child_id
+}
+
+#[inline]
+fn read_head_at<'a>(
+    protocol: &'a CompactProtocol,
+    read: Read<'a>,
+    depth: usize,
+) -> Option<&'a str> {
+    read.path.get(depth).map(|field| protocol.str(field.key))
+}
+
+#[inline]
+fn read_array_slot_at(read: Read<'_>, depth: usize) -> usize {
+    read.path.get(depth).map_or(0, |field| {
+        field
+            .array_index_opt()
+            .map_or(usize::MAX, |index| (index as usize).saturating_add(1))
+    })
+}
+
+#[inline]
+fn read_is_length_at(protocol: &CompactProtocol, read: Read<'_>, depth: usize) -> bool {
+    read.path
+        .get(depth..)
+        .is_some_and(|rest| is_length_read(protocol, rest))
+        && matches!(read.action, Action::Value | Action::Truthy)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -388,48 +463,71 @@ enum RawShape<'s> {
     Array(usize),
 }
 
+/// Return a range in `todo` safe to sort in-place for `slots[id]`.
+///
+/// The first container kind seen at `id` partitions `todo[reads_start..reads_end]`
+/// strictly in-place with zero copies across all nesting depths. Only if a
+/// duplicate JSON key switches `id` between `{` and `[` do we clone that
+/// subslice once so unexpanded sibling slots from the other container kind keep
+/// their original subranges intact.
+fn prepare_slot_range<'a>(
+    slot: &RawSlot<'a, '_>,
+    other_built: bool,
+    todo: &mut Vec<Read<'a>>,
+) -> (usize, usize) {
+    let start = slot.reads_start;
+    let end = slot.reads_end;
+    if !other_built || start == end {
+        return (start, end);
+    }
+    let copy_start = todo.len();
+    todo.extend_from_within(start..end);
+    (copy_start, todo.len())
+}
+
 /// Lazily populate `slots[id].fields` when runtime JSON presents an `{...}`
-/// object at `id`. Reads at `id` are sorted by decoded head key so child slots
-/// are pushed directly in sorted order with zero `Vec::insert` shifts, and any
-/// whole-field read marks its child `is_whole = true` without allocating
-/// descendant slots.
+/// object at `id`. Partitions `todo[start..end]` in-place by decoded key at
+/// `depth` so child slots hold disjoint subranges with zero per-level `Read`
+/// copies and zero `Vec::insert` shifts.
 fn ensure_raw_object_fields<'a, 's>(
     protocol: &'a CompactProtocol,
-    slots: &mut Vec<RawSlot<'a, 's>>,
+    slots: &mut [RawSlot<'a, 's>],
     todo: &mut Vec<Read<'a>>,
     id: usize,
 ) {
     if slots[id].fields_built {
         return;
     }
+    let other_built = slots[id].indices_built;
+    let depth = usize::from(slots[id].depth);
     slots[id].fields_built = true;
-    let start = slots[id].reads_start;
-    let end = slots[id].reads_end;
+    let (start, end) = prepare_slot_range(&slots[id], other_built, todo);
     if start == end {
         return;
     }
-    crate::small_sort::sort_by_key(&mut todo[start..end], |read| read.head(protocol));
+    crate::small_sort::sort_by_key(&mut todo[start..end], |read| {
+        read_head_at(protocol, *read, depth)
+    });
+    let next_depth = depth + 1;
     let mut fields = Vec::new();
     let mut max_encoded_key = 0usize;
     let mut i = start;
     while i < end {
-        let head = todo[i].head(protocol);
-        let run_len = todo[i..end].partition_point(|r| r.head(protocol) == head);
+        let head = read_head_at(protocol, todo[i], depth);
+        let run_len = todo[i..end].partition_point(|r| read_head_at(protocol, *r, depth) == head);
         if let Some(name) = head {
             max_encoded_key = max_encoded_key.max(name.len().saturating_mul(6).saturating_add(2));
-            let is_whole = todo[i..i + run_len].iter().any(|r| r.path.len() <= 1);
-            let child_reads = if is_whole {
-                0..0
-            } else {
-                let cs = todo.len();
-                for j in i..i + run_len {
-                    todo.push(todo[j].child());
-                }
-                cs..todo.len()
-            };
-            let child_id = slots.len();
-            slots.push(RawSlot::child(child_reads, is_whole));
-            fields.push((name, child_id));
+            let is_whole = todo[i..i + run_len]
+                .iter()
+                .any(|r| r.path.len() <= next_depth);
+            let (rs, re) = if is_whole { (0, 0) } else { (i, i + run_len) };
+            fields.push(RawFieldEntry {
+                key: name,
+                reads_start: rs,
+                reads_end: re,
+                is_whole,
+                child: 0,
+            });
         }
         i += run_len;
     }
@@ -438,46 +536,48 @@ fn ensure_raw_object_fields<'a, 's>(
 }
 
 /// Lazily populate `slots[id].indices` when runtime JSON presents a `[...]`
-/// array at `id`. Only reads carrying `Some(array_index)` at this level enter
-/// `indices`, keeping object-only reads (`array_index: None`) strictly separate
-/// from array-index coverage at every nesting depth.
+/// array at `id`. Partitions `todo[start..end]` in-place by numeric array slot
+/// at `depth`, keeping object-only reads (`array_index: None`) strictly separate
+/// from array-index coverage with zero per-level `Read` copies.
 fn ensure_raw_array_indices<'a, 's>(
-    slots: &mut Vec<RawSlot<'a, 's>>,
+    slots: &mut [RawSlot<'a, 's>],
     todo: &mut Vec<Read<'a>>,
     id: usize,
 ) {
     if slots[id].indices_built {
         return;
     }
+    let other_built = slots[id].fields_built;
+    let depth = usize::from(slots[id].depth);
     slots[id].indices_built = true;
-    let start = slots[id].reads_start;
-    let end = slots[id].reads_end;
+    let (start, end) = prepare_slot_range(&slots[id], other_built, todo);
     if start == end {
         return;
     }
-    crate::small_sort::sort_by_key(&mut todo[start..end], |read| read.array_slot());
+    crate::small_sort::sort_by_key(&mut todo[start..end], |read| {
+        read_array_slot_at(*read, depth)
+    });
+    let next_depth = depth + 1;
     let mut indices = Vec::new();
     let mut i = start;
     while i < end {
-        let slot_key = todo[i].array_slot();
+        let slot_key = read_array_slot_at(todo[i], depth);
         if slot_key == usize::MAX {
             break;
         }
-        let run_len = todo[i..end].partition_point(|r| r.array_slot() == slot_key);
-        if let Some(idx) = todo[i].path.first().and_then(|f| f.array_index_opt()) {
-            let is_whole = todo[i..i + run_len].iter().any(|r| r.path.len() <= 1);
-            let child_reads = if is_whole {
-                0..0
-            } else {
-                let cs = todo.len();
-                for j in i..i + run_len {
-                    todo.push(todo[j].child());
-                }
-                cs..todo.len()
-            };
-            let child_id = slots.len();
-            slots.push(RawSlot::child(child_reads, is_whole));
-            indices.push((idx as usize, child_id));
+        let run_len = todo[i..end].partition_point(|r| read_array_slot_at(*r, depth) == slot_key);
+        if let Some(idx) = todo[i].path.get(depth).and_then(|f| f.array_index_opt()) {
+            let is_whole = todo[i..i + run_len]
+                .iter()
+                .any(|r| r.path.len() <= next_depth);
+            let (rs, re) = if is_whole { (0, 0) } else { (i, i + run_len) };
+            indices.push(RawIndexEntry {
+                index: idx as usize,
+                reads_start: rs,
+                reads_end: re,
+                is_whole,
+                child: 0,
+            });
         }
         i += run_len;
     }
@@ -544,10 +644,10 @@ fn scan_raw_slots<'a, 's>(
     }
 }
 
-fn advance_raw_container(
+fn advance_raw_container<'a, 's>(
     input: &mut &str,
     stack: &mut Vec<usize>,
-    slots: &mut [RawSlot<'_, '_>],
+    slots: &mut Vec<RawSlot<'a, 's>>,
     key_scratch: &mut String,
 ) -> Result<Option<Option<usize>>> {
     use crate::route_handler::raw_json;
@@ -587,13 +687,17 @@ fn advance_raw_container(
                 } else {
                     let key = webui_state::unescape_json_string_into(key_tok, key_scratch)
                         .map_err(|e| crate::route_handler::invalid_state_json(&e.to_string()))?;
-                    slots[parent].get_field(key)
+                    slots[parent]
+                        .find_field_entry(key)
+                        .map(|entry_idx| get_or_alloc_field_child(slots, parent, entry_idx))
                 }
             }
             RawShape::Array(len) => {
                 let index = *len;
                 *len += 1;
-                slots[parent].get_index(index)
+                slots[parent]
+                    .find_index_entry(index)
+                    .map(|entry_idx| get_or_alloc_index_child(slots, parent, entry_idx))
             }
             _ => return Err(invalid_raw_end()),
         };
@@ -608,10 +712,11 @@ fn raw_scalar_shape<'a, 's>(
     todo: &[Read<'a>],
     compact: bool,
 ) -> Result<RawShape<'s>> {
+    let depth = usize::from(slot.depth);
     let reads = &todo[slot.reads_start..slot.reads_end];
-    if raw.starts_with('"') && reads.iter().any(|r| r.reads_length(protocol)) {
+    if raw.starts_with('"') && reads.iter().any(|r| read_is_length_at(protocol, *r, depth)) {
         if compact
-            && reads.iter().all(|r| r.reads_length(protocol))
+            && reads.iter().all(|r| read_is_length_at(protocol, *r, depth))
             && compact_string_length(raw.len().saturating_sub(2))
         {
             let len = webui_state::decoded_json_string_len(raw)
@@ -669,29 +774,29 @@ fn emit_raw_slots(slots: &[RawSlot<'_, '_>], out: &mut Vec<u8>) -> Result<()> {
                     RawShape::Object => {
                         out.push(b'{');
                         stack.push(RawWrite::Close(b'}'));
-                        for &(key, child) in slot
+                        for entry in slot
                             .fields
                             .iter()
                             .rev()
-                            .filter(|(_, child)| present(*child))
+                            .filter(|entry| entry.child != 0 && present(entry.child))
                         {
-                            stack.push(RawWrite::Node(child));
-                            stack.push(RawWrite::Field(key));
+                            stack.push(RawWrite::Node(entry.child));
+                            stack.push(RawWrite::Field(entry.key));
                         }
                     }
                     RawShape::Array(len) => {
                         out.push(b'[');
                         stack.push(RawWrite::Close(b']'));
                         let mut end = len;
-                        let bound = slot.indices.partition_point(|&(idx, _)| idx < len);
-                        for &(index, child) in slot.indices[..bound]
+                        let bound = slot.indices.partition_point(|entry| entry.index < len);
+                        for entry in slot.indices[..bound]
                             .iter()
                             .rev()
-                            .filter(|(_, child)| present(*child))
+                            .filter(|entry| entry.child != 0 && present(entry.child))
                         {
-                            stack.push(RawWrite::Nulls(end - index - 1));
-                            stack.push(RawWrite::Node(child));
-                            end = index;
+                            stack.push(RawWrite::Nulls(end - entry.index - 1));
+                            stack.push(RawWrite::Node(entry.child));
+                            end = entry.index;
                         }
                         stack.push(RawWrite::Nulls(end));
                     }
@@ -1120,12 +1225,12 @@ mod raw_slot_tests {
         let mut slots = vec![RawSlot::root(0..expander.todo.len())];
         ensure_raw_object_fields(&proto, &mut slots, &mut expander.todo, 0);
         assert_eq!(
-            slots.len(),
-            2,
-            "only root and whole parent `a` slots should exist"
+            slots[0].fields.len(),
+            1,
+            "only whole parent `a` field entry should exist"
         );
-        assert!(slots[1].is_whole);
-        assert!(slots[1].fields.is_empty());
+        assert!(slots[0].fields[0].is_whole);
+        assert_eq!(slots.len(), 1, "unvisited fields must not allocate slots");
     }
 
     #[test]
@@ -1219,16 +1324,22 @@ mod raw_slot_tests {
         let mut slots = vec![RawSlot::root(0..expander.todo.len())];
         ensure_raw_object_fields(&proto, &mut slots, &mut expander.todo, 0);
         assert_eq!(slots[0].fields.len(), 4_097);
-        assert!(slots[0].fields.windows(2).all(|w| w[0].0 < w[1].0));
-        let arr_slot = slots[0].get_field("arr").expect("arr slot");
+        assert!(slots[0].fields.windows(2).all(|w| w[0].key < w[1].key));
+        let arr_entry = slots[0].find_field_entry("arr").expect("arr entry");
+        let arr_slot = get_or_alloc_field_child(&mut slots, 0, arr_entry);
         ensure_raw_array_indices(&mut slots, &mut expander.todo, arr_slot);
         assert_eq!(
             slots[arr_slot]
                 .indices
                 .iter()
-                .map(|&(idx, _)| idx)
+                .map(|entry| entry.index)
                 .collect::<Vec<_>>(),
             vec![2, 10]
+        );
+        assert_eq!(
+            expander.todo.len(),
+            4_098,
+            "in-place partitioning must not copy reads into todo"
         );
     }
 
@@ -1362,6 +1473,18 @@ mod raw_slot_tests {
             .write_single_event_root_raw("msg", r#"{"0": {"a": {"x": 7, "y": 8}}}"#, &mut out)
             .unwrap();
         assert_eq!(out, br#"{"0":{"a":{"x": 7, "y": 8}}}"#);
+
+        // Duplicate JSON key switching container kind `{` -> `[` -> `{` must
+        // keep earlier unexpanded `{` child subranges intact.
+        out.clear();
+        reads2
+            .write_single_event_root_raw(
+                "msg",
+                r#"{"0": {}, "0": [{"x": 1}], "0": {"a": {"x": 9, "y": 10}}}"#,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, br#"{"0":{"a":{"x": 9, "y": 10}}}"#);
     }
 
     #[test]

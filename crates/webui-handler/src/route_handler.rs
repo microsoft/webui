@@ -3804,6 +3804,7 @@ struct QueuedFragment<'protocol> {
     inventoryable: bool,
     route_base: u32,
     targets_document: bool,
+    inventory_only: bool,
 }
 
 impl<'protocol> QueuedFragment<'protocol> {
@@ -3820,6 +3821,7 @@ impl<'protocol> QueuedFragment<'protocol> {
             inventoryable,
             route_base,
             targets_document: false,
+            inventory_only: false,
         }
     }
 
@@ -3828,9 +3830,15 @@ impl<'protocol> QueuedFragment<'protocol> {
         self.targets_document = targets_document;
         self
     }
+
+    #[inline]
+    const fn with_inventory_only(mut self, inventory_only: bool) -> Self {
+        self.inventory_only = inventory_only;
+        self
+    }
 }
 
-type VisitedKey = (FragId, Option<u32>, bool);
+type VisitedKey = (FragId, Option<u32>, bool, bool);
 
 #[inline]
 fn mark_fragment_visited(
@@ -3842,6 +3850,7 @@ fn mark_fragment_visited(
         queued.slot,
         route_sensitive.then_some(queued.route_base),
         queued.targets_document,
+        queued.inventory_only,
     );
     match visited.binary_search(&key) {
         Ok(_) => false,
@@ -4104,7 +4113,8 @@ fn walk_request_graph<'protocol>(
                                     true,
                                     queued.route_base,
                                 )
-                                .with_document_target(queued.targets_document && !uses_shadow),
+                                .with_document_target(queued.targets_document && !uses_shadow)
+                                .with_inventory_only(queued.inventory_only),
                             );
                         }
                     }
@@ -4185,14 +4195,16 @@ fn push_fragment_walk_ops<'protocol>(
                     .flatten();
                 stack.push(
                     QueuedFragment::new(target, name, true, queued.route_base)
-                        .with_document_target(queued.targets_document && !uses_shadow),
+                        .with_document_target(queued.targets_document && !uses_shadow)
+                        .with_inventory_only(queued.inventory_only),
                 );
             }
             CompactOp::ForLoop(fl_idx) => {
                 let fl = body.for_loops[fl_idx as usize];
                 stack.push(
                     QueuedFragment::new(fl.target, None, false, queued.route_base)
-                        .with_document_target(queued.targets_document),
+                        .with_document_target(queued.targets_document)
+                        .with_inventory_only(queued.inventory_only),
                 );
             }
             CompactOp::IfCond { target, lazy, .. } => {
@@ -4208,7 +4220,8 @@ fn push_fragment_walk_ops<'protocol>(
                         .flatten();
                     stack.push(
                         QueuedFragment::new(target, name, false, queued.route_base)
-                            .with_document_target(queued.targets_document),
+                            .with_document_target(queued.targets_document)
+                            .with_inventory_only(queued.inventory_only),
                     );
                 }
             }
@@ -4217,7 +4230,8 @@ fn push_fragment_walk_ops<'protocol>(
             {
                 stack.push(
                     QueuedFragment::new(FragId(operand), None, false, queued.route_base)
-                        .with_document_target(queued.targets_document),
+                        .with_document_target(queued.targets_document)
+                        .with_inventory_only(queued.inventory_only),
                 );
             }
             CompactOp::AttributeExt(idx) if mode.collect_components => {
@@ -4225,7 +4239,8 @@ fn push_fragment_walk_ops<'protocol>(
                 if !ext.template.is_none() {
                     stack.push(
                         QueuedFragment::new(ext.template, None, false, queued.route_base)
-                            .with_document_target(queued.targets_document),
+                            .with_document_target(queued.targets_document)
+                            .with_inventory_only(queued.inventory_only),
                     );
                 }
             }
@@ -4246,32 +4261,35 @@ fn push_fragment_walk_ops<'protocol>(
                             false,
                             queued.route_base,
                         )
-                        .with_document_target(queued.targets_document),
+                        .with_document_target(queued.targets_document)
+                        .with_inventory_only(queued.inventory_only),
                     );
                 }
                 if !route_frag.target_frag.is_none() {
                     let comp_name = protocol.str(route_frag.target_name);
                     let targets_document =
                         queued.targets_document && !protocol.component_uses_shadow_dom(comp_name);
-                    match mode.chain_mode {
-                        ChainWalkMode::Chain => {
-                            if let Some((_, rm)) = matched_route {
-                                result.chain.push(route_chain_entry_from_compact(
-                                    protocol,
-                                    route_frag,
-                                    rm.params.clone(),
-                                ));
-                                result.document_style_targets.push(targets_document);
-                            }
-                        }
-                        ChainWalkMode::Params => {
-                            if let Some((_, rm)) = matched_route {
-                                for (name, value) in &rm.params {
-                                    result.params.insert(name.clone(), value.clone());
+                    if !queued.inventory_only {
+                        match mode.chain_mode {
+                            ChainWalkMode::Chain => {
+                                if let Some((_, rm)) = matched_route {
+                                    result.chain.push(route_chain_entry_from_compact(
+                                        protocol,
+                                        route_frag,
+                                        rm.params.clone(),
+                                    ));
+                                    result.document_style_targets.push(targets_document);
                                 }
                             }
+                            ChainWalkMode::Params => {
+                                if let Some((_, rm)) = matched_route {
+                                    for (name, value) in &rm.params {
+                                        result.params.insert(name.clone(), value.clone());
+                                    }
+                                }
+                            }
+                            ChainWalkMode::None => {}
                         }
-                        ChainWalkMode::None => {}
                     }
                     let child_route_base = match (matched_route, walk.request_path) {
                         (Some((_, rm)), Some(path)) => arena.intern_owned(
@@ -4289,7 +4307,8 @@ fn push_fragment_walk_ops<'protocol>(
                                     .is_some_and(has_template_payload),
                             child_route_base,
                         )
-                        .with_document_target(targets_document),
+                        .with_document_target(targets_document)
+                        .with_inventory_only(queued.inventory_only),
                     );
                     if mode.collect_components {
                         collect_route_boundary_components(
@@ -4304,7 +4323,7 @@ fn push_fragment_walk_ops<'protocol>(
                         if let Some(path) = walk.request_path {
                             walk_matched_route_children(
                                 kids,
-                                (child_route_base, targets_document),
+                                (child_route_base, targets_document, queued.inventory_only),
                                 (stack, arena, result, mode),
                                 &ChildWalkCtx {
                                     request_path: path,
@@ -4354,7 +4373,7 @@ pub(crate) fn select_best_child_route(
 
 fn walk_matched_route_children<'protocol>(
     children: &'protocol [u32],
-    start: (u32, bool),
+    start: (u32, bool, bool),
     out: (
         &mut Vec<QueuedFragment<'protocol>>,
         &mut RouteBaseArena,
@@ -4365,7 +4384,7 @@ fn walk_matched_route_children<'protocol>(
 ) {
     let (stack, arena, result, mode) = out;
     let mut current = children;
-    let (mut base, mut targets_document) = start;
+    let (mut base, mut targets_document, inventory_only) = start;
 
     loop {
         let matched = select_best_child_route(
@@ -4401,19 +4420,21 @@ fn walk_matched_route_children<'protocol>(
         let child_targets_document =
             targets_document && !ctx.protocol.component_uses_shadow_dom(comp_name);
 
-        match mode.chain_mode {
-            ChainWalkMode::Chain => {
-                result.chain.push(route_chain_entry_from_compact(
-                    ctx.protocol,
-                    matched,
-                    rm.params,
-                ));
-                result.document_style_targets.push(child_targets_document);
+        if !inventory_only {
+            match mode.chain_mode {
+                ChainWalkMode::Chain => {
+                    result.chain.push(route_chain_entry_from_compact(
+                        ctx.protocol,
+                        matched,
+                        rm.params,
+                    ));
+                    result.document_style_targets.push(child_targets_document);
+                }
+                ChainWalkMode::Params => {
+                    result.params.extend(rm.params);
+                }
+                ChainWalkMode::None => {}
             }
-            ChainWalkMode::Params => {
-                result.params.extend(rm.params);
-            }
-            ChainWalkMode::None => {}
         }
 
         if mode.collect_components {
@@ -4426,27 +4447,9 @@ fn walk_matched_route_children<'protocol>(
                         .is_some_and(has_template_payload),
                     child_base,
                 )
-                .with_document_target(child_targets_document),
+                .with_document_target(child_targets_document)
+                .with_inventory_only(inventory_only),
             );
-
-            for sid in [matched.pending_component, matched.error_component] {
-                if !sid.is_empty() {
-                    let cname = ctx.protocol.str(sid);
-                    let boundary_targets_document =
-                        child_targets_document && !ctx.protocol.component_uses_shadow_dom(cname);
-                    stack.push(
-                        QueuedFragment::new(
-                            ctx.protocol.named_root(cname).unwrap_or(FragId::NONE),
-                            Some(cname),
-                            ctx.protocol
-                                .component_by_tag(cname)
-                                .is_some_and(has_template_payload),
-                            child_base,
-                        )
-                        .with_document_target(boundary_targets_document),
-                    );
-                }
-            }
         }
 
         let kids = ctx.protocol.route_child_indices(matched);
@@ -4487,7 +4490,8 @@ fn collect_route_boundary_components<'protocol>(
                         .is_some_and(has_template_payload),
                     route_base,
                 )
-                .with_document_target(boundary_targets_document),
+                .with_document_target(boundary_targets_document)
+                .with_inventory_only(true),
             );
         }
         remaining.extend_from_slice(protocol.route_child_indices(route));
@@ -8978,5 +8982,99 @@ mod tests {
         );
         assert_eq!(partial_chain[0]["component"], "item-view");
         assert_eq!(partial_chain[0]["params"]["id"], "7");
+    }
+
+    #[cfg(feature = "compiler-ir")]
+    #[test]
+    fn child_route_pending_boundary_with_absolute_route_does_not_duplicate_partial_chain() {
+        use webui_protocol::{
+            web_ui_fragment::Fragment, ComponentData, FragmentList, WebUIFragment,
+            WebUiFragmentRoute,
+        };
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment {
+                    fragment: Some(Fragment::Route(Box::new(WebUiFragmentRoute {
+                        path: "/p".to_string(),
+                        fragment_id: "parent-page".to_string(),
+                        children: vec![WebUiFragmentRoute {
+                            path: "c".to_string(),
+                            fragment_id: "child-page".to_string(),
+                            exact: true,
+                            pending_component: "child-pending".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }))),
+                }],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "parent-page".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>parent</div>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "child-page".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<div>child</div>")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "child-pending".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::route("/p/c", "pending-sub")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "pending-sub".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<span>loading</span>")],
+                contains_boundary: false,
+            },
+        );
+
+        let mut ir = WebUIProtocol::new(fragments);
+        for name in ["parent-page", "child-page", "child-pending", "pending-sub"] {
+            ir.components.insert(
+                name.to_string(),
+                ComponentData {
+                    has_client_template: true,
+                    ..Default::default()
+                },
+            );
+        }
+        ir.populate_style_closures(&["index.html"]);
+
+        let protocol = Protocol::new(ir);
+        let plan = collect_route_chain_plan(
+            protocol.protocol(),
+            "index.html",
+            "/p/c",
+            protocol.route_index(),
+        );
+        assert_eq!(plan.entries.len(), 2);
+
+        let partial_json = protocol
+            .render_partial_json("{}", "index.html", "/p/c", "")
+            .expect("render partial json");
+        let partial: serde_json::Value =
+            serde_json::from_str(&partial_json).expect("valid partial json");
+        let partial_chain = partial["chain"].as_array().expect("chain array");
+        assert_eq!(
+            partial_chain.len(),
+            2,
+            "inventory-only child boundary must not add or duplicate partial chain entries: {partial_json}"
+        );
+        assert_eq!(partial_chain[0]["component"], "parent-page");
+        assert_eq!(partial_chain[1]["component"], "child-page");
     }
 }
