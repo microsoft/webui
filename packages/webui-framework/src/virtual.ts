@@ -89,7 +89,10 @@ export type { VirtualFocusRecoveredDetail, VirtualRangeDetail, VirtualScrollToOp
 
 const { abs, ceil, floor, max, min, round } = Math;
 const PASSIVE = { passive: true } as const;
-const ROOT_EVS = ['scroll', 'scrollend', 'wheel', 'keydown', 'pointerdown', 'touchstart'] as const;
+const PASSIVE_CAP = { passive: true, capture: true } as const;
+const ROOT_SCROLL_EVS = ['scroll', 'scrollend'] as const;
+const ROOT_INPUT_EVS = ['wheel', 'keydown', 'pointerdown', 'touchstart'] as const;
+const NOOP = (): void => {};
 const EL_EVS = ['focusin', 'focusout', 'compositionstart', 'compositionend'] as const;
 const ARIA_ATTRS = ['aria-setsize', 'aria-posinset', 'aria-colindex', 'aria-rowindex'] as const;
 const POS_ROLES = new Set(['option', 'listitem', 'article']);
@@ -1105,7 +1108,10 @@ function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLEle
 
 function bindEv(s: VState, r: HTMLElement | Window, on: boolean): void {
   const m = on ? 'addEventListener' : 'removeEventListener', opt = on ? PASSIVE : undefined;
-  for (const t of ROOT_EVS) r[m](t, s, opt);
+  for (const t of ROOT_SCROLL_EVS) r[m](t, s, opt);
+  // Capture input events on the scroll root so a descendant's target/bubble
+  // handler starting $scrollToIndex is never cancelled by its own event.
+  for (const t of ROOT_INPUT_EVS) r[m](t, s, on ? PASSIVE_CAP : true);
   const w = s.d.defaultView ?? window;
   w[m]('pointerup', s, opt); w[m]('pointercancel', s, opt);
   if (isWin(r)) r[m]('resize', s, opt);
@@ -1553,6 +1559,8 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
     s.rm = rem;
   }
 
+  if (wa && s.sa && !s.sc && !isOwnTop(s, relTop(s))) cancelJump(s);
+
   const past = top > 0 && top >= ext;
   let nExt = outer ? totPx(s) : 0;
   if (outer && (kept || past) && top >= 0 && !actRail(s, nExt)) {
@@ -1594,8 +1602,8 @@ function alignTop(off: number, sz: number, vh: number, align: string, cur: numbe
 }
 
 function waitRend(h: AotHost): Promise<void> {
-  const fn = (h as unknown as { $whenRendered?: () => Promise<void> }).$whenRendered;
-  if (typeof fn === 'function') { try { return fn.call(h).catch(() => undefined); } catch { /* noop */ } }
+  const fn = (h as unknown as { $whenRendered?: (cb?: () => void) => Promise<void> }).$whenRendered;
+  if (typeof fn === 'function') { try { return fn.call(h, NOOP).catch(() => undefined); } catch { /* noop */ } }
   return Promise.resolve();
 }
 
@@ -1603,8 +1611,7 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
   if (s.di || s.tt <= 0) return false;
   cancelJump(s);
   const jid = ++s.sj, dead = (): boolean => !!s.di || s.sj !== jid;
-  s.vi = true; s.pd = false; refreshOrig(s);
-  queueMicrotask(() => { if (!dead()) s.sa = true; });
+  s.vi = true; s.pd = false; s.sa = true; refreshOrig(s);
   try {
     const ci = max(0, min(s.tt - 1, floor(index))), align = opts.align ?? 'nearest', beh = opts.behavior ?? 'auto';
     const vh = s.vh, tc = s.gr ? tCols(s) : 1;
@@ -1637,13 +1644,16 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
       let settled = false;
       const vis = !!(s.el.clientWidth || s.el.clientHeight);
       for (let pass = 0; pass < 8; pass++) {
-        let ch = false;
+        let ch = false, da = 0;
         if (vis) {
           for (const row of s.rm.values()) {
-            if (row.n?.isConnected && mSet(s.me, row.i, layH(row.n, mSz(s.me, row.i)))) ch = true;
+            if (!row.n?.isConnected) continue;
+            const d = mSet(s.me, row.i, layH(row.n));
+            if (d) { ch = true; if (row.i < s.ai) da += d; }
           }
           s.me.um = false;
         }
+        if (da && !s.pi && align === 'nearest') shiftScroll(s, da);
         const nt = totPx(s), cur = logTopOf(s), nl = alignTop(offOf(s, ci), szOf(s, ci), vh, align, cur, maxS(nt));
         const moved = abs(nl - cur) > 1 || !s.rm.has(ci);
         if (!ch && !moved) { settled = true; break; }

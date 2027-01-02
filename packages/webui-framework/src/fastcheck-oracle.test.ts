@@ -803,4 +803,485 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
       assert.equal(observingRender, false);
     }
   });
+
+  test('virtualizer stateful jump/clamp/disconnect lifecycle model rejects stale writes and focus across interleaved events', async () => {
+    const prevGlobal = {
+      HTMLElement: globalThis.HTMLElement,
+      window: globalThis.window,
+      document: globalThis.document,
+      ResizeObserver: globalThis.ResizeObserver,
+      requestAnimationFrame: globalThis.requestAnimationFrame,
+      cancelAnimationFrame: globalThis.cancelAnimationFrame,
+      CustomEvent: globalThis.CustomEvent,
+    };
+
+    let nextRafId = 1;
+    const rafs = new Map<number, FrameRequestCallback>();
+    const ros: Array<{ cb: ResizeObserverCallback; targets: Set<VNode> }> = [];
+    let nowMs = 100;
+
+    class VNode {
+      nodeType = 1;
+      localName = 'div';
+      parentNode: VNode | null = null;
+      parentElement: VNode | null = null;
+      nextSibling: VNode | null = null;
+      children: VNode[] = [];
+      attrs = new Map<string, string>();
+      style: Record<string, string> = {};
+      listeners = new Map<string, Array<{ fn: EventListenerOrEventListenerObject; cap: boolean }>>();
+      clientHeight = 320;
+      clientWidth = 400;
+      clientLeft = 0;
+      clientTop = 0;
+      tabIndex = -1;
+      rowHeight = 26;
+      private _scrollTop = 0;
+      scrollLeft = 0;
+      focusCount = 0;
+      scrollWrites: Array<{ val: number; jumpSeq: number }> = [];
+      connected = true;
+      ownerDocument: VDoc;
+
+      constructor(doc: VDoc, tag = 'div', nodeType = 1) {
+        this.ownerDocument = doc;
+        this.localName = tag;
+        this.nodeType = nodeType;
+      }
+
+      get isConnected(): boolean { return this.connected; }
+      get firstChild(): VNode | null { return this.children[0] ?? null; }
+      get firstElementChild(): VNode | null { return this.children.find(c => c.nodeType === 1) ?? null; }
+      get nextElementSibling(): VNode | null {
+        for (let c = this.nextSibling; c; c = c.nextSibling) if (c.nodeType === 1) return c;
+        return null;
+      }
+      get scrollHeight(): number {
+        let total = 0;
+        for (const ch of this.children) {
+          if (ch.nodeType !== 1) continue;
+          if (ch.attrs.has('data-wv-spacer')) {
+            total += parseFloat(ch.style.blockSize || '0') || 0;
+          } else {
+            total += ch.rowHeight;
+          }
+        }
+        return total;
+      }
+      get scrollTop(): number {
+        const maxS = Math.max(0, this.scrollHeight - this.clientHeight);
+        if (this._scrollTop > maxS) this._scrollTop = maxS;
+        return this._scrollTop;
+      }
+      set scrollTop(v: number) {
+        const maxS = Math.max(0, this.scrollHeight - this.clientHeight);
+        this._scrollTop = Math.max(0, Math.min(maxS, v));
+      }
+      get offsetHeight(): number { return Math.round(this.rowHeight); }
+      getBoundingClientRect(): { height: number; top: number; left: number; bottom: number; right: number; width: number } {
+        return { height: this.rowHeight, top: 0, left: 0, bottom: this.rowHeight, right: this.clientWidth, width: this.clientWidth };
+      }
+      getRootNode(): VDoc { return this.ownerDocument; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      contains(other: unknown): boolean {
+        for (let c = other as VNode | null; c; c = c.parentNode) if (c === this) return true;
+        return false;
+      }
+      querySelector(): null { return null; }
+      closest(): null { return null; }
+      focus(): void { this.focusCount++; }
+      scrollTo(arg: ScrollToOptions | number): void {
+        const top = typeof arg === 'object' ? (arg.top ?? 0) : arg;
+        this.scrollWrites.push({ val: top, jumpSeq: currentActiveJumpId });
+        this.scrollTop = top;
+      }
+      addEventListener(type: string, fn: EventListenerOrEventListenerObject, opt?: boolean | AddEventListenerOptions): void {
+        const cap = typeof opt === 'boolean' ? opt : !!opt?.capture;
+        let arr = this.listeners.get(type);
+        if (!arr) this.listeners.set(type, arr = []);
+        arr.push({ fn, cap });
+      }
+      removeEventListener(type: string, fn: EventListenerOrEventListenerObject, opt?: boolean | EventListenerOptions): void {
+        const cap = typeof opt === 'boolean' ? opt : !!opt?.capture;
+        const arr = this.listeners.get(type);
+        if (!arr) return;
+        const idx = arr.findIndex(x => x.fn === fn && x.cap === cap);
+        if (idx >= 0) arr.splice(idx, 1);
+      }
+      dispatch(type: string, captureOnly?: boolean): void {
+        const arr = (this.listeners.get(type) ?? []).slice();
+        const ev = { type, target: this, clientX: 0 } as unknown as Event;
+        for (const entry of arr) {
+          if (captureOnly !== undefined && entry.cap !== captureOnly) continue;
+          if (typeof entry.fn === 'function') entry.fn(ev);
+          else entry.fn.handleEvent(ev);
+        }
+      }
+      dispatchEvent(): boolean { return true; }
+      private relink(): void {
+        for (let i = 0; i < this.children.length; i++) {
+          this.children[i].parentNode = this;
+          this.children[i].parentElement = this;
+          this.children[i].nextSibling = this.children[i + 1] ?? null;
+        }
+      }
+      appendChild(node: VNode): VNode { return this.insertBefore(node, null); }
+      insertBefore(node: VNode, ref: VNode | null): VNode {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, node);
+        else this.children.push(node);
+        this.relink();
+        return node;
+      }
+      removeChild(node: VNode): VNode {
+        const idx = this.children.indexOf(node);
+        if (idx >= 0) this.children.splice(idx, 1);
+        node.parentNode = null;
+        node.parentElement = null;
+        node.nextSibling = null;
+        this.relink();
+        return node;
+      }
+      remove(): void { this.parentNode?.removeChild(this); }
+    }
+
+    interface VDoc {
+      nodeType: number;
+      head: VNode;
+      body: VNode;
+      documentElement: VNode;
+      defaultView: {
+        innerHeight: number;
+        innerWidth: number;
+        addEventListener(): void;
+        removeEventListener(): void;
+        getComputedStyle(): { direction: string; scrollBehavior: string };
+      };
+      activeElement: null;
+      querySelector(): null;
+      createElement(tag: string): VNode;
+    }
+
+    let currentActiveJumpId = 0;
+
+    try {
+      const mockWin = {
+        __webui: {},
+        innerHeight: 600,
+        innerWidth: 800,
+        addEventListener() {},
+        removeEventListener() {},
+        getComputedStyle: () => ({ direction: 'ltr', scrollBehavior: 'auto' }),
+      };
+      class MockRO {
+        targets = new Set<VNode>();
+        cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+          ros.push(this);
+        }
+        observe(el: Element): void { this.targets.add(el as unknown as VNode); }
+        unobserve(el: Element): void { this.targets.delete(el as unknown as VNode); }
+        disconnect(): void { this.targets.clear(); }
+      }
+      (globalThis as Record<string, unknown>).HTMLElement = VNode;
+      (globalThis as Record<string, unknown>).window = mockWin;
+      (globalThis as Record<string, unknown>).ResizeObserver = MockRO;
+      (globalThis as Record<string, unknown>).requestAnimationFrame = (fn: FrameRequestCallback): number => {
+        const id = nextRafId++;
+        rafs.set(id, fn);
+        return id;
+      };
+      (globalThis as Record<string, unknown>).cancelAnimationFrame = (id: number): void => {
+        rafs.delete(id);
+      };
+      if (typeof globalThis.CustomEvent !== 'function') {
+        (globalThis as Record<string, unknown>).CustomEvent = class {
+          type: string;
+          detail: unknown;
+          constructor(type: string, init?: { detail?: unknown }) { this.type = type; this.detail = init?.detail; }
+        };
+      }
+
+      await import('./virtual.js');
+      const { aotVirtualEngine } = await import('./virtual-contract.js');
+      assert.ok(aotVirtualEngine, 'virtual engine must register');
+
+      type VStep =
+        | { op: 'jump'; target: number; align: 'start' | 'end' | 'nearest' }
+        | { op: 'deliverSlice'; start: number }
+        | { op: 'extScroll'; top: number }
+        | { op: 'scrollEv' }
+        | { op: 'deliverRO'; rowH: number }
+        | { op: 'raf' }
+        | { op: 'finishRender' }
+        | { op: 'userInput'; kind: 'wheel' | 'keydown' }
+        | { op: 'disconnect' }
+        | { op: 'reconnect' };
+
+      const arbVStep: fc.Arbitrary<VStep> = fc.oneof(
+        fc.record({
+          op: fc.constant('jump' as const),
+          target: fc.constantFrom(0, 10, 49, 120, 199),
+          align: fc.constantFrom('start' as const, 'end' as const, 'nearest' as const),
+        }),
+        fc.record({ op: fc.constant('deliverSlice' as const), start: fc.constantFrom(0, 30, 100, 160) }),
+        fc.record({ op: fc.constant('extScroll' as const), top: fc.constantFrom(0, 200, 900, 99999) }),
+        fc.constant({ op: 'scrollEv' as const }),
+        fc.record({ op: fc.constant('deliverRO' as const), rowH: fc.constantFrom(26, 26.25, 32, 48) }),
+        fc.constant({ op: 'raf' as const }),
+        fc.constant({ op: 'finishRender' as const }),
+        fc.record({ op: fc.constant('userInput' as const), kind: fc.constantFrom('wheel' as const, 'keydown' as const) }),
+        fc.constant({ op: 'disconnect' as const }),
+        fc.constant({ op: 'reconnect' as const }),
+      );
+
+      const flushMicrotasks = async (): Promise<void> => {
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+      };
+
+      await fc.assert(
+        fc.asyncProperty(fc.array(arbVStep, { minLength: 2, maxLength: 18 }), async steps => {
+          rafs.clear();
+          ros.length = 0;
+          let curRowH = 26;
+          const doc: VDoc = {
+            nodeType: 9,
+            head: null as unknown as VNode,
+            body: null as unknown as VNode,
+            documentElement: null as unknown as VNode,
+            defaultView: mockWin,
+            activeElement: null,
+            querySelector: () => null,
+            createElement: (tag: string) => {
+              const n = new VNode(doc, tag, 1);
+              n.rowHeight = curRowH;
+              return n;
+            },
+          };
+          doc.head = new VNode(doc, 'head');
+          doc.body = new VNode(doc, 'body');
+          doc.documentElement = new VNode(doc, 'html');
+          (globalThis as Record<string, unknown>).document = doc;
+
+          const host = new VNode(doc, 'fc-virtual-host') as VNode & Record<string, unknown>;
+          const pane = new VNode(doc, 'div');
+          const anchor = new VNode(doc, '#comment', 8);
+          pane.appendChild(anchor);
+          host.appendChild(pane);
+
+          const total = 200;
+          const mkSlice = (st: number, len: number) =>
+            Array.from({ length: Math.min(len, total - st) }, (_, i) => ({ id: `r-${st + i}`, idx: st + i }));
+
+          host.count = total;
+          host.start = 0;
+          host.rows = mkSlice(0, 40);
+          let renderGateOpen = false;
+          host.$whenRendered = (cb?: () => void) =>
+            cb ? whenRendered(host as unknown as Element, undefined, cb) : whenRendered(host as unknown as Element);
+
+          const leafSpec: AotLeafSpec = {
+            m(item: unknown) {
+              const el = doc.createElement('div');
+              el.setAttribute('data-id', (item as { id: string }).id);
+              el.rowHeight = curRowH;
+              return { n: el as unknown as Element, v: item };
+            },
+            p(row: AotLeafRow, item: unknown) {
+              row.v = item;
+              (row.n as unknown as VNode).setAttribute('data-id', (item as { id: string }).id);
+              (row.n as unknown as VNode).rowHeight = curRowH;
+            },
+            y() { return null; },
+          };
+
+          const rep = {
+            f: 0 as const,
+            b: leafSpec,
+            k: (item: unknown) => (item as { id: string }).id,
+            c: pane as unknown as ParentNode & Node,
+            a: anchor as unknown as Comment,
+            col: 'rows',
+            rs: [] as AotLeafRow[],
+            ks: [] as (string | number)[],
+            nk: [] as (string | number)[],
+            vp: { v: 1 as const, r: 0, m: 1 as const, rs: 32, sr: 0 as const, an: 0 as const, ck: 0 as const, fl: 1, ov: 6, ct: 'count', st: 'start' },
+          };
+
+          aotVirtualEngine.sync(host as unknown as AotHost, rep, host.rows as unknown[], true);
+
+          interface JumpRec {
+            id: number;
+            invalidated: boolean;
+            settled: boolean;
+            result?: boolean;
+            focusBeforeInvalidate: number;
+          }
+          const jumps: JumpRec[] = [];
+          const invalidateAll = (): void => {
+            const totalFocus = pane.children.reduce((acc, c) => acc + c.focusCount, 0) + pane.focusCount;
+            for (const j of jumps) {
+              if (!j.settled && !j.invalidated) {
+                j.invalidated = true;
+                j.focusBeforeInvalidate = totalFocus;
+              }
+            }
+          };
+
+          let nextJumpId = 1;
+          let disconnected = false;
+
+          const deliverRO = (): void => {
+            for (const ro of ros) {
+              const entries: ResizeObserverEntry[] = [];
+              for (const t of ro.targets) {
+                if (!t.connected || !t.parentNode) continue;
+                t.rowHeight = curRowH;
+                entries.push({
+                  target: t as unknown as Element,
+                  borderBoxSize: [{ blockSize: t.rowHeight, inlineSize: t.clientWidth }],
+                  contentRect: { height: t.rowHeight, width: t.clientWidth },
+                } as unknown as ResizeObserverEntry);
+              }
+              if (entries.length) ro.cb(entries, ro as unknown as ResizeObserver);
+            }
+          };
+
+          for (const step of steps) {
+            switch (step.op) {
+              case 'jump': {
+                if (disconnected) break;
+                invalidateAll();
+                const id = nextJumpId++;
+                currentActiveJumpId = id;
+                const rec: JumpRec = { id, invalidated: false, settled: false, focusBeforeInvalidate: 0 };
+                jumps.push(rec);
+                if (!renderGateOpen) {
+                  renderGateOpen = true;
+                  queueRenderWork(host as unknown as Element, UPDATE_WORK);
+                }
+                void aotVirtualEngine
+                  .scrollToIndex(host as unknown as AotHost, step.target, { align: step.align, behavior: 'instant', focus: true })
+                  .then(ok => { rec.settled = true; rec.result = ok; });
+                break;
+              }
+              case 'deliverSlice': {
+                if (disconnected) break;
+                host.start = step.start;
+                host.rows = mkSlice(step.start, 45);
+                aotVirtualEngine.sync(host as unknown as AotHost, rep, host.rows as unknown[], false);
+                break;
+              }
+              case 'extScroll': {
+                const prevTop = pane.scrollTop;
+                pane.scrollTop = step.top;
+                if (Math.abs(pane.scrollTop - prevTop) > 2) invalidateAll();
+                break;
+              }
+              case 'scrollEv': {
+                if (!disconnected) pane.dispatch('scroll');
+                break;
+              }
+              case 'deliverRO': {
+                curRowH = step.rowH;
+                if (!disconnected) deliverRO();
+                break;
+              }
+              case 'raf': {
+                const first = rafs.entries().next();
+                if (!first.done) {
+                  const [id, fn] = first.value;
+                  rafs.delete(id);
+                  nowMs += 16;
+                  fn(nowMs);
+                }
+                break;
+              }
+              case 'finishRender': {
+                if (renderGateOpen) {
+                  const hasLiveJump = jumps.some(j => !j.settled && !j.invalidated);
+                  const writesBefore = pane.scrollWrites.length;
+                  const focusBefore = pane.children.reduce((acc, c) => acc + c.focusCount, 0) + pane.focusCount;
+                  renderGateOpen = false;
+                  finishRenderWork(host as unknown as Element, UPDATE_WORK);
+                  await flushMicrotasks();
+                  if (!hasLiveJump) {
+                    const focusAfter = pane.children.reduce((acc, c) => acc + c.focusCount, 0) + pane.focusCount;
+                    assert.equal(pane.scrollWrites.length, writesBefore, 'stale jump must not write scrollTop on finishRender');
+                    assert.equal(focusAfter, focusBefore, 'stale jump must not transfer focus on finishRender');
+                  }
+                }
+                break;
+              }
+              case 'userInput': {
+                if (disconnected) break;
+                invalidateAll();
+                pane.dispatch(step.kind, true);
+                break;
+              }
+              case 'disconnect': {
+                if (disconnected) break;
+                disconnected = true;
+                invalidateAll();
+                host.connected = false;
+                pane.connected = false;
+                aotVirtualEngine.onDisconnect?.(host as unknown as AotHost);
+                renderWork?.c(host as unknown as Element);
+                break;
+              }
+              case 'reconnect': {
+                if (!disconnected) break;
+                disconnected = false;
+                host.connected = true;
+                pane.connected = true;
+                aotVirtualEngine.onConnect?.(host as unknown as AotHost);
+                break;
+              }
+            }
+            await flushMicrotasks();
+            assert.equal(Number.isFinite(pane.scrollTop) && pane.scrollTop >= 0, true, 'scrollTop must stay finite and non-negative');
+          }
+
+          // Final drain: release any open render gate, deliver final slice, flush rAFs, and dispose.
+          if (renderGateOpen) {
+            renderGateOpen = false;
+            finishRenderWork(host as unknown as Element, UPDATE_WORK);
+          }
+          if (!disconnected) {
+            host.start = 0;
+            host.rows = mkSlice(0, total);
+            aotVirtualEngine.sync(host as unknown as AotHost, rep, host.rows as unknown[], false);
+          }
+          for (let i = 0; i < 8 && rafs.size > 0; i++) {
+            const entries = [...rafs.entries()];
+            rafs.clear();
+            for (const [, fn] of entries) { nowMs += 16; fn(nowMs); }
+            await flushMicrotasks();
+          }
+          await flushMicrotasks();
+
+          // Every invalidated jump must have resolved false (never hung or reported success).
+          for (const j of jumps) {
+            if (j.invalidated) {
+              assert.equal(j.settled, true, `invalidated jump ${j.id} must settle (never hang on disconnect/cancel)`);
+              assert.equal(j.result, false, `invalidated jump ${j.id} must resolve false`);
+            }
+          }
+
+          aotVirtualEngine.dispose(host as unknown as AotHost, rep, true);
+          destroyRenderWork(host as unknown as Element);
+          await flushMicrotasks();
+          assert.equal(rafs.size, 0, 'dispose must cancel all pending virtualizer rAFs');
+        }),
+        { numRuns: 150, seed: 0x8410_beef },
+      );
+    } finally {
+      Object.assign(globalThis, prevGlobal);
+    }
+  });
 });

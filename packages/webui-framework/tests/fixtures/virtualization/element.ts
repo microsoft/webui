@@ -100,6 +100,19 @@ export class TestVirtualSparse extends WebUIElement {
   measuredRangeCalls: VirtualRangeDetail[] = [];
   deferRange = false;
   asyncMeasuredSlice = false;
+  keyJumpTarget = -1;
+  lastKeyJumpPromise?: Promise<boolean>;
+
+  onMeasuredKey(e: KeyboardEvent): void {
+    if (e.key === 'Enter' && this.keyJumpTarget >= 0) {
+      this.lastKeyJumpPromise = this.$scrollToIndex(this.keyJumpTarget, {
+        align: 'end',
+        behavior: 'instant',
+        focus: true,
+        target: 1,
+      });
+    }
+  }
 
   loadSlice(start: number, count: number): void {
     const slice = new Array<{ id: string; idx: number; label: string }>(count);

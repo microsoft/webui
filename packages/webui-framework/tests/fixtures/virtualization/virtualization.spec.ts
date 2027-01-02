@@ -2549,6 +2549,62 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const gridFirstCol = Number(gvp.querySelector('[role="row"] .gcell')?.getAttribute('aria-colindex') ?? 0);
 
+      // 7. Scroll-plus-slice ordering: setting scrollTop and delivering the slice before the native scroll
+      // event must cancel the pending sparse jump instead of overwriting s.lt and jumping back.
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredSparseTotal = 500;
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      await waitSettled();
+      const overrideJump = sparse.$scrollToIndex(460, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      svp.scrollTop = 0;
+      sparse.loadMeasuredSlice(440, 40);
+      await sparse.$whenRendered();
+      const scrollPlusSliceOk = await overrideJump;
+      await waitSettled();
+      const scrollPlusSliceTop = svp.scrollTop;
+
+      // 8. Fractional same-key growth (26px -> 26.25px across 16 trailing rows) before $scrollToIndex.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `fr-${i}`, idx: i, size: 'short', label: `FR ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      host.compactRows = host.compactRows.map((r, i) => (i >= 35 ? { ...r, size: 'frac' } : r));
+      await host.$whenRendered();
+      const okFrac = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const fracGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+
+      // 9. Same-turn growth of overscanned row above anchor followed immediately by align: 'nearest'.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `nr-${i}`, idx: i, size: 'match', label: `NR ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = 10 * 32;
+      await waitSettled();
+      const vrBeforeNearest = vp.getBoundingClientRect();
+      const row10BeforeTop = vp.querySelector('.crow[data-idx="10"]')!.getBoundingClientRect().top - vrBeforeNearest.top;
+      host.setCompactSize(8, 'xl');
+      await host.$whenRendered();
+      const okNearest = await host.$scrollToIndex(10, { align: 'nearest', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const row10AfterTop = vp.querySelector('.crow[data-idx="10"]')!.getBoundingClientRect().top - vrBeforeNearest.top;
+      const nearestDrift = Math.abs(row10AfterTop - row10BeforeTop);
+
+      // 10. Disconnect during pending $whenRendered inside $scrollToIndex settles to false instead of hanging.
+      const hostParent = host.parentElement!;
+      const hostNext = host.nextSibling;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `dc-${i}`, idx: i, size: 'short', label: `DC ${i}` }));
+      const discRenderJump = host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      host.remove();
+      const discRenderOk = await Promise.race([
+        discRenderJump,
+        new Promise<string>((resolve) => setTimeout(() => resolve('timeout'), 1000)),
+      ]);
+      hostParent.insertBefore(host, hostNext);
+
       return {
         okSameKey,
         sameKeyGap,
@@ -2561,6 +2617,13 @@ test.describe('virtualization E2E', () => {
         beforeResizeCount,
         afterResizeCount,
         gridFirstCol,
+        scrollPlusSliceOk,
+        scrollPlusSliceTop,
+        okFrac,
+        fracGap,
+        okNearest,
+        nearestDrift,
+        discRenderOk,
       };
     });
 
@@ -2574,5 +2637,44 @@ test.describe('virtualization E2E', () => {
     expect(res.wheelCancelOk).toBe(false);
     expect(res.afterResizeCount).toBeGreaterThan(res.beforeResizeCount);
     expect(res.gridFirstCol).toBeGreaterThanOrEqual(7);
+    expect(res.scrollPlusSliceOk).toBe(false);
+    expect(res.scrollPlusSliceTop).toBe(0);
+    expect(res.okFrac).toBe(true);
+    expect(res.fracGap).toBeLessThanOrEqual(1);
+    expect(res.okNearest).toBe(true);
+    expect(res.nearestDrift).toBeLessThanOrEqual(1.5);
+    expect(res.discRenderOk).toBe(false);
+
+    // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
+    // must not be self-cancelled by its own bubbling keydown event.
+    await page.evaluate(async () => {
+      const sparse = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const svp = sparse.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      sparse.asyncMeasuredSlice = true;
+      sparse.measuredMode = 'short';
+      sparse.measuredSparseTotal = 500;
+      sparse.keyJumpTarget = 460;
+      sparse.loadMeasuredSlice(0, 30);
+      await sparse.$whenRendered();
+      svp.scrollTop = 0;
+      for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      (svp.querySelector('.msrow[data-idx="0"]') as HTMLElement).focus();
+    });
+    await page.keyboard.press('Enter');
+    const keyRes = await page.evaluate(async () => {
+      const sparse = document.querySelector('test-virtual-sparse') as TestVirtualSparse;
+      const svp = sparse.shadowRoot!.querySelector('.vp-measured') as HTMLElement;
+      const ok = await sparse.lastKeyJumpPromise;
+      for (let i = 0; i < 6; i++) await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      const row460 = svp.querySelector('.msrow[data-idx="460"]');
+      return {
+        ok,
+        has460: row460 !== null,
+        focused460: sparse.shadowRoot!.activeElement === row460,
+      };
+    });
+    expect(keyRes.ok).toBe(true);
+    expect(keyRes.has460).toBe(true);
+    expect(keyRes.focused460).toBe(true);
   });
 });
