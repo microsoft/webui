@@ -603,7 +603,7 @@ function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?
     if (left !== undefined) s.lx = s.rt ? -left : left;
     s.pf = rAF(() => { s.pf = 0; });
   }
-  if (canTo) r.scrollTo(lx !== undefined ? { top, left: lx, behavior: beh } : { top, behavior: beh });
+  if (canTo) r.scrollTo({ top, left: lx, behavior: beh });
   else if (!isWin(r)) { r.scrollTop = top; if (lx !== undefined) r.scrollLeft = lx; }
   return smooth;
 }
@@ -1374,7 +1374,8 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
     if (s.h.dispatchEvent(new CustomEvent<VirtualFocusRecoveredDetail>('virtualfocusrecovered', { detail, bubbles: true, composed: true, cancelable: true })) && s.d.body) {
       let reg = politeRegions.get(s.d);
       if (!reg?.isConnected) {
-        reg = mkEl(s.d, 'div', ['role', 'status', 'aria-live', 'polite', 'aria-atomic', 'true', 'style', 'position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)']);
+        reg = mkEl(s.d, 'div', ['role', 'status', 'aria-live', 'polite', 'aria-atomic', 'true']);
+        reg.style.cssText = 'position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)';
         s.d.body.appendChild(reg);
         politeRegions.set(s.d, reg);
       }
