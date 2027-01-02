@@ -3,11 +3,13 @@
 
 #![allow(clippy::disallowed_methods)] // serde_json and async test macros
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer};
@@ -79,9 +81,34 @@ fn incompatible_manifests_have_stable_json_diagnostics() -> TestResult {
 const CLI: &str = env!("CARGO_BIN_EXE_webui");
 const PACK_HEADER: &str = "X-WebUI-Locale-Pack";
 const WAIT: Duration = Duration::from_secs(15);
+const PORT_IN_USE_EXIT_CODE: i32 = 69;
+const PORT_RETRY_ATTEMPTS: usize = 4;
+
+static RESERVED_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+
+/// Bind a localhost ephemeral listener on a port not previously handed out to
+/// another test in this process. On macOS, dropping an unconnected listener
+/// immediately recycles its ephemeral port, so parallel tests would otherwise
+/// collide on the same `--port`.
+fn bind_unique_listener() -> TestResult<TcpListener> {
+    let reserved = RESERVED_PORTS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = reserved
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        if guard.insert(port) {
+            return Ok(listener);
+        }
+        held.push(listener);
+    }
+    Err("could not reserve a unique local test port".into())
+}
 
 fn preview(root: &Path) -> TestResult<(tokio::process::Command, std::net::SocketAddr)> {
-    let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let address = bind_unique_listener()?.local_addr()?;
     let mut command = tokio::process::Command::new(CLI);
     command
         .current_dir(root)
@@ -92,20 +119,32 @@ fn preview(root: &Path) -> TestResult<(tokio::process::Command, std::net::Socket
     Ok((command, address))
 }
 
+async fn run_preview_output(root: &Path, extra_args: &[&str]) -> TestResult<Output> {
+    for attempt in 0..PORT_RETRY_ATTEMPTS {
+        let (mut command, _) = preview(root)?;
+        command.args(extra_args);
+        let output = timeout(WAIT, command.output()).await??;
+        let port_busy = output.status.code() == Some(PORT_IN_USE_EXIT_CODE)
+            && String::from_utf8_lossy(&output.stdout).contains("is already in use");
+        if !port_busy || attempt + 1 == PORT_RETRY_ATTEMPTS {
+            return Ok(output);
+        }
+    }
+    unreachable!("PORT_RETRY_ATTEMPTS is non-zero")
+}
+
 #[tokio::test]
 async fn localized_serve_rejects_missing_malformed_and_stale_server_packs() -> TestResult {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     fs::create_dir(root.join("src"))?;
     fs::write(root.join("src/index.html"), "<h1>{{@title}}</h1>")?;
-    let (mut command, _) = preview(root)?;
     assert_data_error(
-        timeout(WAIT, command.output()).await??,
+        run_preview_output(root, &[]).await?,
         "i18n-missing-server-pack",
     )?;
-    command.args(["--locale-pack", "server.json"]);
-    let missing = timeout(WAIT, command.output()).await??;
-    assert_eq!(missing.status.code(), Some(66));
+    let missing = run_preview_output(root, &["--locale-pack", "server.json"]).await?;
+    assert_eq!(missing.status.code(), Some(66), "{missing:?}");
     let diagnostic: Value = serde_json::from_slice(&missing.stdout)?;
     assert_eq!(diagnostic["code"], "i18n-server-pack-not-found");
     for invalid in [
@@ -115,13 +154,21 @@ async fn localized_serve_rejects_missing_malformed_and_stale_server_packs() -> T
     ] {
         fs::write(root.join("server.json"), invalid)?;
         assert_data_error(
-            timeout(WAIT, command.output()).await??,
+            run_preview_output(root, &["--locale-pack", "server.json"]).await?,
             "i18n-invalid-server-pack",
         )?;
     }
-    command.args(["--locale-pack", "other.json"]);
-    let multiple = timeout(WAIT, command.output()).await??;
-    assert_eq!(multiple.status.code(), Some(2));
+    let multiple = run_preview_output(
+        root,
+        &[
+            "--locale-pack",
+            "server.json",
+            "--locale-pack",
+            "other.json",
+        ],
+    )
+    .await?;
+    assert_eq!(multiple.status.code(), Some(2), "{multiple:?}");
     let diagnostic: Value = serde_json::from_slice(&multiple.stdout)?;
     assert_eq!(diagnostic["code"], "i18n-server-packs-require-api");
     Ok(())
@@ -139,19 +186,33 @@ fn compile_preview(root: &Path, locale: &str, title: &str, open: &str) -> TestRe
 }
 
 async fn start_preview(root: &Path, flags: &[&str]) -> TestResult<(tokio::process::Child, String)> {
-    let (mut command, address) = preview(root)?;
-    let mut child = command.args(flags).stderr(Stdio::null()).spawn()?;
-    timeout(WAIT, async {
-        while tokio::net::TcpStream::connect(address).await.is_err() {
-            if let Some(status) = child.try_wait()? {
+    for attempt in 0..PORT_RETRY_ATTEMPTS {
+        let (mut command, address) = preview(root)?;
+        let mut child = command.args(flags).stderr(Stdio::null()).spawn()?;
+        let started = timeout(WAIT, async {
+            while tokio::net::TcpStream::connect(address).await.is_err() {
+                if let Some(status) = child.try_wait()? {
+                    return Ok::<_, Box<dyn Error>>(Some(status));
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+            Ok(None)
+        })
+        .await??;
+        match started {
+            None => return Ok((child, format!("http://{address}/"))),
+            Some(status)
+                if status.code() == Some(PORT_IN_USE_EXIT_CODE)
+                    && attempt + 1 < PORT_RETRY_ATTEMPTS =>
+            {
+                continue;
+            }
+            Some(status) => {
                 return Err(format!("webui serve exited before listening: {status}").into());
             }
-            sleep(Duration::from_millis(25)).await;
         }
-        Ok::<_, Box<dyn Error>>(())
-    })
-    .await??;
-    Ok((child, format!("http://{address}/")))
+    }
+    unreachable!("PORT_RETRY_ATTEMPTS is non-zero")
 }
 
 fn build_preview(root: &Path) -> TestResult {
@@ -219,7 +280,7 @@ async fn watch_reprepares_packs_and_blocks_stale_html_until_the_release_matches(
 }
 
 fn state_api(en: String, es: String) -> TestResult<(u16, actix_web::dev::ServerHandle)> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let listener = bind_unique_listener()?;
     let port = listener.local_addr()?.port();
     let server = HttpServer::new(move || {
         let (en, es) = (en.clone(), es.clone());
