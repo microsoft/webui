@@ -30,6 +30,7 @@ enum Operand<'a> {
     Path(usize),
     Literal(&'a str),
     Integer(i64),
+    Uint(u64),
     Number(f64),
     Bool(bool),
 }
@@ -124,6 +125,9 @@ pub(super) fn emit(condition: &ConditionExpr, paths_table: &mut PathTable, out: 
             }
             Operand::Literal(text) => emit_js_string(text, out),
             Operand::Integer(number) => {
+                let _ = write!(out, "{number}");
+            }
+            Operand::Uint(number) => {
                 let _ = write!(out, "{number}");
             }
             Operand::Number(number) => {
@@ -227,6 +231,7 @@ fn compile_leaf<'a>(expr: Option<&'a Expr>, paths: &mut Vec<&'a str>) -> (i32, u
                 PredicateOperand::String(text) => (0, Operand::Literal(text)),
                 PredicateOperand::Bool(value) => (0, Operand::Bool(value)),
                 PredicateOperand::Integer(value) => (0, Operand::Integer(value)),
+                PredicateOperand::Uint(value) => (0, Operand::Uint(value)),
                 PredicateOperand::Float(value) if value.is_finite() => (0, Operand::Number(value)),
                 _ => return (CONSTANT, 0, Operand::Bool(false)),
             };
@@ -254,6 +259,16 @@ mod tests {
     fn predicates_distinguish_numeric_and_quoted_literals_from_paths() {
         for (right, expected_plan, expected_table) in [
             ("010", r#"[[3,0,10],[0]]"#, r#","p":["count"]"#),
+            (
+                "18446744073709551615",
+                r#"[[3,0,18446744073709551615],[0]]"#,
+                r#","p":["count"]"#,
+            ),
+            (
+                "00018446744073709551615",
+                r#"[[3,0,18446744073709551615],[0]]"#,
+                r#","p":["count"]"#,
+            ),
             ("1e2", r#"[[3,0,100],[0]]"#, r#","p":["count"]"#),
             ("'010'", r#"[[3,0,"010"],[0]]"#, r#","p":["count"]"#),
             ("+1", r#"[[11,0,1],[0,1]]"#, r#","p":["count","+1"]"#),

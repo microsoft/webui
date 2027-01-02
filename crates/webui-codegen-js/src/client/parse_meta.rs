@@ -77,6 +77,7 @@ pub(crate) struct StaticI18nInit {
 #[derive(Debug, Clone)]
 pub(crate) enum PlanAtom {
     Int(i64),
+    Uint(u64),
     Float(f64),
     Str(String),
     Bool(bool),
@@ -1115,6 +1116,8 @@ fn parse_condition(val: &Value, ctx: &str) -> Result<PlannedCond, CodegenError> 
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     plan.push(PlanAtom::Int(i));
+                } else if let Some(u) = n.as_u64() {
+                    plan.push(PlanAtom::Uint(u));
                 } else if let Some(f) = n.as_f64() {
                     plan.push(PlanAtom::Float(f));
                 } else {

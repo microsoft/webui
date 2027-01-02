@@ -71,6 +71,13 @@ pub trait AotTypedValue: Copy {
         Some(false)
     }
 
+    /// Equality against a `u64` literal.
+    #[inline]
+    #[must_use]
+    fn eq_u64(self, _rhs: u64) -> Option<bool> {
+        Some(false)
+    }
+
     /// Equality against a finite `f64` literal.
     #[inline]
     #[must_use]
@@ -149,6 +156,11 @@ impl AotTypedValue for TypedAbsent {
 
     #[inline(always)]
     fn eq_i64(self, _rhs: i64) -> Option<bool> {
+        None
+    }
+
+    #[inline(always)]
+    fn eq_u64(self, _rhs: u64) -> Option<bool> {
         None
     }
 
@@ -493,6 +505,11 @@ macro_rules! impl_typed_unsigned {
                 }
 
                 #[inline(always)]
+                fn eq_u64(self, rhs: u64) -> Option<bool> {
+                    Some((self as u64) == rhs)
+                }
+
+                #[inline(always)]
                 fn eq_f64(self, rhs: f64) -> Option<bool> {
                     Some(webui_state::float_equals_u64(rhs, self as u64))
                 }
@@ -542,6 +559,10 @@ macro_rules! impl_typed_unsigned {
                 #[inline(always)]
                 fn eq_i64(self, rhs: i64) -> Option<bool> {
                     (*self).eq_i64(rhs)
+                }
+                #[inline(always)]
+                fn eq_u64(self, rhs: u64) -> Option<bool> {
+                    (*self).eq_u64(rhs)
                 }
                 #[inline(always)]
                 fn eq_f64(self, rhs: f64) -> Option<bool> {
@@ -617,6 +638,11 @@ macro_rules! impl_typed_signed {
                 }
 
                 #[inline(always)]
+                fn eq_u64(self, rhs: u64) -> Option<bool> {
+                    Some(u64::try_from(self as i64).is_ok_and(|l| l == rhs))
+                }
+
+                #[inline(always)]
                 fn eq_f64(self, rhs: f64) -> Option<bool> {
                     Some(webui_state::float_equals_i64(rhs, self as i64))
                 }
@@ -666,6 +692,10 @@ macro_rules! impl_typed_signed {
                 #[inline(always)]
                 fn eq_i64(self, rhs: i64) -> Option<bool> {
                     (*self).eq_i64(rhs)
+                }
+                #[inline(always)]
+                fn eq_u64(self, rhs: u64) -> Option<bool> {
+                    (*self).eq_u64(rhs)
                 }
                 #[inline(always)]
                 fn eq_f64(self, rhs: f64) -> Option<bool> {
@@ -725,6 +755,10 @@ impl AotTypedValue for f64 {
         Some(webui_state::float_equals_i64(self, rhs))
     }
     #[inline(always)]
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        Some(webui_state::float_equals_u64(self, rhs))
+    }
+    #[inline(always)]
     fn eq_f64(self, rhs: f64) -> Option<bool> {
         Some(self.is_finite() && self == rhs)
     }
@@ -776,6 +810,10 @@ impl AotTypedValue for &f64 {
         (*self).eq_i64(rhs)
     }
     #[inline(always)]
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        (*self).eq_u64(rhs)
+    }
+    #[inline(always)]
     fn eq_f64(self, rhs: f64) -> Option<bool> {
         (*self).eq_f64(rhs)
     }
@@ -825,6 +863,10 @@ impl AotTypedValue for &f32 {
     #[inline(always)]
     fn eq_i64(self, rhs: i64) -> Option<bool> {
         f64::from(*self).eq_i64(rhs)
+    }
+    #[inline(always)]
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        f64::from(*self).eq_u64(rhs)
     }
     #[inline(always)]
     fn eq_f64(self, rhs: f64) -> Option<bool> {
@@ -900,6 +942,10 @@ impl<T: AotTypedValue> AotTypedValue for Option<T> {
     #[inline(always)]
     fn eq_i64(self, rhs: i64) -> Option<bool> {
         self.and_then(|v| v.eq_i64(rhs))
+    }
+    #[inline(always)]
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        self.and_then(|v| v.eq_u64(rhs))
     }
     #[inline(always)]
     fn eq_f64(self, rhs: f64) -> Option<bool> {
@@ -985,6 +1031,10 @@ where
     #[inline(always)]
     fn eq_i64(self, rhs: i64) -> Option<bool> {
         Some(self.as_ref().and_then(|v| v.eq_i64(rhs)) == Some(true))
+    }
+    #[inline(always)]
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        Some(self.as_ref().and_then(|v| v.eq_u64(rhs)) == Some(true))
     }
     #[inline(always)]
     fn eq_f64(self, rhs: f64) -> Option<bool> {
@@ -1153,6 +1203,13 @@ impl<T: AotTypedValue> AotTypedValue for TypedMaybe<T> {
         }
     }
     #[inline(always)]
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        match self {
+            TypedMaybe::Present(v) => v.eq_u64(rhs),
+            TypedMaybe::Absent => None,
+        }
+    }
+    #[inline(always)]
     fn eq_f64(self, rhs: f64) -> Option<bool> {
         match self {
             TypedMaybe::Present(v) => v.eq_f64(rhs),
@@ -1253,6 +1310,13 @@ impl<A: AotTypedValue, B: AotTypedValue> AotTypedValue for TypedEither<A, B> {
         }
     }
     #[inline(always)]
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        match self {
+            TypedEither::Left(a) => a.eq_u64(rhs),
+            TypedEither::Right(b) => b.eq_u64(rhs),
+        }
+    }
+    #[inline(always)]
     fn eq_f64(self, rhs: f64) -> Option<bool> {
         match self {
             TypedEither::Left(a) => a.eq_f64(rhs),
@@ -1338,6 +1402,10 @@ impl AotTypedValue for TypedDynRef<'_> {
     #[inline]
     fn eq_i64(self, rhs: i64) -> Option<bool> {
         self.0.map(|v| super::eq_i64(v, rhs))
+    }
+    #[inline]
+    fn eq_u64(self, rhs: u64) -> Option<bool> {
+        self.0.map(|v| super::eq_u64(v, rhs))
     }
     #[inline]
     fn eq_f64(self, rhs: f64) -> Option<bool> {
@@ -1491,6 +1559,10 @@ macro_rules! impl_typed_smart_ptr_value {
                     (&**self).eq_i64(rhs)
                 }
                 #[inline(always)]
+                fn eq_u64(self, rhs: u64) -> Option<bool> {
+                    (&**self).eq_u64(rhs)
+                }
+                #[inline(always)]
                 fn eq_f64(self, rhs: f64) -> Option<bool> {
                     (&**self).eq_f64(rhs)
                 }
@@ -1625,6 +1697,8 @@ pub trait TypedValueFast: Copy {
     #[must_use]
     fn webui_eq_i64(self, rhs: i64) -> Option<bool>;
     #[must_use]
+    fn webui_eq_u64(self, rhs: u64) -> Option<bool>;
+    #[must_use]
     fn webui_eq_f64(self, rhs: f64) -> Option<bool>;
     fn webui_cmp_ordered_i64(self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>>;
     fn webui_cmp_ordered_f64(self, rhs: f64, op: super::OrderedOp) -> Result<Option<bool>>;
@@ -1673,6 +1747,10 @@ impl<V: AotTypedValue> TypedValueFast for ValueProbe<V> {
         self.0.eq_i64(rhs)
     }
     #[inline(always)]
+    fn webui_eq_u64(self, rhs: u64) -> Option<bool> {
+        self.0.eq_u64(rhs)
+    }
+    #[inline(always)]
     fn webui_eq_f64(self, rhs: f64) -> Option<bool> {
         self.0.eq_f64(rhs)
     }
@@ -1710,6 +1788,8 @@ pub trait TypedValueStateFallback {
     fn webui_eq_bool(&self, rhs: bool) -> Option<bool>;
     #[must_use]
     fn webui_eq_i64(&self, rhs: i64) -> Option<bool>;
+    #[must_use]
+    fn webui_eq_u64(&self, rhs: u64) -> Option<bool>;
     #[must_use]
     fn webui_eq_f64(&self, rhs: f64) -> Option<bool>;
     fn webui_cmp_ordered_i64(&self, rhs: i64, op: super::OrderedOp) -> Result<Option<bool>>;
@@ -1779,6 +1859,12 @@ impl<S: TypedStateFallback> TypedValueStateFallback for ValueProbe<S> {
         self.0
             .as_fallback_state_ref()
             .map(|v| super::eq_i64(v, rhs))
+    }
+    #[inline]
+    fn webui_eq_u64(&self, rhs: u64) -> Option<bool> {
+        self.0
+            .as_fallback_state_ref()
+            .map(|v| super::eq_u64(v, rhs))
     }
     #[inline]
     fn webui_eq_f64(&self, rhs: f64) -> Option<bool> {

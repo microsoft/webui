@@ -839,6 +839,9 @@ fn emit_eq_predicate_opt(pred: &Predicate, scope: &LexicalScope<'_>) -> String {
         PredicateOperand::Integer(n) => {
             format!("({left_expr}).map(|__l| {neg}aot::eq_i64(__l, {n}_i64))")
         }
+        PredicateOperand::Uint(n) => {
+            format!("({left_expr}).map(|__l| {neg}aot::eq_u64(__l, {n}_u64))")
+        }
         PredicateOperand::Float(f) => {
             format!("({left_expr}).map(|__l| {neg}aot::eq_f64(__l, {f:?}_f64))")
         }
@@ -906,6 +909,12 @@ fn emit_predicate_res_opt(pred: &Predicate, scope: &LexicalScope<'_>) -> String 
         PredicateOperand::Integer(n) => {
             format!(
                 "match ({left_expr}) {{ Some(__l) => aot::cmp_ordered_i64(__l, {n}_i64, {op_token}).map(Some), None => Ok(None) }}"
+            )
+        }
+        PredicateOperand::Uint(n) => {
+            let rf = n as f64;
+            format!(
+                "match ({left_expr}) {{ Some(__l) => aot::cmp_ordered_f64(__l, {rf:?}_f64, {op_token}).map(Some), None => Ok(None) }}"
             )
         }
         PredicateOperand::Float(f) => {

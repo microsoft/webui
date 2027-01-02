@@ -1469,6 +1469,14 @@ impl<'a> FragCtx<'a> {
                     _ => FragCond::MissingFail,
                 },
             }),
+            PredicateOperand::Uint(n) => Ok(match op {
+                ComparisonOperator::Equal => FragCond::Const(false),
+                ComparisonOperator::NotEqual => FragCond::Const(true),
+                _ => match lit.parse::<f64>() {
+                    Ok(a) if a.is_finite() => FragCond::Const(eval_ordered_f64(a, op, n as f64)),
+                    _ => FragCond::MissingFail,
+                },
+            }),
             PredicateOperand::Float(n) => Ok(match op {
                 ComparisonOperator::Equal => FragCond::Const(false),
                 ComparisonOperator::NotEqual => FragCond::Const(true),
@@ -2054,7 +2062,7 @@ fn canonical_condition_number(value: f64) -> Option<String> {
     let text = normalized.to_string();
     matches!(
         PredicateOperand::classify(&text),
-        PredicateOperand::Integer(_) | PredicateOperand::Float(_)
+        PredicateOperand::Integer(_) | PredicateOperand::Uint(_) | PredicateOperand::Float(_)
     )
     .then_some(text)
 }

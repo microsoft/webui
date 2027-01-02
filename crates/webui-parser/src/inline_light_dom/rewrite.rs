@@ -1002,6 +1002,7 @@ impl<'a> RewriteCtx<'a> {
             PredicateOperand::String(_)
             | PredicateOperand::Bool(_)
             | PredicateOperand::Integer(_)
+            | PredicateOperand::Uint(_)
             | PredicateOperand::Float(_) => right.to_string(),
             PredicateOperand::Invalid => return None,
         };
