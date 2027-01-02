@@ -22,7 +22,7 @@ const MAX_POOL_EXPANSION: usize = 4;
 #[cfg(feature = "compiler-ir")]
 const MIN_SHARED_PREFIX: usize = 16;
 #[cfg(feature = "compiler-ir")]
-pub(crate) const MIN_POOL_STRINGS: u32 = 256;
+const MIN_POOL_STRINGS: u32 = 256;
 
 #[cfg(feature = "compiler-ir")]
 struct SharedPrefixes {
@@ -304,11 +304,6 @@ impl StringPoolBuilder {
     /// Return the recorded occurrence count for `value` (`0` if absent or empty).
     pub(crate) fn count_of(&self, value: &str) -> u32 {
         self.counts.get(value).copied().unwrap_or(0)
-    }
-
-    /// Number of distinct non-empty strings currently registered.
-    pub(crate) fn unique_len(&self) -> usize {
-        self.counts.len()
     }
 
     /// Record a raw attribute name whose camelCase prop name differs.

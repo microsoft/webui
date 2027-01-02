@@ -212,6 +212,13 @@ pub struct LoweredShardedIr {
 /// Lower a finalized monolithic [`crate::WebUIProtocol`] into a shell
 /// [`CompactProtocol`] and per-shard [`CompactBodyBlock`]s preserving global
 /// `FragId`, `CompId`, `Route`, and `Boundary` indices.
+///
+/// # Preconditions
+/// `sorted_ids` must list every fragment ID in `ir.fragments` in the two-group
+/// `WUSHL02` v6 layout: named roots (`ir.named_root_ids_with_entry(None)`)
+/// strictly sorted in ascending lexicographic order in dense slots
+/// `0..named_roots.len()`, followed by all remaining unnamed synthetic fragment
+/// IDs strictly sorted in ascending lexicographic order.
 #[cfg(feature = "compiler-ir")]
 pub fn lower_sharded_ir(
     ir: &crate::WebUIProtocol,
@@ -224,6 +231,11 @@ pub fn lower_sharded_ir(
 
 /// Like [`lower_sharded_ir`], additionally ensuring `entry_id` is retained in
 /// `SEC_NAMED_ROOTS` even if it has an incoming fragment edge.
+///
+/// # Preconditions
+/// `sorted_ids` must place `ir.named_root_ids_with_entry(entry_id)` first in
+/// strictly ascending lexicographic order (`0..named_roots.len()`), followed by
+/// all remaining unnamed synthetic fragment IDs in strictly ascending order.
 #[cfg(feature = "compiler-ir")]
 pub fn lower_sharded_ir_with_entry(
     ir: &crate::WebUIProtocol,
@@ -232,6 +244,7 @@ pub fn lower_sharded_ir_with_entry(
     shard_count: usize,
     entry_id: Option<&str>,
 ) -> Result<LoweredShardedIr> {
+    validate_sorted_ids_layout(ir, sorted_ids, entry_id)?;
     let lowered = lower_sharded_protocol(ir, sorted_ids, owner_shard_id, shard_count, entry_id)
         .map_err(|e| shard_validation_error(format!("WUSHL02 lower error: {e}")))?;
     let message_masks = CompactBodyBlock::message_masks_from_bodies(
@@ -245,6 +258,57 @@ pub fn lower_sharded_ir_with_entry(
         route_idx_by_pos: lowered.route_idx_by_pos,
         message_masks,
     })
+}
+
+#[cfg(feature = "compiler-ir")]
+fn validate_sorted_ids_layout(
+    ir: &crate::WebUIProtocol,
+    sorted_ids: &[String],
+    entry_id: Option<&str>,
+) -> Result<()> {
+    let named_set = ir.named_root_ids_with_entry(entry_id);
+    if sorted_ids.len() != ir.fragments.len() {
+        return Err(shard_validation_error(format!(
+            "sorted_ids length {} does not match protocol fragment count {}; pass named roots first then unnamed slots",
+            sorted_ids.len(),
+            ir.fragments.len()
+        )));
+    }
+    let named_count = named_set.len();
+    for (idx, id) in sorted_ids.iter().enumerate() {
+        if !ir.fragments.contains_key(id.as_str()) {
+            return Err(shard_validation_error(format!(
+                "sorted_ids[{idx}] (`{id}`) does not exist in protocol fragments"
+            )));
+        }
+        let is_named = named_set.contains(id.as_str());
+        if idx < named_count {
+            if !is_named {
+                return Err(shard_validation_error(format!(
+                    "sorted_ids[{idx}] (`{id}`) is unnamed, but slots 0..{named_count} must contain only named roots sorted ascending before unnamed slots"
+                )));
+            }
+            if idx > 0 && sorted_ids[idx - 1].as_str() >= id.as_str() {
+                return Err(shard_validation_error(format!(
+                    "sorted_ids named roots must be strictly ascending (`{}` >= `{id}` at slot {idx})",
+                    sorted_ids[idx - 1]
+                )));
+            }
+        } else {
+            if is_named {
+                return Err(shard_validation_error(format!(
+                    "sorted_ids[{idx}] (`{id}`) is a named root, but all named roots must appear in dense slots 0..{named_count}"
+                )));
+            }
+            if idx > named_count && sorted_ids[idx - 1].as_str() >= id.as_str() {
+                return Err(shard_validation_error(format!(
+                    "sorted_ids unnamed slots must be strictly ascending (`{}` >= `{id}` at slot {idx})",
+                    sorted_ids[idx - 1]
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Encode a [`ProtocolShell`] deterministically with [`PROTOCOL_SHELL_MAGIC`].
@@ -340,6 +404,16 @@ fn encode_shell_meta(
     Ok(())
 }
 
+const EDGE_KIND_BITS: u32 = 3;
+const EDGE_KIND_MASK: u32 = (1 << EDGE_KIND_BITS) - 1;
+/// Maximum `ShardEdgeKind` discriminant representable in the 3-bit `(kind - 1)` wire slot.
+const MAX_PACKED_EDGE_KIND: u32 = 1 << EDGE_KIND_BITS;
+
+const _: () = assert!(
+    ShardEdgeKind::BoundaryFallback as u32 <= MAX_PACKED_EDGE_KIND,
+    "ShardEdgeKind discriminant exceeds 3-bit SEC_SHELL_META edge_kind encoding"
+);
+
 #[cfg(feature = "compiler-ir")]
 fn encode_directory_meta(
     directory: &[ShardFragmentInfo],
@@ -371,13 +445,13 @@ fn encode_directory_meta(
             let pos = chunk[0];
             let kind = chunk[1];
             let operand = chunk[2];
-            if kind == 0 || kind > 8 || pos < prev_pos {
+            if kind == 0 || kind > MAX_PACKED_EDGE_KIND || pos < prev_pos {
                 return Err(WupError::InvalidStructure);
             }
             let delta = pos - prev_pos;
             prev_pos = pos;
             let packed = delta
-                .checked_mul(8)
+                .checked_mul(MAX_PACKED_EDGE_KIND)
                 .map(|shifted| shifted | (kind - 1))
                 .ok_or(WupError::VarintOverflow)?;
             write_varint(packed, out);
@@ -570,9 +644,9 @@ fn decode_packed_edges(
     let mut prev_pos = 0u32;
     for _ in 0..edge_count {
         let packed = read_varint(input)?;
-        let kind = (packed & 0x07) + 1;
+        let kind = (packed & EDGE_KIND_MASK) + 1;
         let pos = prev_pos
-            .checked_add(packed >> 3)
+            .checked_add(packed >> EDGE_KIND_BITS)
             .ok_or(WupError::VarintOverflow)?;
         prev_pos = pos;
         let operand = if kind == ShardEdgeKind::Outlet as u32 {
@@ -917,7 +991,10 @@ fn validate_directory(
         prev_name = Some(name);
         if !valid {
             return Err(shard_validation_error(format!(
-                "invalid named root `{name}` at directory slot {idx}"
+                "invalid named root `{name}` (slot {}) at directory slot {idx}: WUSHL02 v6 requires valid non-empty pooled IDs sorted strictly ascending in dense slots 0..{} before unnamed slots and matching directory[{idx}].fragment_id (`{}`)",
+                slot.0,
+                catalog.named_roots.len(),
+                directory[idx].fragment_id
             )));
         }
     }
@@ -2167,5 +2244,150 @@ mod tests {
         );
         let conflict_ir = WebUIProtocol::new(conflict_frags);
         assert!(lower_sharded_ir(&conflict_ir, &sorted_ids, &owners, 1).is_err());
+    }
+
+    #[test]
+    fn lower_sharded_ir_rejects_non_named_roots_first_sorted_ids() {
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "z-root".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::if_cond(
+                    crate::ConditionExpr::identifier("ok"),
+                    "a-unnamed",
+                )],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "a-unnamed".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<p>child</p>")],
+                contains_boundary: false,
+            },
+        );
+        let ir = WebUIProtocol::new(fragments);
+        // Globally lexicographic order puts unnamed `a-unnamed` before named `z-root` — must fail.
+        let bad_order = vec!["a-unnamed".to_string(), "z-root".to_string()];
+        let Err(err) = lower_sharded_ir(&ir, &bad_order, &[0, 0], 0) else {
+            panic!("unnamed slot before named root must be rejected");
+        };
+        let err = err.to_string();
+        assert!(
+            err.contains("named roots"),
+            "error should explain named-roots-first precondition, got: {err}"
+        );
+
+        // Correct two-group order succeeds.
+        let good_order = vec!["z-root".to_string(), "a-unnamed".to_string()];
+        assert!(lower_sharded_ir(&ir, &good_order, &[0, 0], 0).is_ok());
+    }
+
+    #[test]
+    fn decode_shell_meta_rejects_malformed_columnar_wire_inputs() {
+        let (shell, _, _, _) = sample_shell_and_shard();
+        let wrap_shell = |catalog: &CompactProtocol, meta_bytes: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(&PROTOCOL_SHELL_MAGIC);
+            out.extend_from_slice(&PROTOCOL_SHELL_V2_VERSION.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            encode_protocol_sections(catalog, &mut out).expect("sections");
+            write_section(SEC_SHELL_META, &mut out, |buf| {
+                buf.extend_from_slice(meta_bytes);
+                Ok(())
+            })
+            .expect("meta section");
+            out
+        };
+
+        // 1. Oversized dir_len (allocation bomb).
+        let mut oversized_dir = Vec::new();
+        oversized_dir.push(0); // sflags
+        write_varint(0, &mut oversized_dir); // entry_slot
+        write_varint(0, &mut oversized_dir); // shard_len = 0
+        write_varint(u32::MAX, &mut oversized_dir); // forged dir_len
+        assert!(decode_protocol_shell(&wrap_shell(&shell.catalog, &oversized_dir)).is_err());
+
+        // 2. Oversized edge_count (allocation bomb).
+        let mut oversized_edges = Vec::new();
+        oversized_edges.push(0); // sflags
+        write_varint(0, &mut oversized_edges); // entry_slot
+        write_varint(0, &mut oversized_edges); // shard_len = 0
+        write_varint(2, &mut oversized_edges); // dir_len = 2
+        write_varint(0, &mut oversized_edges); // owner[0]
+        write_varint(0, &mut oversized_edges); // owner[1]
+        oversized_edges.extend_from_slice(&[0, 0]); // flags[0..2]
+        write_varint(1, &mut oversized_edges); // frag_count[0]
+        write_varint(1, &mut oversized_edges); // frag_count[1]
+        write_varint(u32::MAX, &mut oversized_edges); // forged edge_count[0]
+        write_varint(0, &mut oversized_edges); // edge_count[1]
+        assert!(decode_protocol_shell(&wrap_shell(&shell.catalog, &oversized_edges)).is_err());
+
+        // 3. Unknown owner_shard (> shard_len).
+        let mut bad_owner = Vec::new();
+        bad_owner.push(0);
+        write_varint(0, &mut bad_owner);
+        write_varint(0, &mut bad_owner); // shard_len = 0 -> max owner is 0
+        write_varint(2, &mut bad_owner); // dir_len = 2
+        write_varint(0, &mut bad_owner);
+        write_varint(5, &mut bad_owner); // unknown shard 5
+        bad_owner.extend_from_slice(&[0, 0, 1, 1, 0, 0, 0, 0]);
+        assert!(decode_protocol_shell(&wrap_shell(&shell.catalog, &bad_owner)).is_err());
+
+        // 4. Out-of-range entry_slot (>= dir_len).
+        let mut oob_entry = Vec::new();
+        oob_entry.push(0);
+        write_varint(99, &mut oob_entry); // entry_slot OOB
+        write_varint(0, &mut oob_entry);
+        write_varint(2, &mut oob_entry);
+        write_varint(0, &mut oob_entry);
+        write_varint(0, &mut oob_entry);
+        oob_entry.extend_from_slice(&[0, 0, 1, 1, 0, 0, 0, 0]);
+        assert!(decode_protocol_shell(&wrap_shell(&shell.catalog, &oob_entry)).is_err());
+
+        // 5. Unnamed entry_slot (slot >= catalog.named_roots.len()).
+        let mut one_root_catalog = shell.catalog.clone();
+        one_root_catalog.named_roots = Box::from([shell.catalog.named_roots[0]]);
+        let mut unnamed_entry = Vec::new();
+        unnamed_entry.push(0);
+        write_varint(1, &mut unnamed_entry); // slot 1 is unnamed when named_roots.len() == 1
+        write_varint(0, &mut unnamed_entry);
+        write_varint(2, &mut unnamed_entry);
+        write_varint(0, &mut unnamed_entry);
+        write_varint(0, &mut unnamed_entry);
+        unnamed_entry.extend_from_slice(&[0, 0, 1, 1, 0, 0, 0, 0]);
+        assert!(decode_protocol_shell(&wrap_shell(&one_root_catalog, &unnamed_entry)).is_err());
+
+        // 6. Overflowing edge-position delta (prev_pos + delta > u32::MAX).
+        let mut overflow_delta = Vec::new();
+        overflow_delta.push(0);
+        write_varint(0, &mut overflow_delta);
+        write_varint(0, &mut overflow_delta);
+        write_varint(2, &mut overflow_delta);
+        write_varint(0, &mut overflow_delta);
+        write_varint(0, &mut overflow_delta);
+        overflow_delta.extend_from_slice(&[0, 0]);
+        write_varint(u32::MAX, &mut overflow_delta);
+        write_varint(1, &mut overflow_delta);
+        write_varint(9, &mut overflow_delta); // 9 edges each adding 0x1FFF_FFFF > u32::MAX
+        write_varint(0, &mut overflow_delta);
+        for _ in 0..9 {
+            // Outlet kind = 4 -> low 3 bits = 3; delta = 0x1FFF_FFFF -> packed = 0xFFFF_FFFB.
+            write_varint(
+                (0x1fff_ffffu32 << EDGE_KIND_BITS) | (ShardEdgeKind::Outlet as u32 - 1),
+                &mut overflow_delta,
+            );
+        }
+        write_varint(0, &mut overflow_delta); // boundaries
+        write_varint(0, &mut overflow_delta); // message_masks
+        assert!(decode_protocol_shell(&wrap_shell(&shell.catalog, &overflow_delta)).is_err());
+
+        // 7. Non-dense named_roots slot (named_roots[0] points to slot 1 instead of slot 0).
+        let mut non_dense_catalog = shell.catalog.clone();
+        non_dense_catalog.named_roots =
+            Box::from([(shell.catalog.named_roots[0].0, crate::compact::FragId(1))]);
+        let mut valid_meta = Vec::new();
+        encode_shell_meta(&shell, &mut valid_meta).expect("encode valid meta");
+        assert!(decode_protocol_shell(&wrap_shell(&non_dense_catalog, &valid_meta)).is_err());
     }
 }

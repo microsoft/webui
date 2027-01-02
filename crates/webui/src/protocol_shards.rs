@@ -317,7 +317,7 @@ pub fn partition_protocol(
     // Re-coalesce adjacent `Raw` ops that are unshared within their owning shard
     // so shards never pay extra ops for cross-shard-only monolithic splits.
     let sharded_ir = build_shard_coalesced_ir(
-        protocol,
+        (protocol, entry_id),
         &facts.sorted_ids,
         &owner_shard_id,
         &slot_by_id,
@@ -908,7 +908,7 @@ fn require_slot(slot_by_id: &HashMap<&str, u32>, id: &str) -> Result<u32, WebUIE
 }
 
 fn build_shard_coalesced_ir<'a>(
-    protocol: &'a WebUIProtocol,
+    (protocol, entry_id): (&'a WebUIProtocol, &str),
     sorted_ids: &[String],
     owner_shard_id: &[u32],
     slot_by_id: &HashMap<&str, u32>,
@@ -925,6 +925,7 @@ fn build_shard_coalesced_ir<'a>(
     let overrides = webui_protocol::compact::shard_coalesce::coalesce_unshared_raw_for_shards(
         protocol,
         &per_shard_slots,
+        Some(entry_id),
     );
     if overrides.is_empty() {
         return Ok(std::borrow::Cow::Borrowed(protocol));

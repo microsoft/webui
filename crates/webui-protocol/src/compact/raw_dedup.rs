@@ -43,7 +43,8 @@ const SPAN_FIXED_OVERHEAD: usize = 32;
 /// Runs to a strict fixed point; termination is guaranteed because every
 /// committed pass strictly reduces the non-negative encoded `WUP2` byte count.
 pub(crate) fn deduplicate_raw_fragments(ir: &mut WebUIProtocol) {
-    while deduplicate_raw_fragments_once(ir) {}
+    let mut cached_wire_len = None;
+    while deduplicate_raw_fragments_once(ir, &mut cached_wire_len) {}
 }
 
 fn encoded_wire_len(ir: &WebUIProtocol) -> Option<usize> {
@@ -53,7 +54,10 @@ fn encoded_wire_len(ir: &WebUIProtocol) -> Option<usize> {
         .map(|bytes| bytes.len())
 }
 
-fn deduplicate_raw_fragments_once(ir: &mut WebUIProtocol) -> bool {
+fn deduplicate_raw_fragments_once(
+    ir: &mut WebUIProtocol,
+    cached_wire_len: &mut Option<usize>,
+) -> bool {
     let (slot_keys, pinned) = collect_eligible_keys_and_pinned(ir);
 
     let mut raw_freq: HashMap<String, usize> = HashMap::new();
@@ -87,7 +91,11 @@ fn deduplicate_raw_fragments_once(ir: &mut WebUIProtocol) -> bool {
         return false;
     }
 
-    let before_wire = encoded_wire_len(ir);
+    let Some(before_wire) = (*cached_wire_len).or_else(|| encoded_wire_len(ir)) else {
+        return false;
+    };
+    *cached_wire_len = Some(before_wire);
+
     let mut backups: Vec<(String, FragmentList)> = Vec::new();
     for key in &slot_keys {
         let Some(list) = ir.fragments.get_mut(key) else {
@@ -104,16 +112,20 @@ fn deduplicate_raw_fragments_once(ir: &mut WebUIProtocol) -> bool {
     }
 
     // Verify actual encoded WUP2 wire size strictly improved (guards against
-    // disrupting existing adjacent-prefix sharing or crossing the 256-string threshold).
-    if let (Some(before), Some(after)) = (before_wire, encoded_wire_len(ir)) {
-        if after >= before {
+    // disrupting existing adjacent-prefix sharing, crossing the 256-string
+    // threshold, or post-split encode failure).
+    match encoded_wire_len(ir) {
+        Some(after) if after < before_wire => {
+            *cached_wire_len = Some(after);
+            true
+        }
+        _ => {
             for (key, original) in backups {
                 ir.fragments.insert(key, original);
             }
-            return false;
+            false
         }
     }
-    true
 }
 
 /// Collect deterministically sorted non-template slot keys plus every string
@@ -267,7 +279,7 @@ fn tokenize_html(s: &str) -> Vec<(usize, usize)> {
     tokens
 }
 
-fn leading_doctype_token_end(bytes: &[u8]) -> Option<usize> {
+pub(super) fn leading_doctype_token_end(bytes: &[u8]) -> Option<usize> {
     let mut pos = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
     } else {

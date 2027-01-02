@@ -1130,6 +1130,297 @@ pub(crate) fn lower_sharded_protocol(
     })
 }
 
+/// Measure the exact encoded wire byte length of one shard bucket's payload
+/// (`SEC_BODY_BLOCK` for non-shell shards, or full protocol catalog + shell
+/// body sections for shell bucket `0`), optionally substituting `overrides` for
+/// mutated slots.
+pub(crate) fn encoded_bucket_wire_len(
+    ir: &WebUIProtocol,
+    is_shell: bool,
+    slot_ids: &[&str],
+    overrides: Option<&HashMap<String, FragmentList>>,
+    entry_id: Option<&str>,
+) -> Option<usize> {
+    let mut frag_keys: Vec<&str> = ir.fragments.keys().map(String::as_str).collect();
+    let named_set = ir.named_root_ids_with_entry(entry_id);
+    frag_keys.sort_unstable_by(|a, b| {
+        let a_named = named_set.contains(a);
+        let b_named = named_set.contains(b);
+        b_named.cmp(&a_named).then_with(|| a.cmp(b))
+    });
+    let mut frag_slots: HashMap<&str, FragId> = HashMap::with_capacity(frag_keys.len());
+    for (i, &k) in frag_keys.iter().enumerate() {
+        frag_slots.insert(k, FragId(u32::try_from(i).ok()?));
+    }
+    let mut comp_keys: Vec<&str> = ir.components.keys().map(String::as_str).collect();
+    comp_keys.sort_unstable();
+    let mut comp_ids: HashMap<&str, CompId> = HashMap::with_capacity(comp_keys.len());
+    for (i, &k) in comp_keys.iter().enumerate() {
+        comp_ids.insert(k, CompId(u32::try_from(i).ok()?));
+    }
+
+    let (spb, indexed) = collect_bucket_pool_and_slots(
+        ir,
+        (is_shell, &named_set, &frag_keys, &frag_slots),
+        slot_ids,
+        overrides,
+    );
+    let (strings, str_ids, prop_name_overrides) = spb.finish().ok()?;
+    let tables = BucketTables {
+        frag_slots: &frag_slots,
+        comp_ids: &comp_ids,
+        str_ids: &str_ids,
+    };
+    let (body, routes, route_children, route_tags, boundaries) = lower_bucket_body(
+        ir,
+        &tables,
+        strings,
+        prop_name_overrides,
+        &BucketSlots {
+            indexed: &indexed,
+            overrides,
+        },
+    )?;
+
+    let mut buf = Vec::new();
+    if !is_shell {
+        encode_body_block(&body, &mut buf).ok()?;
+        return Some(buf.len());
+    }
+    let named_roots: Box<[(StrId, FragId)]> = frag_keys
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| named_set.contains(**k))
+        .map(|(i, k)| (sid(&str_ids, k), FragId(u32::try_from(i).unwrap_or(0))))
+        .collect();
+    let (components, component_keys) = lower_components(ir, &comp_keys, &str_ids).ok()?;
+    let (style_closures, style_closure_tags, style_closure_chunks) =
+        lower_style_closures(ir, &str_ids).ok()?;
+    let (style_chunks, style_chunk_tags) = lower_style_chunks(ir, &str_ids).ok()?;
+    let (client_fragments, client_frag_deps, client_frag_state_keys) =
+        lower_client_fragments(ir, &str_ids).ok()?;
+    let hydration_reads = lower_hydration_reads(ir, &comp_ids, &str_ids).ok()?;
+    let (asset_style_preloads, asset_style_hrefs) = lower_asset_preloads(ir, &str_ids).ok()?;
+    let tokens: Box<[StrId]> = ir.tokens.iter().map(|t| sid(&str_ids, t)).collect();
+    let module_preloads: Box<[StrId]> = ir
+        .module_preloads
+        .iter()
+        .map(|m| sid(&str_ids, m))
+        .collect();
+    let catalog = CompactProtocol {
+        build_id: ir.build_id.as_str().into(),
+        asset_base: ir.asset_base.as_str().into(),
+        css_strategy: CssStrategy::try_from(ir.css_strategy).unwrap_or_default(),
+        initial_state_strategy: InitialStateStrategy::try_from(ir.initial_state_strategy)
+            .unwrap_or_default(),
+        component_render_css: sid(&str_ids, &ir.component_render_css),
+        body,
+        named_roots,
+        components,
+        component_keys,
+        routes,
+        route_children,
+        route_tags,
+        boundaries,
+        tokens,
+        module_preloads,
+        style_closures,
+        style_closure_tags,
+        style_closure_chunks,
+        style_chunks,
+        style_chunk_tags,
+        client_fragments,
+        client_frag_deps,
+        client_frag_state_keys,
+        hydration_reads,
+        asset_style_preloads,
+        asset_style_hrefs,
+    };
+    encode_protocol_sections(&catalog, &mut buf).ok()?;
+    Some(buf.len())
+}
+
+fn collect_bucket_pool_and_slots<'a>(
+    ir: &'a WebUIProtocol,
+    (is_shell, named_set, frag_keys, frag_slots): (
+        bool,
+        &HashSet<&str>,
+        &[&'a str],
+        &HashMap<&str, FragId>,
+    ),
+    slot_ids: &[&'a str],
+    overrides: Option<&HashMap<String, FragmentList>>,
+) -> (StringPoolBuilder, Vec<(usize, &'a str)>) {
+    let mut spb = StringPoolBuilder::default();
+    let mut indexed = Vec::with_capacity(slot_ids.len());
+    if is_shell {
+        let shell_set: HashSet<&str> = slot_ids.iter().copied().collect();
+        collect_catalog_strings(ir, &mut spb);
+        for (slot, &id) in frag_keys.iter().enumerate() {
+            if named_set.contains(id) {
+                spb.count(id);
+            }
+            if shell_set.contains(id) {
+                if let Some(list) = overrides
+                    .and_then(|map| map.get(id))
+                    .or_else(|| ir.fragments.get(id))
+                {
+                    count_fragment_list_strings(list, &mut spb);
+                }
+                indexed.push((slot, id));
+            } else if let Some(list) = ir.fragments.get(id) {
+                count_shell_external_route_boundary_strings(list, &mut spb);
+            }
+        }
+    } else {
+        for &id in slot_ids {
+            let Some(&fid) = frag_slots.get(id) else {
+                continue;
+            };
+            if let Some(list) = overrides
+                .and_then(|map| map.get(id))
+                .or_else(|| ir.fragments.get(id))
+            {
+                count_fragment_list_strings_body_only(list, &mut spb);
+            }
+            indexed.push((fid.0 as usize, id));
+        }
+        indexed.sort_unstable_by_key(|&(slot, _)| slot);
+    }
+    (spb, indexed)
+}
+
+type LoweredBucketTuple = (
+    CompactBodyBlock,
+    Box<[CompactRoute]>,
+    Box<[u32]>,
+    Box<[StrId]>,
+    Box<[CompactBoundary]>,
+);
+
+struct BucketTables<'a> {
+    frag_slots: &'a HashMap<&'a str, FragId>,
+    comp_ids: &'a HashMap<&'a str, CompId>,
+    str_ids: &'a HashMap<String, StrId>,
+}
+
+struct BucketSlots<'a> {
+    indexed: &'a [(usize, &'a str)],
+    overrides: Option<&'a HashMap<String, FragmentList>>,
+}
+
+fn lower_bucket_body(
+    ir: &WebUIProtocol,
+    tables: &BucketTables<'_>,
+    strings: super::string_pool::StringPool,
+    prop_name_overrides: Box<[StrId]>,
+    slots: &BucketSlots<'_>,
+) -> Option<LoweredBucketTuple> {
+    let mut ctx = LowerBodyCtx {
+        ir,
+        frag_slots: tables.frag_slots,
+        comp_ids: tables.comp_ids,
+        str_ids: tables.str_ids,
+        conds: CondPoolBuilder::new(),
+        ops: Vec::new(),
+        slot_offsets: Vec::with_capacity(slots.indexed.len() + 1),
+        slot_flags: Vec::with_capacity(slots.indexed.len()),
+        for_loops: Vec::new(),
+        attr_ext: Vec::new(),
+        messages: Vec::new(),
+        message_args: Vec::new(),
+        plugin_blob: Vec::new(),
+        virtual_configs: Vec::new(),
+        routes: Vec::new(),
+        route_children: Vec::new(),
+        route_tags: Vec::new(),
+        boundaries: Vec::new(),
+        precomputed_routes: None,
+        precomputed_boundaries: None,
+    };
+    ctx.slot_offsets.push(0);
+    for &(global_slot, key) in slots.indexed {
+        let Some(list) = slots
+            .overrides
+            .and_then(|map| map.get(key))
+            .or_else(|| ir.fragments.get(key))
+        else {
+            ctx.slot_flags.push(SLOT_FLAG_MISSING);
+            ctx.slot_offsets.push(u32::try_from(ctx.ops.len()).ok()?);
+            continue;
+        };
+        lower_single_bucket_slot(&mut ctx, ir, (global_slot, key), list)?;
+    }
+    let (cond_tape, cond_offsets) = ctx.conds.finish();
+    let body = CompactBodyBlock {
+        strings,
+        prop_name_overrides,
+        slot_offsets: if slots.indexed.is_empty() {
+            Box::default()
+        } else {
+            ctx.slot_offsets.into_boxed_slice()
+        },
+        slot_flags: ctx.slot_flags.into_boxed_slice(),
+        ops: ctx.ops.into_boxed_slice(),
+        for_loops: ctx.for_loops.into_boxed_slice(),
+        attr_ext: ctx.attr_ext.into_boxed_slice(),
+        messages: ctx.messages.into_boxed_slice(),
+        message_args: ctx.message_args.into_boxed_slice(),
+        cond_tape,
+        cond_offsets,
+        plugin_blob: ctx.plugin_blob.into_boxed_slice(),
+        virtual_configs: ctx.virtual_configs.into_boxed_slice(),
+    };
+    Some((
+        body,
+        ctx.routes.into_boxed_slice(),
+        ctx.route_children.into_boxed_slice(),
+        ctx.route_tags.into_boxed_slice(),
+        ctx.boundaries.into_boxed_slice(),
+    ))
+}
+
+fn lower_single_bucket_slot(
+    ctx: &mut LowerBodyCtx<'_>,
+    ir: &WebUIProtocol,
+    (global_slot, key): (usize, &str),
+    list: &FragmentList,
+) -> Option<()> {
+    let slot_start = ctx.ops.len();
+    let mut flags = if list.contains_boundary {
+        SLOT_FLAG_CONTAINS_BOUNDARY
+    } else {
+        0
+    };
+    let mut open_boundary_op: Option<(u32, usize)> = None;
+    let mut maybe_root_virtual = false;
+    for (op_pos, item) in list.fragments.iter().enumerate() {
+        let Some(inner) = item.fragment.as_ref() else {
+            continue;
+        };
+        match inner {
+            Fragment::Route(_) => flags |= SLOT_FLAG_HAS_ROUTES,
+            Fragment::ForLoop(fl) if fl.virtual_config.is_some() => {
+                maybe_root_virtual = true;
+            }
+            Fragment::IfCond(_) => maybe_root_virtual = true,
+            _ => {}
+        }
+        ctx.lower_op(
+            inner,
+            (global_slot, op_pos, slot_start),
+            &mut open_boundary_op,
+        )
+        .ok()?;
+    }
+    if maybe_root_virtual && component_has_root_virtual_for(ir, key) {
+        flags |= SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR;
+    }
+    ctx.slot_flags.push(flags);
+    ctx.slot_offsets.push(u32::try_from(ctx.ops.len()).ok()?);
+    Some(())
+}
+
 /// Like `count_fragment_list_strings`, excluding `Route`/`Boundary` metadata
 /// strings which live in the shell's global `StringPool`.
 pub(crate) fn count_fragment_list_strings_body_only(

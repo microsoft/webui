@@ -64,7 +64,14 @@ impl std::error::Error for MissingShardError {}
 #[cfg(feature = "compiler-ir")]
 #[derive(Debug, Clone)]
 pub struct GlobalShellFacts {
-    /// Sorted global fragment IDs (index == dense global slot).
+    /// Precomputed global fragment slot order (index == dense global slot).
+    ///
+    /// Named roots come first in strictly ascending lexicographic order
+    /// (`0..named_count`), followed by unnamed synthetic slots in strictly
+    /// ascending lexicographic order (`named_count..len`). This two-group layout
+    /// is **not** globally lexicographic; it matches the exact slot order
+    /// required by [`webui_protocol::shards::lower_sharded_ir`] and
+    /// [`webui_protocol::shards::lower_sharded_ir_with_entry`].
     pub sorted_ids: Vec<String>,
     /// Per-slot bitmask using `webui_protocol::shards::SHARD_FLAG_*`.
     pub slot_flags: Vec<u32>,
@@ -78,6 +85,10 @@ pub struct GlobalShellFacts {
 
 /// Derive all immutable global handler facts from a finalized monolithic
 /// [`webui_protocol::WebUIProtocol`] using the exact same algorithms as runtime indexing.
+///
+/// The returned [`GlobalShellFacts::sorted_ids`] places named roots first (sorted
+/// lexicographically) followed by unnamed synthetic slots (sorted lexicographically),
+/// supplying the dense slot order required by [`webui_protocol::shards::lower_sharded_ir`].
 #[cfg(feature = "compiler-ir")]
 #[must_use]
 pub fn extract_global_shell_facts(protocol: &webui_protocol::WebUIProtocol) -> GlobalShellFacts {
@@ -85,8 +96,9 @@ pub fn extract_global_shell_facts(protocol: &webui_protocol::WebUIProtocol) -> G
 }
 
 /// Like [`extract_global_shell_facts`], additionally keeping an explicit
-/// `entry_id` in the dense leading named-root range even if it has an incoming
-/// fragment edge.
+/// `entry_id` in the dense leading named-root range (`0..named_count`) even if
+/// it has an incoming fragment edge, matching
+/// [`webui_protocol::shards::lower_sharded_ir_with_entry`].
 #[cfg(feature = "compiler-ir")]
 #[must_use]
 pub fn extract_global_shell_facts_with_entry(

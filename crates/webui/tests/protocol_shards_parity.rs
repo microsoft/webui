@@ -1286,3 +1286,118 @@ fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
         &finished.protocol.build_id[..23]
     );
 }
+
+#[test]
+fn split_leading_doctype_raw_ops_match_monolith_in_sharded_render() {
+    use std::collections::HashMap;
+    use webui::{partition_protocol, WebUIProtocol};
+    use webui_protocol::{
+        ComponentData, ComponentStyleClosure, FragmentList, StyleChunk, WebUIFragment,
+        WebUIFragmentRoute,
+    };
+
+    // Craft a protocol whose entry fragment splits `<!DOCTYPE html>` across two leading
+    // Raw ops without a `head_end` boundary and with a non-empty `style_closures` entry:
+    // monolithic rendering does NOT see a complete leading doctype on `fragments[0]` (emitting
+    // `<style>` before `<!DOC`), so shard coalescing must preserve that leading Raw boundary
+    // instead of merging `Raw("<!DOC") + Raw("TYPE html>...")` and shifting style placement.
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![
+                WebUIFragment::raw("<!DOC"),
+                WebUIFragment::raw("TYPE html><html><head><title>SplitDoc</title></head><body>"),
+                WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(Box::new(
+                        WebUIFragmentRoute {
+                            path: "/".to_string(),
+                            fragment_id: "page-a".to_string(),
+                            ..Default::default()
+                        },
+                    ))),
+                },
+                WebUIFragment::raw("</body></html>"),
+            ],
+        },
+    );
+    fragments.insert(
+        "page-a".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment::raw("<main>Hello</main>")],
+        },
+    );
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.css_strategy = CssStrategy::Style as i32;
+    ir.components.insert(
+        "page-a".to_string(),
+        ComponentData {
+            css: ".x{color:red}".to_string(),
+            ..Default::default()
+        },
+    );
+    ir.style_chunks.push(StyleChunk {
+        name: "c0".to_string(),
+        css: ".x{color:red}".to_string(),
+        css_href: String::new(),
+        component_tags: vec!["page-a".to_string()],
+        css_strategy: None,
+    });
+    ir.style_closures.insert(
+        "index.html".to_string(),
+        ComponentStyleClosure {
+            component_tags: vec!["page-a".to_string()],
+            style_chunks: vec![0],
+        },
+    );
+    ir.style_closures.insert(
+        "page-a".to_string(),
+        ComponentStyleClosure {
+            component_tags: vec!["page-a".to_string()],
+            style_chunks: vec![0],
+        },
+    );
+    ir.assign_build_id().expect("assign build id");
+
+    let mono_bytes = ir.to_bytes().expect("mono bytes");
+    let shards = partition_protocol(
+        &ir,
+        "index.html",
+        mono_bytes.len(),
+        &ProtocolShardOptions::default(),
+    )
+    .expect("partition protocol");
+
+    let mono = Arc::new(Protocol::from_bytes(&mono_bytes).expect("mono proto"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards.shell.bytes).expect("sharded proto"));
+    for s in &shards.shards {
+        sharded.load_shard(s.id, &s.bytes).expect("load shard");
+    }
+    let mut route = sharded
+        .prepare_shard_route("index.html", "/", ShardPlanMode::Buffered)
+        .expect("prepare route");
+    assert!(route.refresh().expect("route ready"));
+
+    let handler = WebUIHandler::new();
+    let state = json!({});
+    let mono_html = render_doc(&handler, &mono, &state, "/").expect("mono render");
+    let mut sharded_out = StringWriter(String::new());
+    route
+        .render_with(
+            &handler,
+            &state,
+            &RenderOptions::new("index.html", "/"),
+            &mut sharded_out,
+        )
+        .expect("sharded render");
+    assert!(
+        mono_html.starts_with("<style"),
+        "expected unmerged split doctype to place style before <!DOC, got: {mono_html}"
+    );
+    assert_eq!(
+        sharded_out.0, mono_html,
+        "sharded render must preserve monolithic style placement for split leading Raw doctype ops"
+    );
+}

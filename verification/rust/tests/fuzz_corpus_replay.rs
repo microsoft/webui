@@ -114,6 +114,35 @@ fn replay_fuzz_protocol_decode_corpus() {
     seeds.push(current_header(b"\x00\x00\x01\xff\xff\xff\xff\x0f"));
     // Valid magic + invalid UTF-8 string pool in SEC_BODY_BLOCK (0x02)
     seeds.push(current_header(b"\x00\x00\x02\x06\x01\x02\xff\xfe\x00\x00"));
+
+    // Assert the committed WUSHL02 v6 seed decodes cleanly (guards against silent wire drift)
+    // and exercise crafted malformed WUSHL02 v6 SEC_SHELL_META inputs through the replay loop.
+    let shell_seed_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("fuzz")
+        .join("corpus")
+        .join("fuzz_protocol_decode")
+        .join("seed_wushl02_message_masks.bin");
+    let shell_seed = fs::read(&shell_seed_path).expect("read v6 shell fuzz seed");
+    let decoded_seed = webui_protocol::shards::decode_protocol_shell(&shell_seed)
+        .expect("committed seed_wushl02_message_masks.bin must decode as valid WUSHL02 v6 shell");
+    assert!(!decoded_seed.directory.is_empty());
+
+    // Malformed WUSHL02 v6 shells: truncated header, allocation-bomb SEC_SHELL_META dir_len,
+    // unknown owner_shard, and truncated packed edge stream.
+    let shell_v6_header = |tail: &[u8]| {
+        let mut data = webui_protocol::shards::PROTOCOL_SHELL_MAGIC.to_vec();
+        data.extend_from_slice(
+            &webui_protocol::compact::PROTOCOL_SHELL_V2_VERSION.to_le_bytes(),
+        );
+        data.extend_from_slice(tail);
+        data
+    };
+    seeds.push(shell_v6_header(b"\x00\x00\x10\x08\x00\x00\x00\xff\xff\xff\xff\x0f"));
+    seeds.push(shell_v6_header(b"\x00\x00\x10\x08\x00\x00\x00\x02\x00\x09\x00\x00"));
+    seeds.push(shell_v6_header(b"\x00\x00\x10\x09\x00\x00\x00\x01\x00\x00\x01\x05\xff"));
     for data in seeds {
         if let Ok(compact) = CompactProtocol::from_bytes(&data) {
             let _ = compact.body.message_masks();
