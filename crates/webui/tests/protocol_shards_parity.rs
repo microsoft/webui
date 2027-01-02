@@ -855,3 +855,232 @@ fn shadow_dom_sharded_ssr_partial_nav_and_parameterized_route_hints_match_monoli
         );
     }
 }
+
+#[test]
+fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
+    use webui_protocol::shards::decode_protocol_shell;
+    use webui_protocol::CompactProtocol;
+
+    let dir = TempDir::new().expect("tempdir");
+    let svg_path = format!(
+        "M10.25 2.5{}Z",
+        "C12.5 4.25 16.75 8.5 14.5 12.25L8.25 16.5".repeat(6)
+    );
+    let svg = format!(
+        r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="{svg_path}"></path></svg>"#
+    );
+    let skel_body = r#"<div class="sk-box" data-surface="placeholder" role="status" aria-busy="true"><span class="sk-avatar"></span><div class="sk-lines"><span class="sk-bar sk-lg"></span><span class="sk-bar sk-md"></span><span class="sk-bar sk-sm"></span></div></div>"#;
+
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Dedup</title></head><body><route path="/" component="app-shell"><route path="/alpha" component="alpha-page"></route><route path="/beta" component="beta-page"></route></route></body></html>"#,
+        ),
+        (
+            "ui-skeleton.html",
+            &format!(r#"<template w-inline="host">{skel_body}</template>"#),
+        ),
+        ("ui-skeleton.css", "ui-skeleton { display: block; }"),
+        (
+            "ui-setting-row.html",
+            r#"<template w-inline="host"><div class="set-row" data-layout="horizontal"><div class="set-copy"><span class="set-title">{{label}}</span><span class="set-desc">{{description}}</span></div><div class="set-ctrl"><slot></slot></div></div></template>"#,
+        ),
+        ("ui-setting-row.css", "ui-setting-row { display: block; }"),
+        (
+            "app-shell.html",
+            r#"<template><header>Shell</header><if condition="showOverlay" lazy><ov-a title="{{title}}"></ov-a><ov-b title="{{title}}"></ov-b><ov-c title="{{title}}"></ov-c></if><outlet></outlet></template>"#,
+        ),
+        ("app-shell.css", "app-shell { display: block; }"),
+        (
+            "ov-a.html",
+            &format!(
+                r#"<template><div class="ov-a"><button data-k="a">{svg}<span>A</span></button><ui-skeleton class="sk-oa"></ui-skeleton><if condition="loading"><p>{{{{title}}}}</p></if></div></template>"#
+            ),
+        ),
+        (
+            "ov-b.html",
+            &format!(
+                r#"<template><div class="ov-b"><button data-k="b">{svg}<span>B</span></button><ui-skeleton class="sk-ob"></ui-skeleton><if condition="loading"><p>{{{{title}}}}</p></if></div></template>"#
+            ),
+        ),
+        (
+            "ov-c.html",
+            &format!(
+                r#"<template><div class="ov-c"><button data-k="c">{svg}<span>C</span></button><ui-skeleton class="sk-oc"></ui-skeleton><if condition="loading"><p>{{{{title}}}}</p></if></div></template>"#
+            ),
+        ),
+        (
+            "alpha-page.html",
+            &format!(
+                concat!(
+                    r#"<template><section class="alpha-a">{svg}<ui-skeleton class="sk-a1"></ui-skeleton>"#,
+                    r#"<ui-setting-row label="Dark mode" description="Use dark colors"><input type="checkbox" ?checked="{{{{dark}}}}" /></ui-setting-row>"#,
+                    r#"<ui-setting-row label="Compact" description="Dense layout"><input type="checkbox" ?checked="{{{{compact}}}}" /></ui-setting-row>"#,
+                    r#"<ui-setting-row label="Hints" description="Show tips"><input type="checkbox" ?checked="{{{{hints}}}}" /></ui-setting-row>"#,
+                    r#"<if condition="showMore"><div class="more">{svg}<ui-skeleton class="sk-a2"></ui-skeleton>{{{{title}}}}</div></if>"#,
+                    r#"</section></template>"#,
+                ),
+                svg = svg
+            ),
+        ),
+        (
+            "beta-page.html",
+            &format!(
+                r#"<template><section class="beta-b">{svg}<ui-skeleton class="sk-b1"></ui-skeleton><p>{{{{title}}}}</p></section></template>"#
+            ),
+        ),
+    ];
+    for (name, content) in files {
+        fs::write(dir.path().join(name), content).expect("write dedup fixture");
+    }
+
+    let built = build(BuildOptions {
+        app_dir: dir.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        protocol_shards: Some(ProtocolShardOptions::default()),
+        ..BuildOptions::default()
+    })
+    .expect("build dedup fixture");
+
+    // 1. Verify repeated mid-chunk SVG path & w-inline skeleton body each appear ONCE in monolith StringPool.
+    let compact = CompactProtocol::from_bytes(&built.protocol_bytes).expect("decode monolith");
+    let count_pool_occurrences = |body: &webui_protocol::CompactBodyBlock, needle: &str| -> usize {
+        (1..=body.strings.len())
+            .map(|i| {
+                body.strings
+                    .get(webui_protocol::StrId(u32::try_from(i).unwrap_or(0)))
+                    .matches(needle)
+                    .count()
+            })
+            .sum()
+    };
+    assert_eq!(
+        count_pool_occurrences(&compact.body, &svg_path),
+        1,
+        "repeated mid-chunk SVG path must be deduplicated to 1 copy in monolithic StringPool"
+    );
+    assert_eq!(
+        count_pool_occurrences(&compact.body, skel_body),
+        1,
+        "repeated <template w-inline=\"host\"> body must be deduplicated to 1 copy in monolithic StringPool"
+    );
+
+    // 2. Verify intra-shard deduplication inside `overlays` shard as well!
+    let shards_out = built.protocol_shards.as_ref().expect("shards output");
+    let overlays_art = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "overlays")
+        .expect("overlays shard");
+    let overlays_shard =
+        webui_protocol::ProtocolShard::from_bytes(&overlays_art.bytes).expect("decode overlays");
+    assert_eq!(
+        count_pool_occurrences(&overlays_shard.body, &svg_path),
+        1,
+        "3x repeated mid-chunk SVG path inside overlays shard must deduplicate to 1 copy"
+    );
+    assert_eq!(
+        count_pool_occurrences(&overlays_shard.body, skel_body),
+        1,
+        "3x repeated w-inline body inside overlays shard must deduplicate to 1 copy"
+    );
+
+    // 3. Verify WUSHL02 v6 omits synthetic fragment IDs from shell wire bytes and rejects stale v5.
+    let shell_decoded = decode_protocol_shell(&shards_out.shell.bytes).expect("decode v6 shell");
+    assert!(
+        shell_decoded
+            .directory
+            .iter()
+            .any(|info| info.fragment_id.is_empty()),
+        "v6 shell directory must omit unnamed synthetic fragment IDs"
+    );
+    assert!(
+        !shards_out
+            .shell
+            .bytes
+            .windows(b"::if:".len())
+            .any(|w| w == b"::if:"),
+        "v6 shell wire bytes must not contain synthetic ::if: fragment IDs"
+    );
+    let mut stale_v5 = shards_out.shell.bytes.clone();
+    stale_v5[8..10].copy_from_slice(&5u16.to_le_bytes());
+    assert!(
+        decode_protocol_shell(&stale_v5).is_err(),
+        "stale WUSHL02 v5 shell must be rejected"
+    );
+
+    // 4. Verify 100% byte-for-byte SSR & partial-nav HTML parity across monolithic and sharded!
+    let handler = WebUIHandler::with_plugin(|| Box::new(WebUIHydrationPlugin::new()));
+    let mono = Arc::new(Protocol::from_bytes(&built.protocol_bytes).expect("mono"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("sharded"));
+    let state = json!({
+        "title": "Hello Dedup",
+        "showOverlay": true,
+        "loading": true,
+        "showMore": true,
+        "dark": true,
+        "compact": false,
+        "hints": true
+    });
+    let state_json = serde_json::to_string(&state).expect("json");
+    for path in ["/alpha", "/beta"] {
+        let mut route = sharded
+            .prepare_shard_route("index.html", path, ShardPlanMode::Buffered)
+            .expect("prepare");
+        for shard_art in &shards_out.shards {
+            sharded
+                .load_shard(shard_art.id, &shard_art.bytes)
+                .expect("load shard");
+        }
+        assert!(route.refresh().expect("refresh"));
+        let mono_html = render_doc(&handler, &mono, &state, path).expect("mono render");
+        let mut sharded_out = StringWriter(String::new());
+        route
+            .render_with(
+                &handler,
+                &state,
+                &RenderOptions::new("index.html", path),
+                &mut sharded_out,
+            )
+            .expect("sharded render");
+        assert!(mono_html.contains(&svg_path));
+        assert!(mono_html.contains(skel_body));
+        assert_eq!(sharded_out.0, mono_html);
+
+        let mono_partial = mono
+            .render_partial_json(&state_json, "index.html", path, "")
+            .expect("mono partial");
+        let sharded_partial = route
+            .render_partial_json(&state_json, "")
+            .expect("sharded partial");
+        assert_eq!(sharded_partial, mono_partial);
+    }
+
+    // 5. Verify two-phase `prepare_build() -> finish()` keeps `aot/_shared.client.mjs`
+    //    `buildId` prefix aligned with the deduplicated `protocol.build_id`!
+    let prepared = webui::prepare_build(BuildOptions {
+        app_dir: dir.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("prepare_build dedup fixture");
+    let pre_shared_js = prepared
+        .js_client_output()
+        .expect("prepared js_client_output")
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("_shared.client.mjs"))
+        .expect("_shared.client.mjs")
+        .content
+        .clone();
+    let finished = prepared.finish(Vec::new()).expect("finish dedup fixture");
+    assert!(
+        pre_shared_js.contains(&finished.protocol.build_id[..23]),
+        "prepared _shared.client.mjs buildId prefix must match finished deduplicated protocol.build_id `{}`",
+        &finished.protocol.build_id[..23]
+    );
+}

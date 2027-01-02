@@ -16,7 +16,9 @@ use crate::compact::decode::{
 };
 #[cfg(feature = "compiler-ir")]
 use crate::compact::encode::{encode_protocol_sections, lower_sharded_protocol};
-use crate::compact::varint::{read_len_str, read_u32_vec, read_u8, read_varint, WupError};
+use crate::compact::varint::{
+    read_bytes, read_len_str, read_u32_vec, read_u8, read_varint, WupError,
+};
 #[cfg(feature = "compiler-ir")]
 use crate::compact::varint::{write_bytes_with_len, write_section, write_u32_slice, write_varint};
 #[cfg(feature = "compiler-ir")]
@@ -275,7 +277,6 @@ fn encode_shell_meta(
     shell: &ProtocolShell,
     out: &mut Vec<u8>,
 ) -> std::result::Result<(), WupError> {
-    write_varint(shell.schema_version, out);
     let mut sflags = 0u8;
     if shell.has_virtual_repeats {
         sflags |= SHELL_FLAG_HAS_VIRTUAL_REPEATS;
@@ -284,17 +285,16 @@ fn encode_shell_meta(
         sflags |= SHELL_FLAG_MISPLACED_STREAMING_ROOT;
     }
     out.push(sflags);
-    write_bytes_with_len(shell.entry_id.as_bytes(), out)?;
 
-    let sg_len =
-        u32::try_from(shell.shell_global_slots.len()).map_err(|_| WupError::VarintOverflow)?;
-    write_varint(sg_len, out);
-    write_u32_slice(&shell.shell_global_slots, out);
+    let entry_slot = shell
+        .catalog
+        .named_root_exact(&shell.entry_id)
+        .ok_or(WupError::InvalidStructure)?;
+    write_varint(entry_slot.0, out);
 
     let shard_len = u32::try_from(shell.shards.len()).map_err(|_| WupError::VarintOverflow)?;
     write_varint(shard_len, out);
     for desc in &shell.shards {
-        write_varint(desc.shard_id, out);
         write_bytes_with_len(desc.name.as_bytes(), out)?;
         write_bytes_with_len(desc.href.as_bytes(), out)?;
         write_bytes_with_len(desc.content_hash.as_bytes(), out)?;
@@ -305,18 +305,7 @@ fn encode_shell_meta(
         write_u32_slice(&desc.depends_on, out);
     }
 
-    let dir_len = u32::try_from(shell.directory.len()).map_err(|_| WupError::VarintOverflow)?;
-    write_varint(dir_len, out);
-    for info in &shell.directory {
-        write_bytes_with_len(info.fragment_id.as_bytes(), out)?;
-        write_varint(info.owner_shard, out);
-        write_varint(info.local_slot, out);
-        write_varint(info.flags, out);
-        write_varint(info.fragment_count, out);
-        let ew_n = u32::try_from(info.edge_words.len()).map_err(|_| WupError::VarintOverflow)?;
-        write_varint(ew_n, out);
-        write_u32_slice(&info.edge_words, out);
-    }
+    encode_directory_meta(&shell.directory, out)?;
 
     let b_len = u32::try_from(shell.boundaries.len()).map_err(|_| WupError::VarintOverflow)?;
     write_varint(b_len, out);
@@ -338,6 +327,55 @@ fn encode_shell_meta(
     Ok(())
 }
 
+#[cfg(feature = "compiler-ir")]
+fn encode_directory_meta(
+    directory: &[ShardFragmentInfo],
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), WupError> {
+    let dir_len = u32::try_from(directory.len()).map_err(|_| WupError::VarintOverflow)?;
+    write_varint(dir_len, out);
+    for info in directory {
+        write_varint(info.owner_shard, out);
+    }
+    for info in directory {
+        let flags = u8::try_from(info.flags).map_err(|_| WupError::InvalidFlag)?;
+        out.push(flags);
+    }
+    for info in directory {
+        write_varint(info.fragment_count, out);
+    }
+    for info in directory {
+        if !info.edge_words.len().is_multiple_of(3) {
+            return Err(WupError::InvalidStructure);
+        }
+        let edge_count =
+            u32::try_from(info.edge_words.len() / 3).map_err(|_| WupError::VarintOverflow)?;
+        write_varint(edge_count, out);
+    }
+    for info in directory {
+        let mut prev_pos = 0u32;
+        for chunk in info.edge_words.as_chunks::<3>().0 {
+            let pos = chunk[0];
+            let kind = chunk[1];
+            let operand = chunk[2];
+            if kind == 0 || kind > 8 || pos < prev_pos {
+                return Err(WupError::InvalidStructure);
+            }
+            let delta = pos - prev_pos;
+            prev_pos = pos;
+            let packed = delta
+                .checked_mul(8)
+                .map(|shifted| shifted | (kind - 1))
+                .ok_or(WupError::VarintOverflow)?;
+            write_varint(packed, out);
+            if kind != ShardEdgeKind::Outlet as u32 {
+                write_varint(operand, out);
+            }
+        }
+    }
+    Ok(())
+}
+
 struct ShellMetaFields {
     schema_version: u32,
     entry_id: String,
@@ -350,24 +388,23 @@ struct ShellMetaFields {
     message_masks: Box<[u16]>,
 }
 
-fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, WupError> {
-    let schema_version = read_varint(input)?;
+fn decode_shell_meta(
+    input: &mut &[u8],
+    catalog: &CompactProtocol,
+) -> std::result::Result<ShellMetaFields, WupError> {
     let sflags = read_u8(input)?;
     if (sflags & !SHELL_FLAGS_KNOWN_MASK) != 0 {
         return Err(WupError::InvalidFlag);
     }
-    let entry_id = read_len_str(input)?.to_owned();
-
-    let sg_len = read_varint(input)? as usize;
-    let shell_global_slots = read_u32_vec(input, sg_len)?;
+    let entry_slot = read_varint(input)?;
 
     let shard_len = read_varint(input)? as usize;
-    if shard_len > input.len() {
+    if shard_len.saturating_mul(6) > input.len() {
         return Err(WupError::UnexpectedEof);
     }
     let mut shards = Vec::with_capacity(shard_len);
-    for _ in 0..shard_len {
-        let shard_id = read_varint(input)?;
+    for idx in 0..shard_len {
+        let shard_id = u32::try_from(idx + 1).map_err(|_| WupError::VarintOverflow)?;
         let name = read_len_str(input)?.to_owned();
         let href = read_len_str(input)?.to_owned();
         let content_hash = read_len_str(input)?.to_owned();
@@ -386,31 +423,17 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
         });
     }
 
-    let dir_len = read_varint(input)? as usize;
-    if dir_len > input.len() {
-        return Err(WupError::UnexpectedEof);
+    let (directory, shell_global_slots) = decode_directory_meta(input, catalog, shard_len)?;
+    let entry_info = directory
+        .get(entry_slot as usize)
+        .ok_or(WupError::OutOfBoundsId)?;
+    if entry_info.fragment_id.is_empty() {
+        return Err(WupError::InvalidStructure);
     }
-    let mut directory = Vec::with_capacity(dir_len);
-    for _ in 0..dir_len {
-        let fragment_id = read_len_str(input)?.to_owned();
-        let owner_shard = read_varint(input)?;
-        let local_slot = read_varint(input)?;
-        let flags = read_varint(input)?;
-        let fragment_count = read_varint(input)?;
-        let ew_n = read_varint(input)? as usize;
-        let edge_words = read_u32_vec(input, ew_n)?;
-        directory.push(ShardFragmentInfo {
-            fragment_id,
-            owner_shard,
-            local_slot,
-            edge_words,
-            flags,
-            fragment_count,
-        });
-    }
+    let entry_id = entry_info.fragment_id.clone();
 
     let b_len = read_varint(input)? as usize;
-    if b_len > input.len() {
+    if b_len.saturating_mul(5) > input.len() {
         return Err(WupError::UnexpectedEof);
     }
     let mut boundaries = Vec::with_capacity(b_len);
@@ -445,7 +468,7 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     }
 
     Ok(ShellMetaFields {
-        schema_version,
+        schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
         entry_id,
         shell_global_slots,
         shards,
@@ -457,6 +480,96 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
     })
 }
 
+fn decode_directory_meta(
+    input: &mut &[u8],
+    catalog: &CompactProtocol,
+    shard_len: usize,
+) -> std::result::Result<(Vec<ShardFragmentInfo>, Vec<u32>), WupError> {
+    let dir_len = read_varint(input)? as usize;
+    // Each directory slot encodes at least 1 byte each for owner, flags, fragment_count, edge_count.
+    if dir_len.saturating_mul(4) > input.len()
+        || dir_len > (isize::MAX as usize) / size_of::<ShardFragmentInfo>()
+    {
+        return Err(WupError::UnexpectedEof);
+    }
+    let max_shard_id = u32::try_from(shard_len).map_err(|_| WupError::VarintOverflow)?;
+    let mut next_local = vec![0u32; shard_len + 1];
+    let mut shell_global_slots = Vec::new();
+    let mut directory = Vec::with_capacity(dir_len);
+
+    for slot in 0..dir_len {
+        let owner = read_varint(input)?;
+        if owner > max_shard_id {
+            return Err(WupError::OutOfBoundsId);
+        }
+        let local_slot = next_local[owner as usize];
+        next_local[owner as usize] = local_slot.checked_add(1).ok_or(WupError::VarintOverflow)?;
+        if owner == 0 {
+            shell_global_slots.push(u32::try_from(slot).map_err(|_| WupError::VarintOverflow)?);
+        }
+        directory.push(ShardFragmentInfo {
+            fragment_id: String::new(),
+            owner_shard: owner,
+            local_slot,
+            edge_words: Vec::new(),
+            flags: 0,
+            fragment_count: 0,
+        });
+    }
+
+    let flags_bytes = read_bytes(input, dir_len)?;
+    for (info, &flag) in directory.iter_mut().zip(flags_bytes) {
+        info.flags = u32::from(flag);
+    }
+    for info in &mut directory {
+        info.fragment_count = read_varint(input)?;
+    }
+    let edge_counts = read_u32_vec(input, dir_len)?;
+    for (info, edge_count) in directory.iter_mut().zip(edge_counts) {
+        info.edge_words = decode_packed_edges(input, edge_count as usize)?;
+    }
+
+    for &(name_id, slot) in &catalog.named_roots {
+        let info = directory
+            .get_mut(slot.0 as usize)
+            .ok_or(WupError::OutOfBoundsId)?;
+        info.fragment_id = catalog.str(name_id).to_owned();
+    }
+
+    Ok((directory, shell_global_slots))
+}
+
+fn decode_packed_edges(
+    input: &mut &[u8],
+    edge_count: usize,
+) -> std::result::Result<Vec<u32>, WupError> {
+    if edge_count == 0 {
+        return Ok(Vec::new());
+    }
+    if edge_count > input.len() || edge_count > (isize::MAX as usize) / (3 * size_of::<u32>()) {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut edge_words = Vec::with_capacity(edge_count * 3);
+    let mut prev_pos = 0u32;
+    for _ in 0..edge_count {
+        let packed = read_varint(input)?;
+        let kind = (packed & 0x07) + 1;
+        let pos = prev_pos
+            .checked_add(packed >> 3)
+            .ok_or(WupError::VarintOverflow)?;
+        prev_pos = pos;
+        let operand = if kind == ShardEdgeKind::Outlet as u32 {
+            0
+        } else {
+            read_varint(input)?
+        };
+        edge_words.push(pos);
+        edge_words.push(kind);
+        edge_words.push(operand);
+    }
+    Ok(edge_words)
+}
+
 /// Decode and strictly validate a `WUSHL02` [`ProtocolShell`] binary.
 pub fn decode_protocol_shell(bytes: &[u8]) -> Result<ProtocolShell> {
     let cursor = check_header_version(bytes, &PROTOCOL_SHELL_MAGIC, PROTOCOL_SHELL_V2_VERSION)?;
@@ -465,7 +578,7 @@ pub fn decode_protocol_shell(bytes: &[u8]) -> Result<ProtocolShell> {
     let mut payload = meta.ok_or_else(|| {
         shard_validation_error("ProtocolShell is missing SEC_SHELL_META section".to_string())
     })?;
-    let meta = decode_shell_meta(&mut payload).map_err(decode_error)?;
+    let meta = decode_shell_meta(&mut payload, &catalog).map_err(decode_error)?;
     if !payload.is_empty() {
         return Err(decode_error(WupError::TrailingBytes));
     }
@@ -529,6 +642,7 @@ pub trait ShardDirectoryView {
 }
 
 struct SliceDirectoryView<'a> {
+    catalog: &'a CompactProtocol,
     directory: &'a [ShardFragmentInfo],
     message_masks: &'a [u16],
 }
@@ -539,13 +653,8 @@ impl ShardDirectoryView for SliceDirectoryView<'_> {
     }
 
     fn slot_by_id(&self, id: &str) -> Option<u32> {
-        // The wire directory is strictly sorted. Body validation uses numeric
-        // slots, so a temporary hash index would serve just the entry lookup.
-        let index = self
-            .directory
-            .binary_search_by(|info| info.fragment_id.as_str().cmp(id))
-            .ok()?;
-        u32::try_from(index).ok()
+        // Externally addressable roots live in sorted `catalog.named_roots`.
+        self.catalog.named_root_exact(id).map(|slot| slot.0)
     }
 
     fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>> {
@@ -574,6 +683,7 @@ pub fn decode_protocol_shard(
     descriptor: &ProtocolShardDescriptor,
 ) -> Result<ProtocolShard> {
     let view = SliceDirectoryView {
+        catalog: &shell.catalog,
         directory: &shell.directory,
         message_masks: &shell.message_masks,
     };
@@ -645,14 +755,15 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
 
     validate_descriptors(&shell.shards)?;
     let max_shard_id = u32::try_from(shell.shards.len()).unwrap_or(u32::MAX);
-    validate_directory(&shell.directory, max_shard_id, shell.catalog.routes.len())?;
+    validate_directory(&shell.directory, &shell.catalog, max_shard_id)?;
     let shell_view = SliceDirectoryView {
+        catalog: &shell.catalog,
         directory: &shell.directory,
         message_masks: &shell.message_masks,
     };
     if shell_view.slot_by_id(&shell.entry_id).is_none() {
         return Err(shard_validation_error(format!(
-            "ProtocolShell entry_id `{}` is absent from directory",
+            "ProtocolShell entry_id `{}` is absent from named_roots",
             shell.entry_id
         )));
     }
@@ -733,27 +844,16 @@ fn validate_descriptors(shards: &[ProtocolShardDescriptor]) -> Result<()> {
 
 fn validate_directory(
     directory: &[ShardFragmentInfo],
+    catalog: &CompactProtocol,
     max_shard_id: u32,
-    route_count: usize,
 ) -> Result<()> {
     let dir_len = directory.len();
+    let route_count = catalog.routes.len();
     u32::try_from(dir_len)
         .map_err(|_| shard_validation_error("directory exceeds u32 slots".to_string()))?;
     let mut next_local_slot = vec![0u32; usize::try_from(max_shard_id).unwrap_or(0) + 1];
 
     for (idx, info) in directory.iter().enumerate() {
-        if info.fragment_id.is_empty() {
-            return Err(shard_validation_error(format!(
-                "directory slot {idx} has empty fragment_id"
-            )));
-        }
-        if idx > 0 && directory[idx - 1].fragment_id >= info.fragment_id {
-            return Err(shard_validation_error(format!(
-                "directory is not strictly sorted at slot {idx} (`{}` <= `{}`)",
-                info.fragment_id,
-                directory[idx - 1].fragment_id
-            )));
-        }
         if info.owner_shard > max_shard_id {
             return Err(shard_validation_error(format!(
                 "directory slot {idx} (`{}`) references unknown owner_shard {}",
@@ -778,6 +878,36 @@ fn validate_directory(
             )));
         }
         validate_edge_words(info, dir_len, route_count)?;
+    }
+
+    let mut seen_named_slots = vec![false; dir_len];
+    let mut prev_name: Option<&str> = None;
+    for &(name_id, slot) in &catalog.named_roots {
+        let name = catalog.str(name_id);
+        let idx = slot.0 as usize;
+        let ordered = !name_id.is_empty() && prev_name.is_none_or(|prev| prev < name);
+        prev_name = Some(name);
+        let valid = ordered
+            && match directory.get(idx) {
+                Some(info) if !seen_named_slots[idx] && info.fragment_id == name => {
+                    seen_named_slots[idx] = true;
+                    true
+                }
+                _ => false,
+            };
+        if !valid {
+            return Err(shard_validation_error(format!(
+                "invalid named root `{name}` at directory slot {idx}"
+            )));
+        }
+    }
+    for (idx, info) in directory.iter().enumerate() {
+        if !seen_named_slots[idx] && !info.fragment_id.is_empty() {
+            return Err(shard_validation_error(format!(
+                "unnamed directory slot {idx} has unexpected fragment_id `{}`",
+                info.fragment_id
+            )));
+        }
     }
     Ok(())
 }
@@ -1383,6 +1513,44 @@ mod tests {
         assert!(validate_protocol_shell(&shell).is_err());
         shell.directory[1].fragment_id = "earlier".into();
         assert!(validate_protocol_shell(&shell).is_err());
+
+        // Unsorted `catalog.named_roots` must fail validation.
+        let (mut unsorted, ..) = sample_shell_and_shard();
+        unsorted.catalog.named_roots.reverse();
+        assert!(validate_protocol_shell(&unsorted).is_err());
+
+        // Empty named root (`StrId::EMPTY`) must fail validation.
+        let (mut empty_root, ..) = sample_shell_and_shard();
+        empty_root.catalog.named_roots[0].0 = crate::StrId::EMPTY;
+        empty_root.directory[0].fragment_id.clear();
+        assert!(validate_protocol_shell(&empty_root).is_err());
+
+        // Non-empty `fragment_id` on an unnamed directory slot must fail validation.
+        let (mut unnamed_nonempty, ..) = sample_shell_and_shard();
+        unnamed_nonempty.directory.push(ShardFragmentInfo {
+            fragment_id: "synthetic-if-0".into(),
+            owner_shard: 1,
+            local_slot: 1,
+            edge_words: Vec::new(),
+            flags: 0,
+            fragment_count: 1,
+        });
+        assert!(validate_protocol_shell(&unnamed_nonempty).is_err());
+
+        // Edge delta >= 2^29 must fail with VarintOverflow rather than silently truncating.
+        let overflow_dir = vec![ShardFragmentInfo {
+            fragment_id: "index.html".into(),
+            owner_shard: 0,
+            local_slot: 0,
+            edge_words: vec![1u32 << 29, ShardEdgeKind::Outlet as u32, 0],
+            flags: 0,
+            fragment_count: (1u32 << 29) + 1,
+        }];
+        let mut out = Vec::new();
+        assert_eq!(
+            encode_directory_meta(&overflow_dir, &mut out),
+            Err(WupError::VarintOverflow)
+        );
     }
 
     #[test]
@@ -1597,6 +1765,7 @@ mod tests {
 
         // In-memory shard validation rejects corrupted message side-table entries.
         let view = SliceDirectoryView {
+            catalog: &decoded_shell.catalog,
             directory: &decoded_shell.directory,
             message_masks: &decoded_shell.message_masks,
         };
@@ -1780,7 +1949,7 @@ mod tests {
         assert!(decoded_shell.catalog.body.messages.is_empty());
         assert_eq!(decoded_shell.message_masks.as_ref(), &[0u16, 0b10u16]);
 
-        for stale in [3u16, 4] {
+        for stale in [3u16, 4, 5] {
             let mut stale_shell = shell_bytes.clone();
             stale_shell[8..10].copy_from_slice(&stale.to_le_bytes());
             let err = decode_protocol_shell(&stale_shell).unwrap_err().to_string();

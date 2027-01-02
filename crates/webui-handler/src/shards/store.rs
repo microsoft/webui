@@ -58,7 +58,10 @@ impl ResidentSnapshot {
             return Ok(Some((&protocol.body, loc.local_slot as usize)));
         }
         let Some(body) = self.loaded.get(loc.owner as usize).and_then(Option::as_ref) else {
-            let name = self.directory.slot_name(global_slot).unwrap_or("");
+            let name = self
+                .directory
+                .slot_name(protocol, global_slot)
+                .unwrap_or("");
             return Err(self.missing_shard_error(loc.owner, name));
         };
         Ok(Some((body.as_ref(), loc.local_slot as usize)))
@@ -71,7 +74,7 @@ impl ResidentSnapshot {
         protocol: &'a CompactProtocol,
         id: &str,
     ) -> Result<Option<(FragId, &'a CompactBodyBlock, usize)>> {
-        let Some(slot) = self.directory.slot(id) else {
+        let Some(slot) = self.directory.slot(protocol, id) else {
             return Ok(None);
         };
         let fid = FragId(slot);
@@ -83,8 +86,12 @@ impl ResidentSnapshot {
 
     /// Borrow the fragment ID string for a dense global [`FragId`].
     #[inline]
-    pub(crate) fn slot_name(&self, global_slot: FragId) -> Option<&str> {
-        self.directory.slot_name(global_slot)
+    pub(crate) fn slot_name<'a>(
+        &self,
+        protocol: &'a CompactProtocol,
+        global_slot: FragId,
+    ) -> Option<&'a str> {
+        self.directory.slot_name(protocol, global_slot)
     }
 
     /// Whether a global slot directly hosts a root-level virtualized `<for>`.
@@ -236,7 +243,7 @@ impl ShardedStore {
     ) -> Result<RouteShardPlan> {
         let entry_slot = self
             .directory
-            .slot(entry_id)
+            .slot(catalog, entry_id)
             .ok_or_else(|| HandlerError::MissingFragment(entry_id.to_string()))?;
         Ok(plan_route_shards(
             &self.directory,
@@ -296,7 +303,10 @@ impl ShardedStore {
             bytes,
             &protocol.protocol().build_id,
             desc,
-            self,
+            &StoreDirectoryView {
+                store: self,
+                catalog: protocol.protocol(),
+            },
             protocol.protocol(),
         )?;
         if let Some(error) = crate::route_handler::validate_shard_shadow_style_hooks(
@@ -447,29 +457,38 @@ impl ShardedStore {
     }
 }
 
-impl ShardDirectoryView for ShardedStore {
+struct StoreDirectoryView<'a> {
+    store: &'a ShardedStore,
+    catalog: &'a CompactProtocol,
+}
+
+impl ShardDirectoryView for StoreDirectoryView<'_> {
     fn len(&self) -> usize {
-        self.directory.locations.len()
+        self.store.directory.locations.len()
     }
 
     fn message_masks(&self) -> &[u16] {
-        &self.message_masks
+        &self.store.message_masks
     }
 
     fn slot_by_id(&self, id: &str) -> Option<u32> {
-        self.directory.slot(id)
+        self.store.directory.slot(self.catalog, id)
     }
 
     fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>> {
         let idx = usize::try_from(slot).ok()?;
-        let rec = *self.directory.records.get(idx)?;
-        let loc = *self.directory.locations.get(idx)?;
-        let id = self.directory.fragment_ids.get(idx)?;
+        let rec = *self.store.directory.records.get(idx)?;
+        let loc = *self.store.directory.locations.get(idx)?;
+        let fragment_id = self
+            .store
+            .directory
+            .slot_name(self.catalog, FragId(slot))
+            .unwrap_or("");
         let start = rec.edge_start as usize;
         let end = start.checked_add(rec.edge_len as usize)?;
-        let edge_words = self.directory.edge_words.get(start..end)?;
+        let edge_words = self.store.directory.edge_words.get(start..end)?;
         Some(BorrowedShardFragmentInfo {
-            fragment_id: id.as_ref(),
+            fragment_id,
             owner_shard: loc.owner,
             local_slot: loc.local_slot,
             edge_words,
@@ -709,7 +728,8 @@ fn build_sharded_lazy_index(dir: &ShardDirectory) -> Option<LazyIndex> {
 
 fn build_sharded_boundary_index(
     boundaries: &[ShardBoundaryInfo],
-    fragment_ids: &[Arc<str>],
+    directory: &ShardDirectory,
+    catalog: &CompactProtocol,
 ) -> BoundaryDeclarationIndex {
     if boundaries.is_empty() {
         return BoundaryDeclarationIndex::Dense(Box::new([]));
@@ -723,13 +743,14 @@ fn build_sharded_boundary_index(
     if use_dense {
         let mut dense: Vec<Option<BoundaryDeclaration>> = (0..=max_id).map(|_| None).collect();
         for info in boundaries {
-            dense[info.declaration_id as usize] = Some(boundary_info_to_decl(info, fragment_ids));
+            dense[info.declaration_id as usize] =
+                Some(boundary_info_to_decl(info, directory, catalog));
         }
         BoundaryDeclarationIndex::Dense(dense.into_boxed_slice())
     } else {
         let mut sparse = Vec::with_capacity(boundaries.len());
         for info in boundaries {
-            let entry = boundary_info_to_decl(info, fragment_ids);
+            let entry = boundary_info_to_decl(info, directory, catalog);
             if let Some(slot) = sparse.iter_mut().find(|(id, _)| *id == info.declaration_id) {
                 slot.1 = entry;
             } else {
@@ -743,12 +764,14 @@ fn build_sharded_boundary_index(
 
 fn boundary_info_to_decl(
     info: &ShardBoundaryInfo,
-    fragment_ids: &[Arc<str>],
+    directory: &ShardDirectory,
+    catalog: &CompactProtocol,
 ) -> BoundaryDeclaration {
-    let owner = fragment_ids
-        .get(info.owner_slot as usize)
-        .cloned()
-        .unwrap_or_else(|| Arc::from(""));
+    let owner = Arc::from(
+        directory
+            .slot_name(catalog, FragId(info.owner_slot))
+            .unwrap_or(""),
+    );
     let hydration_class = match ShardBoundaryClass::try_from(info.hydration_class) {
         Ok(ShardBoundaryClass::StaticScriptless) => BoundaryHydrationClass::StaticScriptless,
         Ok(ShardBoundaryClass::StaticInteractive) => BoundaryHydrationClass::StaticInteractive,
@@ -789,7 +812,8 @@ pub(crate) fn protocol_from_decoded_shell(
     let directory = Arc::new(ShardDirectory::from_shell(&shell));
     let route_index = CompiledRouteIndex::new(&shell.catalog);
     let lazy_index = build_sharded_lazy_index(&directory);
-    let boundary_index = build_sharded_boundary_index(&shell.boundaries, &directory.fragment_ids);
+    let boundary_index =
+        build_sharded_boundary_index(&shell.boundaries, &directory, &shell.catalog);
     let route_reach_bits = build_sharded_route_reachability_bits(&directory);
 
     let mut protocol = Protocol::from_sharded_shell(

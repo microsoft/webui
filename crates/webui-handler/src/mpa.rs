@@ -169,7 +169,7 @@ pub(crate) fn collect_mpa_route_patterns_from_directory(
 ) -> MpaRoutePatterns {
     let mut allow: Vec<String> = Vec::new();
     let mut exclude: Vec<String> = Vec::new();
-    let Some(entry_slot) = directory.slot(entry_id) else {
+    let Some(entry_slot) = directory.slot(catalog, entry_id) else {
         return MpaRoutePatterns::default();
     };
     let mut visited = vec![false; directory.records.len()];

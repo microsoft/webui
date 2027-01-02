@@ -311,7 +311,7 @@ impl Protocol {
         let style_scan = scan_protocol_styles_with_declared(
             &protocol,
             !protocol.asset_style_preloads.is_empty(),
-            |tag| parts.directory.slot(tag).is_some(),
+            |tag| parts.directory.slot(&protocol, tag).is_some(),
         );
         let css_strategy_mask = style_scan.css_strategy_mask;
         let has_link_strategy = css_strategy_mask_has(css_strategy_mask, CssStrategy::Link);
@@ -593,7 +593,7 @@ impl Protocol {
         let Some(dir) = self.unloaded_directory.as_ref() else {
             return err;
         };
-        let Some(slot) = dir.slot(id) else {
+        let Some(slot) = dir.slot(&self.protocol, id) else {
             return err;
         };
         let owner = dir.locations[slot as usize].owner;
@@ -753,7 +753,7 @@ impl Protocol {
     pub(crate) fn fragment_slot(&self, id: &str) -> Option<u32> {
         #[cfg(feature = "shards")]
         if let Some(dir) = self.unloaded_directory.as_ref() {
-            return dir.slot(id);
+            return dir.slot(&self.protocol, id);
         }
         self.protocol.named_root(id).map(|fid| fid.0)
     }
@@ -762,7 +762,7 @@ impl Protocol {
     pub(crate) fn fragment_id(&self, slot: u32) -> Option<&str> {
         #[cfg(feature = "shards")]
         if let Some(dir) = self.unloaded_directory.as_ref() {
-            return dir.slot_name(FragId(slot));
+            return dir.slot_name(&self.protocol, FragId(slot));
         }
         self.protocol.slot_name(FragId(slot))
     }
@@ -1234,7 +1234,7 @@ impl Protocol {
                 continue;
             }
             let tag = protocol.str(component.tag);
-            if directory.slot(tag).is_some() && protocol.style_closure(tag).is_none() {
+            if directory.slot(protocol, tag).is_some() && protocol.style_closure(tag).is_none() {
                 return Some(format!(
                     "component style closure metadata is missing Shadow root `{tag}`"
                 ));
@@ -1242,7 +1242,7 @@ impl Protocol {
         }
         validate_body_shadow_style_hooks(protocol, &protocol.body, |local_slot| {
             let global_slot = *shell_global_slots.get(local_slot)?;
-            directory.slot_name(FragId(global_slot))
+            directory.slot_name(protocol, FragId(global_slot))
         })
     }
 
@@ -2121,10 +2121,10 @@ impl<'a> RequestProtocolIndex<'a> {
     #[inline]
     fn lookup_slot(&self, protocol: &CompactProtocol, id: &str) -> FragId {
         #[cfg(feature = "shards")]
-        if let Some(res) = self.resident {
-            return res.directory.slot(id).map_or(FragId::NONE, FragId);
-        }
-        protocol.named_root(id).unwrap_or(FragId::NONE)
+        let slot = crate::resolve_named_root(protocol, self.resident, id);
+        #[cfg(not(feature = "shards"))]
+        let slot = protocol.named_root(id);
+        slot.unwrap_or(FragId::NONE)
     }
 
     #[inline]
@@ -2646,7 +2646,7 @@ pub(crate) fn validate_shard_shadow_style_hooks(
     }
     validate_body_shadow_style_hooks(catalog, body, |local_slot| {
         let global_slot = *global_slots.get(local_slot)?;
-        directory.slot_name(FragId(global_slot))
+        directory.slot_name(catalog, FragId(global_slot))
     })
 }
 
@@ -2696,7 +2696,7 @@ fn static_link_shell<'a>(
     let local_slot = {
         #[cfg(feature = "shards")]
         if let Some(dir) = shard_dir {
-            let global = dir.slot(tag)?;
+            let global = dir.slot(protocol, tag)?;
             let loc = dir.locations.get(global as usize)?;
             if loc.owner != 0 {
                 return None;
@@ -3143,7 +3143,7 @@ fn collect_direct_component_dependencies_from_directory(
             }
         }
     }
-    if let Some(root_slot) = dir.slot(root) {
+    if let Some(root_slot) = dir.slot(protocol, root) {
         work.push(root_slot);
     }
 
@@ -3157,8 +3157,8 @@ fn collect_direct_component_dependencies_from_directory(
                     .unwrap_or(webui_protocol::ShardEdgeKind::Unspecified);
             match kind {
                 webui_protocol::ShardEdgeKind::Component => {
-                    if let Some(tag) = dir.fragment_ids.get(operand as usize) {
-                        if let Some(&index) = component_index.get(tag.as_ref()) {
+                    if let Some(tag) = dir.slot_name(protocol, FragId(operand)) {
+                        if let Some(&index) = component_index.get(tag) {
                             if seen_components.insert(index) {
                                 dependencies.push(index);
                             }
@@ -3731,10 +3731,7 @@ pub(crate) fn collect_reachable_with_lazy_and_resident<'protocol>(
     resident: Option<&'protocol crate::shards::store::ResidentSnapshot>,
 ) -> Vec<String> {
     let (entry_id, request_path) = target;
-    let slot = resident.map_or_else(
-        || protocol.named_root(entry_id).unwrap_or(FragId::NONE),
-        |r| r.directory.slot(entry_id).map_or(FragId::NONE, FragId),
-    );
+    let slot = crate::resolve_named_root(protocol, resident, entry_id).unwrap_or(FragId::NONE);
     let mut arena = RouteBaseArena::new();
     collect_inventoryable_components_from_stack(
         protocol,
@@ -4011,10 +4008,7 @@ pub(crate) fn collect_reachable_components_from_roots_with_resident<'protocol>(
             Some(base) => arena.intern(base),
             None => RouteBaseArena::ROOT,
         };
-        let slot = resident.map_or_else(
-            || protocol.named_root(name).unwrap_or(FragId::NONE),
-            |r| r.directory.slot(name).map_or(FragId::NONE, FragId),
-        );
+        let slot = crate::resolve_named_root(protocol, resident, name).unwrap_or(FragId::NONE);
         stack.push(QueuedFragment {
             slot,
             name: Some(name),
@@ -5669,11 +5663,7 @@ fn collect_route_chain_plan_inner(
     let mut chain = Vec::new();
     let mut document_style_targets = Vec::new();
     #[cfg(feature = "shards")]
-    let entry_slot = if let Some(res) = resident {
-        res.directory.slot(entry_id).map(FragId)
-    } else {
-        protocol.named_root(entry_id)
-    };
+    let entry_slot = crate::resolve_named_root(protocol, resident, entry_id);
     #[cfg(not(feature = "shards"))]
     let entry_slot = protocol.named_root(entry_id);
     let Some(entry_slot) = entry_slot else {

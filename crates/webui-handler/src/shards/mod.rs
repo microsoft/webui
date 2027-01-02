@@ -95,8 +95,16 @@ pub fn extract_global_shell_facts(protocol: &webui_protocol::WebUIProtocol) -> G
     use crate::route_handler::{analyze_boundary_body, BoundaryHydrationClass};
 
     let compact = CompactProtocol::from_ir(protocol).unwrap_or_default();
+    let named_set = protocol.named_root_ids();
     let mut sorted_ids: Vec<String> = protocol.fragments.keys().cloned().collect();
-    crate::small_sort::sort(&mut sorted_ids);
+    // Place named roots first (`0..named_count`, sorted alphabetically), followed by
+    // unnamed synthetic slots — matching monolithic WUP2 so `ShardDirectory::slot_name`
+    // is a direct O(1) index without per-slot string allocations.
+    sorted_ids.sort_unstable_by(|a, b| {
+        let a_named = named_set.contains(a.as_str());
+        let b_named = named_set.contains(b.as_str());
+        b_named.cmp(&a_named).then_with(|| a.cmp(b))
+    });
 
     let count = sorted_ids.len();
     let mut slot_by_id: HashMap<&str, usize> = HashMap::with_capacity(count);

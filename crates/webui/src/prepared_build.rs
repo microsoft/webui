@@ -120,6 +120,7 @@ fn derive_prepared_artifacts(
         component_scripts: &raw.component_scripts,
         component_modules: &options.component_modules,
     });
+    raw.protocol.deduplicate_raw_fragments();
     Ok(PreparedArtifacts {
         lazy_pack_files,
         lazy_scripts_module,

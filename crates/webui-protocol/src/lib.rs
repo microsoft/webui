@@ -756,6 +756,24 @@ impl WebUIProtocol {
             })
     }
 
+    /// Deduplicate repeated static HTML tag-boundary spans inside `Fragment::Raw`
+    /// instructions when splitting strictly reduces both wire bytes and runtime RAM.
+    pub fn deduplicate_raw_fragments(&mut self) {
+        compact::raw_dedup::deduplicate_raw_fragments(self);
+    }
+
+    /// Return the minimal set of externally addressable fragment root IDs
+    /// retained in `SEC_NAMED_ROOTS` (entries, components, style/client roots,
+    /// lazy `<if>` targets, route targets, and boundary owners) that have an
+    /// emitted fragment list in `self.fragments`.
+    #[must_use]
+    pub fn named_root_ids(&self) -> HashSet<&str> {
+        let keys: Vec<&str> = self.fragments.keys().map(String::as_str).collect();
+        let (mut named, _) = compact::encode::collect_named_root_ids(self, &keys);
+        named.retain(|id| self.fragments.contains_key(*id));
+        named
+    }
+
     /// Assign a deterministic content identity before publishing an artifact.
     ///
     /// Hashes every protocol field except the identity itself in canonical map

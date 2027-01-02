@@ -18,6 +18,8 @@ pub(crate) mod decode_tables;
 pub(crate) mod encode;
 #[cfg(feature = "compiler-ir")]
 pub(crate) mod encode_tables;
+#[cfg(feature = "compiler-ir")]
+pub mod raw_dedup;
 pub mod shards;
 pub mod string_pool;
 #[cfg(feature = "compiler-ir")]
@@ -44,7 +46,7 @@ pub const PROTOCOL_SHARD_V2_MAGIC: [u8; 8] = *b"\x00WUSHD02";
 /// Current `WUP2` binary format version for monolithic `WUPR002` and shard `WUSHD02`.
 pub const PROTOCOL_V2_VERSION: u16 = 4;
 /// Current `WUP2` binary format version for route-split shell `WUSHL02`.
-pub const PROTOCOL_SHELL_V2_VERSION: u16 = 5;
+pub const PROTOCOL_SHELL_V2_VERSION: u16 = 6;
 
 // ── Section IDs (strictly ascending in WUP2 streams) ────────────────────
 pub(crate) const SEC_HEADER: u8 = 0x01;
@@ -885,17 +887,24 @@ impl CompactProtocol {
         self.body.strings.get(id)
     }
 
+    /// Look up an exact named root entry in `SEC_NAMED_ROOTS` in O(log N)
+    /// without consulting `body.slot_flags` or synthetic `~f` fallbacks.
+    #[inline]
+    #[must_use]
+    pub fn named_root_exact(&self, name: &str) -> Option<FragId> {
+        let strings = &self.body.strings;
+        self.named_roots
+            .binary_search_by(|(sid, _)| strings.get(*sid).cmp(name))
+            .ok()
+            .map(|idx| self.named_roots[idx].1)
+    }
+
     /// Look up a named fragment root (entry, component tag, or lazy fragment) in O(log N),
     /// falling back to canonical synthetic slot IDs (`~f{slot:06}`) emitted by `to_ir()`.
     #[inline]
     #[must_use]
     pub fn named_root(&self, name: &str) -> Option<FragId> {
-        let strings = &self.body.strings;
-        if let Ok(idx) = self
-            .named_roots
-            .binary_search_by(|(sid, _)| strings.get(*sid).cmp(name))
-        {
-            let slot = self.named_roots[idx].1;
+        if let Some(slot) = self.named_root_exact(name) {
             return ((self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_MISSING) == 0)
                 .then_some(slot);
         }
@@ -1063,12 +1072,11 @@ impl CompactProtocol {
         self.route_tags.get(s..e).unwrap_or(&[])
     }
 
-    /// Look up the authored string name of a fragment slot in O(1) for both named
-    /// canonical slots and unnamed synthetic slots.
-    #[inline]
+    /// Look up the authored string name of a global named-root slot without consulting
+    /// `body.slot_flags` (usable by both monolithic and sharded protocols).
     #[must_use]
-    pub fn slot_name(&self, slot: FragId) -> Option<&str> {
-        if slot.is_none() || (self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_NAMED) == 0 {
+    pub fn named_slot_name(&self, slot: FragId, contiguous: bool) -> Option<&str> {
+        if slot.is_none() {
             return None;
         }
         if let Some(&(sid, fid)) = self.named_roots.get(slot.0 as usize) {
@@ -1076,10 +1084,24 @@ impl CompactProtocol {
                 return Some(self.body.strings.get(sid));
             }
         }
+        if contiguous {
+            return None;
+        }
         self.named_roots
             .iter()
             .find(|(_, fid)| *fid == slot)
             .map(|(sid, _)| self.body.strings.get(*sid))
+    }
+
+    /// Look up the authored string name of a fragment slot in O(1) for both named
+    /// canonical slots and unnamed synthetic slots.
+    #[inline]
+    #[must_use]
+    pub fn slot_name(&self, slot: FragId) -> Option<&str> {
+        if (self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_NAMED) == 0 {
+            return None;
+        }
+        self.named_slot_name(slot, false)
     }
 
     /// Return whether a component authored a declarative Shadow DOM root.

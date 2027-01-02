@@ -164,11 +164,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             keys.insert(STATE_INJECT_KEY.to_string());
         }
         #[cfg(feature = "shards")]
-        let entry_slot = if let Some(res) = routes.resident {
-            res.directory.slot(entry_id).map(FragId)
-        } else {
-            protocol.named_root(entry_id)
-        };
+        let entry_slot = crate::resolve_named_root(protocol, routes.resident, entry_id);
         #[cfg(not(feature = "shards"))]
         let entry_slot = protocol.named_root(entry_id);
         let (pending, entry_missing) = match entry_slot {
@@ -463,7 +459,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
                 if lazy {
                     if let Some(res) = self.routes.resident {
                         if res.resolve_slot(self.protocol, target).is_err() {
-                            if let Some(target_name) = res.slot_name(target) {
+                            if let Some(target_name) = res.slot_name(self.protocol, target) {
                                 if let Some(cf) = self.protocol.client_fragment(target_name) {
                                     match cf.state_mode {
                                         Some(StateProjectionMode::All) => {
@@ -697,11 +693,7 @@ impl<'a, 'req> KeyCollector<'a, 'req> {
             return Ok(());
         }
         #[cfg(feature = "shards")]
-        let slot = if let Some(res) = self.routes.resident {
-            res.directory.slot(id).map(FragId)
-        } else {
-            self.protocol.named_root(id)
-        };
+        let slot = crate::resolve_named_root(self.protocol, self.routes.resident, id);
         #[cfg(not(feature = "shards"))]
         let slot = self.protocol.named_root(id);
         let cf = self.protocol.client_fragment(id);

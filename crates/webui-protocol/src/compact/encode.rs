@@ -226,7 +226,7 @@ fn lower_protocol(ir: &WebUIProtocol) -> std::result::Result<CompactProtocol, Wu
 /// Determine the minimal set of fragment IDs that must retain string names in
 /// `SEC_NAMED_ROOTS`. All internal synthetic IDs (`if-*`, `for-*`, `attr-*`,
 /// route content, boundary fallbacks) are omitted from the wire and string pool.
-fn collect_named_root_ids<'a>(
+pub(crate) fn collect_named_root_ids<'a>(
     ir: &'a WebUIProtocol,
     frag_keys: &[&'a str],
 ) -> (HashSet<&'a str>, HashSet<&'a str>) {

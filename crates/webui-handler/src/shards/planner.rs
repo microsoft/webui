@@ -7,9 +7,6 @@
 //! [`crate::route_matcher::match_route_shape_with_segments`] directly over
 //! [`CompactProtocol::routes`] with zero `compiler-ir` runtime dependency.
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use webui_protocol::shards::SHARD_FLAG_CONTAINS_BOUNDARY;
 use webui_protocol::{
     CompactProtocol, FragId, ProtocolShardDescriptor, ProtocolShell, ShardEdgeKind,
@@ -58,10 +55,8 @@ pub struct GraphRecord {
 /// Contiguous, zero-per-record-`Vec` decoded representation of a
 /// [`ProtocolShell`]'s logical directory.
 pub struct ShardDirectory {
-    /// Global fragment IDs sorted lexicographically (index == global slot).
-    pub fragment_ids: Box<[Arc<str>]>,
-    /// Lookup from fragment ID to dense global slot.
-    pub fragment_slots: HashMap<Arc<str>, u32>,
+    /// True when `catalog.named_roots` slots are dense `0..named_roots.len()`, enabling O(1) `slot_name`.
+    named_contiguous: bool,
     /// Physical owner + local slot for each global slot.
     pub locations: Box<[FragmentLocation]>,
     /// Compact edge slice offsets and precomputed flags for each global slot.
@@ -85,18 +80,18 @@ impl ShardDirectory {
             .map(|info| info.edge_words.len())
             .sum();
 
-        let mut fragment_ids = Vec::with_capacity(dir_len);
-        let mut fragment_slots = HashMap::with_capacity(dir_len);
+        let named_contiguous = shell
+            .catalog
+            .named_roots
+            .iter()
+            .enumerate()
+            .all(|(idx, &(_, slot))| slot.0 as usize == idx);
+
         let mut locations = Vec::with_capacity(dir_len);
         let mut records = Vec::with_capacity(dir_len);
         let mut edge_words = Vec::with_capacity(total_edge_words);
 
-        for (idx, info) in shell.directory.iter().enumerate() {
-            let id: Arc<str> = Arc::from(info.fragment_id.as_str());
-            #[allow(clippy::cast_possible_truncation)]
-            let slot = idx as u32;
-            fragment_slots.insert(Arc::clone(&id), slot);
-            fragment_ids.push(id);
+        for info in &shell.directory {
             locations.push(FragmentLocation {
                 owner: info.owner_shard,
                 local_slot: info.local_slot,
@@ -117,8 +112,7 @@ impl ShardDirectory {
         let route_index = CompiledRouteIndex::new(&shell.catalog);
 
         Self {
-            fragment_ids: fragment_ids.into_boxed_slice(),
-            fragment_slots,
+            named_contiguous,
             locations: locations.into_boxed_slice(),
             records: records.into_boxed_slice(),
             edge_words: edge_words.into_boxed_slice(),
@@ -127,18 +121,18 @@ impl ShardDirectory {
         }
     }
 
-    /// Resolve a fragment ID to its dense global slot.
+    /// Resolve a named root fragment ID to its dense global slot.
     #[inline]
     #[must_use]
-    pub fn slot(&self, id: &str) -> Option<u32> {
-        self.fragment_slots.get(id).copied()
+    pub fn slot(&self, catalog: &CompactProtocol, id: &str) -> Option<u32> {
+        catalog.named_root_exact(id).map(|slot| slot.0)
     }
 
-    /// Borrow the fragment ID string for a dense global slot.
+    /// Borrow the fragment ID string for a dense global named-root slot.
     #[inline]
     #[must_use]
-    pub fn slot_name(&self, slot: FragId) -> Option<&str> {
-        self.fragment_ids.get(slot.0 as usize).map(Arc::as_ref)
+    pub fn slot_name<'a>(&self, catalog: &'a CompactProtocol, slot: FragId) -> Option<&'a str> {
+        catalog.named_slot_name(slot, self.named_contiguous)
     }
 
     /// Borrow packed edge triples `[position, kind, operand]` for `slot`.
@@ -472,7 +466,7 @@ impl RoutePlannerState<'_, '_> {
         }
         for boundary_str in [route.pending_component, route.error_component] {
             if !boundary_str.is_empty() {
-                if let Some(slot) = self.dir.slot(self.catalog.str(boundary_str)) {
+                if let Some(slot) = self.dir.slot(self.catalog, self.catalog.str(boundary_str)) {
                     self.stack.push(PlanFrame {
                         slot,
                         base_segments: consumed_segments,
