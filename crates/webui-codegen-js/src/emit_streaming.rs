@@ -904,6 +904,48 @@ fn emit_streaming_generator<'a>(
     Ok(())
 }
 
+/// Emit one or more consecutive `Fragment::Raw` ops starting at `start` as a
+/// single `_strWrite(ctx, "...");` call, returning the next unconsumed index.
+/// Stops before any non-`Raw` op (including structural signals) so flush and
+/// marker positions stay exact.
+fn emit_coalesced_streaming_raw(
+    out: &mut String,
+    indent: &str,
+    fragments: &[WebUIFragment],
+    start: usize,
+) -> usize {
+    let mut end = start + 1;
+    while end < fragments.len()
+        && matches!(fragments[end].fragment.as_ref(), Some(Fragment::Raw(_)))
+    {
+        end += 1;
+    }
+    out.push_str(indent);
+    out.push_str("_strWrite(ctx, ");
+    if end == start + 1 {
+        if let Some(Fragment::Raw(raw)) = fragments[start].fragment.as_ref() {
+            push_js_string(out, &raw.value);
+        }
+    } else {
+        let total_len: usize = fragments[start..end]
+            .iter()
+            .filter_map(|f| match f.fragment.as_ref() {
+                Some(Fragment::Raw(r)) => Some(r.value.len()),
+                _ => None,
+            })
+            .sum();
+        let mut combined = String::with_capacity(total_len);
+        for f in &fragments[start..end] {
+            if let Some(Fragment::Raw(r)) = f.fragment.as_ref() {
+                combined.push_str(&r.value);
+            }
+        }
+        push_js_string(out, &combined);
+    }
+    out.push_str(");\n");
+    end
+}
+
 fn emit_streaming_slice<'a>(
     g: &mut StreamGen<'a, '_>,
     frag_id: &'a str,
@@ -914,11 +956,8 @@ fn emit_streaming_slice<'a>(
     while idx < fragments.len() {
         let item = &fragments[idx];
         match item.fragment.as_ref() {
-            Some(Fragment::Raw(raw)) => {
-                g.out.push_str("  _strWrite(ctx, ");
-                push_js_string(g.out, &raw.value);
-                g.out.push_str(");\n");
-                idx += 1;
+            Some(Fragment::Raw(_)) => {
+                idx = emit_coalesced_streaming_raw(g.out, "  ", fragments, idx);
             }
             Some(Fragment::Signal(sig)) => {
                 emit_streaming_signal(g, sig, scope);
@@ -1683,11 +1722,8 @@ fn emit_inline_streaming_non_boundary<'a>(
                 let mut i = idx;
                 while i < frags.len() {
                     match frags[i].fragment.as_ref() {
-                        Some(Fragment::Raw(r)) => {
-                            buf.push_str("      _strWrite(ctx, ");
-                            push_js_string(&mut buf, &r.value);
-                            buf.push_str(");\n");
-                            i += 1;
+                        Some(Fragment::Raw(_)) => {
+                            i = emit_coalesced_streaming_raw(&mut buf, "      ", frags, i);
                         }
                         Some(Fragment::Signal(s)) => {
                             let mut unused_helpers = String::new();

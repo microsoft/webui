@@ -1662,11 +1662,7 @@ impl ContinuationVm {
     ) -> Result<()> {
         let compact = protocol.protocol();
         #[cfg(feature = "shards")]
-        let target = if let Some(res) = context.resident_shards {
-            res.directory.slot(&tag).map(FragId)
-        } else {
-            compact.named_root(&tag)
-        };
+        let target = crate::resolve_named_root(compact, context.resident_shards, &tag);
         #[cfg(not(feature = "shards"))]
         let target = compact.named_root(&tag);
         let target = target.ok_or_else(|| HandlerError::MissingFragment(tag.to_string()))?;

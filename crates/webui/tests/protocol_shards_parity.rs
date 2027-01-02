@@ -855,3 +855,683 @@ fn shadow_dom_sharded_ssr_partial_nav_and_parameterized_route_hints_match_monoli
         );
     }
 }
+
+#[test]
+fn raw_svg_and_w_inline_dedup_plus_v6_shell_meta_preserve_byte_parity() {
+    use webui_protocol::shards::decode_protocol_shell;
+    use webui_protocol::CompactProtocol;
+
+    let dir = TempDir::new().expect("tempdir");
+    let svg_path = format!(
+        "M10.25 2.5{}Z",
+        "C12.5 4.25 16.75 8.5 14.5 12.25L8.25 16.5".repeat(6)
+    );
+    let svg = format!(
+        r#"<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="{svg_path}"></path></svg>"#
+    );
+    let skel_body = r#"<div class="sk-box" data-surface="placeholder" role="status" aria-busy="true"><span class="sk-avatar"></span><div class="sk-lines"><span class="sk-bar sk-lg"></span><span class="sk-bar sk-md"></span><span class="sk-bar sk-sm"></span></div></div>"#;
+
+    let files = [
+        (
+            "index.html",
+            r#"<!DOCTYPE html><html><head><title>Dedup</title></head><body><route path="/" component="app-shell"><route path="/alpha" component="alpha-page"></route><route path="/beta" component="beta-page"></route></route></body></html>"#,
+        ),
+        (
+            "ui-skeleton.html",
+            &format!(r#"<template w-inline="host">{skel_body}</template>"#),
+        ),
+        ("ui-skeleton.css", "ui-skeleton { display: block; }"),
+        (
+            "ui-setting-row.html",
+            r#"<template w-inline="host"><div class="set-row" data-layout="horizontal"><div class="set-copy"><span class="set-title">{{label}}</span><span class="set-desc">{{description}}</span></div><div class="set-ctrl"><slot></slot></div></div></template>"#,
+        ),
+        ("ui-setting-row.css", "ui-setting-row { display: block; }"),
+        (
+            "app-shell.html",
+            r#"<template><header>Shell</header><if condition="showOverlay" lazy><ov-a title="{{title}}"></ov-a><ov-b title="{{title}}"></ov-b><ov-c title="{{title}}"></ov-c></if><outlet></outlet></template>"#,
+        ),
+        ("app-shell.css", "app-shell { display: block; }"),
+        (
+            "ov-a.html",
+            &format!(
+                r#"<template><div class="ov-a"><button data-k="a">{svg}<span>A</span></button><ui-skeleton class="sk-oa"></ui-skeleton><if condition="loading"><p>{{{{title}}}}</p></if></div></template>"#
+            ),
+        ),
+        (
+            "ov-b.html",
+            &format!(
+                r#"<template><div class="ov-b"><button data-k="b">{svg}<span>B</span></button><ui-skeleton class="sk-ob"></ui-skeleton><if condition="loading"><p>{{{{title}}}}</p></if></div></template>"#
+            ),
+        ),
+        (
+            "ov-c.html",
+            &format!(
+                r#"<template><div class="ov-c"><button data-k="c">{svg}<span>C</span></button><ui-skeleton class="sk-oc"></ui-skeleton><if condition="loading"><p>{{{{title}}}}</p></if></div></template>"#
+            ),
+        ),
+        (
+            "alpha-page.html",
+            &format!(
+                concat!(
+                    r#"<template><section class="alpha-a">{svg}<ui-skeleton class="sk-a1"></ui-skeleton>"#,
+                    r#"<ui-setting-row label="Dark mode" description="Use dark colors"><input type="checkbox" ?checked="{{{{dark}}}}" /></ui-setting-row>"#,
+                    r#"<ui-setting-row label="Compact" description="Dense layout"><input type="checkbox" ?checked="{{{{compact}}}}" /></ui-setting-row>"#,
+                    r#"<ui-setting-row label="Hints" description="Show tips"><input type="checkbox" ?checked="{{{{hints}}}}" /></ui-setting-row>"#,
+                    r#"<boundary name="feed" defer><fallback><div class="fb">{svg}<ui-skeleton class="sk-fb"></ui-skeleton></div></fallback>"#,
+                    r#"<div class="live-feed">{svg}<ui-skeleton class="sk-live"></ui-skeleton><p>{{{{title}}}}</p></div></boundary>"#,
+                    r#"<if condition="showMore"><div class="more">{svg}<ui-skeleton class="sk-a2"></ui-skeleton>{{{{title}}}}</div></if>"#,
+                    r#"</section></template>"#,
+                ),
+                svg = svg
+            ),
+        ),
+        (
+            "beta-page.html",
+            &format!(
+                r#"<template><section class="beta-b">{svg}<ui-skeleton class="sk-b1"></ui-skeleton><p>{{{{title}}}}</p></section></template>"#
+            ),
+        ),
+    ];
+    for (name, content) in files {
+        fs::write(dir.path().join(name), content).expect("write dedup fixture");
+    }
+
+    let built = build(BuildOptions {
+        app_dir: dir.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        protocol_shards: Some(ProtocolShardOptions::default()),
+        ..BuildOptions::default()
+    })
+    .expect("build dedup fixture");
+
+    // Verify BuildStats.fragment_count reflects the post-dedup emitted fragment count.
+    let emitted_fragment_count: usize = built
+        .protocol
+        .fragments
+        .values()
+        .map(|list| list.fragments.len())
+        .sum();
+    assert_eq!(
+        built.stats.fragment_count, emitted_fragment_count,
+        "BuildStats.fragment_count must match post-deduplication emitted fragment ops"
+    );
+
+    // 1. Verify repeated mid-chunk SVG path & w-inline skeleton body each appear ONCE in monolith StringPool.
+    let compact = CompactProtocol::from_bytes(&built.protocol_bytes).expect("decode monolith");
+    let count_pool_occurrences = |body: &webui_protocol::CompactBodyBlock, needle: &str| -> usize {
+        (1..=body.strings.len())
+            .map(|i| {
+                body.strings
+                    .get(webui_protocol::StrId(u32::try_from(i).unwrap_or(0)))
+                    .matches(needle)
+                    .count()
+            })
+            .sum()
+    };
+    assert_eq!(
+        count_pool_occurrences(&compact.body, &svg_path),
+        1,
+        "repeated mid-chunk SVG path must be deduplicated to 1 copy in monolithic StringPool"
+    );
+    assert_eq!(
+        count_pool_occurrences(&compact.body, skel_body),
+        1,
+        "repeated <template w-inline=\"host\"> body must be deduplicated to 1 copy in monolithic StringPool"
+    );
+
+    // 2. Verify intra-shard deduplication inside `overlays` shard AND singleton coalescing inside `beta` shard!
+    let shards_out = built.protocol_shards.as_ref().expect("shards output");
+    let overlays_art = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "overlays")
+        .expect("overlays shard");
+    let overlays_shard =
+        webui_protocol::ProtocolShard::from_bytes(&overlays_art.bytes).expect("decode overlays");
+    assert_eq!(
+        count_pool_occurrences(&overlays_shard.body, &svg_path),
+        1,
+        "3x repeated mid-chunk SVG path inside overlays shard must deduplicate to 1 copy"
+    );
+    assert_eq!(
+        count_pool_occurrences(&overlays_shard.body, skel_body),
+        1,
+        "3x repeated w-inline body inside overlays shard must deduplicate to 1 copy"
+    );
+    let beta_art = shards_out
+        .shards
+        .iter()
+        .find(|s| s.name == "beta")
+        .expect("beta shard");
+    let beta_shard =
+        webui_protocol::ProtocolShard::from_bytes(&beta_art.bytes).expect("decode beta");
+    assert!(
+        beta_shard.body.ops.len() < built.protocol.fragments["beta-page"].fragments.len(),
+        "singleton split Raw ops inside beta shard should re-coalesce"
+    );
+
+    // 3. Verify WUSHL02 v6 omits actual unnamed synthetic fragment IDs from shell wire bytes and rejects stale v5.
+    let shell_decoded = decode_protocol_shell(&shards_out.shell.bytes).expect("decode v6 shell");
+    assert!(
+        shell_decoded
+            .directory
+            .iter()
+            .any(|info| info.fragment_id.is_empty()),
+        "v6 shell directory must omit unnamed synthetic fragment IDs"
+    );
+    let named_roots = built.protocol.named_root_ids_with_entry(Some("index.html"));
+    let unnamed_ids: Vec<&str> = built
+        .protocol
+        .fragments
+        .keys()
+        .map(String::as_str)
+        .filter(|id| !named_roots.contains(*id))
+        .collect();
+    assert!(
+        !unnamed_ids.is_empty(),
+        "fixture must generate unnamed synthetic fragment IDs (e.g. if-0)"
+    );
+    for id in &unnamed_ids {
+        // Length-prefixed or raw synthetic ID bytes must not appear in shell wire bytes.
+        let mut len_prefixed = Vec::with_capacity(id.len() + 1);
+        len_prefixed.push(u8::try_from(id.len()).expect("short synthetic id"));
+        len_prefixed.extend_from_slice(id.as_bytes());
+        assert!(
+            !shards_out
+                .shell
+                .bytes
+                .windows(len_prefixed.len())
+                .any(|w| w == len_prefixed.as_slice()),
+            "v6 shell wire bytes must not serialize unnamed synthetic fragment ID `{id}`"
+        );
+    }
+    let mut stale_v5 = shards_out.shell.bytes.clone();
+    stale_v5[8..10].copy_from_slice(&5u16.to_le_bytes());
+    assert!(
+        decode_protocol_shell(&stale_v5).is_err(),
+        "stale WUSHL02 v5 shell must be rejected"
+    );
+
+    // 4. Construct an unsplit baseline protocol (re-coalescing all adjacent Raw ops) and verify
+    //    100% byte-for-byte parity across unsplit monolith, deduped monolith, and deduped sharded
+    //    for buffered SSR, partial nav, AND progressive streaming with a deferred boundary!
+    let mut unsplit_ir = built.protocol.clone();
+    for list in unsplit_ir.fragments.values_mut() {
+        let mut merged = Vec::with_capacity(list.fragments.len());
+        for frag in list.fragments.drain(..) {
+            if let Some(webui_protocol::web_ui_fragment::Fragment::Raw(ref r)) = frag.fragment {
+                if let Some(webui_protocol::WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Raw(prev)),
+                }) = merged.last_mut()
+                {
+                    prev.value.push_str(&r.value);
+                    continue;
+                }
+            }
+            merged.push(frag);
+        }
+        list.fragments = merged;
+    }
+    unsplit_ir.assign_build_id().expect("unsplit build id");
+    let unsplit_bytes = unsplit_ir.to_bytes().expect("unsplit bytes");
+    let unsplit = Arc::new(Protocol::from_bytes(&unsplit_bytes).expect("unsplit proto"));
+    let mono = Arc::new(Protocol::from_bytes(&built.protocol_bytes).expect("mono"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("sharded"));
+    assert_eq!(
+        &unsplit.build_id()[..23],
+        &mono.build_id()[..23],
+        "client build_id prefix must be invariant to Raw deduplication"
+    );
+
+    let handler = Arc::new(WebUIHandler::with_plugin(|| {
+        Box::new(WebUIHydrationPlugin::new())
+    }));
+    let state = json!({
+        "title": "Hello Dedup",
+        "showOverlay": true,
+        "loading": true,
+        "showMore": true,
+        "dark": true,
+        "compact": false,
+        "hints": true
+    });
+    let state_json = serde_json::to_string(&state).expect("json");
+    let normalize_build_id = |html: &str, bid: &str| html.replace(bid, "<BUILD_ID>");
+
+    for path in ["/alpha", "/beta"] {
+        let mut route = sharded
+            .prepare_shard_route("index.html", path, ShardPlanMode::Buffered)
+            .expect("prepare");
+        for shard_art in &shards_out.shards {
+            sharded
+                .load_shard(shard_art.id, &shard_art.bytes)
+                .expect("load shard");
+        }
+        assert!(route.refresh().expect("refresh"));
+        let unsplit_html = render_doc(&handler, &unsplit, &state, path).expect("unsplit render");
+        let mono_html = render_doc(&handler, &mono, &state, path).expect("mono render");
+        let mut sharded_out = StringWriter(String::new());
+        route
+            .render_with(
+                &handler,
+                &state,
+                &RenderOptions::new("index.html", path),
+                &mut sharded_out,
+            )
+            .expect("sharded render");
+        assert!(mono_html.contains(&svg_path));
+        assert!(mono_html.contains(skel_body));
+        assert_eq!(sharded_out.0, mono_html);
+        assert_eq!(
+            normalize_build_id(&mono_html, mono.build_id()),
+            normalize_build_id(&unsplit_html, unsplit.build_id()),
+            "deduped monolith HTML must match unsplit baseline on {path}"
+        );
+
+        let unsplit_partial = unsplit
+            .render_partial_json(&state_json, "index.html", path, "")
+            .expect("unsplit partial");
+        let mono_partial = mono
+            .render_partial_json(&state_json, "index.html", path, "")
+            .expect("mono partial");
+        let sharded_partial = route
+            .render_partial_json(&state_json, "")
+            .expect("sharded partial");
+        assert_eq!(sharded_partial, mono_partial);
+        assert_eq!(
+            normalize_build_id(&mono_partial, mono.build_id()),
+            normalize_build_id(&unsplit_partial, unsplit.build_id()),
+            "deduped monolith partial must match unsplit baseline on {path}"
+        );
+    }
+
+    // Progressive streaming with deferred `<boundary name="feed" defer>` on `/alpha`:
+    // compare unsplit monolith == deduped monolith == deduped sharded chunk-by-chunk!
+    let stream_route = sharded
+        .prepare_shard_route("index.html", "/alpha", ShardPlanMode::Streaming)
+        .expect("prepare streaming /alpha");
+    assert!(stream_route.is_ready());
+    let mut unsplit_stream = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&unsplit),
+        SessionOptions::new("index.html", "/alpha"),
+    )
+    .expect("unsplit stream");
+    let mut mono_stream = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&mono),
+        SessionOptions::new("index.html", "/alpha"),
+    )
+    .expect("mono stream");
+    let mut sharded_stream = stream_route
+        .stream_response(
+            Arc::clone(&handler),
+            SessionOptions::new("index.html", "/alpha"),
+        )
+        .expect("sharded stream");
+    drop(stream_route);
+
+    let u1 = unsplit_stream.start(&state).expect("u1");
+    let m1 = mono_stream.start(&state).expect("m1");
+    let s1 = sharded_stream.start(&state).expect("s1");
+    assert_eq!(s1.bytes, m1.bytes);
+    assert_eq!(
+        normalize_build_id(
+            std::str::from_utf8(&m1.bytes).expect("utf8"),
+            mono.build_id()
+        ),
+        normalize_build_id(
+            std::str::from_utf8(&u1.bytes).expect("utf8"),
+            unsplit.build_id()
+        ),
+    );
+    let u_bid = u1.boundary.as_ref().expect("u boundary").instance_id;
+    let m_bid = m1.boundary.as_ref().expect("m boundary").instance_id;
+    let s_bid = s1.boundary.as_ref().expect("s boundary").instance_id;
+    assert_eq!(s_bid, m_bid);
+
+    let u2 = unsplit_stream.advance().expect("u defer");
+    let m2 = mono_stream.advance().expect("m defer");
+    let s2 = sharded_stream.advance().expect("s defer");
+    assert_eq!(s2.bytes, m2.bytes);
+    assert_eq!(
+        normalize_build_id(
+            std::str::from_utf8(&m2.bytes).expect("utf8"),
+            mono.build_id()
+        ),
+        normalize_build_id(
+            std::str::from_utf8(&u2.bytes).expect("utf8"),
+            unsplit.build_id()
+        ),
+    );
+
+    let u3 = unsplit_stream
+        .resume(u_bid, &state, webui::BoundaryMode::Final)
+        .expect("u resume");
+    let m3 = mono_stream
+        .resume(m_bid, &state, webui::BoundaryMode::Final)
+        .expect("m resume");
+    let s3 = sharded_stream
+        .resume(s_bid, &state, webui::BoundaryMode::Final)
+        .expect("s resume");
+    assert_eq!(s3.bytes, m3.bytes);
+    assert_eq!(m3.bytes, u3.bytes);
+
+    let u4 = unsplit_stream.advance().expect("u done");
+    let m4 = mono_stream.advance().expect("m done");
+    let s4 = sharded_stream.advance().expect("s done");
+    assert!(u4.done && m4.done && s4.done);
+    assert_eq!(s4.bytes, m4.bytes);
+    assert_eq!(
+        normalize_build_id(
+            std::str::from_utf8(&m4.bytes).expect("utf8"),
+            mono.build_id()
+        ),
+        normalize_build_id(
+            std::str::from_utf8(&u4.bytes).expect("utf8"),
+            unsplit.build_id()
+        ),
+    );
+
+    // 5. Verify MissingShardError emits a non-empty `~f{slot:06}` fallback label when an
+    //    unloaded shard is accessed through an unnamed synthetic slot!
+    let overlays_id = overlays_art.id;
+    assert!(sharded.evict_shard(overlays_id));
+    let mut alpha_only_route = sharded
+        .prepare_shard_route("index.html", "/alpha", ShardPlanMode::Buffered)
+        .expect("prepare alpha without overlays");
+    assert!(alpha_only_route.refresh().expect("alpha ready"));
+    let mut missing_out = StringWriter(String::new());
+    let missing_err = alpha_only_route
+        .render_with(
+            &handler,
+            &state,
+            &RenderOptions::new("index.html", "/alpha"),
+            &mut missing_out,
+        )
+        .expect_err(
+            "rendering with showOverlay=true and overlays evicted must report MissingShard",
+        );
+    assert!(
+        matches!(missing_err, HandlerError::MissingShard(ref e) if !e.fragment_id.is_empty()),
+        "MissingShardError must always have a non-empty fragment_id, got: {missing_err:?}"
+    );
+    drop(alpha_only_route);
+
+    // 6. Verify two-phase `prepare_build() -> finish()` keeps `aot/_shared.client.mjs`
+    //    `buildId` prefix aligned with the post-projection deduplicated `protocol.build_id`!
+    let prepared = webui::prepare_build(BuildOptions {
+        app_dir: dir.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("prepare_build dedup fixture");
+    let pre_shared_js = prepared
+        .js_client_output()
+        .expect("prepared js_client_output")
+        .files
+        .iter()
+        .find(|f| f.path.ends_with("_shared.client.mjs"))
+        .expect("_shared.client.mjs")
+        .content
+        .clone();
+    let finished = prepared.finish(Vec::new()).expect("finish dedup fixture");
+    assert!(
+        pre_shared_js.contains(&finished.protocol.build_id[..23]),
+        "prepared _shared.client.mjs buildId prefix must match finished deduplicated protocol.build_id `{}`",
+        &finished.protocol.build_id[..23]
+    );
+}
+
+#[test]
+fn split_leading_doctype_raw_ops_match_monolith_in_sharded_render() {
+    use std::collections::HashMap;
+    use webui::{partition_protocol, WebUIProtocol};
+    use webui_protocol::{
+        ComponentData, ComponentStyleClosure, FragmentList, StyleChunk, WebUIFragment,
+        WebUIFragmentRoute,
+    };
+
+    // Craft a protocol whose entry fragment splits `<!DOCTYPE html>` across two leading
+    // Raw ops without a `head_end` boundary and with a non-empty `style_closures` entry:
+    // monolithic rendering does NOT see a complete leading doctype on `fragments[0]` (emitting
+    // `<style>` before `<!DOC`), so shard coalescing must preserve that leading Raw boundary
+    // instead of merging `Raw("<!DOC") + Raw("TYPE html>...")` and shifting style placement.
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![
+                WebUIFragment::raw("<!DOC"),
+                WebUIFragment::raw("TYPE html><html><head><title>SplitDoc</title></head><body>"),
+                WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(Box::new(
+                        WebUIFragmentRoute {
+                            path: "/".to_string(),
+                            fragment_id: "page-a".to_string(),
+                            ..Default::default()
+                        },
+                    ))),
+                },
+                WebUIFragment::raw("</body></html>"),
+            ],
+        },
+    );
+    fragments.insert(
+        "page-a".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment::raw("<main>Hello</main>")],
+        },
+    );
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.css_strategy = CssStrategy::Style as i32;
+    ir.components.insert(
+        "page-a".to_string(),
+        ComponentData {
+            css: ".x{color:red}".to_string(),
+            ..Default::default()
+        },
+    );
+    ir.style_chunks.push(StyleChunk {
+        name: "c0".to_string(),
+        css: ".x{color:red}".to_string(),
+        css_href: String::new(),
+        component_tags: vec!["page-a".to_string()],
+        css_strategy: None,
+    });
+    ir.style_closures.insert(
+        "index.html".to_string(),
+        ComponentStyleClosure {
+            component_tags: vec!["page-a".to_string()],
+            style_chunks: vec![0],
+        },
+    );
+    ir.style_closures.insert(
+        "page-a".to_string(),
+        ComponentStyleClosure {
+            component_tags: vec!["page-a".to_string()],
+            style_chunks: vec![0],
+        },
+    );
+    ir.assign_build_id().expect("assign build id");
+
+    let mono_bytes = ir.to_bytes().expect("mono bytes");
+    let shards = partition_protocol(
+        &ir,
+        "index.html",
+        mono_bytes.len(),
+        &ProtocolShardOptions::default(),
+    )
+    .expect("partition protocol");
+
+    let mono = Arc::new(Protocol::from_bytes(&mono_bytes).expect("mono proto"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards.shell.bytes).expect("sharded proto"));
+    for s in &shards.shards {
+        sharded.load_shard(s.id, &s.bytes).expect("load shard");
+    }
+    let mut route = sharded
+        .prepare_shard_route("index.html", "/", ShardPlanMode::Buffered)
+        .expect("prepare route");
+    assert!(route.refresh().expect("route ready"));
+
+    let handler = WebUIHandler::new();
+    let state = json!({});
+    let mono_html = render_doc(&handler, &mono, &state, "/").expect("mono render");
+    let mut sharded_out = StringWriter(String::new());
+    route
+        .render_with(
+            &handler,
+            &state,
+            &RenderOptions::new("index.html", "/"),
+            &mut sharded_out,
+        )
+        .expect("sharded render");
+    assert!(
+        mono_html.starts_with("<style"),
+        "expected unmerged split doctype to place style before <!DOC, got: {mono_html}"
+    );
+    assert_eq!(
+        sharded_out.0, mono_html,
+        "sharded render must preserve monolithic style placement for split leading Raw doctype ops"
+    );
+}
+
+#[test]
+fn route_pending_and_error_components_with_incoming_if_edges_stay_named_in_v6_shell() {
+    use std::collections::HashMap;
+    use webui::{partition_protocol, WebUIProtocol};
+    use webui_protocol::{
+        ConditionExpr, FragmentList, InitialStateStrategy, WebUIFragment, WebUIFragmentBoundary,
+        WebUIFragmentRoute,
+    };
+
+    // Both `pending-view` and `error-view` are targeted by eager `<if>` edges and have NO
+    // `components` or `client_fragments` metadata; they must still remain in `named_roots`
+    // so v6 shard planning and streaming state planning never return `MissingFragment`.
+    let mut fragments = HashMap::new();
+    fragments.insert(
+        "index.html".to_string(),
+        FragmentList {
+            contains_boundary: true,
+            fragments: vec![
+                WebUIFragment::raw("<!DOCTYPE html><html><head>"),
+                WebUIFragment::signal("}}}webui:head_start", true),
+                WebUIFragment::signal("}}}webui:head_end", true),
+                WebUIFragment::raw("</head><body>"),
+                WebUIFragment::if_cond(ConditionExpr::identifier("previewPending"), "pending-view"),
+                WebUIFragment::if_cond(ConditionExpr::identifier("previewError"), "error-view"),
+                WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Route(Box::new(
+                        WebUIFragmentRoute {
+                            path: "/mail".to_string(),
+                            fragment_id: "mail-page".to_string(),
+                            pending_component: "pending-view".to_string(),
+                            error_component: "error-view".to_string(),
+                            ..Default::default()
+                        },
+                    ))),
+                },
+                WebUIFragment::signal("}}}webui:body_end", true),
+                WebUIFragment::raw("</body></html>"),
+            ],
+        },
+    );
+    fragments.insert(
+        "mail-page".to_string(),
+        FragmentList {
+            contains_boundary: true,
+            fragments: vec![
+                WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::Boundary(
+                        Box::new(WebUIFragmentBoundary {
+                            declaration_id: 0,
+                            owner_fragment_id: "mail-page".to_string(),
+                            name: "feed".to_string(),
+                            key: None,
+                            may_repeat: false,
+                            deferrable: true,
+                            fallback_fragment_id: String::new(),
+                        }),
+                    )),
+                },
+                WebUIFragment::raw("<p>"),
+                WebUIFragment::signal("msg", false),
+                WebUIFragment::raw("</p>"),
+                WebUIFragment {
+                    fragment: Some(webui_protocol::web_ui_fragment::Fragment::BoundaryEnd(0)),
+                },
+            ],
+        },
+    );
+    fragments.insert(
+        "pending-view".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment::raw("<span>Loading</span>")],
+        },
+    );
+    fragments.insert(
+        "error-view".to_string(),
+        FragmentList {
+            contains_boundary: false,
+            fragments: vec![WebUIFragment::raw("<span>Error</span>")],
+        },
+    );
+
+    let mut ir = WebUIProtocol::new(fragments);
+    ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+    ir.assign_build_id().expect("assign build id");
+
+    let named = ir.named_root_ids_with_entry(Some("index.html"));
+    assert!(
+        named.contains("pending-view") && named.contains("error-view"),
+        "route pending_component and error_component must stay in named_roots despite incoming eager <if> edges"
+    );
+
+    let mono_bytes = ir.to_bytes().expect("mono bytes");
+    let shards = partition_protocol(
+        &ir,
+        "index.html",
+        mono_bytes.len(),
+        &ProtocolShardOptions::default(),
+    )
+    .expect("partition protocol");
+
+    let mono = Arc::new(Protocol::from_bytes(&mono_bytes).expect("mono proto"));
+    let sharded = Arc::new(Protocol::from_shell_bytes(&shards.shell.bytes).expect("sharded proto"));
+    for s in &shards.shards {
+        sharded.load_shard(s.id, &s.bytes).expect("load shard");
+    }
+
+    let mut route = sharded
+        .prepare_shard_route("index.html", "/mail", ShardPlanMode::Streaming)
+        .expect("prepare streaming shard route must resolve pending/error names");
+    assert!(route.refresh().expect("route ready"));
+
+    let handler = Arc::new(WebUIHandler::new());
+    let state = json!({ "msg": "hi", "previewPending": false, "previewError": false });
+    let mut mono_stream = StreamingSession::new(
+        Arc::clone(&handler),
+        Arc::clone(&mono),
+        SessionOptions::new("index.html", "/mail"),
+    )
+    .expect("mono streaming session");
+    let mut sharded_stream = route
+        .stream_response(
+            Arc::clone(&handler),
+            SessionOptions::new("index.html", "/mail"),
+        )
+        .expect(
+            "sharded streaming session must plan pending/error components without MissingFragment",
+        );
+
+    let m1 = mono_stream.start(&state).expect("mono start");
+    let s1 = sharded_stream.start(&state).expect("sharded start");
+    assert_eq!(s1.bytes, m1.bytes);
+}

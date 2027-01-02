@@ -15,11 +15,12 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use webui_handler::shards::{
-    extract_global_shell_facts, plan_route_shards, ShardDirectory, ShardPlanMode,
+    extract_global_shell_facts_with_entry, plan_route_shards, ShardDirectory, ShardPlanMode,
 };
 use webui_protocol::shards::{
-    encode_protocol_shard_deterministic, encode_protocol_shell_deterministic, lower_sharded_ir,
-    measure_shell_section_bytes, sha256_hex, sha256_prefixed, PROTOCOL_SHARD_SCHEMA_VERSION,
+    encode_protocol_shard_deterministic, encode_protocol_shell_deterministic,
+    lower_sharded_ir_with_overrides, measure_shell_section_bytes, sha256_hex, sha256_prefixed,
+    ShardedLowerOptions, PROTOCOL_SHARD_SCHEMA_VERSION,
 };
 use webui_protocol::{
     web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
@@ -263,7 +264,7 @@ pub fn partition_protocol(
     options: &ProtocolShardOptions,
 ) -> Result<ProtocolShardsOutput, WebUIError> {
     let out_dir = normalize_and_validate_options(protocol, entry_id, options)?;
-    let facts = extract_global_shell_facts(protocol);
+    let facts = extract_global_shell_facts_with_entry(protocol, Some(entry_id));
     let slot_count = facts.sorted_ids.len();
 
     let mut slot_by_id: HashMap<&str, u32> = HashMap::with_capacity(slot_count);
@@ -313,8 +314,28 @@ pub fn partition_protocol(
     // Compute topological `depends_on` for each non-shell shard from eager edges.
     let depends_on_map = compute_shard_dependencies(shard_count, &owner_shard_id, &eager_adj);
 
+    // Re-coalesce adjacent `Raw` ops that are unshared within their owning shard
+    // so shards never pay extra ops for cross-shard-only monolithic splits,
+    // without cloning the full `WebUIProtocol`.
+    let coalesced_overrides = build_shard_coalesced_overrides(
+        (protocol, entry_id),
+        &facts.sorted_ids,
+        &owner_shard_id,
+        &slot_by_id,
+        &mut slot_edges,
+    )?;
+
     // Lower finalized IR once into WUP2 shell catalog+body and per-shard CompactBodyBlocks.
-    let lowered = lower_sharded_ir(protocol, &facts.sorted_ids, &owner_shard_id, shard_count)?;
+    let lowered = lower_sharded_ir_with_overrides(
+        protocol,
+        &facts.sorted_ids,
+        &owner_shard_id,
+        shard_count,
+        ShardedLowerOptions {
+            entry_id: Some(entry_id),
+            fragment_overrides: (!coalesced_overrides.is_empty()).then_some(&coalesced_overrides),
+        },
+    )?;
 
     // Remap `ShardEdgeKind::Route` operands to exact root indices in `lowered.catalog.routes`.
     let route_kind_u32 = ShardEdgeKind::Route as u32;
@@ -391,15 +412,21 @@ pub fn partition_protocol(
         });
     }
 
-    // Build global directory.
+    // Build global directory (named roots keep authored IDs; synthetic slots stay empty).
+    let named_set = protocol.named_root_ids_with_entry(Some(entry_id));
     let mut directory = Vec::with_capacity(slot_count);
     for (slot, id) in facts.sorted_ids.iter().enumerate() {
-        let frag_list = protocol
-            .fragments
+        let frag_list = coalesced_overrides
             .get(id)
+            .or_else(|| protocol.fragments.get(id))
             .ok_or_else(|| WebUIError::InvalidBuildOptions(format!("missing fragment `{id}`")))?;
+        let fragment_id = if named_set.contains(id.as_str()) {
+            id.clone()
+        } else {
+            String::new()
+        };
         directory.push(ShardFragmentInfo {
-            fragment_id: id.clone(),
+            fragment_id,
             owner_shard: owner_shard_id[slot],
             local_slot: local_slot[slot],
             edge_words: slot_edges[slot].clone(),
@@ -780,6 +807,50 @@ type ExtractedGraph = (
     Vec<(u32, u32)>,
 );
 
+enum SlotEdge {
+    Eager(ShardEdgeKind, u32),
+    Lazy(u32),
+    Route,
+    Outlet,
+}
+
+fn classify_fragment_edge(
+    frag: &webui_protocol::WebUIFragment,
+    slot_by_id: &HashMap<&str, u32>,
+) -> Result<Option<SlotEdge>, WebUIError> {
+    match frag.fragment.as_ref() {
+        Some(Fragment::Component(comp)) => Ok(Some(SlotEdge::Eager(
+            ShardEdgeKind::Component,
+            require_slot(slot_by_id, &comp.fragment_id)?,
+        ))),
+        Some(Fragment::IfCond(ic)) => {
+            let target = require_slot(slot_by_id, &ic.fragment_id)?;
+            Ok(Some(if ic.lazy {
+                SlotEdge::Lazy(target)
+            } else {
+                SlotEdge::Eager(ShardEdgeKind::If, target)
+            }))
+        }
+        Some(Fragment::ForLoop(fl)) => Ok(Some(SlotEdge::Eager(
+            ShardEdgeKind::For,
+            require_slot(slot_by_id, &fl.fragment_id)?,
+        ))),
+        Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => Ok(Some(SlotEdge::Eager(
+            ShardEdgeKind::Attribute,
+            require_slot(slot_by_id, &attr.template)?,
+        ))),
+        Some(Fragment::Route(_)) => Ok(Some(SlotEdge::Route)),
+        Some(Fragment::Outlet(_)) => Ok(Some(SlotEdge::Outlet)),
+        Some(Fragment::Boundary(boundary)) if !boundary.fallback_fragment_id.is_empty() => {
+            Ok(Some(SlotEdge::Eager(
+                ShardEdgeKind::BoundaryFallback,
+                require_slot(slot_by_id, &boundary.fallback_fragment_id)?,
+            )))
+        }
+        _ => Ok(None),
+    }
+}
+
 fn extract_graph(
     protocol: &WebUIProtocol,
     sorted_ids: &[String],
@@ -801,52 +872,28 @@ fn extract_graph(
 
         for (pos, frag) in list.fragments.iter().enumerate() {
             let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
-            match frag.fragment.as_ref() {
-                Some(Fragment::Component(comp)) => {
-                    let target = require_slot(slot_by_id, &comp.fragment_id)?;
-                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Component as u32, target]);
+            match classify_fragment_edge(frag, slot_by_id)? {
+                Some(SlotEdge::Eager(kind, target)) => {
+                    edges.extend_from_slice(&[pos_u32, kind as u32, target]);
                     eager.push(target);
                 }
-                Some(Fragment::IfCond(ic)) => {
-                    let target = require_slot(slot_by_id, &ic.fragment_id)?;
-                    if ic.lazy {
-                        edges.extend_from_slice(&[pos_u32, ShardEdgeKind::LazyIf as u32, target]);
-                        lazy_edges.push((slot_u32, target));
-                    } else {
-                        edges.extend_from_slice(&[pos_u32, ShardEdgeKind::If as u32, target]);
-                        eager.push(target);
+                Some(SlotEdge::Lazy(target)) => {
+                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::LazyIf as u32, target]);
+                    lazy_edges.push((slot_u32, target));
+                }
+                Some(SlotEdge::Route) => {
+                    if let Some(Fragment::Route(route)) = frag.fragment.as_ref() {
+                        let route_idx = u32::try_from(routes.len()).map_err(|_| {
+                            WebUIError::InvalidBuildOptions("route count exceeds u32".to_string())
+                        })?;
+                        routes.push((**route).clone());
+                        edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, route_idx]);
                     }
                 }
-                Some(Fragment::ForLoop(fl)) => {
-                    let target = require_slot(slot_by_id, &fl.fragment_id)?;
-                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::For as u32, target]);
-                    eager.push(target);
-                }
-                Some(Fragment::Attribute(attr)) if !attr.template.is_empty() => {
-                    let target = require_slot(slot_by_id, &attr.template)?;
-                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Attribute as u32, target]);
-                    eager.push(target);
-                }
-                Some(Fragment::Route(route)) => {
-                    let route_idx = u32::try_from(routes.len()).map_err(|_| {
-                        WebUIError::InvalidBuildOptions("route count exceeds u32".to_string())
-                    })?;
-                    routes.push((**route).clone());
-                    edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, route_idx]);
-                }
-                Some(Fragment::Outlet(_)) => {
+                Some(SlotEdge::Outlet) => {
                     edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Outlet as u32, 0]);
                 }
-                Some(Fragment::Boundary(boundary)) if !boundary.fallback_fragment_id.is_empty() => {
-                    let target = require_slot(slot_by_id, &boundary.fallback_fragment_id)?;
-                    edges.extend_from_slice(&[
-                        pos_u32,
-                        ShardEdgeKind::BoundaryFallback as u32,
-                        target,
-                    ]);
-                    eager.push(target);
-                }
-                _ => {}
+                None => {}
             }
         }
         eager.sort_unstable();
@@ -862,6 +909,61 @@ fn require_slot(slot_by_id: &HashMap<&str, u32>, id: &str) -> Result<u32, WebUIE
             "missing fragment reference `{id}` during sharding"
         ))
     })
+}
+
+fn build_shard_coalesced_overrides(
+    (protocol, entry_id): (&WebUIProtocol, &str),
+    sorted_ids: &[String],
+    owner_shard_id: &[u32],
+    slot_by_id: &HashMap<&str, u32>,
+    slot_edges: &mut [Vec<u32>],
+) -> Result<HashMap<String, webui_protocol::FragmentList>, WebUIError> {
+    let shard_count = owner_shard_id.iter().copied().max().unwrap_or(0) as usize;
+    let mut per_shard_slots: Vec<Vec<&str>> = vec![Vec::new(); shard_count + 1];
+    for (slot, id) in sorted_ids.iter().enumerate() {
+        if let Some(bucket) = per_shard_slots.get_mut(owner_shard_id[slot] as usize) {
+            bucket.push(id.as_str());
+        }
+    }
+
+    let overrides = webui_protocol::compact::shard_coalesce::coalesce_unshared_raw_for_shards(
+        protocol,
+        &per_shard_slots,
+        Some(entry_id),
+    );
+    for (id, list) in &overrides {
+        if let Some(&slot) = slot_by_id.get(id.as_str()) {
+            slot_edges[slot as usize] = rebuild_slot_edges(list, slot_by_id)?;
+        }
+    }
+    Ok(overrides)
+}
+
+fn rebuild_slot_edges(
+    list: &webui_protocol::FragmentList,
+    slot_by_id: &HashMap<&str, u32>,
+) -> Result<Vec<u32>, WebUIError> {
+    let mut edges = Vec::new();
+    for (pos, frag) in list.fragments.iter().enumerate() {
+        let pos_u32 = u32::try_from(pos).unwrap_or(u32::MAX);
+        match classify_fragment_edge(frag, slot_by_id)? {
+            Some(SlotEdge::Eager(kind, target)) => {
+                edges.extend_from_slice(&[pos_u32, kind as u32, target]);
+            }
+            Some(SlotEdge::Lazy(target)) => {
+                edges.extend_from_slice(&[pos_u32, ShardEdgeKind::LazyIf as u32, target]);
+            }
+            Some(SlotEdge::Route) => {
+                // Remapped immediately afterward via `lowered.route_idx_by_pos`.
+                edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Route as u32, 0]);
+            }
+            Some(SlotEdge::Outlet) => {
+                edges.extend_from_slice(&[pos_u32, ShardEdgeKind::Outlet as u32, 0]);
+            }
+            None => {}
+        }
+    }
+    Ok(edges)
 }
 
 struct OwnershipAssignment {
@@ -1392,32 +1494,45 @@ mod tests {
         let catalog = &decoded_shell.catalog;
         assert_eq!(catalog.build_id.as_ref(), result.protocol.build_id.as_str());
 
-        // Every shard decodes & passes SHA-256 + directory-edge validation, covering 100% of fragments.
-        let mut seen_fragment_ids: HashSet<String> = HashSet::new();
+        // Every shard decodes & passes SHA-256 + directory-edge validation, covering 100% of slots.
+        let mut seen_slots: HashSet<u32> = HashSet::new();
+        let mut seen_named_ids: HashSet<String> = HashSet::new();
         for (local_idx, &global_slot) in decoded_shell.shell_global_slots.iter().enumerate() {
-            let id = &decoded_shell.directory[global_slot as usize].fragment_id;
+            let info = &decoded_shell.directory[global_slot as usize];
             assert_eq!(
                 catalog.body.slot_ops(local_idx).len(),
-                result.protocol.fragments[id].fragments.len()
+                info.fragment_count as usize
             );
-            assert!(seen_fragment_ids.insert(id.clone()));
+            assert!(seen_slots.insert(global_slot));
+            if !info.fragment_id.is_empty() {
+                assert!(seen_named_ids.insert(info.fragment_id.clone()));
+            }
         }
         for (idx, artifact) in shards.shards.iter().enumerate() {
             let decoded_shard =
                 decode_protocol_shard(&artifact.bytes, &decoded_shell, &decoded_shell.shards[idx])
                     .expect("decode shard");
             for (local_idx, &global_slot) in decoded_shard.global_slots.iter().enumerate() {
-                let id = &decoded_shell.directory[global_slot as usize].fragment_id;
+                let info = &decoded_shell.directory[global_slot as usize];
                 assert_eq!(
                     decoded_shard.body.slot_ops(local_idx).len(),
-                    result.protocol.fragments[id].fragments.len()
+                    info.fragment_count as usize
                 );
-                assert!(seen_fragment_ids.insert(id.clone()));
+                assert!(seen_slots.insert(global_slot));
+                if !info.fragment_id.is_empty() {
+                    assert!(seen_named_ids.insert(info.fragment_id.clone()));
+                }
             }
         }
-        // Reassembled fragment set MUST cover 100% of the finalized monolith!
-        let expected_ids: HashSet<String> = result.protocol.fragments.keys().cloned().collect();
-        assert_eq!(seen_fragment_ids, expected_ids);
+        // Reassembled slot set MUST cover 100% of the finalized monolith and every named root!
+        assert_eq!(seen_slots.len(), result.protocol.fragments.len());
+        let expected_named: HashSet<String> = result
+            .protocol
+            .named_root_ids()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(seen_named_ids, expected_named);
 
         // Offline route recipes use the real Rust matcher: `/settings` does NOT pull `mail` or `calendar`.
         let settings_recipe = shards
@@ -1611,6 +1726,47 @@ mod tests {
                 .any(|h| h.prefix == "/mail/compose" && !h.shard_ids.is_empty()),
             "expected `/mail/compose` hint, got: {:?}",
             shards_out.route_hints
+        );
+    }
+
+    #[test]
+    fn partition_protocol_retains_explicit_entry_with_incoming_edge() {
+        use webui_protocol::{ConditionExpr, FragmentList, WebUIFragment, WebUIProtocol};
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "outer".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::if_cond(
+                    ConditionExpr::identifier("show"),
+                    "inner-entry",
+                )],
+            },
+        );
+        fragments.insert(
+            "inner-entry".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw("<main>entry</main>")],
+            },
+        );
+        let mut proto = WebUIProtocol::new(fragments);
+        proto.assign_build_id().expect("assign build id");
+        let mono_len = proto.to_bytes().expect("mono").len();
+
+        let out = partition_protocol(
+            &proto,
+            "inner-entry",
+            mono_len,
+            &ProtocolShardOptions::default(),
+        )
+        .expect("partition entry with incoming if-edge");
+        let decoded = decode_protocol_shell(&out.shell.bytes).expect("decode v6 shell");
+        assert_eq!(decoded.entry_id, "inner-entry");
+        assert!(
+            decoded.catalog.named_root_exact("inner-entry").is_some(),
+            "explicit entry_id must be present in shell named_roots"
         );
     }
 }

@@ -80,11 +80,7 @@ pub(crate) fn select<'protocol>(
     input: SelectionInput<'protocol, '_>,
 ) -> Result<LazySelection<'protocol>> {
     #[cfg(feature = "shards")]
-    let entry_slot = if let Some(snap) = input.resident {
-        snap.directory.slot(input.entry).map(FragId)
-    } else {
-        input.protocol.named_root(input.entry)
-    };
+    let entry_slot = crate::resolve_named_root(input.protocol, input.resident, input.entry);
     #[cfg(not(feature = "shards"))]
     let entry_slot = input.protocol.named_root(input.entry);
     let slot = entry_slot

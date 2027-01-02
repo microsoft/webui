@@ -5,7 +5,7 @@
 
 The [i18n contract](i18n.md) defines the separate, release-specific message
 data addressed by `OP_MESSAGE`. Monolithic `WUPR002` and shard `WUSHD02` use
-version 4; route-split shell `WUSHL02` uses version 5. All three use the same
+version 4; route-split shell `WUSHL02` uses version 6. All three use the same
 string-pool and opcode columns. Rebuild older artifacts with the matching
 compiler, including the shell, shard hashes and manifest. A matching logical
 `build_id` does not make different wire versions interchangeable.
@@ -24,7 +24,7 @@ compiler, including the shell, shard hashes and manifest. A matching logical
 | Offset | Size | Field | Value |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `\x00WUPR002` (monolithic), `\x00WUSHL02` (shell), or `\x00WUSHD02` (shard) |
-| 8 | 2 | `version` | `4u16` for monolithic (`WUPR002`) and shard (`WUSHD02`), `5u16` for shell (`WUSHL02`) (little-endian) |
+| 8 | 2 | `version` | `4u16` for monolithic (`WUPR002`) and shard (`WUSHD02`), `6u16` for shell (`WUSHL02`) (little-endian) |
 | 10 | 2 | `flags` | `0u16` (little-endian; non-zero reserved flags are rejected) |
 
 The leading `0x00` byte is illegal in Protobuf 3 field tags, guaranteeing immediate rejection in both directions when stale artifacts are mismatched against a runtime.
@@ -55,7 +55,7 @@ Empty optional sections are omitted from the wire. Unknown section IDs are rejec
 | `0x0C` | `SEC_HYDRATION_READS` | Monolithic / Shell | Flattened `CompactHydrationReads` arena (`plans`, `roots`, `nodes`, `paths`, `repeats`, `scopes`, `fields`) |
 | `0x0D` | `SEC_ASSET_STYLE_PRELOADS` | Monolithic / Shell | `CompactAssetStylePreload` records + flattened href `StrId` runs |
 | `0x10` | `SEC_SHARD_HEADER` | Shard (`WUSHD02`) | `build_id`, `shard_id`, `name`, `depends_on: [u32]`, `global_slots: [u32]` |
-| `0x11` | `SEC_SHELL_META` | Shell (`WUSHL02` v5) | `schema_version`, `shell_flags`, `entry_id`, `shell_global_slots`, `shards` descriptors, global `directory` (`ShardFragmentInfo` + packed `edge_words`), `boundaries` summaries, and `message_masks` (`[count: varint][mask_i: varint (u16)]...`, bit `i` = `1` iff arg `i` is `Path`, `0` for static/literal-only labels, indexed by dense global server slot) |
+| `0x11` | `SEC_SHELL_META` | Shell (`WUSHL02` v6) | `shell_flags`, `entry_slot: FragId` (must exist in `SEC_NAMED_ROOTS`), dense `shards` descriptors (implicit 1-based `shard_id`), columnar global `directory` (`owner_shard` varints, `flags` `u8` bytes, `fragment_count` varints, `edge_count` varints, and delta-packed edge runs emitted in directory-slot order where `prev_pos` resets to `0` at the start of each slot, positions are non-decreasing (`pos >= prev_pos`), and each edge encodes `[((pos - prev_pos) << 3) | (kind - 1)]` with `delta < 2^29` + optional `operand` omitted for `Outlet`; non-empty named root IDs come from `SEC_NAMED_ROOTS` and must occupy dense global slots `0..named_roots.len()` in sorted name order, unnamed synthetic slots `named_roots.len()..directory.len()` must have empty `fragment_id`, and `local_slot`/`shell_global_slots` are reconstructed deterministically from `owner_shard`; compared to v5, v6 omits the leading `schema_version` varint—implied by the `WUSHL02` header version—along with the `entry_id` string, explicit per-shard `shard_id`, `shell_global_slots`, per-slot `fragment_id` strings, per-slot `local_slot`, and `Outlet` operand words), `boundaries` summaries (each summary must have a unique `declaration_id` matching a unique `SEC_BOUNDARIES` record, an `owner_slot` referencing a named root in `0..named_roots.len()`, and matching `owner_slot == owner_frag`, `named_roots[owner_slot]` name `== owner_name`, and `name`), and `message_masks` (`[count: varint][mask_i: varint (u16)]...`, bit `i` = `1` iff arg `i` is `Path`, `0` for static/literal-only labels, indexed by dense global server slot) |
 
 ## `CompactBodyBlock` Layout (`SEC_BODY_BLOCK`)
 

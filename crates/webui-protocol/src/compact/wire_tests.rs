@@ -291,3 +291,23 @@ fn operand_varints_preserve_full_range_and_reject_overflow() {
         );
     }
 }
+
+#[test]
+fn monolithic_wup2_v4_roundtrips_empty_fragment_key() {
+    let mut fragments = std::collections::HashMap::new();
+    fragments.insert(
+        String::new(),
+        crate::FragmentList {
+            contains_boundary: false,
+            fragments: vec![crate::WebUIFragment::raw("<p>root</p>")],
+        },
+    );
+    let proto = crate::WebUIProtocol::new(fragments);
+    let Ok(bytes) = proto.to_bytes() else {
+        panic!("monolithic WUPR002 v4 should encode empty fragment key");
+    };
+    let Ok(decoded) = crate::WebUIProtocol::from_bytes(&bytes) else {
+        panic!("monolithic WUPR002 v4 should decode empty fragment key");
+    };
+    assert_eq!(decoded.fragments, proto.fragments);
+}

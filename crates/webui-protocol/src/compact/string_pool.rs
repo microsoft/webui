@@ -301,6 +301,11 @@ impl StringPoolBuilder {
         }
     }
 
+    /// Return the recorded occurrence count for `value` (`0` if absent or empty).
+    pub(crate) fn count_of(&self, value: &str) -> u32 {
+        self.counts.get(value).copied().unwrap_or(0)
+    }
+
     /// Record a raw attribute name whose camelCase prop name differs.
     pub(crate) fn register_prop_override(&mut self, raw: &str, camel: String) {
         if raw.is_empty() || raw == camel {

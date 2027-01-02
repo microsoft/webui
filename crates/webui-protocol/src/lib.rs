@@ -761,6 +761,37 @@ impl WebUIProtocol {
             })
     }
 
+    /// Deduplicate repeated static HTML tag-boundary spans inside `Fragment::Raw`
+    /// instructions when splitting strictly reduces both wire bytes and runtime RAM.
+    pub fn deduplicate_raw_fragments(&mut self) {
+        compact::raw_dedup::deduplicate_raw_fragments(self);
+    }
+
+    /// Return the minimal set of externally addressable fragment root IDs
+    /// retained in `SEC_NAMED_ROOTS` (entries, components, style/client roots,
+    /// lazy `<if>` targets, route targets, and boundary owners) that have an
+    /// emitted fragment list in `self.fragments`.
+    #[must_use]
+    pub fn named_root_ids(&self) -> HashSet<&str> {
+        self.named_root_ids_with_entry(None)
+    }
+
+    /// Like [`Self::named_root_ids`], also guaranteeing that an explicit
+    /// `entry_id` (even one targeted by an incoming edge such as `<if>`) is
+    /// included when present in `self.fragments`.
+    #[must_use]
+    pub fn named_root_ids_with_entry<'a>(&'a self, entry_id: Option<&'a str>) -> HashSet<&'a str> {
+        let keys: Vec<&str> = self.fragments.keys().map(String::as_str).collect();
+        let (mut named, _) = compact::encode::collect_named_root_ids(self, &keys);
+        if let Some(entry) = entry_id {
+            if let Some((stored, _)) = self.fragments.get_key_value(entry) {
+                named.insert(stored.as_str());
+            }
+        }
+        named.retain(|id| self.fragments.contains_key(*id));
+        named
+    }
+
     /// Assign a deterministic content identity before publishing an artifact.
     ///
     /// Hashes every protocol field except the identity itself in canonical map
@@ -3926,6 +3957,66 @@ mod tests {
             0,
             "virtual <for> inside an open <div> wrapper must not set SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
         );
+    }
+
+    #[test]
+    fn test_wup2_root_virtual_for_carries_comment_state_across_split_raw_ops() {
+        let vcfg = Some(VirtualRepeatConfig {
+            row_size: 40.0,
+            ..Default::default()
+        });
+        let make_proto = |raws: Vec<&str>| {
+            let mut frags: Vec<WebUIFragment> = raws.into_iter().map(WebUIFragment::raw).collect();
+            frags.push(WebUIFragment::for_loop_with_virtual(
+                "row",
+                "rows",
+                "for-a",
+                vcfg.clone(),
+            ));
+            let mut fragments = HashMap::new();
+            fragments.insert(
+                "vlist".to_string(),
+                FragmentList {
+                    fragments: frags,
+                    contains_boundary: false,
+                },
+            );
+            fragments.insert("for-a".to_string(), FragmentList::default());
+            WebUIProtocol::new(fragments)
+        };
+
+        let combined = make_proto(vec!["<!--<div>-->"]);
+        let split_comment = make_proto(vec!["<!--", "<div>-->"]);
+        let split_delims = make_proto(vec!["<!-", "-<div>-", "->"]);
+        let unclosed_comment = make_proto(vec!["<!--", "<div>"]);
+
+        let has_flag = |ir: &WebUIProtocol| {
+            let compact = CompactProtocol::from_ir(ir).expect("lower");
+            let slot = compact.named_root("vlist").expect("vlist");
+            (compact.body.slot_flags(slot.0 as usize) & compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR)
+                != 0
+        };
+        assert!(has_flag(&combined));
+        assert!(
+            has_flag(&split_comment),
+            "split Raw(\"<!--\") + Raw(\"<div>-->\") must preserve SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+        assert!(
+            has_flag(&split_delims),
+            "comment delimiters split across Raw ops must preserve SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+        assert!(
+            !has_flag(&unclosed_comment),
+            "virtual <for> inside an unclosed comment must not set SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+        #[cfg(feature = "content-identity")]
+        {
+            assert_eq!(
+                combined.client_build_id().expect("combined client id"),
+                split_comment.client_build_id().expect("split client id"),
+                "render-equivalent split comment Raw ops must share the same client fingerprint"
+            );
+        }
     }
 
     #[test]

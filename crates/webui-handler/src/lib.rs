@@ -1133,6 +1133,22 @@ pub(crate) fn resolve_slot_body<'a>(
     Ok(Some((&protocol.body, idx)))
 }
 
+/// Resolve a fragment root name to its global [`FragId`], using exact
+/// `SEC_NAMED_ROOTS` lookup when sharded and falling back to monolithic
+/// `~f{slot:06}` synthetic IDs otherwise.
+#[cfg(feature = "shards")]
+#[inline]
+pub(crate) fn resolve_named_root(
+    protocol: &CompactProtocol,
+    resident: Option<&crate::shards::store::ResidentSnapshot>,
+    id: &str,
+) -> Option<FragId> {
+    if resident.is_some() {
+        return protocol.named_root_exact(id);
+    }
+    protocol.named_root(id)
+}
+
 /// Resolve a global [`FragId`] to its fragment name string in O(1) (sharded) or
 /// O(log N) (monolithic named roots).
 #[inline]
@@ -1143,7 +1159,7 @@ pub(crate) fn resolve_slot_name<'a>(
 ) -> Option<&'a str> {
     #[cfg(feature = "shards")]
     if let Some(snap) = resident {
-        return snap.slot_name(slot);
+        return snap.slot_name(protocol, slot);
     }
     protocol.slot_name(slot)
 }
@@ -1436,7 +1452,7 @@ pub(crate) fn write_interaction_marker(
     #[cfg(feature = "shards")]
     let has_root_virtual = if let Some(res) = context.resident_shards {
         res.directory
-            .slot(tag)
+            .slot(context.protocol, tag)
             .is_some_and(|slot| res.has_root_virtual_for(FragId(slot)))
     } else {
         context.protocol.named_root(tag).is_some_and(|slot| {
@@ -1768,10 +1784,7 @@ pub(crate) fn collect_style_only_inlined_assets<'protocol>(
         };
         let tag = protocol.str(component.tag);
         #[cfg(feature = "shards")]
-        let has_frag = resident.map_or_else(
-            || protocol.named_root(tag).is_some(),
-            |r| r.directory.slot(tag).is_some(),
-        );
+        let has_frag = resolve_named_root(protocol, resident, tag).is_some();
         #[cfg(not(feature = "shards"))]
         let has_frag = protocol.named_root(tag).is_some();
         if has_frag {

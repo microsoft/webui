@@ -848,8 +848,13 @@ fn sharded_ssr_resolves_shard_messages_against_shell_build_id() {
         } else {
             Vec::new()
         };
+        let named_set = ir.named_root_ids();
         directory.push(ShardFragmentInfo {
-            fragment_id: id.clone(),
+            fragment_id: if named_set.contains(id.as_str()) {
+                id.clone()
+            } else {
+                String::new()
+            },
             owner_shard: owner,
             local_slot,
             edge_words,

@@ -66,7 +66,15 @@ fn arb_component_data() -> impl Strategy<Value = ComponentData> {
         ".{0,32}",
     )
         .prop_map(
-            |(uses_shadow_dom, navigation_mode, css_strategy, hydration_mode, hydration_keys, navigation_keys, css)| {
+            |(
+                uses_shadow_dom,
+                navigation_mode,
+                css_strategy,
+                hydration_mode,
+                hydration_keys,
+                navigation_keys,
+                css,
+            )| {
                 ComponentData {
                     template: String::new(),
                     css,
@@ -349,6 +357,176 @@ proptest! {
         let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode");
         let reencoded = decoded.to_bytes().expect("re-encode");
         prop_assert_eq!(bytes, reencoded);
+    }
+
+    #[test]
+    fn raw_dedup_preserves_exact_concatenation_and_is_idempotent(
+        path_tail in "[A-Za-z0-9 ]{60,120}",
+        labels in prop::collection::vec("[a-z0-9_-]{1,12}", 3..8),
+    ) {
+        let svg = format!(r#"<svg viewBox="0 0 24 24"><path d="M0 0{path_tail}Z"></path></svg>"#);
+        let mut fragments = HashMap::new();
+        let mut expected = HashMap::new();
+        for (i, label) in labels.iter().enumerate() {
+            let html = format!(r#"<div class="c-{i}">{svg}<span>{label}</span></div>"#);
+            expected.insert(format!("comp-{i}"), html.clone());
+            fragments.insert(
+                format!("comp-{i}"),
+                FragmentList {
+                    contains_boundary: false,
+                    fragments: vec![
+                        WebUIFragment::raw(html),
+                        WebUIFragment::signal("val", false),
+                    ],
+                },
+            );
+        }
+        let mut proto = WebUIProtocol::new(fragments);
+        proto.deduplicate_raw_fragments();
+        for (key, want) in &expected {
+            let joined: String = proto.fragments[key]
+                .fragments
+                .iter()
+                .filter_map(|f| match f.fragment.as_ref() {
+                    Some(webui_protocol::web_ui_fragment::Fragment::Raw(r)) => Some(r.value.as_str()),
+                    _ => None,
+                })
+                .collect();
+            prop_assert_eq!(&joined, want);
+        }
+        let once = proto.to_bytes().expect("encode deduped");
+        proto.deduplicate_raw_fragments();
+        let twice = proto.to_bytes().expect("re-encode deduped");
+        prop_assert_eq!(&once, &twice);
+    }
+
+    #[test]
+    fn shell_v6_roundtrip_and_mutations_never_panic(
+        index in any::<usize>(),
+        flip in any::<u8>(),
+    ) {
+        use webui_protocol::shards::{
+            decode_protocol_shard, decode_protocol_shell, encode_protocol_shard_deterministic,
+            encode_protocol_shell_deterministic, lower_sharded_ir, sha256_hex, sha256_prefixed,
+            PROTOCOL_SHARD_SCHEMA_VERSION, SHARD_FLAG_HAS_DIRECT_ROUTE, SHARD_FLAG_REACHES_ROUTE,
+        };
+        use webui_protocol::{
+            ProtocolShard, ProtocolShardDescriptor, ProtocolShell, ShardEdgeKind,
+            ShardFragmentInfo, WebUIFragmentRoute,
+        };
+
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::raw("<main>"),
+                    WebUIFragment::route_from(WebUIFragmentRoute {
+                        path: "/a".to_string(),
+                        fragment_id: "page-a".to_string(),
+                        ..Default::default()
+                    }),
+                    WebUIFragment::raw("</main>"),
+                ],
+            },
+        );
+        fragments.insert(
+            "page-a".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![
+                    WebUIFragment::if_cond(ConditionExpr::identifier("ok"), "page-a::if:0"),
+                ],
+            },
+        );
+        fragments.insert(
+            "page-a::if:0".to_string(),
+            FragmentList {
+                contains_boundary: false,
+                fragments: vec![WebUIFragment::raw("<p>hi</p>")],
+            },
+        );
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.build_id =
+            "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+
+        let sorted_ids = vec![
+            "index.html".to_string(),
+            "page-a".to_string(),
+            "page-a::if:0".to_string(),
+        ];
+        let owners = vec![0u32, 1u32, 1u32];
+        let mut lowered = lower_sharded_ir(&ir, &sorted_ids, &owners, 1).expect("lower");
+        let (s_slots, s_body) = lowered.shard_bodies.remove(0);
+        let shard = ProtocolShard {
+            build_id: ir.build_id.as_str().into(),
+            shard_id: 1,
+            name: "a".into(),
+            depends_on: Box::default(),
+            global_slots: s_slots.into_boxed_slice(),
+            body: s_body,
+        };
+        let shard_bytes = encode_protocol_shard_deterministic(&shard).expect("encode shard");
+        let route_idx = lowered.route_idx_by_pos[&(0, 1)];
+        let shell = ProtocolShell {
+            schema_version: PROTOCOL_SHARD_SCHEMA_VERSION,
+            catalog: lowered.catalog,
+            entry_id: "index.html".to_string(),
+            shell_global_slots: lowered.shell_global_slots,
+            directory: vec![
+                ShardFragmentInfo {
+                    fragment_id: "index.html".to_string(),
+                    owner_shard: 0,
+                    local_slot: 0,
+                    edge_words: vec![1, ShardEdgeKind::Route as u32, route_idx],
+                    flags: SHARD_FLAG_REACHES_ROUTE | SHARD_FLAG_HAS_DIRECT_ROUTE,
+                    fragment_count: 3,
+                },
+                ShardFragmentInfo {
+                    fragment_id: "page-a".to_string(),
+                    owner_shard: 1,
+                    local_slot: 0,
+                    edge_words: vec![0, ShardEdgeKind::If as u32, 2],
+                    flags: 0,
+                    fragment_count: 1,
+                },
+                ShardFragmentInfo {
+                    fragment_id: String::new(),
+                    owner_shard: 1,
+                    local_slot: 1,
+                    edge_words: Vec::new(),
+                    flags: 0,
+                    fragment_count: 1,
+                },
+            ],
+            shards: vec![ProtocolShardDescriptor {
+                shard_id: 1,
+                name: "a".to_string(),
+                href: format!("protocol-shards/shard.a.{}.bin", sha256_hex(&shard_bytes)),
+                content_hash: sha256_prefixed(&shard_bytes),
+                byte_length: u32::try_from(shard_bytes.len()).expect("len"),
+                depends_on: Vec::new(),
+                record_count: 2,
+            }],
+            boundaries: Vec::new(),
+            has_virtual_repeats: false,
+            misplaced_streaming_root_openings: false,
+            message_masks: lowered.message_masks,
+        };
+        let mut bytes = encode_protocol_shell_deterministic(&shell).expect("encode shell");
+        let decoded = decode_protocol_shell(&bytes).expect("decode shell");
+        prop_assert_eq!(&decoded, &shell);
+        prop_assert_eq!(
+            decode_protocol_shard(&shard_bytes, &decoded, &decoded.shards[0]).expect("shard"),
+            shard
+        );
+        let pos = index % bytes.len();
+        bytes[pos] ^= flip;
+        if let Ok(mutated) = decode_protocol_shell(&bytes) {
+            let reencoded = encode_protocol_shell_deterministic(&mutated).expect("re-encode");
+            prop_assert_eq!(mutated, decode_protocol_shell(&reencoded).expect("re-decode"));
+        }
     }
 }
 

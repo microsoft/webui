@@ -64,7 +64,14 @@ impl std::error::Error for MissingShardError {}
 #[cfg(feature = "compiler-ir")]
 #[derive(Debug, Clone)]
 pub struct GlobalShellFacts {
-    /// Sorted global fragment IDs (index == dense global slot).
+    /// Precomputed global fragment slot order (index == dense global slot).
+    ///
+    /// Named roots come first in strictly ascending lexicographic order
+    /// (`0..named_count`), followed by unnamed synthetic slots in strictly
+    /// ascending lexicographic order (`named_count..len`). This two-group layout
+    /// is **not** globally lexicographic; it matches the exact slot order
+    /// required by [`webui_protocol::shards::lower_sharded_ir`] and
+    /// [`webui_protocol::shards::lower_sharded_ir_with_entry`].
     pub sorted_ids: Vec<String>,
     /// Per-slot bitmask using `webui_protocol::shards::SHARD_FLAG_*`.
     pub slot_flags: Vec<u32>,
@@ -78,9 +85,26 @@ pub struct GlobalShellFacts {
 
 /// Derive all immutable global handler facts from a finalized monolithic
 /// [`webui_protocol::WebUIProtocol`] using the exact same algorithms as runtime indexing.
+///
+/// The returned [`GlobalShellFacts::sorted_ids`] places named roots first (sorted
+/// lexicographically) followed by unnamed synthetic slots (sorted lexicographically),
+/// supplying the dense slot order required by [`webui_protocol::shards::lower_sharded_ir`].
 #[cfg(feature = "compiler-ir")]
 #[must_use]
 pub fn extract_global_shell_facts(protocol: &webui_protocol::WebUIProtocol) -> GlobalShellFacts {
+    extract_global_shell_facts_with_entry(protocol, None)
+}
+
+/// Like [`extract_global_shell_facts`], additionally keeping an explicit
+/// `entry_id` in the dense leading named-root range (`0..named_count`) even if
+/// it has an incoming fragment edge, matching
+/// [`webui_protocol::shards::lower_sharded_ir_with_entry`].
+#[cfg(feature = "compiler-ir")]
+#[must_use]
+pub fn extract_global_shell_facts_with_entry(
+    protocol: &webui_protocol::WebUIProtocol,
+    entry_id: Option<&str>,
+) -> GlobalShellFacts {
     use std::collections::HashMap;
     use webui_protocol::compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR;
     use webui_protocol::shards::{
@@ -95,8 +119,16 @@ pub fn extract_global_shell_facts(protocol: &webui_protocol::WebUIProtocol) -> G
     use crate::route_handler::{analyze_boundary_body, BoundaryHydrationClass};
 
     let compact = CompactProtocol::from_ir(protocol).unwrap_or_default();
+    let named_set = protocol.named_root_ids_with_entry(entry_id);
     let mut sorted_ids: Vec<String> = protocol.fragments.keys().cloned().collect();
-    crate::small_sort::sort(&mut sorted_ids);
+    // Place named roots first (`0..named_count`, sorted alphabetically), followed by
+    // unnamed synthetic slots — matching monolithic WUP2 so `ShardDirectory::slot_name`
+    // is a direct O(1) index without per-slot string allocations.
+    sorted_ids.sort_unstable_by(|a, b| {
+        let a_named = named_set.contains(a.as_str());
+        let b_named = named_set.contains(b.as_str());
+        b_named.cmp(&a_named).then_with(|| a.cmp(b))
+    });
 
     let count = sorted_ids.len();
     let mut slot_by_id: HashMap<&str, usize> = HashMap::with_capacity(count);

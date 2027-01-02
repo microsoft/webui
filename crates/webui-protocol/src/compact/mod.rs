@@ -18,6 +18,10 @@ pub(crate) mod decode_tables;
 pub(crate) mod encode;
 #[cfg(feature = "compiler-ir")]
 pub(crate) mod encode_tables;
+#[cfg(feature = "compiler-ir")]
+pub(crate) mod raw_dedup;
+#[cfg(feature = "compiler-ir")]
+pub mod shard_coalesce;
 pub mod shards;
 pub mod string_pool;
 #[cfg(feature = "compiler-ir")]
@@ -44,7 +48,7 @@ pub const PROTOCOL_SHARD_V2_MAGIC: [u8; 8] = *b"\x00WUSHD02";
 /// Current `WUP2` binary format version for monolithic `WUPR002` and shard `WUSHD02`.
 pub const PROTOCOL_V2_VERSION: u16 = 4;
 /// Current `WUP2` binary format version for route-split shell `WUSHL02`.
-pub const PROTOCOL_SHELL_V2_VERSION: u16 = 5;
+pub const PROTOCOL_SHELL_V2_VERSION: u16 = 6;
 
 // ── Section IDs (strictly ascending in WUP2 streams) ────────────────────
 pub(crate) const SEC_HEADER: u8 = 0x01;
@@ -885,17 +889,24 @@ impl CompactProtocol {
         self.body.strings.get(id)
     }
 
+    /// Look up an exact named root entry in `SEC_NAMED_ROOTS` in O(log N)
+    /// without consulting `body.slot_flags` or synthetic `~f` fallbacks.
+    #[inline]
+    #[must_use]
+    pub fn named_root_exact(&self, name: &str) -> Option<FragId> {
+        let strings = &self.body.strings;
+        self.named_roots
+            .binary_search_by(|(sid, _)| strings.get(*sid).cmp(name))
+            .ok()
+            .map(|idx| self.named_roots[idx].1)
+    }
+
     /// Look up a named fragment root (entry, component tag, or lazy fragment) in O(log N),
     /// falling back to canonical synthetic slot IDs (`~f{slot:06}`) emitted by `to_ir()`.
     #[inline]
     #[must_use]
     pub fn named_root(&self, name: &str) -> Option<FragId> {
-        let strings = &self.body.strings;
-        if let Ok(idx) = self
-            .named_roots
-            .binary_search_by(|(sid, _)| strings.get(*sid).cmp(name))
-        {
-            let slot = self.named_roots[idx].1;
+        if let Some(slot) = self.named_root_exact(name) {
             return ((self.body.slot_flags(slot.0 as usize) & SLOT_FLAG_MISSING) == 0)
                 .then_some(slot);
         }
