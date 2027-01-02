@@ -89,7 +89,7 @@ impl<'a> ReadSelection<'a> {
             .todo
             .extend(selectors.iter().copied().map(Read::scope));
         let (full, _) = expander.expand(0)?;
-        if full {
+        if full || expander.todo.is_empty() {
             out.extend_from_slice(raw.as_bytes());
             return Ok(true);
         }

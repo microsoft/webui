@@ -133,6 +133,10 @@ mod tests {
         // Whole event root (`path = []`) copies validated raw bytes verbatim.
         let whole_raw = r#"{ "a": 1.0, "b": [1e2, -0] }"#;
         assert_eq!(render(whole_raw, &[&[]], true)?, whole_raw.as_bytes());
+        // Empty plan (no expanded value/repeat paths) preserves the whole root
+        // verbatim for both scalars and objects, matching `FrozenEventRoot::is_whole`.
+        assert_eq!(render("42e0", &[], true)?, b"42e0");
+        assert_eq!(render(whole_raw, &[], true)?, whole_raw.as_bytes());
         Ok(())
     }
 
