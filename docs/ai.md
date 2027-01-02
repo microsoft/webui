@@ -405,8 +405,10 @@ this.settingsDialog.showModal();
   `lazyload` (`{ region, url, recovered }`) events; reset and re-enable the condition
   to retry transient failures.
 - Closing a region does not unload JavaScript.
-- `<if>` accepts only `condition` and `lazy`. `id` and other attributes fail
-  the build. Rebuild the protocol and generated client modules together.
+- `<if>` accepts `condition`, optional `lazy`, and optional `@window:*` /
+  `@document:*` global event listeners. `id`, local `@event`, and other
+  attributes fail the build. Rebuild the protocol and generated client modules
+  together.
 - Do not combine this protocol-backed feature with `--emit-component-assets`.
 
 #### Lazy boundaries (Do's and Don'ts)
@@ -627,6 +629,13 @@ updates through the live binding.
 <button @click="{selectItem(item.id, 'details', $event)}">Select</button>
 <div @focus.capture="{onFocusCapture(e)}" @wheel.passive="{onWheel()}">Track</div>
 <div @focusin="{onFocusIn(e)}" @focusout="{onFocusOut(e)}">Bubbling focus</div>
+
+<!-- Global window/document listeners (root <template> or conditional <if>) -->
+<template @window:resize.passive="{onResize(e)}" @document:visibilitychange="{onVis()}">
+  <if condition="menuOpen" @document:keydown.capture="{onEscape(e)}" @document:click="{onOutsideClick(e)}">
+    <div class="menu">...</div>
+  </if>
+</template>
 ```
 
 Handler arguments can be `e` (or `$event`), dotted component or repeat-scope
@@ -638,9 +647,30 @@ Event names accept optional `.capture` and `.passive` listener modifiers (which
 can be combined as `@scroll.capture.passive="{onScroll(e)}"`; unknown or
 duplicate modifiers fail the build with `invalid-event-modifier`). Because `.`
 is reserved for modifiers, name custom events with hyphens (`cart-updated`) or
-colons (`cart:updated`) rather than dots. Prefer
-`@focusin` / `@focusout` when bubbling focus events suffice, or `@focus.capture`
-/ `@blur.capture` when capturing non-bubbling events on an ancestor or host.
+colons (`cart:updated`) rather than dots. Only the exact `window:` and
+`document:` prefixes target global objects (`host.ownerDocument.defaultView`
+and `host.ownerDocument`), so custom colon-namespaced events like
+`@cart:updated` remain ordinary local events.
+
+Global `@window:<event>` and `@document:<event>` listeners work on root
+`<template>` wrappers, `<if>` blocks (starting when the condition opens and
+stopping when it closes), and elements inside scripted components. They stop
+immediately when the component disconnects, re-attach without duplicates on
+reconnect, migrate across `<iframe>` / `adoptNode()` document moves, and skip
+window attachment safely when `ownerDocument.defaultView` is `null`.
+Empty global event names (`@window:`, `@document:`), `<for @window:*>`,
+entry-page `<if @window:*>`, and `@window:*` / `@document:*` inside or passed
+to `<template w-inline>` fail the build with `invalid-global-event`. Note that
+components deferred behind `w-hydrate="interaction"` or
+`installIslandDelegation()` do not attach `@window:*` / `@document:*` listeners
+until the island activates; use eager hydration,
+`wakeInteractionHydration(root?)` (from
+`@microsoft/webui-framework/interaction-hydration.js`), or `handle.wake(tag)`
+(on the handle returned by `installIslandDelegation()`) when a component must
+respond to global window or document events prior to local interaction. Prefer
+`@focusin` / `@focusout` when bubbling focus events suffice, or
+`@focus.capture` / `@blur.capture` when capturing non-bubbling events on an
+ancestor or host.
 
 Each `@event` attaches directly to the element it is written on rather than
 delegating to a global or per-block root listener. Listeners use a shared
@@ -1130,7 +1160,10 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM (survives synchronous connected DOM moves); pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
 | `await this.$whenHydrated(callback?)` | Opt-in (`@microsoft/webui-framework/hydration.js`): passively await custom-element upgrade and initial hydration or mount without forcing deferred hydration (also exported as standalone `whenHydrated(element, callback?)`) |
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
-| `protected hydratedCallback()` | Run synchronously once after the first successful hydration or client mount |
+| `protected mountedCallback(): void \| (() => void)` | Post-hydration symmetric connect hook: runs once hydrated on initial mount/hydration and every reconnect; may return a per-connection `() => void` cleanup function |
+| `protected unmountedCallback()` | Paired per-connection teardown hook (runs on disconnect or `$destroy()` only when `mountedCallback()` ran; never unpaired on pre-hydration detach) |
+| `this.$signal` | Connection-scoped `AbortSignal` allocated lazily on first connected read, aborted on disconnect/`$destroy()` before returned cleanup and `unmountedCallback()`, and pre-aborted while detached |
+| `protected hydratedCallback()` | Once-ever hook invoked synchronously once after the first successful hydration or client mount (before the first `mountedCallback()`) |
 | `this.$hydratedFromSSR` | Read-only boolean: `true` if the instance's initial mount hydrated existing SSR DOM (eager, deferred, or streamed), `false` for client-created mounts; sticky across reconnect |
 | `getSSRState(key?)` | Read initial server-projected state while the startup bootstrap window is open (`undefined` once released) |
 | `retainSSRState(promise?, timeoutMs?)` | Hold initial SSR bootstrap state across an async component-module import; auto-releases on settlement, timeout, or route change |
@@ -1375,7 +1408,7 @@ loudly at startup/mount and in `assertClientCapabilities()`.
 
 See [runtime entrypoints](/learn/interactivity#runtime-entrypoints).
 
-### The hydration boundary
+### The hydration boundary & symmetric lifecycle
 
 Never write `@observable` values before hydration. During SSR hydration the
 server-rendered DOM is trusted and not re-rendered, so a value set in a field
@@ -1385,23 +1418,43 @@ mismatch` warning (development-only; stripped from production via
 `__WEBUI_DEV__`).
 
 If the value must appear in the first render, put it in the SSR state JSON.
-Otherwise assign it in `hydratedCallback()`. On buffered SSR and client-created
-mounts, `super.connectedCallback()` hydrates synchronously, but streamed hosts
-and visibility-policy hosts (without an eager instance override) can return
-while still deferred.
-`hydratedCallback()` is the cross-mode signal: it runs synchronously exactly
-once after the first successful hydration or mount, and reconnects or callback
-exceptions do not retry it. Once a host has deferred, later state writes
-are retained and replayed; this exception does not make constructor or
-pre-`super.connectedCallback()` writes safe.
+Otherwise assign it in `mountedCallback()` (or `hydratedCallback()` for
+one-time-only initialization):
+
+- **`mountedCallback()` and `unmountedCallback()` are post-hydration and symmetric.**
+  `mountedCallback()` runs only after DOM, refs, and SSR state are wired—synchronously
+  on buffered SSR and client mounts, and upon activation on lazy, ancestor-barrier,
+  streamed, or stylesheet-gated mounts—and re-runs on every subsequent reconnect
+  (same-turn reattach, post-`$destroy()` remount, or `insertBefore()` reparenting).
+  `unmountedCallback()` is strictly 1:1 paired with `mountedCallback()` and never
+  fires unpaired if a deferred element detaches before hydrating. Both work identically
+  with `Class.define('tag')` and native `customElements.define('tag', Class)`.
+- **Zero-boilerplate teardown with `this.$signal` and cleanup return.** Pass
+  `{ signal: this.$signal }` to `addEventListener` (lazily allocated only when
+  read; 0 bytes when unused) or return a `() => void` cleanup function from
+  `mountedCallback()`. On disconnect or `$destroy()`, teardown runs in deterministic
+  order: `$signal` aborts → returned cleanup runs → `unmountedCallback()` runs.
+  Atomic `moveBefore()` moves fire native `connectedMoveCallback()` while keeping
+  `$signal` live and skipping unmount/mount churn.
+- **Native `connectedCallback()` / `disconnectedCallback()` remain untouched.**
+  Pre-`super.connectedCallback()` setup still runs before framework mount/hydration
+  exactly per the Custom Elements standard.
+- **`hydratedCallback()` remains once-ever.** It runs synchronously once per
+  instance immediately before the first `mountedCallback()`, and reconnects or
+  callback exceptions do not retry it. Prefer `mountedCallback()` for
+  connection-scoped setup (listeners, observers, timers) and `hydratedCallback()`
+  only for strictly once-per-instance work.
+- **Pre-hydration FACE participation.** For deferred (`w-hydrate="lazy"`)
+  `WebUIFormElement` controls that must register initial form value or validity
+  before scrolling into view, use the native `formAssociatedCallback()` hook.
 
 For route-level data, prefer `static loader()` with router `ssrFresh` (enabled
 by default). Component-level islands that fetch their own data on mount can
-check the read-only `this.$hydratedFromSSR` flag (in `hydratedCallback()` or
-after `super.connectedCallback()`) to skip redundant initial fetches when the
-server already rendered the component (`true` across eager, lazy-deferred, and
-streamed SSR hydration; `false` on client-created and soft-nav mounts; sticky
-across disconnect and reconnect).
+check the read-only `this.$hydratedFromSSR` flag (in `mountedCallback()`,
+`hydratedCallback()`, or after `super.connectedCallback()`) to skip redundant
+initial fetches when the server already rendered the component (`true` across
+eager, lazy-deferred, and streamed SSR hydration; `false` on client-created and
+soft-nav mounts; sticky across disconnect and reconnect).
 
 `@attr` reflects immediately once connected and hydrated.
 `nameChanged(oldValue, newValue)` runs after this element's refs are wired:

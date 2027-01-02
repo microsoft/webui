@@ -60,6 +60,8 @@ const templates: Record<string, AotComponentSpec> = {
   'test-runtime-immediate': makeSpanSpec('<span></span>'),
   'test-runtime-static-shadow': makeSpanSpec('<span>Ready</span>', { sd: 1 }),
   'test-runtime-custom-finalizer': makeSpanSpec('<span>Ready</span>', { sd: 1 }),
+  'test-runtime-symmetric': makeSpanSpec('<span>Sym</span>'),
+  'test-runtime-symmetric-sub': makeSpanSpec('<span>SymSub</span>'),
 };
 
 export class TestRuntimeLife extends WebUIElement {
@@ -151,6 +153,62 @@ class TestRuntimeCustomFinalizer extends WebUIElement {
   }
 }
 
+export class TestRuntimeSymmetric extends WebUIElement {
+  log: string[] = [];
+  pings = 0;
+  signals: AbortSignal[] = [];
+  removeOnUnmount = false;
+
+  protected override hydratedCallback(): void {
+    this.log.push('hydrated');
+  }
+
+  protected override mountedCallback(): () => void {
+    const id = this.signals.length + 1;
+    const sig = this.$signal;
+    this.signals.push(sig);
+    sig.addEventListener('abort', () => this.log.push(`abort:${id}`));
+    window.addEventListener('webui-sym-ping', () => { this.pings++; }, { signal: sig });
+    this.log.push(`mount:${id}`);
+    return () => { this.log.push(`cleanup:${id}`); };
+  }
+
+  protected override unmountedCallback(): void {
+    this.log.push(`unmount:sigAborted=${this.$signal.aborted}`);
+    if (this.removeOnUnmount) {
+      this.removeOnUnmount = false;
+      this.remove();
+    }
+  }
+
+  override connectedMoveCallback(): void {
+    this.log.push(`move:sigAborted=${this.$signal.aborted}`);
+    super.connectedMoveCallback();
+  }
+}
+
+export class TestRuntimeSymmetricSub extends TestRuntimeSymmetric {
+  protected override mountedCallback(): () => void {
+    this.log.push('sub:mount:before');
+    const baseCleanup = super.mountedCallback();
+    this.log.push('sub:mount:after');
+    return () => {
+      this.log.push('sub:cleanup');
+      baseCleanup();
+    };
+  }
+
+  protected override unmountedCallback(): void {
+    this.log.push('sub:unmount');
+    super.unmountedCallback();
+  }
+
+  override connectedMoveCallback(): void {
+    this.log.push('sub:move');
+    super.connectedMoveCallback();
+  }
+}
+
 function registerTemplates(): void {
   _reg(templates);
 }
@@ -177,6 +235,8 @@ if (!streaming && !routerLate) {
   });
   TestRuntimeStaticShadow.define('test-runtime-static-shadow');
   TestRuntimeCustomFinalizer.define('test-runtime-custom-finalizer');
+  TestRuntimeSymmetric.define('test-runtime-symmetric');
+  TestRuntimeSymmetricSub.define('test-runtime-symmetric-sub');
 }
 
 window.TestRuntimeLife = TestRuntimeLife;

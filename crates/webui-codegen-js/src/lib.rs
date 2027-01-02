@@ -821,4 +821,58 @@ mod tests {
             "adjacent Raw writes must not cross structural signal head_end"
         );
     }
+
+    #[test]
+    fn u64_and_large_float_predicates_use_exact_js_equality_helper() {
+        use webui_protocol::ComparisonOperator;
+        let mut proto = WebUIProtocol::default();
+        proto.fragments.insert(
+            "index.html".to_owned(),
+            FragmentList {
+                fragments: vec![
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate(
+                            "count",
+                            ComparisonOperator::Equal,
+                            "18446744073709551615",
+                        ),
+                        "b-u64",
+                    ),
+                    WebUIFragment::if_cond(
+                        ConditionExpr::predicate(
+                            "pow63",
+                            ComparisonOperator::Equal,
+                            "9223372036854775808.0",
+                        ),
+                        "b-f64",
+                    ),
+                ],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "b-u64".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("u64")],
+                contains_boundary: false,
+            },
+        );
+        proto.fragments.insert(
+            "b-f64".to_owned(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("f64")],
+                contains_boundary: false,
+            },
+        );
+
+        let js = emit(&proto, &JsSsrOptions::default()).expect("emit");
+        assert!(
+            js.contains("_cmp(") && js.contains(",0,18446744073709551615n)"),
+            "u64::MAX literal must lower to BigInt with _cmp helper, got:\n{js}"
+        );
+        assert!(
+            js.contains(",0,9223372036854776000)"),
+            "exact out-of-safe-range float literal must use _cmp instead of raw ===, got:\n{js}"
+        );
+    }
 }

@@ -60,7 +60,7 @@ export function supportsConstructableStylesheets(): boolean {
 
 /** Sample the clock used to correlate native stylesheet requests with their mount. */
 export function performanceNow(): number {
-  return typeof performance?.now === 'function' ? performance.now() : Infinity;
+  return performance?.now?.() ?? Infinity;
 }
 
 export function listenLink(
@@ -80,19 +80,12 @@ export function adoptPreparedSheets(
   flags = 0,
 ): boolean {
   if (!('adoptedStyleSheets' in root)) return false;
-  const current = (flags & COMPONENT_ROOT_FRESH) !== 0 ? undefined : root.adoptedStyleSheets;
+  const current = flags & COMPONENT_ROOT_FRESH ? undefined : root.adoptedStyleSheets;
   let next = sheets;
   if (current?.length) {
-    const append = (flags & COMPONENT_LINKS_APPEND) !== 0;
-    next = append ? [] : sheets.slice();
-    for (let i = 0; i < current.length; i++) {
-      const sheet = current[i];
-      if (!sheets.includes(sheet)) next.push(sheet);
-    }
-    if (append) next.push(...sheets);
-    if (next.length === current.length && next.every((sheet, i) => sheet === current[i])) {
-      return true;
-    }
+    const rest = current.filter(s => !sheets.includes(s));
+    next = flags & COMPONENT_LINKS_APPEND ? [...rest, ...sheets] : [...sheets, ...rest];
+    if (next.length === current.length && next.every((s, i) => s === current[i])) return true;
   }
   try {
     root.adoptedStyleSheets = next;

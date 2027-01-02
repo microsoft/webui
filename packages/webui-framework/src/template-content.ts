@@ -10,8 +10,6 @@ export interface TemplateStylesheetDescriptor {
   readonly co: string | null;
   /** `disabled` flag. */
   readonly dis: boolean;
-  /** Pre-order element ordinal inside template DOM. */
-  readonly idx: number;
   readonly href: string;
   /** Whether the template fragment also contains inline `<style>` tags. */
   readonly inl: boolean;
@@ -95,8 +93,7 @@ export function getTemplateFragment(meta: TemplateBlockMeta): DocumentFragment {
   if (!fragment) {
     const template = document.createElement('template');
     setTemplateContent(template, meta);
-    fragment = template.content;
-    templateFragmentCache.set(meta, fragment);
+    templateFragmentCache.set(meta, fragment = template.content);
   }
   return fragment;
 }
@@ -120,9 +117,7 @@ export function templateHtmlMayContainStyles(html: string): boolean {
 
 /** Test the root and its local blocks without materializing their DOM. */
 export function templateHasMarkup(meta: TemplateMeta, check: (html: string) => boolean): boolean {
-  if (check(meta.h)) return true;
-  if (meta.b) for (const block of meta.b) if (check(block.h)) return true;
-  return false;
+  return check(meta.h) || !!meta.b?.some(b => check(b.h));
 }
 
 /** Whether a link's rel tokens select an active stylesheet. */
@@ -132,7 +127,7 @@ export function isStylesheetRelation(link: HTMLLinkElement): boolean {
 
 /** Whether `code` is an HTML/CSS ASCII whitespace code unit. */
 export function isAsciiWhitespace(code: number): boolean {
-  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
+  return code === 32 || (code > 8 && code < 14 && code !== 11);
 }
 
 /** Match `text` at `start` against an ASCII-lowercase `name` without allocating. */
@@ -196,43 +191,23 @@ function getForeignTemplateFragment(
 function collectStylesheetDescriptors(
   fragment: DocumentFragment,
 ): readonly TemplateStylesheetDescriptor[] | undefined {
-  const elements = fragment.querySelectorAll('*');
-  let hasLink = false;
-  let hasInlineStyles: boolean | undefined;
-  let stylesheets: TemplateStylesheetDescriptor[] | undefined;
-  for (let i = 0; i < elements.length; i++) {
-    const element = elements[i];
-    if (element.localName !== 'link') continue;
-    hasLink = true;
-    const link = element as HTMLLinkElement;
-    if (!isStylesheetRelation(link)) continue;
-    const href = link.getAttribute('href');
+  const links = fragment.querySelectorAll('link');
+  if (!links.length) return undefined;
+  let inl: boolean | undefined, stylesheets: TemplateStylesheetDescriptor[] | undefined;
+  const allowed = supportedLinkAttrs ??= new Set(
+    'crossorigin disabled href integrity media referrerpolicy rel title type'.split(' '),
+  );
+  for (const link of links) {
+    const href = isStylesheetRelation(link) && link.getAttribute('href');
     if (!href) continue;
-    hasInlineStyles ??= fragment.querySelector('style') !== null;
+    inl ??= fragment.querySelector('style') !== null;
+    const { disabled: dis, integrity: int, media: med, referrerPolicy: rp, title: ttl, type: typ } = link;
     (stylesheets ??= []).push({
       co: link.getAttribute('crossorigin'),
-      dis: link.disabled,
-      idx: i + 1,
-      href,
-      inl: hasInlineStyles,
-      uns: containsUnsupportedAttributes(link),
-      int: link.integrity,
-      med: link.media,
-      rp: link.referrerPolicy,
-      ttl: link.title,
-      typ: link.type,
+      dis, href, inl,
+      uns: [...link.attributes].some(a => !allowed.has(a.name)),
+      int, med, rp, ttl, typ,
     });
   }
-  return stylesheets ?? (hasLink ? (emptyStylesheets ??= Object.freeze([])) : undefined);
-}
-
-function containsUnsupportedAttributes(link: HTMLLinkElement): boolean {
-  const allowed = supportedLinkAttrs ??= new Set([
-    'crossorigin', 'disabled', 'href', 'integrity',
-    'media', 'referrerpolicy', 'rel', 'title', 'type',
-  ]);
-  for (const attr of link.attributes) {
-    if (!allowed.has(attr.name)) return true;
-  }
-  return false;
+  return stylesheets ?? (emptyStylesheets ??= []);
 }

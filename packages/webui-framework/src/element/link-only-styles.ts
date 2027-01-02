@@ -17,6 +17,7 @@ import {
   prepareComponentStyleRoots,
   prepareTemplateLinkStyles,
   promotedComponentLinkSheet,
+  reconcileTemplateLinkStyles,
   setLinkGuardHook,
   templateMayContainAuthorStyles,
   templateMayContainLinkStyles,
@@ -56,14 +57,19 @@ export function installLinkStylesRuntime(): void {
     ],
     templateMayContainAuthorStyles,
   );
-  runtime.pt = prepareTemplateLinkStyles;
-  runtime.ps = prepareComponentStyleLinks;
-  runtime.hl = templateMayContainLinkStyles;
-  runtime.il = installAotTemplateLinkStyles;
+  Object.assign(runtime, {
+    pt: prepareTemplateLinkStyles,
+    ps: prepareComponentStyleLinks,
+    hl: templateMayContainLinkStyles,
+    il: installAotTemplateLinkStyles,
+    rl: reconcileTemplateLinkStyles,
+  });
   if (typeof window < 'u' && typeof window.addEventListener === 'function') {
-    window.__webuiPrepareResources = prepareComponentStyleRoots;
-    window.__webuiPreloadStyles = preloadComponentAssetStyles;
-    window.__webuiDocumentLinks = documentLinks;
-    (window as { __webuiHasShadow?: (tag: string) => boolean }).__webuiHasShadow = (tag: string) => Boolean(aotRegistry.get(tag)?.sd);
+    Object.assign(window, {
+      __webuiPrepareResources: prepareComponentStyleRoots,
+      __webuiPreloadStyles: preloadComponentAssetStyles,
+      __webuiDocumentLinks: documentLinks,
+      __webuiHasShadow: (tag: string) => !!aotRegistry.get(tag)?.sd,
+    });
   }
 }

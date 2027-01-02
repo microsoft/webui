@@ -61,10 +61,8 @@ function authorize(input: string, token: object): string {
 
 function getDocumentPolicy(view: BrowserWindow | null): BrowserPolicy | undefined {
   if (!view?.trustedTypes) return undefined;
-  const existing = documentPolicies?.get(view);
-  if (existing) return existing;
-
-  let policy: BrowserPolicy;
+  let policy = documentPolicies?.get(view);
+  if (policy) return policy;
   try {
     policy = view.trustedTypes.createPolicy('webui', {
       createHTML: authorize,
@@ -84,10 +82,9 @@ function getDocumentPolicy(view: BrowserWindow | null): BrowserPolicy | undefine
 
 /** Record immutable compiler HTML during template normalization, never state updates. */
 export function registerTrustedTemplateBlock(meta: TemplateBlockMeta): void {
-  const view: BrowserWindow = window;
-  if (!view.trustedTypes) return;
-  templateHTML ??= new WeakMap();
-  if (!templateHTML.has(meta)) templateHTML.set(meta, meta.h);
+  if ((window as BrowserWindow).trustedTypes && !(templateHTML ??= new WeakMap()).has(meta)) {
+    templateHTML.set(meta, meta.h);
+  }
 }
 
 /** @internal Parse registered compiler HTML without exposing a trusted value. */

@@ -114,10 +114,12 @@ let streamingGate: StreamingGate | undefined;
  * Increments the pending counter and (once) places the global start mark.
  */
 const TOTAL_MARK = 'webui:hydrate:total';
+const TOTAL_START = `${TOTAL_MARK}:start`;
+const TOTAL_END = `${TOTAL_MARK}:end`;
 
 export function hydrationStart(): void {
   if (!(phase & HydrationPhase.Started)) {
-    performance.mark(`${TOTAL_MARK}:start`);
+    performance.mark(TOTAL_START);
     phase |= HydrationPhase.Started;
   }
   pendingCount++;
@@ -213,8 +215,8 @@ function tryComplete(): void {
   // A streaming page with no components at all reaches terminal without ever
   // calling hydrationStart(), so there is no start mark to measure against.
   if (phase & HydrationPhase.Started) {
-    performance.mark(`${TOTAL_MARK}:end`);
-    performance.measure(TOTAL_MARK, `${TOTAL_MARK}:start`, `${TOTAL_MARK}:end`);
+    performance.mark(TOTAL_END);
+    performance.measure(TOTAL_MARK, TOTAL_START, TOTAL_END);
   }
   window.dispatchEvent(new Event('webui:hydration-complete'));
 }

@@ -251,6 +251,8 @@ pub fn emit_client(
         parsed_metas: &parsed_metas,
         owner_exported_blocks: &lazy_plan.owner_exported_blocks,
         owner_lazy: &lazy_plan.owner_lazy,
+        empty_global_externals: &lazy_plan.empty_global_externals,
+        global_externals: &lazy_plan.global_externals,
         runtime_spec,
     };
     emit_component_files(&components, &comp_ctx, &mut files)?;
@@ -599,6 +601,8 @@ pub(crate) struct ComponentEmitCtx<'a> {
     pub(crate) parsed_metas: &'a HashMap<&'a str, parse_meta::ComponentMeta>,
     pub(crate) owner_exported_blocks: &'a HashMap<String, BTreeSet<usize>>,
     pub(crate) owner_lazy: &'a HashMap<String, Vec<lazy::OwnerLazyEntry>>,
+    pub(crate) empty_global_externals: &'a HashSet<String>,
+    pub(crate) global_externals: &'a HashSet<String>,
     pub(crate) runtime_spec: &'a str,
 }
 
@@ -736,6 +740,8 @@ pub(crate) fn compile_inlined_component<'a>(
             meta,
             ssr_only_html,
             exported_blocks: &empty_exports,
+            empty_global_externals: ctx.empty_global_externals,
+            global_externals: ctx.global_externals,
         },
         &mut state.fn_pools,
         &mut state.imports,
@@ -838,7 +844,25 @@ fn emit_component_files(
         let mut imports = RuntimeImports::default();
         imports.need("_r1");
         let mut body = String::with_capacity(1024);
-        emit_block::emit_component(&mut body, meta, data.ssr_only_html, exported, &mut imports)?;
+        let mut pools = emit_block::SharedFnPools::default();
+        pools.add_ref_blocks(meta);
+        emit_block::emit_component_indexed(
+            &mut body,
+            &emit_block::ComponentEmitSpec {
+                ci: 0,
+                meta,
+                ssr_only_html: data.ssr_only_html,
+                exported_blocks: exported,
+                empty_global_externals: ctx.empty_global_externals,
+                global_externals: ctx.global_externals,
+            },
+            &mut pools,
+            &mut imports,
+        )?;
+        let mut full_body = String::with_capacity(body.len() + 256);
+        pools.emit_decls(&mut full_body);
+        full_body.push_str(&body);
+        let body = full_body;
 
         let mut owner_lazy_js = String::new();
         let mut extra_sm: BTreeSet<usize> = BTreeSet::new();
