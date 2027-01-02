@@ -944,3 +944,216 @@ test('ensureShell buildId mismatch reports actual id without use-after-free, and
   });
   await assert.rejects(() => noCacheMgr.precacheToDisk(), /Cache Storage is unavailable/);
 });
+
+test('stateful generation/lease/cap interleaving preserves ownership and restores maxShards across 100 schedules', async () => {
+  const shellBytes = new Uint8Array([0, 87, 85, 83, 72, 76, 48, 49, 1, 2, 3]);
+  const s1Bytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 10, 20]);
+  const s2Bytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 30, 40]);
+  const s3Bytes = new Uint8Array([0, 87, 85, 83, 72, 68, 48, 49, 50, 60]);
+  const manifest: ProtocolShardManifest = {
+    schema: 'webui.protocol-shards/v2',
+    buildId: 'sha256:stateful-interleaving',
+    entry: 'index.html',
+    shell: {
+      href: 'protocol-shards/shell.aaa.bin',
+      contentHash: computeShardHash(shellBytes),
+      byteLength: shellBytes.byteLength,
+    },
+    shards: [
+      {
+        id: 1,
+        name: 'mail',
+        href: 'protocol-shards/shard.mail.111.bin',
+        contentHash: computeShardHash(s1Bytes),
+        byteLength: s1Bytes.byteLength,
+        dependsOn: [],
+        recordCount: 1,
+      },
+      {
+        id: 2,
+        name: 'overlay-a',
+        href: 'protocol-shards/shard.overlaya.222.bin',
+        contentHash: computeShardHash(s2Bytes),
+        byteLength: s2Bytes.byteLength,
+        dependsOn: [],
+        recordCount: 1,
+      },
+      {
+        id: 3,
+        name: 'overlay-b',
+        href: 'protocol-shards/shard.overlayb.333.bin',
+        contentHash: computeShardHash(s3Bytes),
+        byteLength: s3Bytes.byteLength,
+        dependsOn: [],
+        recordCount: 1,
+      },
+    ],
+  };
+  const payloadByPath = new Map<string, Uint8Array>([
+    [`/${manifest.shell.href}`, shellBytes],
+    [`/${manifest.shards[0].href}`, s1Bytes],
+    [`/${manifest.shards[1].href}`, s2Bytes],
+    [`/${manifest.shards[2].href}`, s3Bytes],
+  ]);
+
+  // Deterministic LCG PRNG for reproducible interleaving schedules.
+  let rng = 0x5eed_cafe;
+  const nextInt = (max: number): number => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng % max;
+  };
+
+  for (let trial = 0; trial < 100; trial++) {
+    const pendingFetches: Array<() => void> = [];
+    const created: StrictProto[] = [];
+    let doubleFreeCount = 0;
+    let useAfterFreeCount = 0;
+
+    class StrictProto implements ShardedWasmProtocol {
+      readonly loaded = new Set<number>();
+      freed = false;
+      cap: number | undefined;
+
+      constructor() {
+        created.push(this);
+      }
+      static fromShell(): StrictProto {
+        return new StrictProto();
+      }
+      private checkLive(): void {
+        if (this.freed) useAfterFreeCount += 1;
+      }
+      buildId(): string {
+        this.checkLive();
+        return manifest.buildId;
+      }
+      loadShard(id: number): void {
+        this.checkLive();
+        this.loaded.add(id);
+      }
+      evictShard(id: number): boolean {
+        this.checkLive();
+        return this.loaded.delete(id);
+      }
+      loadedShards(): Uint32Array {
+        this.checkLive();
+        return new Uint32Array([...this.loaded]);
+      }
+      setMaxLoadedShards(cap?: number): void {
+        this.checkLive();
+        this.cap = cap;
+      }
+      prepareShardRoute(): PreparedShardRouteHandle {
+        this.checkLive();
+        const req = [1];
+        let missing = req.filter((id) => !this.loaded.has(id));
+        const self = this;
+        return {
+          requiredShardIds: () => {
+            self.checkLive();
+            return new Uint32Array(req);
+          },
+          missingShardIds: () => {
+            self.checkLive();
+            return new Uint32Array(missing);
+          },
+          isReady: () => missing.length === 0,
+          refresh: () => {
+            self.checkLive();
+            missing = req.filter((id) => !self.loaded.has(id));
+            return missing.length === 0;
+          },
+          render: (stateJson: string) => {
+            self.checkLive();
+            if (stateJson.includes('"boost":true')) {
+              if (!self.loaded.has(2)) {
+                throw Object.assign(new Error('m2'), { code: 'WEBUI_MISSING_SHARD', shardId: 2 });
+              }
+              if (!self.loaded.has(3)) {
+                throw Object.assign(new Error('m3'), { code: 'WEBUI_MISSING_SHARD', shardId: 3 });
+              }
+            }
+            return 'ok';
+          },
+          free() {},
+        };
+      }
+      free(): void {
+        if (this.freed) doubleFreeCount += 1;
+        this.freed = true;
+      }
+    }
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      await new Promise<void>((resolve) => {
+        pendingFetches.push(resolve);
+      });
+      const bytes = payloadByPath.get(url);
+      if (!bytes) return new Response(null, { status: 404 });
+      return new Response(bytes.slice(0));
+    };
+
+    const manager = createShardedProtocol({
+      Protocol: StrictProto,
+      manifest,
+      fetchImpl,
+      cachesImpl: makeMemoryCaches(),
+      maxShards: 2,
+    });
+
+    const ops: Array<Promise<unknown>> = [];
+    const stepCount = 6 + nextInt(6);
+    for (let step = 0; step < stepCount; step++) {
+      const action = nextInt(5);
+      if (action === 0) {
+        ops.push(manager.ensureShell().catch(() => {}));
+      } else if (action === 1) {
+        // Exercises cap boost (req=[1] + 2 dynamic retries -> needed=3 > maxShards=2)
+        ops.push(manager.renderBuffered('/mail', '{"boost":true}').catch(() => {}));
+      } else if (action === 2) {
+        ops.push(manager.renderBuffered('/mail', '{"boost":false}').catch(() => {}));
+      } else if (action === 3) {
+        ops.push(manager.release());
+      } else if (pendingFetches.length > 0) {
+        const idx = nextInt(pendingFetches.length);
+        const [wake] = pendingFetches.splice(idx, 1);
+        wake();
+      }
+      await Promise.resolve();
+    }
+
+    // Drain all remaining fetches in randomized order until every operation settles.
+    let guard = 0;
+    while (guard < 200) {
+      guard += 1;
+      if (pendingFetches.length > 0) {
+        const idx = nextInt(pendingFetches.length);
+        const [wake] = pendingFetches.splice(idx, 1);
+        wake();
+      }
+      await new Promise<void>((r) => setImmediate(r));
+      if (pendingFetches.length === 0) {
+        const settled = await Promise.race([
+          Promise.all(ops).then(() => true),
+          new Promise<boolean>((r) => setImmediate(() => r(false))),
+        ]);
+        if (settled) break;
+      }
+    }
+    await Promise.all(ops);
+
+    assert.equal(useAfterFreeCount, 0, `trial ${trial}: detected use-after-free`);
+    assert.equal(doubleFreeCount, 0, `trial ${trial}: detected double-free`);
+    // Every live (non-freed) protocol at quiescence MUST have its cap restored to maxShards=2!
+    const live = created.filter((p) => !p.freed);
+    assert.ok(live.length <= 1, `trial ${trial}: at most one live protocol expected`);
+    for (const p of live) {
+      assert.equal(p.cap, 2, `trial ${trial}: maxShards cap was leaked across generations`);
+    }
+
+    await manager.release();
+    assert.equal(created.every((p) => p.freed), true, `trial ${trial}: leaked protocol handle`);
+    assert.equal(doubleFreeCount, 0, `trial ${trial}: double-free during final release`);
+  }
+});

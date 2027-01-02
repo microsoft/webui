@@ -542,6 +542,7 @@ interface ProtocolGeneration<TProtocol extends ShardedWasmProtocol> {
     Promise<{ readonly bytes: Uint8Array; readonly fromCache: boolean }>
   >;
   activeLeases: number;
+  capBoostUsers: number;
   retired: boolean;
   readonly leaseWaiters: Array<() => void>;
 }
@@ -556,6 +557,7 @@ function createGeneration<TProtocol extends ShardedWasmProtocol>(
     inFlightShards: new Map(),
     prefetchedShardBytes: new Map(),
     activeLeases: 0,
+    capBoostUsers: 0,
     retired: false,
     leaseWaiters: [],
   };
@@ -967,7 +969,6 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
     fn: (route: PreparedShardRouteHandle, protocol: TProtocol) => Promise<T> | T,
   ): Promise<T> => withPreparedRouteInternal(requestPath, mode, (route, proto) => fn(route, proto));
 
-  let capBoostUsers = 0;
   const runTypedBufferedWithRetry = (
     requestPath: string,
     run: (route: PreparedShardRouteHandle) => string,
@@ -992,7 +993,7 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
               if (needed > maxShards) {
                 if (!boostedCap) {
                   boostedCap = true;
-                  capBoostUsers += 1;
+                  gen.capBoostUsers += 1;
                 }
                 proto.setMaxLoadedShards(needed);
               }
@@ -1006,8 +1007,13 @@ export function createShardedProtocol<TProtocol extends ShardedWasmProtocol>(
         }
       } finally {
         if (boostedCap) {
-          capBoostUsers = Math.max(0, capBoostUsers - 1);
-          if (capBoostUsers === 0 && maxShards !== undefined && !gen.retired && gen.protocol === proto) {
+          gen.capBoostUsers = Math.max(0, gen.capBoostUsers - 1);
+          if (
+            gen.capBoostUsers === 0 &&
+            maxShards !== undefined &&
+            !gen.retired &&
+            gen.protocol === proto
+          ) {
             proto.setMaxLoadedShards(maxShards);
           }
         }

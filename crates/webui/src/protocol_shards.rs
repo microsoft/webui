@@ -1744,4 +1744,72 @@ mod tests {
             "failed shard admission must not evict resident mail shard"
         );
     }
+
+    #[test]
+    fn sharded_route_params_match_monolith_for_separated_siblings_and_lazy_if_routes() {
+        let dir = TempDir::new().expect("tempdir");
+        let files = [
+            (
+                "index.html",
+                concat!(
+                    "<!DOCTYPE html><html><head><title>Parity</title></head><body>",
+                    "<route path=\"/users/:id\" component=\"user-detail\"></route>",
+                    "<div class=\"sep\"></div>",
+                    "<route path=\"/users/settings\" component=\"user-settings\"></route>",
+                    "<if condition=\"showExtra\" lazy>",
+                    "<route path=\"/extra/:slug\" component=\"extra-page\"></route>",
+                    "</if></body></html>",
+                ),
+            ),
+            ("user-detail.html", "<template><p>User</p></template>"),
+            ("user-settings.html", "<template><p>Settings</p></template>"),
+            ("extra-page.html", "<template><p>Extra</p></template>"),
+        ];
+        for (name, content) in files {
+            fs::write(dir.path().join(name), content).expect("write fixture");
+        }
+
+        let built = build(BuildOptions {
+            app_dir: dir.path().to_path_buf(),
+            css: CssStrategy::Link,
+            dom: DomStrategy::Light,
+            plugin: Some(Plugin::WebUI),
+            protocol_shards: Some(ProtocolShardOptions::default()),
+            ..BuildOptions::default()
+        })
+        .expect("build parity fixture");
+        let shards_out = built.protocol_shards.as_ref().expect("shards");
+        let monolith = webui_handler::Protocol::from_bytes(&built.protocol_bytes).expect("mono");
+        let sharded =
+            webui_handler::Protocol::from_shell_bytes(&shards_out.shell.bytes).expect("shell");
+
+        for path in ["/users/settings", "/users/42", "/extra/hello"] {
+            let mono_params = webui_handler::route_handler::collect_nested_route_params(
+                &monolith,
+                "index.html",
+                path,
+            );
+            let shard_params = webui_handler::route_handler::collect_nested_route_params(
+                &sharded,
+                "index.html",
+                path,
+            );
+            assert_eq!(shard_params, mono_params, "param parity mismatch on {path}");
+        }
+        let settings_params = webui_handler::route_handler::collect_nested_route_params(
+            &sharded,
+            "index.html",
+            "/users/settings",
+        );
+        assert!(
+            !settings_params.contains_key("id"),
+            "literal /users/settings must beat separated /users/:id: {settings_params:?}"
+        );
+        let extra_params = webui_handler::route_handler::collect_nested_route_params(
+            &sharded,
+            "index.html",
+            "/extra/hello",
+        );
+        assert_eq!(extra_params.get("slug").map(String::as_str), Some("hello"));
+    }
 }
