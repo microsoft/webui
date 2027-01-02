@@ -163,6 +163,8 @@ export class TestVirtualGrid extends WebUIElement {
   @observable flatSparseStart = 200;
   @observable flatSparseCells: Array<{ id: string; idx: number; label: string }> = [];
   @observable showCondGrid = false;
+  @observable showCond1D = false;
+  @observable cond1dItems: Array<{ id: string; label: string }> = [{ id: 'c1d-0', label: 'C1D 0' }];
   @observable showCondAriaGrid = false;
 
   onFlatSparseRange(e: CustomEvent<VirtualRangeDetail>): void {

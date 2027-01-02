@@ -111,7 +111,7 @@ const ARIA_ATTRS = ['aria-setsize', 'aria-posinset', 'aria-colindex', 'aria-rowi
 const SP_ATTR = 'data-wv-spacer';
 const POS_ROLES = '|option|listitem|article|';
 // Keys that can scroll a scrollport upward (used to distinguish keyboard scroll-up from unrelated keydowns).
-const UP_KEYS = '|ArrowUp|PageUp|Home| |';
+const UP_KEYS = '|ArrowUp|PageUp|Home|';
 const C_PROPS = [
   'paddingInlineStart', 'paddingInlineEnd', 'display', 'gridTemplateColumns', 'gridTemplateRows',
   'inlineSize', 'blockSize', 'marginInlineStart', 'gridRowStart', 'gridColumnStart',
@@ -635,8 +635,9 @@ function isClamp(s: VState, cur: number, x?: boolean): boolean {
 function chkOwn(s: VState): boolean {
   const r = s.sa && !s.sc ? s.sr : null;
   if (r) {
-    const c = sPos(r) - s.oy, x = s.gr ? relLeft(s) : 0;
-    if ((abs(c - s.lt) > 1.5 && !isClamp(s, c)) || (s.gr && abs(x - s.lx) > 1.5 && !isClamp(s, x, true))) {
+    const c = sPos(r) - s.oy, x = s.gr ? relLeft(s) : 0, vOut = abs(c - s.lt) > 1.5 && !isClamp(s, c);
+    if (vOut || (s.gr && abs(x - s.lx) > 1.5 && !isClamp(s, x, true))) {
+      if (vOut) s.pi = false;
       cancelJump(s); return false;
     }
   }
@@ -796,7 +797,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, gd: number, totP: numb
 // ── Core Lifecycle, Leases, Sticky & 1D Reconciliation ────────────────
 
 function onEv(this: VState, e: Event): void {
-  const s = this, t = e.type, rl = s.rl;
+  const s = this, t = e.type, rl = s.rl, tg = e.target as HTMLElement | null;
   if (t === 'scroll') schedScroll(s, true);
   else if (t === 'scrollend') s.sc?.(true);
   else if (t === 'resize') { refreshVp(s); refreshOrig(s); schedScroll(s); }
@@ -808,12 +809,12 @@ function onEv(this: VState, e: Event): void {
       if (!(s.rt ? x <= l : x >= l + (w ? s.vw : r.clientWidth))) return;
       rl.td = true; rl.ik = 1;
     } else if (t !== 'touchstart') { rl.ik = 0; rl.td = false; }
-    const k = t === 'keydown' ? (e as KeyboardEvent).key : '', tg = e.target as HTMLElement | null;
-    if (
-      t === 'touchstart' || t === 'pointerdown'
-      || (t === 'wheel' && (e as WheelEvent).deltaY < 0)
-      || (t === 'keydown' && UP_KEYS.includes(`|${k}|`) && !(k === ' ' && (tg?.isContentEditable || tg?.matches?.('input,textarea'))))
-    ) {
+    const ke = e as KeyboardEvent;
+    const ms = t === 'keydown'
+      ? (UP_KEYS.includes(`|${ke.key}|`) ? 'input,select,textarea'
+        : ke.key === ' ' && ke.shiftKey ? 'button,input,select,textarea,[role=button],summary' : '')
+      : '';
+    if (t === 'wheel' ? (e as WheelEvent).deltaY < 0 : t !== 'keydown' || (ms && !tg?.isContentEditable && !tg?.matches?.(ms))) {
       s.cl = 0; s.ui = nowMs();
     }
     if (s.sa) cancelJump(s);
@@ -821,8 +822,8 @@ function onEv(this: VState, e: Event): void {
     rl.td = false;
   } else if (t === 'focusout' || t === 'toggle') {
     refreshLeases(s);
-  } else if (e.target) {
-    for (const r of s.rm.values()) if (r.n && hasDesc(r.n, e.target as Node)) {
+  } else if (tg) {
+    for (const r of s.rm.values()) if (r.n && hasDesc(r.n, tg)) {
       if (t === 'compositionend') { const c = s.le.get(r.k); if (c) { c.c = false; refreshLeases(s); } }
       else { const f = t === 'focusin'; acquireLease(s, r.k, r.i, f, !f, f && hasPop(r.n)); }
       break;
@@ -1634,7 +1635,7 @@ setAotVirtualEngine({
     if (rep.f === 1) rep.vst = undefined;
     for (const r of s.rm.values()) drop(r);
     s.rm.clear(); s.le.clear();
-    const sn = savedContainers.get(s.el);
+    const sn = s.gr ? savedContainers.get(s.el) : undefined;
     if (sn) {
       savedContainers.delete(s.el);
       for (let i = 0; i < CP.SAVED; i++) s.el.style[C_PROPS[i]] = sn.s[i];

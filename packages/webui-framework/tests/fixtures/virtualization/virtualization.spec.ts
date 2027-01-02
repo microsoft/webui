@@ -1538,6 +1538,7 @@ test.describe('virtualization E2E', () => {
       const waitFrames = () => new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())));
       const host = document.querySelector('test-virtual-grid') as HTMLElement & {
         showCondGrid: boolean;
+        showCond1D: boolean;
         showCondAriaGrid: boolean;
       };
       const root = host.shadowRoot!;
@@ -1553,7 +1554,14 @@ test.describe('virtualization E2E', () => {
       flatBox.style.overflow = 'auto';
 
       host.showCondGrid = true;
+      host.showCond1D = true;
       host.showCondAriaGrid = true;
+      await waitFrames();
+      await waitFrames();
+
+      // Disposing a sibling 1D virtual repeat sharing flatBox must not consume or restore
+      // the active grid repeat's saved container styles.
+      host.showCond1D = false;
       await waitFrames();
       await waitFrames();
 
@@ -2439,16 +2447,26 @@ test.describe('virtualization E2E', () => {
       const afterAppendGap = gapOf();
       const afterAppendLastVisible = vis(51);
 
-      // Non-scrolling keydowns (Shift, typing 'a') and downward wheel (deltaY > 0) at the bottom
-      // must not mark upward scroll input, so an immediate (0ms) forced-layout row shrink preserves
+      // Non-scrolling keydowns (Shift, typing 'a', plain Space, Shift+Space on a button,
+      // ArrowUp/Home inside an input) and downward wheel (deltaY > 0) at the bottom must not
+      // mark upward scroll input, so an immediate (0ms) forced-layout row shrink preserves
       // the end pin and auto-follows the next append.
       const rowToShrink = vp.querySelector('.smsg[data-idx="46"]') as HTMLElement | null;
       if (rowToShrink) {
         rowToShrink.style.height = '180px';
         await waitSettled();
+        const btn = document.createElement('button');
+        const inp = document.createElement('input');
+        rowToShrink.append(btn, inp);
         vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
         vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+        vp.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+        btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', shiftKey: true, bubbles: true }));
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
         vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+        btn.remove();
+        inp.remove();
         rowToShrink.style.height = '26px';
         void vp.offsetHeight;
         void vp.scrollTop;
@@ -2476,6 +2494,16 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const afterDetachedAppendTop = vp.scrollTop;
 
+      // Vertical scroll override while an end-anchored $scrollToIndex(last) is awaiting
+      // $whenRendered() must clear the end pin so a same-turn append does not snap back to bottom.
+      const jumpP = host.$scrollToIndex(host.shortChatMessages.length - 1, { target: vp, behavior: 'instant' });
+      vp.scrollTop = 0;
+      host.appendShortMessage('Same-turn append after cancelled jump');
+      const cancelledJumpOk = await jumpP;
+      await host.$whenRendered();
+      await waitSettled();
+      const afterCancelledJumpTop = vp.scrollTop;
+
       return {
         initialGap,
         initialLastVisible,
@@ -2486,6 +2514,8 @@ test.describe('virtualization E2E', () => {
         afterOverrideTop,
         row6Visible,
         afterDetachedAppendTop,
+        cancelledJumpOk,
+        afterCancelledJumpTop,
       };
     });
 
@@ -2498,6 +2528,8 @@ test.describe('virtualization E2E', () => {
     expect(res.afterOverrideTop).toBeLessThan(300);
     expect(res.row6Visible).toBe(true);
     expect(Math.abs(res.afterDetachedAppendTop - res.afterOverrideTop)).toBeLessThanOrEqual(1);
+    expect(res.cancelledJumpOk).toBe(false);
+    expect(res.afterCancelledJumpTop).toBeLessThanOrEqual(1);
   });
 
   test('bulk-appending more rows than overscan to pinned fixed end-anchored list renders newly appended bottom rows', async ({ page }) => {
