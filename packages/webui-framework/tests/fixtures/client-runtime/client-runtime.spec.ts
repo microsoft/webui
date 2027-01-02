@@ -553,7 +553,7 @@ test.describe('authored callback recovery', () => {
     });
   }
 
-  test('symmetric connectedCallback/$signal/cleanup across reconnect, insertBefore, moveBefore, and inheritance', async ({ page }) => {
+  test('symmetric mountedCallback/unmountedCallback/$signal/cleanup across reconnect, insertBefore, moveBefore, and inheritance', async ({ page }) => {
     await page.goto('/client-runtime/ordinary.html');
     const result = await page.evaluate(async () => {
       type SymEl = HTMLElement & {
@@ -611,7 +611,7 @@ test.describe('authored callback recovery', () => {
         currLive: !el.signals[3].aborted,
       };
 
-      // 5. Real moveBefore (when supported by browser) preserves $signal & skips disconnect/connect
+      // 5. Real moveBefore (when supported by browser) preserves $signal & skips unmount/mount
       const supportsMoveBefore = typeof (containerA as Element & { moveBefore?: unknown }).moveBefore === 'function';
       let afterMoveBefore: { log: string[]; pings: number; stillLive: boolean } | null = null;
       if (supportsMoveBefore) {
@@ -625,10 +625,10 @@ test.describe('authored callback recovery', () => {
         };
       }
 
-      // 6. Multi-level subclass preserves super.connectedCallback / super.disconnectedCallback / super.connectedMoveCallback
+      // 6. Multi-level subclass preserves super.mountedCallback / super.unmountedCallback / super.connectedMoveCallback
       const sub = document.createElement('test-runtime-symmetric-sub') as SymEl;
       containerA.appendChild(sub);
-      const subConnectLog = sub.log.slice();
+      const subMountLog = sub.log.slice();
       sub.log.length = 0;
       if (supportsMoveBefore) {
         (containerB as Element & { moveBefore(n: Node, ref: Node | null): void }).moveBefore(sub, null);
@@ -636,7 +636,7 @@ test.describe('authored callback recovery', () => {
       const subMoveLog = sub.log.slice();
       sub.log.length = 0;
       sub.remove();
-      const subDisconnectLog = sub.log.slice();
+      const subUnmountLog = sub.log.slice();
 
       el.remove();
       containerA.remove();
@@ -650,27 +650,27 @@ test.describe('authored callback recovery', () => {
         afterInsertBefore,
         supportsMoveBefore,
         afterMoveBefore,
-        subConnectLog,
+        subMountLog,
         subMoveLog,
-        subDisconnectLog,
+        subUnmountLog,
       };
     });
 
     expect(result.preDetachedAborted).toBe(true);
-    expect(result.afterMount).toEqual({ log: ['hydrated', 'connect:1'], pings: 1, aborted0: false });
+    expect(result.afterMount).toEqual({ log: ['hydrated', 'mount:1'], pings: 1, aborted0: false });
     expect(result.afterDetach).toEqual({
-      log: ['abort:1', 'cleanup:1', 'disconnect:sigAborted=true'],
+      log: ['abort:1', 'cleanup:1', 'unmount:sigAborted=true'],
       pings: 1,
       aborted0: true,
     });
-    expect(result.afterSameTurnReconnect).toEqual({ log: ['connect:2'], pings: 2, freshSignal: true });
+    expect(result.afterSameTurnReconnect).toEqual({ log: ['mount:2'], pings: 2, freshSignal: true });
     expect(result.afterDestroyReconnect).toEqual({
-      log: ['abort:2', 'cleanup:2', 'disconnect:sigAborted=true', 'connect:3'],
+      log: ['abort:2', 'cleanup:2', 'unmount:sigAborted=true', 'mount:3'],
       pings: 3,
       freshSignal: true,
     });
     expect(result.afterInsertBefore).toEqual({
-      log: ['abort:3', 'cleanup:3', 'disconnect:sigAborted=true', 'connect:4'],
+      log: ['abort:3', 'cleanup:3', 'unmount:sigAborted=true', 'mount:4'],
       pings: 4,
       prevAborted: true,
       currLive: true,
@@ -683,8 +683,8 @@ test.describe('authored callback recovery', () => {
       });
       expect(result.subMoveLog).toEqual(['sub:move', 'move:sigAborted=false']);
     }
-    expect(result.subConnectLog).toEqual(['hydrated', 'sub:connect:before', 'connect:1', 'sub:connect:after']);
-    expect(result.subDisconnectLog).toEqual(['abort:1', 'sub:cleanup', 'cleanup:1', 'sub:disconnect', 'disconnect:sigAborted=true']);
+    expect(result.subMountLog).toEqual(['hydrated', 'sub:mount:before', 'mount:1', 'sub:mount:after']);
+    expect(result.subUnmountLog).toEqual(['abort:1', 'sub:cleanup', 'cleanup:1', 'sub:unmount', 'unmount:sigAborted=true']);
   });
 });
 

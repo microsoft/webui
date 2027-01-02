@@ -1130,11 +1130,10 @@ Deferred hydration does not defer image fetching; use native `loading="lazy"`.
 | `await this.$whenRendered(callback?)` | Wait for pending rendering, activated lazy regions, and affected WebUI descendants before using the updated DOM (survives synchronous connected DOM moves); pass a callback to run DOM work only while the same connection stays active and settle `undefined` on teardown |
 | `await this.$whenHydrated(callback?)` | Opt-in (`@microsoft/webui-framework/hydration.js`): passively await custom-element upgrade and initial hydration or mount without forcing deferred hydration (also exported as standalone `whenHydrated(element, callback?)`) |
 | `<property>Changed(oldValue, newValue)` | For `@attr` and `@observable`, run once after the component mounts with `oldValue` undefined, then synchronously on each live assignment |
-| `connectedCallback(): void \| (() => void)` | Post-hydration symmetric connect hook: runs once hydrated (on initial mount/hydration and every reconnect); may return a per-connection `() => void` cleanup function |
-| `disconnectedCallback()` | Paired per-connection cleanup hook (runs only if `connectedCallback()` ran; never unpaired on pre-hydration detach) |
-| `connectedMoveCallback()` | Runs on atomic DOM moves (`moveBefore()`) while connected and hydrated, preserving `$signal` and cleanup state without disconnect/connect churn |
-| `this.$signal` | Connection-scoped `AbortSignal` allocated lazily on first connected read, aborted on disconnect/`$destroy()` before cleanup and `disconnectedCallback()`, and pre-aborted while detached |
-| `protected hydratedCallback()` | Once-ever hook invoked synchronously once after the first successful hydration or client mount (before the first `connectedCallback()`) |
+| `protected mountedCallback(): void \| (() => void)` | Post-hydration symmetric connect hook: runs once hydrated on initial mount/hydration and every reconnect; may return a per-connection `() => void` cleanup function |
+| `protected unmountedCallback()` | Paired per-connection teardown hook (runs on disconnect or `$destroy()` only when `mountedCallback()` ran; never unpaired on pre-hydration detach) |
+| `this.$signal` | Connection-scoped `AbortSignal` allocated lazily on first connected read, aborted on disconnect/`$destroy()` before returned cleanup and `unmountedCallback()`, and pre-aborted while detached |
+| `protected hydratedCallback()` | Once-ever hook invoked synchronously once after the first successful hydration or client mount (before the first `mountedCallback()`) |
 | `this.$hydratedFromSSR` | Read-only boolean: `true` if the instance's initial mount hydrated existing SSR DOM (eager, deferred, or streamed), `false` for client-created mounts; sticky across reconnect |
 | `getSSRState(key?)` | Read initial server-projected state while the startup bootstrap window is open (`undefined` once released) |
 | `retainSSRState(promise?, timeoutMs?)` | Hold initial SSR bootstrap state across an async component-module import; auto-releases on settlement, timeout, or route change |
@@ -1383,34 +1382,36 @@ See [runtime entrypoints](/learn/interactivity#runtime-entrypoints).
 
 Never write `@observable` values before hydration. During SSR hydration the
 server-rendered DOM is trusted and not re-rendered, so a value set in a field
-initializer or the constructor cannot reach the DOM. The write is dropped and
-the runtime logs a `[WebUI] Hydration mismatch` warning (development-only;
-stripped from production via `__WEBUI_DEV__`).
+initializer, the constructor, or before `super.connectedCallback()` cannot
+reach the DOM. The write is dropped and the runtime logs a `[WebUI] Hydration
+mismatch` warning (development-only; stripped from production via
+`__WEBUI_DEV__`).
 
 If the value must appear in the first render, put it in the SSR state JSON.
-Otherwise assign it in `connectedCallback()` (or `hydratedCallback()` for
+Otherwise assign it in `mountedCallback()` (or `hydratedCallback()` for
 one-time-only initialization):
 
-- **`connectedCallback()` is gated post-hydration and symmetric.** WebUI gates
-  overridden `connectedCallback()`, `disconnectedCallback()`, and
-  `connectedMoveCallback()` once at `define()` time (non-overriding classes stay
-  on the unwrapped zero-overhead fast path). Authored `connectedCallback()` runs
-  only after DOM, refs, and SSR state are wired—synchronously on buffered SSR
-  and client mounts, and upon activation on lazy, ancestor-barrier, streamed, or
-  stylesheet-gated mounts—and re-runs on every subsequent reconnect (same-turn
-  reattach, post-`$destroy()` remount, or `insertBefore()` reparenting).
-  Existing `super.connectedCallback()` calls remain safe idempotent no-ops.
+- **`mountedCallback()` and `unmountedCallback()` are post-hydration and symmetric.**
+  `mountedCallback()` runs only after DOM, refs, and SSR state are wired—synchronously
+  on buffered SSR and client mounts, and upon activation on lazy, ancestor-barrier,
+  streamed, or stylesheet-gated mounts—and re-runs on every subsequent reconnect
+  (same-turn reattach, post-`$destroy()` remount, or `insertBefore()` reparenting).
+  `unmountedCallback()` is strictly 1:1 paired with `mountedCallback()` and never
+  fires unpaired if a deferred element detaches before hydrating. Both work identically
+  with `Class.define('tag')` and native `customElements.define('tag', Class)`.
 - **Zero-boilerplate teardown with `this.$signal` and cleanup return.** Pass
   `{ signal: this.$signal }` to `addEventListener` (lazily allocated only when
   read; 0 bytes when unused) or return a `() => void` cleanup function from
-  `connectedCallback()`. On disconnect, teardown runs in deterministic order:
-  `$signal` aborts → returned cleanup runs → authored `disconnectedCallback()`
-  runs (strictly 1:1 paired; never fires unpaired if detached before hydration).
-  Atomic `moveBefore()` moves invoke `connectedMoveCallback()` while keeping
-  `$signal` live and skipping disconnect/connect churn.
+  `mountedCallback()`. On disconnect or `$destroy()`, teardown runs in deterministic
+  order: `$signal` aborts → returned cleanup runs → `unmountedCallback()` runs.
+  Atomic `moveBefore()` moves fire native `connectedMoveCallback()` while keeping
+  `$signal` live and skipping unmount/mount churn.
+- **Native `connectedCallback()` / `disconnectedCallback()` remain untouched.**
+  Pre-`super.connectedCallback()` setup still runs before framework mount/hydration
+  exactly per the Custom Elements standard.
 - **`hydratedCallback()` remains once-ever.** It runs synchronously once per
-  instance immediately before the first `connectedCallback()`, and reconnects or
-  callback exceptions do not retry it. Prefer `connectedCallback()` for
+  instance immediately before the first `mountedCallback()`, and reconnects or
+  callback exceptions do not retry it. Prefer `mountedCallback()` for
   connection-scoped setup (listeners, observers, timers) and `hydratedCallback()`
   only for strictly once-per-instance work.
 - **Pre-hydration FACE participation.** For deferred (`w-hydrate="lazy"`)
@@ -1419,11 +1420,11 @@ one-time-only initialization):
 
 For route-level data, prefer `static loader()` with router `ssrFresh` (enabled
 by default). Component-level islands that fetch their own data on mount can
-check the read-only `this.$hydratedFromSSR` flag (in `connectedCallback()` or
-`hydratedCallback()`) to skip redundant initial fetches when the server already
-rendered the component (`true` across eager, lazy-deferred, and streamed SSR
-hydration; `false` on client-created and soft-nav mounts; sticky across
-disconnect and reconnect).
+check the read-only `this.$hydratedFromSSR` flag (in `mountedCallback()`,
+`hydratedCallback()`, or after `super.connectedCallback()`) to skip redundant
+initial fetches when the server already rendered the component (`true` across
+eager, lazy-deferred, and streamed SSR hydration; `false` on client-created and
+soft-nav mounts; sticky across disconnect and reconnect).
 
 `@attr` reflects immediately once connected and hydrated.
 `nameChanged(oldValue, newValue)` runs after this element's refs are wired:

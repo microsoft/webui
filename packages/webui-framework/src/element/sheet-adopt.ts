@@ -60,7 +60,7 @@ export function supportsConstructableStylesheets(): boolean {
 
 /** Sample the clock used to correlate native stylesheet requests with their mount. */
 export function performanceNow(): number {
-  return typeof performance?.now === 'function' ? performance.now() : Infinity;
+  return performance?.now?.() ?? Infinity;
 }
 
 export function listenLink(

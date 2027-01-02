@@ -145,20 +145,15 @@ const enum AuthoredPhase {
   Flushing = 2,
 }
 const enum LifeFlag {
-  Connected = 1,
-  Connecting = 2,
-  Disconnecting = 4,
-  Moving = 8,
+  Mounted = 1,
+  Mounting = 2,
+  Unmounting = 4,
+  HasSignal = 8,
 }
 const enum DestroyLimit {
   SyncBatch = 32,
   Pending = 2000,
 }
-
-type AuthoredConnect = () => void | (() => void);
-type WrappedCb = AuthoredConnect & { $o?: AuthoredConnect };
-
-let abortedSignal: AbortSignal | undefined;
 
 interface RuntimeGlobalBag {
   state?: Record<string, unknown>;
@@ -295,7 +290,7 @@ function loadBootstrapData(): void {
   }
   el?.remove();
   webuiDataParsed = true;
-  if (data?.componentStyles !== undefined) registerStyles(data.componentStyles);
+  registerStyles(data?.componentStyles);
 }
 
 function registerStyles(styles: unknown, deferLinks?: boolean): void {
@@ -472,7 +467,7 @@ function hasAuthoredMember(instance: object, key: string): boolean {
     let set: Set<string> | undefined;
     for (
       let proto: object | null = ctor.prototype as object | null;
-      proto && proto !== AotElement.prototype;
+      proto && proto !== baseProto;
       proto = Object.getPrototypeOf(proto) as object | null
     ) {
       for (const name of Object.getOwnPropertyNames(proto)) (set ??= new Set()).add(name);
@@ -493,20 +488,11 @@ let observedStyleRuntime: ComponentStyleRuntime | undefined;
 let activeBootstrapState: Record<string, unknown> | undefined;
 
 function handleStyleGuard(host: HTMLElement, state: number, error?: Error): void {
-  if (!state) {
-    styleGuarded.add(host);
-    queueRenderWork(host, STYLE_WORK);
-    return;
-  }
+  if (!state) return void (styleGuarded.add(host), queueRenderWork(host, STYLE_WORK));
   if (state > 1) styleGuarded.delete(host);
-  const w = observingRender ? renderWork : undefined;
-  const prev = w?.n(host);
-  try {
-    if (error) renderWork?.x(host, error);
-  } finally {
-    if (state > 1) finishRenderWork(host, STYLE_WORK);
-    w?.l(host, prev);
-  }
+  const w = observingRender ? renderWork : undefined, prev = w?.n(host);
+  try { if (error) renderWork?.x(host, error); }
+  finally { if (state > 1) finishRenderWork(host, STYLE_WORK); w?.l(host, prev); }
 }
 
 const metaShimCache = new WeakMap<AotComponentSpec, TemplateMeta>();
@@ -697,15 +683,10 @@ function finishHostHydration(host: AotElement): void {
   let errors: unknown[] | undefined;
   hydrationStart();
   try {
-    const w = observingRender ? renderWork : undefined;
-    const prev = w?.n(host);
     try {
-      host['$nh']();
+      notifyHydration(host);
     } catch (error) {
-      renderWork?.x(host, error);
       (errors ??= []).push(error);
-    } finally {
-      w?.l(host, prev);
     }
     if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
       try {
@@ -801,7 +782,6 @@ export class AotElement extends HTMLElement implements AotHost {
   declare private $pw: Set<string> | undefined;
   declare private $gu: boolean | undefined;
   declare private $lf: number;
-  declare private $lc: readonly (AuthoredConnect | undefined)[] | undefined;
   declare private $as: AbortController | undefined;
   declare private $cl: (() => void) | undefined;
   declare [LAZY_HYDRATION_ACTIVATE]: (state?: Record<string, unknown>) => void;
@@ -830,14 +810,17 @@ export class AotElement extends HTMLElement implements AotHost {
 
   /** Connection-scoped `AbortSignal` allocated lazily on first read and aborted on disconnect or teardown. */
   get $signal(): AbortSignal {
-    return !this.isConnected || (this.$lf & LifeFlag.Disconnecting)
-      ? (abortedSignal ??= AbortSignal.abort())
-      : (this.$as ??= new AbortController()).signal;
+    if (!this.isConnected || (this.$lf & LifeFlag.Unmounting)) return AbortSignal.abort();
+    let ac = this.$as;
+    if (!ac) {
+      this.$lf |= LifeFlag.HasSignal;
+      ac = this.$as = new AbortController();
+    }
+    return ac.signal;
   }
 
   static define(tagName: string): void {
     const ctor = this as CustomElementConstructor;
-    installLifecycleGate(ctor);
     const spec = aotRuntimeReady && !routeWait ? aotRegistry.get(tagName) : undefined;
     if (!spec || upgradeDefer > 0) {
       pendingDefinitions.set(tagName, ctor);
@@ -879,14 +862,14 @@ export class AotElement extends HTMLElement implements AotHost {
     return setHostKey(this, key, value);
   }
 
-  connectedCallback(): void | (() => void) {
-    if (this.$lf & LifeFlag.Connecting) return;
+  connectedCallback(): void {
     const dq = this.$dq;
     if (dq) {
       this.$dq = 0;
       if (dq & 4) this.$sa();
       if ((dq & 3) === 2 && !this.$dp && !(this as unknown as { $pc?: Map<string, unknown> }).$pc) {
-        if (this.$lc && !(this.$lf & LifeFlag.Connected)) this.$nh();
+        aotVirtualEngine?.onConnect?.(this);
+        if (this.mountedCallback !== baseMounted && !(this.$lf & LifeFlag.Mounted)) notifyHydration(this);
         return;
       }
     }
@@ -915,7 +898,7 @@ export class AotElement extends HTMLElement implements AotHost {
         this.$ready = true;
         if (this.$dp) enqueueRender(this);
         if (dq !== 1) this.$sa();
-        this.$nh();
+        notifyHydration(this);
         if (this[RENDER_PENDING]) flushRender(this);
       } finally {
         hydrationEnd();
@@ -942,82 +925,83 @@ export class AotElement extends HTMLElement implements AotHost {
   }
 
   disconnectedCallback(): void {
-    if (this.$lf & LifeFlag.Disconnecting) return;
-    try {
-      if (this.$lf & LifeFlag.Connected) teardownConnection(this, 1);
-    } finally {
-      this.$dc();
-      renderWork?.c(this);
-      if (this.isConnected) {
-        if (this.$h) this.$dq |= 2;
-      } else {
-        teardownConnection(this);
-        aotVirtualEngine?.onDisconnect?.(this);
-        if (
-          (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
-          && this.$lm
-        ) disconnectLazyHydration(this);
-        untrackWaitingHost(this);
-        if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) detachBarrier(this);
-        const guarded = styleGuarded.has(this);
-        if (this.$r || guarded) {
-          if (!(this.$dq & 1)) { this.$dq |= 1; pendingDestroy.push(this); }
-          const urgent = guarded || observingRender || pendingDestroy.length - destroyCursor > DestroyLimit.Pending;
-          const prev = destroyQueued;
-          if (!prev || (urgent && prev !== 3)) {
-            destroyQueued = urgent ? 3 : 1;
-            if (prev !== 1) queueMicrotask(drainDestroy);
-          }
-        }
-      }
+    const lf = this.$lf;
+    if (lf & LifeFlag.Unmounting) return;
+    let err: unknown, threw = false;
+    if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
+      const wasConn = this.isConnected;
+      try { teardownConnection(this, lf & LifeFlag.Mounted); }
+      catch (e) { err = e; threw = true; }
+      if (!wasConn && this.isConnected) { if (threw) throw err; return; }
     }
-  }
-
-  connectedMoveCallback(): void {
-    if (this.$lf & LifeFlag.Moving) return;
     renderWork?.c(this);
-    if (this.$lf & LifeFlag.Connected) {
-      if (this.$lc?.[2] && this.isConnected) callWithFlag(this, LifeFlag.Moving, this.$lc[2]);
-    } else if (
-      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64))
-      && this.$deferredSSR
-    ) {
-      recheckDeferredBarrier(this);
-    }
-  }
-
-  $destroy(): void {
-    try {
-      teardownConnection(this, this.$lf & LifeFlag.Connected);
-    } finally {
-      this.$dq = 0;
-      const hasGuard = styleGuarded.delete(this);
-      takePreUpgrade(this, 2);
-      destroyRenderWork(this);
-      takePendingParentState(this);
-      if (this.shadowRoot || hasGuard) {
-        if (componentStyleRuntime?.cm?.(this.shadowRoot, hasGuard ? this : undefined)) {
-          this.$mr = true;
-        }
-      }
-      this.$ready = this.$us = this.$deferredSSR = this.$dm = this.$bp = false;
-      this.$dr = this.$dw = undefined;
+    aotVirtualEngine?.onDisconnect?.(this);
+    if (this.isConnected) {
+      if (this.$h) this.$dq |= 2;
+    } else {
       if (
         (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
         && this.$lm
-      ) { disconnectLazyHydration(this); this.$lm = undefined; }
+      ) disconnectLazyHydration(this);
       untrackWaitingHost(this);
-      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
-        detachBarrier(this);
-        drainDeferred(this, (ch) => { if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch); });
-      }
-      if (this.$r) {
-        disposeView(this, this.$r, false);
-        this.$r = this.$dp = null;
-        this.$wc = undefined;
-        this.$h = false;
+      if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) detachBarrier(this);
+      const guarded = styleGuarded.has(this);
+      if (this.$r || guarded) {
+        if (!(this.$dq & 1)) { this.$dq |= 1; pendingDestroy.push(this); }
+        const urgent = guarded || observingRender || pendingDestroy.length - destroyCursor > DestroyLimit.Pending;
+        const prev = destroyQueued;
+        if (!prev || (urgent && prev !== 3)) {
+          destroyQueued = urgent ? 3 : 1;
+          if (prev !== 1) queueMicrotask(drainDestroy);
+        }
       }
     }
+    if (threw) throw err;
+  }
+
+  connectedMoveCallback(): void {
+    renderWork?.c(this);
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64))
+      && this.$deferredSSR
+    ) recheckDeferredBarrier(this);
+  }
+
+  $destroy(): void {
+    const lf = this.$lf;
+    let err: unknown, threw = false;
+    if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
+      try { teardownConnection(this, lf & LifeFlag.Mounted); }
+      catch (e) { err = e; threw = true; }
+    }
+    this.$dq = 0;
+    const hasGuard = styleGuarded.delete(this);
+    takePreUpgrade(this, 2);
+    destroyRenderWork(this);
+    takePendingParentState(this);
+    if (this.shadowRoot || hasGuard) {
+      if (componentStyleRuntime?.cm?.(this.shadowRoot, this)) {
+        this.$mr = true;
+      }
+    }
+    this.$ready = this.$us = this.$deferredSSR = this.$dm = this.$bp = false;
+    this.$dr = this.$dw = undefined;
+    if (
+      (typeof __WEBUI_FEATURES__ === 'undefined' || ((__WEBUI_FEATURES__ & 64) && (__WEBUI_FEATURES__ & 256)))
+      && this.$lm
+    ) { disconnectLazyHydration(this); this.$lm = undefined; }
+    untrackWaitingHost(this);
+    if (typeof __WEBUI_FEATURES__ === 'undefined' || (__WEBUI_FEATURES__ & 64)) {
+      detachBarrier(this);
+      drainDeferred(this, (ch) => { if (ch.isConnected && !ch['$h']) recheckDeferredBarrier(ch); });
+    }
+    if (this.$r) {
+      disposeView(this, this.$r, false);
+      this.$r = this.$dp = null;
+      this.$wc = undefined;
+      this.$h = false;
+    }
+    if (threw) throw err;
   }
 
   attributeChangedCallback(name: string, oldVal: string | null, newVal: string | null): void {
@@ -1053,19 +1037,15 @@ export class AotElement extends HTMLElement implements AotHost {
     }
     this.$dp = null;
     const tracked = queueRenderWork(this, UPDATE_WORK, true);
-    const prev = tracked ? renderWork?.n(this) : undefined;
     try {
-      this.$r.up(this, this.$r, void 0, void 0, false, true);
-    } catch (error) {
-      renderWork?.x(this, error);
-      throw error;
+      invokeRenderCallback(this, () => { this.$r!.up(this, this.$r!, void 0, void 0, false, true); });
     } finally {
-      if (tracked) { finishRenderWork(this, UPDATE_WORK); renderWork?.l(this, prev); }
+      if (tracked) finishRenderWork(this, UPDATE_WORK);
     }
   }
 
   [FLUSH_UPDATES](): void {
-    if (this.$mp === MountPhase.Mounted) this.$nh();
+    if (this.$mp === MountPhase.Mounted) notifyHydration(this);
     if (this[RENDER_PENDING]) flushRender(this);
   }
 
@@ -1124,13 +1104,17 @@ export class AotElement extends HTMLElement implements AotHost {
   /** Shared hydration state read by `@attr` decorator for deferred attribute reflection. */
   get $hydrated(): boolean { return this.$h; }
   protected $sa(): void {}
-  protected $dc(): void {}
   protected $ra(): boolean { return true; }
   protected $sb(): boolean { return true; }
   protected $ce(): boolean { return this.$h && this.$r !== null && this.$ready && this.isConnected; }
   protected hydratedCallback(): void {}
-  protected $nh(): void { invokeRenderCallback(this, deliverHydration); }
+  /** Symmetric post-hydration lifecycle hook: runs once hydrated on initial mount and every reconnect. May return a per-connection cleanup callback. */
+  protected mountedCallback(): void | (() => void) {}
+  /** Paired per-connection teardown hook: runs on disconnect or `$destroy()` only when `mountedCallback()` ran. */
+  protected unmountedCallback(): void {}
 }
+
+const notifyHydration = (h: AotElement): void => invokeRenderCallback(h, deliverHydration);
 
 function tryStreamedLazy(
   host: AotElement,
@@ -1416,7 +1400,6 @@ function mountHost(
   const prev = w?.n(host);
   let shouldFinish = false;
   let hydrationActive = false;
-  let linkReconcile: (() => void) | undefined;
   try {
     const shadow = host.shadowRoot, shadowInit = spec.sd;
     const renderShadow = shadow ?? (shadowInit ? host.attachShadow(shadowInit === 1 ? OPEN_SHADOW : shadowInit) : null);
@@ -1601,25 +1584,27 @@ function mountHost(
         host['$h'] = host['$ready'] = false;
         throw error;
       }
-      const linkRes = hasLinks && csr!.il!(
-        host,
-        meta!,
-        staging,
-        view,
-        () => {
-          if (host['$r'] !== view || !host['$h']) return;
-          _rc(view, staging!, root);
-          view.c = root;
-          host['$dm'] = false;
-          host['$ready'] = true;
-          finishHostHydration(host);
-        },
-      );
-      if (linkRes === true) {
+      if (
+        hasLinks
+        && csr!.il!(
+          host,
+          meta!,
+          staging,
+          view,
+          host['hydratedCallback'] !== baseHydrated || host['mountedCallback'] !== baseMounted,
+          () => {
+            if (host['$r'] !== view || !host['$h']) return;
+            _rc(view, staging!, root);
+            view.c = root;
+            host['$dm'] = false;
+            host['$ready'] = true;
+            finishHostHydration(host);
+          },
+        )
+      ) {
         host['$dm'] = true;
         host['$ready'] = false;
       } else {
-        if (typeof linkRes === 'function') linkReconcile = linkRes;
         _rc(view, staging, root);
         view.c = root;
         if (staging.firstChild) host.$b(() => { root.appendChild(staging!); });
@@ -1645,72 +1630,62 @@ function mountHost(
   }
   if (hydrationActive) {
     try {
-      if (shouldFinish) {
-        finishHostHydration(host);
-        linkReconcile?.();
-      }
+      if (shouldFinish) finishHostHydration(host);
     } finally {
       hydrationEnd();
     }
   }
 }
 
-function callWithFlag(el: AotElement, flag: number, fn: AuthoredConnect): void {
-  el['$lf'] |= flag;
-  let cl: void | (() => void), same = 0;
-  try { cl = fn.call(el); same = el['$lf'] & flag; } finally { el['$lf'] &= ~flag; }
-  if (flag === LifeFlag.Connecting && typeof cl === 'function') same ? (el['$cl'] = cl) : cl();
-}
-
-function teardownConnection(el: AotElement, live?: number): void {
-  if (live) el['$lf'] &= ~(LifeFlag.Connected | LifeFlag.Connecting);
+function teardownConnection(el: AotElement, mounted: number): void {
+  const ac = el['$as'], cl = el['$cl'];
+  if (ac) el['$as'] = undefined;
+  if (cl) el['$cl'] = undefined;
+  const lf = el['$lf'], prev = lf & LifeFlag.Unmounting;
+  el['$lf'] = (lf & ~(mounted ? LifeFlag.Mounted | LifeFlag.Mounting | LifeFlag.HasSignal : LifeFlag.HasSignal))
+    | LifeFlag.Unmounting;
+  const unm = mounted && el['unmountedCallback'] !== baseUnmounted;
+  if (!ac && !cl) {
+    if (unm) { try { el['unmountedCallback'](); } finally { if (!prev) el['$lf'] &= ~LifeFlag.Unmounting; } }
+    else if (!prev) el['$lf'] &= ~LifeFlag.Unmounting;
+    return;
+  }
   try {
-    const ac = el['$as'], cl = el['$cl'];
-    if (ac) { el['$as'] = undefined; ac.abort(); }
-    if (cl) { el['$cl'] = undefined; cl(); }
+    if (ac) { try { ac.abort(); } finally { cl?.(); } } else cl!();
   } finally {
-    if (live && el['$lc']?.[1]) callWithFlag(el, LifeFlag.Disconnecting, el['$lc'][1]);
+    if (unm) { try { el['unmountedCallback'](); } finally { if (!prev) el['$lf'] &= ~LifeFlag.Unmounting; } }
+    else if (!prev) el['$lf'] &= ~LifeFlag.Unmounting;
   }
 }
 
-function installLifecycleGate(ctor: CustomElementConstructor): void {
-  const base = AotElement.prototype as unknown as Record<string, AuthoredConnect>;
-  const leaf = ctor.prototype as Record<string, unknown>;
-  const keys = ['connectedCallback', 'disconnectedCallback', 'connectedMoveCallback'] as const;
-  let top: (AuthoredConnect | undefined)[] | undefined;
-  for (
-    let p: Record<string, unknown> | null = leaf;
-    p && p !== (base as unknown);
-    p = Object.getPrototypeOf(p) as Record<string, unknown> | null
-  ) {
-    for (let i = 0; i < 3; i++) {
-      const k = keys[i];
-      if (!hasOwn(p, k)) continue;
-      const cur = p[k] as WrappedCb, orig = cur.$o ?? cur;
-      (top ??= [])[i] ??= orig;
-      if (orig === cur) {
-        const flag = 2 << i;
-        p[k] = Object.assign(function (this: AotElement): void | (() => void) {
-          return this['$lf'] & flag ? orig.call(this) : base[k].call(this);
-        }, { $o: orig });
-      }
-    }
+const baseProto = AotElement.prototype;
+const baseHydrated = baseProto['hydratedCallback'];
+const baseMounted = baseProto['mountedCallback'];
+const baseUnmounted = baseProto['unmountedCallback'];
+
+function runConnectHooks(el: AotElement): void {
+  if (el.$mp === MountPhase.Mounted) {
+    el.$mp = MountPhase.HydrationNotified;
+    el['hydratedCallback']();
   }
-  if (top) leaf.$lc = top;
+  if (el['mountedCallback'] !== baseMounted && !(el['$lf'] & LifeFlag.Mounted) && el['$ce']()) {
+    const lf = el['$lf'], disc = lf & LifeFlag.Unmounting;
+    el['$lf'] = (lf & ~disc) | LifeFlag.Mounted | LifeFlag.Mounting;
+    let cl: void | (() => void), same = 0;
+    try { cl = el['mountedCallback'](); same = el['$lf'] & LifeFlag.Mounting; }
+    finally { el['$lf'] = (el['$lf'] & ~LifeFlag.Mounting) | disc; }
+    if (typeof cl === 'function') same ? (el['$cl'] = cl) : cl();
+  }
 }
 
 function deliverHydration(this: AotElement): void {
   if (!this.$mp) this.$mp = MountPhase.Mounted;
   if (!this['$ra']()) return;
-  const lc = this['$lc'], fn = lc?.[0];
-  if (lc && !fn && this['$ce']()) this['$lf'] |= LifeFlag.Connected;
-  if (this.$mp === MountPhase.Mounted) {
-    this.$mp = MountPhase.HydrationNotified;
-    this['hydratedCallback']();
-  }
-  if (fn && !(this['$lf'] & LifeFlag.Connected) && this['$ce']()) {
-    this['$lf'] |= LifeFlag.Connected;
-    callWithFlag(this, LifeFlag.Connecting, fn);
+  const rl = componentStyleRuntime?.rl;
+  if (rl) {
+    try { runConnectHooks(this); } finally { rl(this); }
+  } else {
+    runConnectHooks(this);
   }
 }
 
@@ -1766,14 +1741,15 @@ export class WebUIElement extends AotElement {
 
   override [FLUSH_UPDATES](): void {
     if (this.$pc) {
-      this.$nh();
+      notifyHydration(this);
       if (!this.isConnected) return;
     }
     super[FLUSH_UPDATES]();
   }
 
-  protected override $dc(): void {
+  override disconnectedCallback(): void {
     if (!this.isConnected && this.$ap) this.$ap &= ~AuthoredPhase.Live;
+    super.disconnectedCallback();
   }
 
   protected override $on(): ReadonlySet<string> {
@@ -1903,7 +1879,7 @@ function activateAotRuntime(phase2?: 1): void {
     if (typeof window < 'u') window.addEventListener?.('webui:hydration-complete', releaseSSRBootstrapState, { once: true });
   }
   const staticHosts = routeWait ? undefined : pendingStaticHosts;
-  if (!routeWait) pendingStaticHosts = undefined;
+  if (staticHosts) pendingStaticHosts = undefined;
 
   // Validate compiled stylesheet requirements (including per-resource strategy bits)
   // before activating any definitions so a missing/mismatched `{ styles }` installer

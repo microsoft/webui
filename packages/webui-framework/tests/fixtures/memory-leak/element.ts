@@ -56,8 +56,7 @@ export class LeakItem extends WebUIElement {
   payload?: LeakPayload;
   onSignalConnect?: (signal: AbortSignal) => (() => void) | void;
 
-  override connectedCallback(): (() => void) | void {
-    super.connectedCallback();
+  protected override mountedCallback(): (() => void) | void {
     if (this.onSignalConnect) return this.onSignalConnect(this.$signal);
   }
 

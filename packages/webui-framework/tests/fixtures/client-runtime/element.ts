@@ -162,20 +162,18 @@ export class TestRuntimeSymmetric extends WebUIElement {
     this.log.push('hydrated');
   }
 
-  override connectedCallback(): () => void {
-    super.connectedCallback();
+  protected override mountedCallback(): () => void {
     const id = this.signals.length + 1;
     const sig = this.$signal;
     this.signals.push(sig);
     sig.addEventListener('abort', () => this.log.push(`abort:${id}`));
     window.addEventListener('webui-sym-ping', () => { this.pings++; }, { signal: sig });
-    this.log.push(`connect:${id}`);
+    this.log.push(`mount:${id}`);
     return () => { this.log.push(`cleanup:${id}`); };
   }
 
-  override disconnectedCallback(): void {
-    this.log.push(`disconnect:sigAborted=${this.$signal.aborted}`);
-    super.disconnectedCallback();
+  protected override unmountedCallback(): void {
+    this.log.push(`unmount:sigAborted=${this.$signal.aborted}`);
   }
 
   override connectedMoveCallback(): void {
@@ -185,19 +183,19 @@ export class TestRuntimeSymmetric extends WebUIElement {
 }
 
 export class TestRuntimeSymmetricSub extends TestRuntimeSymmetric {
-  override connectedCallback(): () => void {
-    this.log.push('sub:connect:before');
-    const baseCleanup = super.connectedCallback();
-    this.log.push('sub:connect:after');
+  protected override mountedCallback(): () => void {
+    this.log.push('sub:mount:before');
+    const baseCleanup = super.mountedCallback();
+    this.log.push('sub:mount:after');
     return () => {
       this.log.push('sub:cleanup');
       baseCleanup();
     };
   }
 
-  override disconnectedCallback(): void {
-    this.log.push('sub:disconnect');
-    super.disconnectedCallback();
+  protected override unmountedCallback(): void {
+    this.log.push('sub:unmount');
+    super.unmountedCallback();
   }
 
   override connectedMoveCallback(): void {

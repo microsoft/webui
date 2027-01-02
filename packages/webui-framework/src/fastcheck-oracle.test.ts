@@ -875,20 +875,18 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
     try {
       class ModelEl extends elMod.WebUIElement {
         hydratedCalls = 0;
-        connectCalls = 0;
-        disconnectCalls = 0;
+        mountCalls = 0;
+        unmountCalls = 0;
         cleanupCalls = 0;
         moveCalls = 0;
         returnsCleanup = true;
         protected override hydratedCallback(): void { this.hydratedCalls++; }
-        override connectedCallback(): void | (() => void) {
-          super.connectedCallback();
-          this.connectCalls++;
+        protected override mountedCallback(): void | (() => void) {
+          this.mountCalls++;
           if (this.returnsCleanup) return () => { this.cleanupCalls++; };
         }
-        override disconnectedCallback(): void {
-          this.disconnectCalls++;
-          super.disconnectedCallback();
+        protected override unmountedCallback(): void {
+          this.unmountCalls++;
         }
         override connectedMoveCallback(): void {
           this.moveCalls++;
@@ -908,7 +906,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
             const Ctor = isLazy ? LazyModelEl : ModelEl;
             const tag = isLazy ? 'fc-life-lazy' : 'fc-life-eager';
             const el = Object.create(Ctor.prototype) as ModelEl & { _connected: boolean };
-            el.hydratedCalls = el.connectCalls = el.disconnectCalls = el.cleanupCalls = el.moveCalls = 0;
+            el.hydratedCalls = el.mountCalls = el.unmountCalls = el.cleanupCalls = el.moveCalls = 0;
             el.returnsCleanup = returnsCleanup;
             el._connected = false;
             Object.defineProperties(el, {
@@ -937,8 +935,8 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
             let authoredLive = false;
             let pendingDestroy = false;
             let expectedHydrated = 0;
-            let expectedConnect = 0;
-            let expectedDisconnect = 0;
+            let expectedMount = 0;
+            let expectedUnmount = 0;
             let expectedCleanup = 0;
             let expectedMove = 0;
             let liveSignal: AbortSignal | undefined;
@@ -959,20 +957,20 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
               }
               if (!authoredLive && connected) {
                 authoredLive = true;
-                expectedConnect++;
+                expectedMount++;
               }
             };
             const assertInvariants = (step: string) => {
               assert.equal(el.hydratedCalls, expectedHydrated, `${step}: hydratedCalls`);
               assert.ok(el.hydratedCalls <= 1, `${step}: hydratedCallback must be at most once`);
-              assert.equal(el.connectCalls, expectedConnect, `${step}: connectCalls`);
-              assert.equal(el.disconnectCalls, expectedDisconnect, `${step}: disconnectCalls`);
+              assert.equal(el.mountCalls, expectedMount, `${step}: mountCalls`);
+              assert.equal(el.unmountCalls, expectedUnmount, `${step}: unmountCalls`);
               assert.equal(el.cleanupCalls, expectedCleanup, `${step}: cleanupCalls`);
               assert.equal(el.moveCalls, expectedMove, `${step}: moveCalls`);
               assert.equal(
-                el.connectCalls - el.disconnectCalls,
+                el.mountCalls - el.unmountCalls,
                 authoredLive ? 1 : 0,
-                `${step}: strict 1:1 connect/disconnect pairing (${el.connectCalls} vs ${el.disconnectCalls})`,
+                `${step}: strict 1:1 mount/unmount pairing (${el.mountCalls} vs ${el.unmountCalls})`,
               );
               if (liveSignal) assert.equal(liveSignal.aborted, false, `${step}: live $signal must stay non-aborted`);
               for (const s of retiredSignals) assert.equal(s.aborted, true, `${step}: retired $signal must be aborted`);
@@ -995,7 +993,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                   if (deferred) {
                     // stays deferred until activateDeferred
                   } else if (mounted) {
-                    if (!authoredLive) { authoredLive = true; expectedConnect++; }
+                    if (!authoredLive) { authoredLive = true; expectedMount++; }
                   } else if (isLazy && !everHydrated) {
                     deferred = true;
                   } else {
@@ -1011,7 +1009,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                   if (authoredLive) {
                     authoredLive = false;
                     if (returnsCleanup) expectedCleanup++;
-                    expectedDisconnect++;
+                    expectedUnmount++;
                   }
                   if (mounted) pendingDestroy = true;
                   break;
@@ -1019,17 +1017,17 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                   if (!connected) break;
                   // Synchronous reparenting: isConnected remains true across disconnectedCallback -> connectedCallback
                   el.disconnectedCallback();
+                  retireSignal();
                   if (authoredLive) {
                     authoredLive = false;
-                    retireSignal();
                     if (returnsCleanup) expectedCleanup++;
-                    expectedDisconnect++;
+                    expectedUnmount++;
                   }
                   el.connectedCallback();
                   if (deferred) {
                     // stays deferred
                   } else if (mounted) {
-                    if (!authoredLive) { authoredLive = true; expectedConnect++; }
+                    if (!authoredLive) { authoredLive = true; expectedMount++; }
                   } else if (isLazy && !everHydrated) {
                     deferred = true;
                   } else {
@@ -1039,7 +1037,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                 case 'moveBefore':
                   if (!connected) break;
                   el.connectedMoveCallback();
-                  if (authoredLive) expectedMove++;
+                  expectedMove++;
                   break;
                 case 'activateDeferred':
                   if (!connected || !deferred) break;
@@ -1052,7 +1050,7 @@ describe('fast-check property oracles (dotWalk UTF-8 .length & <for> reconciliat
                   if (authoredLive) {
                     authoredLive = false;
                     if (returnsCleanup) expectedCleanup++;
-                    expectedDisconnect++;
+                    expectedUnmount++;
                   }
                   mounted = false;
                   deferred = false;

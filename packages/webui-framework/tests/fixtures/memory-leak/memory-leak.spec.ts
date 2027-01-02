@@ -339,7 +339,7 @@ test.describe('WeakRef memory-leak gate (--expose-gc)', () => {
     ).toBe(0);
   });
 
-  test('12. connectedCallback() $signal window listeners and returned cleanup closures retain zero hosts, signals, or payloads', async ({ page }) => {
+  test('12. mountedCallback() $signal window listeners and returned cleanup closures retain zero hosts, signals, or payloads', async ({ page }) => {
     const res = await page.evaluate(() =>
       window.__leakHarness.runSignalAndCleanupScenario(500),
     );

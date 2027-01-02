@@ -17,6 +17,7 @@ import {
   prepareComponentStyleRoots,
   prepareTemplateLinkStyles,
   promotedComponentLinkSheet,
+  reconcileTemplateLinkStyles,
   setLinkGuardHook,
   templateMayContainAuthorStyles,
   templateMayContainLinkStyles,
@@ -60,6 +61,7 @@ export function installLinkStylesRuntime(): void {
   runtime.ps = prepareComponentStyleLinks;
   runtime.hl = templateMayContainLinkStyles;
   runtime.il = installAotTemplateLinkStyles;
+  runtime.rl = reconcileTemplateLinkStyles;
   if (typeof window < 'u' && typeof window.addEventListener === 'function') {
     window.__webuiPrepareResources = prepareComponentStyleRoots;
     window.__webuiPreloadStyles = preloadComponentAssetStyles;

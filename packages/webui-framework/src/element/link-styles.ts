@@ -22,6 +22,7 @@ export {
 } from './sheet-adopt.js';
 import {
   finishRenderWork,
+  invokeRenderCallback,
   MOUNT_WORK,
   queueRenderWork,
   renderWork,
@@ -92,7 +93,7 @@ export type DeferredContentCallbacks = readonly [
   settled?: () => void,
   run?: (append: () => void) => void,
   failed?: (error: Error) => void,
-  onAdopted?: (reconcile: () => void) => void,
+  onAdopted?: (reconcile: () => boolean) => void,
   beforeAppend?: () => void,
   afterAppend?: () => void,
 ];
@@ -150,6 +151,8 @@ export function setLinkGuardHook(hook?: LinkGuardHook): void {
 const templateLinkStyles = new WeakMap<TemplateBlockMeta, TemplateLinkStyleState>();
 const activeStyleMounts = new WeakMap<ShadowRoot, (discardRoot?: boolean) => void>();
 const activeComponentGuards = new WeakMap<HTMLElement, Set<ComponentGuardCancel>>();
+const linkReconcilers = new WeakMap<HTMLElement, () => boolean>();
+let anyLinkReconciler = false;
 const authorStyleTemplates = new WeakMap<TemplateMeta, boolean>();
 /**
  * Per-Document state for compiler-owned component links, keyed by resolved
@@ -230,14 +233,13 @@ export function preloadComponentAssetStyles(
     || (priority === 'low' && waitForLoad(() => { void preloadComponentAssetStyles(hrefs, priority); }))
   ) return;
 
-  const preloads = (speculativeStylesheetPreloads ??= new Map());
+  const preloads = speculativeStylesheetPreloads ??= new Map();
   const headHrefs = [...(document.head.querySelectorAll?.<HTMLLinkElement>('link[rel="preload"][as="style"]') ?? [])]
     .map(l => resolveHref(l.href));
   let pending: Promise<LinkStyleFailure | undefined>[] | undefined;
   for (const raw of hrefs) {
     if (!raw) continue;
-    const href = resolveAsset(raw);
-    const existing = preloads.get(href);
+    const href = resolveAsset(raw), existing = preloads.get(href);
     if (existing) { (pending ??= []).push(existing.r); continue; }
     if (headHrefs.includes(href)) continue;
 
@@ -299,12 +301,11 @@ export function tryAppendNativeComponentLink(
   id: string,
   resource: { href: string; base?: string },
 ): HTMLLinkElement | null | false {
-  const owner = target.ownerDocument;
-  const href = resolveAsset(resource.href, owner, resource);
+  const owner = target.ownerDocument, href = resolveAsset(resource.href, owner, resource);
   const record = componentLinkRecords.get(owner)?.get(href);
   if (!record?.m || !record.u) return false;
   const link = appendLinkResource(owner, target, id, href, null);
-  return link.href === href && link.sheet !== null && !speculativeStylesheetPreloads?.has(href) ? null : link;
+  return link.href === href && link.sheet && !speculativeStylesheetPreloads?.has(href) ? null : link;
 }
 
 /**
@@ -317,7 +318,7 @@ export function installComponentLinkStyles(
   flags = 0,
   timingStartedAt = performanceNow(),
 ): void {
-  if (links.length === 0 || !supportsConstructableStylesheets()) return;
+  if (!links.length || !supportsConstructableStylesheets()) return;
 
   const preloads: SpeculativeStylesheetPreload[] = [];
   for (const link of links) {
@@ -415,32 +416,37 @@ export function templateMayContainLinkStyles(meta: TemplateBlockMeta): boolean {
   return getTemplateLinkStyleState(meta) !== NO_LINK_STYLE_STATE;
 }
 
+/** Run any retained warm Shadow `<link>` reconciler after a host's lifecycle hooks finish. */
+export function reconcileTemplateLinkStyles(host: HTMLElement): void {
+  if (!anyLinkReconciler) return;
+  const fn = linkReconcilers.get(host);
+  if (fn?.()) linkReconcilers.delete(host);
+}
+
 /** AOT adapter for `installTemplateLinkStyles` — collects view listener targets and wires render-work hooks. */
 export function installAotTemplateLinkStyles(
   host: HTMLElement & AotHost,
   meta: TemplateMeta,
   staging: DocumentFragment | Element,
   view: AotView,
+  hasHook: boolean,
   onCommit: () => void,
-): boolean | (() => void) {
+): boolean {
   const ls = view.ls;
   const targets = ls ? view.t.concat((Array.isArray(ls) ? ls : [ls]).map(l => l?.t as Node)) : view.t;
-  let reconcile: (() => void) | undefined;
   const hs = host as unknown as { $r?: AotView | null; $h?: boolean };
   const doneWork = (): void => { finishRenderWork(host, MOUNT_WORK); };
-  const failWork = (e: unknown): void => { renderWork?.x(host, e); };
   return installTemplateLinkStyles(host, meta, host.shadowRoot, staging, targets, [
     () => { queueRenderWork(host, MOUNT_WORK); },
     doneWork,
-    (append) => {
-      const rw = renderWork, prev = rw?.n(host);
-      try { host.$b(append); } catch (e) { failWork(e); doneWork(); throw e; } finally { rw?.l(host, prev); }
-    },
-    failWork,
-    (fn) => { reconcile = fn; },
+    (append) => invokeRenderCallback(host, () => {
+      try { host.$b(append); } catch (e) { doneWork(); throw e; }
+    }),
+    (e) => { renderWork?.x(host, e); },
+    hasHook ? (fn) => { anyLinkReconciler = true; linkReconcilers.set(host, fn); } : undefined,
     () => { if (hs.$r === view && hs.$h) view.up(host, view, void 0, void 0, false, true); },
     onCommit,
-  ]) || reconcile || false;
+  ]);
 }
 
 /**
@@ -461,16 +467,28 @@ export function installTemplateLinkStyles(
   activeStyleMounts.get(shadowRoot)?.();
   const state = getTemplateLinkStyleState(meta);
   let nativeOnly = targets.some(node => links.includes(node as HTMLLinkElement));
+  const loadKey = (l: HTMLLinkElement): string =>
+    [+l.disabled, l.rel, l.href, l.media, l.type, l.crossOrigin, l.integrity, l.referrerPolicy].join('\0');
   const sheets = state.sh;
   if (!nativeOnly && sheets && !hasAuthorStyle(shadowRoot, stagingRoot)) {
     if (sheets.length === links.length && adoptPreparedSheets(shadowRoot, sheets)) {
       deactivatePromotedLinks(links);
-      cbs?.[4]?.(() => {
-        if (!shadowRoot.querySelector('style')) return;
-        shadowRoot.adoptedStyleSheets = shadowRoot.adoptedStyleSheets.filter(s => !sheets.includes(s));
-        deactivatePromotedLinks(links, false);
-        installComponentLinkStyles(host, shadowRoot, links, COMPONENT_LINKS_NO_SHARE);
-      });
+      if (cbs?.[4]) {
+        const snap = links.map(loadKey);
+        cbs[4](() => {
+          const adopted = shadowRoot.adoptedStyleSheets, live = links.filter(l => l.parentNode === shadowRoot);
+          if (
+            !shadowRoot.querySelector('style')
+            && sheets.every(s => adopted.includes(s))
+            && live.length === links.length
+            && live.every((l, i) => loadKey(l) === snap[i])
+          ) return false;
+          shadowRoot.adoptedStyleSheets = adopted.filter(s => !sheets.includes(s));
+          deactivatePromotedLinks(live, false);
+          installComponentLinkStyles(host, shadowRoot, live, COMPONENT_LINKS_NO_SHARE);
+          return true;
+        });
+      }
       return false;
     }
     nativeOnly = true;
@@ -499,9 +517,6 @@ export function installTemplateLinkStyles(
     finishMount(false, reportStylesheetFailure(host, result?.href || links[i].href, result?.r));
   };
 
-  const loadKey = (l: HTMLLinkElement): string =>
-    [+l.disabled, l.rel, l.href, l.type, l.crossOrigin, l.integrity, l.referrerPolicy].join('\0');
-
   function finishMount(reconcileLinks: boolean, failure?: Error): void {
     const finish = (): void => {
       if (failure) cbs?.[3]?.(failure);
@@ -509,7 +524,6 @@ export function installTemplateLinkStyles(
         const loadKeys = reconcileLinks ? links.map(loadKey) : undefined;
         cbs?.[5]?.();
         if (loadKeys) {
-          let rearmed = false;
           for (let i = 0; i < links.length; i++) {
             const l = links[i];
             if (loadKeys[i] === loadKey(l)) continue;
@@ -518,9 +532,8 @@ export function installTemplateLinkStyles(
             if (!requiresNativeLoad(l)) continue;
             remaining++;
             addLinkListener(l, i, listeners, settle, fail);
-            rearmed = true;
           }
-          if (rearmed) return;
+          if (remaining) return;
         }
         contentAppended = true;
         while (stagingRoot.firstChild) shadowRoot!.appendChild(stagingRoot.firstChild);
@@ -566,15 +579,13 @@ export function cancelTemplateLinkStyleMount(
   root: ShadowRoot | null,
   host?: HTMLElement,
 ): boolean {
-  const set = host ? activeComponentGuards.get(host) : undefined;
-  if (set) {
-    activeComponentGuards.delete(host!);
-    for (const fn of set) fn();
+  if (host) {
+    if (anyLinkReconciler) linkReconcilers.delete(host);
+    const set = activeComponentGuards.get(host);
+    if (set) { activeComponentGuards.delete(host); for (const fn of set) fn(); }
   }
-  const cancel = root ? activeStyleMounts.get(root) : undefined;
-  if (!cancel) return false;
-  cancel(true);
-  return true;
+  const cancel = root && activeStyleMounts.get(root);
+  return !!cancel && (cancel(true), true);
 }
 
 /**
@@ -591,6 +602,7 @@ export function rewriteCssUrls(
   if (!/\\|(?:url|image-set)\(/i.test(cssText)) return cssText;
   const ch = (k: number): number => cssText.charCodeAt(k);
   const isQ = (c: number): boolean => c === 34 || c === 39;
+  const fn = (k: number, n: string): boolean => ch(k + n.length) === 40 && matchesAsciiLower(cssText, k, n);
   const len = cssText.length;
   let quote = 0, output = '', copiedThrough = 0;
   for (let i = 0; i < len; i++) {
@@ -609,13 +621,11 @@ export function rewriteCssUrls(
     if (code === 92) return;
     const prev = i ? ch(i - 1) : 0, lo = prev | 32;
     if (prev >= 128 || prev === 45 || prev === 95 || (prev >= 48 && prev <= 57) || (lo >= 97 && lo <= 122)) continue;
-    const fn = (n: string): boolean => ch(i + n.length) === 40 && matchesAsciiLower(cssText, i, n);
-    if (fn('image-set') || fn('-webkit-image-set')) return;
-    if (!fn('url')) continue;
+    if (fn(i, 'image-set') || fn(i, '-webkit-image-set')) return;
+    if (!fn(i, 'url')) continue;
 
     let cur = i + 4;
-    const skipWs = (): void => { while (isAsciiWhitespace(ch(cur))) cur++; };
-    skipWs();
+    while (isAsciiWhitespace(ch(cur))) cur++;
     const q = ch(cur), quoted = isQ(q);
     const valueStart = quoted ? ++cur : cur;
     while (cur < len) {
@@ -629,7 +639,7 @@ export function rewriteCssUrls(
     let valueEnd = cur;
     if (quoted) {
       cur++;
-      skipWs();
+      while (isAsciiWhitespace(ch(cur))) cur++;
       if (ch(cur) !== 41) return;
     } else {
       while (valueEnd > valueStart && isAsciiWhitespace(ch(valueEnd - 1))) valueEnd--;
@@ -674,28 +684,22 @@ function removeStylesheetPreloads(state: TemplateLinkStyleState): void {
 }
 
 function warmStylesheet(
-  descriptor: TemplateStylesheetDescriptor,
+  d: TemplateStylesheetDescriptor,
   state: TemplateLinkStyleState,
   priority?: RequestPriority,
 ): Promise<LinkStyleFailure | undefined> {
-  const href = resolveHref(descriptor.href);
-  const fallbackReason = unsupportedLinkReason(descriptor);
-  const speculative = speculativeStylesheetPreloads?.get(href);
-  const track = (link: HTMLLinkElement, startedAt: number): void => {
-    (state.p ??= []).push(link);
-    const record = componentLinkRecordFor(document, link.href);
-    if (startedAt < record.t) record.t = startedAt;
+  const href = resolveHref(d.href), r = unsupportedLinkReason(d), sp = speculativeStylesheetPreloads?.get(href);
+  const track = (l: HTMLLinkElement, t: number): void => {
+    (state.p ??= []).push(l);
+    const rec = componentLinkRecordFor(document, l.href);
+    if (t < rec.t) rec.t = t;
   };
-  if (!fallbackReason && speculative && descriptor.co === null && !descriptor.int && !descriptor.rp) {
-    speculative.c = true;
-    track(speculative.l, speculative.t);
-    return speculative.r;
-  }
-  if (speculative && !speculative.c) releaseStylesheetPreload(speculative.l);
-  if (fallbackReason) return Promise.resolve({ href, r: fallbackReason });
-  const preload = createStylesheetPreload(href, descriptor, priority);
-  track(preload, performanceNow());
-  return awaitPreloadLink(preload, r => (r ? { href, r } : undefined));
+  if (!r && sp && d.co === null && !d.int && !d.rp) return (sp.c = true, track(sp.l, sp.t), sp.r);
+  if (sp && !sp.c) releaseStylesheetPreload(sp.l);
+  if (r) return Promise.resolve({ href, r });
+  const l = createStylesheetPreload(href, d, priority);
+  track(l, performanceNow());
+  return awaitPreloadLink(l, f => (f ? { href, r: f } : undefined));
 }
 
 function createStylesheetPreload(
@@ -718,10 +722,10 @@ function createStylesheetPreload(
 }
 
 function releaseStylesheetPreload(preload: HTMLLinkElement): void {
-  const speculative = speculativeStylesheetPreloads?.get(preload.href);
-  if (speculative?.l === preload) {
-    clearTimeout(speculative.tm);
-    speculativeStylesheetPreloads?.delete(preload.href);
+  const sp = speculativeStylesheetPreloads?.get(preload.href);
+  if (sp?.l === preload) {
+    clearTimeout(sp.tm);
+    speculativeStylesheetPreloads!.delete(preload.href);
   }
   preload.remove();
 }
@@ -745,9 +749,9 @@ function unsupportedLinkReason(
   return inl || dis || ttl || uns || badTyp || badRp ? 'native' : undefined;
 }
 
-function resolveHref(href: string, base: string = document.baseURI): string {
+function resolveHref(href: string): string {
   try {
-    return new URL(href, base).href;
+    return new URL(href, document.baseURI).href;
   } catch {
     return href;
   }
@@ -795,9 +799,8 @@ function unlistenLinks(links: readonly HTMLLinkElement[], listeners: (EventListe
 }
 
 function requiresNativeLoad(link: HTMLLinkElement): boolean {
-  if (!isStylesheetLink(link) || link.disabled) return false;
-  const type = link.type.toLowerCase();
-  return !type || type === 'text/css';
+  const type = isStylesheetLink(link) && !link.disabled ? link.type.toLowerCase() : null;
+  return type === '' || type === 'text/css';
 }
 
 function isStylesheetLink(link: HTMLLinkElement): boolean {
@@ -888,25 +891,21 @@ function promoteLink(
 
 /** Build a sheet from a native load already authorized by the caller. */
 function constructReadableSheet(link: HTMLLinkElement, media?: string): CSSStyleSheet | undefined {
-  const nativeSheet = link.sheet;
-  if (!nativeSheet) return undefined;
   let rules: CSSRuleList;
-  try { rules = nativeSheet.cssRules; } catch { return undefined; }
+  try { rules = link.sheet!.cssRules; } catch { return; }
   const rewritten = new Array<string>(rules.length);
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
-    if (rule.type === CSS_IMPORT_RULE) return undefined;
+    if (rule.type === CSS_IMPORT_RULE) return;
     const cssText = rewriteCssUrls(rule.cssText, link.href);
-    if (cssText === undefined) return undefined;
+    if (cssText === undefined) return;
     rewritten[i] = cssText;
   }
   try {
     const sheet = new CSSStyleSheet(media ? { baseURL: link.href, media } : { baseURL: link.href });
     sheet.replaceSync(rewritten.join('\n'));
     return sheet;
-  } catch {
-    return undefined;
-  }
+  } catch {}
 }
 
 function hasUnredirectedNativeTiming(
@@ -939,9 +938,8 @@ function installGuard(host: HTMLElement, root: ShadowRoot): InstalledGuard {
   const s = createNonced(document, 'style');
   s.textContent = GUARD_CSS;
   root.prepend(s);
-  let e = false;
+  let e = false, rel: (() => void) | undefined;
   try { e = !!s.sheet?.cssRules.length; } catch {}
-  let rel: (() => void) | undefined;
   if (!e) {
     const hs = host.style, had = host.hasAttribute('style'), imp = 'important';
     const g = (p: string, v: string) => {
@@ -954,7 +952,7 @@ function installGuard(host: HTMLElement, root: ShadowRoot): InstalledGuard {
       };
     };
     const a = g('transition-property', 'none'), b = g('visibility', 'hidden');
-    rel = () => { b(); a(); if (!had && host.getAttribute('style') === '') host.removeAttribute('style'); };
+    rel = () => { b(); a(); if (!had && !host.getAttribute('style')) host.removeAttribute('style'); };
   }
   return { e, s, r: () => { s.remove(); rel?.(); } };
 }

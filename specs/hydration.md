@@ -87,52 +87,54 @@ callbacks resume on an explicit flush or reconnect. Hydration notification is
 latched only when `hydratedCallback` is entered, separately from DOM mount
 completion.
 
-### Symmetric component lifecycle, `$signal`, and cleanup return
+### Symmetric post-hydration lifecycle (`mountedCallback` / `unmountedCallback`), `$signal`, and cleanup return
 
-`AotElement.define(tagName)` inspects the prototype chain up to
-`AotElement.prototype` once at registration time. Classes that do not override
-`connectedCallback`, `disconnectedCallback`, or `connectedMoveCallback` remain
-untouched on the base prototype (zero per-instance overhead and zero wrapper
-dispatch). When a class (or any intermediate superclass) overrides one or more
-of those hooks, `define()` installs a thin re-entrancy-guarded gate on each
-overriding prototype level (preserving multi-level `super.*` chains regardless
-of `.define()` order) with the following contract:
+Native `connectedCallback()`, `disconnectedCallback()`, and
+`connectedMoveCallback()` remain standard unwrapped Custom Elements callbacks
+with zero prototype patching (preserving pre-`super.connectedCallback()`
+ordering, multi-level `super.*` chains, and direct `customElements.define()`
+registration). For post-hydration connection-scoped work, `AotElement` provides
+symmetric lifecycle hooks and lazy teardown primitives with zero per-instance
+allocation when unused:
 
-- **Post-hydration, symmetric `connectedCallback()`:** Authored
-  `connectedCallback()` runs only after the element is connected and hydrated
-  (synchronously during client mount or eager SSR hydration; deferred until
-  activation on lazy, ancestor-barrier, streamed, or stylesheet-gated mounts),
-  and re-runs symmetrically on every subsequent reconnection (same-turn
-  coalesced reconnect, post-`$destroy()` remount, and synchronous
-  `insertBefore()` reparenting). Existing `super.connectedCallback()` calls are
-  idempotent no-ops during gated invocation.
+- **Post-hydration, symmetric `mountedCallback(): void | (() => void)`:** Runs
+  only after the element is connected and hydrated (synchronously during client
+  mount or eager SSR hydration; deferred until activation on lazy,
+  ancestor-barrier, streamed, or stylesheet-gated mounts), and re-runs
+  symmetrically on every subsequent reconnection (same-turn coalesced
+  reconnect, post-`$destroy()` remount, and synchronous `insertBefore()`
+  reparenting).
 - **Once-ever `hydratedCallback()`:** Runs once per instance immediately before
-  the first authored `connectedCallback()` (never re-run on reconnect).
-- **Strict 1:1 pairing for teardown:** Authored `disconnectedCallback()` runs
-  only if authored connection setup was live (never unpaired on detach of an
-  unhydrated/deferred element, and also paired on explicit imperative
-  `$destroy()` while live).
+  the first `mountedCallback()` (never re-run on reconnect).
+- **Strict 1:1 pairing for `unmountedCallback()`:** Runs on disconnect (including
+  `insertBefore()` reparenting) or imperative `$destroy()` only when
+  `mountedCallback()` ran for the retiring connection (never unpaired on detach
+  of an unhydrated/deferred element).
 - **Lazy `$signal: AbortSignal` and optional cleanup return:** Reading
   `this.$signal` while connected lazily allocates one `AbortController` per
   connection (zero allocation when unused); reading it while detached or
-  disconnecting returns a shared pre-aborted `AbortSignal`. Returning a
-  `() => void` cleanup function from `connectedCallback()` registers per-connection
-  teardown (invoked immediately if the element self-detached during
-  `connectedCallback()`). On disconnect or `$destroy()`, teardown executes in
-  deterministic order: abort `$signal` -> invoke returned cleanup -> invoke
-  authored `disconnectedCallback()` -> run framework teardown (each protected
-  by `try`/`finally`).
-- **Atomic `moveBefore()` / `connectedMoveCallback()`:** Atomic moves do not
-  abort `$signal`, do not run returned cleanup, and do not fire
-  `disconnectedCallback()`/`connectedCallback()`. Authored
-  `connectedMoveCallback()` runs only when the connection is live; deferred
-  elements still recheck their ancestor hydration barrier.
+  unmounting returns a fresh pre-aborted `AbortSignal` (avoiding global
+  listener retention). Returning a `() => void` cleanup function from
+  `mountedCallback()` registers per-connection teardown (invoked immediately if
+  the element self-detached during `mountedCallback()`). On every disconnect
+  (including `insertBefore()` reparenting) or `$destroy()`, teardown captures
+  and clears `$signal`/cleanup slots before invoking user callbacks and
+  executes in deterministic order: abort `$signal` -> invoke returned cleanup
+  -> invoke `unmountedCallback()` -> run framework teardown (each protected by
+  `try`/`finally`; synchronous re-attach inside `unmountedCallback()` skips
+  stale disconnect bookkeeping).
+- **Atomic `moveBefore()` / `connectedMoveCallback()`:** Atomic moves preserve
+  `$signal` and returned cleanup without firing `unmountedCallback()` or
+  `mountedCallback()`, while deferred elements still recheck their ancestor
+  hydration barrier.
 - **Shadow `<link>` promotion fast path:** Warm instances (`#2..N`) of Shadow
   DOM `<link>` templates synchronously adopt promoted constructable sheets even
-  when the class overrides `hydratedCallback()` or `connectedCallback()`. If
-  authored lifecycle imperatively appends a `<style>` element to `shadowRoot`,
-  post-hydration reconciliation reverts adoption and falls back to native
-  `<link>` cascade order.
+  when the class overrides `hydratedCallback()` or `mountedCallback()`. For
+  classes with such hooks, a retained reconciler runs in `finally` after every
+  connection and reverts adoption back to native `<link>` cascade order if
+  author code appends an inline `<style>`, replaces `adoptedStyleSheets`, or
+  mutates/removes a template `<link>` (classes without lifecycle hooks skip
+  reconciler allocation and DOM scans completely).
 
 Captured pre-upgrade own properties survive constructor defaults and initial
 attribute reactions. An explicit property assignment after upgrade supersedes

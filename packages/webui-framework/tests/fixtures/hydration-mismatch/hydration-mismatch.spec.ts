@@ -49,12 +49,12 @@ test.describe('hydration-mismatch (#379)', () => {
     warnings.filter((w) => w.includes(MISMATCH) && w.includes(`<${tag}>`));
 
   test('warns exactly once per pre-ready timing and stays silent otherwise', async () => {
-    await expect.poll(() => warnings.filter((w) => w.includes(MISMATCH)).length).toBe(2);
+    await expect.poll(() => warnings.filter((w) => w.includes(MISMATCH)).length).toBe(3);
 
     expect(warningsFor('mismatch-field-default')).toHaveLength(1);
     expect(warningsFor('mismatch-constructor')).toHaveLength(1);
+    expect(warningsFor('mismatch-before-super')).toHaveLength(1);
 
-    expect(warningsFor('mismatch-before-super')).toHaveLength(0);
     expect(warningsFor('mismatch-after-super')).toHaveLength(0);
     expect(warningsFor('mismatch-deferred')).toHaveLength(0);
     expect(warningsFor('mismatch-seeded')).toHaveLength(0);
@@ -103,7 +103,7 @@ test.describe('hydration-mismatch (#379)', () => {
     await page.waitForFunction(() =>
       (document.querySelector('mismatch-whitespace'))?.matches(':defined') === true);
     // Wait for the existing genuine-mismatch diagnostic's asynchronous module.
-    await expect.poll(() => warnings.filter((warning) => warning.includes(MISMATCH)).length).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => warnings.filter((warning) => warning.includes(MISMATCH)).length).toBeGreaterThanOrEqual(3);
 
     const title = '\n      Downloads\n    ';
     const details = '\n              Open file\n            ';
@@ -162,7 +162,7 @@ test.describe('hydration-mismatch (#379)', () => {
       identity: true,
     });
     expect(warnings.filter((warning) => warning.includes('<mismatch-whitespace>'))).toEqual([]);
-    expect(warnings.filter((warning) => warning.includes(MISMATCH))).toHaveLength(2);
+    expect(warnings.filter((warning) => warning.includes(MISMATCH))).toHaveLength(3);
     expect(errors).toEqual([]);
 
     const created = await page.evaluate(() => {
@@ -228,7 +228,7 @@ test.describe('hydration-mismatch (#379)', () => {
     });
     await page.goto('/hydration-mismatch/fixture.html');
     await expect.poll(() => mismatches.length).toBe(1);
-    expect(mismatches[0]).toContain('"details" changed before hydration');
+    expect(mismatches[0]).toContain('"details" changed at or before super.connectedCallback()');
     const state = await page.locator('mismatch-whitespace').evaluate((host) =>
       (host as HTMLElement & { details: string }).details);
     expect(state).toBe('Client override');
@@ -237,7 +237,7 @@ test.describe('hydration-mismatch (#379)', () => {
   });
 
   test('SSR DOM is trusted, not reconciled, for pre-ready mismatches', async ({ page }) => {
-    for (const tag of ['mismatch-field-default', 'mismatch-constructor']) {
+    for (const tag of ['mismatch-field-default', 'mismatch-constructor', 'mismatch-before-super']) {
       // Conditional content stays absent (server rendered it empty).
       expect(await page.locator(`${tag} .content`).count()).toBe(0);
       // Bound attribute keeps the server value, not the client "3".
@@ -254,8 +254,8 @@ test.describe('hydration-mismatch (#379)', () => {
     expect(await page.locator('mismatch-field-default .content').count()).toBe(0);
   });
 
-  test('connectedCallback (before or after super) and deferred assignments update the DOM', async ({ page }) => {
-    for (const tag of ['mismatch-before-super', 'mismatch-after-super', 'mismatch-deferred']) {
+  test('post-super and deferred assignments update the DOM', async ({ page }) => {
+    for (const tag of ['mismatch-after-super', 'mismatch-deferred']) {
       await expect(page.locator(`${tag} .content`)).toHaveText('CONTENT');
       expect(await page.locator(`${tag} .box`).getAttribute('data-value')).toBe('3');
     }
@@ -318,7 +318,7 @@ test.describe('hydration-mismatch (#379)', () => {
   });
 
   test('an empty true SSR body stays silent and reacts to later body-only writes', async ({ page }) => {
-    await expect.poll(() => warnings.filter((warning) => warning.includes(MISMATCH)).length).toBe(2);
+    await expect.poll(() => warnings.filter((warning) => warning.includes(MISMATCH)).length).toBe(3);
     await expect(page.locator('mismatch-seeded .empty-body')).toHaveText('');
     expect(warningsFor('mismatch-seeded')).toHaveLength(0);
     await page.locator('mismatch-seeded').evaluate((host) => {

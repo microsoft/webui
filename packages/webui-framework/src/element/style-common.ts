@@ -188,12 +188,9 @@ export function collectRootLinkHrefs(
   const { closures, resources } = catalogFor(owner);
   let hrefs: Set<string> | undefined;
   for (const root of roots) {
-    const closure = closures.get(root);
-    if (closure) {
-      for (const id of closure) {
-        const resource = resources.get(id);
-        if (resource?.kind === 'link') (hrefs ??= new Set()).add(resource.href);
-      }
+    for (const id of closures.get(root) ?? []) {
+      const r = resources.get(id);
+      if (r?.kind === 'link') (hrefs ??= new Set()).add(r.href);
     }
   }
   return hrefs && [...hrefs];
@@ -503,16 +500,10 @@ export function installOrderedElements(
       if (anchor?.parentNode !== scope) continue;
     }
     for (; start < end; start++) {
-      const id = closure[start];
-      if (hasCompactId(state.i, id)) continue;
-      const resource = catalog.resources.get(id);
-      if (!resource) continue;
-      const element = append(id, resource, anchor ?? null, !linkElements);
+      const id = closure[start], resource = !hasCompactId(state.i, id) && catalog.resources.get(id);
+      const element = resource && append(id, resource, anchor ?? null, !linkElements);
       if (!element) continue;
-      if (cached) {
-        cached.c++;
-        cached.m.set(id, element);
-      }
+      if (cached) { cached.c++; cached.m.set(id, element); }
       if (resource.kind === 'link') linkElements?.push(element as HTMLLinkElement);
       markResourceInstalled(state, id, resource, element);
     }

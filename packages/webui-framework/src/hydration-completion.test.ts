@@ -115,12 +115,7 @@ Object.defineProperties(globalThis, {
 
 const { AotElement, registerAotTemplates, startRuntime } = await import('./element.js');
 const { _vw } = await import('./element/dom.js');
-const {
-  __resetLazyHydrationContractForTests,
-  LAZY_HYDRATION_ACTIVATE,
-  LAZY_HYDRATION_VIEWPORT,
-  registerLazyHydrationCoordinator,
-} = await import('./lazy-hydration-contract.js');
+const { LAZY_HYDRATION_ACTIVATE } = await import('./lazy-hydration-contract.js');
 const { resetStreamingModeForTests } = await import('./streaming-mode.js');
 const { abandonDeferredElement } = await import('./streaming-cleanup.js');
 const contract = await import('./render-completion-contract.js');
@@ -132,15 +127,15 @@ const {
   whenHydrated,
 } = await import('./hydration-completion.js');
 
-registerLazyHydrationCoordinator({
-  supportsLazyHydration: () => true,
-  observe: () => {},
-  observeStreamed: () => {},
-  disconnect: () => {},
-  isStreamedActivation: () => false,
-});
-
 class TemplateElement extends AotElement {
+  protected $sd(): boolean { return false; }
+  override connectedCallback(): void {
+    if (!this.$hydrated && !this.$deferredSSR && (this.shadowRoot || this.firstChild) && this.$sd()) {
+      this.$deferredSSR = true;
+      return;
+    }
+    super.connectedCallback();
+  }
   $activateDeferredSSR(): void {
     (this as unknown as Record<symbol, (s: unknown) => void>)[LAZY_HYDRATION_ACTIVATE](undefined);
   }
@@ -202,7 +197,6 @@ mockDocument.readyState = 'loading';
 (mockWindow.__webui as { _ls?: unknown })._ls = lazyScriptState;
 
 test.after(() => {
-  __resetLazyHydrationContractForTests();
   for (const [name, desc] of [
     ['HTMLElement', savedHtml],
     ['Element', savedElement],
@@ -334,9 +328,13 @@ test('whenHydrated validates callback, resolves already-hydrated elements asynch
 });
 
 test('whenHydrated passively awaits deferred SSR hydration and survives synchronous moves', async () => {
-  registerTemplateData({ 'hyd-deferred': { v: 8, h: '', l: [0], wp: LAZY_HYDRATION_VIEWPORT } });
+  registerTemplateData({ 'hyd-deferred': { v: 8, h: '', l: [0] } });
+  let allowHydrate = false;
   class HydDeferred extends TemplateElement {
     hydratedCount = 0;
+    protected override $sd(): boolean {
+      return !allowHydrate;
+    }
     protected override hydratedCallback(): void {
       this.hydratedCount++;
     }
@@ -367,6 +365,7 @@ test('whenHydrated passively awaits deferred SSR hydration and survives synchron
   await Promise.resolve();
   assert.equal(settled, false, 'synchronous move must not cancel pending whenHydrated');
 
+  allowHydrate = true;
   el.activateNow();
   await plainWait;
   assert.equal(settled, true);
@@ -541,8 +540,10 @@ test('whenHydrated handles lazy-script failures, retries, shadow composedPath, a
   await assert.rejects(whenHydrated(termChild), err => err === termErr);
 
   // Already-upgraded child behind failed undefined ancestor rejects immediately.
-  registerTemplateData({ 'hyd-inner-upgraded': { v: 8, h: '', wp: LAZY_HYDRATION_VIEWPORT } });
-  class HydInnerUpgraded extends TemplateElement {}
+  registerTemplateData({ 'hyd-inner-upgraded': { v: 8, h: '' } });
+  class HydInnerUpgraded extends TemplateElement {
+    protected override $sd(): boolean { return true; }
+  }
   HydInnerUpgraded.define('hyd-inner-upgraded');
   const innerUpgraded = new HydInnerUpgraded();
   (innerUpgraded as unknown as MockElement).localName = 'hyd-inner-upgraded';
@@ -576,8 +577,9 @@ test('whenHydrated handles lazy-script failures, retries, shadow composedPath, a
   assert.equal(await siblingWait, 'sibling-ok');
 
   // Sibling lazyerror on owner must not reject an already-defined child waiting behind a barrier.
-  registerTemplateData({ 'hyd-barrier-child': { v: 8, h: '', l: [0], wp: LAZY_HYDRATION_VIEWPORT } });
+  registerTemplateData({ 'hyd-barrier-child': { v: 8, h: '', l: [0] } });
   class HydBarrierChild extends TemplateElement {
+    protected override $sd(): boolean { return true; }
     activate(): void { this.$activateDeferredSSR(); }
   }
   HydBarrierChild.define('hyd-barrier-child');
@@ -733,8 +735,9 @@ test('whenHydrated handles late upgrades, GC, non-HTML/invalid hyphenated tags, 
 
   // Registered constructor does not mark an unupgraded sibling as already hydrated,
   // and failed upgrades (including throwing after super(), where :defined is false) reject with InvalidStateError.
-  registerTemplateData({ 'hyd-mid-define': { v: 8, h: '', l: [0], wp: LAZY_HYDRATION_VIEWPORT } });
+  registerTemplateData({ 'hyd-mid-define': { v: 8, h: '', l: [0] } });
   class HydMidDefine extends TemplateElement {
+    protected override $sd(): boolean { return true; }
     activate(): void { this.$activateDeferredSSR(); }
   }
   HydMidDefine.define('hyd-mid-define');
@@ -862,9 +865,11 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
     abandonDeferredElement(unupgradedStreamed);
     await assert.rejects(unupgradedStreamWait, { name: 'InvalidStateError' });
 
-    class HydStreamStatic extends TemplateElement {}
+    class HydStreamStatic extends TemplateElement {
+      protected override $sd(): boolean { return true; }
+    }
     HydStreamStatic.define('hyd-stream-static');
-    registerTemplateData({ 'hyd-stream-static': { v: 8, h: '', l: [0], th: 1, wp: LAZY_HYDRATION_VIEWPORT } });
+    registerTemplateData({ 'hyd-stream-static': { v: 8, h: '', l: [0], th: 1 } });
     const staticEl = new HydStreamStatic();
     (staticEl as unknown as MockElement).localName = 'hyd-stream-static';
     staticEl.setAttribute('data-ws', '');
@@ -1145,7 +1150,7 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
   registerTemplateData({
     'hyd-cb-fail-parent': { v: 8, h: '' },
     'hyd-released-child': { v: 8, h: '', l: [0] },
-    'hyd-self-deferred-child': { v: 8, h: '', l: [0], wp: LAZY_HYDRATION_VIEWPORT },
+    'hyd-self-deferred-child': { v: 8, h: '', l: [0] },
   });
   const parentCbBoom = new Error('parent hydratedCallback failed');
   class HydCbFailParent extends TemplateElement {
@@ -1156,6 +1161,7 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
     protected override hydratedCallback(): void { this.hydratedCount++; }
   }
   class HydSelfDeferredChild extends TemplateElement {
+    protected override $sd(): boolean { return true; }
     activate(): void { this.$activateDeferredSSR(); }
   }
   HydCbFailParent.define('hyd-cb-fail-parent');
@@ -1291,10 +1297,12 @@ test('whenHydrated handles streaming boundaries, static hosts, and interaction b
 
   // Atomic connectedMoveCallback() releases a barrier-deferred child moved out of a deferred parent.
   registerTemplateData({
-    'hyd-lazy-barrier': { v: 8, h: '', l: [0], wp: LAZY_HYDRATION_VIEWPORT },
+    'hyd-lazy-barrier': { v: 8, h: '', l: [0] },
     'hyd-moved-barrier-child': { v: 8, h: '', l: [0] },
   });
-  class HydLazyBarrier extends TemplateElement {}
+  class HydLazyBarrier extends TemplateElement {
+    protected override $sd(): boolean { return true; }
+  }
   class HydMovedBarrierChild extends TemplateElement {}
   HydLazyBarrier.define('hyd-lazy-barrier');
   HydMovedBarrierChild.define('hyd-moved-barrier-child');

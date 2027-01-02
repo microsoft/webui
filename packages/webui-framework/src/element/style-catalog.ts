@@ -213,10 +213,11 @@ export function validateComponentStylesRegistration(
 ): void {
   const catalog = styles && existingCatalogFor(document);
   if (!catalog) return;
-  for (const id in styles.resources) {
+  const { resources, closures } = styles;
+  for (const id in resources) {
     const current = catalog.resources.get(id);
     if (!current) continue;
-    const next = styles.resources[id];
+    const next = resources[id];
     if (isPendingInline(current) && next.kind === 'style' && next.css !== null) {
       inlineStyleHarvester?.(document, catalog, current);
     }
@@ -224,14 +225,13 @@ export function validateComponentStylesRegistration(
       failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Conflicting component style resource "${id}".` : undefined);
     }
   }
-  for (const id in styles.closures) {
-    const current = catalog.closures.get(id);
-    const next = styles.closures[id];
+  for (const id in closures) {
+    const current = catalog.closures.get(id), next = closures[id];
     if (
       current
       && !sameComponentStyleClosure(current, next)
-      && !isClosureCoveredBy(catalog, current, next, styles.resources)
-      && !isClosureCoveredBy(catalog, next, current, styles.resources)
+      && !isClosureCoveredBy(catalog, current, next, resources)
+      && !isClosureCoveredBy(catalog, next, current, resources)
     ) {
       failStyle(typeof __WEBUI_DEV__ === 'undefined' || __WEBUI_DEV__ ? `Conflicting component style closure "${id}".` : undefined);
     }
@@ -248,10 +248,9 @@ export function registerPreparedComponentStyles(
   document: Document = globalThis.document,
 ): void {
   ensureStyleCatalogBridge();
-  const catalog = catalogFor(document);
-  for (const id in styles.resources) {
-    const incoming = styles.resources[id];
-    const current = catalog.resources.get(id);
+  const catalog = catalogFor(document), { resources, closures } = styles;
+  for (const id in resources) {
+    const incoming = resources[id], current = catalog.resources.get(id);
     if (!current) {
       catalog.resources.set(id, incoming);
       catalog.k |= 1 << 'lsm'.indexOf(incoming.kind[0]);
@@ -264,8 +263,8 @@ export function registerPreparedComponentStyles(
       }
     }
   }
-  for (const id in styles.closures) {
-    const current = catalog.closures.get(id), next = styles.closures[id];
+  for (const id in closures) {
+    const current = catalog.closures.get(id), next = closures[id];
     if (!current || (!sameComponentStyleClosure(current, next) && !isClosureCoveredBy(catalog, current, next))) {
       catalog.closures.set(id, next);
     }

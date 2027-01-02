@@ -93,8 +93,7 @@ export function getTemplateFragment(meta: TemplateBlockMeta): DocumentFragment {
   if (!fragment) {
     const template = document.createElement('template');
     setTemplateContent(template, meta);
-    fragment = template.content;
-    templateFragmentCache.set(meta, fragment);
+    templateFragmentCache.set(meta, fragment = template.content);
   }
   return fragment;
 }
@@ -128,7 +127,7 @@ export function isStylesheetRelation(link: HTMLLinkElement): boolean {
 
 /** Whether `code` is an HTML/CSS ASCII whitespace code unit. */
 export function isAsciiWhitespace(code: number): boolean {
-  return code === 9 || code === 10 || code === 12 || code === 13 || code === 32;
+  return code === 32 || (code > 8 && code < 14 && code !== 11);
 }
 
 /** Match `text` at `start` against an ASCII-lowercase `name` without allocating. */
