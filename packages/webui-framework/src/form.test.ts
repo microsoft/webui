@@ -1844,4 +1844,45 @@ describe('WebUIFormElement — delegated native validation popup reporting', () 
     assert.equal(replacement.reportValidityCalls, 1, 'focus watcher must recognize replacement w-ref control');
     assert.equal(shadow.captureListeners.get('focus')?.size ?? 0, 0);
   });
+
+  test('direct insertBefore() reparenting (isConnected === true) restores single invalid listener cleanly', async () => {
+    class ReparentControl extends WebUIFormElement {
+      inputEl!: HTMLInputElement;
+      delegate(control: HTMLInputElement | null): void {
+        this.$delegateNativeValidation(control);
+      }
+      invalidate(): void {
+        this.$setValidity({ valueMissing: true }, 'Required during reparent');
+      }
+    }
+
+    const el = new ReparentControl();
+    const host = el as unknown as FakeHTMLElement;
+    const shadow = new FakeShadowRoot(host);
+    const inner = new FakeNativeControl();
+    host.shadowRoot = shadow;
+    shadow.append(inner);
+    el.inputEl = inner as unknown as HTMLInputElement;
+    markHydrated(el);
+    el.delegate(el.inputEl);
+    el.invalidate();
+    assert.equal(host.listeners.get('invalid')?.size, 1);
+
+    // Direct insertBefore() reparenting fires disconnectedCallback -> connectedCallback with isConnected === true.
+    host.isConnected = true;
+    el.disconnectedCallback();
+    el.connectedCallback();
+    assert.equal(host.listeners.get('invalid')?.size, 1, 'connected reparent must preserve a single invalid listener');
+
+    // Subsequent invalid event delegates cleanly after reparenting.
+    fakeRoot.activeElement = null;
+    shadow.activeElement = null;
+    host.dispatchEvent(createFakeEvent('invalid', host));
+    fakeRoot.activeElement = host;
+    shadow.activeElement = inner;
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(inner.reportValidityCalls, 1, 'delegated validation must still report after connected reparent');
+    assert.equal(inner.validationMessage, 'Required during reparent');
+  });
 });

@@ -864,6 +864,59 @@ test.describe('css link fixture', () => {
     })).toEqual({ color: 'rgb(0, 0, 255)', ready: true });
   });
 
+  test('commits without hanging when deferred reconciliation changes only a bound media attribute', async ({
+    page,
+  }) => {
+    await page.route('**/css-link/fixture.html', async route => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        headers: {
+          ...response.headers(),
+          'content-security-policy':
+            "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'",
+        },
+      });
+    });
+    let releaseInitial!: () => void;
+    let initialRequested!: () => void;
+    const initialGate = new Promise<void>(resolve => {
+      releaseInitial = resolve;
+    });
+    const initialSeen = new Promise<void>(resolve => {
+      initialRequested = resolve;
+    });
+    await page.route('**/child.css', async route => {
+      if (route.request().resourceType() === 'stylesheet') {
+        initialRequested();
+        await initialGate;
+      }
+      await route.continue();
+    });
+    await openFixture(page);
+
+    await page.evaluate(() => {
+      document.body.appendChild(
+        document.createElement('test-link-dynamic-child'),
+      );
+    });
+    await initialSeen;
+    await page.locator('test-link-dynamic-child').evaluate(child => {
+      (child as HTMLElement & { media?: string }).media = 'all';
+    });
+    releaseInitial();
+
+    await expect.poll(async () => page.locator('test-link-dynamic-child').evaluate(child => {
+      const label = child.shadowRoot?.querySelector('.child-label');
+      const link = child.shadowRoot?.querySelector('link[rel="stylesheet"]');
+      return {
+        hasContent: label !== null,
+        media: link?.getAttribute('media') ?? null,
+        ready: (child as HTMLElement & { $ready?: boolean }).$ready ?? false,
+      };
+    })).toEqual({ hasContent: true, media: 'all', ready: true });
+  });
+
   test('cancels a deferred mount before reconnecting the same element', async ({ page }) => {
     await page.route('**/css-link/fixture.html', async route => {
       const response = await route.fetch();
@@ -1093,6 +1146,57 @@ test.describe('css link fixture', () => {
       { adopted: 0, links: 1, styleLoads: 1 },
       { adopted: 0, links: 1, styleLoads: 1 },
     ]);
+  });
+
+  test('warm mounts with hydratedCallback synchronously adopt promoted sheets without <link> deferral', async ({ page }) => {
+    await openFixture(page);
+
+    // Warm instance #1 so promoted constructable sheets are cached on state.sh.
+    await page.locator('test-link-host .spawn').click();
+    await expect.poll(async () => page.locator('test-link-host').evaluate((host) => {
+      const first = (host.shadowRoot ?? host).querySelector('test-link-child');
+      return first?.shadowRoot?.adoptedStyleSheets.length ?? 0;
+    })).toBe(2);
+
+    // Mount 20 additional instances overriding hydratedCallback(): every single one must
+    // adopt state.sh, disable its native <link>s, and complete hydration synchronously inside append().
+    const batch = await page.evaluate(() => {
+      const box = document.createElement('div');
+      document.body.appendChild(box);
+      const out = [];
+      for (let i = 0; i < 20; i++) {
+        const el = document.createElement('test-link-child') as HTMLElement & {
+          $ready?: boolean;
+          hydratedCount?: number;
+          hydratedHadContent?: boolean;
+        };
+        box.appendChild(el);
+        const links = Array.from(el.shadowRoot!.querySelectorAll('link[rel="stylesheet"]'));
+        const label = el.shadowRoot!.querySelector('.child-label') as HTMLElement | null;
+        out.push({
+          adopted: el.shadowRoot!.adoptedStyleSheets.length,
+          allDisabled: links.length === 2 && links.every((l) => (l as HTMLLinkElement).disabled),
+          ready: el.$ready === true,
+          hydratedCount: el.hydratedCount ?? 0,
+          hydratedHadContent: el.hydratedHadContent === true,
+          color: label ? getComputedStyle(label).color : null,
+        });
+      }
+      box.remove();
+      return out;
+    });
+
+    expect(batch).toHaveLength(20);
+    for (const item of batch) {
+      expect(item).toEqual({
+        adopted: 2,
+        allDisabled: true,
+        ready: true,
+        hydratedCount: 1,
+        hydratedHadContent: true,
+        color: 'rgb(128, 0, 128)',
+      });
+    }
   });
 });
 

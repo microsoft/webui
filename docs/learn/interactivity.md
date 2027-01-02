@@ -1086,13 +1086,8 @@ export class LiveTranscript extends WebUIElement {
     return stream;
   }
 
-  protected override hydratedCallback(): void {
+  protected override mountedCallback(): void {
     this.ensureStream();
-  }
-
-  override connectedCallback(): void {
-    super.connectedCallback();
-    if (this.outputEl) this.ensureStream();
   }
 
   pushChunk(delta: string): void {
@@ -1367,6 +1362,51 @@ elements in place:
 Changes to `@observable` properties update their bindings without requiring a
 server round trip. Event handlers can still call your backend when needed.
 
+### Component lifecycle, `$signal`, and cleanup return
+
+`WebUIElement` keeps native `connectedCallback()`, `disconnectedCallback()`, and
+`connectedMoveCallback()` 100% standard and unwrapped (preserving
+pre-`super.connectedCallback()` setup and direct `customElements.define()`
+registration), and provides symmetric post-hydration lifecycle hooks with zero
+overhead when unused:
+
+- **`protected mountedCallback(): void | (() => void)`** runs only after the
+  component is connected and hydrated (synchronously on client/eager SSR mounts,
+  or upon activation for lazy, ancestor-barrier, streamed, or stylesheet-gated
+  mounts) and re-runs symmetrically on every subsequent reconnect (same-turn
+  reattach, post-teardown remount, or `insertBefore()` reparenting).
+- **`this.$signal: AbortSignal`** is allocated lazily on first connected read
+  (0 bytes when unused) and aborted automatically on disconnect or `$destroy()`
+  before returned cleanup and `unmountedCallback()`. Reading `$signal` while
+  detached returns a fresh pre-aborted `AbortSignal`.
+- **Optional cleanup return:** returning a `() => void` function from
+  `mountedCallback()` runs that cleanup automatically on disconnect or
+  `$destroy()` (after `$signal` aborts and before `unmountedCallback()`).
+- **`protected unmountedCallback()`** is strictly 1:1 paired with
+  `mountedCallback()` and never runs unpaired if a deferred element detaches
+  before hydrating.
+- **Atomic `moveBefore()`:** fires native `connectedMoveCallback()` while
+  keeping `$signal` live and skipping `unmountedCallback()`/`mountedCallback()`
+  churn.
+- **`protected hydratedCallback()`** runs once per instance immediately before
+  the first `mountedCallback()` and is never retried on reconnect.
+
+```ts
+export class ResizeWatcher extends WebUIElement {
+  panel!: HTMLDivElement;
+
+  protected override mountedCallback(): () => void {
+    window.addEventListener('resize', this.onResize, { signal: this.$signal });
+    const ro = new ResizeObserver(() => this.measure());
+    ro.observe(this.panel);
+    return () => ro.disconnect();
+  }
+
+  private onResize = (): void => { this.measure(); };
+  private measure(): void { /* read this.panel */ }
+}
+```
+
 ### Setting observable state during setup
 
 The server owns the first paint, and the framework **trusts** the HTML it
@@ -1386,17 +1426,9 @@ super.connectedCallback() to a value that differs from the server-rendered DOM�
 Follow these rules to stay correct:
 
 - **A value that must appear in the first render belongs in the SSR state.** Provide it in the JSON state so the server renders it; the client then hydrates against a matching DOM.
-- **Assign post-hydration state from `hydratedCallback()`**, where
-  `@observable` writes flow through live bindings on ordinary, streamed, and
-  client-created components.
-
-On a normal buffered page or client-created mount,
-`super.connectedCallback()` hydrates synchronously. A progressive streaming host
-can connect while its checkpoint or generated parent span is incomplete, so the
-same call returns while hydration is still deferred. `hydratedCallback()` is the
-cross-mode lifecycle: WebUI invokes it synchronously exactly once after the
-first successful hydration or mount. Its once-latch is set before author code,
-so reconnecting the element or throwing from the callback does not retry it.
+- **Assign post-hydration state from `mountedCallback()` (or `hydratedCallback()` for once-ever setup)**, where
+  `@observable` writes flow through live bindings on ordinary, lazy, streamed,
+  and client-created components.
 
 Buffered pages rely on loading authored component code with a parser-inserted,
 non-async ES module script or a classic `defer` script. If a classic script
@@ -1419,8 +1451,8 @@ export class MyCounter extends WebUIElement {
     // this.count = 3;
   }
 
-  protected override hydratedCallback(): void {
-    // ✓ Correct: this hook runs after hydration in every mode.
+  protected override mountedCallback(): void {
+    // ✓ Correct: runs after hydration in every mode (eager, lazy, streamed, client).
     this.count = 3;
   }
 }
@@ -1447,8 +1479,7 @@ export class LivePriceBadge extends WebUIElement {
 ```
 
 `$hydratedFromSSR` is `true` for eager, lazy-deferred (`w-hydrate="lazy"` /
-`w-render="lazy"`), and streamed (`<boundary>`) SSR instances (including
-immediately after `super.connectedCallback()` while deferred), `false` for
+`w-render="lazy"`), and streamed (`<boundary>`) SSR instances, `false` for
 client-created mounts (`document.createElement`, `<if>`/`<for>` client
 insertions, soft-navigation mounts), and sticky across disconnect/reconnect.
 

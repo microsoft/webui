@@ -2451,4 +2451,1104 @@ describe('downstream Step 3 regressions', () => {
   });
 });
 
+describe('symmetric component lifecycle, $signal, and cleanup return', () => {
+  async function setupLifecycleHarness() {
+    const mod = await import('./element.js');
+    const domMod = await import('./element/dom.js');
+    const regMod = await import('./element/registry.js');
+    const lazyMod = await import('./lazy-hydration-contract.js');
+    const streamMod = await import('./streaming-mode.js');
+    const formMod = await import('./form.js');
+    const prevReady = regMod.aotRuntimeReady;
+    const prevCe = (globalThis as { customElements?: unknown }).customElements;
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const defs = new Map<string, CustomElementConstructor>();
+    const registeredTags: string[] = [];
+    let streamingMeta = false;
+    regMod.setAotRuntimeReady(true);
+    streamMod.resetStreamingModeForTests();
+    lazyMod.registerLazyHydrationCoordinator({
+      supportsLazyHydration: () => true,
+      observe: () => {},
+      observeStreamed: () => {},
+      disconnect: () => {},
+      isStreamedActivation: () => false,
+    });
+    Object.defineProperty(globalThis, 'customElements', {
+      configurable: true,
+      value: {
+        get: (t: string) => defs.get(t),
+        define: (t: string, c: CustomElementConstructor) => { defs.set(t, c); },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      value: { __webui: {}, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        readyState: 'complete',
+        head: null,
+        getElementById: () => null,
+        querySelector: (s: string) => (streamingMeta && s.includes('webui-streaming') ? ({} as Element) : null),
+        querySelectorAll: () => [],
+        addEventListener() {},
+        removeEventListener() {},
+      },
+    });
+    const noop = () => {};
+    const registerSpec = (tag: string, extra?: { wp?: 1 | 2 }) => {
+      registeredTags.push(tag);
+      domMod._r1(tag, {
+        r: {
+          h: { h: '' },
+          m: () => ({ c: null, n: [], t: [], cd: [], rp: [], up: noop } as never),
+          y: (_h: unknown, rt: unknown) => ({ c: rt, n: [], t: [], cd: [], rp: [], up: noop } as never),
+          p: noop,
+        },
+        bs: [{ h: '' }],
+        ...(extra ?? {}),
+      }, undefined, 'b1');
+    };
+    const mkInstance = <T extends InstanceType<typeof mod.AotElement>>(
+      Ctor: new () => T,
+      tag: string,
+      opts?: { ssr?: boolean; connected?: boolean; parent?: Element | null; attrs?: Record<string, string> },
+    ): T & { _connected: boolean; _attrs: Map<string, string> } => {
+      const attrs = new Map<string, string>(Object.entries(opts?.attrs ?? {}));
+      const host = Object.create(Ctor.prototype) as T & { _connected: boolean; _attrs: Map<string, string> };
+      host._connected = opts?.connected ?? true;
+      host._attrs = attrs;
+      Object.defineProperty(host, 'isConnected', {
+        configurable: true,
+        get() { return host._connected; },
+        set(v: boolean) { host._connected = v; },
+      });
+      Object.assign(host, {
+        localName: tag,
+        shadowRoot: null,
+        firstChild: opts?.ssr ? ({ nodeType: 3 } as ChildNode) : null,
+        ownerDocument: document,
+        hasAttribute: (k: string) => attrs.has(k),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+        removeAttribute: (k: string) => { attrs.delete(k); },
+        getRootNode: () => document,
+        contains: (n: Node) => n === (host as unknown as Node),
+        parentNode: opts?.parent ?? null,
+        parentElement: opts?.parent ?? null,
+        assignedSlot: null,
+        remove() {
+          host._connected = false;
+          host.disconnectedCallback();
+        },
+      });
+      return host;
+    };
+    const cleanup = () => {
+      for (const tag of registeredTags) {
+        regMod.aotRegistry.delete(tag);
+        regMod.pendingDefinitions.delete(tag);
+      }
+      regMod.setAotRuntimeReady(prevReady);
+      lazyMod.__resetLazyHydrationContractForTests();
+      streamMod.resetStreamingModeForTests();
+      Object.defineProperty(globalThis, 'customElements', { configurable: true, value: prevCe });
+      Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWin });
+      Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDoc });
+    };
+    return {
+      mod, formMod, lazyMod, streamMod,
+      registerSpec, mkInstance, cleanup,
+      setStreaming(on: boolean) { streamingMeta = on; streamMod.resetStreamingModeForTests(); },
+    };
+  }
+
+  test('non-overriding WebUIElement and WebUIFormElement subclasses stay on the 0-overhead fast path', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      h.registerSpec('lf-plain-el');
+      h.registerSpec('lf-plain-form');
+      class PlainEl extends h.mod.WebUIElement {}
+      class PlainForm extends h.formMod.WebUIFormElement {}
+      PlainEl.define('lf-plain-el');
+      PlainForm.define('lf-plain-form');
+
+      assert.strictEqual(PlainEl.prototype.connectedCallback, h.mod.AotElement.prototype.connectedCallback);
+      assert.strictEqual(PlainEl.prototype.disconnectedCallback, h.mod.WebUIElement.prototype.disconnectedCallback);
+      assert.strictEqual(PlainEl.prototype.connectedMoveCallback, h.mod.AotElement.prototype.connectedMoveCallback);
+      assert.strictEqual(PlainForm.prototype.connectedCallback, h.formMod.WebUIFormElement.prototype.connectedCallback);
+      assert.strictEqual(PlainForm.prototype.disconnectedCallback, h.formMod.WebUIFormElement.prototype.disconnectedCallback);
+
+      const inst = h.mkInstance(PlainEl, 'lf-plain-el');
+      inst.connectedCallback();
+      assert.equal(inst.$hydrated, true);
+      assert.equal((inst as unknown as { $lf?: number }).$lf, 0, 'no LifeFlag mutation when mountedCallback and $signal are unused');
+      assert.equal((inst as unknown as { $as?: unknown }).$as, undefined, 'no AbortController allocated when $signal unused');
+      assert.equal((inst as unknown as { $cl?: unknown }).$cl, undefined, 'no cleanup slot allocated when unused');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('native connectedCallback runs pre-super setup before mount/hydration and mountedCallback/unmountedCallback work with native customElements.define()', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      h.registerSpec('lf-native-order');
+      const log: string[] = [];
+      class NativeOrderEl extends h.mod.WebUIElement {
+        preMountReady = false;
+        override connectedCallback(): void {
+          log.push(`pre-super:hydrated=${this.$hydrated}`);
+          this.preMountReady = true;
+          super.connectedCallback();
+          log.push(`post-super:hydrated=${this.$hydrated}`);
+        }
+        protected override hydratedCallback(): void {
+          log.push(`hydrated:preMountReady=${this.preMountReady}`);
+        }
+        protected override mountedCallback(): () => void {
+          log.push(`mounted:hydrated=${this.$hydrated}:sigAborted=${this.$signal.aborted}`);
+          return () => log.push('cleanup');
+        }
+        protected override unmountedCallback(): void {
+          log.push(`unmounted:sigAborted=${this.$signal.aborted}`);
+        }
+      }
+      // Register directly via native customElements.define (without calling .define())
+      customElements.define('lf-native-order', NativeOrderEl);
+
+      const el = h.mkInstance(NativeOrderEl, 'lf-native-order');
+      el.connectedCallback();
+      assert.deepEqual(log, [
+        'pre-super:hydrated=false',
+        'hydrated:preMountReady=true',
+        'mounted:hydrated=true:sigAborted=false',
+        'post-super:hydrated=true',
+      ]);
+
+      log.length = 0;
+      el._connected = false;
+      el.disconnectedCallback();
+      assert.deepEqual(log, ['cleanup', 'unmounted:sigAborted=true']);
+
+      // Reconnect re-runs mountedCallback without re-running hydratedCallback
+      log.length = 0;
+      el._connected = true;
+      el.connectedCallback();
+      assert.deepEqual(log, [
+        'pre-super:hydrated=true',
+        'mounted:hydrated=true:sigAborted=false',
+        'post-super:hydrated=true',
+      ]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('multi-level inheritance works in every .define() order with standard super.mountedCallback() / super.unmountedCallback()', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      for (const order of ['sub-first', 'base-first'] as const) {
+        const log: string[] = [];
+        const baseTag = `lf-inh-base-${order}`;
+        const midTag = `lf-inh-mid-${order}`;
+        const leafTag = `lf-inh-leaf-${order}`;
+        h.registerSpec(baseTag);
+        h.registerSpec(midTag);
+        h.registerSpec(leafTag);
+
+        class GrandBase extends h.mod.WebUIElement {
+          protected override mountedCallback(): () => void {
+            log.push(`base:mount:${this.$hydrated}`);
+            return () => log.push('base:cleanup');
+          }
+          protected override unmountedCallback(): void {
+            log.push('base:unmount');
+          }
+          override connectedMoveCallback(): void {
+            log.push('base:move');
+            super.connectedMoveCallback();
+          }
+        }
+        class MidSilent extends GrandBase {}
+        class LeafChild extends MidSilent {
+          protected override mountedCallback(): () => void {
+            log.push(`leaf:before:${this.$hydrated}`);
+            const baseCleanup = super.mountedCallback();
+            log.push(`leaf:after:${this.$hydrated}`);
+            return () => {
+              log.push('leaf:cleanup');
+              baseCleanup();
+            };
+          }
+          protected override unmountedCallback(): void {
+            log.push('leaf:unmount');
+            super.unmountedCallback();
+          }
+          override connectedMoveCallback(): void {
+            log.push('leaf:move');
+            super.connectedMoveCallback();
+          }
+        }
+
+        if (order === 'sub-first') {
+          LeafChild.define(leafTag);
+          MidSilent.define(midTag);
+          GrandBase.define(baseTag);
+        } else {
+          GrandBase.define(baseTag);
+          MidSilent.define(midTag);
+          LeafChild.define(leafTag);
+        }
+
+        const leaf = h.mkInstance(LeafChild, leafTag);
+        leaf.connectedCallback();
+        assert.deepEqual(log, [
+          'leaf:before:true',
+          'base:mount:true',
+          'leaf:after:true',
+        ], `${order}: leaf must run post-hydration with super chain intact`);
+
+        log.length = 0;
+        leaf.connectedMoveCallback();
+        assert.deepEqual(log, ['leaf:move', 'base:move'], `${order}: move chain intact`);
+
+        log.length = 0;
+        leaf._connected = false;
+        leaf.disconnectedCallback();
+        assert.deepEqual(log, ['leaf:cleanup', 'base:cleanup', 'leaf:unmount', 'base:unmount'], `${order}: unmount chain intact`);
+
+        log.length = 0;
+        const base = h.mkInstance(GrandBase, baseTag);
+        base.connectedCallback();
+        assert.deepEqual(log, ['base:mount:true'], `${order}: base itself still works`);
+      }
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('deferred (lazy, barrier, streamed) SSR gates mountedCallback, skips unpaired unmountedCallback, and runs hydratedCallback once before mountedCallback', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      // 1. Lazy SSR: detach before activation never fires unmountedCallback; activation fires hydrated -> mounted
+      h.registerSpec('lf-lazy', { wp: 1 });
+      const lazyEvents: string[] = [];
+      class LazyEl extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { lazyEvents.push('hydrated'); }
+        protected override mountedCallback(): void { lazyEvents.push('mounted'); }
+        protected override unmountedCallback(): void { lazyEvents.push('unmounted'); }
+      }
+      LazyEl.define('lf-lazy');
+
+      const lazyDetached = h.mkInstance(LazyEl, 'lf-lazy', { ssr: true });
+      lazyDetached.connectedCallback();
+      assert.equal(lazyDetached.$hydrated, false);
+      assert.equal(lazyDetached.$deferredSSR, true);
+      lazyDetached.connectedMoveCallback();
+      lazyDetached._connected = false;
+      lazyDetached.disconnectedCallback();
+      assert.deepEqual(lazyEvents, [], 'no post-hydration hooks may fire before deferred hydration');
+
+      const lazyActive = h.mkInstance(LazyEl, 'lf-lazy', { ssr: true });
+      lazyActive.connectedCallback();
+      assert.deepEqual(lazyEvents, []);
+      lazyActive[h.lazyMod.LAZY_HYDRATION_ACTIVATE](undefined);
+      assert.deepEqual(lazyEvents, ['hydrated', 'mounted']);
+      lazyActive._connected = false;
+      lazyActive.disconnectedCallback();
+      assert.deepEqual(lazyEvents, ['hydrated', 'mounted', 'unmounted']);
+
+      // 2. Ancestor barrier SSR child waits until ancestor hydrates
+      h.registerSpec('lf-barrier-parent', { wp: 1 });
+      h.registerSpec('lf-barrier-child');
+      const childEvents: string[] = [];
+      class BarrierParent extends h.mod.WebUIElement {}
+      class BarrierChild extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { childEvents.push('hydrated'); }
+        protected override mountedCallback(): void { childEvents.push('mounted'); }
+      }
+      BarrierParent.define('lf-barrier-parent');
+      BarrierChild.define('lf-barrier-child');
+      const parent = h.mkInstance(BarrierParent, 'lf-barrier-parent', { ssr: true });
+      parent.connectedCallback();
+      const child = h.mkInstance(BarrierChild, 'lf-barrier-child', { ssr: true, parent });
+      child.connectedCallback();
+      assert.deepEqual(childEvents, [], 'barrier-deferred child must not run mountedCallback yet');
+      parent[h.lazyMod.LAZY_HYDRATION_ACTIVATE](undefined);
+      assert.deepEqual(childEvents, ['hydrated', 'mounted']);
+
+      // 3. Streamed SSR waits for STREAMING_BOUNDARY_ACTIVATE
+      h.setStreaming(true);
+      h.registerSpec('lf-streamed');
+      const streamEvents: string[] = [];
+      class StreamedEl extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { streamEvents.push('hydrated'); }
+        protected override mountedCallback(): void { streamEvents.push('mounted'); }
+        protected override unmountedCallback(): void { streamEvents.push('unmounted'); }
+      }
+      StreamedEl.define('lf-streamed');
+      const streamed = h.mkInstance(StreamedEl, 'lf-streamed', { ssr: true, attrs: { 'data-ws': '' } });
+      streamed.connectedCallback();
+      assert.deepEqual(streamEvents, []);
+      streamed.removeAttribute('data-ws');
+      streamed[h.streamMod.STREAMING_BOUNDARY_ACTIVATE](undefined);
+      assert.deepEqual(streamEvents, ['hydrated', 'mounted']);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('symmetric reconnect ($dq same-turn, post-$destroy, insertBefore move, and atomic moveBefore) plus $signal and cleanup return order', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      h.registerSpec('lf-sym');
+      const log: string[] = [];
+      const signals: AbortSignal[] = [];
+      class SymEl extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { log.push('hydrated'); }
+        protected override mountedCallback(): () => void {
+          const sig = this.$signal;
+          assert.strictEqual(this.$signal, sig, '$signal must be memoized per connection');
+          assert.equal(sig.aborted, false);
+          signals.push(sig);
+          sig.addEventListener('abort', () => log.push(`abort:${signals.length}`));
+          const id = signals.length;
+          log.push(`mount:${id}`);
+          return () => log.push(`cleanup:${id}`);
+        }
+        protected override unmountedCallback(): void {
+          log.push(`unmount:sigAborted=${this.$signal.aborted}`);
+        }
+        override connectedMoveCallback(): void {
+          log.push(`move:sigAborted=${this.$signal.aborted}`);
+          super.connectedMoveCallback();
+        }
+      }
+      SymEl.define('lf-sym');
+
+      const el = h.mkInstance(SymEl, 'lf-sym', { connected: false });
+      // Reading $signal while detached before connect returns pre-aborted signal without allocating $as
+      const preSig = el.$signal;
+      assert.equal(preSig.aborted, true);
+      assert.equal((el as unknown as { $as?: unknown }).$as, undefined);
+
+      // 1. Initial connect
+      el._connected = true;
+      el.connectedCallback();
+      assert.deepEqual(log, ['hydrated', 'mount:1']);
+
+      // 2. Atomic moveBefore -> connectedMoveCallback preserves $signal & cleanup (no unmount/mount)
+      log.length = 0;
+      el.connectedMoveCallback();
+      assert.deepEqual(log, ['move:sigAborted=false']);
+      assert.equal(signals[0].aborted, false);
+
+      // 3. Same-turn detach + reattach ($dq === 1)
+      log.length = 0;
+      el._connected = false;
+      el.disconnectedCallback();
+      assert.deepEqual(log, ['abort:1', 'cleanup:1', 'unmount:sigAborted=true']);
+      assert.equal((el as unknown as { $as?: unknown }).$as, undefined, 'disconnect must not allocate new $as when reading $signal');
+
+      log.length = 0;
+      el._connected = true;
+      el.connectedCallback();
+      assert.deepEqual(log, ['mount:2'], 'same-turn reconnect re-runs mountedCallback without re-running hydratedCallback');
+      assert.notStrictEqual(signals[1], signals[0]);
+      assert.equal(signals[1].aborted, false);
+
+      // 4. Post-$destroy (microtask drain) reconnect
+      log.length = 0;
+      el._connected = false;
+      el.disconnectedCallback();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(el.$hydrated, false, 'microtask drain must have run $destroy()');
+      assert.deepEqual(log, ['abort:2', 'cleanup:2', 'unmount:sigAborted=true']);
+
+      log.length = 0;
+      el._connected = true;
+      el.connectedCallback();
+      assert.deepEqual(log, ['mount:3'], 'post-$destroy reconnect re-runs mountedCallback, hydratedCallback stays once-ever');
+
+      // 5. Synchronous insertBefore reparenting (isConnected remains true during disconnectedCallback)
+      log.length = 0;
+      el._connected = true;
+      el.disconnectedCallback();
+      el.connectedCallback();
+      assert.deepEqual(log, ['abort:3', 'cleanup:3', 'unmount:sigAborted=true', 'mount:4']);
+      assert.equal(signals[3].aborted, false);
+
+      // 6. Explicit $destroy() while connected aborts $signal, runs cleanup, and runs unmountedCallback once
+      log.length = 0;
+      el.$destroy();
+      assert.deepEqual(log, ['abort:4', 'cleanup:4', 'unmount:sigAborted=true']);
+      assert.equal(signals[3].aborted, true);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('self-removal during mountedCallback/hydratedCallback and throwing callbacks preserve teardown invariants', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      // 1. Self-remove inside mountedCallback runs returned cleanup immediately
+      h.registerSpec('lf-self-rm');
+      const rmLog: string[] = [];
+      class SelfRemove extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          rmLog.push('mount');
+          this.remove();
+          return () => rmLog.push('late-cleanup');
+        }
+        protected override unmountedCallback(): void {
+          rmLog.push('unmount');
+        }
+      }
+      SelfRemove.define('lf-self-rm');
+      const sr = h.mkInstance(SelfRemove, 'lf-self-rm');
+      sr.connectedCallback();
+      assert.deepEqual(rmLog, ['mount', 'unmount', 'late-cleanup']);
+      assert.equal((sr as unknown as { $cl?: unknown }).$cl, undefined);
+
+      // 1b. Self-remove + synchronous re-append inside mountedCallback runs outer cleanup
+      //     immediately without overwriting the inner connection's cleanup, and $signal
+      //     read inside that retiring cleanup sees an aborted signal without touching gen 2's live signal.
+      h.registerSpec('lf-self-reappend');
+      const reLog: string[] = [];
+      let attempt = 0;
+      let gen2Sig!: AbortSignal;
+      class SelfReappend extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const n = ++attempt;
+          const sig = this.$signal;
+          if (n === 2) gen2Sig = sig;
+          reLog.push(`mount:${n}`);
+          if (n === 1) {
+            this.remove();
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+          }
+          return () => reLog.push(`cleanup:${n}:sigAborted=${this.$signal.aborted}`);
+        }
+        protected override unmountedCallback(): void {
+          reLog.push(`unmount:${attempt}`);
+        }
+      }
+      SelfReappend.define('lf-self-reappend');
+      const sra = h.mkInstance(SelfReappend, 'lf-self-reappend');
+      sra.connectedCallback();
+      assert.deepEqual(reLog, ['mount:1', 'unmount:1', 'mount:2', 'cleanup:1:sigAborted=true']);
+      assert.equal(gen2Sig.aborted, false, 'gen 2 live $signal must stay non-aborted after retiring gen 1 cleanup');
+      assert.strictEqual(sra.$signal, gen2Sig, 'host $signal must remain gen 2 live signal');
+      sra._connected = false;
+      sra.disconnectedCallback();
+      assert.deepEqual(reLog, ['mount:1', 'unmount:1', 'mount:2', 'cleanup:1:sigAborted=true', 'cleanup:2:sigAborted=true', 'unmount:2']);
+
+      // 2. Self-remove inside hydratedCallback suppresses mountedCallback and unpaired unmountedCallback;
+      //    native disconnectedCallback still runs cleanly.
+      h.registerSpec('lf-hyd-rm');
+      const hydRmLog: string[] = [];
+      class HydRemove extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { hydRmLog.push('hydrated'); this.remove(); }
+        protected override mountedCallback(): void { hydRmLog.push('must-not-run'); }
+        protected override unmountedCallback(): void { hydRmLog.push('must-not-unmount'); }
+      }
+      HydRemove.define('lf-hyd-rm');
+      h.mkInstance(HydRemove, 'lf-hyd-rm').connectedCallback();
+      assert.deepEqual(hydRmLog, ['hydrated']);
+
+      h.registerSpec('lf-disc-only');
+      const discOnlyLog: string[] = [];
+      class DiscOnly extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { discOnlyLog.push('hydrated'); this.remove(); }
+        override disconnectedCallback(): void { discOnlyLog.push('disconnected'); super.disconnectedCallback(); }
+      }
+      DiscOnly.define('lf-disc-only');
+      h.mkInstance(DiscOnly, 'lf-disc-only').connectedCallback();
+      assert.deepEqual(discOnlyLog, ['hydrated', 'disconnected']);
+
+      // 3. Throwing cleanup still runs unmountedCallback and framework teardown;
+      //    throwing mountedCallback still allows later disconnect cleanup.
+      h.registerSpec('lf-throw-clean');
+      const throwLog: string[] = [];
+      class ThrowClean extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const sig = this.$signal;
+          sig.addEventListener('abort', () => throwLog.push('aborted'));
+          return () => { throwLog.push('cleanup-throws'); throw new Error('cleanup boom'); };
+        }
+        protected override unmountedCallback(): void {
+          throwLog.push('unmounted');
+        }
+      }
+      ThrowClean.define('lf-throw-clean');
+      const tc = h.mkInstance(ThrowClean, 'lf-throw-clean');
+      tc.connectedCallback();
+      tc._connected = false;
+      assert.throws(() => tc.disconnectedCallback(), /cleanup boom/);
+      assert.deepEqual(throwLog, ['aborted', 'cleanup-throws', 'unmounted']);
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(tc.$hydrated, false);
+
+      h.registerSpec('lf-throw-conn');
+      const connLog: string[] = [];
+      class ThrowConn extends h.mod.WebUIElement {
+        protected override mountedCallback(): void {
+          this.$signal.addEventListener('abort', () => connLog.push('aborted'));
+          throw new Error('mount boom');
+        }
+        protected override unmountedCallback(): void {
+          connLog.push('unmounted');
+        }
+      }
+      ThrowConn.define('lf-throw-conn');
+      const tconn = h.mkInstance(ThrowConn, 'lf-throw-conn');
+      assert.throws(() => tconn.connectedCallback(), /mount boom/);
+      tconn._connected = false;
+      tconn.disconnectedCallback();
+      assert.deepEqual(connLog, ['aborted', 'unmounted']);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('WeakRef GC gate: $signal and cleanup return closures release zero retained references after disconnect', async () => {
+    const h = await setupLifecycleHarness();
+    try {
+      h.registerSpec('lf-gc');
+      const { setFlagsFromString } = await import('node:v8');
+      const { runInNewContext } = await import('node:vm');
+      setFlagsFromString('--expose-gc');
+      const gc = runInNewContext('gc') as () => void;
+
+      class GcEl extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const payload = { buf: new Uint8Array(256) };
+          lastPayloadRef = new WeakRef(payload);
+          const sig = this.$signal;
+          lastSignalRef = new WeakRef(sig);
+          const onAbort = () => { void payload.buf.byteLength; };
+          sig.addEventListener('abort', onAbort);
+          return () => { void payload.buf.byteLength; };
+        }
+      }
+      GcEl.define('lf-gc');
+
+      let lastPayloadRef!: WeakRef<object>;
+      let lastSignalRef!: WeakRef<AbortSignal>;
+      const el = h.mkInstance(GcEl, 'lf-gc');
+      el.connectedCallback();
+      el._connected = false;
+      el.disconnectedCallback();
+      await Promise.resolve();
+      await Promise.resolve();
+      for (let i = 0; i < 4; i++) {
+        await new Promise((r) => setTimeout(r, 0));
+        gc();
+      }
+      assert.equal(lastPayloadRef.deref(), undefined, 'cleanup/signal closure payload must be GC-collected after disconnect');
+      assert.equal(lastSignalRef.deref(), undefined, 'aborted AbortSignal must be GC-collected after disconnect');
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test('review regressions: detached $signal isolation, non-overriding insertBefore $signal, virtual direct move, re-entrant teardown, detached re-attach in unmountedCallback, and native disconnect re-entry', async () => {
+    const h = await setupLifecycleHarness();
+    const virtMod = await import('./virtual-contract.js');
+    const prevVirt = virtMod.aotVirtualEngine;
+    try {
+      // 1. Detached $signal returns fresh collectible AbortSignal instances (never retains closures globally)
+      h.registerSpec('lf-det-sig');
+      class DetSig extends h.mod.WebUIElement {}
+      DetSig.define('lf-det-sig');
+      const det = h.mkInstance(DetSig, 'lf-det-sig', { connected: false });
+      const d1 = det.$signal;
+      const d2 = det.$signal;
+      assert.equal(d1.aborted, true);
+      assert.equal(d2.aborted, true);
+      assert.notStrictEqual(d1, d2, 'detached $signal must return independently collectible AbortSignal instances');
+
+      // 2. Non-overriding component reading $signal in hydratedCallback aborts on insertBefore() move
+      h.registerSpec('lf-plain-sig');
+      let plainSig!: AbortSignal;
+      class PlainSig extends h.mod.WebUIElement {
+        protected override hydratedCallback(): void { plainSig = this.$signal; }
+      }
+      PlainSig.define('lf-plain-sig');
+      const ps = h.mkInstance(PlainSig, 'lf-plain-sig');
+      ps.connectedCallback();
+      assert.equal(plainSig.aborted, false);
+      ps._connected = true;
+      ps.disconnectedCallback();
+      assert.equal(plainSig.aborted, true, 'non-overriding host must abort $signal on connected insertBefore() move');
+      ps.connectedCallback();
+      assert.notStrictEqual(ps.$signal, plainSig);
+      assert.equal(ps.$signal.aborted, false);
+
+      // 3. Direct insertBefore() move of connected virtual host calls onDisconnect AND onConnect
+      const virtCalls: string[] = [];
+      virtMod.setAotVirtualEngine({
+        sync: () => {},
+        hydrate: () => false,
+        dispose: () => {},
+        onConnect: () => { virtCalls.push('onConnect'); },
+        onDisconnect: () => { virtCalls.push('onDisconnect'); },
+        scrollToIndex: async () => false,
+        scrollToKey: async () => false,
+      });
+      ps._connected = true;
+      ps.disconnectedCallback();
+      ps.connectedCallback();
+      assert.deepEqual(virtCalls, ['onDisconnect', 'onConnect']);
+
+      // 4. Re-entrant abort / cleanup / unmountedCallback reconnects & $signal scoping
+      h.registerSpec('lf-reent');
+      const reentLog: string[] = [];
+      let connGen = 0;
+      let reconnectInAbort = false;
+      let reconnectInUnm = false;
+      let newSigInAbortReconnect: AbortSignal | undefined;
+      let newSigInUnmReconnect: AbortSignal | undefined;
+      class ReentEl extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const gen = ++connGen;
+          const sig = this.$signal;
+          reentLog.push(`mount:${gen}:aborted=${sig.aborted}`);
+          if (gen === 2 && reconnectInAbort) newSigInAbortReconnect = sig;
+          if (gen === 3 && reconnectInUnm) newSigInUnmReconnect = sig;
+          sig.addEventListener('abort', () => {
+            reentLog.push(`abort:${gen}:sigAborted=${this.$signal.aborted}`);
+            if (gen === 1 && reconnectInAbort) {
+              (this as unknown as { _connected: boolean })._connected = true;
+              this.connectedCallback();
+            }
+          });
+          return () => {
+            reentLog.push(`clean:${gen}:sigAborted=${this.$signal.aborted}`);
+          };
+        }
+        protected override unmountedCallback(): void {
+          reentLog.push(`unm:start:sigAborted=${this.$signal.aborted}`);
+          if (connGen === 2 && reconnectInUnm) {
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+            reentLog.push(`unm:afterReconnect:sigAborted=${this.$signal.aborted}`);
+          }
+        }
+      }
+      ReentEl.define('lf-reent');
+      const re = h.mkInstance(ReentEl, 'lf-reent');
+      re.connectedCallback();
+      reconnectInAbort = true;
+      re._connected = true;
+      re.disconnectedCallback();
+      assert.equal(newSigInAbortReconnect?.aborted, false, 'reconnect inside abort listener must receive a live $signal');
+      assert.ok(
+        reentLog.includes('abort:1:sigAborted=true') && reentLog.includes('clean:1:sigAborted=true'),
+        `abort/cleanup reads of $signal must see aborted signal (log: ${JSON.stringify(reentLog)})`,
+      );
+      reconnectInAbort = false;
+      reconnectInUnm = true;
+      reentLog.length = 0;
+      virtCalls.length = 0;
+      // Detached element re-attached inside unmountedCallback must NOT run finishDisconnect afterwards
+      re._connected = false;
+      re.disconnectedCallback();
+      assert.ok(reentLog.includes('clean:2:sigAborted=true'), 'gen 2 cleanup must survive gen 1 abort-reconnect');
+      assert.equal(newSigInUnmReconnect?.aborted, false, 'reconnect inside unmountedCallback must receive a live $signal');
+      assert.ok(reentLog.includes('unm:afterReconnect:sigAborted=true'), 'outer unmountedCallback still sees Unmounting');
+      assert.equal((re as unknown as { $dq: number }).$dq, 0, 're-attach during detached unmountedCallback must not leave stale $dq');
+      assert.deepEqual(virtCalls, ['onConnect'], 'finishDisconnect must not fire onDisconnect after synchronous re-attach');
+      reconnectInUnm = false;
+      re._connected = false;
+      re.disconnectedCallback();
+      assert.equal((re as unknown as { $as?: unknown }).$as, undefined, 'no leaked controller after final disconnect');
+
+      // 5. Native re-entry into disconnectedCallback via this.remove() during insertBefore() never duplicates unmountedCallback
+      h.registerSpec('lf-native-re');
+      const nrLog: string[] = [];
+      class NrBase extends h.mod.WebUIElement {
+        protected override unmountedCallback(): void {
+          nrLog.push('base:unm');
+        }
+      }
+      class NrSub extends NrBase {
+        protected override mountedCallback(): void { nrLog.push('sub:mount'); }
+        protected override unmountedCallback(): void {
+          nrLog.push('sub:unm');
+          this.remove();
+          super.unmountedCallback();
+        }
+      }
+      NrSub.define('lf-native-re');
+      const nr = h.mkInstance(NrSub, 'lf-native-re');
+      nr.connectedCallback();
+      nrLog.length = 0;
+      nr._connected = true;
+      nr.disconnectedCallback();
+      assert.deepEqual(nrLog, ['sub:unm', 'base:unm'], 'native re-entry via this.remove() must not duplicate unmountedCallback, while preserving super chain');
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(nr.$hydrated, false, 'detached framework teardown must still run after this.remove() inside unmountedCallback');
+
+      // 6. componentStyleRuntime.rl runs in finally even when hydratedCallback throws,
+      //    and re-runs across same-turn reconnect until reverted.
+      const srMod = await import('./element/style-runtime.js');
+      const prevStyleRt = srMod.componentStyleRuntime;
+      let lrCalls = 0;
+      const rlMap = new WeakMap<HTMLElement, () => boolean>();
+      const fakeRt: import('./element/style-runtime.js').ComponentStyleRuntime = {
+        install: () => undefined,
+        rl: (host) => { if (rlMap.get(host)?.()) rlMap.delete(host); },
+      };
+      if (prevStyleRt) {
+        (prevStyleRt as { rl?: (host: HTMLElement) => void }).rl = fakeRt.rl;
+      } else {
+        srMod.installComponentStyleRuntime(fakeRt);
+      }
+      try {
+        h.registerSpec('lf-lr-throw');
+        let shouldRevert = false;
+        class LrThrow extends h.mod.WebUIElement {
+          protected override hydratedCallback(): void {
+            throw new Error('hook boom after style append');
+          }
+        }
+        LrThrow.define('lf-lr-throw');
+        const lt = h.mkInstance(LrThrow, 'lf-lr-throw');
+        rlMap.set(lt, () => { lrCalls++; return true; });
+        assert.throws(() => lt.connectedCallback(), /hook boom after style append/);
+        assert.equal(lrCalls, 1, 'rl must run in finally even when hydratedCallback throws');
+        assert.equal(rlMap.has(lt), false, 'reconciler must clear once reverted');
+
+        h.registerSpec('lf-lr-retain');
+        lrCalls = 0;
+        class LrRetain extends h.mod.WebUIElement {
+          protected override mountedCallback(): void {}
+        }
+        LrRetain.define('lf-lr-retain');
+        const lr = h.mkInstance(LrRetain, 'lf-lr-retain');
+        rlMap.set(lr, () => { lrCalls++; return shouldRevert; });
+        lr.connectedCallback();
+        assert.equal(lrCalls, 1);
+        assert.equal(rlMap.has(lr), true, 'reconciler stays retained while unchanged');
+        lr._connected = false;
+        lr.disconnectedCallback();
+        shouldRevert = true;
+        lr._connected = true;
+        lr.connectedCallback();
+        assert.equal(lrCalls, 2, 'reconciler must rerun on reconnect');
+        assert.equal(rlMap.has(lr), false, 'reconciler clears after reverting');
+
+        // Promoted host overriding hydratedCallback (not mountedCallback) still runs rl on insertBefore() move
+        h.registerSpec('lf-lr-hyd-move');
+        lrCalls = 0;
+        shouldRevert = false;
+        class LrHydMove extends h.mod.WebUIElement {
+          protected override hydratedCallback(): void {}
+        }
+        LrHydMove.define('lf-lr-hyd-move');
+        const lhm = h.mkInstance(LrHydMove, 'lf-lr-hyd-move');
+        rlMap.set(lhm, () => { lrCalls++; return shouldRevert; });
+        lhm.connectedCallback();
+        assert.equal(lrCalls, 1);
+        shouldRevert = true;
+        lhm._connected = true;
+        lhm.disconnectedCallback();
+        lhm.connectedCallback();
+        assert.equal(lrCalls, 2, 'insertBefore() move fast path must still run rl when mountedCallback is inherited');
+        assert.equal(rlMap.has(lhm), false, 'reconciler clears after reverting on insertBefore() move');
+      } finally {
+        if (prevStyleRt) delete (prevStyleRt as { rl?: unknown }).rl;
+      }
+      // 7. Re-entrant reconnect inside live $destroy() preserves the reconnected view & resources;
+      //    re-attach followed by immediate remove retires the second connection cleanly before disposal.
+      h.registerSpec('lf-destroy-reconn');
+      const drLog: string[] = [];
+      let drMode: 'reconn' | 'reconn-then-remove' | 'none' = 'reconn';
+      let drGen = 0;
+      class DestroyReconn extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const g = ++drGen;
+          const sig = this.$signal;
+          drLog.push(`mount:${g}:aborted=${sig.aborted}`);
+          return () => drLog.push(`clean:${g}`);
+        }
+        protected override unmountedCallback(): void {
+          drLog.push(`unm:${drGen}`);
+          if (drMode === 'reconn') {
+            drMode = 'none';
+            this.remove();
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+          } else if (drMode === 'reconn-then-remove') {
+            drMode = 'none';
+            this.remove();
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+            this.remove();
+          }
+        }
+      }
+      DestroyReconn.define('lf-destroy-reconn');
+      const dr = h.mkInstance(DestroyReconn, 'lf-destroy-reconn');
+      dr.connectedCallback();
+      drLog.length = 0;
+      dr.$destroy();
+      assert.equal(dr.$hydrated, true, 'reconnected view during live $destroy() must not be disposed');
+      assert.equal(dr.$signal.aborted, false, 'reconnected host must keep a live $signal');
+      assert.deepEqual(drLog, ['clean:1', 'unm:1', 'mount:2:aborted=false']);
+
+      drLog.length = 0;
+      drMode = 'reconn-then-remove';
+      dr.$destroy();
+      assert.equal(dr.$hydrated, false, 'detached re-entry during $destroy() must finish disposing the view');
+      assert.deepEqual(drLog, ['clean:2', 'unm:2', 'mount:3:aborted=false', 'clean:3', 'unm:3']);
+      assert.equal((dr as unknown as { $as?: unknown }).$as, undefined);
+      assert.equal((dr as unknown as { $cl?: unknown }).$cl, undefined);
+
+      // 8. Reattach + remove inside unmountedCallback retires the new connection synchronously
+      //    so a subsequent same-turn reattach before deferred destruction runs mountedCallback fresh.
+      h.registerSpec('lf-unm-reattach-rm');
+      const urLog: string[] = [];
+      const urSignals: AbortSignal[] = [];
+      let urGen = 0;
+      let urTrigger = true;
+      class UnmReattachRemove extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const g = ++urGen;
+          const sig = this.$signal;
+          urSignals.push(sig);
+          urLog.push(`mount:${g}:aborted=${sig.aborted}`);
+          return () => urLog.push(`clean:${g}`);
+        }
+        protected override unmountedCallback(): void {
+          const g = urGen;
+          urLog.push(`unm:${g}`);
+          if (urTrigger) {
+            urTrigger = false;
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+            this.remove();
+          }
+        }
+      }
+      UnmReattachRemove.define('lf-unm-reattach-rm');
+      const ur = h.mkInstance(UnmReattachRemove, 'lf-unm-reattach-rm');
+      ur.connectedCallback();
+      urLog.length = 0;
+      ur._connected = false;
+      ur.disconnectedCallback();
+      assert.deepEqual(urLog, ['clean:1', 'unm:1', 'mount:2:aborted=false', 'clean:2', 'unm:2']);
+      assert.equal(urSignals[1].aborted, true, 'reattached-then-removed connection must abort its $signal synchronously');
+      assert.equal((ur as unknown as { $as?: unknown }).$as, undefined);
+      assert.equal((ur as unknown as { $cl?: unknown }).$cl, undefined);
+      // Same-turn reattach before deferred destruction must run mountedCallback fresh (gen 3):
+      urLog.length = 0;
+      ur._connected = true;
+      ur.connectedCallback();
+      assert.deepEqual(urLog, ['mount:3:aborted=false']);
+      assert.equal(urSignals[2].aborted, false);
+      assert.notStrictEqual(urSignals[2], urSignals[1]);
+
+      // 9. Retiring immediate cleanup (after mountedCallback removed & synchronously reconnected)
+      //    calling this.remove() (even before throwing) must still complete finishDisconnect()
+      //    bookkeeping (virtual onDisconnect + queued $destroy).
+      for (const shouldThrow of [false, true]) {
+        const tag = `lf-ret-cl-rm-${shouldThrow}`;
+        h.registerSpec(tag);
+        const log: string[] = [];
+        let gen = 0;
+        virtCalls.length = 0;
+        class RetCleanupRemove extends h.mod.WebUIElement {
+          protected override mountedCallback(): () => void {
+            const g = ++gen;
+            log.push(`mount:${g}`);
+            if (g === 1) {
+              this.remove();
+              (this as unknown as { _connected: boolean })._connected = true;
+              this.connectedCallback();
+              return () => {
+                log.push(`clean:1:sigAborted=${this.$signal.aborted}`);
+                this.remove();
+                if (shouldThrow) throw new Error('retiring cleanup boom');
+              };
+            }
+            return () => log.push(`clean:${g}`);
+          }
+          protected override unmountedCallback(): void {
+            log.push(`unm:${gen}`);
+          }
+        }
+        RetCleanupRemove.define(tag);
+        const inst = h.mkInstance(RetCleanupRemove, tag);
+        if (shouldThrow) assert.throws(() => inst.connectedCallback(), /retiring cleanup boom/);
+        else inst.connectedCallback();
+        assert.deepEqual(log, ['mount:1', 'unm:1', 'mount:2', 'clean:1:sigAborted=true', 'clean:2', 'unm:2']);
+        assert.equal((inst as unknown as { $dq: number }).$dq & 1, 1, 'skipped disconnect bookkeeping must still queue destroy');
+        assert.equal(virtCalls.at(-1), 'onDisconnect', 'virtual onDisconnect must run after retiring cleanup removes host');
+        await Promise.resolve();
+        await Promise.resolve();
+        assert.equal(inst.$hydrated, false, 'deferred $destroy must dispose the detached host');
+      }
+
+      // 10. Pending guarded $whenRendered(cb) cancels BEFORE synchronous reattach in unmountedCallback().
+      const rcMod = await import('./render-completion.js');
+      rcMod.installRenderCompletionRuntime();
+      h.registerSpec('lf-wr-reattach');
+      let wrReattach = true;
+      let wrCbRan = false;
+      class WrReattach extends h.mod.WebUIElement {
+        protected override mountedCallback(): void {}
+        protected override unmountedCallback(): void {
+          if (wrReattach) {
+            wrReattach = false;
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+          }
+        }
+      }
+      WrReattach.define('lf-wr-reattach');
+      const wre = h.mkInstance(WrReattach, 'lf-wr-reattach');
+      wre.connectedCallback();
+      const wrPromise = wre.$whenRendered(() => { wrCbRan = true; return 'stale'; });
+      wre._connected = false;
+      wre.disconnectedCallback();
+      const wrRes = await wrPromise;
+      assert.equal(wrRes, undefined, 'retiring connection $whenRendered(cb) must resolve undefined before reattach');
+      assert.equal(wrCbRan, false, 'retiring connection $whenRendered(cb) must not run on reattached connection');
+
+      // 11. Disconnected connectedCallback() (queued by browser during insertBefore when unmountedCallback
+      //     removed the host) must return early without clearing $dq or skipping drainDestroy.
+      h.registerSpec('lf-move-rm');
+      virtCalls.length = 0;
+      class MoveRm extends h.mod.WebUIElement {
+        protected override mountedCallback(): void {}
+        protected override unmountedCallback(): void { this.remove(); }
+      }
+      MoveRm.define('lf-move-rm');
+      const mr = h.mkInstance(MoveRm, 'lf-move-rm');
+      mr.connectedCallback();
+      mr._connected = true;
+      mr.disconnectedCallback(); // unmountedCallback() sets _connected = false & queues $dq = 1
+      assert.equal(mr.isConnected, false);
+      assert.equal((mr as unknown as { $dq: number }).$dq & 1, 1);
+      // Browser now delivers the already-queued connectedCallback while detached:
+      mr.connectedCallback();
+      assert.equal((mr as unknown as { $dq: number }).$dq & 1, 1, 'detached connectedCallback must not clear pendingDestroy');
+      assert.equal(virtCalls.includes('onConnect'), false, 'detached connectedCallback must not resume virtual observers');
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(mr.$hydrated, false, 'drainDestroy must still dispose the detached host');
+
+      // 12. Retiring cleanup starting DETACHED (mountedCallback removed host) that reattaches
+      //     and removes the host again must detach global listeners ($g), set $dq & 1, and dispose.
+      h.registerSpec('lf-det-cl-reattach-rm');
+      const detClLog: string[] = [];
+      let detClGen = 0;
+      let globalAttached = false;
+      virtCalls.length = 0;
+      class DetCleanupReattachRemove extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const g = ++detClGen;
+          detClLog.push(`mount:${g}:sigAborted=${this.$signal.aborted}`);
+          if (g === 1) {
+            this.remove();
+            return () => {
+              detClLog.push(`clean:1:sigAborted=${this.$signal.aborted}`);
+              (this as unknown as { _connected: boolean })._connected = true;
+              this.connectedCallback();
+              assert.equal(globalAttached, true, 'reattach inside retiring cleanup must re-bind $g');
+              this.remove();
+            };
+          }
+          return () => detClLog.push(`clean:${g}`);
+        }
+        protected override unmountedCallback(): void {
+          detClLog.push(`unm:${detClGen}`);
+        }
+      }
+      DetCleanupReattachRemove.define('lf-det-cl-reattach-rm');
+      const dcr = h.mkInstance(DetCleanupReattachRemove, 'lf-det-cl-reattach-rm');
+      dcr.$g = () => { globalAttached = dcr.isConnected; };
+      dcr.connectedCallback();
+      assert.deepEqual(detClLog, [
+        'mount:1:sigAborted=false',
+        'unm:1',
+        'clean:1:sigAborted=true',
+        'mount:2:sigAborted=false',
+        'clean:2',
+        'unm:2',
+      ]);
+      assert.equal(globalAttached, false, 'global listeners ($g) must be detached after retiring cleanup removes host');
+      assert.equal((dcr as unknown as { $dq: number }).$dq & 1, 1, 'detached host must remain queued for destroy');
+      assert.equal(virtCalls.at(-1), 'onDisconnect', 'virtual onDisconnect must run on second removal');
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(dcr.$hydrated, false, 'drainDestroy must dispose view after detached-start retiring cleanup');
+
+      // 13. Retiring cleanup starting CONNECTED that moves the host between connected containers
+      //     (insertBefore) must still run virtual suspend/resume and the $dq |= 2 fast resume.
+      h.registerSpec('lf-conn-cl-move');
+      const cmLog: string[] = [];
+      let cmGen = 0;
+      let dqAfterMoveDisc = -1;
+      virtCalls.length = 0;
+      class ConnCleanupMove extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const g = ++cmGen;
+          cmLog.push(`mount:${g}:sigAborted=${this.$signal.aborted}`);
+          if (g === 1) {
+            this.remove();
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+            return () => {
+              cmLog.push(`clean:1:sigAborted=${this.$signal.aborted}`);
+              // Simulate connected insertBefore() move while retiring cleanup runs:
+              (this as unknown as { _connected: boolean })._connected = true;
+              this.disconnectedCallback();
+              dqAfterMoveDisc = (this as unknown as { $dq: number }).$dq;
+              this.connectedCallback();
+            };
+          }
+          return () => cmLog.push(`clean:${g}`);
+        }
+        protected override unmountedCallback(): void {
+          cmLog.push(`unm:${cmGen}`);
+        }
+      }
+      ConnCleanupMove.define('lf-conn-cl-move');
+      const ccm = h.mkInstance(ConnCleanupMove, 'lf-conn-cl-move');
+      ccm.connectedCallback();
+      assert.deepEqual(cmLog, [
+        'mount:1:sigAborted=false',
+        'unm:1',
+        'mount:2:sigAborted=false',
+        'clean:1:sigAborted=true',
+        'clean:2',
+        'unm:2',
+        'mount:3:sigAborted=false',
+      ]);
+      assert.equal(dqAfterMoveDisc & 2, 2, 'connected move inside retiring cleanup must set $dq |= 2 for fast resume');
+      assert.deepEqual(
+        virtCalls.slice(-2),
+        ['onDisconnect', 'onConnect'],
+        'connected move inside retiring cleanup must run virtual suspend/resume',
+      );
+      assert.equal(ccm.$signal.aborted, false, 'final mounted connection must have live $signal');
+    } finally {
+      virtMod.setAotVirtualEngine(prevVirt as import('./virtual-contract.js').AotVirtualEngine);
+      h.cleanup();
+    }
+  });
+});
+
+
 
