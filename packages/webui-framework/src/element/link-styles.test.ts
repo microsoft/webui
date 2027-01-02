@@ -1406,6 +1406,102 @@ describe('warm Shadow <link> promotion reconciliation (Threads #5, #9, #10, #11,
       } finally {
         (doc as unknown as { createElement: typeof origCreate }).createElement = origCreate;
       }
+
+      // 9. Cold mount with effective guard: mutating link.href before load settles must reject
+      //    shared promotion so state.sh is NOT poisoned with the mutated URL's CSS.
+      const poisonHref = 'https://example.test/cold-poison-orig.css';
+      const mutatedHref = 'https://example.test/cold-poison-mutated.css';
+      const origEntries = [{
+        initiatorType: 'link',
+        startTime: 50,
+        redirectStart: 0,
+        redirectEnd: 0,
+        workerStart: 0,
+        responseStatus: 200,
+      }];
+      context.mock.method(performance, 'getEntriesByName', (name: string, type?: string) =>
+        (name === poisonHref || name === mutatedHref) && type === 'resource' ? origEntries : [],
+      );
+      const origCreate2 = doc.createElement.bind(doc);
+      (doc as unknown as { createElement: (t: string) => unknown }).createElement = (t: string) => {
+        if (t === 'template') {
+          const tLink = {
+            localName: 'link',
+            relList: { contains: (tok: string) => tok === 'stylesheet' },
+            getAttribute: (n: string) => (n === 'href' ? 'cold-poison-orig.css' : null),
+            attributes: [{ name: 'rel' }, { name: 'href' }],
+            disabled: false, integrity: '', media: '', referrerPolicy: '', title: '', type: '',
+          };
+          return {
+            set innerHTML(_h: string) {},
+            content: { querySelectorAll: () => [tLink], querySelector: () => null },
+          };
+        }
+        return origCreate2(t);
+      };
+      try {
+        const poisonMeta: TemplateMeta = { v: 8, h: '<link rel="stylesheet" href="cold-poison-orig.css"><p></p>' };
+        await prepareTemplateLinkStyles(poisonMeta);
+        let pLoad1: EventListener | undefined;
+        const pLinks1: Array<ReturnType<typeof makeMockLink>> = [];
+        const pRoot1 = {
+          ownerDocument: doc,
+          adoptedStyleSheets: [] as unknown[],
+          prepend() {},
+          contains: (n: Node) => pLinks1.includes(n as never),
+          querySelector: () => null,
+          querySelectorAll: (s: string) => (s === 'style' ? [] : pLinks1),
+          replaceChildren() { pLinks1.length = 0; },
+        } as unknown as ShadowRoot;
+        const pLink1 = {
+          ...makeMockLink(pRoot1),
+          href: poisonHref,
+          sheet: { cssRules: [{ type: 1, cssText: '.mutated { color: green; }' }] },
+          addEventListener(t: string, fn: EventListener) { if (t === 'load') pLoad1 = fn; },
+        };
+        pLinks1.push(pLink1);
+        assert.equal(
+          installTemplateLinkStyles(host, poisonMeta, pRoot1, {
+            firstChild: null, querySelector: () => null, querySelectorAll: () => [pLink1],
+          } as unknown as ParentNode, []),
+          false,
+        );
+        // Hook mutates link.href before native load settles:
+        pLink1.href = mutatedHref;
+        pLoad1?.({ type: 'load' } as Event);
+        assert.equal(pRoot1.adoptedStyleSheets.length, 0, 'mutated cold instance must stay on native link');
+        assert.equal(pLink1.disabled, false, 'mutated cold instance must not disable its native link');
+
+        // Subsequent unmodified instance must NOT receive a poisoned state.sh; it loads & promotes original CSS:
+        let pLoad2: EventListener | undefined;
+        const pLinks2: Array<ReturnType<typeof makeMockLink>> = [];
+        const pRoot2 = {
+          ownerDocument: doc,
+          adoptedStyleSheets: [] as unknown[],
+          prepend() {},
+          contains: (n: Node) => pLinks2.includes(n as never),
+          querySelector: () => null,
+          querySelectorAll: (s: string) => (s === 'style' ? [] : pLinks2),
+          replaceChildren() { pLinks2.length = 0; },
+        } as unknown as ShadowRoot;
+        const pLink2 = {
+          ...makeMockLink(pRoot2),
+          href: poisonHref,
+          sheet: { cssRules: [{ type: 1, cssText: '.orig { color: blue; }' }] },
+          addEventListener(t: string, fn: EventListener) { if (t === 'load') pLoad2 = fn; },
+        };
+        pLinks2.push(pLink2);
+        installTemplateLinkStyles(host, poisonMeta, pRoot2, {
+          firstChild: null, querySelector: () => null, querySelectorAll: () => [pLink2],
+        } as unknown as ParentNode, []);
+        assert.equal(pRoot2.adoptedStyleSheets.length, 0, 'second instance must not adopt a poisoned sheet before load');
+        assert.ok(pLoad2, 'second instance must perform clean native load of original stylesheet');
+        pLoad2!({ type: 'load' } as Event);
+        assert.equal(pRoot2.adoptedStyleSheets.length, 1, 'unmodified second instance promotes original CSS cleanly');
+        assert.equal(pLink2.disabled, true);
+      } finally {
+        (doc as unknown as { createElement: typeof origCreate2 }).createElement = origCreate2;
+      }
     } finally {
       for (const [name, descriptor] of prev) restoreGlobal(name, descriptor);
     }

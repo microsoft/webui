@@ -149,7 +149,7 @@ function linkSource(doc: Document, state: TargetStyleState, catalog: DocumentCat
       if (!host || !ids.length) return;
       owner ??= host.closest('webui-route') ?? doc;
       const current = uses.get(owner);
-      if (current) for (const id of ids) current.add(id);
+      if (current) ids.forEach(id => current.add(id));
       else uses.set(owner, new Set(ids));
     },
     install(ids) {
@@ -341,16 +341,15 @@ export function scanSsrMarkerElements(
       candidate.removeAttribute('data-ws-style');
     }
     if (kind !== 'module') markResourceInstalled(state, id, resource, candidate);
-    if (direct) {
-      if (!direct.has(id)) direct.set(id, candidate);
-    } else {
+    if (direct) direct.has(id) || direct.set(id, candidate);
+    else {
       if (lazyComponentStylesRequested) {
         claimLazySsrNode(candidate, target, state);
         if (candidates[i] !== candidate) i--;
       }
       if (kind === 'module') {
         const modules = state.me ??= new Map();
-        if (!modules.has(id)) modules.set(id, candidate);
+        modules.has(id) || modules.set(id, candidate);
       }
     }
   }
@@ -369,7 +368,7 @@ export function targetStyleState(
   if (isDocument(target) && styleGlobal(target)?.documentLinkRoot && createLinkSource) {
     state.dl = createLinkSource(target, state, catalog);
   }
-  if (existing === undefined && !(freshShadow && !isDocument(target) && target.firstChild === null)) {
+  if (!existing && !(freshShadow && !isDocument(target) && !target.firstChild)) {
     scanSsrMarkerElements(
       target.querySelectorAll('link[data-webui-resource],style[data-webui-resource]'),
       catalog, state, target,
@@ -385,9 +384,9 @@ export function claimSsrComponentStyles(
   catalog: DocumentCatalog,
   flags: number,
 ): TargetStyleState {
-  const late = (flags & COMPONENT_LAZY_OWNER) !== 0 && targetStates.has(target)
+  const late = !!(flags & COMPONENT_LAZY_OWNER) && targetStates.has(target)
     && lazyComponentStylesRequested && source.hasAttribute('data-ws');
-  const state = targetStyleState(target, catalog, (flags & COMPONENT_ROOT_FRESH) !== 0);
+  const state = targetStyleState(target, catalog, !!(flags & COMPONENT_ROOT_FRESH));
   const route = source.parentElement;
   if (route?.localName === 'webui-route') {
     scanSsrMarkerElements(route.children, catalog, state, target);
