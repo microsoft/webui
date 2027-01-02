@@ -323,7 +323,7 @@ fn flip_operator(op: ComparisonOperator) -> ComparisonOperator {
 fn exact_numeric_literal(op: PredicateOperand<'_>) -> Option<f64> {
     match op {
         PredicateOperand::Integer(v) if v.unsigned_abs() <= MAX_SAFE_INT => Some(v as f64),
-        PredicateOperand::Uint(v) if v <= MAX_SAFE_INT => Some(v as f64),
+        PredicateOperand::Uint(v) => Some(v as f64),
         PredicateOperand::Float(v) if v.is_finite() => Some(v),
         _ => None,
     }
@@ -578,7 +578,8 @@ mod tests {
         assert!(!branches_are_mutually_exclusive(&[Some(big1), Some(big2)]));
 
         // u64 literals > i64::MAX: `==` vs `!=` on identical literal is mutually exclusive,
-        // while distinct u64 literals stay conservatively rejected due to browser Number rounding.
+        // ordered intervals remain disjoint under f64 ordering, and distinct literals that
+        // round to the same f64 stay conservatively rejected due to browser Number rounding.
         let u64_eq =
             ConditionExpr::predicate("row.id", ComparisonOperator::Equal, "18446744073709551615");
         let u64_ne = ConditionExpr::predicate(
@@ -588,9 +589,19 @@ mod tests {
         );
         let u64_other =
             ConditionExpr::predicate("row.id", ComparisonOperator::Equal, "18446744073709551614");
+        let u64_gt = ConditionExpr::predicate(
+            "row.n",
+            ComparisonOperator::GreaterThan,
+            "9999999999999999999",
+        );
+        let zero_le = ConditionExpr::predicate("row.n", ComparisonOperator::LessThanOrEqual, "0");
         assert!(branches_are_mutually_exclusive(&[
             Some(u64_eq.clone()),
             Some(u64_ne)
+        ]));
+        assert!(branches_are_mutually_exclusive(&[
+            Some(u64_gt),
+            Some(zero_le)
         ]));
         assert!(!branches_are_mutually_exclusive(&[
             Some(u64_eq),
