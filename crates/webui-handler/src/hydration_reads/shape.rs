@@ -411,10 +411,13 @@ fn build_raw_slots<'a, 's>(
                 .max_encoded_key
                 .max(key.len().saturating_mul(6).saturating_add(2));
             let child = slots[parent].field_or_insert(key, next);
-            if child == next {
-                if let Some(i) = field.array_index_opt() {
-                    slots[parent].indices.push((i as usize, child));
+            if let Some(i) = field.array_index_opt() {
+                let idx = i as usize;
+                if slots[parent].indices.last() != Some(&(idx, child)) {
+                    slots[parent].indices.push((idx, child));
                 }
+            }
+            if child == next {
                 slots.push(RawSlot::default());
             }
             parent = child;
@@ -1166,5 +1169,80 @@ mod raw_slot_tests {
                 .collect::<Vec<_>>(),
             vec![2, 10]
         );
+    }
+
+    #[test]
+    fn build_raw_slots_registers_array_index_when_later_path_adds_index_to_existing_slot() {
+        let mut ir = WebUIProtocol::new(HashMap::new());
+        ir.initial_state_strategy = InitialStateStrategy::Components as i32;
+        ir.components.insert(
+            "x-card".to_string(),
+            webui_protocol::ComponentData {
+                has_client_template: true,
+                hydration_mode: StateProjectionMode::None as i32,
+                ..Default::default()
+            },
+        );
+        ir.hydration_reads.insert(
+            "x-card".to_string(),
+            HydrationReadPlan {
+                roots: vec![HydrationReadRoot {
+                    key: "msg".to_string(),
+                    node: 0,
+                    reaches_event: true,
+                }],
+                nodes: vec![HydrationReadNode {
+                    values: vec![
+                        HydrationReadPath {
+                            path: vec![
+                                HydrationReadField {
+                                    key: "0".to_string(),
+                                    array_index: None,
+                                },
+                                HydrationReadField {
+                                    key: "id".to_string(),
+                                    array_index: None,
+                                },
+                            ],
+                            truthy: false,
+                        },
+                        HydrationReadPath {
+                            path: vec![
+                                HydrationReadField {
+                                    key: "0".to_string(),
+                                    array_index: Some(0),
+                                },
+                                HydrationReadField {
+                                    key: "name".to_string(),
+                                    array_index: None,
+                                },
+                            ],
+                            truthy: false,
+                        },
+                    ],
+                    reads_event: true,
+                    ..Default::default()
+                }],
+                has_lazy_edges: false,
+            },
+        );
+        let proto = CompactProtocol::from_ir(&ir).unwrap();
+        let reads = crate::hydration_reads::select(
+            &proto,
+            ["x-card"].into_iter(),
+            KeyView::Borrowed(&[]),
+            false,
+        )
+        .unwrap()
+        .expect("selection");
+        let mut out = Vec::new();
+        reads
+            .write_single_event_root_raw(
+                "msg",
+                r#"[{"id": 1e2, "name": "ok", "drop": 9}, {"unused": true}]"#,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, br#"[{"id":1e2,"name":"ok"},null]"#);
     }
 }

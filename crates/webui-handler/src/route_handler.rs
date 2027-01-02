@@ -4210,22 +4210,18 @@ fn push_fragment_walk_ops<'protocol>(
             CompactOp::Attribute { operand, flags, .. }
                 if mode.collect_components && (flags & ATTR_KIND_MASK) == ATTR_KIND_TEMPLATE =>
             {
-                stack.push(QueuedFragment::new(
-                    FragId(operand),
-                    None,
-                    false,
-                    queued.route_base,
-                ));
+                stack.push(
+                    QueuedFragment::new(FragId(operand), None, false, queued.route_base)
+                        .with_document_target(queued.targets_document),
+                );
             }
             CompactOp::AttributeExt(idx) if mode.collect_components => {
                 let ext = body.attr_ext[idx as usize];
                 if !ext.template.is_none() {
-                    stack.push(QueuedFragment::new(
-                        ext.template,
-                        None,
-                        false,
-                        queued.route_base,
-                    ));
+                    stack.push(
+                        QueuedFragment::new(ext.template, None, false, queued.route_base)
+                            .with_document_target(queued.targets_document),
+                    );
                 }
             }
             CompactOp::Route(route_idx) => {
@@ -4238,12 +4234,15 @@ fn push_fragment_walk_ops<'protocol>(
                 }
                 if mode.collect_components && !route_frag.content_frag.is_none() {
                     let content_name = walk_slot_name(protocol, walk, route_frag.content_frag);
-                    stack.push(QueuedFragment::new(
-                        route_frag.content_frag,
-                        content_name,
-                        false,
-                        queued.route_base,
-                    ));
+                    stack.push(
+                        QueuedFragment::new(
+                            route_frag.content_frag,
+                            content_name,
+                            false,
+                            queued.route_base,
+                        )
+                        .with_document_target(queued.targets_document),
+                    );
                 }
                 if !route_frag.target_frag.is_none() {
                     let comp_name = protocol.str(route_frag.target_name);
@@ -4600,7 +4599,8 @@ fn collect_inventory_and_chain<'a>(
         Some(entry_id),
         false,
         RouteBaseArena::ROOT,
-    )];
+    )
+    .with_document_target(!protocol.component_uses_shadow_dom(entry_id))];
     let res = walk_request_graph(
         protocol,
         ComponentWalk {
@@ -8809,7 +8809,16 @@ mod tests {
         fragments.insert(
             "shadow-shell".to_string(),
             FragmentList {
-                fragments: vec![WebUIFragment::component("shared-host")],
+                fragments: vec![
+                    WebUIFragment::signal(
+                        format!(
+                            "{}shadow_styles:shadow-shell",
+                            crate::STRUCTURAL_SIGNAL_PREFIX
+                        ),
+                        true,
+                    ),
+                    WebUIFragment::component("shared-host"),
+                ],
                 contains_boundary: false,
             },
         );
@@ -8849,6 +8858,7 @@ mod tests {
             .insert("shared-host".to_string(), ComponentData::default());
         ir.components
             .insert("doc-page".to_string(), ComponentData::default());
+        ir.populate_style_closures(&["index.html"]);
 
         let protocol = Protocol::new(ir);
         let plan = collect_route_chain_plan(
@@ -8862,5 +8872,22 @@ mod tests {
 
         let params = collect_nested_route_params(&protocol, "index.html", "/docs/42");
         assert_eq!(params.get("id").map(String::as_str), Some("42"));
+
+        let partial_json = protocol
+            .render_partial_json("{}", "index.html", "/docs/42", "")
+            .expect("render partial json");
+        let partial: serde_json::Value =
+            serde_json::from_str(&partial_json).expect("valid partial json");
+        let partial_chain = partial["chain"].as_array().expect("chain array");
+        assert_eq!(
+            partial_chain.len(),
+            plan.entries.len(),
+            "partial route chain must match buffered/streaming route chain count: {partial_json}"
+        );
+        for (partial_entry, plan_entry) in partial_chain.iter().zip(&plan.entries) {
+            assert_eq!(partial_entry["component"], plan_entry.component);
+            assert_eq!(partial_entry["path"], plan_entry.path);
+            assert_eq!(partial_entry["params"]["id"], "42");
+        }
     }
 }
