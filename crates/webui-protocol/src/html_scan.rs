@@ -549,7 +549,7 @@ fn step_script_escaped(
     bytes: &[u8],
     pos: usize,
     state: &mut ScriptScanState,
-) -> (usize, Option<usize>) {
+) -> (usize, Option<(usize, usize)>) {
     if bytes[pos] == b'-' {
         if pos + 1 < bytes.len() && bytes[pos + 1] == b'-' {
             let (next, exited) = finish_escaped_dashes(bytes, pos + 2);
@@ -563,8 +563,10 @@ fn step_script_escaped(
     if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' {
         if let Some(name_end) = matches_script_tag(bytes, pos + 2) {
             if *state == ScriptScanState::Escaped {
-                let end = find_tag_close(bytes, name_end).map_or(bytes.len(), |gt| gt + 1);
-                return (end, Some(end));
+                return match find_tag_close(bytes, name_end) {
+                    Some(gt) => (gt + 1, Some((pos, gt + 1))),
+                    None => (bytes.len(), None),
+                };
             }
             *state = ScriptScanState::Escaped;
             return (name_end + 1, None);
@@ -580,8 +582,9 @@ fn step_script_escaped(
 
 /// HTML5 script data tokenizer (WHATWG §13.2.5.6–13.2.5.31) supporting
 /// `<!--` escaped and `<script>` double-escaped states without regex or
-/// recursion.
-fn find_script_close(bytes: &[u8], content_start: usize) -> usize {
+/// recursion. Returns `Some((close_start, close_end))` for the matching
+/// `</script>` tag, or `None` when EOF is reached without a closing tag.
+fn find_script_close_bounds(bytes: &[u8], content_start: usize) -> Option<(usize, usize)> {
     let mut state = ScriptScanState::Normal;
     let mut cursor = content_start;
 
@@ -601,7 +604,7 @@ fn find_script_close(bytes: &[u8], content_start: usize) -> usize {
             }
             if pos + 1 < bytes.len() && bytes[pos + 1] == b'/' {
                 if let Some(name_end) = matches_script_tag(bytes, pos + 2) {
-                    return find_tag_close(bytes, name_end).map_or(bytes.len(), |gt| gt + 1);
+                    return find_tag_close(bytes, name_end).map(|gt| (pos, gt + 1));
                 }
             }
             cursor = pos + 1;
@@ -610,25 +613,30 @@ fn find_script_close(bytes: &[u8], content_start: usize) -> usize {
                 break;
             };
             let (next, closed) = step_script_escaped(bytes, cursor + rel, &mut state);
-            if let Some(end) = closed {
-                return end;
+            if closed.is_some() {
+                return closed;
             }
             cursor = next;
         }
     }
-    bytes.len()
+    None
 }
 
-/// Find the byte index immediately after the matching closing tag of a
-/// raw-text / RCDATA / opaque element. `plaintext` consumes to EOF.
+/// Find `(close_start, close_end)` for the matching closing tag of a raw-text /
+/// RCDATA / opaque element, or `None` when no closing tag exists (including
+/// `<plaintext>`, which consumes through EOF per HTML5 §13.2.5.7).
 #[inline]
 #[must_use]
-pub fn find_raw_text_close(bytes: &[u8], content_start: usize, tag_name: &str) -> usize {
+pub fn find_raw_text_close_bounds(
+    bytes: &[u8],
+    content_start: usize,
+    tag_name: &str,
+) -> Option<(usize, usize)> {
     if tag_name.eq_ignore_ascii_case("script") {
-        return find_script_close(bytes, content_start);
+        return find_script_close_bounds(bytes, content_start);
     }
     if tag_name.eq_ignore_ascii_case("plaintext") {
-        return bytes.len();
+        return None;
     }
     let tag_bytes = tag_name.as_bytes();
     let mut cursor = content_start;
@@ -644,14 +652,20 @@ pub fn find_raw_text_close(bytes: &[u8], content_start: usize, tag_name: &str) -
             && bytes[name_start..name_end].eq_ignore_ascii_case(tag_bytes)
             && is_tag_name_delimiter(bytes[name_end])
         {
-            if let Some(gt) = find_tag_close(bytes, name_end) {
-                return gt + 1;
-            }
-            return bytes.len();
+            return find_tag_close(bytes, name_end).map(|gt| (pos, gt + 1));
         }
         cursor = pos + 1;
     }
-    bytes.len()
+    None
+}
+
+/// Find the byte index immediately after the matching closing tag of a
+/// raw-text / RCDATA / opaque element. `plaintext` consumes to EOF.
+#[inline]
+#[must_use]
+pub fn find_raw_text_close(bytes: &[u8], content_start: usize, tag_name: &str) -> usize {
+    find_raw_text_close_bounds(bytes, content_start, tag_name)
+        .map_or(bytes.len(), |(_, close_end)| close_end)
 }
 
 #[cfg(test)]

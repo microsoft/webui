@@ -537,18 +537,24 @@ fn contains_opening_template_tag(html: &str) -> bool {
         return false;
     }
     let mut stack = Vec::with_capacity(8);
-    stack.push(0..html.len());
-    while let Some(range) = stack.pop() {
+    stack.push((0..html.len(), crate::plugin::webui::MarkupNamespace::Html));
+    while let Some((range, ns)) = stack.pop() {
         for event in Walker::new_range(html, range.start, range.end) {
             if let Event::Element(el) = event {
                 let name = el.name();
-                if name.eq_ignore_ascii_case("template") {
+                if (ns.is_html_context() || ns.is_dynamic_annotation_xml())
+                    && name.eq_ignore_ascii_case("template")
+                {
                     return true;
                 }
-                if !el.self_closing() && !el.is_void() && !is_raw_text_scan_skip(name) {
+                if !el.self_closing()
+                    && !(ns.is_html_context() && (el.is_void() || is_raw_text_scan_skip(name)))
+                {
                     let inner = el.inner();
                     if !inner.is_empty() {
-                        stack.push(inner);
+                        let child_ns =
+                            ns.child_for_element(name, el.attrs().map(|a| (a.name, a.value)));
+                        stack.push((inner, child_ns));
                     }
                 }
             }
@@ -638,8 +644,9 @@ fn scan_html_graph(
     registry: &ComponentRegistry,
     condition_parser: &ConditionParser,
 ) -> ComponentScan {
+    use crate::plugin::webui::MarkupNamespace;
     enum Op {
-        Range(Range<usize>),
+        Range(Range<usize>, MarkupNamespace),
         ExitBoundary,
         ExitInertTemplate,
     }
@@ -654,7 +661,7 @@ fn scan_html_graph(
     let mut leaf_disqualified = false;
     let mut in_boundary = false;
     let mut inert_template_depth = 0usize;
-    let mut ops = vec![Op::Range(0..source.len())];
+    let mut ops = vec![Op::Range(0..source.len(), MarkupNamespace::Html)];
 
     while let Some(op) = ops.pop() {
         match op {
@@ -662,7 +669,7 @@ fn scan_html_graph(
             Op::ExitInertTemplate => {
                 inert_template_depth = inert_template_depth.saturating_sub(1);
             }
-            Op::Range(range) => {
+            Op::Range(range, ns) => {
                 for event in Walker::new_range(source, range.start, range.end) {
                     match event {
                         Event::Text(text) => {
@@ -686,7 +693,7 @@ fn scan_html_graph(
                         Event::Element(el) => {
                             let tail = el.close_end()..range.end;
                             if !tail.is_empty() {
-                                ops.push(Op::Range(tail));
+                                ops.push(Op::Range(tail, ns));
                             }
                             if !el.self_closing()
                                 && !el.is_void()
@@ -712,7 +719,7 @@ fn scan_html_graph(
                                 leaf_disqualified = true;
                                 if !el.self_closing() {
                                     ops.push(Op::ExitBoundary);
-                                    ops.push(Op::Range(el.inner()));
+                                    ops.push(Op::Range(el.inner(), ns));
                                     in_boundary = true;
                                 }
                                 break;
@@ -738,16 +745,25 @@ fn scan_html_graph(
                                 }
                             }
 
-                            if !el.self_closing() && !el.is_void() {
+                            if !el.self_closing()
+                                && !(ns.is_html_context()
+                                    && (el.is_void() || is_raw_text_scan_skip(name)))
+                            {
                                 let inner = el.inner();
-                                if !inner.is_empty() && !is_raw_text_scan_skip(name) {
-                                    let is_inert_tpl = name.eq_ignore_ascii_case("template")
+                                if !inner.is_empty() {
+                                    let is_inert_tpl = (ns.is_html_context()
+                                        || ns.is_dynamic_annotation_xml())
+                                        && name.eq_ignore_ascii_case("template")
                                         && sole_root_template_start != Some(el.start);
                                     if is_inert_tpl {
                                         ops.push(Op::ExitInertTemplate);
                                         inert_template_depth += 1;
                                     }
-                                    ops.push(Op::Range(inner));
+                                    let child_ns = ns.child_for_element(
+                                        name,
+                                        el.attrs().map(|a| (a.name, a.value)),
+                                    );
+                                    ops.push(Op::Range(inner, child_ns));
                                 }
                             }
                             break;

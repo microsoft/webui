@@ -209,6 +209,8 @@ impl<'a> Iterator for Walker<'a> {
                     let (content_end, close_end) = if tag.self_closing || is_void_element(tag.name)
                     {
                         (content_start, content_start)
+                    } else if tag.name.eq_ignore_ascii_case("plaintext") {
+                        (self.end, self.end)
                     } else if let Some((close_start, close_end)) =
                         find_matching_end_in_html(remaining, tag.name, tag.close + 1)
                     {
@@ -399,34 +401,20 @@ pub(crate) fn find_matching_end(
 
 /// Find `(close_start, close_end)` for an HTML rawtext/RCDATA element whose
 /// content starts at `content_start`. Returns `None` if no closing tag exists.
+#[inline]
 pub(crate) fn find_raw_text_tag_bounds(
     input: &str,
     tag_name: &str,
     content_start: usize,
 ) -> Option<(usize, usize)> {
-    let bytes = input.as_bytes();
-    let close_end = webui_protocol::html_scan::find_raw_text_close(bytes, content_start, tag_name);
-    if close_end > content_start && bytes.get(close_end - 1) == Some(&b'>') {
-        let mut pos = close_end - 1;
-        while pos > content_start {
-            pos -= 1;
-            if bytes[pos] == b'<'
-                && bytes.get(pos + 1) == Some(&b'/')
-                && bytes
-                    .get(pos + 2..pos + 2 + tag_name.len())
-                    .is_some_and(|slice| slice.eq_ignore_ascii_case(tag_name.as_bytes()))
-            {
-                return Some((pos, close_end));
-            }
-        }
-    }
-    None
+    webui_protocol::html_scan::find_raw_text_close_bounds(input.as_bytes(), content_start, tag_name)
 }
 
 /// Find the matching closing tag for an HTML-context element body starting at
-/// `content_start`, skipping nested HTML rawtext/RCDATA bodies so literal
-/// closing-tag text inside `<textarea>`/`<script>`/`<style>`/etc. never
-/// prematurely closes an ancestor element.
+/// `content_start`, skipping nested HTML rawtext/RCDATA bodies and respecting
+/// HTML `<template>` scope barriers (WHATWG §13.2.6.4.18) so literal closing
+/// tags inside `<textarea>`/`<script>`/`<template>` never prematurely close an
+/// outer element.
 pub(crate) fn find_matching_end_in_html(
     input: &str,
     tag_name: &str,
@@ -435,6 +423,12 @@ pub(crate) fn find_matching_end_in_html(
     let mut depth = 1usize;
     let mut index = content_start;
     let mut namespaces = webui_protocol::html_scan::ForeignNamespaceStack::new();
+    let searching_template = tag_name.eq_ignore_ascii_case("template");
+    // Each HTML `<template>` opens a fresh HTML namespace context and isolates
+    // end tags inside it from outer elements (WHATWG §13.2.6.4.18).
+    let mut template_scopes: Vec<(webui_protocol::html_scan::ForeignNamespaceStack<'_>, usize)> =
+        Vec::new();
+    let mut foreign_template_depth = 0usize;
     if tag_name.eq_ignore_ascii_case("svg") || tag_name.eq_ignore_ascii_case("math") {
         namespaces.enter_tag(tag_name, "", false);
     }
@@ -456,6 +450,21 @@ pub(crate) fn find_matching_end_in_html(
 
         let tag_end = index + tag.close + 1;
         if tag.closing {
+            if !template_scopes.is_empty() {
+                if tag.name.eq_ignore_ascii_case("template") {
+                    if foreign_template_depth > 0 && !namespaces.is_html_context() {
+                        foreign_template_depth -= 1;
+                        namespaces.exit_tag(tag.name);
+                    } else if let Some((outer_ns, outer_foreign_depth)) = template_scopes.pop() {
+                        namespaces = outer_ns;
+                        foreign_template_depth = outer_foreign_depth;
+                    }
+                } else {
+                    namespaces.exit_tag(tag.name);
+                }
+                index = tag_end;
+                continue;
+            }
             if tag.name.eq_ignore_ascii_case(tag_name) {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
@@ -468,7 +477,23 @@ pub(crate) fn find_matching_end_in_html(
         }
 
         let is_html = namespaces.is_html_context();
-        if tag.name.eq_ignore_ascii_case(tag_name)
+        if !searching_template && !tag.self_closing && tag.name.eq_ignore_ascii_case("template") {
+            if is_html {
+                let outer_ns = std::mem::replace(
+                    &mut namespaces,
+                    webui_protocol::html_scan::ForeignNamespaceStack::new(),
+                );
+                template_scopes.push((outer_ns, foreign_template_depth));
+                foreign_template_depth = 0;
+                index = tag_end;
+                continue;
+            } else if !template_scopes.is_empty() {
+                foreign_template_depth += 1;
+            }
+        }
+
+        if template_scopes.is_empty()
+            && tag.name.eq_ignore_ascii_case(tag_name)
             && !tag.self_closing
             && !(is_html && is_void_element(tag.name))
         {
@@ -484,11 +509,7 @@ pub(crate) fn find_matching_end_in_html(
             continue;
         }
 
-        namespaces.enter_tag(
-            tag.name,
-            &input[index + tag.attrs_start..index + tag.attrs_end],
-            tag.self_closing,
-        );
+        namespaces.enter_tag(tag.name, tag.raw_attrs(), tag.self_closing);
         index = tag_end;
     }
 
@@ -752,6 +773,38 @@ mod tests {
         </for>"#;
         let open = find_tag_close(html).unwrap() + 1;
         assert_eq!(find_matching_end(html, "for", open), Some((218, 224)));
+    }
+
+    #[test]
+    fn raw_text_bounds_template_barriers_and_plaintext_eof() {
+        let ta = "<textarea>a</textareax>b</textarea>";
+        assert_eq!(find_raw_text_tag_bounds(ta, "textarea", 10), Some((24, 35)));
+        assert_eq!(
+            find_raw_text_tag_bounds("<textarea>a</textareax>", "textarea", 10),
+            None
+        );
+
+        let svg = "<svg><foreignObject><template><p>literal </svg></template></foreignObject><circle/></svg>";
+        assert_eq!(
+            find_matching_end_in_html(svg, "svg", 5),
+            Some((svg.len() - 6, svg.len()))
+        );
+        let nested_foreign_tpl = "<svg><foreignObject><template><svg><template></template></svg><p>literal </svg></template></foreignObject><circle/></svg>";
+        assert_eq!(
+            find_matching_end_in_html(nested_foreign_tpl, "svg", 5),
+            Some((nested_foreign_tpl.len() - 6, nested_foreign_tpl.len()))
+        );
+
+        let mut walker = Walker::new("<plaintext>a</plaintext><b>after</b>");
+        let Some(Event::Element(el)) = walker.next() else {
+            panic!("expected plaintext element");
+        };
+        assert_eq!(el.name(), "plaintext");
+        assert_eq!(el.inner(), 11..36);
+        assert!(
+            walker.next().is_none(),
+            "Walker must not expose elements after HTML <plaintext>"
+        );
     }
 
     #[test]

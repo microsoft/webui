@@ -3246,31 +3246,18 @@ fn is_rcdata_tag(tag_name: &str) -> bool {
 ///
 /// Per HTML5 §13.2.5.7, `<plaintext>` consumes the remainder of the input
 /// through EOF without any closing tag.
+#[inline]
 fn raw_text_element_bounds(
     remaining: &str,
     content_offset: usize,
     tag_name: &str,
 ) -> (usize, usize) {
-    let bytes = remaining.as_bytes();
-    if tag_name.eq_ignore_ascii_case("plaintext") {
-        return (bytes.len(), bytes.len());
-    }
-    let close_end = webui_protocol::html_scan::find_raw_text_close(bytes, content_offset, tag_name);
-    if close_end > content_offset && bytes.get(close_end - 1) == Some(&b'>') {
-        let mut pos = close_end - 1;
-        while pos > content_offset {
-            pos -= 1;
-            if bytes[pos] == b'<'
-                && bytes.get(pos + 1) == Some(&b'/')
-                && bytes
-                    .get(pos + 2..pos + 2 + tag_name.len())
-                    .is_some_and(|slice| slice.eq_ignore_ascii_case(tag_name.as_bytes()))
-            {
-                return (pos, close_end);
-            }
-        }
-    }
-    (close_end, close_end)
+    webui_protocol::html_scan::find_raw_text_close_bounds(
+        remaining.as_bytes(),
+        content_offset,
+        tag_name,
+    )
+    .unwrap_or((remaining.len(), remaining.len()))
 }
 
 #[inline]

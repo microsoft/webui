@@ -4115,4 +4115,85 @@ fn inert_template_review_regressions_rawtext_xmp_plaintext_style_mathml_and_slot
         "expected [inert-template-binding], got: {}",
         nested_ann_err.chain_message()
     );
+
+    // 8. Lookalike rawtext end-tag prefixes (`</textareax>`, `</scriptx>`), HTML `<template>`
+    //    scope barriers inside `<svg><foreignObject>` (`</svg>` inside `<template>`), and
+    //    auto-inlining pure Light-DOM leaves containing foreign `<svg><template>`.
+    let extra_app = write_files(&[
+        (
+            "index.html",
+            "<!DOCTYPE html><html><body><raw-lookalike></raw-lookalike><svg-barrier></svg-barrier><svg-leaf-host></svg-leaf-host></body></html>",
+        ),
+        (
+            "raw-lookalike/raw-lookalike.html",
+            r#"<template><textarea>a</textareax>b</textarea><script><!-- </scriptx> -->const x=1;</script></template>"#,
+        ),
+        ("raw-lookalike/raw-lookalike.ts", "export class RawLookalike {}"),
+        (
+            "svg-barrier/svg-barrier.html",
+            r#"<template><svg><foreignObject><template><svg><rect /></svg></template></foreignObject><circle class="{{ccls}}" /></svg></template>"#,
+        ),
+        ("svg-barrier/svg-barrier.ts", "export class SvgBarrier {}"),
+        (
+            "svg-leaf/svg-leaf.html",
+            r#"<template><svg><template><rect class="{{cls}}" /></template></svg></template>"#,
+        ),
+        (
+            "svg-leaf-host/svg-leaf-host.html",
+            r#"<template><div class="wrap"><svg-leaf cls="{{cls}}"></svg-leaf></div></template>"#,
+        ),
+        ("svg-leaf-host/svg-leaf-host.ts", "export class SvgLeafHost {}"),
+    ]);
+    let extra_built = build(BuildOptions {
+        app_dir: extra_app.path().to_path_buf(),
+        css: CssStrategy::Link,
+        dom: DomStrategy::Light,
+        plugin: Some(Plugin::WebUI),
+        ..BuildOptions::default()
+    })
+    .expect("rawtext lookalikes, SVG foreignObject template barrier, and foreign-template leaf inlining must build cleanly");
+
+    let raw_json = extra_built
+        .component_template_json("raw-lookalike")
+        .expect("raw-lookalike");
+    assert!(
+        raw_json.contains(r#"<textarea>a</textareax>b</textarea>"#)
+            && raw_json.contains(r#"<script><!-- \u003C/scriptx> -->const x=1;\u003C/script>"#),
+        "rawtext lookalike prefixes must not truncate client body: {raw_json}"
+    );
+    let raw_ssr: String = extra_built.protocol.fragments["raw-lookalike"]
+        .fragments
+        .iter()
+        .filter_map(|f| match f.fragment.as_ref() {
+            Some(Fragment::Raw(r)) => Some(r.value.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        raw_ssr.contains(r#"<textarea>a</textareax>b</textarea>"#)
+            && raw_ssr.contains(r#"<script><!-- </scriptx> -->const x=1;</script>"#),
+        "rawtext lookalike prefixes must not truncate SSR body: {raw_ssr}"
+    );
+
+    let barrier_json = extra_built
+        .component_template_json("svg-barrier")
+        .expect("svg-barrier");
+    assert!(
+        barrier_json.contains(r#""ccls""#) && barrier_json.contains(r#""ag":[[4,0,1]]"#),
+        "svg=1, foreignObject=2, template=3 (unnumbered interior), circle=4: {barrier_json}"
+    );
+
+    // Pure Light-DOM leaf containing foreign `<svg><template>` stays auto-inlined into `<svg-leaf-host>`.
+    assert!(
+        !extra_built.protocol.components.contains_key("svg-leaf"),
+        "foreign <svg><template> leaf should stay eligible for Light-DOM leaf inlining"
+    );
+    let host_json = extra_built
+        .component_template_json("svg-leaf-host")
+        .expect("svg-leaf-host");
+    assert!(
+        host_json.contains("<svg-leaf><svg><template><rect /></template></svg></svg-leaf>")
+            && host_json.contains(r#""cls""#),
+        "inlined foreign <svg><template> leaf must preserve live binding: {host_json}"
+    );
 }
