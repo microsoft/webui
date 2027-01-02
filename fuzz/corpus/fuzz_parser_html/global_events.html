@@ -1,0 +1,13 @@
+<template @window:resize.passive="{onResize(e)}" @document:visibilitychange="{onVis()}">
+  <button @cart:updated.capture="{onCart(e)}">Cart</button>
+  <if condition="open" @document:keydown.capture="{onKey(e)}" @document:click="{onOutside(e)}">
+    <div class="menu">{{status}}</div>
+  </if>
+  <if condition="!missing" @window:blur="{onBlur()}"></if>
+  <if condition="present || missing" @window:focus="{onFocus()}">{{@label}}</if>
+  <for each="item in items" key="{{item.id}}">
+    <if condition="item.open" @document:keydown="{onRowKey(item.id, e)}">
+      <span>{{item.name}}</span>
+    </if>
+  </for>
+</template>

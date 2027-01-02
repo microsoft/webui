@@ -135,6 +135,9 @@ fn parity_control_flow_and_nested_loops() {
         "status": "active",
         "score": 10.0,
         "targetScore": 10,
+        "maxU64": u64::MAX,
+        "aboveI64": 9_223_372_036_854_775_809_u64,
+        "pow63": 9_223_372_036_854_775_808_u64,
         "title": "Hello",
         "item": { "missingOnItem": "global-fallback" },
         "groups": [
@@ -156,6 +159,14 @@ fn parity_control_flow_and_nested_loops() {
     let rt_webui = render_runtime(fx::CONTROL_FLOW_PROTO, true, &state, &opts).unwrap();
     let aot_webui = fx::control_flow::render_to_bytes(&state, &opts).unwrap();
     assert_bytes_eq("control_flow/webui", &aot_webui, &rt_webui);
+    let html_webui = std::str::from_utf8(&aot_webui).unwrap();
+    assert!(html_webui.contains("U64_MAX"));
+    assert!(!html_webui.contains("WRONG_POW64"));
+    assert!(html_webui.contains("U64_NE"));
+    assert!(html_webui.contains("ABOVE_I64"));
+    assert!(!html_webui.contains("WRONG_POW63"));
+    assert!(html_webui.contains("U64_LE"));
+    assert!(!html_webui.contains("WRONG_U64_LT"));
 
     // Typed root holding OwnedJsonTape fields, private nested structs on a pub struct,
     // and Self-referencing fields must match runtime byte-for-byte.
@@ -163,6 +174,9 @@ fn parity_control_flow_and_nested_loops() {
     let rt_typed = render_runtime(fx::CONTROL_FLOW_PROTO, true, &typed_state, &opts).unwrap();
     let aot_typed = fx::control_flow::render_to_bytes(&typed_state, &opts).unwrap();
     assert_bytes_eq("control_flow/typed_tape_and_private", &aot_typed, &rt_typed);
+    let html_typed = std::str::from_utf8(&aot_typed).unwrap();
+    assert!(html_typed.contains("U64_MAX"));
+    assert!(!html_typed.contains("WRONG_POW63"));
 
     let rt_plain = render_runtime(fx::CONTROL_FLOW_PROTO, false, &state, &opts).unwrap();
     let aot_plain = fx::control_flow_plain::render_to_bytes(&state, &opts).unwrap();
