@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 #[cfg(feature = "compiler-ir")]
 use super::varint::write_varint;
-use super::varint::{read_bytes, read_varint, WupError};
+use super::varint::{read_bytes, read_offsets, read_varint, WupError};
 
 // Never allocate more than four bytes of string data per literal byte on the wire.
 const MAX_POOL_EXPANSION: usize = 4;
@@ -241,27 +241,16 @@ impl StringPool {
             (size, size)
         };
         let literals = read_bytes(input, literal_len)?;
-        if count > input.len() || count > expanded {
+        if count > expanded {
             return Err(WupError::UnexpectedEof);
         }
         if expanded > literal_len.saturating_mul(MAX_POOL_EXPANSION)
             || expanded > isize::MAX as usize
-            || count >= (isize::MAX as usize) / size_of::<u32>()
         {
             return Err(WupError::InvalidStructure);
         }
-        let mut offsets = Vec::with_capacity(count + 1);
-        offsets.push(0u32);
-        let mut cursor = 0u32;
-        for _ in 0..count {
-            let len = read_varint(input)?;
-            if len == 0 {
-                return Err(WupError::InvalidStructure);
-            }
-            cursor = cursor.checked_add(len).ok_or(WupError::VarintOverflow)?;
-            offsets.push(cursor);
-        }
-        if (cursor as usize) != expanded {
+        let (offsets, total) = read_offsets(input, count, false)?;
+        if total != expanded {
             return Err(WupError::InvalidStructure);
         }
         let blob = if size == 0 {
@@ -272,10 +261,7 @@ impl StringPool {
         if offsets.iter().any(|&i| !blob.is_char_boundary(i as usize)) {
             return Err(WupError::InvalidCharBoundary);
         }
-        Ok(Self {
-            blob,
-            offsets: offsets.into_boxed_slice(),
-        })
+        Ok(Self { blob, offsets })
     }
 }
 

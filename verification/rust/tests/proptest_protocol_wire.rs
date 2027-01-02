@@ -62,18 +62,19 @@ fn arb_component_data() -> impl Strategy<Value = ComponentData> {
         prop::option::of(0i32..=2i32),
         0i32..=2i32,
         prop::collection::vec(arb_ident(), 0..4),
+        prop::collection::vec(arb_ident(), 0..4),
         ".{0,32}",
     )
         .prop_map(
-            |(uses_shadow_dom, navigation_mode, css_strategy, hydration_mode, keys, css)| {
+            |(uses_shadow_dom, navigation_mode, css_strategy, hydration_mode, hydration_keys, navigation_keys, css)| {
                 ComponentData {
                     template: String::new(),
                     css,
                     css_href: String::new(),
                     is_template_host: false,
                     has_client_template: true,
-                    hydration_keys: keys.clone(),
-                    navigation_keys: keys,
+                    hydration_keys,
+                    navigation_keys,
                     hydration_mode,
                     navigation_mode,
                     uses_shadow_dom,

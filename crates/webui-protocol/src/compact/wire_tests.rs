@@ -8,6 +8,83 @@ use super::varint::{read_varint, write_varint, WupError};
 use super::*;
 
 #[test]
+fn component_columns_preserve_disjoint_key_runs_and_reject_bad_ids() -> Result<(), WupError> {
+    let strings = StringPool::decode(&mut &[4, 4, b'a', b'b', b'c', b'd', 1, 1, 1, 1][..])?;
+    let bytes = [
+        2, 0x1f, 1, 2, 0, 1, // count, presence, tags, flags
+        3, 0, 0, 4, 0, 3, // template, CSS, CSS href
+        0, 2, 1, 3, // hydration lengths, then keys
+        1, 0, 4, // navigation lengths, then keys
+    ];
+    let decode = |mut input: &[u8]| decode_tables::decode_components_sec(&mut input, &strings);
+    let (rows, keys) = decode(&bytes)?;
+    assert_eq!(&*keys, &[StrId(1), StrId(3), StrId(4)]);
+    assert_eq!(rows[0].template, StrId(3));
+    assert_eq!(rows[1].css, StrId(4));
+    assert_eq!(rows[1].css_href, StrId(3));
+    assert_eq!(
+        (rows[1].hydration_keys_start, rows[1].hydration_keys_len),
+        (0, 2)
+    );
+    assert_eq!(
+        (rows[0].navigation_keys_start, rows[0].navigation_keys_len),
+        (2, 1)
+    );
+    assert_eq!(
+        (rows[1].navigation_keys_start, rows[1].navigation_keys_len),
+        (3, 0)
+    );
+
+    for cut in 0..bytes.len() {
+        assert!(decode(&bytes[..cut]).is_err());
+    }
+    for pos in [2, 6, 9, 11, 15, 18] {
+        let mut bad = bytes;
+        bad[pos] = 5;
+        assert_eq!(decode(&bad), Err(WupError::OutOfBoundsId));
+    }
+    assert_eq!(
+        decode(&[2, 8, 1, 2, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x0f, 1]),
+        Err(WupError::VarintOverflow)
+    );
+    let (rows, keys) = decode(&[2, 16, 1, 2, 0, 0, 1, 0, 3])?;
+    assert_eq!(&*keys, &[StrId(3)]);
+    assert_eq!(rows[0].navigation_keys_start, 0);
+    assert_eq!(rows[1].hydration_keys_len, 0);
+    assert_eq!(rows[0].template, StrId::EMPTY);
+    Ok(())
+}
+
+#[test]
+fn route_tag_runs_keep_cache_and_invalidation_order() -> Result<(), WupError> {
+    let strings = StringPool::decode(&mut &[3, 3, b'a', b'b', b'c', 1, 1, 1][..])?;
+    let bytes = [
+        2, // two routes, one child
+        1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, // child index
+        1, 2, 3, 2, // cache and invalidation tags in route order
+    ];
+    let mut input = &bytes[..];
+    let (routes, children, tags) = decode_tables::decode_routes_sec(&mut input, &strings, 0)?;
+    assert!(input.is_empty());
+    assert_eq!(&*children, &[1]);
+    assert_eq!(&*tags, &[StrId(1), StrId(2), StrId(3), StrId(2)]);
+    assert_eq!(
+        (routes[0].invalidates_start, routes[0].invalidates_len),
+        (1, 2)
+    );
+    assert_eq!(
+        (routes[1].cache_tags_start, routes[1].cache_tags_len),
+        (3, 0)
+    );
+    assert_eq!(
+        (routes[1].invalidates_start, routes[1].invalidates_len),
+        (3, 1)
+    );
+    assert!(decode_tables::decode_routes_sec(&mut &bytes[..bytes.len() - 1], &strings, 0).is_err());
+    Ok(())
+}
+
+#[test]
 fn sparse_prefix_chains_and_invalid_spans() -> Result<(), WupError> {
     // Two UTF-8 scalars that share only the first byte, then a longer string.
     let bytes = [3, 0, 7, 4, 0xc3, 0xa9, 0xaa, b'!', 2, 2, 3, 2, 1, 1, 1, 2];

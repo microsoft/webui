@@ -9,12 +9,12 @@ use super::cond_bytecode::{validate_cond_slice, CondId};
 use super::decode_tables::{
     decode_asset_preloads_sec, decode_boundaries_sec, decode_client_frags_sec,
     decode_components_sec, decode_hydration_reads_sec, decode_named_roots_sec, decode_routes_sec,
-    decode_str_list_sec, decode_style_chunks_sec, decode_style_closures_sec,
-    validate_hydration_reads,
+    decode_str_list_sec, decode_style_chunks_sec, decode_style_closures_sec, read_str_id,
+    read_str_ids, validate_hydration_reads,
 };
 use super::string_pool::{StrId, StringPool};
 use super::varint::{
-    read_bytes, read_f64, read_len_bytes, read_len_str, read_operand, read_u8, read_varint,
+    read_bytes, read_f64, read_len_bytes, read_len_str, read_offsets, read_u8, read_varint,
     WupError,
 };
 use super::{
@@ -40,8 +40,12 @@ use crate::{ProtocolError, Result};
 impl CompactProtocol {
     /// Decode and strictly validate a `WUP2` monolithic `protocol.bin` byte slice.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let mut cursor = check_header(bytes, &PROTOCOL_V2_MAGIC)?;
-        decode_protocol_sections(&mut cursor).map_err(wup_decode_error)
+        let cursor = check_header(bytes, &PROTOCOL_V2_MAGIC)?;
+        let (mut proto, _) = decode_protocol_sections(cursor, false).map_err(wup_decode_error)?;
+        let slot_count = proto.body.slot_count();
+        validate_cross_section_refs_with_bound(&mut proto, slot_count, false)
+            .map_err(wup_decode_error)?;
+        Ok(proto)
     }
 }
 
@@ -95,39 +99,25 @@ pub(crate) fn check_header_version<'a>(
     Ok(&bytes[12..])
 }
 
-fn decode_protocol_sections(input: &mut &[u8]) -> std::result::Result<CompactProtocol, WupError> {
-    let mut proto =
-        decode_protocol_sections_inner(input, false, |_, _| Err(WupError::UnknownSection))?;
-    let slot_count = proto.body.slot_count();
-    validate_cross_section_refs_with_bound(&mut proto, slot_count, false)?;
-    Ok(proto)
-}
-
-/// Shared `WUP2` section loop for both monolithic `WUPR002` and route-split `WUSHL02`.
-///
-/// When `is_shell` is true, `FragId` upper-bound validation is deferred until the
-/// caller finishes reading `SEC_SHELL_META` and invokes
-/// [`validate_cross_section_refs_with_bound`] with the full global directory size.
-pub(crate) fn decode_protocol_sections_inner<F>(
-    input: &mut &[u8],
+// Borrow the shell metadata rather than specializing the entire catalog reader
+// for two visitors. The shell decoder supplies the global FragId bound.
+pub(crate) fn decode_protocol_sections(
+    mut input: &[u8],
     is_shell: bool,
-    mut on_extra_section: F,
-) -> std::result::Result<CompactProtocol, WupError>
-where
-    F: FnMut(u8, &mut &[u8]) -> std::result::Result<(), WupError>,
-{
+) -> std::result::Result<(CompactProtocol, Option<&[u8]>), WupError> {
     let mut proto = CompactProtocol::default();
+    let mut shell_meta = None;
     let mut saw_header = false;
     let mut saw_body = false;
     let mut prev_sec = 0u8;
 
     while !input.is_empty() {
-        let sec_id = read_u8(input)?;
+        let sec_id = read_u8(&mut input)?;
         if sec_id <= prev_sec {
             return Err(WupError::InvalidSectionOrder);
         }
         prev_sec = sec_id;
-        let mut payload = read_len_bytes(input)?;
+        let mut payload = read_len_bytes(&mut input)?;
         let frag_bound = if is_shell {
             usize::MAX
         } else {
@@ -205,7 +195,11 @@ where
                 (proto.asset_style_preloads, proto.asset_style_hrefs) =
                     decode_asset_preloads_sec(&mut payload, &proto.body.strings)?;
             }
-            other => on_extra_section(other, &mut payload)?,
+            super::SEC_SHELL_META if is_shell => {
+                shell_meta = Some(payload);
+                continue;
+            }
+            _ => return Err(WupError::UnknownSection),
         }
         if !payload.is_empty() {
             return Err(WupError::TrailingBytes);
@@ -221,7 +215,7 @@ where
     if !proto.asset_base.is_empty() && validate_asset_base(&proto.asset_base).is_err() {
         return Err(WupError::InvalidStructure);
     }
-    Ok(proto)
+    Ok((proto, shell_meta))
 }
 
 fn decode_header_sec(
@@ -242,30 +236,6 @@ fn decode_header_sec(
     Ok(())
 }
 
-// Accumulate wire lengths directly into the retained offsets. A temporary
-// length array leaves a hole between long-lived allocations in WASM.
-fn read_offsets(
-    input: &mut &[u8],
-    count: usize,
-) -> std::result::Result<(Box<[u32]>, usize), WupError> {
-    if count == 0 {
-        return Ok((Box::default(), 0));
-    }
-    if count > input.len() || count >= (isize::MAX as usize) / size_of::<u32>() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut offsets = Vec::with_capacity(count + 1);
-    let mut total = 0u32;
-    offsets.push(total);
-    for _ in 0..count {
-        total = total
-            .checked_add(read_varint(input)?)
-            .ok_or(WupError::VarintOverflow)?;
-        offsets.push(total);
-    }
-    Ok((offsets.into_boxed_slice(), total as usize))
-}
-
 /// Decode and locally validate a [`CompactBodyBlock`] (shared by monolithic, shell, and shards).
 pub(crate) fn decode_body_block(
     input: &mut &[u8],
@@ -273,20 +243,13 @@ pub(crate) fn decode_body_block(
     let strings = StringPool::decode(input)?;
 
     let prop_count = read_varint(input)? as usize;
-    if prop_count > strings.len() || prop_count > input.len() {
+    if prop_count > strings.len() {
         return Err(WupError::InvalidStructure);
     }
-    let mut prop_name_overrides = Vec::with_capacity(prop_count);
-    for _ in 0..prop_count {
-        let id = StrId(read_varint(input)?);
-        if !strings.contains(id) {
-            return Err(WupError::OutOfBoundsId);
-        }
-        prop_name_overrides.push(id);
-    }
+    let prop_name_overrides = read_str_ids(input, &strings, prop_count)?;
 
     let slot_count = read_varint(input)? as usize;
-    let (slot_offsets, total_ops) = read_offsets(input, slot_count)?;
+    let (slot_offsets, total_ops) = read_offsets(input, slot_count, true)?;
     let slot_flags_slice = read_bytes(input, slot_count)?;
     if slot_flags_slice
         .iter()
@@ -306,7 +269,7 @@ pub(crate) fn decode_body_block(
         (Box::default(), Box::default())
     } else {
         let tape = read_len_bytes(input)?;
-        let (offsets, total) = read_offsets(input, cond_count)?;
+        let (offsets, total) = read_offsets(input, cond_count, false)?;
         if total != tape.len() {
             return Err(WupError::InvalidStructure);
         }
@@ -345,7 +308,7 @@ pub(crate) fn decode_body_block(
 
     Ok(CompactBodyBlock {
         strings,
-        prop_name_overrides: prop_name_overrides.into_boxed_slice(),
+        prop_name_overrides,
         slot_offsets,
         slot_flags: slot_flags_slice.to_vec().into_boxed_slice(),
         ops: ops.into_boxed_slice(),
@@ -382,23 +345,18 @@ fn decode_virtual_config(
     let column_size = read_f64(input)?;
     let table_cols = read_varint(input)?;
     let columns_literal = read_varint(input)?;
-    let columns_path = StrId(read_varint(input)?);
-    let count_path = StrId(read_varint(input)?);
-    let start_path = StrId(read_varint(input)?);
+    let columns_path = read_str_id(input, strings)?;
+    let count_path = read_str_id(input, strings)?;
+    let start_path = read_str_id(input, strings)?;
     let sticky_raw = read_varint(input)?;
-    let row_unit = StrId(read_varint(input)?);
-    let column_unit = StrId(read_varint(input)?);
+    let row_unit = read_str_id(input, strings)?;
+    let column_unit = read_str_id(input, strings)?;
     let ssr_window_rows = if has_ssr_rows {
         Some(read_varint(input)?)
     } else {
         None
     };
 
-    for s in [columns_path, count_path, start_path, row_unit, column_unit] {
-        if !strings.contains(s) {
-            return Err(WupError::OutOfBoundsId);
-        }
-    }
     let sticky_condition = if sticky_raw == 0 {
         CondId::NONE
     } else {
@@ -464,7 +422,7 @@ fn decode_op_tape(
         let op = match opcode {
             OP_RAW_SHORT..=OP_RAW_SHORT_MAX | OP_RAW => {
                 let id = if opcode == OP_RAW {
-                    StrId(read_operand(input)?)
+                    StrId(read_varint(input)?)
                 } else {
                     StrId(u32::from(u16::from_le_bytes([
                         read_u8(input)?,
@@ -476,19 +434,13 @@ fn decode_op_tape(
                 }
                 CompactOp::Raw(id)
             }
-            0x02..=0x05 => {
-                let id = StrId(read_operand(input)?);
-                if !strings.contains(id) {
-                    return Err(WupError::OutOfBoundsId);
-                }
-                CompactOp::Signal {
-                    value: id,
-                    flags: opcode - OP_SIGNAL_BASE,
-                }
-            }
+            0x02..=0x05 => CompactOp::Signal {
+                value: read_str_id(input, strings)?,
+                flags: opcode - OP_SIGNAL_BASE,
+            },
             OP_COMPONENT | OP_COMPONENT_STYLE_SRC => {
-                let target = FragId(read_operand(input)?);
-                let comp_raw = read_operand(input)?;
+                let target = FragId(read_varint(input)?);
+                let comp_raw = read_varint(input)?;
                 let comp = if comp_raw == 0 {
                     CompId::NONE
                 } else {
@@ -501,14 +453,11 @@ fn decode_op_tape(
                 }
             }
             OP_FOR | OP_FOR_VIRTUAL => {
-                let item = StrId(read_operand(input)?);
-                let collection = StrId(read_operand(input)?);
-                let target = FragId(read_operand(input)?);
-                if !strings.contains(item) || !strings.contains(collection) {
-                    return Err(WupError::OutOfBoundsId);
-                }
+                let item = read_str_id(input, strings)?;
+                let collection = read_str_id(input, strings)?;
+                let target = FragId(read_varint(input)?);
                 let virtual_config = if opcode == OP_FOR_VIRTUAL {
-                    let vc = read_operand(input)?;
+                    let vc = read_varint(input)?;
                     if (vc as usize) >= vcfg_count {
                         return Err(WupError::OutOfBoundsId);
                     }
@@ -526,7 +475,7 @@ fn decode_op_tape(
                 CompactOp::ForLoop(idx)
             }
             OP_IF | OP_IF_LAZY => {
-                let cond_raw = read_operand(input)?;
+                let cond_raw = read_varint(input)?;
                 let cond = if cond_raw == 0 {
                     CondId::NONE
                 } else {
@@ -536,7 +485,7 @@ fn decode_op_tape(
                     }
                     CondId(id)
                 };
-                let target = FragId(read_operand(input)?);
+                let target = FragId(read_varint(input)?);
                 CompactOp::IfCond {
                     cond,
                     target,
@@ -588,12 +537,9 @@ fn decode_message_op(
     message_args: &mut Vec<CompactMessageArg>,
 ) -> std::result::Result<CompactOp, WupError> {
     let slot = read_varint(input)?;
-    let key = StrId(read_varint(input)?);
+    let key = read_str_id(input, strings)?;
     if key.is_empty() {
         return Err(WupError::InvalidStructure);
-    }
-    if !strings.contains(key) {
-        return Err(WupError::OutOfBoundsId);
     }
     let args_len = read_varint(input)? as usize;
     if args_len > MAX_MESSAGE_ARGS {
@@ -610,11 +556,8 @@ fn decode_message_op(
             MSG_ARG_KIND_NUMBER => MessageArgKind::Number,
             _ => return Err(WupError::InvalidFlag),
         };
-        let name = StrId(read_varint(input)?);
-        let value = StrId(read_varint(input)?);
-        if !strings.contains(name) || !strings.contains(value) {
-            return Err(WupError::OutOfBoundsId);
-        }
+        let name = read_str_id(input, strings)?;
+        let value = read_str_id(input, strings)?;
         if args_len > 1 && name.is_empty() {
             return Err(WupError::InvalidStructure);
         }
@@ -638,31 +581,24 @@ fn decode_attr_op(
     cond_count: usize,
     attr_ext: &mut Vec<CompactAttrExt>,
 ) -> std::result::Result<CompactOp, WupError> {
-    let name = StrId(read_operand(input)?);
-    if !strings.contains(name) {
-        return Err(WupError::OutOfBoundsId);
-    }
+    let name = read_str_id(input, strings)?;
     let has_val = (wf & ATTR_WIRE_HAS_VALUE) != 0;
     let has_tpl = (wf & ATTR_WIRE_HAS_TEMPLATE) != 0;
     let has_cond = (wf & ATTR_WIRE_HAS_COND) != 0;
     let base = wf & 0x0f;
 
     let value = if has_val {
-        let v = StrId(read_operand(input)?);
-        if !strings.contains(v) {
-            return Err(WupError::OutOfBoundsId);
-        }
-        v
+        read_str_id(input, strings)?
     } else {
         StrId::EMPTY
     };
     let template = if has_tpl {
-        FragId(read_operand(input)?)
+        FragId(read_varint(input)?)
     } else {
         FragId::NONE
     };
     let cond = if has_cond {
-        let c = read_operand(input)?;
+        let c = read_varint(input)?;
         if (c as usize) >= cond_count {
             return Err(WupError::OutOfBoundsId);
         }

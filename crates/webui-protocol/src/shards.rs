@@ -12,16 +12,18 @@ use std::collections::HashSet;
 use sha2::{Digest, Sha256};
 
 use crate::compact::decode::{
-    check_header_version, decode_protocol_sections_inner, validate_cross_section_refs_with_bound,
+    check_header_version, decode_protocol_sections, validate_cross_section_refs_with_bound,
 };
 #[cfg(feature = "compiler-ir")]
 use crate::compact::encode::{encode_protocol_sections, lower_sharded_protocol};
 use crate::compact::varint::{read_len_str, read_u32_vec, read_u8, read_varint, WupError};
 #[cfg(feature = "compiler-ir")]
 use crate::compact::varint::{write_bytes_with_len, write_section, write_u32_slice, write_varint};
+#[cfg(feature = "compiler-ir")]
+use crate::compact::SEC_SHELL_META;
 use crate::compact::{
     CompactBodyBlock, CompactOp, CompactProtocol, ATTR_KIND_MASK, ATTR_KIND_TEMPLATE,
-    PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_SHELL_V2_VERSION, SEC_SHELL_META,
+    PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_SHELL_V2_VERSION,
     SLOT_FLAG_CONTAINS_BOUNDARY,
 };
 use crate::{ProtocolError, Result};
@@ -457,23 +459,18 @@ fn decode_shell_meta(input: &mut &[u8]) -> std::result::Result<ShellMetaFields, 
 
 /// Decode and strictly validate a `WUSHL02` [`ProtocolShell`] binary.
 pub fn decode_protocol_shell(bytes: &[u8]) -> Result<ProtocolShell> {
-    let mut cursor = check_header_version(bytes, &PROTOCOL_SHELL_MAGIC, PROTOCOL_SHELL_V2_VERSION)?;
-    let mut meta: Option<ShellMetaFields> = None;
-    let mut catalog = decode_protocol_sections_inner(&mut cursor, true, |sec_id, payload| {
-        if sec_id == SEC_SHELL_META {
-            meta = Some(decode_shell_meta(payload)?);
-            Ok(())
-        } else {
-            Err(WupError::UnknownSection)
-        }
-    })
-    .map_err(|e| shard_validation_error(format!("ProtocolShell decode error: {e}")))?;
-
-    let meta = meta.ok_or_else(|| {
+    let cursor = check_header_version(bytes, &PROTOCOL_SHELL_MAGIC, PROTOCOL_SHELL_V2_VERSION)?;
+    let decode_error = |e| shard_validation_error(format!("ProtocolShell decode error: {e}"));
+    let (mut catalog, meta) = decode_protocol_sections(cursor, true).map_err(decode_error)?;
+    let mut payload = meta.ok_or_else(|| {
         shard_validation_error("ProtocolShell is missing SEC_SHELL_META section".to_string())
     })?;
+    let meta = decode_shell_meta(&mut payload).map_err(decode_error)?;
+    if !payload.is_empty() {
+        return Err(decode_error(WupError::TrailingBytes));
+    }
     validate_cross_section_refs_with_bound(&mut catalog, meta.directory.len(), true)
-        .map_err(|e| shard_validation_error(format!("ProtocolShell decode error: {e}")))?;
+        .map_err(decode_error)?;
 
     let shell = ProtocolShell {
         schema_version: meta.schema_version,
@@ -1403,6 +1400,31 @@ mod tests {
             decode_protocol_shard(&shard_bytes, &decoded_shell, &decoded_shell.shards[0])
                 .expect("decode shard");
         assert_eq!(decoded_shard, shard);
+    }
+
+    #[test]
+    fn shell_metadata_is_required_exclusive_and_fully_consumed() -> std::result::Result<(), WupError>
+    {
+        let (shell, mut valid, ..) = sample_shell_and_shard();
+        let mut bytes = valid[..12].to_vec();
+        encode_protocol_sections(&shell.catalog, &mut bytes)?;
+        assert!(decode_protocol_shell(&bytes).is_err());
+        write_section(SEC_SHELL_META, &mut bytes, |payload| {
+            encode_shell_meta(&shell, payload)?;
+            payload.push(0);
+            Ok(())
+        })?;
+        assert!(decode_protocol_shell(&bytes).is_err());
+        valid.extend_from_slice(&[SEC_SHELL_META, 0]);
+        assert!(decode_protocol_shell(&valid).is_err());
+        let mut mono = Vec::new();
+        encode_protocol_sections(&CompactProtocol::default(), &mut mono)?;
+        mono.extend_from_slice(&[SEC_SHELL_META, 0]);
+        assert!(matches!(
+            decode_protocol_sections(&mono, false),
+            Err(WupError::UnknownSection)
+        ));
+        Ok(())
     }
 
     #[test]

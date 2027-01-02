@@ -105,13 +105,6 @@ pub(crate) fn read_u8(input: &mut &[u8]) -> Result<u8, WupError> {
 
 #[inline]
 pub(crate) fn read_varint(input: &mut &[u8]) -> Result<u32, WupError> {
-    read_operand(input)
-}
-
-// Force the common one- and two-byte cases inline only on the hot op tape.
-// Inlining every catalog read as well bloats the size-optimized WASM reader.
-#[inline(always)]
-pub(crate) fn read_operand(input: &mut &[u8]) -> Result<u32, WupError> {
     let (&first, rest) = input.split_first().ok_or(WupError::UnexpectedEof)?;
     if first < 0x80 {
         *input = rest;
@@ -177,10 +170,37 @@ pub(crate) fn read_f64(input: &mut &[u8]) -> Result<f64, WupError> {
     Ok(f64::from_le_bytes(arr))
 }
 
-/// Read `count` LEB128 `u32` values into a pre-sized `Box<[u32]>`.
+// Accumulate wire lengths directly into the retained offsets. Only fragment
+// slots can be empty; strings and condition programs must consume bytes.
+pub(super) fn read_offsets(
+    input: &mut &[u8],
+    count: usize,
+    allow_empty: bool,
+) -> Result<(Box<[u32]>, usize), WupError> {
+    if count == 0 {
+        return Ok((Box::default(), 0));
+    }
+    if count > input.len() || count >= (isize::MAX as usize) / size_of::<u32>() {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut offsets = Vec::with_capacity(count + 1);
+    let mut total = 0u32;
+    offsets.push(total);
+    for _ in 0..count {
+        let len = read_varint(input)?;
+        if len == 0 && !allow_empty {
+            return Err(WupError::InvalidStructure);
+        }
+        total = total.checked_add(len).ok_or(WupError::VarintOverflow)?;
+        offsets.push(total);
+    }
+    Ok((offsets.into_boxed_slice(), total as usize))
+}
+
+/// Read `count` LEB128 `u32` values into a pre-sized `Vec<u32>`.
 /// Caps reservation by `input.len()` so a forged `count` cannot OOM.
 pub(crate) fn read_u32_vec(input: &mut &[u8], count: usize) -> Result<Vec<u32>, WupError> {
-    if count > input.len() {
+    if count > input.len() || count > (isize::MAX as usize) / size_of::<u32>() {
         return Err(WupError::UnexpectedEof);
     }
     let mut out = Vec::with_capacity(count);
