@@ -91,6 +91,7 @@ export type { VirtualFocusRecoveredDetail, VirtualRangeDetail, VirtualScrollToOp
 const { abs, ceil, floor, max, min, round } = Math;
 const G = globalThis;
 const isFin = Number.isFinite;
+const nowMs = Date.now;
 const PASSIVE = { passive: true } as const;
 const PASSIVE_CAP = { passive: true, capture: true } as const;
 const BOX = { box: 'border-box' as const };
@@ -127,7 +128,7 @@ const hookedProtos = new WeakSet<object>();
 const docObservers = new WeakMap<Document, DocObs>();
 
 const rAF: (fn: FrameRequestCallback) => number = G.requestAnimationFrame
-  ?? ((fn) => setTimeout(() => fn(Date.now()), 0) as unknown as number);
+  ?? ((fn) => setTimeout(() => fn(nowMs()), 0) as unknown as number);
 const cAF: (id: number) => void = G.cancelAnimationFrame ?? clearTimeout;
 
 // ── Cross-Shadow DOM, CSS, Spacer & ARIA Helpers ────────────────────
@@ -169,8 +170,8 @@ function mkSpacer(doc: Document, p: VirtualPlanV1, tok: string): HTMLElement {
   return el;
 }
 
-function setSpacer(sp: Element, p: VirtualPlanV1, px: number): void {
-  const t = (p.ck === K.CK_TBODY ? sp.firstElementChild : sp) as HTMLElement | null;
+function setSpacer(s: VState, sp: Element, px: number): void {
+  const t = (s.p.ck === K.CK_TBODY ? sp.firstElementChild : sp) as HTMLElement | null;
   if (!t) return;
   setCss(t, CP.BS, `${px > 0 ? round(px * 100) / 100 : 0}px`);
   sp.removeAttribute('data-wv-s');
@@ -250,7 +251,7 @@ function ariaMask(rep: AotRepeat, items: readonly unknown[]): number {
         const c = h.charCodeAt(j);
         if (q) { if (c === q) q = 0; } else if (c === 34 || c === 39) q = c; else if (c === 62) break;
       }
-      const tag = h.slice(i, j).toLowerCase(), sep = (c: number): boolean => c !== c || c <= 32 || c === 47;
+      const tag = h.slice(i, j).toLowerCase(), sep = (c: number): boolean => !(c > 32) || c === 47;
       for (let k = 0; k < 4; k++) {
         const a = ARIA_ATTRS[k];
         for (let p = tag.indexOf(a); p > 0; p = tag.indexOf(a, p + 1)) {
@@ -305,8 +306,8 @@ function hasPop(el: Element): boolean {
 
 interface Rail { o: number; lp: number; ik: 0 | 1; td: boolean; rb: boolean; }
 
-function railJump(rl: Rail, target: number, vh: number, tot: number, keep?: boolean): number {
-  const h = max(1, vh), lv = cl(target, max(0, tot - h));
+function railJump(s: VState, target: number, tot: number, keep?: boolean): number {
+  const rl = s.rl, h = max(1, s.vh), lv = cl(target, max(0, tot - h));
   if (tot <= SAFE_NATIVE_EXTENT_PX) { rl.o = 0; rl.rb = false; return (rl.lp = lv); }
   const maxP = max(1, SAFE_NATIVE_EXTENT_PX - h), maxO = max(0, tot - SAFE_NATIVE_EXTENT_PX);
   const ko = keep ? cl(rl.o, maxO) : -1, kp = lv - ko;
@@ -470,6 +471,7 @@ interface VState extends EventListenerObject {
   so?: ResizeObserver | null; io?: IntersectionObserver | null; mo?: MutationObserver | null;
   sw?: { i: number; r: (ok: boolean) => void } | null;
   rw?: (() => void) | null;
+  rp?: Promise<void> | null;
   sc?: ((ok: boolean) => void) | null; sa?: boolean;
   sj: number; sv: number; pv: number; sb: number; si: number;
 }
@@ -521,10 +523,12 @@ function refreshOrig(s: VState, entry?: IntersectionObserverEntry): boolean {
     right = entry ? rr.right : left + r.clientWidth;
   }
   const cr = entry ? entry.boundingClientRect : s.el.getBoundingClientRect();
-  const sx = sPos(r, true);
-  s.oy = max(0, cr.top - top + sPos(r));
+  const sx = sPos(r, true), sy = sPos(r);
+  s.oy = max(0, cr.top - top + sy);
   s.ox = s.rt ? max(0, right - cr.right - sx) : max(0, cr.left - left + sx);
-  return abs(s.oy - poy) > 0.5 || abs(s.ox - pox) > 0.5;
+  const cy = abs(s.oy - poy) > 0.5;
+  if (cy && s.sa && !s.sc && abs(sy - (poy + s.lt)) <= 1.5) writeTop(s, s.lt);
+  return cy || abs(s.ox - pox) > 0.5;
 }
 
 function tCols(s: VState): number {
@@ -619,8 +623,8 @@ function shiftScroll(s: VState, d: number, rec?: boolean): void {
 }
 
 function jumpTop(s: VState, tgt?: number, tot = totPx(s)): void {
-  const rl = actRail(s, tot), t = tgt ?? tot;
-  writeTop(s, rl ? railJump(rl, t, s.vh, tot) : cl(t, max(0, tot - s.vh)));
+  const t = tgt ?? tot;
+  writeTop(s, actRail(s, tot) ? railJump(s, t, tot) : cl(t, max(0, tot - s.vh)));
 }
 
 function cancelJump(s: VState): void {
@@ -751,7 +755,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     const b = rows[ri];
     if (ri && b > rows[ri - 1] + 1) {
       const g = gs[gu] ?? (gs[gu] = mkSpacer(s.d, s.p, 'grid-gap')); gu++;
-      setSpacer(g, s.p, (b - rows[ri - 1] - 1) * rs);
+      setSpacer(s, g, (b - rows[ri - 1] - 1) * rs);
       if (!isAria) { tracks.push('auto'); setCss(g as HTMLElement, CP.GRS, String(++ti)); }
       _mv(el, g, cur.nextSibling); cur = g;
     }
@@ -798,20 +802,16 @@ function onEv(this: VState, e: Event): void {
   if (t === 'scroll') schedScroll(s, true);
   else if (t === 'scrollend') s.sc?.(true);
   else if (t === 'resize') { refreshVp(s); refreshOrig(s); schedScroll(s); }
-  else if (t === 'wheel' || t === 'keydown' || t === 'touchstart') {
-    s.cl = 0; s.ui = 1;
-    if (t !== 'touchstart') { rl.ik = 0; rl.td = false; }
+  else if (t === 'wheel' || t === 'keydown' || t === 'touchstart' || t === 'pointerdown') {
+    if (t === 'pointerdown') {
+      const r = s.sr;
+      if (!r) return;
+      const x = (e as PointerEvent).clientX, w = isWin(r), l = w ? 0 : r.getBoundingClientRect().left + r.clientLeft;
+      if (!(s.rt ? x <= l : x >= l + (w ? s.vw : r.clientWidth))) return;
+      rl.td = true; rl.ik = 1;
+    } else if (t !== 'touchstart') { rl.ik = 0; rl.td = false; }
+    s.cl = 0; s.ui = nowMs();
     if (s.sa) cancelJump(s);
-  } else if (t === 'pointerdown') {
-    const r = s.sr;
-    if (r) {
-      const x = (e as PointerEvent).clientX, w = isWin(r);
-      const l = w ? 0 : r.getBoundingClientRect().left + r.clientLeft;
-      if (s.rt ? x <= l : x >= l + (w ? s.vw : r.clientWidth)) {
-        s.cl = 0; s.ui = 1; rl.td = true; rl.ik = 1;
-        if (s.sa) cancelJump(s);
-      }
-    }
   } else if (t === 'pointerup' || t === 'pointercancel') {
     rl.td = false;
   } else if (t === 'focusout' || t === 'toggle') {
@@ -981,7 +981,7 @@ function attach(s: VState): void {
 }
 
 function detach(s: VState): void {
-  cancelJump(s); cAF(s.pf); s.pf = s.cl = s.ui = 0; cAF(s.rf); s.rf = 0;
+  cancelJump(s); cAF(s.pf); s.pf = s.cl = s.ui = 0; s.rp = null; cAF(s.rf); s.rf = 0;
   if (s.me) mUnobs(s.me);
   if (s.sr) {
     bindEv(s, s.sr, false); s.rl.td = false; s.sr = null;
@@ -1012,7 +1012,7 @@ function schedScroll(s: VState, ev?: boolean): void {
     chkOwn(s, cur);
     if (s.sv > 0 && (cur > 0 || s.el.clientHeight > 0)) s.sv = 0;
     if (s.gr) s.lx = relLeft(s);
-    const dt = max(1, now - s.ts), ui = s.ui;
+    const dt = max(1, now - s.ts), ui = nowMs() - s.ui < 200;
     s.ui = 0;
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
     s.pv = cur === 0 && s.lt > 0 ? s.lt : 0;
@@ -1086,8 +1086,8 @@ function emitRange(s: VState, start: number, end: number, os: number, oe: number
 function applySpacers(s: VState, spx: number, epx: number, tot: number, rl: Rail | null): void {
   const lim = min(tot, SAFE_NATIVE_EXTENT_PX);
   const top = rl ? cl(spx - rl.o, SAFE_NATIVE_EXTENT_PX) : min(spx, lim);
-  setSpacer(s.ss, s.p, top);
-  setSpacer(s.es, s.p, max(0, lim - max(top, rl ? cl(epx - rl.o, SAFE_NATIVE_EXTENT_PX) : epx)));
+  setSpacer(s, s.ss, top);
+  setSpacer(s, s.es, max(0, lim - max(top, rl ? cl(epx - rl.o, SAFE_NATIVE_EXTENT_PX) : epx)));
   if (rl?.rb) writeTop(s, rl.lp);
 }
 
@@ -1232,7 +1232,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
       const px = offOf(s, idx) - offOf(s, pe);
       if (px > 0) {
         const sp = s.gs[gu] ?? (s.gs[gu] = mkSpacer(s.d, s.p, 'gap')); gu++;
-        setSpacer(sp, s.p, px); _mv(s.el, sp, cur!.nextSibling); cur = sp;
+        setSpacer(s, sp, px); _mv(s.el, sp, cur!.nextSibling); cur = sp;
       }
     }
     cur = moveAfter(s, cur, s.el, r.e);
@@ -1251,7 +1251,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
     rl = actRail(s, totP);
     if (s.pi || prevLog > 0 || s.p.an === K.ANCHOR_END) {
       pt = s.pi ? max(0, totP - s.vh) : max(0, prevLog + pd);
-      if (rl) { railJump(rl, pt, s.vh, totP, had && !s.pi); rl.rb = rl.rb || rl.lp !== s.lt; }
+      if (rl) { railJump(s, pt, totP, had && !s.pi); rl.rb = rl.rb || rl.lp !== s.lt; }
     }
     if (had && !rl) { s.rl.o = 0; s.rl.rb = false; }
   }
@@ -1389,9 +1389,9 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
 async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions = {}): Promise<boolean> {
   if (s.di || s.tt <= 0) return false;
   cancelJump(s);
-  const jid = ++s.sj, align = opts.align ?? 'nearest', beh = opts.behavior ?? 'auto', vh = s.vh;
+  const jid = ++s.sj, align = opts.align ?? 'nearest', beh = opts.behavior ?? 'auto';
   const alignTop = (off: number, sz: number, cur: number, tot: number): number => {
-    const end = off + sz - vh;
+    const vh = s.vh, end = off + sz - vh;
     const n = align === 'start' ? off : align === 'end' ? end : align === 'center' ? off - (vh - sz) / 2
       : (off <= cur && off + sz >= cur + vh) ? cur
       : off < cur ? (sz > vh ? end : off)
@@ -1404,7 +1404,16 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
     s.rw = done;
     if (raf) { id = rAF(done); return; }
     const fn = (s.h as unknown as { $whenRendered?: (cb?: () => void) => Promise<void> }).$whenRendered;
-    if (typeof fn === 'function') { try { void fn.call(s.h, NOOP).then(done, done); return; } catch { /* fallback */ } }
+    if (typeof fn === 'function') {
+      try {
+        if (!s.rp) {
+          const p = s.rp = fn.call(s.h, NOOP);
+          const fin = (): void => { if (s.rp === p) { s.rp = null; s.rw?.(); } };
+          void p.then(fin, fin);
+        }
+        return;
+      } catch { /* fallback */ }
+    }
     done();
   });
   const ok = (): boolean => s.sj === jid && chkOwn(s);
@@ -1412,7 +1421,7 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
   try {
     const ci = cl(floor(index), s.tt - 1), tc = s.gr ? tCols(s) : 1;
     const tot = totPx(s), nxt = alignTop(s.gr ? floor(ci / tc) * s.rs : offOf(s, ci), s.gr ? s.rs : szOf(s, ci), logTopOf(s), tot);
-    const rl = actRail(s, tot), physTop = rl ? railJump(rl, nxt, vh, tot) : nxt;
+    const rl = actRail(s, tot), physTop = rl ? railJump(s, nxt, tot) : nxt;
     let physLeft: number | undefined;
     if (s.gr && s.p.cs) {
       const co = (ci % tc) * s.cs, lx = abs(relLeft(s));
@@ -1422,7 +1431,7 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
     if (writeTop(s, physTop, rl?.rb ? 'instant' : beh, physLeft) && r) {
       const dstT = s.oy + physTop, dstL = physLeft !== undefined ? s.ox + physLeft : undefined, d = scEl(s, r);
       const near = (t: number): boolean =>
-        abs(sPos(r) - cl(dstT, max(0, d.scrollHeight - vh))) <= t
+        abs(sPos(r) - cl(dstT, max(0, d.scrollHeight - s.vh))) <= t
         && (dstL === undefined || abs(abs(sPos(r, true)) - cl(dstL, max(0, d.scrollWidth - s.vw))) <= t);
       if (!near(1.5) && (!await new Promise<boolean>((resolve) => {
         let raf = 0, ly = sPos(r), lx = abs(sPos(r, true)), idle = 0;

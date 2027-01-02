@@ -2439,12 +2439,14 @@ test.describe('virtualization E2E', () => {
       const afterAppendGap = gapOf();
       const afterAppendLastVisible = vis(51);
 
-      // Existing row shrinking after writeTop's frame expires (with forced layout before RO)
-      // must keep the end pin intact so a subsequent append still auto-follows to the bottom.
+      // Non-scrolling keydown at the bottom must expire independently of scroll delivery so a
+      // later existing-row shrink (with forced layout before RO) preserves the end pin.
       const rowToShrink = vp.querySelector('.smsg[data-idx="46"]') as HTMLElement | null;
       if (rowToShrink) {
         rowToShrink.style.height = '180px';
         await waitSettled();
+        vp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Shift', bubbles: true }));
+        await new Promise((r) => setTimeout(r, 250));
         rowToShrink.style.height = '26px';
         void vp.offsetHeight;
         void vp.scrollTop;
@@ -2586,6 +2588,7 @@ test.describe('virtualization E2E', () => {
     await page.goto('/virtualization/fixture.html');
     await page.waitForFunction(() => (document.querySelector('test-virtual-measured') as { $ready?: boolean } | null)?.$ready === true);
     await page.waitForFunction(() => (document.querySelector('test-virtual-sparse') as { $ready?: boolean } | null)?.$ready === true);
+    await page.waitForFunction(() => (document.querySelector('test-virtual-table') as { $ready?: boolean } | null)?.$ready === true);
 
     const res = await page.evaluate(async () => {
       const waitSettled = async () => {
@@ -2886,15 +2889,16 @@ test.describe('virtualization E2E', () => {
 
       // 18. Ancestor-scaled container with fractional 26.25px transformed rows must converge
       // cleanly using untransformed border-box heights matching ResizeObserver.
-      vp.scrollTop = 0;
+      const liveVp = host.shadowRoot!.querySelector('.vp-compact') as HTMLElement;
+      liveVp.scrollTop = 0;
       host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `as-${i}`, idx: i, size: 'frac', label: `AS ${i}` }));
-      vp.style.transform = 'scaleY(0.5)';
+      liveVp.style.transform = 'scaleY(0.5)';
       await host.$whenRendered();
       await waitSettled();
       const okAncestorScaled = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
       await waitSettled();
-      const ancestorScaledGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
-      vp.style.transform = '';
+      const ancestorScaledGap = Math.round((liveVp.scrollHeight - liveVp.clientHeight - liveVp.scrollTop) * 100) / 100;
+      liveVp.style.transform = '';
 
       // 19. Fixed-size sparse replacement jump started synchronously from @virtual-range must not be
       // overwritten by the superseded reconcileVp call.
@@ -2920,6 +2924,85 @@ test.describe('virtualization E2E', () => {
       ]);
       await waitSettled();
       const fixedReplacementFocused = sparse.shadowRoot!.activeElement === fsvp.querySelector('.srow[data-idx="1200"]');
+
+      // 20. Viewport growing (320px -> 640px) while a measured jump awaits $whenRendered() must
+      // read live s.vh during refinement, settle to true, and focus the target row.
+      liveVp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `vg-${i}`, idx: i, size: 'match', label: `VG ${i}` }));
+      await host.$whenRendered();
+      await waitSettled();
+      let releaseGrow!: () => void;
+      const origWr2 = host.$whenRendered.bind(host);
+      let growIntercepted = false;
+      host.$whenRendered = ((cb?: () => void) => {
+        if (!growIntercepted) {
+          growIntercepted = true;
+          return new Promise<void>((resolve) => { releaseGrow = () => { cb?.(); resolve(); }; });
+        }
+        return cb ? origWr2(cb) : origWr2();
+      }) as typeof host.$whenRendered;
+      const growJump = host.$scrollToIndex(50, { align: 'end', behavior: 'instant', focus: true, target: 1 });
+      liveVp.style.height = '640px';
+      await waitSettled();
+      releaseGrow();
+      const growJumpOk = await growJump;
+      host.$whenRendered = origWr2;
+      await waitSettled();
+      const growJumpGap = Math.round((liveVp.scrollHeight - liveVp.clientHeight - liveVp.scrollTop) * 100) / 100;
+      const growJumpFocused = host.shadowRoot!.activeElement === liveVp.querySelector('.crow[data-idx="50"]');
+      liveVp.style.height = '';
+      await waitSettled();
+
+      // 21. Repeated superseded jumps while $whenRendered() is pending reuse the single in-flight
+      // render wait instead of accumulating new $whenRendered() completions.
+      let releaseReuse!: () => void;
+      let reuseRenderCalls = 0;
+      host.$whenRendered = ((cb?: () => void) => {
+        reuseRenderCalls++;
+        if (reuseRenderCalls === 1) {
+          return new Promise<void>((resolve) => { releaseReuse = () => { cb?.(); resolve(); }; });
+        }
+        return cb ? origWr2(cb) : origWr2();
+      }) as typeof host.$whenRendered;
+      const rj1 = host.$scrollToIndex(10, { align: 'start', behavior: 'instant', target: 1 });
+      const rj2 = host.$scrollToIndex(20, { align: 'start', behavior: 'instant', target: 1 });
+      const rj3 = host.$scrollToIndex(30, { align: 'start', behavior: 'instant', target: 1 });
+      const reuseCallsWhilePending = reuseRenderCalls;
+      releaseReuse();
+      const [rj1Ok, rj2Ok, rj3Ok] = await Promise.all([rj1, rj2, rj3]);
+      host.$whenRendered = origWr2;
+
+      // 22. Outer scroll root with overflow-anchor: none: resizing a preceding banner while a jump
+      // awaits $whenRendered() must preserve the jump and focus the target row instead of cancelling.
+      const tblHost = document.querySelector('test-virtual-table') as TestVirtualFixed & {
+        $whenRendered(cb?: () => void): Promise<void>;
+      };
+      const tblRoot = tblHost.shadowRoot!;
+      const tblScroller = tblRoot.getElementById('table-scroll') as HTMLElement;
+      const tblBanner = tblRoot.querySelector('.table-banner') as HTMLElement;
+      tblScroller.style.overflowAnchor = 'none';
+      tblScroller.scrollTop = 0;
+      await waitSettled();
+      let releaseBanner!: () => void;
+      const origTblWr = tblHost.$whenRendered.bind(tblHost);
+      let bannerIntercepted = false;
+      tblHost.$whenRendered = ((cb?: () => void) => {
+        if (!bannerIntercepted) {
+          bannerIntercepted = true;
+          return new Promise<void>((resolve) => { releaseBanner = () => { cb?.(); resolve(); }; });
+        }
+        return origTblWr(cb);
+      }) as typeof tblHost.$whenRendered;
+      const bannerJump = tblHost.$scrollToIndex(60, { align: 'start', behavior: 'instant', focus: true, target: tblScroller });
+      tblBanner.style.height = '400px';
+      await waitSettled();
+      releaseBanner();
+      const bannerJumpOk = await bannerJump;
+      tblHost.$whenRendered = origTblWr;
+      await waitSettled();
+      const bannerJumpFocused = tblRoot.activeElement === tblRoot.querySelector('tbody .trow[data-idx="60"]');
+      tblBanner.style.height = '';
+      tblScroller.style.overflowAnchor = '';
 
       return {
         okSameKey,
@@ -2966,6 +3049,15 @@ test.describe('virtualization E2E', () => {
         fixedFirstOk,
         fixedReplacementOk,
         fixedReplacementFocused,
+        growJumpOk,
+        growJumpGap,
+        growJumpFocused,
+        reuseCallsWhilePending,
+        rj1Ok,
+        rj2Ok,
+        rj3Ok,
+        bannerJumpOk,
+        bannerJumpFocused,
       };
     });
 
@@ -3012,6 +3104,15 @@ test.describe('virtualization E2E', () => {
     expect(res.fixedFirstOk).toBe(false);
     expect(res.fixedReplacementOk).toBe(true);
     expect(res.fixedReplacementFocused).toBe(true);
+    expect(res.growJumpOk).toBe(true);
+    expect(res.growJumpGap).toBeLessThanOrEqual(1);
+    expect(res.growJumpFocused).toBe(true);
+    expect(res.reuseCallsWhilePending).toBe(1);
+    expect(res.rj1Ok).toBe(false);
+    expect(res.rj2Ok).toBe(false);
+    expect(res.rj3Ok).toBe(true);
+    expect(res.bannerJumpOk).toBe(true);
+    expect(res.bannerJumpFocused).toBe(true);
 
     // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
     // must not be self-cancelled by its own bubbling keydown event.
