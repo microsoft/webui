@@ -5,7 +5,9 @@
 //! deterministic serialization, SHA-256 integrity verification, and strict
 //! structural validation for opt-in route-split protocol sharding.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "compiler-ir")]
+use std::collections::HashMap;
+use std::collections::HashSet;
 
 use sha2::{Digest, Sha256};
 
@@ -531,7 +533,6 @@ pub trait ShardDirectoryView {
 
 struct SliceDirectoryView<'a> {
     directory: &'a [ShardFragmentInfo],
-    slot_by_id: &'a HashMap<&'a str, u32>,
     message_masks: &'a [u16],
 }
 
@@ -541,7 +542,13 @@ impl ShardDirectoryView for SliceDirectoryView<'_> {
     }
 
     fn slot_by_id(&self, id: &str) -> Option<u32> {
-        self.slot_by_id.get(id).copied()
+        // The wire directory is strictly sorted. Body validation uses numeric
+        // slots, so a temporary hash index would serve just the entry lookup.
+        let index = self
+            .directory
+            .binary_search_by(|info| info.fragment_id.as_str().cmp(id))
+            .ok()?;
+        u32::try_from(index).ok()
     }
 
     fn fragment_info(&self, slot: u32) -> Option<BorrowedShardFragmentInfo<'_>> {
@@ -569,15 +576,8 @@ pub fn decode_protocol_shard(
     shell: &ProtocolShell,
     descriptor: &ProtocolShardDescriptor,
 ) -> Result<ProtocolShard> {
-    let mut slot_by_id = HashMap::with_capacity(shell.directory.len());
-    for (idx, info) in shell.directory.iter().enumerate() {
-        if let Ok(slot) = u32::try_from(idx) {
-            slot_by_id.insert(info.fragment_id.as_str(), slot);
-        }
-    }
     let view = SliceDirectoryView {
         directory: &shell.directory,
-        slot_by_id: &slot_by_id,
         message_masks: &shell.message_masks,
     };
     decode_protocol_shard_with_view(
@@ -648,9 +648,12 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
 
     validate_descriptors(&shell.shards)?;
     let max_shard_id = u32::try_from(shell.shards.len()).unwrap_or(u32::MAX);
-    let slot_by_id =
-        validate_directory(&shell.directory, max_shard_id, shell.catalog.routes.len())?;
-    if !slot_by_id.contains_key(shell.entry_id.as_str()) {
+    validate_directory(&shell.directory, max_shard_id, shell.catalog.routes.len())?;
+    let shell_view = SliceDirectoryView {
+        directory: &shell.directory,
+        message_masks: &shell.message_masks,
+    };
+    if shell_view.slot_by_id(&shell.entry_id).is_none() {
         return Err(shard_validation_error(format!(
             "ProtocolShell entry_id `{}` is absent from directory",
             shell.entry_id
@@ -673,11 +676,6 @@ pub fn validate_protocol_shell(shell: &ProtocolShell) -> Result<()> {
             shell.shell_global_slots.len(),
         )));
     }
-    let shell_view = SliceDirectoryView {
-        directory: &shell.directory,
-        slot_by_id: &slot_by_id,
-        message_masks: &shell.message_masks,
-    };
     validate_body_block_against_directory(
         0,
         &shell.shell_global_slots,
@@ -740,9 +738,10 @@ fn validate_directory(
     directory: &[ShardFragmentInfo],
     max_shard_id: u32,
     route_count: usize,
-) -> Result<HashMap<&str, u32>> {
+) -> Result<()> {
     let dir_len = directory.len();
-    let mut slot_by_id = HashMap::with_capacity(dir_len);
+    u32::try_from(dir_len)
+        .map_err(|_| shard_validation_error("directory exceeds u32 slots".to_string()))?;
     let mut next_local_slot = vec![0u32; usize::try_from(max_shard_id).unwrap_or(0) + 1];
 
     for (idx, info) in directory.iter().enumerate() {
@@ -782,11 +781,8 @@ fn validate_directory(
             )));
         }
         validate_edge_words(info, dir_len, route_count)?;
-        let slot = u32::try_from(idx)
-            .map_err(|_| shard_validation_error("directory exceeds u32 slots".to_string()))?;
-        slot_by_id.insert(info.fragment_id.as_str(), slot);
     }
-    Ok(slot_by_id)
+    Ok(())
 }
 
 fn validate_edge_words(info: &ShardFragmentInfo, dir_len: usize, route_count: usize) -> Result<()> {
@@ -1379,6 +1375,20 @@ mod tests {
     }
 
     #[test]
+    fn shell_entry_lookup_requires_a_sorted_unique_directory_and_exact_match() {
+        let (mut shell, ..) = sample_shell_and_shard();
+        shell.entry_id = "mail-page".into();
+        assert!(validate_protocol_shell(&shell).is_ok());
+        shell.entry_id = "mail".into();
+        assert!(validate_protocol_shell(&shell).is_err());
+        shell.entry_id = "index.html".into();
+        shell.directory[1].fragment_id = "index.html".into();
+        assert!(validate_protocol_shell(&shell).is_err());
+        shell.directory[1].fragment_id = "earlier".into();
+        assert!(validate_protocol_shell(&shell).is_err());
+    }
+
+    #[test]
     fn shell_and_shard_roundtrip_and_monolith_rejects_magic_envelopes() {
         let (shell, shell_bytes, shard, shard_bytes) = sample_shell_and_shard();
 
@@ -1564,16 +1574,8 @@ mod tests {
         assert_eq!(decoded_shard.body.str(shard_args[1].value), "99");
 
         // In-memory shard validation rejects corrupted message side-table entries.
-        let mut slot_by_id = HashMap::new();
-        for (i, info) in decoded_shell.directory.iter().enumerate() {
-            slot_by_id.insert(
-                info.fragment_id.as_str(),
-                u32::try_from(i).unwrap_or(u32::MAX),
-            );
-        }
         let view = SliceDirectoryView {
             directory: &decoded_shell.directory,
-            slot_by_id: &slot_by_id,
             message_masks: &decoded_shell.message_masks,
         };
         let mut bad_shard = decoded_shard.clone();
@@ -1756,14 +1758,12 @@ mod tests {
         assert!(decoded_shell.catalog.body.messages.is_empty());
         assert_eq!(decoded_shell.message_masks.as_ref(), &[0u16, 0b10u16]);
 
-        // Downgrading shell header version to 3 must be rejected explicitly.
-        let mut v3_shell = shell_bytes.clone();
-        v3_shell[8..10].copy_from_slice(&3u16.to_le_bytes());
-        let err = decode_protocol_shell(&v3_shell).unwrap_err();
-        assert!(
-            err.to_string().contains("version 3"),
-            "expected version 3 rejection, got: {err}"
-        );
+        for stale in [3u16, 4] {
+            let mut stale_shell = shell_bytes.clone();
+            stale_shell[8..10].copy_from_slice(&stale.to_le_bytes());
+            let err = decode_protocol_shell(&stale_shell).unwrap_err().to_string();
+            assert!(err.contains(&format!("version {stale}")) && err.contains("webui build"));
+        }
 
         // Corrupt shell meta: forged huge message_masks count must fail without OOM.
         let mut forged = Vec::new();

@@ -23,6 +23,8 @@ pub mod string_pool;
 #[cfg(feature = "compiler-ir")]
 pub(crate) mod to_ir;
 pub(crate) mod varint;
+#[cfg(all(test, feature = "compiler-ir"))]
+mod wire_tests;
 
 pub use cond_bytecode::CondId;
 pub use string_pool::{StrId, StringPool};
@@ -40,9 +42,9 @@ pub const PROTOCOL_SHELL_V2_MAGIC: [u8; 8] = *b"\x00WUSHL02";
 /// Route-split `WUP2` shard magic header (Step 3 composition).
 pub const PROTOCOL_SHARD_V2_MAGIC: [u8; 8] = *b"\x00WUSHD02";
 /// Current `WUP2` binary format version for monolithic `WUPR002` and shard `WUSHD02`.
-pub const PROTOCOL_V2_VERSION: u16 = 3;
+pub const PROTOCOL_V2_VERSION: u16 = 4;
 /// Current `WUP2` binary format version for route-split shell `WUSHL02`.
-pub const PROTOCOL_SHELL_V2_VERSION: u16 = 4;
+pub const PROTOCOL_SHELL_V2_VERSION: u16 = 5;
 
 // ── Section IDs (strictly ascending in WUP2 streams) ────────────────────
 pub(crate) const SEC_HEADER: u8 = 0x01;
@@ -71,7 +73,6 @@ pub(crate) const OP_FOR: u8 = 0x08;
 pub(crate) const OP_FOR_VIRTUAL: u8 = 0x09;
 pub(crate) const OP_IF: u8 = 0x0A;
 pub(crate) const OP_IF_LAZY: u8 = 0x0B;
-pub(crate) const OP_ATTR: u8 = 0x0C;
 pub(crate) const OP_PLUGIN: u8 = 0x0D;
 pub(crate) const OP_ROUTE: u8 = 0x0E;
 pub(crate) const OP_OUTLET: u8 = 0x0F;
@@ -79,6 +80,13 @@ pub(crate) const OP_OUTLET_STYLE_SRC: u8 = 0x10;
 pub(crate) const OP_BOUNDARY: u8 = 0x11;
 pub(crate) const OP_BOUNDARY_END: u8 = 0x12;
 pub(crate) const OP_MESSAGE: u8 = 0x13;
+// 01xxxxxx carries the high six bits of a 14-bit raw string ID.
+pub(crate) const OP_RAW_SHORT: u8 = 0x40;
+pub(crate) const OP_RAW_SHORT_MAX: u8 = 0x7f;
+#[cfg(feature = "compiler-ir")]
+pub(crate) const SHORT_RAW_LIMIT: u32 = 1 << 14;
+// 1xxxxxxx carries the seven attribute flag and operand-presence bits.
+pub(crate) const OP_ATTR: u8 = 0x80;
 
 // ── Message argument kind wire tags (`OP_MESSAGE`) ──────────────────────
 pub(crate) const MSG_ARG_KIND_PATH: u8 = 0;
@@ -1413,7 +1421,9 @@ mod message_wire_tests {
             write_varint(1, out); // slot_count
             write_varint(op_count, out); // slot 0 op count
             out.push(0); // slot 0 flags
-            write_bytes_with_len(op_tape, out)?;
+            let (codes, operands) = op_tape.split_at(op_tape.len().min(op_count as usize));
+            out.extend_from_slice(codes);
+            write_bytes_with_len(operands, out)?;
             write_varint(0, out); // cond_count
             write_bytes_with_len(&[], out)?; // plugin_blob
             write_varint(0, out); // vcfg_count
@@ -1556,7 +1566,7 @@ mod message_wire_tests {
     }
 
     #[test]
-    fn non_i18n_protocol_has_empty_message_tables_and_rejects_v2_header() {
+    fn non_i18n_protocol_has_empty_message_tables_and_rejects_old_headers() {
         let mut fragments = HashMap::new();
         fragments.insert(
             "index.html".to_string(),
@@ -1567,19 +1577,17 @@ mod message_wire_tests {
         );
         let ir = WebUIProtocol::new(fragments);
         let mut bytes = ir.to_bytes().expect("encode");
-        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 3);
+        assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 4);
 
         let decoded = CompactProtocol::from_bytes(&bytes).expect("decode");
         assert!(decoded.body.messages.is_empty());
         assert!(decoded.body.message_args.is_empty());
 
-        // Downgrading header version to 2 must be rejected explicitly.
-        bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
-        let err = CompactProtocol::from_bytes(&bytes).unwrap_err();
-        assert!(
-            err.to_string().contains("version 2"),
-            "expected version mismatch error, got: {err}"
-        );
+        for stale in [2u16, 3] {
+            bytes[8..10].copy_from_slice(&stale.to_le_bytes());
+            let err = CompactProtocol::from_bytes(&bytes).unwrap_err().to_string();
+            assert!(err.contains(&format!("version {stale}")) && err.contains("webui build"));
+        }
     }
 
     #[test]
@@ -1754,7 +1762,8 @@ mod message_wire_tests {
                 write_varint(1, out); // slot_count
                 write_varint(1, out); // slot 0 op count
                 out.push(0); // slot 0 flags
-                write_bytes_with_len(op_tape, out)?;
+                out.push(op_tape[0]);
+                write_bytes_with_len(&op_tape[1..], out)?;
                 write_varint(0, out); // cond_count
                 write_bytes_with_len(&[], out)?; // plugin_blob
                 write_varint(0, out); // vcfg_count

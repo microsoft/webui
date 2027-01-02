@@ -105,22 +105,34 @@ pub(crate) fn read_u8(input: &mut &[u8]) -> Result<u8, WupError> {
 
 #[inline]
 pub(crate) fn read_varint(input: &mut &[u8]) -> Result<u32, WupError> {
+    read_operand(input)
+}
+
+// Force the common one- and two-byte cases inline only on the hot op tape.
+// Inlining every catalog read as well bloats the size-optimized WASM reader.
+#[inline(always)]
+pub(crate) fn read_operand(input: &mut &[u8]) -> Result<u32, WupError> {
     let (&first, rest) = input.split_first().ok_or(WupError::UnexpectedEof)?;
     if first < 0x80 {
         *input = rest;
         return Ok(u32::from(first));
     }
-    read_varint_slow(first, rest, input)
+    let (&second, tail) = rest.split_first().ok_or(WupError::UnexpectedEof)?;
+    let low = u32::from(first & 0x7f) | (u32::from(second & 0x7f) << 7);
+    if second < 0x80 {
+        *input = tail;
+        return Ok(low);
+    }
+    read_varint_slow(low, tail, input)
 }
 
-#[inline]
+#[inline(never)]
 fn read_varint_slow<'a>(
-    first: u8,
+    mut result: u32,
     mut rest: &'a [u8],
     input: &mut &'a [u8],
 ) -> Result<u32, WupError> {
-    let mut result = u32::from(first & 0x7f);
-    let mut shift = 7u32;
+    let mut shift = 14u32;
     loop {
         let (&b, next) = rest.split_first().ok_or(WupError::UnexpectedEof)?;
         rest = next;

@@ -206,6 +206,35 @@ proptest! {
     }
 
     #[test]
+    fn shared_utf8_prefixes_roundtrip_and_mutations_remain_bounded(
+        suffix in ".{0,24}",
+        index in any::<usize>(),
+        flip in any::<u8>(),
+    ) {
+        let mut input = WebUIProtocol::default();
+        let fragments = (0..300)
+            .map(|i| {
+                let accent = if i % 2 == 0 { "\u{e9}" } else { "\u{ea}" };
+                WebUIFragment::raw(format!("shared-static-markup-{accent}-{i:03}-{suffix}-{i}"))
+            })
+            .collect();
+        input.fragments.insert("index.html".into(), FragmentList {
+            contains_boundary: false,
+            fragments,
+        });
+        let mut bytes = input.to_bytes().expect("encode");
+        let decoded = WebUIProtocol::from_bytes(&bytes).expect("decode");
+        prop_assert_eq!(&input.fragments, &decoded.fragments);
+        prop_assert_eq!(&bytes, &decoded.to_bytes().expect("deterministic"));
+        let pos = index % bytes.len();
+        bytes[pos] ^= flip;
+        if let Ok(compact) = CompactProtocol::from_bytes(&bytes) {
+            let encoded = compact.to_bytes().expect("re-encode");
+            prop_assert_eq!(compact, CompactProtocol::from_bytes(&encoded).expect("re-decode"));
+        }
+    }
+
+    #[test]
     fn localized_operands_roundtrip_without_interpreting_values(
         key in arb_ident(),
         path in arb_ident(),

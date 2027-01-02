@@ -14,7 +14,7 @@ use super::decode_tables::{
 };
 use super::string_pool::{StrId, StringPool};
 use super::varint::{
-    read_bytes, read_f64, read_len_bytes, read_len_str, read_u32_vec, read_u8, read_varint,
+    read_bytes, read_f64, read_len_bytes, read_len_str, read_operand, read_u8, read_varint,
     WupError,
 };
 use super::{
@@ -23,11 +23,12 @@ use super::{
     ATTR_KIND_TEMPLATE, ATTR_KIND_VALUE, ATTR_WIRE_HAS_COND, ATTR_WIRE_HAS_TEMPLATE,
     ATTR_WIRE_HAS_VALUE, MSG_ARG_KIND_NUMBER, MSG_ARG_KIND_PATH, MSG_ARG_KIND_TEXT, OP_ATTR,
     OP_BOUNDARY, OP_BOUNDARY_END, OP_COMPONENT, OP_COMPONENT_STYLE_SRC, OP_FOR, OP_FOR_VIRTUAL,
-    OP_IF, OP_IF_LAZY, OP_MESSAGE, OP_OUTLET, OP_OUTLET_STYLE_SRC, OP_PLUGIN, OP_RAW, OP_ROUTE,
-    OP_SIGNAL_BASE, PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC, PROTOCOL_V2_MAGIC,
-    PROTOCOL_V2_VERSION, SEC_ASSET_STYLE_PRELOADS, SEC_BODY_BLOCK, SEC_BOUNDARIES,
-    SEC_CLIENT_FRAGS, SEC_COMPONENTS, SEC_HEADER, SEC_HYDRATION_READS, SEC_MODULE_PRELOADS,
-    SEC_NAMED_ROOTS, SEC_ROUTES, SEC_STYLE_CHUNKS, SEC_STYLE_CLOSURES, SEC_TOKENS,
+    OP_IF, OP_IF_LAZY, OP_MESSAGE, OP_OUTLET, OP_OUTLET_STYLE_SRC, OP_PLUGIN, OP_RAW, OP_RAW_SHORT,
+    OP_RAW_SHORT_MAX, OP_ROUTE, OP_SIGNAL_BASE, PROTOCOL_SHARD_V2_MAGIC, PROTOCOL_SHELL_V2_MAGIC,
+    PROTOCOL_V2_MAGIC, PROTOCOL_V2_VERSION, SEC_ASSET_STYLE_PRELOADS, SEC_BODY_BLOCK,
+    SEC_BOUNDARIES, SEC_CLIENT_FRAGS, SEC_COMPONENTS, SEC_HEADER, SEC_HYDRATION_READS,
+    SEC_MODULE_PRELOADS, SEC_NAMED_ROOTS, SEC_ROUTES, SEC_STYLE_CHUNKS, SEC_STYLE_CLOSURES,
+    SEC_TOKENS,
 };
 use crate::asset_base::validate_asset_base;
 use crate::enums::{
@@ -241,6 +242,30 @@ fn decode_header_sec(
     Ok(())
 }
 
+// Accumulate wire lengths directly into the retained offsets. A temporary
+// length array leaves a hole between long-lived allocations in WASM.
+fn read_offsets(
+    input: &mut &[u8],
+    count: usize,
+) -> std::result::Result<(Box<[u32]>, usize), WupError> {
+    if count == 0 {
+        return Ok((Box::default(), 0));
+    }
+    if count > input.len() || count >= (isize::MAX as usize) / size_of::<u32>() {
+        return Err(WupError::UnexpectedEof);
+    }
+    let mut offsets = Vec::with_capacity(count + 1);
+    let mut total = 0u32;
+    offsets.push(total);
+    for _ in 0..count {
+        total = total
+            .checked_add(read_varint(input)?)
+            .ok_or(WupError::VarintOverflow)?;
+        offsets.push(total);
+    }
+    Ok((offsets.into_boxed_slice(), total as usize))
+}
+
 /// Decode and locally validate a [`CompactBodyBlock`] (shared by monolithic, shell, and shards).
 pub(crate) fn decode_body_block(
     input: &mut &[u8],
@@ -261,7 +286,7 @@ pub(crate) fn decode_body_block(
     }
 
     let slot_count = read_varint(input)? as usize;
-    let slot_op_counts = read_u32_vec(input, slot_count)?;
+    let (slot_offsets, total_ops) = read_offsets(input, slot_count)?;
     let slot_flags_slice = read_bytes(input, slot_count)?;
     if slot_flags_slice
         .iter()
@@ -270,43 +295,25 @@ pub(crate) fn decode_body_block(
         return Err(WupError::InvalidFlag);
     }
 
-    let mut total_ops = 0u32;
-    let mut slot_offsets = if slot_count == 0 {
-        Vec::new()
-    } else {
-        let mut v = Vec::with_capacity(slot_count + 1);
-        v.push(0);
-        for &c in &slot_op_counts {
-            total_ops = total_ops.checked_add(c).ok_or(WupError::VarintOverflow)?;
-            v.push(total_ops);
-        }
-        v
-    };
-
+    let codes = read_bytes(input, total_ops)?;
+    // A byte column can fit in a 32-bit host even when the expanded arena cannot.
+    if codes.len() > (isize::MAX as usize) / size_of::<CompactOp>() {
+        return Err(WupError::InvalidStructure);
+    }
     let mut op_tape = read_len_bytes(input)?;
     let cond_count = read_varint(input)? as usize;
     let (cond_tape, cond_offsets) = if cond_count == 0 {
         (Box::default(), Box::default())
     } else {
         let tape = read_len_bytes(input)?;
-        let lens = read_u32_vec(input, cond_count)?;
-        let mut offsets = Vec::with_capacity(cond_count + 1);
-        offsets.push(0u32);
-        let mut cur = 0u32;
-        for len in lens {
-            let start = cur as usize;
-            cur = cur.checked_add(len).ok_or(WupError::VarintOverflow)?;
-            let end = cur as usize;
-            if end > tape.len() {
-                return Err(WupError::UnexpectedEof);
-            }
-            validate_cond_slice(&tape[start..end], &strings)?;
-            offsets.push(cur);
-        }
-        if (cur as usize) != tape.len() {
+        let (offsets, total) = read_offsets(input, cond_count)?;
+        if total != tape.len() {
             return Err(WupError::InvalidStructure);
         }
-        (tape.to_vec().into_boxed_slice(), offsets.into_boxed_slice())
+        for span in offsets.windows(2) {
+            validate_cond_slice(&tape[span[0] as usize..span[1] as usize], &strings)?;
+        }
+        (tape.into(), offsets)
     };
 
     let plugin_blob = read_len_bytes(input)?.to_vec().into_boxed_slice();
@@ -323,9 +330,9 @@ pub(crate) fn decode_body_block(
         messages,
         message_args,
     } = decode_op_tape(
+        codes,
         &mut op_tape,
         &OpTapeBounds {
-            expected_ops: total_ops as usize,
             strings: &strings,
             cond_count,
             plugin_blob_len: plugin_blob.len(),
@@ -335,14 +342,11 @@ pub(crate) fn decode_body_block(
     if !op_tape.is_empty() {
         return Err(WupError::TrailingBytes);
     }
-    if slot_offsets.len() == 1 && slot_count == 0 {
-        slot_offsets.clear();
-    }
 
     Ok(CompactBodyBlock {
         strings,
         prop_name_overrides: prop_name_overrides.into_boxed_slice(),
-        slot_offsets: slot_offsets.into_boxed_slice(),
+        slot_offsets,
         slot_flags: slot_flags_slice.to_vec().into_boxed_slice(),
         ops: ops.into_boxed_slice(),
         for_loops: for_loops.into_boxed_slice(),
@@ -433,7 +437,6 @@ pub(crate) struct DecodedOpTape {
 }
 
 struct OpTapeBounds<'a> {
-    expected_ops: usize,
     strings: &'a StringPool,
     cond_count: usize,
     plugin_blob_len: usize,
@@ -441,37 +444,40 @@ struct OpTapeBounds<'a> {
 }
 
 fn decode_op_tape(
+    codes: &[u8],
     input: &mut &[u8],
     bounds: &OpTapeBounds<'_>,
 ) -> std::result::Result<DecodedOpTape, WupError> {
     let OpTapeBounds {
-        expected_ops,
         strings,
         cond_count,
         plugin_blob_len,
         vcfg_count,
     } = *bounds;
-    if expected_ops > input.len() {
-        return Err(WupError::UnexpectedEof);
-    }
-    let mut ops = Vec::with_capacity(expected_ops);
+    let mut ops = Vec::with_capacity(codes.len());
     let mut for_loops = Vec::new();
     let mut attr_ext = Vec::new();
     let mut messages = Vec::new();
     let mut message_args = Vec::new();
 
-    for _ in 0..expected_ops {
-        let opcode = read_u8(input)?;
+    for &opcode in codes {
         let op = match opcode {
-            OP_RAW => {
-                let id = StrId(read_varint(input)?);
+            OP_RAW_SHORT..=OP_RAW_SHORT_MAX | OP_RAW => {
+                let id = if opcode == OP_RAW {
+                    StrId(read_operand(input)?)
+                } else {
+                    StrId(u32::from(u16::from_le_bytes([
+                        read_u8(input)?,
+                        opcode - OP_RAW_SHORT,
+                    ])))
+                };
                 if !strings.contains(id) {
                     return Err(WupError::OutOfBoundsId);
                 }
                 CompactOp::Raw(id)
             }
             0x02..=0x05 => {
-                let id = StrId(read_varint(input)?);
+                let id = StrId(read_operand(input)?);
                 if !strings.contains(id) {
                     return Err(WupError::OutOfBoundsId);
                 }
@@ -481,8 +487,8 @@ fn decode_op_tape(
                 }
             }
             OP_COMPONENT | OP_COMPONENT_STYLE_SRC => {
-                let target = FragId(read_varint(input)?);
-                let comp_raw = read_varint(input)?;
+                let target = FragId(read_operand(input)?);
+                let comp_raw = read_operand(input)?;
                 let comp = if comp_raw == 0 {
                     CompId::NONE
                 } else {
@@ -495,14 +501,14 @@ fn decode_op_tape(
                 }
             }
             OP_FOR | OP_FOR_VIRTUAL => {
-                let item = StrId(read_varint(input)?);
-                let collection = StrId(read_varint(input)?);
-                let target = FragId(read_varint(input)?);
+                let item = StrId(read_operand(input)?);
+                let collection = StrId(read_operand(input)?);
+                let target = FragId(read_operand(input)?);
                 if !strings.contains(item) || !strings.contains(collection) {
                     return Err(WupError::OutOfBoundsId);
                 }
                 let virtual_config = if opcode == OP_FOR_VIRTUAL {
-                    let vc = read_varint(input)?;
+                    let vc = read_operand(input)?;
                     if (vc as usize) >= vcfg_count {
                         return Err(WupError::OutOfBoundsId);
                     }
@@ -520,7 +526,7 @@ fn decode_op_tape(
                 CompactOp::ForLoop(idx)
             }
             OP_IF | OP_IF_LAZY => {
-                let cond_raw = read_varint(input)?;
+                let cond_raw = read_operand(input)?;
                 let cond = if cond_raw == 0 {
                     CondId::NONE
                 } else {
@@ -530,14 +536,16 @@ fn decode_op_tape(
                     }
                     CondId(id)
                 };
-                let target = FragId(read_varint(input)?);
+                let target = FragId(read_operand(input)?);
                 CompactOp::IfCond {
                     cond,
                     target,
                     lazy: opcode == OP_IF_LAZY,
                 }
             }
-            OP_ATTR => decode_attr_op(input, strings, cond_count, &mut attr_ext)?,
+            OP_ATTR..=u8::MAX => {
+                decode_attr_op(opcode & !OP_ATTR, input, strings, cond_count, &mut attr_ext)?
+            }
             OP_PLUGIN => {
                 let start = read_varint(input)?;
                 let len = read_varint(input)?;
@@ -624,16 +632,13 @@ fn decode_message_op(
 }
 
 fn decode_attr_op(
+    wf: u8,
     input: &mut &[u8],
     strings: &StringPool,
     cond_count: usize,
     attr_ext: &mut Vec<CompactAttrExt>,
 ) -> std::result::Result<CompactOp, WupError> {
-    let wf = read_u8(input)?;
-    if (wf & 0x80) != 0 {
-        return Err(WupError::InvalidFlag);
-    }
-    let name = StrId(read_varint(input)?);
+    let name = StrId(read_operand(input)?);
     if !strings.contains(name) {
         return Err(WupError::OutOfBoundsId);
     }
@@ -643,7 +648,7 @@ fn decode_attr_op(
     let base = wf & 0x0f;
 
     let value = if has_val {
-        let v = StrId(read_varint(input)?);
+        let v = StrId(read_operand(input)?);
         if !strings.contains(v) {
             return Err(WupError::OutOfBoundsId);
         }
@@ -652,12 +657,12 @@ fn decode_attr_op(
         StrId::EMPTY
     };
     let template = if has_tpl {
-        FragId(read_varint(input)?)
+        FragId(read_operand(input)?)
     } else {
         FragId::NONE
     };
     let cond = if has_cond {
-        let c = read_varint(input)?;
+        let c = read_operand(input)?;
         if (c as usize) >= cond_count {
             return Err(WupError::OutOfBoundsId);
         }
