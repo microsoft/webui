@@ -3960,6 +3960,66 @@ mod tests {
     }
 
     #[test]
+    fn test_wup2_root_virtual_for_carries_comment_state_across_split_raw_ops() {
+        let vcfg = Some(VirtualRepeatConfig {
+            row_size: 40.0,
+            ..Default::default()
+        });
+        let make_proto = |raws: Vec<&str>| {
+            let mut frags: Vec<WebUIFragment> = raws.into_iter().map(WebUIFragment::raw).collect();
+            frags.push(WebUIFragment::for_loop_with_virtual(
+                "row",
+                "rows",
+                "for-a",
+                vcfg.clone(),
+            ));
+            let mut fragments = HashMap::new();
+            fragments.insert(
+                "vlist".to_string(),
+                FragmentList {
+                    fragments: frags,
+                    contains_boundary: false,
+                },
+            );
+            fragments.insert("for-a".to_string(), FragmentList::default());
+            WebUIProtocol::new(fragments)
+        };
+
+        let combined = make_proto(vec!["<!--<div>-->"]);
+        let split_comment = make_proto(vec!["<!--", "<div>-->"]);
+        let split_delims = make_proto(vec!["<!-", "-<div>-", "->"]);
+        let unclosed_comment = make_proto(vec!["<!--", "<div>"]);
+
+        let has_flag = |ir: &WebUIProtocol| {
+            let compact = CompactProtocol::from_ir(ir).expect("lower");
+            let slot = compact.named_root("vlist").expect("vlist");
+            (compact.body.slot_flags(slot.0 as usize) & compact::SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR)
+                != 0
+        };
+        assert!(has_flag(&combined));
+        assert!(
+            has_flag(&split_comment),
+            "split Raw(\"<!--\") + Raw(\"<div>-->\") must preserve SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+        assert!(
+            has_flag(&split_delims),
+            "comment delimiters split across Raw ops must preserve SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+        assert!(
+            !has_flag(&unclosed_comment),
+            "virtual <for> inside an unclosed comment must not set SLOT_FLAG_HAS_ROOT_VIRTUAL_FOR"
+        );
+        #[cfg(feature = "content-identity")]
+        {
+            assert_eq!(
+                combined.client_build_id().expect("combined client id"),
+                split_comment.client_build_id().expect("split client id"),
+                "render-equivalent split comment Raw ops must share the same client fingerprint"
+            );
+        }
+    }
+
+    #[test]
     fn predicate_operand_classify_preserves_u64_and_boundaries() {
         assert_eq!(
             PredicateOperand::classify("0"),

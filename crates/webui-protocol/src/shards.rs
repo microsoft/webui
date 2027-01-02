@@ -229,6 +229,18 @@ pub fn lower_sharded_ir(
     lower_sharded_ir_with_entry(ir, sorted_ids, owner_shard_id, shard_count, None)
 }
 
+/// Optional inputs for [`lower_sharded_ir_with_overrides`].
+#[cfg(feature = "compiler-ir")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ShardedLowerOptions<'a> {
+    /// Entry fragment ID that must remain in `SEC_NAMED_ROOTS` even when
+    /// targeted by an incoming edge.
+    pub entry_id: Option<&'a str>,
+    /// Optional per-slot [`crate::FragmentList`] overrides (for example
+    /// shard-coalesced `Raw` lists) substituted without cloning the protocol.
+    pub fragment_overrides: Option<&'a HashMap<String, crate::FragmentList>>,
+}
+
 /// Like [`lower_sharded_ir`], additionally ensuring `entry_id` is retained in
 /// `SEC_NAMED_ROOTS` even if it has an incoming fragment edge.
 ///
@@ -249,28 +261,31 @@ pub fn lower_sharded_ir_with_entry(
         sorted_ids,
         owner_shard_id,
         shard_count,
-        (entry_id, None),
+        ShardedLowerOptions {
+            entry_id,
+            fragment_overrides: None,
+        },
     )
 }
 
-/// Like [`lower_sharded_ir_with_entry`], additionally substituting per-slot
-/// [`crate::FragmentList`] overrides (such as shard-coalesced `Raw` lists)
-/// without cloning `ir`.
+/// Like [`lower_sharded_ir_with_entry`], accepting [`ShardedLowerOptions`] to
+/// supply an explicit `entry_id` and/or per-slot [`crate::FragmentList`]
+/// overrides without cloning `ir`.
 #[cfg(feature = "compiler-ir")]
 pub fn lower_sharded_ir_with_overrides(
     ir: &crate::WebUIProtocol,
     sorted_ids: &[String],
     owner_shard_id: &[u32],
     shard_count: usize,
-    (entry_id, fragment_overrides): (Option<&str>, Option<&HashMap<String, crate::FragmentList>>),
+    options: ShardedLowerOptions<'_>,
 ) -> Result<LoweredShardedIr> {
-    validate_sorted_ids_layout(ir, sorted_ids, entry_id)?;
+    validate_sorted_ids_layout(ir, sorted_ids, options.entry_id)?;
     let lowered = lower_sharded_protocol(
         ir,
         sorted_ids,
         owner_shard_id,
         shard_count,
-        (entry_id, fragment_overrides),
+        (options.entry_id, options.fragment_overrides),
     )
     .map_err(|e| shard_validation_error(format!("WUSHL02 lower error: {e}")))?;
     let message_masks = CompactBodyBlock::message_masks_from_bodies(

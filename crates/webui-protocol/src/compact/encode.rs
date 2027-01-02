@@ -1454,6 +1454,9 @@ fn count_attribute_strings(attr: &WebUiFragmentAttribute, spb: &mut StringPoolBu
 struct TagDepthScanner {
     depth: usize,
     in_tag: bool,
+    in_comment: bool,
+    comment_open: u8,
+    comment_dashes: u8,
     closing: bool,
     void_tag: bool,
     quote: Option<u8>,
@@ -1465,6 +1468,14 @@ impl TagDepthScanner {
         let bytes = raw.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
+            if self.in_comment {
+                i = self.advance_in_comment(bytes, i);
+                continue;
+            }
+            if self.comment_open > 0 {
+                i = self.advance_comment_open(raw, bytes, i);
+                continue;
+            }
             if self.in_tag {
                 i = self.advance_in_tag(bytes, i);
                 continue;
@@ -1473,23 +1484,75 @@ impl TagDepthScanner {
                 break;
             };
             i += rel;
-            if bytes[i..].starts_with(b"<!--") {
-                i = crate::html_scan::find_comment_end(bytes, i + 4);
+            let tail = &bytes[i..];
+            if tail.starts_with(b"<!--") {
+                self.in_comment = true;
+                self.comment_dashes = 0;
+                i += 4;
                 continue;
+            }
+            if tail.len() < 4 && b"<!--".starts_with(tail) {
+                self.comment_open = u8::try_from(tail.len()).unwrap_or(0);
+                break;
             }
             i = self.enter_tag(raw, i);
         }
     }
 
+    fn advance_in_comment(&mut self, bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() {
+            match bytes[i] {
+                b'-' => self.comment_dashes = (self.comment_dashes + 1).min(2),
+                b'>' if self.comment_dashes == 2 => {
+                    self.in_comment = false;
+                    self.comment_dashes = 0;
+                    return i + 1;
+                }
+                _ => self.comment_dashes = 0,
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn advance_comment_open(&mut self, raw: &str, bytes: &[u8], mut i: usize) -> usize {
+        while i < bytes.len() && self.comment_open > 0 {
+            let expected = b"<!--"[self.comment_open as usize];
+            if bytes[i] == expected {
+                self.comment_open += 1;
+                i += 1;
+                if self.comment_open == 4 {
+                    self.comment_open = 0;
+                    self.in_comment = true;
+                    self.comment_dashes = 0;
+                    return i;
+                }
+            } else {
+                let matched = self.comment_open;
+                self.comment_open = 0;
+                // A previous `<` at end of chunk followed by `/` or ASCII tag name enters a tag.
+                if matched == 1 && (bytes[i] == b'/' || bytes[i].is_ascii_alphabetic()) {
+                    return self.enter_tag_after_lt(raw, i);
+                }
+                return i;
+            }
+        }
+        i
+    }
+
     fn enter_tag(&mut self, raw: &str, start: usize) -> usize {
+        self.enter_tag_after_lt(raw, start + 1)
+    }
+
+    fn enter_tag_after_lt(&mut self, raw: &str, start: usize) -> usize {
         let bytes = raw.as_bytes();
-        let mut cursor = start + 1;
+        let mut cursor = start;
         let closing = bytes.get(cursor) == Some(&b'/');
         if closing {
             cursor += 1;
         }
         if !bytes.get(cursor).is_some_and(u8::is_ascii_alphabetic) {
-            return start + 1;
+            return start;
         }
         let name_start = cursor;
         while cursor < bytes.len()
@@ -1555,13 +1618,19 @@ fn component_has_root_virtual_for(protocol: &WebUIProtocol, root_id: &str) -> bo
             match frag.fragment.as_ref() {
                 Some(Fragment::Raw(raw)) => scanner.feed(&raw.value),
                 Some(Fragment::ForLoop(fl))
-                    if scanner.depth == 0 && !scanner.in_tag && fl.virtual_config.is_some() =>
+                    if scanner.depth == 0
+                        && !scanner.in_tag
+                        && !scanner.in_comment
+                        && scanner.comment_open == 0
+                        && fl.virtual_config.is_some() =>
                 {
                     return true;
                 }
                 Some(Fragment::IfCond(if_frag))
                     if scanner.depth == 0
                         && !scanner.in_tag
+                        && !scanner.in_comment
+                        && scanner.comment_open == 0
                         && visited.insert(if_frag.fragment_id.as_str()) =>
                 {
                     if let Some(sub) = protocol.fragments.get(&if_frag.fragment_id) {

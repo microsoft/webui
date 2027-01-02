@@ -20,7 +20,7 @@ use webui_handler::shards::{
 use webui_protocol::shards::{
     encode_protocol_shard_deterministic, encode_protocol_shell_deterministic,
     lower_sharded_ir_with_overrides, measure_shell_section_bytes, sha256_hex, sha256_prefixed,
-    PROTOCOL_SHARD_SCHEMA_VERSION,
+    ShardedLowerOptions, PROTOCOL_SHARD_SCHEMA_VERSION,
 };
 use webui_protocol::{
     web_ui_fragment::Fragment, ProtocolShard, ProtocolShardDescriptor, ProtocolShell,
@@ -331,10 +331,10 @@ pub fn partition_protocol(
         &facts.sorted_ids,
         &owner_shard_id,
         shard_count,
-        (
-            Some(entry_id),
-            (!coalesced_overrides.is_empty()).then_some(&coalesced_overrides),
-        ),
+        ShardedLowerOptions {
+            entry_id: Some(entry_id),
+            fragment_overrides: (!coalesced_overrides.is_empty()).then_some(&coalesced_overrides),
+        },
     )?;
 
     // Remap `ShardEdgeKind::Route` operands to exact root indices in `lowered.catalog.routes`.
