@@ -157,6 +157,7 @@ export class TestRuntimeSymmetric extends WebUIElement {
   log: string[] = [];
   pings = 0;
   signals: AbortSignal[] = [];
+  removeOnUnmount = false;
 
   protected override hydratedCallback(): void {
     this.log.push('hydrated');
@@ -174,6 +175,10 @@ export class TestRuntimeSymmetric extends WebUIElement {
 
   protected override unmountedCallback(): void {
     this.log.push(`unmount:sigAborted=${this.$signal.aborted}`);
+    if (this.removeOnUnmount) {
+      this.removeOnUnmount = false;
+      this.remove();
+    }
   }
 
   override connectedMoveCallback(): void {

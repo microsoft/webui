@@ -638,6 +638,23 @@ test.describe('authored callback recovery', () => {
       sub.remove();
       const subUnmountLog = sub.log.slice();
 
+      // 7. Real DOM insertBefore() where unmountedCallback() calls this.remove():
+      //    browser still delivers queued connectedCallback while detached, which must not cancel drainDestroy.
+      const moveRm = document.createElement('test-runtime-symmetric') as SymEl & {
+        removeOnUnmount: boolean;
+        $hydrated: boolean;
+      };
+      containerA.appendChild(moveRm);
+      moveRm.log.length = 0;
+      moveRm.removeOnUnmount = true;
+      containerB.insertBefore(moveRm, null);
+      const moveRmAfterSync = {
+        connected: moveRm.isConnected,
+        log: moveRm.log.slice(),
+      };
+      await new Promise<void>(r => queueMicrotask(() => queueMicrotask(r)));
+      const moveRmHydratedAfterDrain = moveRm.$hydrated;
+
       el.remove();
       containerA.remove();
       containerB.remove();
@@ -653,6 +670,8 @@ test.describe('authored callback recovery', () => {
         subMountLog,
         subMoveLog,
         subUnmountLog,
+        moveRmAfterSync,
+        moveRmHydratedAfterDrain,
       };
     });
 
@@ -685,6 +704,11 @@ test.describe('authored callback recovery', () => {
     }
     expect(result.subMountLog).toEqual(['hydrated', 'sub:mount:before', 'mount:1', 'sub:mount:after']);
     expect(result.subUnmountLog).toEqual(['abort:1', 'sub:cleanup', 'cleanup:1', 'sub:unmount', 'unmount:sigAborted=true']);
+    expect(result.moveRmAfterSync).toEqual({
+      connected: false,
+      log: ['abort:1', 'cleanup:1', 'unmount:sigAborted=true'],
+    });
+    expect(result.moveRmHydratedAfterDrain).toBe(false);
   });
 });
 

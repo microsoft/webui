@@ -232,7 +232,7 @@ function claimLazySsrNode(
   target: StyleTarget,
   state: TargetStyleState,
 ): void {
-  if (node.getAttribute('data-webui-lazy-style') === null) return;
+  if (!node.hasAttribute('data-webui-lazy-style')) return;
   state.dl?.record(node, [node.getAttribute('data-webui-resource')!]);
   const scope = markerScope(target);
   if (node.parentNode !== scope) scope.appendChild(node);
@@ -275,10 +275,7 @@ export function hasCompactId(ids: CompactIds, id: string): boolean {
 }
 
 export function addCompactId(ids: CompactIds, id: string): string | Set<string> {
-  if (ids === undefined || ids === id) return id;
-  if (typeof ids === 'string') return new Set([ids, id]);
-  ids.add(id);
-  return ids;
+  return !ids || ids === id ? id : typeof ids === 'string' ? new Set([ids, id]) : ids.add(id);
 }
 
 export function markClosureComplete(state: TargetStyleState, rootId: string): void {

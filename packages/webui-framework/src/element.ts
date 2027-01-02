@@ -864,8 +864,9 @@ export class AotElement extends HTMLElement implements AotHost {
   }
 
   connectedCallback(): void {
-    this.$g?.();
     const dq = this.$dq;
+    if (dq && !this.isConnected) return;
+    this.$g?.();
     if (dq) {
       this.$dq = 0;
       if (dq & 4) this.$sa();
@@ -929,6 +930,7 @@ export class AotElement extends HTMLElement implements AotHost {
   }
 
   disconnectedCallback(): void {
+    renderWork?.c(this);
     const lf = this.$lf;
     if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
       const wasConn = this.isConnected;
@@ -1595,7 +1597,6 @@ function mountHost(
 }
 
 function finishDisconnect(el: AotElement): void {
-  renderWork?.c(el);
   aotVirtualEngine?.onDisconnect?.(el);
   if (el.isConnected) {
     if (el['$h']) el['$dq'] |= 2;

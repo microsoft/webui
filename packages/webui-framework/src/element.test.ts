@@ -2536,6 +2536,7 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
         setAttribute: (k: string, v: string) => { attrs.set(k, v); },
         removeAttribute: (k: string) => { attrs.delete(k); },
         getRootNode: () => document,
+        contains: (n: Node) => n === (host as unknown as Node),
         parentNode: opts?.parent ?? null,
         parentElement: opts?.parent ?? null,
         assignedSlot: null,
@@ -3397,6 +3398,55 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
         await Promise.resolve();
         assert.equal(inst.$hydrated, false, 'deferred $destroy must dispose the detached host');
       }
+
+      // 10. Pending guarded $whenRendered(cb) cancels BEFORE synchronous reattach in unmountedCallback().
+      const rcMod = await import('./render-completion.js');
+      rcMod.installRenderCompletionRuntime();
+      h.registerSpec('lf-wr-reattach');
+      let wrReattach = true;
+      let wrCbRan = false;
+      class WrReattach extends h.mod.WebUIElement {
+        protected override mountedCallback(): void {}
+        protected override unmountedCallback(): void {
+          if (wrReattach) {
+            wrReattach = false;
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+          }
+        }
+      }
+      WrReattach.define('lf-wr-reattach');
+      const wre = h.mkInstance(WrReattach, 'lf-wr-reattach');
+      wre.connectedCallback();
+      const wrPromise = wre.$whenRendered(() => { wrCbRan = true; return 'stale'; });
+      wre._connected = false;
+      wre.disconnectedCallback();
+      const wrRes = await wrPromise;
+      assert.equal(wrRes, undefined, 'retiring connection $whenRendered(cb) must resolve undefined before reattach');
+      assert.equal(wrCbRan, false, 'retiring connection $whenRendered(cb) must not run on reattached connection');
+
+      // 11. Disconnected connectedCallback() (queued by browser during insertBefore when unmountedCallback
+      //     removed the host) must return early without clearing $dq or skipping drainDestroy.
+      h.registerSpec('lf-move-rm');
+      virtCalls.length = 0;
+      class MoveRm extends h.mod.WebUIElement {
+        protected override mountedCallback(): void {}
+        protected override unmountedCallback(): void { this.remove(); }
+      }
+      MoveRm.define('lf-move-rm');
+      const mr = h.mkInstance(MoveRm, 'lf-move-rm');
+      mr.connectedCallback();
+      mr._connected = true;
+      mr.disconnectedCallback(); // unmountedCallback() sets _connected = false & queues $dq = 1
+      assert.equal(mr.isConnected, false);
+      assert.equal((mr as unknown as { $dq: number }).$dq & 1, 1);
+      // Browser now delivers the already-queued connectedCallback while detached:
+      mr.connectedCallback();
+      assert.equal((mr as unknown as { $dq: number }).$dq & 1, 1, 'detached connectedCallback must not clear pendingDestroy');
+      assert.equal(virtCalls.includes('onConnect'), false, 'detached connectedCallback must not resume virtual observers');
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(mr.$hydrated, false, 'drainDestroy must still dispose the detached host');
     } finally {
       virtMod.setAotVirtualEngine(prevVirt as import('./virtual-contract.js').AotVirtualEngine);
       h.cleanup();
