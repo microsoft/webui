@@ -928,16 +928,13 @@ export class AotElement extends HTMLElement implements AotHost {
 
   disconnectedCallback(): void {
     const lf = this.$lf;
-    if (lf) {
-      if (lf & LifeFlag.Unmounting) return;
-      if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
-        const wasConn = this.isConnected;
-        try { teardownConnection(this, lf & LifeFlag.Mounted); }
-        finally { if (wasConn || !this.isConnected) finishDisconnect(this); }
-        return;
-      }
+    if (lf & (LifeFlag.Mounted | LifeFlag.HasSignal)) {
+      const wasConn = this.isConnected;
+      try { teardownConnection(this, lf & LifeFlag.Mounted); }
+      finally { if (!(lf & LifeFlag.Unmounting) && (wasConn || !this.isConnected)) finishDisconnect(this); }
+    } else if (!(lf & LifeFlag.Unmounting)) {
+      finishDisconnect(this);
     }
-    finishDisconnect(this);
   }
 
   connectedMoveCallback(): void {

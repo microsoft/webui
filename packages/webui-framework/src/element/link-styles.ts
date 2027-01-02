@@ -891,7 +891,7 @@ function hasUnredirectedNativeTiming(
 ): boolean {
   const entries = performance?.getEntriesByName?.(link.href, 'resource');
   if (!entries) return false;
-  for (let i = entries.length - 1; i >= 0; i--) {
+  for (let i = entries.length; i--;) {
     const e = entries[i] as PerformanceResourceTiming & { readonly responseStatus?: number };
     if (e.initiatorType !== 'link' || e.startTime + 1 < mountStartedAt) continue;
     return !(e.redirectStart || e.redirectEnd || e.workerStart) && (

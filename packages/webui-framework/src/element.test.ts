@@ -3287,6 +3287,50 @@ describe('symmetric component lifecycle, $signal, and cleanup return', () => {
       assert.deepEqual(drLog, ['clean:2', 'unm:2', 'mount:3:aborted=false', 'clean:3', 'unm:3']);
       assert.equal((dr as unknown as { $as?: unknown }).$as, undefined);
       assert.equal((dr as unknown as { $cl?: unknown }).$cl, undefined);
+
+      // 8. Reattach + remove inside unmountedCallback retires the new connection synchronously
+      //    so a subsequent same-turn reattach before deferred destruction runs mountedCallback fresh.
+      h.registerSpec('lf-unm-reattach-rm');
+      const urLog: string[] = [];
+      const urSignals: AbortSignal[] = [];
+      let urGen = 0;
+      let urTrigger = true;
+      class UnmReattachRemove extends h.mod.WebUIElement {
+        protected override mountedCallback(): () => void {
+          const g = ++urGen;
+          const sig = this.$signal;
+          urSignals.push(sig);
+          urLog.push(`mount:${g}:aborted=${sig.aborted}`);
+          return () => urLog.push(`clean:${g}`);
+        }
+        protected override unmountedCallback(): void {
+          const g = urGen;
+          urLog.push(`unm:${g}`);
+          if (urTrigger) {
+            urTrigger = false;
+            (this as unknown as { _connected: boolean })._connected = true;
+            this.connectedCallback();
+            this.remove();
+          }
+        }
+      }
+      UnmReattachRemove.define('lf-unm-reattach-rm');
+      const ur = h.mkInstance(UnmReattachRemove, 'lf-unm-reattach-rm');
+      ur.connectedCallback();
+      urLog.length = 0;
+      ur._connected = false;
+      ur.disconnectedCallback();
+      assert.deepEqual(urLog, ['clean:1', 'unm:1', 'mount:2:aborted=false', 'clean:2', 'unm:2']);
+      assert.equal(urSignals[1].aborted, true, 'reattached-then-removed connection must abort its $signal synchronously');
+      assert.equal((ur as unknown as { $as?: unknown }).$as, undefined);
+      assert.equal((ur as unknown as { $cl?: unknown }).$cl, undefined);
+      // Same-turn reattach before deferred destruction must run mountedCallback fresh (gen 3):
+      urLog.length = 0;
+      ur._connected = true;
+      ur.connectedCallback();
+      assert.deepEqual(urLog, ['mount:3:aborted=false']);
+      assert.equal(urSignals[2].aborted, false);
+      assert.notStrictEqual(urSignals[2], urSignals[1]);
     } finally {
       virtMod.setAotVirtualEngine(prevVirt as import('./virtual-contract.js').AotVirtualEngine);
       h.cleanup();
