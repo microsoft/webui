@@ -2293,7 +2293,36 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const deliberateUpThenShrinkTop = Math.round(vp.scrollTop);
 
-      return { shortBottom, tinyBottom, afterShrink, afterForcedLayoutShrink, deliberateUpThenShrinkTop };
+      // 5b. Deliberate upward scroll (1460 -> 1360) followed by a direct CSS/inline-style shrink
+      // of row 35 (180px -> 32px, without syncData) must also preserve reading position at 1212.
+      host.setCompactSize(35, 'xl');
+      await host.$whenRendered();
+      await waitSettled();
+      vp.scrollTop = vp.scrollHeight;
+      await waitSettled();
+      await new Promise<void>((resolve) => {
+        vp.addEventListener('scroll', () => {
+          requestAnimationFrame(() => {
+            const row35 = vp.querySelector('.crow[data-idx="35"]') as HTMLElement | null;
+            if (row35) row35.style.height = '32px';
+            resolve();
+          });
+        }, { once: true });
+        vp.scrollTop = 1360;
+      });
+      await waitSettled();
+      const deliberateUpThenCssShrinkTop = Math.round(vp.scrollTop);
+      const row35Reset = vp.querySelector('.crow[data-idx="35"]') as HTMLElement | null;
+      if (row35Reset) row35Reset.style.height = '';
+
+      return {
+        shortBottom,
+        tinyBottom,
+        afterShrink,
+        afterForcedLayoutShrink,
+        deliberateUpThenShrinkTop,
+        deliberateUpThenCssShrinkTop,
+      };
     });
 
     expect(res.shortBottom.gap).toBeLessThanOrEqual(1);
@@ -2305,6 +2334,7 @@ test.describe('virtualization E2E', () => {
     expect(res.afterForcedLayoutShrink.gap).toBeLessThanOrEqual(1);
     expect(res.afterForcedLayoutShrink.lastVisible).toBe(true);
     expect(Math.abs(res.deliberateUpThenShrinkTop - 1212)).toBeLessThanOrEqual(2);
+    expect(Math.abs(res.deliberateUpThenCssShrinkTop - 1212)).toBeLessThanOrEqual(2);
   });
 
   test('$scrollToIndex aligns to end after measurement settles for both shorter and taller rows in sparse and resident modes', async ({ page }) => {
@@ -2409,6 +2439,24 @@ test.describe('virtualization E2E', () => {
       const afterAppendGap = gapOf();
       const afterAppendLastVisible = vis(51);
 
+      // Existing row shrinking after writeTop's frame expires (with forced layout before RO)
+      // must keep the end pin intact so a subsequent append still auto-follows to the bottom.
+      const rowToShrink = vp.querySelector('.smsg[data-idx="46"]') as HTMLElement | null;
+      if (rowToShrink) {
+        rowToShrink.style.height = '180px';
+        await waitSettled();
+        rowToShrink.style.height = '26px';
+        void vp.offsetHeight;
+        void vp.scrollTop;
+        await waitSettled();
+      }
+      host.appendShortMessage('After shrink while pinned');
+      await host.$whenRendered();
+      await waitSettled();
+      const afterShrinkAppendGap = gapOf();
+      const afterShrinkAppendLastVisible = vis(52);
+      if (rowToShrink) rowToShrink.style.height = '';
+
       // Same-turn script scrollTop override immediately after append must detach auto-follow
       // instead of being swallowed or snapped back to the bottom.
       host.appendShortMessage('Another message');
@@ -2429,6 +2477,8 @@ test.describe('virtualization E2E', () => {
         initialLastVisible,
         afterAppendGap,
         afterAppendLastVisible,
+        afterShrinkAppendGap,
+        afterShrinkAppendLastVisible,
         afterOverrideTop,
         row6Visible,
         afterDetachedAppendTop,
@@ -2439,6 +2489,8 @@ test.describe('virtualization E2E', () => {
     expect(res.initialLastVisible).toBe(true);
     expect(res.afterAppendGap).toBeLessThanOrEqual(1);
     expect(res.afterAppendLastVisible).toBe(true);
+    expect(res.afterShrinkAppendGap).toBeLessThanOrEqual(1);
+    expect(res.afterShrinkAppendLastVisible).toBe(true);
     expect(res.afterOverrideTop).toBeLessThan(300);
     expect(res.row6Visible).toBe(true);
     expect(Math.abs(res.afterDetachedAppendTop - res.afterOverrideTop)).toBeLessThanOrEqual(1);
@@ -2816,6 +2868,59 @@ test.describe('virtualization E2E', () => {
       await waitSettled();
       const replacementFocused = sparse.shadowRoot!.activeElement === svp.querySelector('.msrow[data-idx="80"]');
 
+      // 17. Same-turn scrollTop = 0 + sparse slice replacement without changing virtual-count
+      // must keep scrollTop at 0 and mount top rows rather than writing back a stale prune offset.
+      sparse.asyncMeasuredSlice = false;
+      sparse.measuredMode = 'short';
+      sparse.measuredSparseTotal = 100;
+      sparse.loadMeasuredSlice(60, 40);
+      await sparse.$whenRendered();
+      svp.scrollTop = svp.scrollHeight;
+      await waitSettled();
+      svp.scrollTop = 0;
+      sparse.loadMeasuredSlice(0, 25);
+      await sparse.$whenRendered();
+      await waitSettled();
+      const sameTurnTopScrollTop = svp.scrollTop;
+      const sameTurnTopRow0Mounted = svp.querySelector('.msrow[data-idx="0"]') !== null;
+
+      // 18. Ancestor-scaled container with fractional 26.25px transformed rows must converge
+      // cleanly using untransformed border-box heights matching ResizeObserver.
+      vp.scrollTop = 0;
+      host.compactRows = Array.from({ length: 51 }, (_, i) => ({ id: `as-${i}`, idx: i, size: 'frac', label: `AS ${i}` }));
+      vp.style.transform = 'scaleY(0.5)';
+      await host.$whenRendered();
+      await waitSettled();
+      const okAncestorScaled = await host.$scrollToIndex(50, { align: 'end', behavior: 'instant', target: 1 });
+      await waitSettled();
+      const ancestorScaledGap = Math.round((vp.scrollHeight - vp.clientHeight - vp.scrollTop) * 100) / 100;
+      vp.style.transform = '';
+
+      // 19. Fixed-size sparse replacement jump started synchronously from @virtual-range must not be
+      // overwritten by the superseded reconcileVp call.
+      const fsvp = sparse.shadowRoot!.querySelector('.vp') as HTMLElement;
+      fsvp.scrollTop = 0;
+      await waitSettled();
+      let fixedReplacement: Promise<boolean> | undefined;
+      const origFixedRange = sparse.onRange.bind(sparse);
+      let fixedReplaceFired = false;
+      sparse.onRange = (e) => {
+        origFixedRange(e);
+        if (!fixedReplaceFired && e.detail.start >= 400) {
+          fixedReplaceFired = true;
+          fixedReplacement = sparse.$scrollToIndex(1200, { align: 'start', behavior: 'instant', focus: true, target: 0 });
+        }
+      };
+      const fixedFirstJump = sparse.$scrollToIndex(500, { align: 'start', behavior: 'instant', focus: true, target: 0 });
+      sparse.onRange = origFixedRange;
+      await sparse.$whenRendered();
+      const [fixedFirstOk, fixedReplacementOk] = await Promise.all([
+        fixedFirstJump,
+        fixedReplacement ?? Promise.resolve(false),
+      ]);
+      await waitSettled();
+      const fixedReplacementFocused = sparse.shadowRoot!.activeElement === fsvp.querySelector('.srow[data-idx="1200"]');
+
       return {
         okSameKey,
         sameKeyGap,
@@ -2854,6 +2959,13 @@ test.describe('virtualization E2E', () => {
         firstReplacedOk,
         secondReplacementOk,
         replacementFocused,
+        sameTurnTopScrollTop,
+        sameTurnTopRow0Mounted,
+        okAncestorScaled,
+        ancestorScaledGap,
+        fixedFirstOk,
+        fixedReplacementOk,
+        fixedReplacementFocused,
       };
     });
 
@@ -2893,6 +3005,13 @@ test.describe('virtualization E2E', () => {
     expect(res.firstReplacedOk).toBe(false);
     expect(res.secondReplacementOk).toBe(true);
     expect(res.replacementFocused).toBe(true);
+    expect(res.sameTurnTopScrollTop).toBe(0);
+    expect(res.sameTurnTopRow0Mounted).toBe(true);
+    expect(res.okAncestorScaled).toBe(true);
+    expect(res.ancestorScaledGap).toBeLessThanOrEqual(1);
+    expect(res.fixedFirstOk).toBe(false);
+    expect(res.fixedReplacementOk).toBe(true);
+    expect(res.fixedReplacementFocused).toBe(true);
 
     // 11. Real keyboard Enter on a row-level @keydown handler starting an async sparse jump
     // must not be self-cancelled by its own bubbling keydown event.

@@ -57,21 +57,22 @@ import type {
 } from './element/aot-types.js';
 
 export const SAFE_NATIVE_EXTENT_PX = 8_000_000;
-const RAIL_LOW = 1_000_000;
-const RAIL_HIGH = 7_000_000;
-const RAIL_MID = 4_000_000;
-const MAX_LEASES = 8;
-const REST_OV = 2;
-const MAX_VEL_OV = 16;
-const MAX_OV = 64;
-
-const FLAG_FLAT = 1;
-const FLAG_ARIA_GRID = 8;
-const MODE_MEASURED = 1;
-const MODE_GRID = 2;
-const ANCHOR_END = 1;
-const CK_LIST = 1;
-const CK_TBODY = 2;
+const enum K {
+  RAIL_LOW = 1_000_000,
+  RAIL_HIGH = 7_000_000,
+  RAIL_MID = 4_000_000,
+  MAX_LEASES = 8,
+  REST_OV = 2,
+  MAX_VEL_OV = 16,
+  MAX_OV = 64,
+  FLAG_FLAT = 1,
+  FLAG_ARIA_GRID = 8,
+  MODE_MEASURED = 1,
+  MODE_GRID = 2,
+  ANCHOR_END = 1,
+  CK_LIST = 1,
+  CK_TBODY = 2,
+}
 
 export const VIRTUAL_BASE_CSS =
   '[data-wv-spacer]{display:block;block-size:0;margin:0;padding:0;border:0;' +
@@ -105,6 +106,11 @@ const C_PROPS = [
   'paddingInlineStart', 'paddingInlineEnd', 'display', 'gridTemplateColumns', 'gridTemplateRows',
   'inlineSize', 'blockSize', 'marginInlineStart', 'gridRowStart', 'gridColumnStart',
 ] as const;
+const enum CP {
+  PIS = 0, PIE = 1, DSP = 2, GTC = 3, GTR = 4, SAVED = 5,
+  IS = 5, BS = 6, MIS = 7, GRS = 8, GCS = 9,
+}
+const B_PROPS = ['paddingTop', 'paddingBottom', 'borderTopWidth', 'borderBottomWidth'] as const;
 const UNIT_PX: Record<string, number> = {
   rem: 16, em: 16, pc: 16, lh: 24, rlh: 24, pt: 1.33, in: 96, cm: 37.8, mm: 3.78, q: 0.945,
 };
@@ -116,7 +122,7 @@ const savedSeeds = new WeakMap<Element, VirtualSeedV1>();
 const savedContainers = new WeakMap<HTMLElement, { s: string[]; ar?: boolean; ac?: boolean }>();
 const authoredAriaCache = new WeakMap<object, number>();
 const hostStates = new WeakMap<AotHost, Set<VState>>();
-const pendingMounts = new WeakMap<AotRepeat, { h: AotHost; it: readonly unknown[]; fl: boolean }>();
+const pendingMounts = new WeakMap<AotRepeat, { it: readonly unknown[]; fl: boolean }>();
 const hookedProtos = new WeakSet<object>();
 const docObservers = new WeakMap<Document, DocObs>();
 
@@ -140,10 +146,10 @@ function ensureCss(node: Node): void {
   styledRoots.add(root);
   const rk = 'data-webui-resource', rv = 'webui-virtual-ssr', sel = `style[${rk}="${rv}"]`;
   if ((root as ParentNode).querySelector(isDoc ? `style[data-webui-render-policy],${sel}` : sel)) return;
-  if (!isDoc && 'adoptedStyleSheets' in root && typeof CSSStyleSheet === 'function') {
+  if (!isDoc && G.CSSStyleSheet && 'adoptedStyleSheets' in root) {
     try {
       let sh = sharedSheets.get(doc);
-      if (!sh) { sh = new CSSStyleSheet(); sh.replaceSync(VIRTUAL_BASE_CSS); sharedSheets.set(doc, sh); }
+      if (!sh) { sh = new G.CSSStyleSheet(); sh.replaceSync(VIRTUAL_BASE_CSS); sharedSheets.set(doc, sh); }
       const sr = root as ShadowRoot;
       if (!sr.adoptedStyleSheets.includes(sh)) sr.adoptedStyleSheets = [...sr.adoptedStyleSheets, sh];
       return;
@@ -158,15 +164,15 @@ function ensureCss(node: Node): void {
 }
 
 function mkSpacer(doc: Document, p: VirtualPlanV1, tok: string): HTMLElement {
-  const el = mkEl(doc, p.ck === CK_LIST ? 'li' : p.ck === CK_TBODY ? 'tr' : 'div', ['aria-hidden', 'true', 'role', 'presentation', SP_ATTR, tok]);
-  if (p.ck === CK_TBODY) el.appendChild(mkEl(doc, 'td', ['colspan', String(max(1, p.tc ?? 1))]));
+  const el = mkEl(doc, p.ck === K.CK_LIST ? 'li' : p.ck === K.CK_TBODY ? 'tr' : 'div', ['aria-hidden', 'true', 'role', 'presentation', SP_ATTR, tok]);
+  if (p.ck === K.CK_TBODY) el.appendChild(mkEl(doc, 'td', ['colspan', String(max(1, p.tc ?? 1))]));
   return el;
 }
 
 function setSpacer(sp: Element, p: VirtualPlanV1, px: number): void {
-  const t = (p.ck === CK_TBODY ? sp.firstElementChild : sp) as HTMLElement | null;
+  const t = (p.ck === K.CK_TBODY ? sp.firstElementChild : sp) as HTMLElement | null;
   if (!t) return;
-  setCss(t, 6, `${px > 0 ? round(px * 100) / 100 : 0}px`);
+  setCss(t, CP.BS, `${px > 0 ? round(px * 100) / 100 : 0}px`);
   sp.removeAttribute('data-wv-s');
 }
 
@@ -174,7 +180,7 @@ function setAttr(el: Element, k: string, v: string): void {
   if (el.getAttribute(k) !== v) el.setAttribute(k, v);
 }
 
-function setCss(el: HTMLElement, p: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9, v: string): void {
+function setCss(el: HTMLElement, p: number, v: string): void {
   const k = C_PROPS[p];
   if (el.style[k] !== v) el.style[k] = v;
 }
@@ -212,11 +218,13 @@ function firstEl(rep: AotRepeat, e: AotLeafRow | AotView): Element | null {
   return n as Element | null;
 }
 
-function moveAfter(h: AotHost, rep: AotRepeat, cur: Node | null, c: ParentNode & Node, e: AotLeafRow | AotView): Node | null {
+function rmRow(s: VState, e: AotLeafRow | AotView): void { removeEntry(s.h, s.rep, e); }
+
+function moveAfter(s: VState, cur: Node | null, c: ParentNode & Node, e: AotLeafRow | AotView): Node | null {
   const ref = cur ? cur.nextSibling : c.firstChild;
-  if (rep.f === 0) { const n = (e as AotLeafRow).n; _mv(c, n, ref); return n; }
+  if (s.rep.f === 0) { const n = (e as AotLeafRow).n; _mv(c, n, ref); return n; }
   const v = e as AotView;
-  insertViewBefore(h, ref, c, v);
+  insertViewBefore(s.h, ref, c, v);
   return lastViewNode(v) ?? cur;
 }
 
@@ -261,23 +269,12 @@ function setRowAria(s: VState, el: Element | null, g: number): void {
   const role = el.getAttribute('role');
   if (role === 'treeitem') return;
   if (s.th >= 0 || el.localName === 'tr' || role === 'row') {
-    if ((s.am & 8) === 0) setAttr(el, ARIA_ATTRS[3], String(max(0, s.th) + g + 1));
+    if (!(s.am & 8)) setAttr(el, ARIA_ATTRS[3], String(max(0, s.th) + g + 1));
     return;
   }
-  if ((s.am & 3) === 3 || (s.p.ck !== CK_LIST && (!role || !POS_ROLES.has(role)))) return;
-  if ((s.am & 1) === 0) setAttr(el, ARIA_ATTRS[0], String(s.tt));
-  if ((s.am & 2) === 0) setAttr(el, ARIA_ATTRS[1], String(g + 1));
-}
-
-function parseSeed(el: Element, arr?: VirtualSeedV1[]): VirtualSeedV1 | undefined {
-  const raw = el.getAttribute('data-wv-seed');
-  if (!raw) return;
-  el.removeAttribute('data-wv-seed');
-  const id = Number(raw), i = isFin(id) && Array.isArray(arr) ? arr.findIndex((s) => s?.id === id) : -1;
-  if (i < 0) return;
-  const s = arr!.splice(i, 1)[0];
-  if (!arr!.length) delete (window.__webui as Record<string, unknown>).virtualSeeds;
-  return s;
+  if ((s.am & 3) === 3 || (s.p.ck !== K.CK_LIST && (!role || !POS_ROLES.has(role)))) return;
+  if (!(s.am & 1)) setAttr(el, ARIA_ATTRS[0], String(s.tt));
+  if (!(s.am & 2)) setAttr(el, ARIA_ATTRS[1], String(g + 1));
 }
 
 function focusRow(el: Element | null, fb: HTMLElement): void {
@@ -313,8 +310,8 @@ function railJump(rl: Rail, target: number, vh: number, tot: number, keep?: bool
   if (tot <= SAFE_NATIVE_EXTENT_PX) { rl.o = 0; rl.rb = false; return (rl.lp = lv); }
   const maxP = max(1, SAFE_NATIVE_EXTENT_PX - h), maxO = max(0, tot - SAFE_NATIVE_EXTENT_PX);
   const ko = keep ? cl(rl.o, maxO) : -1, kp = lv - ko;
-  const no = keep && kp >= 0 && kp <= maxP && (rl.td || ((kp >= RAIL_LOW || !ko) && (kp <= RAIL_HIGH || ko + SAFE_NATIVE_EXTENT_PX >= tot)))
-    ? ko : cl(lv - RAIL_MID, maxO);
+  const no = keep && kp >= 0 && kp <= maxP && (rl.td || ((kp >= K.RAIL_LOW || !ko) && (kp <= K.RAIL_HIGH || ko + SAFE_NATIVE_EXTENT_PX >= tot)))
+    ? ko : cl(lv - K.RAIL_MID, maxO);
   rl.rb = no !== rl.o;
   rl.o = no;
   return (rl.lp = cl(lv - no, maxP));
@@ -331,20 +328,19 @@ interface Measured {
   doc: Document | null; obs: Set<Element>;
 }
 
-function bitPt(b: Float64Array, n: number, i: number): number {
-  if (i < 0 || i >= n) return 0;
+function bitPt(b: Float64Array, i: number): number {
   const p = i + 1; let s = b[p]; const stop = p - (p & -p);
   for (let z = p - 1; z !== stop; z -= z & -z) s -= b[z];
   return s;
 }
 
 function bitAdd(b: Float64Array, n: number, i: number, d: number): void {
-  if (!d || i < 0 || i >= n) return;
+  if (!d) return;
   for (let j = i + 1; j <= n; j += j & -j) b[j] += d;
 }
 
-function bitPre(b: Float64Array, n: number, end: number): number {
-  let i = end > n ? n : end, s = 0;
+function bitPre(b: Float64Array, end: number): number {
+  let i = end, s = 0;
   while (i > 0) { s += b[i]; i -= i & -i; }
   return s;
 }
@@ -355,26 +351,27 @@ function spLb(ix: number[], t: number): number {
   return lo;
 }
 
-function mReset(m: Measured, tot: number, sp: boolean, est: number, prev?: readonly unknown[], next?: readonly unknown[], rep?: AotRepeat): void {
-  m.sp = sp; m.est = est;
-  const nn = max(0, tot), pb = m.b, pn = m.n;
+function mReset(s: VState, prev?: readonly unknown[], next?: readonly unknown[]): void {
+  const m = s.me!, sp = s.sp;
+  m.sp = sp; m.est = s.rs;
+  const nn = max(0, s.tt), pb = m.b, pn = m.n;
   if (!prev || sp) mUnobs(m);
   m.n = nn; m.ix.length = m.dl.length = m.sd = m.hi = 0;
   if (sp) { m.b = null; return; }
   const nb = new Float64Array(nn + 1);
   let p = 1; while (p <= nn >>> 1) p <<= 1;
   m.b = nb; m.hi = nn ? p : 0;
-  if (pb && pn > 0 && nn > 0 && prev && next && rep) {
+  if (pb && pn > 0 && nn > 0 && prev && next) {
     const pl = min(pn, prev.length), nl = min(nn, next.length), ml = min(pl, nl), sh = nl - pl;
     let pf = 0; while (pf < ml && prev[pf] === next[pf]) pf++;
     let sm = pf < ml && sh > 0;
     if (sm) for (let i = 0; i < pl; i++) if (prev[i] !== next[i + sh]) { sm = false; break; }
     if (pf === ml || sm) {
-      for (let i = 0, lim = sm ? pl : pf, o = sm ? sh : 0; i < lim; i++) bitAdd(nb, nn, i + o, bitPt(pb, pn, i));
+      for (let i = 0, lim = sm ? pl : pf, o = sm ? sh : 0; i < lim; i++) bitAdd(nb, nn, i + o, bitPt(pb, i));
     } else {
       const map = new Map<AotKey, number>();
-      for (let i = 0; i < pl; i++) { const d = bitPt(pb, pn, i); if (d) map.set(keyOf(rep, prev[i], i), d); }
-      if (map.size) for (let i = 0; i < nl; i++) bitAdd(nb, nn, i, map.get(keyOf(rep, next[i], i)) ?? 0);
+      for (let i = 0; i < pl; i++) { const d = bitPt(pb, i); if (d) map.set(keyOf(s.rep, prev[i], i), d); }
+      if (map.size) for (let i = 0; i < nl; i++) bitAdd(nb, nn, i, map.get(keyOf(s.rep, next[i], i)) ?? 0);
     }
   }
 }
@@ -383,7 +380,7 @@ function mSet(m: Measured, i: number, h: number): number {
   if (i < 0 || i >= m.n || !isFin(h) || h < 0) return 0;
   const nd = h - m.est;
   if (m.b) {
-    const diff = nd - bitPt(m.b, m.n, i);
+    const diff = nd - bitPt(m.b, i);
     if (abs(diff) < 0.01) return 0;
     bitAdd(m.b, m.n, i, diff);
     return diff;
@@ -417,12 +414,11 @@ function mObs(s: VState): void {
       if (pend.size) {
         const bs = [...pend];
         pend.clear();
-        for (let i = 0; i < bs.length; i++) {
-          const [st, da] = bs[i];
+        for (const [st, da] of bs) {
           if (st.di || st.su) continue;
-          chkOwn(st);
-          if (st.pi) { const cur = relTop(st); if (cur < domMax(st) - 2 && cur < st.lt - 2) st.pi = false; }
-          if (!st.pi && !st.sc) shiftScroll(st, da);
+          const own = chkOwn(st);
+          if (st.pi) { const cur = relTop(st); if (cur < st.lt - 2 && cur < domMax(st) - 2) st.pi = false; }
+          if (own && !st.pi && !st.sc) shiftScroll(st, da);
           st.cl = 0;
           reconcileVp(st, true);
           if (st.pi) jumpTop(st);
@@ -468,7 +464,7 @@ interface VState extends EventListenerObject {
   ws: number; we: number; lw?: GridWin | null;
   tt: number; ds: number; it: readonly unknown[];
   ak?: AotKey; ai: number; pi: boolean; pf: number;
-  cl: number; ct: number;
+  cl: number; ui: number;
   oy: number; ox: number; lt: number; lx: number; ts: number; vl: number;
   lk: string; rf: number; su?: boolean; di?: boolean;
   so?: ResizeObserver | null; io?: IntersectionObserver | null; mo?: MutationObserver | null;
@@ -482,14 +478,12 @@ interface VState extends EventListenerObject {
 function isWin(r: HTMLElement | Window): r is Window { return typeof (r as Window).scrollY === 'number'; }
 function scEl(s: VState, r: HTMLElement | Window): HTMLElement { return isWin(r) ? s.d.documentElement : r; }
 
-function estUnit(val: number, u: string | undefined, vh: number, vw: number): number {
-  return !u ? val : UNIT_PX[u] ? val * UNIT_PX[u]
-    : (val * (u === 'vmin' ? min(vh, vw) : u === 'vmax' ? max(vh, vw) : u.endsWith('vh') || u === 'vb' ? vh : u.endsWith('vw') || u === 'vi' ? vw : 1000)) / 100;
-}
-
 function initPitch(s: VState): void {
-  s.rs = max(1, estUnit(s.p.rs, s.p.ru, s.vh, s.vw));
-  s.cs = max(1, estUnit(s.p.cs ?? s.p.rs, s.p.cu ?? s.p.ru, s.vh, s.vw));
+  const { vh, vw, p } = s;
+  const u = (v: number, k: string | undefined): number => !k ? v : UNIT_PX[k] ? v * UNIT_PX[k]
+    : (v * (k === 'vmin' ? min(vh, vw) : k === 'vmax' ? max(vh, vw) : k.endsWith('vh') || k === 'vb' ? vh : k.endsWith('vw') || k === 'vi' ? vw : 1000)) / 100;
+  s.rs = max(1, u(p.rs, p.ru));
+  s.cs = max(1, u(p.cs ?? p.rs, p.cu ?? p.ru));
 }
 
 function sPos(r: HTMLElement | Window, x?: boolean): number {
@@ -515,13 +509,13 @@ function refreshVp(s: VState): void {
   s.vw = !cw || (cw > ww && r.scrollWidth <= cw + 2) ? ww : cw;
 }
 
-function refreshOrig(s: VState, entry?: IntersectionObserverEntry): void {
-  const r = s.sr;
-  if (!r || r === s.el) { s.oy = s.ox = 0; return; }
+function refreshOrig(s: VState, entry?: IntersectionObserverEntry): boolean {
+  const r = s.sr, poy = s.oy, pox = s.ox;
+  if (!r || r === s.el) { s.oy = s.ox = 0; return false; }
   let top = 0, left = 0, right = s.vw;
   if (!isWin(r)) {
     const rr = entry ? entry.rootBounds : r.getBoundingClientRect();
-    if (!rr) return;
+    if (!rr) return false;
     top = rr.top + (entry ? max(0, rr.height - (s.rh || s.vh)) / 2 : r.clientTop);
     left = rr.left + (entry ? 0 : r.clientLeft);
     right = entry ? rr.right : left + r.clientWidth;
@@ -530,6 +524,7 @@ function refreshOrig(s: VState, entry?: IntersectionObserverEntry): void {
   const sx = sPos(r, true);
   s.oy = max(0, cr.top - top + sPos(r));
   s.ox = s.rt ? max(0, right - cr.right - sx) : max(0, cr.left - left + sx);
+  return abs(s.oy - poy) > 0.5 || abs(s.ox - pox) > 0.5;
 }
 
 function tCols(s: VState): number {
@@ -541,7 +536,7 @@ function offOf(s: VState, i: number): number {
   if (!m) return i * s.rs;
   if (i <= 0) return 0;
   const c = i > m.n ? m.n : i;
-  if (m.b) return c * m.est + bitPre(m.b, m.n, c);
+  if (m.b) return c * m.est + bitPre(m.b, c);
   let d = 0;
   for (let k = 0; k < m.ix.length && m.ix[k] < c; k++) d += m.dl[k];
   return c * m.est + d;
@@ -551,11 +546,11 @@ function szOf(s: VState, i: number): number {
   if (!m) return s.rs;
   if (i < 0 || i >= m.n) return m.est;
   const p = m.b ? -1 : spLb(m.ix, i);
-  return max(0, m.est + (m.b ? bitPt(m.b, m.n, i) : p < m.ix.length && m.ix[p] === i ? m.dl[p] : 0));
+  return max(0, m.est + (m.b ? bitPt(m.b, i) : p < m.ix.length && m.ix[p] === i ? m.dl[p] : 0));
 }
 function totPx(s: VState): number {
   const m = s.me;
-  return s.gr ? ceil(s.tt / tCols(s)) * s.rs : m ? m.n * m.est + (m.b ? bitPre(m.b, m.n, m.n) : m.sd) : s.tt * s.rs;
+  return s.gr ? ceil(s.tt / tCols(s)) * s.rs : m ? m.n * m.est + (m.b ? bitPre(m.b, m.n) : m.sd) : s.tt * s.rs;
 }
 function idxAt(s: VState, y: number): number {
   if (s.tt <= 0 || y <= 0) return 0;
@@ -609,7 +604,7 @@ function writeTop(s: VState, val: number, beh: ScrollBehavior = 'instant', left?
 
 function shiftScroll(s: VState, d: number, rec?: boolean): void {
   if (!d) return;
-  const c = relTop(s), ref = s.cl > s.lt && Date.now() - s.ct < 200 ? s.cl : s.lt;
+  const c = relTop(s), ref = max(s.lt, s.cl);
   let base = c, dm = -1;
   // When rows shrink near the end, the browser has already clamped scrollTop
   // to domMax; apply d against pre-clamp s.lt/s.cl so we do not double-subtract.
@@ -617,7 +612,7 @@ function shiftScroll(s: VState, d: number, rec?: boolean): void {
     dm = domMax(s);
     if (c >= dm - 1.5) base = ref;
   }
-  let t = base > 0 || s.p.an === ANCHOR_END ? max(0, base + d) : base;
+  let t = base > 0 || s.p.an === K.ANCHOR_END ? max(0, base + d) : base;
   if (rec) { reconcileVp(s, true, true, t); t = s.lt; }
   if (dm >= 0 && t >= dm - 0.5) return;
   if (t !== c) writeTop(s, t);
@@ -633,13 +628,16 @@ function cancelJump(s: VState): void {
   s.sa = false;
   s.sc?.(false);
   if (s.sw) { const w = s.sw; s.sw = null; w.r(false); }
-  if (s.rw) { const w = s.rw; s.rw = null; w(); }
+  s.rw?.();
 }
 
-function isClamp(s: VState, cur: number): boolean { return cur < s.lt && cur >= domMax(s) - 1.5; }
+function isClamp(s: VState, cur: number): boolean { return cur < max(s.lt, s.cl) && cur >= domMax(s) - 1.5; }
 
-function chkOwn(s: VState, cur = relTop(s)): boolean {
-  if (s.sa && !s.sc && abs(cur - s.lt) > 1.5 && !isClamp(s, cur)) { cancelJump(s); return false; }
+function chkOwn(s: VState, cur?: number): boolean {
+  if (s.sa && !s.sc) {
+    const c = cur ?? relTop(s);
+    if (abs(c - s.lt) > 1.5 && !isClamp(s, c)) { cancelJump(s); return false; }
+  }
   return true;
 }
 
@@ -647,46 +645,46 @@ function applyGridBox(s: VState, w: GridWin, lead: boolean, trail: boolean): voi
   const el = s.el, self = s.p.sr === 0, cols = max(1, w.c1 - w.c0);
   let sn = savedContainers.get(el);
   if (!sn) {
-    const arr = new Array<string>(5);
-    for (let i = 0; i < 5; i++) arr[i] = el.style[C_PROPS[i]];
+    const arr = new Array<string>(CP.SAVED);
+    for (let i = 0; i < CP.SAVED; i++) arr[i] = el.style[C_PROPS[i]];
     savedContainers.set(el, sn = { s: arr });
   }
-  setCss(el, 0, self ? '' : `${w.is}px`);
-  setCss(el, 1, self ? '' : `${w.ie}px`);
-  setCss(s.ss as HTMLElement, 5, `${max(0, w.tc * s.cs - (self ? 0 : w.is))}px`);
-  if (s.p.fl & FLAG_ARIA_GRID) {
-    if ((s.ac & 1) === 0) { sn.ar = true; setAttr(el, ARIA_ATTRS[4], String(w.tr)); }
-    if ((s.ac & 2) === 0) { sn.ac = true; setAttr(el, ARIA_ATTRS[5], String(w.tc)); }
+  setCss(el, CP.PIS, self ? '' : `${w.is}px`);
+  setCss(el, CP.PIE, self ? '' : `${w.ie}px`);
+  setCss(s.ss as HTMLElement, CP.IS, `${max(0, w.tc * s.cs - (self ? 0 : w.is))}px`);
+  if (s.p.fl & K.FLAG_ARIA_GRID) {
+    if (!(s.ac & 1)) { sn.ar = true; setAttr(el, ARIA_ATTRS[4], String(w.tr)); }
+    if (!(s.ac & 2)) { sn.ac = true; setAttr(el, ARIA_ATTRS[5], String(w.tc)); }
   } else {
-    setCss(el, 2, 'grid');
+    setCss(el, CP.DSP, 'grid');
     let tpl = `repeat(${cols}, ${s.cs}px)`;
     if (self && (w.is > 0 || lead)) tpl = `${w.is}px ${tpl}`;
     if (self && (w.ie > 0 || trail)) tpl = `${tpl} ${w.ie}px`;
-    setCss(el, 3, tpl);
+    setCss(el, CP.GTC, tpl);
   }
 }
 
 function styleAriaRow(s: VState, el: HTMLElement, r: number, c0: number, c1: number, off: readonly number[]): number {
   const { cs, rs } = s, self = s.p.sr === 0;
   setAttr(el, ARIA_ATTRS[3], String(r + 1));
-  setCss(el, 2, 'grid');
-  setCss(el, 6, `${rs}px`);
+  setCss(el, CP.DSP, 'grid');
+  setCss(el, CP.BS, `${rs}px`);
   let mn = c0, mx = c1 - 1;
   for (let i = 0; i < off.length; i++) { if (off[i] < mn) mn = off[i]; if (off[i] > mx) mx = off[i]; }
   const span = max(1, mx - mn + 1);
-  setCss(el, 3, `repeat(${span}, ${cs}px)`);
-  setCss(el, 5, `${span * cs}px`);
-  setCss(el, 7, `${(off.length ? (self ? mn : mn - c0) : (self ? c0 : 0)) * cs}px`);
+  setCss(el, CP.GTC, `repeat(${span}, ${cs}px)`);
+  setCss(el, CP.IS, `${span * cs}px`);
+  setCss(el, CP.MIS, `${(off.length ? (self ? mn : mn - c0) : (self ? c0 : 0)) * cs}px`);
   return mn;
 }
 
 function colAria(s: VState, n: Element | null, c: number): void {
-  if (n && (s.am & 4) === 0) setAttr(n, ARIA_ATTRS[2], String(c + 1));
+  if (n && !(s.am & 4)) setAttr(n, ARIA_ATTRS[2], String(c + 1));
 }
 
 function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: boolean): [number, number] {
   const { el, rm, gw, le, gs, rs, cs } = s;
-  const isAria = (s.p.fl & FLAG_ARIA_GRID) !== 0, self = s.p.sr === 0;
+  const isAria = (s.p.fl & K.FLAG_ARIA_GRID) !== 0, self = s.p.sr === 0;
   let byK: Map<AotKey, Row> | null = null;
   if (dc && rm.size) { byK = new Map(); for (const r of rm.values()) byK.set(r.k, r); rm.clear(); }
 
@@ -697,7 +695,7 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
   const lc = new Map<number, Row>();
   if (!byK) {
     for (const [idx, r] of rm) if (!inW(idx)) {
-      if (le.has(r.k)) lc.set(idx, r); else { removeEntry(s.h, s.rep, r.e); rm.delete(idx); }
+      if (le.has(r.k)) lc.set(idx, r); else { rmRow(s, r.e); rm.delete(idx); }
     }
   }
 
@@ -711,19 +709,13 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
       const e = createEntry(s.h, s.rep, val, par);
       rm.set(g, r = { i: g, k, e, n: firstEl(s.rep, e) });
     }
-    if (isAria) colAria(s, r.n, c);
     return r;
   };
 
-  if (byK) {
-    for (const [k, r] of byK) {
-      if (!le.has(k)) continue;
-      const ng = findKey(s, k);
-      if (ng >= 0 && ng < s.tt) {
-        rebind(s, r.e, itemAt(s, ng), full); r.i = ng;
-        if (!inW(ng)) { byK.delete(k); rm.set(ng, r); lc.set(ng, r); }
-      } else if (s.sp && r.i < s.tt) { byK.delete(k); rm.set(r.i, r); lc.set(r.i, r); }
-    }
+  if (byK) for (const [k, r] of byK) if (le.has(k)) {
+    const ng = findKey(s, k);
+    const idx = ng >= 0 && ng < s.tt ? (rebind(s, r.e, itemAt(s, ng), full), r.i = ng, inW(ng) ? -1 : ng) : (s.sp && r.i < s.tt ? r.i : -1);
+    if (idx >= 0) { byK.delete(k); rm.set(idx, r); lc.set(idx, r); }
   }
 
   const lCols = new Map<number, number[]>();
@@ -760,43 +752,43 @@ function reconcileGrid(s: VState, tc: number, w: GridWin, dc: boolean, full?: bo
     if (ri && b > rows[ri - 1] + 1) {
       const g = gs[gu] ?? (gs[gu] = mkSpacer(s.d, s.p, 'grid-gap')); gu++;
       setSpacer(g, s.p, (b - rows[ri - 1] - 1) * rs);
-      if (!isAria) { tracks.push('auto'); setCss(g as HTMLElement, 8, String(++ti)); }
-      _mv(el, g, cur ? cur.nextSibling : null); cur = g;
+      if (!isAria) { tracks.push('auto'); setCss(g as HTMLElement, CP.GRS, String(++ti)); }
+      _mv(el, g, cur.nextSibling); cur = g;
     }
     const tn = String(++ti), off = lCols.get(b) ?? (EMPTY as readonly number[]);
     if (isAria) {
       let rw = gw.get(b);
       if (!rw) gw.set(b, rw = mkEl(s.d, 'div', ['role', 'row', 'data-wv-row', String(b)]));
       const mn = styleAriaRow(s, rw, b, w.c0, w.c1, off);
-      _mv(el, rw, cur ? cur.nextSibling : null); cur = rw;
+      _mv(el, rw, cur.nextSibling); cur = rw;
       let cc: Node | null = null;
       visit(b, off, rw, (c, cell) => {
-        if (cell.n) { colAria(s, cell.n, c); setCss(cell.n as HTMLElement, 9, String(c - mn + 1)); }
-        cc = moveAfter(s.h, s.rep, cc, rw!, cell.e);
+        if (cell.n) { colAria(s, cell.n, c); setCss(cell.n as HTMLElement, CP.GCS, String(c - mn + 1)); }
+        cc = moveAfter(s, cc, rw!, cell.e);
       });
     } else {
       tracks.push(`${rs}px`);
       visit(b, off, el, (c, cell) => {
         const he = cell.n as HTMLElement | null;
         if (he) {
-          setCss(he, 8, tn);
+          setCss(he, CP.GRS, tn);
           const ox = c < w.c0 ? (self ? c * cs : (c - w.c0) * cs) : c >= w.c1 ? (c - w.c1) * cs : 0;
-          setCss(he, 9, String(c < w.c0 ? 1 : c >= w.c1 ? base + cSpan : base + (c - w.c0)));
-          setCss(he, 7, c < w.c0 || ox > 0 ? `${ox}px` : '');
+          setCss(he, CP.GCS, String(c < w.c0 ? 1 : c >= w.c1 ? base + cSpan : base + (c - w.c0)));
+          setCss(he, CP.MIS, c < w.c0 || ox > 0 ? `${ox}px` : '');
         }
-        cur = moveAfter(s.h, s.rep, cur, el, cell.e);
+        cur = moveAfter(s, cur, el, cell.e)!;
       });
     }
   }
   if (!isAria) {
     tracks.push('auto');
-    setCss(el, 4, tracks.join(' '));
-    setCss(s.ss as HTMLElement, 8, '1');
-    setCss(s.es as HTMLElement, 8, String(++ti));
+    setCss(el, CP.GTR, tracks.join(' '));
+    setCss(s.ss as HTMLElement, CP.GRS, '1');
+    setCss(s.es as HTMLElement, CP.GRS, String(++ti));
   }
-  if (byK) for (const r of byK.values()) removeEntry(s.h, s.rep, r.e);
+  if (byK) for (const r of byK.values()) rmRow(s, r.e);
   while (gs.length > gu) gs.pop()!.remove();
-  _mv(el, s.es, cur ? cur.nextSibling : null);
+  _mv(el, s.es, cur.nextSibling);
   return [fRow * rs, lEnd * rs];
 }
 // ── Core Lifecycle, Leases, Sticky & 1D Reconciliation ────────────────
@@ -807,7 +799,7 @@ function onEv(this: VState, e: Event): void {
   else if (t === 'scrollend') s.sc?.(true);
   else if (t === 'resize') { refreshVp(s); refreshOrig(s); schedScroll(s); }
   else if (t === 'wheel' || t === 'keydown' || t === 'touchstart') {
-    s.cl = 0;
+    s.cl = 0; s.ui = 1;
     if (t !== 'touchstart') { rl.ik = 0; rl.td = false; }
     if (s.sa) cancelJump(s);
   } else if (t === 'pointerdown') {
@@ -816,7 +808,7 @@ function onEv(this: VState, e: Event): void {
       const x = (e as PointerEvent).clientX, w = isWin(r);
       const l = w ? 0 : r.getBoundingClientRect().left + r.clientLeft;
       if (s.rt ? x <= l : x >= l + (w ? s.vw : r.clientWidth)) {
-        s.cl = 0; rl.td = true; rl.ik = 1;
+        s.cl = 0; s.ui = 1; rl.td = true; rl.ik = 1;
         if (s.sa) cancelJump(s);
       }
     }
@@ -844,7 +836,8 @@ function restoreSv(s: VState): void {
   if (s.sv <= 0) return;
   if (relTop(s) > 0) { s.sv = 0; return; }
   writeTop(s, s.sv);
-  if (relTop(s) > 0) { s.lt = relTop(s); s.sv = 0; reconcileVp(s, true); }
+  const t = relTop(s);
+  if (t > 0) { s.lt = t; s.sv = 0; reconcileVp(s, true); }
 }
 
 function resHost(h: AotHost): void {
@@ -860,16 +853,17 @@ function susHost(h: AotHost): void {
 }
 
 function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLElement, items: readonly unknown[]): VState {
-  let pr: object | null = Object.getPrototypeOf(host);
-  while (pr && pr !== HTMLElement.prototype && !Object.hasOwn(pr, 'connectedCallback')) pr = Object.getPrototypeOf(pr);
-  if (pr && pr !== HTMLElement.prototype && !hookedProtos.has(pr)) {
+  const gpo = Object.getPrototypeOf, hp = HTMLElement.prototype;
+  let pr: object | null = gpo(host);
+  while (pr && pr !== hp && !Object.hasOwn(pr, 'connectedCallback')) pr = gpo(pr);
+  if (pr && pr !== hp && !hookedProtos.has(pr)) {
     hookedProtos.add(pr);
     const proto = pr as { connectedCallback(): void; disconnectedCallback(): void };
     const oc = proto.connectedCallback, od = proto.disconnectedCallback;
     proto.connectedCallback = function (this: AotHost): void { oc.call(this); resHost(this); };
     proto.disconnectedCallback = function (this: AotHost): void { susHost(this); od.call(this); };
   }
-  const doc = host.ownerDocument, gr = plan.m === MODE_GRID, sp = plan.ct !== undefined;
+  const doc = host.ownerDocument, gr = plan.m === K.MODE_GRID, sp = plan.ct !== undefined;
   const s: VState = {
     h: host, d: doc, rep, p: plan, el,
     an: Array.isArray(plan.sr) ? ((rep.vs as HTMLElement | null) ?? null) : null,
@@ -879,14 +873,14 @@ function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLEle
     ss: mkSpacer(doc, plan, `${gr ? 'grid-' : ''}start`),
     es: mkSpacer(doc, plan, `${gr ? 'grid-' : ''}end`),
     gs: [], rm: new Map(), gw: new Map(), le: new Map(),
-    me: plan.m === MODE_MEASURED ? { sp, est: 1, b: null, n: 0, hi: 0, ix: [], dl: [], sd: 0, doc: null, obs: new Set() } : null,
+    me: plan.m === K.MODE_MEASURED ? { sp, est: 1, b: null, n: 0, hi: 0, ix: [], dl: [], sd: 0, doc: null, obs: new Set() } : null,
     rl: { o: 0, lp: 0, ik: 0, td: false, rb: false },
-    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, pi: plan.an === ANCHOR_END, pf: 0, cl: 0, ct: 0,
+    ws: 0, we: 0, tt: 0, ds: 0, it: EMPTY, ai: -1, pi: plan.an === K.ANCHOR_END, pf: 0, cl: 0, ui: 0,
     oy: 0, ox: 0, lt: 0, lx: 0, ts: 0, vl: 0, lk: '', rf: 0, sj: 0, sv: 0, pv: 0, sb: 0, si: -1,
     handleEvent: onEv,
   };
   initPitch(s);
-  if (s.me) mReset(s.me, 0, sp, s.rs);
+  if (s.me) mReset(s);
   let set = hostStates.get(host);
   if (!set) hostStates.set(host, set = new Set());
   set.add(s);
@@ -894,7 +888,7 @@ function mkState(host: AotHost, rep: AotRepeat, plan: VirtualPlanV1, el: HTMLEle
 }
 
 function bindEv(s: VState, r: HTMLElement | Window, on: boolean): void {
-  const m = on ? 'addEventListener' : 'removeEventListener', w = s.d.defaultView ?? window;
+  const m = on ? 'addEventListener' : 'removeEventListener', w = s.d.defaultView ?? (G as unknown as Window);
   for (let i = 0; i < ROOT_EVS.length; i++) r[m](ROOT_EVS[i], s, i > 1 ? PASSIVE_CAP : PASSIVE);
   w[m]('pointerup', s, PASSIVE); w[m]('pointercancel', s, PASSIVE);
   if (isWin(r)) r[m]('resize', s, PASSIVE);
@@ -914,24 +908,24 @@ function attach(s: VState): void {
   if (!s.an && typeof s.p.sr === 'string') {
     for (let c = parentOf(s.el); c; c = parentOf(c)) if (c.nodeType === 1 && (c as HTMLElement).id === s.p.sr) { s.an = c as HTMLElement; break; }
   }
-  if (s.p.ck === CK_TBODY && s.th < 0) {
+  if (s.p.ck === K.CK_TBODY && s.th < 0) {
     const tb = s.el.closest('table') as HTMLTableElement | null;
     if (tb) { s.th = tb.tHead?.rows.length ?? 0; s.tb = tb; s.ac |= +tb.hasAttribute(ARIA_ATTRS[4]) << 2; }
   }
   setAttr(s.el, 'data-wv-list', '');
   if (s.tb) setAttr(s.tb, 'data-wv-table', '');
-  const r: HTMLElement | Window = s.p.sr === 1 ? (s.d.defaultView ?? window) : (s.an ?? s.el);
+  const r: HTMLElement | Window = s.p.sr === 1 ? (s.d.defaultView ?? (G as unknown as Window)) : (s.an ?? s.el);
   s.sr = r;
   refreshVp(s);
   if (s.p.ru || s.p.cu) {
     initPitch(s);
     if (!s.pr) {
       const p = mkEl(s.d, 'span', ['aria-hidden', 'true', 'role', 'presentation', 'data-wv-probe', '']);
-      setCss(p, 6, s.p.ru ? `${s.p.rs * 10}${s.p.ru}` : '0px');
-      setCss(p, 5, s.p.cu ? `${(s.p.cs ?? s.p.rs) * 10}${s.p.cu}` : '0px');
+      setCss(p, CP.BS, s.p.ru ? `${s.p.rs * 10}${s.p.ru}` : '0px');
+      setCss(p, CP.IS, s.p.cu ? `${(s.p.cs ?? s.p.rs) * 10}${s.p.cu}` : '0px');
       s.pr = p;
     }
-    const h = s.p.ck === CK_TBODY ? s.ss.firstElementChild : s.ss;
+    const h = s.p.ck === K.CK_TBODY ? s.ss.firstElementChild : s.ss;
     if (h && s.pr.parentNode !== h) h.appendChild(s.pr);
   }
   refreshOrig(s);
@@ -953,10 +947,11 @@ function attach(s: VState): void {
           res = true;
         } else if (tg === s.el && s.sr === s.el) s.sv = s.lt || s.pv;
       }
-      const { vh, vw, oy, ox } = s;
-      if (res) { refreshVp(s); refreshOrig(s); if (s.sr === s.el) restoreSv(s); }
-      if (inv) { if (s.me) mReset(s.me, s.tt, s.sp, s.rs); reconcileVp(s, true); }
-      else if (res && (s.vh !== vh || s.vw !== vw || abs(s.oy - oy) > 0.5 || abs(s.ox - ox) > 0.5)) schedScroll(s);
+      const { vh, vw } = s;
+      let ch = false;
+      if (res) { refreshVp(s); ch = refreshOrig(s) || s.vh !== vh || s.vw !== vw; if (s.sr === s.el) restoreSv(s); }
+      if (inv) { if (s.me) mReset(s); reconcileVp(s, true); }
+      else if (ch) schedScroll(s);
     });
     if (t) s.so.observe(t);
     if (s.me && s.el !== t) s.so.observe(s.el, BOX);
@@ -969,8 +964,7 @@ function attach(s: VState): void {
         if (s.di || s.su) return;
         for (const rec of recs) for (const n of rec.removedNodes) if (n.nodeType === 1) s.so?.unobserve(n as Element);
         obsPrev(s, r);
-        const { oy, ox } = s; refreshOrig(s);
-        if (abs(s.oy - oy) > 0.5 || abs(s.ox - ox) > 0.5) schedScroll(s);
+        if (refreshOrig(s)) schedScroll(s);
       });
     }
     obsPrev(s, r, s.mo);
@@ -987,7 +981,7 @@ function attach(s: VState): void {
 }
 
 function detach(s: VState): void {
-  cancelJump(s); cAF(s.pf); s.pf = s.cl = 0; cAF(s.rf); s.rf = 0;
+  cancelJump(s); cAF(s.pf); s.pf = s.cl = s.ui = 0; cAF(s.rf); s.rf = 0;
   if (s.me) mUnobs(s.me);
   if (s.sr) {
     bindEv(s, s.sr, false); s.rl.td = false; s.sr = null;
@@ -1018,12 +1012,14 @@ function schedScroll(s: VState, ev?: boolean): void {
     chkOwn(s, cur);
     if (s.sv > 0 && (cur > 0 || s.el.clientHeight > 0)) s.sv = 0;
     if (s.gr) s.lx = relLeft(s);
-    const dt = max(1, now - s.ts);
+    const dt = max(1, now - s.ts), ui = s.ui;
+    s.ui = 0;
     s.vl = dt < 200 ? ((cur - s.lt) / dt) * 8.33 : 0;
     s.pv = cur === 0 && s.lt > 0 ? s.lt : 0;
-    if (s.me) s.cl = cur < s.lt ? (s.ct = Date.now(), max(s.cl, s.lt)) : 0;
+    const clp = !ui && !!s.me && (s.cl > 0 || s.lt >= maxP(s) - 2) && isClamp(s, cur);
+    s.cl = clp ? max(s.cl, s.lt) : 0;
     s.lt = cur; s.ts = now;
-    if (s.p.an === ANCHOR_END) s.pi = (maxP(s) - cur) <= 2;
+    if (s.p.an === K.ANCHOR_END) s.pi = clp ? s.pi : (maxP(s) - cur) <= 2;
     reconcileVp(s, false, false, cur);
   });
 }
@@ -1053,8 +1049,8 @@ function syncRs(s: VState): void {
 function acquireLease(s: VState, k: AotKey, i: number, f: boolean, c: boolean, p: boolean): void {
   const cur = s.le.get(k);
   if (cur) { cur.i = i; cur.f ||= f; cur.c ||= c; cur.p ||= p; return; }
-  if (s.le.size >= MAX_LEASES) for (const [lk, info] of s.le) if (!info.f && !info.c) { s.le.delete(lk); break; }
-  if (s.le.size < MAX_LEASES || f || c) s.le.set(k, { i, f, c, p });
+  if (s.le.size >= K.MAX_LEASES) for (const [lk, info] of s.le) if (!info.f && !info.c) { s.le.delete(lk); break; }
+  if (s.le.size < K.MAX_LEASES || f || c) s.le.set(k, { i, f, c, p });
 }
 
 function refreshLeases(s: VState): void {
@@ -1068,8 +1064,9 @@ function refreshLeases(s: VState): void {
   }
 }
 
-function emitRange(s: VState, start: number, end: number, os: number, oe: number, dedup?: boolean): void {
-  if (dedup) { const k = `${os}:${oe}:${s.tt}`; if (k === s.lk) return; s.lk = k; }
+function emitRange(s: VState, start: number, end: number, os: number, oe: number, dedup?: boolean): boolean {
+  const sj = s.sj;
+  if (dedup) { const k = `${os}:${oe}:${s.tt}`; if (k === s.lk) return false; s.lk = k; }
   const ev = new CustomEvent<VirtualRangeDetail>('virtual-range', {
     detail: { start, end, overscanStart: os, overscanEnd: oe, total: s.tt }, bubbles: true, composed: true,
   });
@@ -1083,6 +1080,7 @@ function emitRange(s: VState, start: number, end: number, os: number, oe: number
     }
   }
   s.h.dispatchEvent(ev);
+  return s.sj !== sj || !!s.di || !!s.su;
 }
 
 function applySpacers(s: VState, spx: number, epx: number, tot: number, rl: Rail | null): void {
@@ -1103,8 +1101,8 @@ function reconcileVp(s: VState, force: boolean, dc = false, phys?: number, full?
   if (s.tb && !(s.ac & 4) && tot > 0) setAttr(s.tb, ARIA_ATTRS[4], String(s.th + tot));
 
   const ov = s.p.ov;
-  const oTr = ov !== undefined ? cl(ov, MAX_OV) : REST_OV;
-  const oLd = ov !== undefined ? oTr : min(MAX_VEL_OV, ceil(REST_OV + (abs(s.vl) / max(1, s.rs)) * 3));
+  const oTr = ov !== undefined ? cl(ov, K.MAX_OV) : K.REST_OV;
+  const oLd = ov !== undefined ? oTr : min(K.MAX_VEL_OV, ceil(K.REST_OV + (abs(s.vl) / max(1, s.rs)) * 3));
   const ob = s.vl >= 0 ? oTr : oLd, oa = s.vl >= 0 ? oLd : oTr;
 
   const rl = actRail(s, totP);
@@ -1118,10 +1116,10 @@ function reconcileVp(s: VState, force: boolean, dc = false, phys?: number, full?
       if (rl.td) rl.o = cl(logTop - cp, maxO); else rec = true;
     } else {
       logTop = cl(rl.o + cp, maxL);
-      rec = (cp < RAIL_LOW && rl.o > 0) || (cp > RAIL_HIGH && rl.o + SAFE_NATIVE_EXTENT_PX < totP);
+      rec = (cp < K.RAIL_LOW && rl.o > 0) || (cp > K.RAIL_HIGH && rl.o + SAFE_NATIVE_EXTENT_PX < totP);
     }
     if (rec) {
-      const no = cl(logTop - RAIL_MID, maxO), moved = no !== rl.o;
+      const no = cl(logTop - K.RAIL_MID, maxO), moved = no !== rl.o;
       rl.o = no; np = cl(logTop - no, maxPh); rl.rb = moved || abs(np - cp) > 0.5;
     }
     rl.lp = np; rl.ik = 1;
@@ -1132,12 +1130,13 @@ function reconcileVp(s: VState, force: boolean, dc = false, phys?: number, full?
     const tc = max(1, tCols(s)), tr = ceil(tot / tc);
     const r0 = tr > 0 ? max(0, floor(logTop / s.rs) - ob) : 0, r1 = tr > 0 ? min(tr, ceil((logTop + vh) / s.rs) + oa) : 0;
     const raw = s.rt ? abs(s.lx) : max(0, s.lx), inl = s.p.sr === 0 ? min(raw, max(0, tc * s.cs - s.vw)) : raw;
-    const co = ov !== undefined ? min(8, ov) : REST_OV;
+    const co = ov !== undefined ? min(8, ov) : K.REST_OV;
     const c0 = max(0, floor(inl / s.cs) - co), c1 = min(tc, ceil((inl + s.vw) / s.cs) + co);
     const gw: GridWin = { r0, r1, c0, c1, tr, tc, is: c0 * s.cs, ie: max(0, (tc - c1) * s.cs) }, prev = s.lw;
     if (!force && !dc && !rb && !s.le.size && prev && r0 === prev.r0 && r1 === prev.r1 && c0 === prev.c0 && c1 === prev.c1) return;
-    s.lw = gw; s.ws = r0 * tc; s.we = min(tot, r1 * tc);
-    if (s.sp) emitRange(s, s.ws, s.we, s.ws, s.we, true);
+    const ws = r0 * tc, we = min(tot, r1 * tc);
+    if (s.sp && emitRange(s, ws, we, ws, we, true)) return;
+    s.lw = gw; s.ws = ws; s.we = we;
     const [b0, b1] = reconcileGrid(s, tc, gw, dc, full);
     applySpacers(s, b0, b1, totP, rl);
     syncRs(s);
@@ -1148,7 +1147,7 @@ function reconcileVp(s: VState, force: boolean, dc = false, phys?: number, full?
   if (tot > 0) { vs = idxAt(s, logTop); ve = min(tot, idxAt(s, logTop + vh) + 1); rs = max(0, vs - ob); re = min(tot, ve + oa); }
   s.ai = vs;
   if (hasItem(s, vs)) s.ak = keyOf(s.rep, itemAt(s, vs), vs);
-  if (s.sp && tot > 0) emitRange(s, vs, ve, rs, re, true);
+  if (s.sp && tot > 0 && emitRange(s, vs, ve, rs, re, true)) return;
   if (!force && !rb && rs === s.ws && re === s.we && !s.le.size) return;
   reconcile1D(s, rs, re, tot, totP, rl, full);
 }
@@ -1168,23 +1167,23 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
   let sIdx = -1;
   if (hasSt && rs > 0) {
     const lim = min(rs, s.it.length);
-    if (lim <= s.sb && s.si < lim) { s.sb = lim; sIdx = s.si; }
-    else {
+    if (lim > s.sb || s.si >= lim) {
       const fn = s.rep.vsk!, probe: AotScope = { n: s.rep.f === 1 ? s.rep.iv : '', v: undefined, p: s.rep.s };
       const stop = lim > s.sb ? s.sb : 0;
       let hit = stop ? s.si : -1;
       for (let i = lim - 1; i >= stop; i--) { probe.v = s.it[i]; if (fn(s.h, probe)) { hit = i; break; } }
-      s.sb = lim; sIdx = s.si = hit;
+      s.si = hit;
     }
+    s.sb = lim; sIdx = s.si;
   }
   if (sIdx >= 0 && lSet.has(sIdx)) sIdx = -1;
 
-  const reuse = (s.p.fl & FLAG_FLAT) !== 0 && !hasSt && !lSet.size && !s.sp && s.we > s.ws && re > rs;
+  const reuse = (s.p.fl & K.FLAG_FLAT) !== 0 && !hasSt && !lSet.size && !s.sp && s.we > s.ws && re > rs;
   const pool: Row[] = [], next = new Map<number, Row>();
   for (const [idx, row] of s.rm) {
     if ((idx >= rs && idx < re && hasItem(s, idx)) || lSet.has(idx)) next.set(idx, row);
     else if (reuse) pool.push(row);
-    else removeEntry(s.h, s.rep, row.e);
+    else rmRow(s, row.e);
   }
   const mount = (g: number, val: unknown): Row => {
     const e = createEntry(s.h, s.rep, val, s.el), n = firstEl(s.rep, e);
@@ -1201,9 +1200,9 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
   for (const i of abv) ensure(i);
   for (let i = rs; i < re; i++) ensure(i);
   for (const i of blw) ensure(i);
-  for (const r of pool) removeEntry(s.h, s.rep, r.e);
+  for (const r of pool) rmRow(s, r.e);
 
-  if (s.st && s.st.i !== sIdx) { removeEntry(s.h, s.rep, s.st.e); s.st = null; }
+  if (s.st && s.st.i !== sIdx) { rmRow(s, s.st.e); s.st = null; }
   if (sIdx >= 0 && !s.st) s.st = mount(sIdx, itemAt(s, sIdx));
 
   let pd = 0;
@@ -1236,7 +1235,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
         setSpacer(sp, s.p, px); _mv(s.el, sp, cur!.nextSibling); cur = sp;
       }
     }
-    cur = moveAfter(s.h, s.rep, cur, s.el, r.e);
+    cur = moveAfter(s, cur, s.el, r.e);
     pe = idx + 1;
   };
   for (const i of abv) place(i, i === s.st?.i ? s.st : next.get(i));
@@ -1250,7 +1249,7 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
   if (pd) {
     const had = !!rl;
     rl = actRail(s, totP);
-    if (s.pi || prevLog > 0 || s.p.an === ANCHOR_END) {
+    if (s.pi || prevLog > 0 || s.p.an === K.ANCHOR_END) {
       pt = s.pi ? max(0, totP - s.vh) : max(0, prevLog + pd);
       if (rl) { railJump(rl, pt, s.vh, totP, had && !s.pi); rl.rb = rl.rb || rl.lp !== s.lt; }
     }
@@ -1266,19 +1265,26 @@ function reconcile1D(s: VState, rs: number, re: number, tot: number, totP: numbe
 function layH(el: Element, keep = -1, s?: VState): number {
   const oh = (el as HTMLElement).offsetHeight;
   if (keep >= 0 && abs(oh - keep) <= 0.5) return keep;
-  const tf = s && gcs(s, el)?.transform;
-  if (tf && tf !== 'none') return oh;
   const gh = el.getBoundingClientRect().height;
-  return s || abs(gh - oh) <= 0.5 ? gh : oh ?? gh;
+  if (!oh && !gh) return 0;
+  const cs = s && gcs(s, el), pf = parseFloat;
+  if (cs) {
+    let h = pf(cs.height);
+    if (isFin(h)) {
+      if (cs.boxSizing !== 'border-box') for (const k of B_PROPS) h += pf(cs[k]) || 0;
+      return h;
+    }
+  }
+  return abs(gh - oh) <= 0.5 ? gh : oh ?? gh;
 }
 
 function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
   if (s.di) return;
-  s.cl = 0;
   const wa = !!s.sr;
   if (!wa && s.h.isConnected) attach(s);
 
-  const preTop = wa && s.sa && !s.sc ? relTop(s) : -1;
+  const preTop = wa && ((s.sa && !s.sc) || (s.sp && !!s.me?.ix.length)) ? relTop(s) : -1;
+  s.cl = preTop >= 0 && s.me && isClamp(s, preTop) ? max(s.lt, s.cl) : 0;
   if (preTop >= 0) chkOwn(s, preTop);
 
   const prevIt = s.it, prevTot = s.tt;
@@ -1307,10 +1313,8 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
       s.le.delete(k);
     }
   }
-  if (s.st) { removeEntry(s.h, s.rep, s.st.e); s.st = null; }
-  if (s.me && (tot !== prevTot || (!s.sp && items !== prevIt))) {
-    mReset(s.me, tot, s.sp, s.rs, prevIt, items, s.rep);
-  }
+  if (s.st) { rmRow(s, s.st.e); s.st = null; }
+  if (s.me && (tot !== prevTot || (!s.sp && items !== prevIt))) mReset(s, prevIt, items);
 
   let shift = 0, kept = false;
   if (!s.sp && !s.gr && pAk !== undefined && pAi >= 0 && items !== prevIt) {
@@ -1327,14 +1331,14 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
       const k = keyOf(s.rep, items[i], g), ex = byK.get(k);
       if (ex) { byK.delete(k); updRow(s, ex, g, items[i], k, full); rem.set(g, ex); }
     }
-    for (const [k, r] of byK) if (s.sp && s.le.has(k)) rem.set(r.i, r); else removeEntry(s.h, s.rep, r.e);
+    for (const [k, r] of byK) if (s.sp && s.le.has(k)) rem.set(r.i, r); else rmRow(s, r.e);
     s.rm = rem;
   }
 
   const past = top > 0 && top >= ext;
   let nExt = outer ? totPx(s) : 0;
   if (outer && (kept || past) && top >= 0 && !actRail(s, nExt)) {
-    let tgt = top > 0 || s.p.an === ANCHOR_END ? max(0, top + (past ? nExt - ext : shift)) : 0;
+    let tgt = top > 0 || s.p.an === K.ANCHOR_END ? max(0, top + (past ? nExt - ext : shift)) : 0;
     const pRm = s.rm, me = s.me;
     reconcileVp(s, true, true, tgt, full);
     if (past && me && vis) {
@@ -1351,7 +1355,7 @@ function syncData(s: VState, items: readonly unknown[], full?: boolean): void {
   } else {
     const phys = s.pi && !actRail(s)
       ? maxP(s)
-      : (outer && top >= 0 ? top : (s.sa && preTop >= 0 ? preTop : (wa && !s.rf && !s.pd && !s.sa ? s.lt : undefined)));
+      : (outer && top >= 0 ? top : (preTop >= 0 ? preTop : (wa && !s.rf && !s.pd && !s.sa ? s.lt : undefined)));
     reconcileVp(s, true, true, phys, full);
   }
 
@@ -1394,15 +1398,16 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
       : off + sz > cur + vh ? (sz > vh ? off : end) : cur;
     return cl(n, max(0, tot - vh));
   };
-  const wait = (raf?: boolean): Promise<boolean> => new Promise((res) => {
-    let id = 0, ran = 0;
-    const done = (): void => { if (ran++) return; if (s.rw === done) s.rw = null; cAF(id); res(s.sj === jid && chkOwn(s)); };
+  const wait = (raf?: boolean): Promise<void> => new Promise((res) => {
+    let id = 0;
+    const done = (): void => { if (s.rw !== done) return; s.rw = null; cAF(id); res(); };
     s.rw = done;
     if (raf) { id = rAF(done); return; }
     const fn = (s.h as unknown as { $whenRendered?: (cb?: () => void) => Promise<void> }).$whenRendered;
     if (typeof fn === 'function') { try { void fn.call(s.h, NOOP).then(done, done); return; } catch { /* fallback */ } }
     done();
   });
+  const ok = (): boolean => s.sj === jid && chkOwn(s);
   s.vi = true; s.pd = false; s.sa = true; refreshOrig(s);
   try {
     const ci = cl(floor(index), s.tt - 1), tc = s.gr ? tCols(s) : 1;
@@ -1432,19 +1437,19 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
         s.sc = fin; raf = rAF(tick);
       }) || s.sj !== jid)) return false;
     }
-    if (s.p.an === ANCHOR_END) s.pi = ci === s.tt - 1;
+    if (s.p.an === K.ANCHOR_END) s.pi = ci === s.tt - 1;
     reconcileVp(s, true);
     if (s.sj !== jid) return false;
     if (s.sp && !hasItem(s, ci)) {
       const hi = min(s.tt, ci + 40);
-      emitRange(s, ci, hi, ci, hi);
-      if (s.sj !== jid) return false;
+      if (emitRange(s, ci, hi, ci, hi)) return false;
       if (!hasItem(s, ci) && (!await new Promise<boolean>((res) => { s.sw = { i: ci, r: res }; }) || s.sj !== jid)) return false;
     }
-    if (!await wait()) return false;
+    await wait();
+    if (!ok()) return false;
     if (s.me) {
-      let settled = false, idle = 0;
-      for (let pass = 0; pass < 128; pass++) {
+      let idle = 0;
+      for (let pass = 0; ; pass++) {
         let ch = false, da = 0;
         if (s.el.clientWidth || s.el.clientHeight) {
           for (const row of s.rm.values()) {
@@ -1456,13 +1461,16 @@ async function scrollIdx(s: VState, index: number, opts: VirtualScrollToOptions 
         if (da && !s.pi && align === 'nearest') shiftScroll(s, da);
         const nt = totPx(s), cur = logTopOf(s), nl = alignTop(offOf(s, ci), szOf(s, ci), cur, nt);
         const moved = abs(nl - cur) > 1 || !s.rm.has(ci);
-        if (!ch && !moved) { settled = true; break; }
-        if (ch) idle = 0; else if (++idle >= 4) break;
+        if (!ch && !moved) break;
+        if (pass >= 127 || (!ch && ++idle >= 4)) return false;
+        if (ch) idle = 0;
         if (moved) jumpTop(s, nl, nt);
         reconcileVp(s, true);
-        if (s.sj !== jid || ((pass & 7) === 7 && !await wait(true)) || !await wait()) return false;
+        if (s.sj !== jid) return false;
+        if ((pass & 7) === 7) { await wait(true); if (!ok()) return false; }
+        await wait();
+        if (!ok()) return false;
       }
-      if (!settled) return false;
     }
     const row = s.rm.get(ci);
     if (opts.focus && row) focusRow(row.n, s.el);
@@ -1487,37 +1495,46 @@ setAotVirtualEngine({
     const plan = rep.vp, c = rep.c;
     if (!plan || !c || c.nodeType !== 1) return false;
     const el = c as HTMLElement, anc = rep.a, endM = marker?.end ?? null;
-    const seeds = typeof window < 'u' ? (window.__webui as { virtualSeeds?: VirtualSeedV1[] } | undefined)?.virtualSeeds : undefined;
+    const wu = (G as { __webui?: { virtualSeeds?: VirtualSeedV1[] } }).__webui;
+    const seeds = Array.isArray(wu?.virtualSeeds) ? wu.virtualSeeds : undefined;
     if (seeds?.length) {
       const rt = el.getRootNode() as ParentNode, st: ParentNode[] = [rt];
       if (el.ownerDocument && el.ownerDocument !== rt) st.push(el.ownerDocument);
       while (st.length && seeds.length) for (const n of st.pop()!.querySelectorAll('*')) {
-        const sd = savedSeeds.has(n) ? undefined : parseSeed(n, seeds);
-        if (sd) savedSeeds.set(n, sd);
+        if (!savedSeeds.has(n)) {
+          const raw = n.getAttribute('data-wv-seed');
+          if (raw) {
+            n.removeAttribute('data-wv-seed');
+            const id = Number(raw), i = isFin(id) ? seeds.findIndex((x) => x?.id === id) : -1;
+            if (i >= 0) {
+              savedSeeds.set(n, seeds.splice(i, 1)[0]);
+              if (!seeds.length) delete wu!.virtualSeeds;
+            }
+          }
+        }
         if (n.shadowRoot) st.push(n.shadowRoot);
       }
     }
     if (endM) stale.push(endM);
     let seed: VirtualSeedV1 | undefined;
     for (let x = anc?.nextSibling ?? null; x && x !== endM; x = x.nextSibling) {
-      if (x.nodeType !== 1) continue;
-      seed = savedSeeds.get(x as Element) ?? parseSeed(x as Element, seeds);
-      if (seed) { savedSeeds.delete(x as Element); break; }
+      if ((seed = savedSeeds.get(x as Element))) { savedSeeds.delete(x as Element); break; }
     }
     const s = mkState(host, rep, plan, el, items);
     loadData(s, items, seed);
-    if (s.me) mReset(s.me, s.tt, s.sp, s.rs);
+    if (s.me) mReset(s);
     rep.vh = s; rep.ve = endM ?? s.es; rep.y = hasCol;
     const hydRow = (par: HTMLElement, g: number, st: Comment, en: Node | null): Row | null => {
       const known = hasCol && hasItem(s, g);
       if (!known) host.$us = true;
       const val = known ? itemAt(s, g) : undefined;
-      if (rep.f === 0) { const r = rep.b.y(st, val, known); return r ? { i: g, k: keyOf(rep, val, g), e: r, n: r.n } : null; }
-      const sc: AotScope = { n: rep.iv, v: val, p: rep.s, b: rep.b, k: known, pr: host.$i(rep.col, rep.s) };
-      const ch = rep.b.y(host, par, sc, st, en);
-      ch.p = rep.o;
-      registerHydratedRange(ch, st, en);
-      return { i: g, k: keyOf(rep, val, g), e: ch, n: firstEl(rep, ch) };
+      let e: AotLeafRow | AotView | null;
+      if (rep.f === 0) e = rep.b.y(st, val, known);
+      else {
+        const ch = rep.b.y(host, par, { n: rep.iv, v: val, p: rep.s, b: rep.b, k: known, pr: host.$i(rep.col, rep.s) }, st, en);
+        ch.p = rep.o; registerHydratedRange(ch, st, en); e = ch;
+      }
+      return e ? { i: g, k: keyOf(rep, val, g), e, n: firstEl(rep, e) } : null;
     };
     const put = (par: HTMLElement, g: number, st: Comment, en: Node | null): void => {
       const row = hydRow(par, g, st, en);
@@ -1526,7 +1543,7 @@ setAotVirtualEngine({
     };
 
     let fs: Element | null = null, fe: Element | null = null, s0: Comment | null = null, s1: Comment | null = null;
-    const isAria = s.gr && (plan.fl & FLAG_ARIA_GRID) !== 0;
+    const isAria = s.gr && (plan.fl & K.FLAG_ARIA_GRID) !== 0;
     const tc = s.gr ? max(1, seed?.grid ? seed.grid[2] : tCols(s)) : 1;
     const c0 = seed?.grid ? seed.grid[0] : 0, c1 = c0 + (seed?.grid ? seed.grid[1] : tc);
     const sIdx = seed?.start ?? s.ds, fm: Comment[] = [];
@@ -1557,7 +1574,7 @@ setAotVirtualEngine({
     if (s.gr && anc) {
       if (!fs) _mv(el, s.ss, anc.nextSibling);
       if (!fe) _mv(el, s.es, endM?.parentNode === el ? endM : null);
-      const r0 = floor(sIdx / tc), av = s.sp ? min(items.length, max(0, s.tt - sIdx)) : max(0, s.tt - sIdx), sEnd = sIdx + av, tr = ceil(s.tt / tc);
+      const r0 = floor(sIdx / tc), rem = max(0, s.tt - sIdx), av = s.sp ? min(items.length, rem) : rem, sEnd = sIdx + av, tr = ceil(s.tt / tc);
       if (!isAria && fm.length) {
         let m = 0;
         for (let r = r0; r < tr && m < fm.length; r++) {
@@ -1600,24 +1617,24 @@ setAotVirtualEngine({
     if (!plan) return;
     const st = rep.vh as VState | undefined;
     if (st) { syncData(st, items, full); return; }
-    const mount = (h: AotHost, el: HTMLElement, it: readonly unknown[], fl?: boolean): void => {
-      const s = mkState(h, rep, plan, el, it); rep.vh = s; rep.ve = s.es; syncData(s, it, fl);
+    const mount = (el: HTMLElement, it: readonly unknown[], fl?: boolean): void => {
+      const s = mkState(host, rep, plan, el, it); rep.vh = s; rep.ve = s.es; syncData(s, it, fl);
     };
     const c = rep.c;
     if (c?.nodeType !== 1 || !c.isConnected) {
       const q = pendingMounts.has(rep);
-      pendingMounts.set(rep, { h: host, it: items, fl: !!full });
+      pendingMounts.set(rep, { it: items, fl: !!full });
       if (!q) {
         queueMicrotask(() => {
           const p = pendingMounts.get(rep);
           if (!p) return;
           pendingMounts.delete(rep);
-          if (!rep.vh && rep.c?.nodeType === 1 && p.h.isConnected) mount(p.h, rep.c as HTMLElement, p.it, p.fl);
+          if (!rep.vh && rep.c?.nodeType === 1 && host.isConnected) mount(rep.c as HTMLElement, p.it, p.fl);
         });
       }
       return;
     }
-    mount(host, c as HTMLElement, items, full);
+    mount(c as HTMLElement, items, full);
   },
 
   dispose(_host: AotHost, rep: AotRepeat, rm: boolean | 2): void {
@@ -1626,7 +1643,7 @@ setAotVirtualEngine({
     if (!s || s.di) return;
     s.di = true; detach(s);
     if (s.me) { s.me.doc = s.me.b = null; s.me = null; }
-    const drop = (r: Row): void => { if (rep.f === 1) disposeView(s.h, r.e as AotView, rm); else if (rm === true) removeEntry(s.h, rep, r.e); };
+    const drop = (r: Row): void => { if (rep.f === 1) disposeView(s.h, r.e as AotView, rm); else if (rm === true) rmRow(s, r.e); };
     if (s.st) { drop(s.st); s.st = null; }
     if (rep.f === 1) rep.vst = undefined;
     for (const r of s.rm.values()) drop(r);
@@ -1634,7 +1651,7 @@ setAotVirtualEngine({
     const sn = savedContainers.get(s.el);
     if (sn) {
       savedContainers.delete(s.el);
-      for (let i = 0; i < 5; i++) s.el.style[C_PROPS[i]] = sn.s[i];
+      for (let i = 0; i < CP.SAVED; i++) s.el.style[C_PROPS[i]] = sn.s[i];
       if (sn.ar) s.el.removeAttribute(ARIA_ATTRS[4]);
       if (sn.ac) s.el.removeAttribute(ARIA_ATTRS[5]);
     }
@@ -1645,8 +1662,7 @@ setAotVirtualEngine({
     }
     s.gw.clear(); s.gs.length = 0; rep.ve = null; s.pr = null;
     const set = hostStates.get(s.h);
-    set?.delete(s);
-    if (set && !set.size) hostStates.delete(s.h);
+    if (set && (set.delete(s), !set.size)) hostStates.delete(s.h);
   },
 
   scrollToIndex(host: AotHost, index: number, options?: VirtualScrollToOptions): Promise<boolean> {
