@@ -4095,12 +4095,17 @@ fn walk_request_graph<'protocol>(
                     if let Some(fragment) = protocol.client_fragment(id) {
                         for &dep_id in protocol.client_fragment_deps(fragment).iter().rev() {
                             let dep = protocol.str(dep_id);
-                            stack.push(QueuedFragment::new(
-                                walk_lookup_slot(protocol, &walk, dep),
-                                Some(dep),
-                                true,
-                                queued.route_base,
-                            ));
+                            let uses_shadow = mode.chain_mode == ChainWalkMode::Chain
+                                && protocol.component_uses_shadow_dom(dep);
+                            stack.push(
+                                QueuedFragment::new(
+                                    walk_lookup_slot(protocol, &walk, dep),
+                                    Some(dep),
+                                    true,
+                                    queued.route_base,
+                                )
+                                .with_document_target(queued.targets_document && !uses_shadow),
+                            );
                         }
                     }
                 }
@@ -4289,7 +4294,7 @@ fn push_fragment_walk_ops<'protocol>(
                     if mode.collect_components {
                         collect_route_boundary_components(
                             &[route_idx],
-                            child_route_base,
+                            (child_route_base, targets_document),
                             protocol,
                             stack,
                         );
@@ -4427,14 +4432,19 @@ fn walk_matched_route_children<'protocol>(
             for sid in [matched.pending_component, matched.error_component] {
                 if !sid.is_empty() {
                     let cname = ctx.protocol.str(sid);
-                    stack.push(QueuedFragment::new(
-                        ctx.protocol.named_root(cname).unwrap_or(FragId::NONE),
-                        Some(cname),
-                        ctx.protocol
-                            .component_by_tag(cname)
-                            .is_some_and(has_template_payload),
-                        child_base,
-                    ));
+                    let boundary_targets_document =
+                        child_targets_document && !ctx.protocol.component_uses_shadow_dom(cname);
+                    stack.push(
+                        QueuedFragment::new(
+                            ctx.protocol.named_root(cname).unwrap_or(FragId::NONE),
+                            Some(cname),
+                            ctx.protocol
+                                .component_by_tag(cname)
+                                .is_some_and(has_template_payload),
+                            child_base,
+                        )
+                        .with_document_target(boundary_targets_document),
+                    );
                 }
             }
         }
@@ -4451,10 +4461,11 @@ fn walk_matched_route_children<'protocol>(
 
 fn collect_route_boundary_components<'protocol>(
     routes: &[u32],
-    route_base: u32,
+    context: (u32, bool),
     protocol: &'protocol CompactProtocol,
     stack: &mut Vec<QueuedFragment<'protocol>>,
 ) {
+    let (route_base, targets_document) = context;
     let mut remaining: Vec<u32> = routes.to_vec();
     while let Some(route_idx) = remaining.pop() {
         let Some(route) = protocol.routes.get(route_idx as usize) else {
@@ -4465,14 +4476,19 @@ fn collect_route_boundary_components<'protocol>(
                 continue;
             }
             let cname = protocol.str(sid);
-            stack.push(QueuedFragment::new(
-                protocol.named_root(cname).unwrap_or(FragId::NONE),
-                Some(cname),
-                protocol
-                    .component_by_tag(cname)
-                    .is_some_and(has_template_payload),
-                route_base,
-            ));
+            let boundary_targets_document =
+                targets_document && !protocol.component_uses_shadow_dom(cname);
+            stack.push(
+                QueuedFragment::new(
+                    protocol.named_root(cname).unwrap_or(FragId::NONE),
+                    Some(cname),
+                    protocol
+                        .component_by_tag(cname)
+                        .is_some_and(has_template_payload),
+                    route_base,
+                )
+                .with_document_target(boundary_targets_document),
+            );
         }
         remaining.extend_from_slice(protocol.route_child_indices(route));
     }
@@ -8889,5 +8905,78 @@ mod tests {
             assert_eq!(partial_entry["path"], plan_entry.path);
             assert_eq!(partial_entry["params"]["id"], "42");
         }
+    }
+
+    #[cfg(feature = "compiler-ir")]
+    #[test]
+    fn route_bearing_light_host_with_client_self_dependency_matches_buffered_and_partial_chain() {
+        use webui_protocol::{ClientFragmentData, ComponentData, FragmentList, WebUIFragment};
+
+        // Light-DOM route host `route-host` has a client-fragment self-dependency.
+        // Client-dependency edges must propagate DOM target state consistently so
+        // partial navigation does not revisit `route-host` with `targets_document=false`
+        // and duplicate the route chain entry.
+        let mut fragments = HashMap::new();
+        fragments.insert(
+            "index.html".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::component("route-host")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "route-host".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::route("/items/:id", "item-view")],
+                contains_boundary: false,
+            },
+        );
+        fragments.insert(
+            "item-view".to_string(),
+            FragmentList {
+                fragments: vec![WebUIFragment::raw("<p>item</p>")],
+                contains_boundary: false,
+            },
+        );
+
+        let mut ir = WebUIProtocol::new(fragments);
+        ir.components
+            .insert("route-host".to_string(), ComponentData::default());
+        ir.components
+            .insert("item-view".to_string(), ComponentData::default());
+        ir.client_fragments.insert(
+            "route-host".to_string(),
+            ClientFragmentData {
+                owner: "route-host".to_string(),
+                dependencies: vec!["route-host".to_string()],
+                entry: false,
+                ..Default::default()
+            },
+        );
+        ir.populate_style_closures(&["index.html"]);
+
+        let protocol = Protocol::new(ir);
+        let plan = collect_route_chain_plan(
+            protocol.protocol(),
+            "index.html",
+            "/items/7",
+            protocol.route_index(),
+        );
+        assert_eq!(plan.entries.len(), 1);
+        assert_eq!(plan.document_style_targets, vec![true]);
+
+        let partial_json = protocol
+            .render_partial_json("{}", "index.html", "/items/7", "")
+            .expect("render partial json");
+        let partial: serde_json::Value =
+            serde_json::from_str(&partial_json).expect("valid partial json");
+        let partial_chain = partial["chain"].as_array().expect("chain array");
+        assert_eq!(
+            partial_chain.len(),
+            1,
+            "self-dependent Light-DOM route host must not duplicate partial chain: {partial_json}"
+        );
+        assert_eq!(partial_chain[0]["component"], "item-view");
+        assert_eq!(partial_chain[0]["params"]["id"], "7");
     }
 }
